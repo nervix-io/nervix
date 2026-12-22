@@ -291,7 +291,7 @@ pub(super) enum RelayProcessorOperationTemplate {
     },
     Reorderer {
         output_routes: RelayProcessorOutputsTemplate,
-        order_by: Vec<nervix_models::Expression>,
+        order_by: crate::registry::ProcessorKeyPlan,
         max_time: Duration,
         compiled_program: Option<CompiledReordererProgram>,
     },
@@ -403,7 +403,7 @@ pub(super) enum RelayProcessorOperationNode {
     },
     Reorderer {
         output_routes: RelayProcessorOutputsNode,
-        order_by: Vec<nervix_models::Expression>,
+        order_by: crate::registry::ProcessorKeyPlan,
         max_time: Duration,
         compiled_program: Option<Box<CompiledReordererProgram>>,
         output_buffers: Vec<ReordererOutputBuffer>,
@@ -925,7 +925,7 @@ pub(super) struct CompiledReordererProgram {
     pub(super) program: Arc<VmCompiledProgram>,
     pub(super) key_column_offset: usize,
     pub(super) key_count: usize,
-    /// What each `BY` part reports when it cannot be computed for a row.
+    /// What each `SET` assignment of the key reports when it cannot be computed for a row.
     pub(super) part_errors: KeyPartErrors,
 }
 

@@ -336,9 +336,12 @@ address and provisioned identity. The Kubernetes deployment runs the listener in
 
 The node validates the complete identity at startup, before opening its stores or listeners.
 Missing material, unreadable files, unusable PEM and mismatched keys fail startup with a typed
-cause; TLS files supplied in HTTP mode are refused. Certificates are loaded once, so rotation
-requires restarting the node. A running listener retains the loaded identity. Client trust remains
-explicit: the native client uses the supplied CA, while the browser uses its own trust store.
+cause; TLS files supplied in HTTP mode are refused. The node reads the certificate and key again
+only when SIGHUP asks it to [reload its files](node-settings.md#reloading-node-files), and presents
+a renewed pair to every handshake after the reload applied it, without a restart; a session already
+established keeps the identity it negotiated, and a pair that fails its checks leaves the listener
+presenting the one it had. Client trust remains explicit: the native client uses the supplied CA,
+while the browser uses its own trust store.
 
 Native listeners, console TLS and HTTPS VHOSTs capture the committed outward cipher/group policy
 for each new handshake. Changes apply without restarting them; established sessions retain their
@@ -361,9 +364,10 @@ the WebSocket connection and never carry a frame.
 
 `--web-console-advertise-addr` names the externally reachable host and port. Its advertised scheme
 is HTTPS when the HTTPS console listener is configured and HTTP otherwise. Without an explicit
-address, the HTTPS listener's address is preferred. The certificate and key are loaded once at
-startup; rotation requires a restart. Console HTTPS configuration is independent of native gRPC
-TLS configuration.
+address, the HTTPS listener's address is preferred. The certificate and key are loaded at startup
+and read again only when SIGHUP asks the node to [reload its files](node-settings.md#reloading-node-files);
+a renewed pair reaches every handshake after the reload applied it, without a restart. Console
+HTTPS configuration is independent of native gRPC TLS configuration.
 
 The console session is served only by the leader. A console session whose node observes that another
 node leads is ended with a `SessionEnding` whose reason is a `LeaderRedirect` naming the leader's
@@ -3131,11 +3135,14 @@ is exactly one `Page` (`StateInspectionPage`), `Table` (`StateTablePage`), or `R
 `StateTablePage` answers `SHOW ... STATE <table>` for materialized relays, deduplicators,
 reorderers, correlators, window processors and inferencers. It carries the table `name`, an
 ordered list of `StateTableColumn` values (each pairing `StateTableColumnScope` — `Partition`,
-`Branch`, or `State` — with its unmodified `RowField`, rendered as `partition`, `branch.<field>`,
-or `state.<column>`), bounded unparametrized `NXRB` RowBatch `frames` conforming positionally to
-those columns, `rows` counting the rows returned in this page, and an optional `continuation`.
-Columns appear in scope order (`Partition` -> `Branch` -> `State`) with unique names within each
-scope; unparametrized nodes carry only `State` columns.
+`Branch`, `State` or `OrderingKey` — with its unmodified `RowField`, rendered as `partition`,
+`branch.<field>`, `state.<column>` or `ordering_key.<field>`), bounded unparametrized `NXRB`
+RowBatch `frames` conforming positionally to those columns, `rows` counting the rows returned in
+this page, and an optional `continuation`. Columns appear in scope order (`Partition` -> `Branch`
+-> `State` -> `OrderingKey`) with unique names within each scope, so a column of one scope may share
+its name with a column of another; unparametrized nodes carry no `Partition` or `Branch` columns.
+Only a reorderer's `pending` table carries `OrderingKey` columns: the fields of the key each held
+row is ordered by, in the key schema's order.
 
 `StateInspectionPage` answers `DESCRIBE LICENSE`, `SHOW OPERATIONS`, and `SHOW WASM PROCESSOR ...
 STATE`. It contains complete counts, unit count, ordered unit entries and an optional continuation.

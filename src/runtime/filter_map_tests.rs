@@ -1423,9 +1423,8 @@ async fn large_vm_batches_preserve_results_through_public_vm_api() {
     ]);
     let program = compile_reorderer_program(
         &named("order_notifications"),
-        &[named("incoming_notifications")],
-        &[expression("input.sequence")],
-        input_schema.arrow_schema(),
+        &test_inherited_key_plan("sequence", ParseAsType::U32),
+        &input_schema,
         None,
         nervix_vm::VmSettings::default(),
     )

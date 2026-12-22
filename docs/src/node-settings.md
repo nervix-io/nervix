@@ -483,11 +483,11 @@ Memory 07](https://app.clickup.com/t/86bd821tg) removes the bulk pool and this s
 | Retry after a resource fetch or local installation failed | 1s |
 | Registry synchronization retry after a leadership change | 250ms |
 | Runtime-state admission, installation and capability-announcement retry | 500ms |
-| Restore staging retry after bulk memory had no room, and interconnect TLS reload | 1s |
+| Restore staging retry after bulk memory had no room | 1s |
 | Leader's Kafka partition watch | 1s |
 | Inferencer model inspection deadline | 30s |
 | Concurrent transaction recoveries / resource replications | 8 / 4 |
-| Storage key re-check / largest key document / most key document secrets | 10s / 16 MiB / 100,000 |
+| Largest key document / most key document secrets | 16 MiB / 100,000 |
 | Session frame / transfer / string bytes | 4 MiB / 64 MiB / 64 MiB |
 | Session nesting / vector entries | 64 / 262,144 |
 | Per-session outbound queue memory | 128 MiB |
@@ -498,8 +498,7 @@ Memory 07](https://app.clickup.com/t/86bd821tg) removes the bulk pool and this s
 | Producer answer / consumer answer / consumer writer queues | 64 / 64 / 64 |
 
 The `--control-plane-*`, `--session-*`, `--client-link-*`,
-`--authentication-attempts-per-second`, `--interconnect-tls-reload-interval` and
-`--storage-keys-reload-interval`, `--storage-keys-max-document-bytes` and
+`--authentication-attempts-per-second`, `--storage-keys-max-document-bytes` and
 `--storage-keys-max-entries` options expose these capabilities; the generated server reference
 lists each option. [Storage Keys](storage-keys.md#bounds) describes the storage key capabilities. The leader's partition
 topology observer polls a domain's Kafka partition sources every
@@ -1618,11 +1617,11 @@ the physical clock of node 'node-1' is beyond this node's clock-skew-tolerance o
 the cluster already has its largest membership of 316 members
 ```
 
-The trust root follows the credentials a node holds. A credential reload that changes the trust
-anchors republishes the record, and the node's later handshakes carry the new fingerprint. Two
-nodes that hold different anchors cannot open a connection between them: during a rotation that
-has reached some nodes and not others, the connections a reload replaces are refused until both
-ends hold the same anchors. A node that has joined does not stop for it.
+The trust root follows the credentials a node holds. A [file reload](#reloading-node-files) that
+changes the trust anchors republishes the record, and the node's later handshakes carry the new
+fingerprint. Two nodes that hold different anchors cannot open a connection between them: during a
+rotation that has reached some nodes and not others, the connections a reload replaces are refused
+until both ends hold the same anchors. A node that has joined does not stop for it.
 
 `DESCRIBE CLUSTER` lists every live node's published record and marks each timing that differs
 from the leader's, and `nervix_cluster_timing_drift_nodes` counts the nodes whose timings differ.
@@ -1647,6 +1646,53 @@ Each accepts a nonnegative `u64` value; the byte options accept the normal byte 
 `ALTER CLUSTER SET` validates each complete committed label map against the complete proposed
 policy. A reduction that would invalidate a map has no effects. Existing outer command and
 archive limits continue to bound allocation. See [Entity Labels](entity-labels.md).
+
+## Reloading Node Files
+
+A node reads the files it was started with again only when it receives SIGHUP. Nothing else starts
+a reload: not a changed file, not elapsed time, and not an earlier attempt that failed. Finish
+installing every file, then send SIGHUP to the one server process that should read them; a signal
+reaches only its own process.
+
+A reload reads every applicable input, whatever its timestamps say:
+
+| Input | Files |
+| --- | --- |
+| Interconnect credentials | `--interconnect-tls-ca`, `--interconnect-tls-cert`, `--interconnect-tls-key` |
+| Client session certificate, when the listener speaks HTTPS | `--client-session-grpc-server-tls-cert`, `--client-session-grpc-server-tls-key` |
+| Web console certificate, when the console listens on HTTPS | `--web-console-tls-cert`, `--web-console-tls-key` |
+| Name resolution | `--dns-resolver-config`, `--dns-hosts-file`; an explicit `--dns-name-server` list still replaces the file's name servers |
+| Storage keys | `--storage-keys-file` and every secret file the document names, also when the document is given inline |
+
+The node checks every input in one round before it changes anything, with the checks it makes as it
+starts: the interconnect credentials as [Peer Identity And
+Authentication](interconnect.md#peer-identity-and-authentication) lists them, a listener's
+certificate chain and the key that matches its leaf under the [outward TLS
+policy](cryptography.md), the resolver configuration with the node's resolver grammar and limits,
+and the storage-key document and every secret it names, each present and valid. Then it applies the
+whole set from what it read, without opening any file again, or, when any input failed, applies
+nothing: one failed input keeps every other input as it was too. The interconnect checks its
+credentials once more as it publishes them, against the clock, so a reload applies them first and a
+refusal there still leaves everything as it was.
+
+What a reload changes takes effect for new handshakes and lookups. Established client sessions and
+console connections keep running on the certificate they authenticated with, and a lookup under way
+finishes with the configuration it began with. A new interconnect certificate retires the
+connections between nodes gracefully, as [Cluster Interconnect](interconnect.md) describes, and new
+trust anchors republish the node's trust root. Files that hold what the node uses already change
+nothing at all: the connections, the resolver's answer cache and the adopted keys stay as they are.
+
+Each attempt logs one outcome at `info` or `warn`, naming the node: `node file reload applied` with
+the inputs it changed, `node file reload found no change`, `node file reload refused; the node keeps
+every file it had` with each input that failed and its reason, or `node file reload abandoned
+because the node is stopping`. A reason names an input by its role and never shows the bytes read,
+a secret, an inline document or a path to a secret. Signals that arrive while an attempt runs are
+served together by one more attempt; a signal that arrives while the node starts is held until it
+can serve it; and once the node's stop was requested, a signal reloads nothing. A stop never waits
+for an attempt that is still reading: the node abandons it, and a read the operating system keeps
+blocked, such as one of a named pipe or of an unresponsive network file system, ends with the
+process, which exits within its task grace period as [Process Exit](shutdown.md#process-exit)
+describes.
 
 ## Typed Definitions And Defaults
 
@@ -1742,8 +1788,8 @@ describes, defaults included.
 | `--control-plane-*` | node capability | local maintenance and recovery |
 | `--session-*` | node capability | session verification, queues and observations |
 | `--client-link-*` | node capability | producer and consumer forwarding |
-| `--authentication-attempts-per-second`, `--interconnect-tls-reload-interval` | node capability | authentication pacing and local TLS material refresh |
-| `--storage-keys-reload-interval`, `--storage-keys-max-document-bytes`, `--storage-keys-max-entries` | node capability | [storage key](storage-keys.md) re-checks and document bounds |
+| `--authentication-attempts-per-second` | node capability | authentication pacing |
+| `--storage-keys-max-document-bytes`, `--storage-keys-max-entries` | node capability | [storage key](storage-keys.md) document bounds |
 
 Cluster-parameter options are optional seeds for the first bootstrap. An explicit command-line
 or environment value, including a value equal to the default, refuses the start of every node that

@@ -65,8 +65,8 @@ const WRITERS: [Writer; 11] = [
     },
     Writer {
         kind: "reorderer",
-        before: "CREATE REORDERER node FROM incoming BY input.id MAX TIME 10s UNPARAMETRIZED TO \
-                 out INHERIT ALL FLUSH IMMEDIATE",
+        before: "CREATE REORDERER node FROM incoming BY SCHEMA ordering INHERIT id MAX TIME 10s \
+                 UNPARAMETRIZED TO out INHERIT ALL FLUSH IMMEDIATE",
         after: ";",
     },
     Writer {

@@ -175,7 +175,7 @@ owns its pending receipt futures and an optional first driver failure; the `ACK`
 confirmation settings. An empty receipt collection means there are no outstanding receipts,
 and an absent failure means none has been observed. These are task-owned execution values,
 never persisted state or substitutes for a missing publishing mode. The
-[connector contract](./connector-contract.md#finishing-an-emitter) owns their completion semantics.
+[connector contract](./connector-contract.md#the-confirmation-window) owns their completion semantics.
 
 RabbitMQ's volatile confirmation owner distinguishes a completely answered window, a deadline,
 and a lost channel with the answers collected before it. A positive driver acknowledgement and a
@@ -361,7 +361,7 @@ transport offset conversion. The SDK's indexed authoring and typed-inspection vi
 empty JSON value arrays. These driver representations never enter semantic Models or plans.
 
 A NATS ingestor or emitter Model distinguishes `NATS SUBJECT` and `NATS STREAM` entities in its archived union.
-The registry's `NERVIX DEC BODYR` archive signature identifies the current Model layout. It keeps
+The registry's `NERVIX DEC ORDER` archive signature identifies the current Model layout. It keeps
 the ordered `ON RESPONSE` arms of HTTP poll ingestors and emitters, each with its body condition and
 code program, the `RESPONSE FORMAT` and `MAX RESPONSE SIZE` they read a body in, and the required
 `ANY` action.
@@ -400,8 +400,8 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_9e1dd06d1bc9fb8c_` keyspaces and `ClusterState`
-metadata encoding 108 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
+Consensus's `raft_cca7d721126a998e_` keyspaces and `ClusterState`
+metadata encoding 109 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
 kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
 the `parametrizer` kind text, endpoint pause response choices,
 domain, resource and user labels, the one label edit that sets and removes keys, node selector statements, placement node rules,

@@ -891,8 +891,10 @@ Execute `SHOW RELAY events MATERIALIZED STATE record WHERE state.id = 71 LIMIT 1
 Read `outcome.state`, match `StateInspectionResult::Table`, `StateInspectionResult::Page`, or
 `StateInspectionResult::Rejected`. For the six flat state-table statements (materialized relays,
 deduplicators, reorderers, correlators, window processors and inferencers), `StateTablePage`
-exposes the `table` name, scoped `columns` (`Partition`, `Branch`, `State`), unparametrized
-`frames` matching `table.row_schema()`, returned `rows`, and optional `continuation`. Typed cells
+exposes the `table` name, scoped `columns` (`Partition`, `Branch`, `State`, and on a reorderer's
+`pending` table `OrderingKey`, the fields of the key each held row is ordered by), unparametrized
+`frames` matching `table.row_schema()`, returned `rows`, and optional `continuation`. Read a column
+by its scope: an `OrderingKey` column may share its name with a `State` column. Typed cells
 preserve sensitivity, integer widths, float bits, datetime and duration nanoseconds, every
 digit of a decimal, and bytes.
 `state.to_json()` and `state.display_text()` render the same value. Unfiltered totals and resident

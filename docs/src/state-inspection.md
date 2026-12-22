@@ -31,9 +31,9 @@ guest-state facts.
 
 | Layer | Owner | What it owns |
 | --- | --- | --- |
-| Vocabulary | State inspection models | Complete counts for `DESCRIBE` and paged reads, flat state-table column scopes (`Partition`, `Branch`, `State`), the read origin and its `live` or `stored` stage, the typed refusal reasons (including `unknown_table`, `unknown_column`, `invalid_condition` with optional detail), the section/table identities of every processor kind, a resolved selector that keeps only a branch fingerprint, continuation positions, the partition census catalog and the three inspection capabilities' setting definitions. |
+| Vocabulary | State inspection models | Complete counts for `DESCRIBE` and paged reads, flat state-table column scopes (`Partition`, `Branch`, `State`, `OrderingKey`), the read origin and its `live` or `stored` stage, the typed refusal reasons (including `unknown_table`, `unknown_column`, `invalid_condition` with optional detail), the section/table identities of every processor kind, a resolved selector that keeps only a branch fingerprint, continuation positions, the partition census catalog and the three inspection capabilities' setting definitions. |
 | Language | Plexus | The `SHOW ... STATE` heads and the clauses they share: required `<table>`, optional `WHERE <condition>`, `LIMIT` with its `AFTER` continuation and `FORMAT` for the six flat state-table kinds (`ShowRelayMaterializedState`, `ShowProcessorState`), and the `FOR` selector for `ShowWasmProcessorState`. |
-| Engines and infrastructure | The VM frontend and runtime | Lowering `WHERE <condition>` under the three-scope state-table policy (`partition: U32`, `branch.<field>`, `state.<column>`) with Rust-style numeric literal type inference, compiling once before planning, and applying the predicate over projected Arrow batches behind `CpuSemaphore::DataPath`. |
+| Engines and infrastructure | The VM frontend and runtime | Lowering `WHERE <condition>` under the state-table scope policy (`partition: U32`, `branch.<field>`, `state.<column>`, `ordering_key.<field>`) with Rust-style numeric literal type inference, compiling once before planning, and applying the predicate over projected Arrow batches behind `CpuSemaphore::DataPath`. |
 | Engines and infrastructure | The client wire | The `StateInspection` FlatBuffers tables (`StateInspectionPage`, `StateTablePage`, and `StateInspectionRefused` with optional detail), the Row sections written straight from Arrow columns by the shared Row encoder, and the text and JSON projections of the same value. |
 | Engines and infrastructure | The interconnect | The three bounded page operations a coordinator asks a unit's owner with: materialized, processor and WASM state pages. |
 | Engines and infrastructure | The continuation codec | The canonical encoding of a read's cursor, per inspected kind, and the sealing that binds it to its read: the key each node derives from the cluster's continuation secret, the sealed token's layout, and opening a token only for the read it was sealed for. |
@@ -69,7 +69,8 @@ The head names the inspected entity by its Model kind, as every addressing state
 adds `MATERIALIZED` because materialized state is the one state a relay has. The six non-WASM
 statements require the table name (even for a kind with one table), accept an optional `WHERE`
 condition in place of `FOR`, and return one flat `StateTablePage`. Completion offers the tables of
-the named kind and the three `WHERE` scopes (`partition`, `branch.`, `state.`). A statement reads the
+the named kind and the `WHERE` scopes (`partition`, `branch.`, `state.`, and `ordering_key.` on a
+reorderer's `pending` table). A statement reads the
 session's active domain and fails without one. Any node serves it: the node a session is attached
 to coordinates the read and asks the owners, so a state read is never forwarded to the leader.
 `DESCRIBE LICENSE` returns `StateInspectionPage` on the same envelope for the cluster's licensing
@@ -97,7 +98,7 @@ Hand](./domains-and-time.md#ending-a-waiting-operation-by-hand) defines those of
 ### Filtering with WHERE and direct lookups
 
 A state-table read accepts an optional `WHERE <condition>` lowered as a structured `Expression`
-Model against three scopes:
+Model against these scopes:
 
 - `partition`: the `U32` execution partition index (parametrized nodes only).
 - `branch.<field>`: the branch key fields declared by the node's [parametrizer](./parametrization.md)
@@ -105,6 +106,10 @@ Model against three scopes:
 - `state.<column>`: the table's columns by the exact names the typed reply carries, including
   disambiguated names when a payload field collides with an appended column such as `seen_at` or
   watermarks.
+- `ordering_key.<field>`: on a reorderer's `pending` table, the fields of the key each held row is
+  ordered by, under the key schema's declared names, which may equal a `state.` column's name.
+  Another table has no such column, so a condition reading one there is refused as
+  `unknown_column`.
 
 Unadorned integer and float literals infer their exact width from surrounding context with
 compile-time range checking (defaulting to `I64` and `F64` when unconstrained), while typed field
@@ -245,9 +250,9 @@ as unavailable for the same reason.
   waiting operations, which have neither a domain nor a Model name.
 - **Table (`StateTablePage`).** Returned by `SHOW ... STATE <table>` for materialized relays,
   deduplicators, reorderers, correlators, window processors and inferencers. Carries the `table`
-  name, ordered flat `columns` (each pairing a typed scope — `Partition`, `Branch`, or `State` —
-  with its unmodified `SchemaField`, rendered as `partition`, `branch.<field>`, or
-  `state.<column>`), verified unparametrized `NXRB` Row frames matching those columns positionally,
+  name, ordered flat `columns` (each pairing a typed scope — `Partition`, `Branch`, `State` or
+  `OrderingKey` — with its unmodified `SchemaField`, rendered as `partition`, `branch.<field>`,
+  `state.<column>` or `ordering_key.<field>`), verified unparametrized `NXRB` Row frames matching those columns positionally,
   `rows` counting the rows returned in this reply, and an optional `continuation`. Unfiltered
   totals, branch counts and resident memory live in `DESCRIBE`.
 - **Page (`StateInspectionPage`).** Returned by `DESCRIBE LICENSE`, `SHOW OPERATIONS`, and
@@ -260,7 +265,7 @@ as unavailable for the same reason.
 
 The text projection for `StateTablePage` prints the entity, `table: <name>`, `rows: <count>`, one
 compact JSON line per row keyed by each column's scoped display name (`partition`, `branch.<field>`,
-`state.<column>`), and `continuation: <token>` when more rows remain. The JSON projection
+`state.<column>`, `ordering_key.<field>`), and `continuation: <token>` when more rows remain. The JSON projection
 serializes the same value with `outcome: "table"`, `table`, `columns`, `frames`, `rows`, and
 `continuation`, with every cell typed identically to `StateInspectionPage`. Neither projection is a
 second report: both are rendered from the verified envelope, on the server, for the command's
@@ -568,7 +573,7 @@ arrives. The web console displays those lines as they arrive too. See
 | Method | What it establishes |
 | --- | --- |
 | Cucumber | One- and three-node public scenarios, most of them with interleaved keys of two branches: `tests/features/runtime/materialized_state_inspection.feature`, `processor_state_inspection.feature`, `published_processor_state_inspection.feature`, `inferencer_state_inspection.feature`, `wasm_state_inspection.feature`, `partition_state_inspection.feature`, `native_binding_inspection.feature` and `state_inspection_continuations.feature`, which hands a continuation back through another node and after its issuer restarts, changes each of its characters, shortens it, uses it with another read and rotates the secret, and looks for every spelling of the secret, before and after a rotation, in command output, every node's metrics and a backup archive |
-| Shuttle | Continuations sealed while a rotation replaces the secret: each is sealed under one generation, at least its read's, opens under it and no other, and the seal never returns to an earlier secret, so the rotated key is derived once and counts every continuation sealed under it (`shuttle_a_rotation_while_continuations_are_sealed_and_opened_seals_each_under_one_generation`); the branch task's answer to a read, whole batches in arrival order or a refusal after the end, also while a batch is under way, over the production owner and its driver of commands beside a batch (`shuttle_a_branch_inspection_answers_whole_batches_in_arrival_order_or_is_refused_after_the_end`); an answer while a batch waits for room only the answer releases, with a planned stop that waits for that batch and a drop that does not (`shuttle_a_branch_answers_an_inspection_and_takes_a_stop_while_its_batch_waits_for_room`) |
+| Shuttle | Continuations sealed while a rotation replaces the secret: each is sealed under one generation, at least its read's, opens under it and no other, and the seal never returns to an earlier secret, so the rotated key is derived once and counts every continuation sealed under it (`shuttle_a_rotation_while_continuations_are_sealed_and_opened_seals_each_under_one_generation`); the branch task's answer to a read, whole batches in arrival order or a refusal after the end, also while a batch is under way, over the production owner and its driver of commands beside a batch (`shuttle_a_branch_inspection_answers_whole_batches_in_arrival_order_or_is_refused_after_the_end`); an answer while a batch waits for room only the answer releases, with a planned stop that waits for that batch and a drop that does not (`shuttle_a_branch_answers_an_inspection_and_takes_a_stop_while_its_batch_waits_for_room`); reads racing the end of a reorderer's key, before its handoff or before its rows arrive as during a domain pause's drain, while every held row leaves once in the order of the key that admitted it and a key that continues keeps them (`shuttle_a_branch_whose_key_ends_releases_every_held_row_once_in_the_order_that_admitted_it`) |
 | Turmoil | Materialized pages recovering after a partition and lost stream chunks (`materialized_inspection_pages_recover_after_partition_and_lost_stream_chunks`) |
 | Bolero | Lossless round trips of the envelope, the published processor sections, both cursor kinds, the three page messages, the guest's state description on both sides, the host views and the Python enums (`client-state-inspection`, `client-published-processor-sections`, `state-inspection-cursor`, `wasm-state-inspection-cursor`, `state-inspection-sealed-continuation`, `state-inspection-sealed-continuation-malformed`, `interconnect-state-inspection`, `interconnect-processor-state-inspection`, `interconnect-wasm-state-inspection`, `wasm-state-descriptions`, `wasm-host-state-descriptions`, `client-host-inspection-views`, `client-python-inspection-enums`) |
 | Chaos | Every `SHOW ... STATE` family read through the packaged CLI while the three-node `owner-crash` fault kills the state owner and it recovers ([State Inspection During Failover](./cluster-chaos.md#state-inspection-during-failover)) |

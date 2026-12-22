@@ -11,20 +11,16 @@ use super::*;
 
 /// One row's key, as a deduplicator's or reorderer's key program computed it.
 pub(super) enum RowKey<'a> {
-    /// The value of every part, in written order. A part that evaluated to null holds the null
-    /// value, which is a value like any other.
+    /// The value of every field, in the order the key schema declares them. A field that evaluated
+    /// to null holds the null value, which is a value like any other.
     Parts(Vec<ReorderKeyPart>),
     /// The first row error a part reported, which leaves the row without a key: the null the failed
     /// part yields is not its value.
     Failed(&'a nervix_vm::SideError),
 }
 
-/// The key of `row` in `keys`, the output of a key program whose `count` parts are its columns from
-/// `offset`.
-pub(super) fn row_key(keys: &VmTypedBatch, offset: usize, count: usize, row: usize) -> RowKey<'_> {
-    row_key_with(keys, offset, count, row, reorder_key_part)
-}
-
+/// The key of `row` in `keys`, the output of a key program whose `count` fields are its columns
+/// from `offset`, each read by `read`.
 #[cfg_attr(
     nervix_lint,
     nervix::dispatch(
@@ -461,7 +457,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        runtime::processors::ReordererOutputBatchError,
+        runtime::{processor_key_columns::named_key_part, processors::ReordererOutputBatchError},
         runtime_ack::{AckOutcome, AckSet},
         runtime_schema::{RuntimeRow, RuntimeValue, test_runtime_row},
     };
@@ -909,14 +905,25 @@ mod tests {
             ("value", ParseAsType::I64),
             ("divisor", ParseAsType::I64),
         ]);
+        let order_by = test_key_plan(
+            "SET region = input.region, quotient = 1 + input.value / input.divisor",
+            &[
+                OptionalTestField {
+                    name: "region",
+                    ty: ParseAsType::String,
+                    optional: false,
+                },
+                OptionalTestField {
+                    name: "quotient",
+                    ty: ParseAsType::I64,
+                    optional: false,
+                },
+            ],
+        );
         let program = compile_reorderer_program(
             &named("order_notifications"),
-            &[named("incoming_notifications")],
-            &[
-                expression("input.region"),
-                expression("1 + input.value / input.divisor"),
-            ],
-            input_schema.arrow_schema(),
+            &order_by,
+            &input_schema,
             None,
             nervix_vm::VmSettings::default(),
         )
@@ -937,11 +944,12 @@ mod tests {
         .await
         .expect("reorderer key program should execute");
 
-        let RowKey::Parts(parts) = row_key(
+        let RowKey::Parts(parts) = row_key_with(
             &output.batch,
             program.key_column_offset,
             program.key_count,
             0,
+            named_key_part,
         ) else {
             panic!("a row whose parts all compute has a key");
         };
@@ -953,11 +961,12 @@ mod tests {
             ]
         );
 
-        let RowKey::Failed(side_error) = row_key(
+        let RowKey::Failed(side_error) = row_key_with(
             &output.batch,
             program.key_column_offset,
             program.key_count,
             1,
+            named_key_part,
         ) else {
             panic!("a row whose second part divides by zero has no key");
         };
@@ -979,6 +988,216 @@ mod tests {
         assert_eq!(error.occurred_at, occurred_at);
     }
 
+    /// A kind of key field the schema-order property draws. Each compares by its own documented
+    /// rule, so rows whose keys were compared in the order `SET` writes the fields would leave in
+    /// another order than the schema's.
+    #[derive(Debug, Clone, Copy)]
+    enum DrawnKeyField {
+        /// A required signed integer.
+        Integer,
+        /// An optional signed integer, whose null orders first.
+        OptionalInteger,
+        /// A required string, compared byte by byte.
+        Text,
+        /// An optional vector of signed integers: a null first, then lists element by element,
+        /// a proper prefix first and a present empty list before every longer list.
+        OptionalList,
+    }
+
+    /// The value the property's oracle compares, in the order the reorderer documents: a null
+    /// before every value of its field, integers as numbers, text byte by byte and lists element by
+    /// element with a proper prefix first.
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+    enum OracleValue {
+        Null,
+        Integer(i64),
+        Text(String),
+        List(Vec<i64>),
+    }
+
+    impl DrawnKeyField {
+        const ALL: [Self; 4] = [
+            Self::Integer,
+            Self::OptionalInteger,
+            Self::Text,
+            Self::OptionalList,
+        ];
+
+        fn ty(self) -> ParseAsType {
+            match self {
+                Self::Integer | Self::OptionalInteger => ParseAsType::I64,
+                Self::Text => ParseAsType::String,
+                Self::OptionalList => ParseAsType::Vec {
+                    element: Box::new(ParseAsType::I64),
+                },
+            }
+        }
+
+        fn optional(self) -> bool {
+            matches!(self, Self::OptionalInteger | Self::OptionalList)
+        }
+
+        /// A value of this kind from a small domain, so rows tie on some fields and differ on
+        /// others: the runtime value a row carries, absent for a null, and the oracle's value.
+        fn draw(
+            self,
+            entropy: &mut nervix_arbitrary::Entropy<'_>,
+        ) -> (Option<RuntimeValue>, OracleValue) {
+            if self.optional() && entropy.flag() {
+                return (None, OracleValue::Null);
+            }
+            match self {
+                Self::Integer | Self::OptionalInteger => {
+                    let value = entropy.pick([-1_i64, 0, 1]);
+                    (Some(RuntimeValue::I64(value)), OracleValue::Integer(value))
+                }
+                Self::Text => {
+                    let value = entropy.pick(["", "a", "ab", "b"]).to_string();
+                    (
+                        Some(RuntimeValue::String(value.clone())),
+                        OracleValue::Text(value),
+                    )
+                }
+                Self::OptionalList => {
+                    let length = entropy.count(2);
+                    let mut runtime = Vec::with_capacity(length);
+                    let mut oracle = Vec::with_capacity(length);
+                    for _ in 0..length {
+                        let element = entropy.pick([-1_i64, 0, 1]);
+                        runtime.push(RuntimeValue::I64(element));
+                        oracle.push(element);
+                    }
+                    (Some(RuntimeValue::Vec(runtime)), OracleValue::List(oracle))
+                }
+            }
+        }
+    }
+
+    /// Rows leave a reorderer in the order of their keys compared field by field in the order the
+    /// key schema declares its fields, whatever order `SET` writes the fields in, and rows whose
+    /// keys are equal leave in the order they arrived. The key is computed by the production key
+    /// program and read by the production key reader.
+    #[test]
+    fn bolero_ordering_keys_compare_in_schema_order_whatever_order_set_writes() {
+        const KEY_FIELDS: [&str; 3] = ["k0", "k1", "k2"];
+        const INPUT_FIELDS: [&str; 3] = ["a0", "a1", "a2"];
+        bolero::check!()
+            .with_iterations(128)
+            .with_max_len(512)
+            .for_each(|input| {
+                let runtime = nervix_primitives::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .assured("property runtime opens");
+                let executor = single_worker_executor();
+                let mut entropy = nervix_arbitrary::Entropy::new(input);
+                let field_count = entropy.positive_count(nonzero_ext::nonzero!(3_usize));
+                let mut kinds = Vec::with_capacity(field_count);
+                for _ in 0..field_count {
+                    kinds.push(entropy.pick(DrawnKeyField::ALL));
+                }
+                // The order SET writes the fields in: a permutation of the schema's order.
+                let mut written: Vec<usize> = (0..field_count).collect();
+                for last in (1..field_count).rev() {
+                    let chosen = entropy.index(
+                        std::num::NonZeroUsize::new(last + 1)
+                            .assured("a remaining choice is never empty"),
+                    );
+                    written.swap(last, chosen);
+                }
+                let mut assignments = Vec::with_capacity(field_count);
+                for index in &written {
+                    assignments.push(format!(
+                        "{} = input.{}",
+                        KEY_FIELDS[*index], INPUT_FIELDS[*index]
+                    ));
+                }
+                let mut key_fields = Vec::with_capacity(field_count);
+                let mut input_fields = Vec::with_capacity(field_count);
+                for (index, kind) in kinds.iter().enumerate() {
+                    key_fields.push(OptionalTestField {
+                        name: KEY_FIELDS[index],
+                        ty: kind.ty(),
+                        optional: kind.optional(),
+                    });
+                    input_fields.push(OptionalTestField {
+                        name: INPUT_FIELDS[index],
+                        ty: kind.ty(),
+                        optional: kind.optional(),
+                    });
+                }
+                let order_by =
+                    test_key_plan(&format!("SET {}", assignments.join(", ")), &key_fields);
+                let input_schema = test_optional_schema(&input_fields);
+                let program = compile_reorderer_program(
+                    &named("ordered"),
+                    &order_by,
+                    &input_schema,
+                    None,
+                    nervix_vm::VmSettings::default(),
+                )
+                .assured(
+                    "a key whose every field SET assigns from an input field of its type compiles",
+                );
+                assert_eq!(program.key_count, field_count);
+
+                let row_count = entropy.positive_count(nonzero_ext::nonzero!(8_usize));
+                let mut records = Vec::with_capacity(row_count);
+                let mut expected_keys = Vec::with_capacity(row_count);
+                for _ in 0..row_count {
+                    let mut values = Vec::with_capacity(field_count);
+                    let mut oracle = Vec::with_capacity(field_count);
+                    for kind in &kinds {
+                        let (value, compared) = kind.draw(&mut entropy);
+                        values.push(value);
+                        oracle.push(compared);
+                    }
+                    records.push(values);
+                    expected_keys.push(oracle);
+                }
+                let batch = vm_input_from_schema_rows(
+                    &input_schema,
+                    &records,
+                    &program.program.input_schema,
+                )
+                .assured("the drawn rows have the input schema's types");
+                let output = runtime
+                    .block_on(execute_program_with_selection_in_context(
+                        &executor,
+                        &program.program,
+                        &batch,
+                        &VmExecutionContext {
+                            now: Timestamp::from_unix_nanos(1),
+                            injector: None,
+                        },
+                    ))
+                    .assured("copying input fields into a key cannot fail");
+                let mut keys = Vec::with_capacity(row_count);
+                for row in 0..row_count {
+                    let RowKey::Parts(parts) = row_key_with(
+                        &output.batch,
+                        program.key_column_offset,
+                        program.key_count,
+                        row,
+                        named_key_part,
+                    ) else {
+                        panic!("a key copied from input fields always computes");
+                    };
+                    keys.push(parts);
+                }
+
+                let mut released: Vec<usize> = (0..row_count).collect();
+                released.sort_by(|left, right| keys[*left].cmp(&keys[*right]));
+                let mut expected: Vec<usize> = (0..row_count).collect();
+                expected.sort_by(|left, right| expected_keys[*left].cmp(&expected_keys[*right]));
+                assert_eq!(
+                    released, expected,
+                    "rows leave in schema order, then arrival, whatever SET writes first: kinds \
+                     {kinds:?}, written {written:?}"
+                );
+            });
+    }
+
     #[nervix_primitives::test]
     async fn accepted_work_reorderer_key_program_keeps_values_while_waiting() {
         let input_schema = test_schema(&[
@@ -988,9 +1207,8 @@ mod tests {
         ]);
         let program = compile_reorderer_program(
             &named("order_notifications"),
-            &[named("incoming_notifications")],
-            &[expression("input.sequence")],
-            input_schema.arrow_schema(),
+            &test_inherited_key_plan("sequence", ParseAsType::U32),
+            &input_schema,
             None,
             offloaded_vm_settings(),
         )

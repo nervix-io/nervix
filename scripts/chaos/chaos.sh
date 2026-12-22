@@ -25,6 +25,7 @@ Usage:
   just chaos run cluster-restart --image IMAGE [--nodes 1|3] [--outage-seconds N] [--records N]
   just chaos run capability-roll|parameter-return|parameter-live|prerequisite-refusal --image IMAGE
       [--records N]
+  just chaos run credential-renewal --image IMAGE [--records N] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stateful --image IMAGE [--nodes 1|3] [--fault FAULT] [--outage-seconds N] [--inspect-state]
   just chaos run endpoints --image IMAGE [--nodes 1|3] [--fault FAULT] [--outage-seconds N]
   just chaos run binding-endpoints --image IMAGE --binding-image IMAGE [--nodes 1|3] [--fault FAULT]
@@ -64,6 +65,7 @@ Run `just chaos run correlator-comparison --help` for the symptoms an expected f
 Run `just chaos run mixed-instability --help` for seeded plans, quorum policies and coverage.
 Run `just chaos run graceful-stop --help` for the symptoms an expected failure can name.
 Run `just chaos run key-failures --help` for the symptoms an expected failure can name.
+Run `just chaos run credential-renewal --help` for the symptoms an expected failure can name.
 Run `just chaos suite --help` for the smoke and soak suites that CI runs.
 
 An image whose io.nervix.diagnostic.selection label declares a Deloxide selection runs every node as
@@ -133,6 +135,11 @@ parameter-live  Two ALTER CLUSTER SET changes applied live under load, each inst
 prerequisite-refusal  A follower restarted with a Raft heartbeat outside the compatibility bound,
                       refused at join with the prerequisite and both values while the other nodes
                       keep serving, then restored (three-node)
+credential-renewal  SIGHUP file reloads under load: unchanged files, interconnect credentials renewed
+                    in place from the run's authority, held until the signal and then presented to
+                    new handshakes, and a key that does not match its certificate, refused while the
+                    node keeps its files, then corrected; judged strictly: no restart, leadership or
+                    ownership change, negative acknowledgement or error event (three-node)
 stateful  Interleaved branches through a deduplicator, a window, materialized relay state, a
           checkpointed WASM processor and a stateful inferencer, held at an observed durability
           milestone, then one fault
@@ -186,11 +193,11 @@ alteration-handover  An alteration that replaces running nodes while bursts from
                      replaces: deduplicator (default), which holds thousands of branches;
                      error-arm, a junction and the reader of the relay its own error arm sends to
                      topologies: one-node (--nodes 1), three-node (--nodes 3, default)
-key-failures  A deduplicator whose key cannot be computed for every third record of a Kafka source
-              without acknowledgements, beside an acknowledged Kafka source whose records all have
-              a key, judged strictly with expected failures: every other record exactly once, no
-              failing record delivered, each reported once as a message error, and no other negative
-              acknowledgement or error event (three-node)
+key-failures  A deduplicator and a reorderer whose keys cannot be computed for every third record of
+              a Kafka source without acknowledgements, beside an acknowledged Kafka source whose
+              records all have a key, each output judged strictly with expected failures: every
+              other record exactly once, no failing record delivered, each reported once as a
+              message error, and no other negative acknowledgement or error event (three-node)
 correlator-comparison  Burst loads of orders from an acknowledged and an unacknowledged Kafka
                        source, waiting in a correlator, and of payments from an unacknowledged
                        one, some of whose comparisons cannot be computed, judged strictly: every
@@ -263,7 +270,7 @@ case "${command_name}" in
             stateful | repartition | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | observed-handoff | acknowledgements | inferencer-errors)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
-            capability-roll | parameter-return | parameter-live | prerequisite-refusal)
+            capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             *)

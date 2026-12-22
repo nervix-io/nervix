@@ -685,6 +685,21 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             ),
         ),
         (
+            "server_command_reorderer_state_table.nxsm",
+            reply(
+                35,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Completed {
+                        already_existed: false,
+                    });
+                    outcome.state = Some(Box::new(
+                        crate::state_inspection::tests::ordering_key_inspection(),
+                    ));
+                    outcome
+                })),
+            ),
+        ),
+        (
             "server_command_resource_labels_staged.nxsm",
             reply(
                 26,

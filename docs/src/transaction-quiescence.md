@@ -401,7 +401,13 @@ time it changes, releasing what it holds, until every node's part drained. A nod
 records an entity gate's ingestors wait for delivers them while a participant waits, and is asked for
 no reading. A node announces nothing of a paused domain
 before it applied the revision that paused the domain on the coordinator, and answering never
-installs runtime state. Participant exchanges use their remaining operation budget and the applicable
+installs runtime state. A domain pause for a change that replaces a reorderer's ordering key, an
+edit of its key schema's fields, names that reorderer in its drain: its branches release the rows
+they hold in the order of the key that admitted them during the drain, while the rest of the domain
+still carries them on, and the replaced execution ends holding none of them. An entity pause that
+replaces the key releases them as the reorderer's unit hands its branches over, before the
+replacement takes input. A pause that ends without the change leaves the reorderer holding its
+rows again. Participant exchanges use their remaining operation budget and the applicable
 transport deadline. Local retry cadence and recovery
 concurrency remain node capabilities.
 [Node Settings](node-settings.md#control-plane-and-session-capabilities) owns these values and

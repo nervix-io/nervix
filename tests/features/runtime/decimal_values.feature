@@ -113,7 +113,7 @@ Feature: Decimal values
         TO first_sizes INHERIT ALL FLUSH IMMEDIATE;
       CREATE REORDERER order_by_size FROM trades
         COLLECT FOR 2s MAX BATCH SIZE 1MiB
-        BY input.size
+        BY SCHEMA size_key INHERIT size
         MAX TIME 10m
         PARAMETRIZED BY by_price
         TO ordered_trades INHERIT ALL FLUSH IMMEDIATE;

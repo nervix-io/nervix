@@ -881,9 +881,14 @@ impl SessionServiceImpl {
                 // A standing question: the node announces its readings until the coordinator
                 // withdraws it, and never answers.
                 match self
-                    .answer_paused_domain_drain(&request.domain, request.revision, |status| {
-                        progress(DrainStatus::PausedDomain(status));
-                    })
+                    .answer_paused_domain_drain(
+                        &request.domain,
+                        request.revision,
+                        &request.ending_orderings,
+                        |status| {
+                            progress(DrainStatus::PausedDomain(status));
+                        },
+                    )
                     .await {}
             }
             DrainWatch::BackupCut(request) => self
