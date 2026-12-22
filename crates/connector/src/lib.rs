@@ -74,6 +74,7 @@ mod row_requests;
 mod service_url;
 mod session_retirement;
 mod tls;
+mod websocket_signaling;
 
 pub use backoff_hint::{BackoffHint, BackoffHintSource};
 pub use bounded_body::{BodyChunk, BoundedBody, ReadBody};
@@ -158,6 +159,9 @@ pub use session_retirement::{
 pub use tls::{
     HostTrustReading, ReplacementCaTls, RustlsClientConfigProvider, ServerCertificateTrust,
     TlsClientConfigError,
+};
+pub use websocket_signaling::{
+    WebsocketDataFrame, WebsocketSignalingDelivery, WebsocketSignalingHost,
 };
 
 mod retry_settings;
