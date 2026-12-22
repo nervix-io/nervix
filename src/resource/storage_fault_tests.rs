@@ -112,10 +112,14 @@ async fn absent_obstructed_and_malformed_manifests_reach_no_owner() {
     .assured("the fixture creates its resource directory");
     std::fs::write(&version_root, b"not a directory")
         .assured("the fixture obstructs the version directory");
-    store
+    let obstructed = store
         .read_manifest(&id)
         .await
         .expect_err("the version path is a file");
+    assert!(matches!(
+        obstructed.current_context(),
+        ResourceStoreError::ReadFile
+    ));
     std::fs::remove_file(&version_root).assured("the fixture clears its obstruction");
 
     std::fs::create_dir_all(&version_root).assured("the fixture creates its version directory");
@@ -225,10 +229,14 @@ async fn a_failed_write_while_a_copy_installs_reaches_the_owner_and_leaves_no_ve
     store
         .files
         .fail_next(NodeFile::ResourceContent, NodeFileOperation::Write);
-    store
+    let refused = store
         .install_replica_from_archive_path(manifest.resource.clone(), source.archive_path(&id))
         .await
         .expect_err("the failing disk refuses the extracted write");
+    assert!(matches!(
+        refused.current_context(),
+        ResourceStoreError::CreateResourceDir
+    ));
     let fault = only(&recorded);
     assert_eq!(fault.file, NodeFile::ResourceContent);
     assert_eq!(fault.operation, NodeFileOperation::Write);
