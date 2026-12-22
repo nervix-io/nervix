@@ -67,6 +67,7 @@ mod inferencer_state_snapshot;
 pub mod licensing;
 pub mod memory_pressure;
 pub mod metrics;
+pub mod node_files;
 pub(crate) mod registry;
 pub mod resource;
 pub(crate) mod resource_interconnect;
