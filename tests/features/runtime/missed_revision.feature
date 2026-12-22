@@ -100,25 +100,7 @@ Feature: A node plans each domain's change from the revision that domain runs
       SHOW CLUSTER STATUS;
       """
     Then the last cluster status owner for scheduled "deduplicator" "lag_dedup" is saved as placeholder "lagging_node"
-    # Every entity of both domains runs on one node, the lagging node: the second domain's swap
-    # fails there, and the first domain's records never travel between nodes. A routed delivery
-    # that meets a swap is still refused, which loses a MODE NO ACK record; Relay Capacity 02
-    # (https://app.clickup.com/t/86bd1z226) removes that refusal.
-    When these Plexus commands are executed on the leader node
-      """
-      RELOCATE INGESTOR lag_acked, INGESTOR lag_unacked, RELAY lag_events, RELAY lag_checked_events, RELAY lag_unique_events, JUNCTION lag_check, EMITTER lag_output ONTO NODE {{lagging_node}} IGNORE PREFERENCES;
-      SHOW CLUSTER STATUS;
-      """
-    Then the last cluster status owner for scheduled "ingestor" "lag_acked" is saved as placeholder "acked_owner"
-    And the last cluster status owner for scheduled "ingestor" "lag_unacked" is saved as placeholder "unacked_owner"
-    And the last cluster status owner for scheduled "junction" "lag_check" is saved as placeholder "junction_owner"
-    And the last cluster status owner for scheduled "relay" "lag_checked_events" is saved as placeholder "checked_relay_owner"
-    And the last cluster status owner for scheduled "emitter" "lag_output" is saved as placeholder "emitter_owner"
-    And placeholder "acked_owner" equals placeholder "lagging_node"
-    And placeholder "unacked_owner" equals placeholder "lagging_node"
-    And placeholder "junction_owner" equals placeholder "lagging_node"
-    And placeholder "checked_relay_owner" equals placeholder "lagging_node"
-    And placeholder "emitter_owner" equals placeholder "lagging_node"
+    # The second domain's swap fails on the node that runs the first domain's deduplicator.
     Given the active domain is "{{failing_domain}}"
     When these Plexus commands are executed on the leader node
       """

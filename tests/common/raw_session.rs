@@ -188,6 +188,8 @@ pub(crate) struct TestSession {
     frames_outside_lifetime: Vec<String>,
     /// Every row any subscription of the session delivered, as a client displays it.
     delivered_payloads: Vec<String>,
+    /// The rows the server told the session each subscription lost.
+    lost_rows: BTreeMap<SubscriptionName, u64>,
     pending_subscriptions: VecDeque<TestSubscriptionEvent>,
     pending_subscription_ends: VecDeque<SubscriptionEnded>,
     pending_server_errors: VecDeque<TestServerEvent>,
@@ -327,6 +329,7 @@ pub(crate) async fn open_session_on_channel(
         closed_subscriptions: HashSet::new(),
         frames_outside_lifetime: Vec::new(),
         delivered_payloads: Vec::new(),
+        lost_rows: BTreeMap::new(),
         pending_subscriptions: VecDeque::new(),
         pending_subscription_ends: VecDeque::new(),
         pending_server_errors: VecDeque::new(),
@@ -1124,6 +1127,13 @@ impl TestSession {
                 if !self.subscriptions.contains_key(&lost.subscription) {
                     self.record_outside_lifetime("a loss report", &lost.subscription);
                 }
+                let told = self
+                    .lost_rows
+                    .entry(lost.subscription.name.clone())
+                    .or_default();
+                *told = told
+                    .checked_add(lost.dropped_rows.get())
+                    .assured("a scenario loses far fewer than 2^64 rows");
             }
             ServerEvent::DomainClockObserved(observed) => {
                 self.file_clock_frame(TestClockFrame::Observed(observed));
@@ -1271,6 +1281,14 @@ impl TestSession {
     /// Every row any subscription of the session delivered so far.
     pub(crate) fn delivered_payloads(&self) -> &[String] {
         &self.delivered_payloads
+    }
+
+    /// How many rows the server told the session that subscriptions named `subscription` lost.
+    pub(crate) fn lost_rows(&self, subscription: &SubscriptionName) -> u64 {
+        match self.lost_rows.get(subscription) {
+            Some(lost) => *lost,
+            None => 0,
+        }
     }
 
     /// Waits for the terminal reply of `request_id`.

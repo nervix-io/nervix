@@ -3621,6 +3621,16 @@ impl Cluster {
         publish_kafka_payloads(&self.dependencies, topic, payloads).await
     }
 
+    /// A producer for a step that publishes for as long as its scenario runs. The broker keeps
+    /// each of its records once and in the order the step sent them, also when a send is retried.
+    pub(crate) fn ordered_kafka_producer(&self) -> io::Result<FutureProducer> {
+        kafka_client_config(&self.dependencies)?
+            .set("enable.idempotence", "true")
+            .set("linger.ms", "0")
+            .create()
+            .map_err(io::Error::other)
+    }
+
     pub(crate) async fn publish_kafka_partition(
         &self,
         topic: &str,
