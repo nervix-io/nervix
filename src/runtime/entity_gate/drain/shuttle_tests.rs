@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use nervix_interconnect::EntityGatePurpose;
+use nervix_interconnect::{EntityDrainStep, EntityGatePurpose};
 use nervix_model_harness::shuttle::{check_pct, check_random};
 use nervix_models::{
     ClusterNodeName, CoordinationIdentity, DomainName, ModelKind, ModelName, NodeRef,
@@ -103,8 +103,10 @@ fn a_drain_releases_a_row_its_branch_takes_in_late(purpose: EntityGatePurpose, d
         runtime.force_flush_domain(&domain);
         let held = runtime
             .entity_drain(&EntityDrainRequest {
-                coordination,
+                coordination: coordination.clone(),
+                gate: coordination,
                 domain: domain.clone(),
+                step: EntityDrainStep::Settle,
             })
             .assured("the request names the held gate");
 

@@ -9,7 +9,7 @@
 use std::{pin::pin, time::Duration};
 
 use futures_util::poll;
-use nervix_interconnect::EntityGatePurpose;
+use nervix_interconnect::{EntityDrainStep, EntityGatePurpose};
 use nervix_models::{CoordinationIdentity, ModelKind, ModelName, NodeRef};
 use nervix_primitives::{sync::Arc, time::Instant};
 
@@ -92,8 +92,10 @@ async fn a_late_row_is_flushed(
         .assured("a hold without relays engages at once");
     let held = runtime
         .entity_drain(&EntityDrainRequest {
-            coordination,
+            coordination: coordination.clone(),
+            gate: coordination,
             domain,
+            step: EntityDrainStep::Settle,
         })
         .assured("the request names the hold engaged above");
     let mut drain = pin!(runtime.drain_held_entity_gate(held, |_, _, _| Ok(()), |_| {}));
