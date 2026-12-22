@@ -151,12 +151,18 @@ fn storage_fault_code(error: &io::Error) -> Option<i32> {
 
 type FaultHandler = dyn Fn(NodeFileFault) + Send + Sync;
 
+/// The storage faults a testing build can inject. A product build has nothing to inject, so its
+/// handle holds an empty type and every check of it compiles away.
+#[cfg(feature = "testing")]
+use injection::InjectedFaults as Injection;
+#[cfg(not(feature = "testing"))]
+use no_injection::Injection;
+
 /// The node's handle on its own files. Cloned into every store that owns some of them.
 #[derive(Clone)]
 pub struct NodeFiles {
     owner: Option<StdArc<FaultHandler>>,
-    #[cfg(feature = "testing")]
-    injected: StdArc<injection::InjectedFaults>,
+    injected: StdArc<Injection>,
 }
 
 impl fmt::Debug for NodeFiles {
@@ -173,7 +179,6 @@ impl NodeFiles {
     pub fn unowned() -> Self {
         Self {
             owner: None,
-            #[cfg(feature = "testing")]
             injected: StdArc::default(),
         }
     }
@@ -183,7 +188,6 @@ impl NodeFiles {
     pub fn owned_by(owner: impl Fn(NodeFileFault) + Send + Sync + 'static) -> Self {
         Self {
             owner: Some(StdArc::new(owner)),
-            #[cfg(feature = "testing")]
             injected: StdArc::default(),
         }
     }
@@ -203,7 +207,6 @@ impl NodeFiles {
         operation: NodeFileOperation,
         call: impl FnOnce() -> io::Result<T>,
     ) -> io::Result<T> {
-        #[cfg(feature = "testing")]
         if let Some(error) = self.injected.take(file, operation) {
             return Err(self.observe(file, operation, error));
         }
@@ -304,6 +307,28 @@ impl<W: Write> Write for NodeFileWriter<W> {
         let inner = &mut self.inner;
         self.files
             .attempt(self.file, NodeFileOperation::Write, || inner.flush())
+    }
+}
+
+#[cfg(not(feature = "testing"))]
+mod no_injection {
+    use std::io;
+
+    use super::{NodeFile, NodeFileOperation};
+
+    /// A product build injects no storage faults.
+    #[derive(Default)]
+    pub(super) struct Injection;
+
+    impl Injection {
+        #[inline(always)]
+        pub(super) fn take(
+            &self,
+            _file: NodeFile,
+            _operation: NodeFileOperation,
+        ) -> Option<io::Error> {
+            None
+        }
     }
 }
 
