@@ -48,15 +48,9 @@ fn endpoint(endpoint_type: EndpointType) -> RoutedEndpoint {
     RoutedEndpoint { kind }
 }
 
-/// The request or frame of a `client` that `route` lets through its one seat.
-fn borrowed(
-    route: &EndpointIntakeRoute<usize>,
-    client: EndpointType,
-) -> Option<EndpointHandoff<usize>> {
-    match route.seats()[0].borrow_for_handoff(client) {
-        SeatAdmission::Through(handoff) => Some(handoff),
-        SeatAdmission::Reseated | SeatAdmission::Ended => None,
-    }
+/// The request or frame that `route` lets through its one seat.
+fn borrowed(route: &EndpointIntakeRoute<usize>) -> Option<EndpointHandoff<usize>> {
+    route.borrow_for_handoff().pop()
 }
 
 /// The intakes the clients of `route` go through now.
@@ -143,7 +137,7 @@ fn unbind_fences_retained_requests_and_preserves_a_concurrent_replacement() {
     let observing = thread::spawn(move || {
         // A frame admitted before unbind may finish with the intake it borrowed. Its lease keeps
         // that allocation alive; later admission always reads the seat again.
-        let admitted = borrowed(&retained, EndpointType::Websockets);
+        let admitted = borrowed(&retained);
         thread::yield_now();
         if let Some(handoff) = admitted {
             assert_eq!(handoff.lease.intake(), &1);
@@ -185,8 +179,8 @@ fn graceful_unbind_waits_for_the_handoff_of_its_own_intake() {
         let (admitted, is_admitted) = oneshot::channel();
         let (finish, can_finish) = oneshot::channel();
         let request = spawn(async move {
-            let handoff = borrowed(&retained, EndpointType::Http)
-                .assured("the source admits this request before it closes");
+            let handoff =
+                borrowed(&retained).assured("the source admits this request before it closes");
             admitted
                 .send(())
                 .assured("the stop observes this admission");
@@ -212,12 +206,12 @@ fn graceful_unbind_waits_for_the_handoff_of_its_own_intake() {
             .resolve("edge.example.com", "/events")
             .into_route()
             .assured("the replacement takes the route");
-        let _replacement_handoff = borrowed(&current, EndpointType::Http)
-            .assured("the replacement admits its own request");
+        let _replacement_handoff =
+            borrowed(&current).assured("the replacement admits its own request");
         finish.send(()).assured("the retiring request can finish");
         drained.await;
         let retained = request.await.assured(JOINS);
-        assert!(borrowed(&retained, EndpointType::Http).is_none());
+        assert!(borrowed(&retained).is_none());
     });
 }
 
@@ -245,7 +239,7 @@ fn domain_teardown_ends_intake_even_when_a_request_retains_the_table() {
     let retained = routes.resolve("edge.example.com", "/events");
     ending.join().assured(JOINS);
     if let EndpointResolution::Routed(retained) = retained {
-        assert!(borrowed(&retained, EndpointType::Http).is_none());
+        assert!(borrowed(&retained).is_none());
     }
     assert!(matches!(
         routes.resolve("edge.example.com", "/events"),
@@ -349,7 +343,7 @@ fn a_client_racing_a_hand_over_reaches_the_source_or_its_stand_in(client: Endpoi
         let handing = thread::spawn(move || {
             handing_routes.hand_over(&handing_source, 2, &keys);
         });
-        let handoff = borrowed(&retained, client)
+        let handoff = borrowed(&retained)
             .assured("whoever holds the source's route reaches the source or its stand-in");
         let admitted_by = *handoff.lease.intake();
         handing.join().assured(JOINS);
@@ -408,7 +402,7 @@ fn a_connection_follows_its_ingestor_through_a_racing_rebuild() {
     });
     let mut reached = 1;
     for _ in 0..3 {
-        let handoff = borrowed(&opened, EndpointType::Websockets)
+        let handoff = borrowed(&opened)
             .assured("a frame of an open connection reaches its ingestor throughout the rebuild");
         let intake = *handoff.lease.intake();
         assert!(
@@ -485,4 +479,77 @@ fn a_reseated_connection_reaches_its_ingestor_when_it_opens_again() {
 #[test]
 fn shuttle_endpoint_a_reseated_connection_reaches_its_ingestor_when_it_opens_again() {
     check_interleavings(a_reseated_connection_reaches_its_ingestor_when_it_opens_again);
+}
+
+/// How a statement ends the only answers of the connection below.
+#[derive(Clone, Copy)]
+enum AnswersEnd {
+    /// It drops the ingestor that answers.
+    Dropped,
+    /// It alters that ingestor to reply to no frame.
+    Altered,
+}
+
+/// Invariant: a frame reaches every ingestor of its connection or none while a statement ends the
+/// connection's only answers, and none gets in once one was refused. A client that sends a refused
+/// frame again on another connection therefore repeats nothing and keeps its order.
+fn a_frame_reaches_every_ingestor_or_none_while_its_answers_end(end: AnswersEnd) {
+    let routes = Arc::new(EndpointIntakeRoutes::default());
+    let keys = [key("/events")];
+    routes.replace_domain(
+        &domain(),
+        vec![(keys[0].clone(), endpoint(EndpointType::Websockets))],
+    );
+    let quiet = DomainNodeRef::node_in(
+        domain(),
+        ModelKind::Ingestor,
+        IngestorName::parse("quiet").assured("the check uses a valid ingestor name"),
+    );
+    routes.bind(quiet, 1, EndpointReplies::Unanswered, &keys);
+    let answering = routes.bind(identity(), 2, EndpointReplies::Acknowledged, &keys);
+    let opened = routes
+        .resolve("edge.example.com", "/events")
+        .into_route()
+        .assured("the connection opened on the initial route");
+    let ending_routes = routes.clone();
+    let ending = thread::spawn(move || match end {
+        AnswersEnd::Dropped => ending_routes.unbind(&answering, &keys),
+        AnswersEnd::Altered => {
+            // The stand-in has the same number: it takes frames in the source's name.
+            ending_routes.hand_over(&answering, 2, &keys);
+            ending_routes.bind(identity(), 3, EndpointReplies::Unanswered, &keys);
+        }
+    });
+    let mut refused = false;
+    for _ in 0..3 {
+        let mut reached = Vec::new();
+        for handoff in opened.borrow_for_handoff() {
+            reached.push(*handoff.lease.intake());
+        }
+        if reached.is_empty() {
+            refused = true;
+        } else {
+            assert_eq!(
+                reached,
+                vec![1, 2],
+                "a frame that gets in reaches every ingestor of its connection"
+            );
+            assert!(!refused, "no frame gets in after a refused one");
+        }
+        thread::yield_now();
+    }
+    ending.join().assured(JOINS);
+    assert!(
+        opened.borrow_for_handoff().is_empty(),
+        "no ingestor answers the connection any more"
+    );
+}
+
+#[test]
+fn shuttle_endpoint_a_frame_reaches_every_ingestor_or_none_while_its_answers_end() {
+    for end in [AnswersEnd::Dropped, AnswersEnd::Altered] {
+        check_interleavings(move || {
+            a_frame_reaches_every_ingestor_or_none_while_its_answers_end(end);
+        });
+    }
 }

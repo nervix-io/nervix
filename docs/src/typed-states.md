@@ -1256,14 +1256,15 @@ four states: taken by an intake lifetime, which is a source of the ingestor or t
 source leaves; reseated, when the ingestor goes on at another seat of the same route; departed, when
 it goes on at other routes; or vacated, when it ended there. A connection that finds its seat
 reseated closes so that its client opens one that reaches the ingestor, and the frame is refused for
-the whole route. One that finds it departed or vacated is refused by that ingestor alone. A retained
-request or WebSocket therefore cannot take a vacated seat for a replacement ingestor with the same
-node identity. A stand-in's intake holds the quiesce and never the graph, so what reaches it follows
-the quiesce. A reseated or departed seat keeps its stand-in for a request already on its way there.
-A lease loaded before an ending may complete; later admission finds what the seat holds then. Domain
-teardown ends the domain's seats, and a replacement of its definitions keeps those a stand-in has,
-preserving other domains. Unbind names the exact lifetime so a preceding ingestor's close cannot end
-its replacement.
+the whole route. A departed or vacated seat takes no part in a frame, which the route's other
+ingestors decide; without one that replies, a connection opened with replies loses its frame for the
+whole route too. A retained request or WebSocket therefore cannot take a vacated seat for a
+replacement ingestor with the same node identity. A stand-in's intake holds the quiesce and never
+the graph, so what reaches it follows the quiesce. A reseated or departed seat keeps its stand-in
+for a request already on its way there. A lease loaded before an ending may complete; later
+admission finds what the seat holds then. Domain teardown ends the domain's seats, and a replacement
+of its definitions keeps those a stand-in has, preserving other domains. Unbind names the exact
+lifetime so a preceding ingestor's close cannot end its replacement.
 
 Endpoint request policy is either unacknowledged or a typed acknowledged plan carrying positive
 capacity, physical timeout and retry delay. The decision boundary validates once that these

@@ -523,6 +523,109 @@ Feature: A WebSocket endpoint keeps its connections while a statement replaces i
       | 1     | node-1 | the signaling protocol | /events | {"ready":2} | BEGIN; DROP INGESTOR source; DROP ENDPOINT ingress; DROP ENDPOINT moved; DROP SIGNALING PROTOCOL greeting; CREATE SIGNALING PROTOCOL greeting FORMAT JSON ON CONNECT ACCEPT DATA SEND JAQ '{"ready":2}' WAIT JAQ '.ready == true' TIMEOUT 2m; CREATE WEBSOCKETS ENDPOINT ingress ON edge PATH '/events' WITH SIGNALING PROTOCOL greeting; CREATE WEBSOCKETS ENDPOINT INGESTOR source FROM ingress MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE; COMMIT; |
       | 3     | node-3 | the signaling protocol | /events | {"ready":2} | BEGIN; DROP INGESTOR source; DROP ENDPOINT ingress; DROP ENDPOINT moved; DROP SIGNALING PROTOCOL greeting; CREATE SIGNALING PROTOCOL greeting FORMAT JSON ON CONNECT ACCEPT DATA SEND JAQ '{"ready":2}' WAIT JAQ '.ready == true' TIMEOUT 2m; CREATE WEBSOCKETS ENDPOINT ingress ON edge PATH '/events' WITH SIGNALING PROTOCOL greeting; CREATE WEBSOCKETS ENDPOINT INGESTOR source FROM ingress MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE; COMMIT; |
 
+  # Several ingestors can read one endpoint, and each takes every frame a connection sends. Once a
+  # statement dropped one of them, the others decide what the client is told: no frame fails because an
+  # ingestor is gone. When the last ingestor that answers is dropped, the connection closes at its next
+  # frame, which no ingestor takes. Its client would otherwise wait for an answer that never comes.
+  @websocket_endpoint_ingestors_dropped
+  Scenario Outline: A WebSocket client goes on with the ingestors a drop leaves while one still answers on <nodes> nodes, first <first>
+    Given entity gate deadline is configured as "30s"
+    And a <nodes> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY copies SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge ws-rebuild-{{test_id}}.example.com;
+      CREATE SIGNALING PROTOCOL greeting FORMAT JSON
+        ON CONNECT ACCEPT DATA SEND JAQ '{"ready":true}' WAIT JAQ '.ready == true' TIMEOUT 2m;
+      CREATE WEBSOCKETS ENDPOINT ingress ON edge PATH '/events' WITH SIGNALING PROTOCOL greeting;
+      CREATE WEBSOCKETS ENDPOINT INGESTOR quiet_source FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE WEBSOCKETS ENDPOINT INGESTOR answering_source FROM ingress MODE ACK MAX 8 ACK TIMEOUT 2m
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME DECODE USING event_codec
+        TO copies INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE WEBSOCKETS ENDPOINT INGESTOR other_source FROM ingress MODE ACK MAX 8 ACK TIMEOUT 2m
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME DECODE USING event_codec
+        TO copies INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      START;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SUBSCRIPTION observed TO events;
+      """
+    And endpoint websocket "early" is opened on node "<intake>" host "ws-rebuild-{{test_id}}.example.com" path "/events"
+    Then endpoint websocket "early" receives a JSON frame
+      """
+      {"ready":true}
+      """
+    When a payload is sent on endpoint websocket "early"
+      """
+      {"ready":true}
+      """
+    And a payload is sent on endpoint websocket "early"
+      """
+      {"tenant":"eta","seq":1}
+      """
+    Then endpoint websocket "early" acknowledges with "completed" cause "none"
+    When these Plexus commands are executed on the leader node
+      """
+      <first_statement>
+      """
+    And a payload is sent on endpoint websocket "early"
+      """
+      {"tenant":"acme","seq":1}
+      """
+    Then endpoint websocket "early" acknowledges with "completed" cause "none"
+    When these Plexus commands are executed on the leader node
+      """
+      <second_statement>
+      """
+    And a payload is sent on endpoint websocket "early"
+      """
+      {"tenant":"eta","seq":2}
+      """
+    Then endpoint websocket "early" closes with retry code 1013
+    When endpoint websocket "again" is opened on node "<intake>" host "ws-rebuild-{{test_id}}.example.com" path "/events"
+    Then endpoint websocket "again" receives a JSON frame
+      """
+      {"ready":true}
+      """
+    When a payload is sent on endpoint websocket "again"
+      """
+      {"ready":true}
+      """
+    And a payload is sent on endpoint websocket "again"
+      """
+      {"tenant":"eta","seq":2}
+      """
+    And a payload is sent on endpoint websocket "again"
+      """
+      {"tenant":"acme","seq":2}
+      """
+    Then within "60s" the relay subscription receives the "seq" values of each "tenant" exactly once in order
+      """
+      eta: 1 2
+      acme: 1 2
+      """
+    And the relay subscription does not receive a payload within "2s"
+
+    Examples:
+      | nodes | intake | first                  | first_statement                                                                                | second_statement                                                                                   |
+      | 1     | node-1 | while the domain runs  | DROP INGESTOR other_source;                                                                    | BEGIN; DROP INGESTOR answering_source; ALTER PARAMETRIZER by_tenant SET MAX BRANCHES 2048; COMMIT; |
+      | 3     | node-3 | while the domain runs  | DROP INGESTOR other_source;                                                                    | BEGIN; DROP INGESTOR answering_source; ALTER PARAMETRIZER by_tenant SET MAX BRANCHES 2048; COMMIT; |
+      | 1     | node-1 | while the domain waits | BEGIN; DROP INGESTOR other_source; ALTER PARAMETRIZER by_tenant SET MAX BRANCHES 2048; COMMIT; | DROP INGESTOR answering_source;                                                                    |
+      | 3     | node-3 | while the domain waits | BEGIN; DROP INGESTOR other_source; ALTER PARAMETRIZER by_tenant SET MAX BRANCHES 2048; COMMIT; | DROP INGESTOR answering_source;                                                                    |
+
   # A transaction can drop an endpoint's ingestor and pause the domain for another change. No copy of
   # the ingestor starts after such a pause, so the endpoint must take nothing in its name: a client
   # told that its data was taken would lose it.

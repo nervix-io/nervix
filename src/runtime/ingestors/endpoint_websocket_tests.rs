@@ -137,6 +137,20 @@ impl WebsocketDomain {
         }
     }
 
+    /// Sends the frame of `connection` that carries `user_id`, and checks that its client is told it
+    /// was taken and that each of the endpoint's `ingestors` ingestors delivers it once. The relay's
+    /// subscriber holds one batch at a time, and an ingestor that answers does so only once the
+    /// relay handed on the frame's rows, so they are read meanwhile.
+    async fn deliver(&mut self, connection: &Connection, user_id: i64, ingestors: usize) {
+        let (told, rows) = futures_util::future::join(
+            connection.send(user_id),
+            next_user_ids(&mut self.delivered, ingestors, "the frame's rows"),
+        )
+        .await;
+        assert!(told.is_accepted(), "the frame's client is told {told:?}");
+        assert_eq!(rows, vec![user_id; ingestors]);
+    }
+
     /// Pauses the domain as a statement does before it changes anything.
     fn pause(&self) {
         pause_fixture_domain(&self.runtime, &self.domain);
@@ -392,7 +406,7 @@ async fn a_frame_reaches_each_ingestor_of_its_endpoint_or_none() {
     let steady = named::<IngestorName>("steady_ingestor");
     let mut websocket = WebsocketDomain::running(&[buffering(&changing), buffering(&steady)]).await;
     let connection = websocket.upgrade();
-    assert!(connection.send(1).await.is_accepted());
+    websocket.deliver(&connection, 1, 2).await;
 
     websocket.pause();
     websocket
@@ -403,20 +417,8 @@ async fn a_frame_reaches_each_ingestor_of_its_endpoint_or_none() {
     assert!(!connection.send(2).await.is_accepted());
 
     let reopened = websocket.upgrade();
-    assert_eq!(
-        next_user_ids(&mut websocket.delivered, 2, "the first frame's rows").await,
-        vec![1, 1]
-    );
     for user_id in [2, 3] {
-        // The relay's subscriber holds one batch at a time, and an ingestor that answers does so
-        // only once the relay handed on the frame's rows, so they are read meanwhile.
-        let (taken, rows) = futures_util::future::join(
-            reopened.send(user_id),
-            next_user_ids(&mut websocket.delivered, 2, "the frame's rows"),
-        )
-        .await;
-        assert!(taken.is_accepted());
-        assert_eq!(rows, vec![user_id, user_id]);
+        websocket.deliver(&reopened, user_id, 2).await;
     }
     websocket.runtime.shutdown().await;
 }
@@ -441,5 +443,35 @@ async fn a_connection_goes_on_with_the_ingestors_a_drop_leaves() {
     let mut users = next_user_ids(&mut websocket.delivered, 4, "the frames").await;
     users.sort_unstable();
     assert_eq!(users, vec![1, 1, 2, 3]);
+    websocket.runtime.shutdown().await;
+}
+
+/// Each ingestor that answers has a part in what a connection's client is told, until it ends: once
+/// a statement dropped one, a frame that the others deliver completes. After the last one was
+/// dropped, the connection's next frame is refused before any ingestor takes it. Its client would
+/// wait for an answer that never comes, and sends the frame again on a connection that opens without
+/// one.
+#[nervix_primitives::test]
+async fn a_connection_ends_with_the_last_ingestor_that_answers_it() {
+    let quiet = event_ingestor();
+    let steady = named::<IngestorName>("steady_ingestor");
+    let dropped = named::<IngestorName>("dropped_ingestor");
+    let mut websocket =
+        WebsocketDomain::running(&[buffering(&quiet), answering(&steady), answering(&dropped)])
+            .await;
+    let connection = websocket.upgrade();
+    websocket.deliver(&connection, 1, 3).await;
+
+    websocket
+        .declare(&[buffering(&quiet), answering(&steady)])
+        .await;
+    websocket.deliver(&connection, 2, 2).await;
+
+    websocket.declare(&[buffering(&quiet)]).await;
+    assert!(!connection.send(3).await.is_accepted());
+    let reopened = websocket.upgrade();
+    for user_id in [3, 4] {
+        websocket.deliver(&reopened, user_id, 1).await;
+    }
     websocket.runtime.shutdown().await;
 }

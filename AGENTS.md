@@ -193,15 +193,16 @@ ownership. State the target contract and name any contradiction and the layer it
   goes on with the next copy. A copy that ends inside its ingestor's quiesce leaves a stand-in in
   the seat that admits only into that quiesce, which outlives the copy: a request or frame reaching
   the stand-in, or still holding the ended intake, follows the ingestor's `ON QUIESCE` mode, and
-  what the mode keeps reaches the next copy only through the quiesce, oldest first. A connection
-  goes on only while what it opened under stays unchanged: the address, the signaling protocol and
-  whether its frames are answered. After any other change the ingestor has another seat, published
-  before the connection closes with 1013 at its next frame. An ingestor that ends outside a quiesce,
-  or whose quiesce a stop or a drop discards, ends its seats before they are withdrawn, so retained
-  routes reject further intake and never reach a replacement ingestor; a request admitted before
-  that ending may finish through the intake it borrowed. A frame no ingestor takes closes its
-  connection, during signaling too. A pause holds new intake through the quiesce alone, never
-  through the domain's clock.
+  what the mode keeps reaches the next copy only through the quiesce, oldest first. An ingestor that
+  ends outside a quiesce, or whose quiesce a stop or a drop discards, ends its seats before they are
+  withdrawn, so retained routes reject further intake and never reach a replacement ingestor; a
+  request admitted before that ending may finish through the intake it borrowed. An ended seat has
+  no part in an answer, which the route's other ingestors decide. A connection goes on only while
+  what it opened under stays unchanged: the address, the signaling protocol and whether its frames
+  are answered. When one of these changes, the connection closes with 1013 at its next frame, which
+  no ingestor takes. An ingestor that goes on has another seat by then, so a client that connects
+  again at once finds it there. A frame no ingestor takes closes its connection, during signaling
+  too. A pause holds new intake through the quiesce alone, never through the domain's clock.
 - Every server-side runtime entity that binds a configured listening port runs on every live node,
   with a listener independent of leadership and placement that stays present across every cluster
   event: leader changes, node joins, node restarts and recovery.

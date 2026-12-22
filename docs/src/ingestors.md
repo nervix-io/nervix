@@ -4500,16 +4500,21 @@ The same holds for a request whose route was resolved while the stopped ingestor
 one still uploading its body when the ingestor stopped. An ingestor whose input the statement
 replaces ends its quiesce instead, which refuses with 503 what it would have kept.
 
+Several ingestors can read one endpoint. When a statement drops one of them, or makes it read another
+endpoint, a connection goes on with the others, and in `MODE ACK` its client is told only what those
+made of a payload.
+
 A connection goes on only while what it opened under stays the same. It closes with 1013 at its next
 payload when:
 
-- the domain stopped, or the ingestor was dropped and no other ingestor of the endpoint takes the
-  payload;
-- the endpoint has another address or another signaling protocol;
-- the ingestor reads another endpoint, or changed between `MODE ACK` and `MODE NO ACK`.
+- no ingestor that read it is left, as after a `STOP` of the domain or the drop of its only one;
+- the last ingestor that answered it in `MODE ACK` is gone, so its client would wait in vain;
+- one of its ingestors changed between `MODE ACK` and `MODE NO ACK`;
+- the endpoint has another address or another signaling protocol.
 
-The client's new connection then finds the ingestor as it is now. An ingestor that is created later
-for the same endpoint reads only the connections opened after it started.
+No ingestor takes the payload that closes a connection for one of these reasons, so its client can
+send it again on a new connection, which finds the endpoint as it is now. An ingestor that is created
+later for the same endpoint reads only the connections opened after it started.
 
 ### `WEBSOCKETS CONNECTION`
 

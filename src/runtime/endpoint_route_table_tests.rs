@@ -126,6 +126,15 @@ fn found(seat: &EndpointSeat<usize>, client: EndpointType) -> Found {
     looked
 }
 
+/// The intakes one request or frame that holds `route` goes through together, in the route's order.
+fn borrowed(route: &EndpointIntakeRoute<usize>) -> Vec<usize> {
+    let mut intakes = Vec::new();
+    for handoff in route.borrow_for_handoff() {
+        intakes.push(*handoff.lease.intake());
+    }
+    intakes
+}
+
 /// The intakes a client of `route` goes through, in the route's order.
 fn intakes(route: &EndpointIntakeRoute<usize>) -> Vec<usize> {
     let mut intakes = Vec::new();
@@ -848,6 +857,33 @@ impl Reference {
                 );
             }
         }
+        assert_eq!(borrowed(&retained.route), self.borrowed(retained));
+    }
+
+    /// The intakes one request or frame that holds `retained` goes through together: those its
+    /// ingestors still have there, or none for a connection that lost what it opened with, which is
+    /// an ingestor that goes on elsewhere or the last answer to its frames.
+    fn borrowed(&self, retained: &Retained) -> Vec<usize> {
+        let client = retained.route.endpoint_type();
+        let mut intakes = Vec::new();
+        let mut answered_when_opened = false;
+        let mut answered = false;
+        for opened in &retained.seats {
+            let answers = opened.replies == EndpointReplies::Acknowledged;
+            answered_when_opened |= answers;
+            match self.seats[opened.index].found(client) {
+                Found::Intake(id) => {
+                    answered |= answers;
+                    intakes.push(id);
+                }
+                Found::Reseated => return Vec::new(),
+                Found::Ended => {}
+            }
+        }
+        if client == EndpointType::Websockets && answered_when_opened != answered {
+            return Vec::new();
+        }
+        intakes
     }
 
     /// A stand-in shares a route with no other seat of its ingestor, so no request is both kept for
@@ -1272,6 +1308,50 @@ fn a_connection_goes_on_only_behind_the_signaling_protocol_it_opened_with() {
     assert_eq!(intakes(&reopened), vec![2]);
     routes.bind(identity(&owner), 3, EndpointReplies::Acknowledged, &keys);
     assert_eq!(intakes(&reopened), vec![3]);
+}
+
+/// An ingestor that ended takes no part in what a client is told, and the ones left decide it. A
+/// connection goes on with them while one still answers its frames, and has to open again once the
+/// last one that did has ended. A request needs no more than the ingestors left.
+#[test]
+fn a_connection_goes_on_without_an_ended_ingestor_while_another_answers_its_frames() {
+    for client in [EndpointType::Http, EndpointType::Websockets] {
+        let routes = EndpointIntakeRoutes::default();
+        let keys = [key(0, 0)];
+        for owner in [domain(0), domain(1), domain(2)] {
+            publish(&routes, &owner, &keys, &endpoint(client));
+        }
+        let _quiet = routes.bind(identity(&domain(0)), 1, EndpointReplies::Unanswered, &keys);
+        let answering = routes.bind(
+            identity(&domain(1)),
+            2,
+            EndpointReplies::Acknowledged,
+            &keys,
+        );
+        let other = routes.bind(
+            identity(&domain(2)),
+            3,
+            EndpointReplies::Acknowledged,
+            &keys,
+        );
+        let opened = resolved(&routes, &keys[0]);
+        assert_eq!(borrowed(&opened), vec![1, 2, 3]);
+
+        routes.unbind(&other, &keys);
+        assert_eq!(borrowed(&opened), vec![1, 2], "one ingestor still answers");
+
+        routes.unbind(&answering, &keys);
+        let left = match client {
+            EndpointType::Http => vec![1],
+            EndpointType::Websockets => Vec::new(),
+        };
+        assert_eq!(borrowed(&opened), left, "no ingestor answers any more");
+        assert_eq!(
+            borrowed(&resolved(&routes, &keys[0])),
+            vec![1],
+            "a client that connects again reaches the ingestor that is left"
+        );
+    }
 }
 
 /// An enforced stop interrupts a source before the source gives its seats up. Nothing goes through a

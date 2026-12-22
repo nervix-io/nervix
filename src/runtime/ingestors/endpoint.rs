@@ -916,10 +916,7 @@ pub(super) mod tests {
         assert!(bound_intake(&route).is_none());
         assert_eq!(
             route.refusal(),
-            Some(EndpointDispatchOutcome::NoAck(EndpointAdmission {
-                rejected: 1,
-                ..EndpointAdmission::default()
-            })),
+            Some(EndpointDispatchOutcome::NoAck(EndpointAdmission::default())),
             "a retained route refuses a request its only intake can no longer take"
         );
         let outcome = route

@@ -19,8 +19,8 @@ use meticulous::OptionExt as _;
 use nervix_connector::{IngestMetadataRow, NoIngestHeaders, NoIngestMetadata};
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_models::{
-    DomainName, DomainNodeRef, EndpointPauseResponse, EndpointType, HttpIngestorEntity,
-    IngestQuiesceMode, IngestorEntityKind, IngestorName, ModelKind, Timestamp, Unit,
+    DomainName, DomainNodeRef, EndpointPauseResponse, HttpIngestorEntity, IngestQuiesceMode,
+    IngestorEntityKind, IngestorName, ModelKind, Timestamp, Unit,
 };
 use nervix_primitives::{
     sync::blocking::Mutex,
@@ -33,9 +33,7 @@ use crate::{
     runtime::{
         HttpRouteKey, RoutedEndpoint,
         endpoint_acknowledgement::EndpointReplies,
-        endpoint_route_table::{
-            EndpointHandoff, EndpointIntakeRoute, EndpointIntakeRoutes, SeatAdmission,
-        },
+        endpoint_route_table::{EndpointHandoff, EndpointIntakeRoute, EndpointIntakeRoutes},
         ingestor_quiesce::{EndpointPauseIntake, IngestorQuiesceCause},
     },
 };
@@ -343,9 +341,7 @@ async fn send_frame(
     delivered: &DeliveredFrames,
     frame: &[u8],
 ) {
-    let SeatAdmission::Through(EndpointHandoff { lease, token }) =
-        opened.seats()[0].borrow_for_handoff(EndpointType::Websockets)
-    else {
+    let Some(EndpointHandoff { lease, token }) = opened.borrow_for_handoff().pop() else {
         panic!("a statement that replaces the ingestor's copy turns no frame away");
     };
     let metadata = IngestMetadataRow::headers(&NoIngestHeaders, &NoIngestMetadata(frame.len()));

@@ -41,8 +41,6 @@ struct EndpointBindingLifetime<T> {
     )]
     identity: DomainNodeRef,
     intake: T,
-    /// How the ingestor replies to the frames this intake takes.
-    replies: EndpointReplies,
     /// Whether this lifetime stands in for an ingestor whose source stopped while the ingestor's
     /// quiesce was engaged. It admits requests only into that quiesce, and the ingestor's next
     /// source takes its seats when it binds.
@@ -60,13 +58,12 @@ impl<T> Clone for EndpointBinding<T> {
 }
 
 impl<T> EndpointBinding<T> {
-    /// The intake of a source of `identity`, which replies to frames as `replies` says.
-    fn source(identity: DomainNodeRef, intake: T, replies: EndpointReplies) -> Self {
+    /// The intake of a source of `identity`.
+    fn source(identity: DomainNodeRef, intake: T) -> Self {
         Self {
             inner: Arc::new(EndpointBindingLifetime {
                 identity,
                 intake,
-                replies,
                 stands_in: false,
                 handoffs: TaskTracker::new(),
                 interrupted: CancellationToken::new(),
@@ -74,13 +71,12 @@ impl<T> EndpointBinding<T> {
         }
     }
 
-    /// The stand-in of `source`, which admits through `intake` and replies as `source` does.
+    /// The stand-in of `source`, which admits through `intake`.
     fn stand_in_for(source: &Self, intake: T) -> Self {
         Self {
             inner: Arc::new(EndpointBindingLifetime {
                 identity: source.identity().clone(),
                 intake,
-                replies: source.inner.replies,
                 stands_in: true,
                 handoffs: TaskTracker::new(),
                 interrupted: CancellationToken::new(),
@@ -217,6 +213,9 @@ struct EndpointSeatState<T> {
     /// a stop of its domain that is called off, and the first failure of a request stays the one of
     /// the earliest seat.
     sequence: u64,
+    /// How the ingestor replies to the frames it takes here. A source that replies otherwise takes
+    /// another seat, so this holds for as long as a connection has the seat.
+    replies: EndpointReplies,
     /// Written only by the change of the route table whose turn it is.
     occupancy: ArcSwap<SeatOccupancy<T>>,
 }
@@ -282,10 +281,7 @@ impl<T> EndpointSeat<T> {
     /// Borrows the intake a `client` goes through here until its request or frame finishes its
     /// handoff. The tracker counts the token before its closed bit is checked, so a close either
     /// counts this handoff or refuses it, and what it refuses reaches whoever has the seat next.
-    pub(super) fn borrow_for_handoff(
-        &self,
-        client: EndpointType,
-    ) -> SeatAdmission<EndpointHandoff<T>> {
+    fn borrow_for_handoff(&self, client: EndpointType) -> SeatAdmission<EndpointHandoff<T>> {
         loop {
             let lease = match self.lease(client) {
                 SeatAdmission::Through(lease) => lease,
@@ -412,6 +408,34 @@ impl<T> EndpointIntakeRoute<T> {
 
     pub(super) fn seats(&self) -> &[EndpointSeat<T>] {
         &self.seats
+    }
+
+    /// Borrows, for one request or frame of a client that holds this route, the intake of every
+    /// ingestor that still takes it. An ingestor that ended here takes no part, so the others decide
+    /// what the client is told. Nothing is borrowed for a connection that no longer has what it
+    /// opened with: one of its ingestors goes on where the connection does not reach it, or the last
+    /// one that answered its frames ended. It closes, and its client sends the frame again on a
+    /// connection that reaches every ingestor.
+    pub(super) fn borrow_for_handoff(&self) -> Vec<EndpointHandoff<T>> {
+        let client = self.endpoint_type();
+        let mut handoffs = Vec::with_capacity(self.seats.len());
+        let mut answers_remain = false;
+        let mut answers_ended = false;
+        for seat in &self.seats {
+            let answers = seat.inner.replies == EndpointReplies::Acknowledged;
+            match seat.borrow_for_handoff(client) {
+                SeatAdmission::Through(handoff) => {
+                    answers_remain |= answers;
+                    handoffs.push(handoff);
+                }
+                SeatAdmission::Ended => answers_ended |= answers,
+                SeatAdmission::Reseated => return Vec::new(),
+            }
+        }
+        match client {
+            EndpointType::Websockets if answers_ended && !answers_remain => Vec::new(),
+            EndpointType::Websockets | EndpointType::Http => handoffs,
+        }
     }
 
     fn select_definition(&mut self) {
@@ -665,8 +689,13 @@ struct EndpointRouteTurn {
 }
 
 impl EndpointRouteTurn {
-    /// A new seat of the ingestor of `binding`, which has it.
-    fn seat<T>(&mut self, binding: &EndpointBinding<T>) -> EndpointSeat<T> {
+    /// A new seat of the ingestor of `binding`, which has it and replies to frames as `replies`
+    /// says.
+    fn seat<T>(
+        &mut self,
+        binding: &EndpointBinding<T>,
+        replies: EndpointReplies,
+    ) -> EndpointSeat<T> {
         let sequence = self.next_seat;
         self.next_seat = sequence
             .checked_add(1)
@@ -675,6 +704,7 @@ impl EndpointRouteTurn {
             inner: Arc::new(EndpointSeatState {
                 identity: binding.identity().clone(),
                 sequence,
+                replies,
                 occupancy: ArcSwap::from_pointee(SeatOccupancy::Taken(binding.clone())),
             }),
         }
@@ -777,7 +807,7 @@ impl<T> EndpointIntakeRoutes<T> {
                     if route.definition == definition {
                         seats.insert(seat);
                     } else {
-                        seats.insert(turn.seat(&stand_in));
+                        seats.insert(turn.seat(&stand_in, seat.inner.replies));
                         reseated.push(StandInSeat { seat, stand_in });
                     }
                 }
@@ -849,7 +879,7 @@ impl<T> EndpointIntakeRoutes<T> {
         replies: EndpointReplies,
         keys: &[HttpRouteKey],
     ) -> EndpointBinding<T> {
-        let source = EndpointBinding::source(identity, intake, replies);
+        let source = EndpointBinding::source(identity, intake);
         let mut turn = self.turn.lock();
         let mut next = self.derive();
         let mut reseated = Vec::new();
@@ -858,14 +888,14 @@ impl<T> EndpointIntakeRoutes<T> {
                 continue;
             };
             if let Some(standing) = StandInSeat::of(seats, source.identity()) {
-                if standing.stand_in.inner.replies == replies {
+                if standing.seat.inner.replies == replies {
                     standing.seat.occupy(SeatOccupancy::Taken(source.clone()));
                     continue;
                 }
                 seats.remove_item(&standing.seat);
                 reseated.push(standing);
             }
-            seats.insert(turn.seat(&source));
+            seats.insert(turn.seat(&source, replies));
         }
         let departed = next.take_stand_ins(source.identity());
         self.publish(next);

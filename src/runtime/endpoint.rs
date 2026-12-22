@@ -158,16 +158,10 @@ impl EndpointBindingRefusal {
     }
 }
 
-/// One ingestor bound to a route that refuses a request before reading it.
-enum RefusedBinding {
-    /// The ingestor's intake ended after the route was resolved, so nothing of it remains to count
-    /// the request.
-    Ended,
-    /// The ingestor whose intake is `lease` refused the request.
-    Running {
-        lease: EndpointIntakeLease<EndpointIngestBinding>,
-        refusal: EndpointBindingRefusal,
-    },
+/// One ingestor of a route that refuses a request before it is read.
+struct RefusedIntake {
+    lease: EndpointIntakeLease<EndpointIngestBinding>,
+    refusal: EndpointBindingRefusal,
 }
 
 /// The metadata an `HTTP ENDPOINT` ingestor declares, as one admitted request carries it.
@@ -434,33 +428,29 @@ impl EndpointIntakeRoute<EndpointIngestBinding> {
     /// dispatch still acquires its own permit, so racing requests cannot exceed the window.
     ///
     /// A request any ingestor can take is dispatched, and each ingestor counts its outcome there.
-    /// Only a request every ingestor refuses is counted here, once for each running ingestor.
+    /// Only a request every ingestor refuses is counted here, once for each. An ingestor that ended
+    /// after the route was resolved takes no part, and a request that finds none is refused too.
     pub(crate) fn refusal(&self) -> Option<EndpointDispatchOutcome> {
-        // Allocated only once a binding refuses, so a request that is admitted allocates nothing.
+        // Allocated only once an ingestor refuses, so a request that is admitted allocates nothing.
         let mut refused = Vec::new();
         let client = self.endpoint_type();
         for seat in self.seats() {
             let SeatAdmission::Through(lease) = seat.lease(client) else {
-                refused.push(RefusedBinding::Ended);
                 continue;
             };
             // An ingestor that can take the request leaves the route without a refusal, so
             // dispatch decides, and counts, every ingestor's outcome.
             let refusal = lease.intake().refusal()?;
-            refused.push(RefusedBinding::Running { lease, refusal });
+            refused.push(RefusedIntake { lease, refusal });
         }
         let mut outcome = EndpointAdmission::default();
         let mut acknowledgement = None;
         let mut retry_after = Vec::with_capacity(refused.len());
-        for binding in refused {
+        for RefusedIntake { lease, refusal } in refused {
             outcome.rejected = outcome
                 .rejected
                 .checked_add(1)
                 .assured("endpoint bindings have in-memory owners");
-            let RefusedBinding::Running { lease, refusal } = binding else {
-                retry_after.push(None);
-                continue;
-            };
             let binding = lease.intake();
             if let EndpointBindingRefusal::Quiesced { .. } = refusal {
                 binding.quiesce.record_rejected(1);
@@ -519,28 +509,14 @@ impl EndpointIntakeRoute<EndpointIngestBinding> {
         // The transport names the message in diagnostics only. Whatever it is, a message whose
         // unfolding finds every data-path permit held waits for one: an HTTP sender waits on its
         // answer meanwhile, and a WebSocket connection reads nothing further.
-        let client = self.endpoint_type();
-        let protocol = client.connector();
-        let mut dispatches = Vec::with_capacity(self.seats().len());
-        for seat in self.seats() {
-            let handoff = match seat.borrow_for_handoff(client) {
-                SeatAdmission::Through(handoff) => Some(handoff),
-                SeatAdmission::Ended => None,
-                // One of the route's ingestors goes on where this connection does not reach it. No
-                // dispatch has run yet, so no ingestor took the frame: the connection closes, and
-                // its client sends the frame again on one that reaches them all.
-                SeatAdmission::Reseated => {
-                    return EndpointDispatchOutcome::NoAck(EndpointAdmission {
-                        rejected: self.seats().len(),
-                        ..EndpointAdmission::default()
-                    });
-                }
-            };
-            dispatches.push(
-                runtime.dispatch_endpoint_intake(handoff, payload, shutdown, protocol, pause),
-            );
-        }
-        dispatch_endpoint_bindings(dispatches).await
+        let protocol = self.endpoint_type().connector();
+        // Every intake is borrowed before the first dispatch runs, so a frame its client has to send
+        // again reached no ingestor.
+        let handoffs = self.borrow_for_handoff();
+        dispatch_endpoint_bindings(handoffs.into_iter().map(|handoff| {
+            runtime.dispatch_endpoint_intake(handoff, payload, shutdown, protocol, pause)
+        }))
+        .await
     }
 
     /// Counts, for every ingestor bound to this route, the `dropped` header values of one request or
@@ -635,11 +611,10 @@ where
 }
 
 impl Runtime {
-    /// Dispatches one request or frame to the intake it borrowed from one seat of its route, or
-    /// refuses it where the seat had none.
+    /// Dispatches one request or frame to the intake it borrowed from one seat of its route.
     async fn dispatch_endpoint_intake(
         &self,
-        handoff: Option<EndpointHandoff<EndpointIngestBinding>>,
+        handoff: EndpointHandoff<EndpointIngestBinding>,
         payload: EndpointPayload<'_>,
         shutdown: &CancellationToken,
         protocol: ConnectorKind,
@@ -650,17 +625,10 @@ impl Runtime {
             metadata,
             received_at,
         } = payload;
-        // An intake that ended after the route was resolved leaves nothing to count the request.
-        let Some(EndpointHandoff {
+        let EndpointHandoff {
             lease,
             token: handoff,
-        }) = handoff
-        else {
-            return EndpointDispatchOutcome::NoAck(EndpointAdmission {
-                rejected: 1,
-                ..EndpointAdmission::default()
-            });
-        };
+        } = handoff;
         let binding = lease.intake();
         let quiesce = &binding.quiesce;
         if let EndpointRequestPolicy::Ack(window) = &binding.request {
