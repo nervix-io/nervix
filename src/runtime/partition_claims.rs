@@ -233,10 +233,37 @@ impl ReadCatalog {
         holders
     }
 
+    /// Whether no unit holds a key for the unit that read the catalog.
+    pub(super) fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
     /// Every key the catalog names, in fingerprint order.
     pub(super) fn into_keys(self) -> Vec<CatalogedKey> {
         self.keys.into_values().collect()
     }
+
+    /// Divides the catalog by whether the unit that read it already `holds` the key itself.
+    pub(super) fn divided(mut self, holds: impl Fn(&BranchKey) -> bool) -> DividedCatalog {
+        DividedCatalog {
+            held: Self {
+                keys: self
+                    .keys
+                    .extract_if(.., |_, cataloged| holds(&cataloged.key))
+                    .collect(),
+            },
+            to_claim: self,
+        }
+    }
+}
+
+/// A read catalog, divided by whether the unit that read it holds the key already.
+pub(super) struct DividedCatalog {
+    /// The keys the unit holds: it claimed them before, and their holders were never told to
+    /// forget them.
+    pub(super) held: ReadCatalog,
+    /// The keys the unit has yet to claim.
+    pub(super) to_claim: ReadCatalog,
 }
 
 #[cfg(test)]
@@ -417,7 +444,8 @@ impl<I> PartitionClaimant<I> {
     }
 
     /// Begins reading the catalog before any input asks for it, for a claimant that claims every
-    /// key its catalog names, and again after a failed read. Returns whether a read is to start.
+    /// key its catalog names or that may still owe a holder a forget, and again after a failed
+    /// read. Returns whether a read is to start.
     pub(super) fn start_catalog_read(&mut self) -> bool {
         if let ClaimCatalog::Unread = self.catalog {
             self.catalog = ClaimCatalog::Reading;
@@ -465,6 +493,18 @@ impl<I> PartitionClaimant<I> {
     /// The holder that a key in flight is claimed from, while its claim runs.
     pub(super) fn claim_holder(&self, key: &BranchKey) -> Option<Unit> {
         self.claiming.get(key).copied()
+    }
+
+    /// Whether a claim is in flight whose key satisfies `matches`.
+    pub(super) fn claims_any(&self, matches: impl Fn(&BranchKey) -> bool) -> bool {
+        self.claiming.keys().any(matches)
+    }
+
+    /// Takes a claim still in flight, for a unit that ends its claims one by one. The input its key
+    /// parked stays until [`Self::claim_settled`] releases it or [`Self::drain_parked`] ends it.
+    pub(super) fn end_claim(&mut self) -> Option<CatalogedKey> {
+        let (key, holder) = self.claiming.pop()?;
+        Some(CatalogedKey { key, holder })
     }
 
     /// Every input this claimant parked, for a unit that ends its claims before they settle, as a
@@ -1060,6 +1100,62 @@ mod tests {
             ]
         );
         assert!(!claimant.is_full());
+    }
+
+    #[test]
+    fn a_unit_that_ends_its_claims_one_by_one_settles_those_it_chooses_and_keeps_the_others_input()
+    {
+        let mut claimant = PartitionClaimant::new(4);
+        let beta = tenant("beta");
+        let zeta = tenant("zeta");
+        claimant.catalog_read(BTreeMap::from([
+            (beta.fingerprint(), Unit::partition(1)),
+            (zeta.fingerprint(), Unit::partition(1)),
+        ]));
+        claimant.admit(beta.clone(), 1);
+        claimant.admit(zeta.clone(), 2);
+        claimant.admit(beta.clone(), 3);
+        assert!(claimant.claims_any(|key| *key == beta));
+        assert!(!claimant.claims_any(|key| *key == tenant("xi")));
+
+        let mut settled = VecDeque::new();
+        while let Some(CatalogedKey { key, holder }) = claimant.end_claim() {
+            assert_eq!(holder, Unit::partition(1));
+            if key == beta {
+                settled.extend(claimant.claim_settled(&key));
+            }
+        }
+        assert_eq!(settled, VecDeque::from([1, 3]));
+        assert!(!claimant.claims_any(|_| true));
+        assert_eq!(
+            claimant.drain_parked(),
+            vec![(zeta, VecDeque::from([2]))],
+            "the input of a claim that ended unsettled stays parked"
+        );
+    }
+
+    #[test]
+    fn a_read_catalog_divides_into_the_keys_its_reader_holds_and_the_keys_it_has_yet_to_claim() {
+        let cataloged = |name: &str, holder: u32| CatalogedKey {
+            key: tenant(name),
+            holder: Unit::partition(holder),
+        };
+        let catalog = ReadCatalog::naming([
+            cataloged("beta", 1),
+            cataloged("zeta", 1),
+            cataloged("xi", 0),
+        ]);
+        let DividedCatalog { held, to_claim } =
+            catalog.divided(|key| *key == tenant("beta") || *key == tenant("xi"));
+        assert_eq!(
+            held,
+            ReadCatalog::naming([cataloged("beta", 1), cataloged("xi", 0)])
+        );
+        assert_eq!(to_claim, ReadCatalog::naming([cataloged("zeta", 1)]));
+
+        let DividedCatalog { held, to_claim } = to_claim.divided(|_| false);
+        assert!(held.is_empty());
+        assert!(!to_claim.is_empty());
     }
 
     #[test]

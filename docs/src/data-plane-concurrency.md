@@ -1083,6 +1083,10 @@ Once it waits, the loop answers its commands beside it:
   change the branch registry the build's lifetime was allocated from. A stop or a handoff waits for
   the build, which holds a batch the unit accepted.
 
+The save of the unit's lifecycle that an installed claim waits for ([Settling an installed
+claim](#settling-an-installed-claim)) runs on a task of its own from its start, and the loop takes
+its end as one more event. The unit's periodic lifecycle snapshot still runs in the loop.
+
 A build that waits leaves the loop because of how the executor grants capacity. It hands a freed
 place, or freed room, to the waiter first in line, and only that waiter's own progress uses it. So a
 build the loop stopped driving, while it handled a command that itself waits for capacity, could
@@ -2720,8 +2724,9 @@ it in. Its key is `(domain, entity, epoch, branch key)`.
    reading its catalog first when it has not: one page at a time from every other unit of the
    previous count. Parked input counts against the unit's bound, the capacity of its input relay's
    owner buffers; a full claimant takes no further input, so the relays hold the rest back. Parked
-   input keeps its quiesce work, so a drain waits for the claim, and a unit that stops before its
-   claims settle refuses what it parked so that its sources send it again. A materialized relay's
+   input keeps its quiesce work, so a drain waits for the claim. A unit that stops refuses the input
+   of every key whose state still lies in its holder, so that its sources send it again, and runs the
+   input of a key whose branch its claim has started (step 3). A materialized relay's
    unit of the current count does not wait for a batch: its state task reads its catalog when it
    starts and claims every row the catalog names, since a row is read far more often than it is
    written and a row moved only by its next write could hold the transition open until its TTL.
@@ -2746,7 +2751,8 @@ it in. Its key is `(domain, entity, epoch, branch key)`.
    reports the built branch back through the unit's commands. Meanwhile the unit answers its
    commands and takes its other keys' input, the key's input stays parked, and further claims
    build beside it. The claimant then starts the branch, persists its lifecycle and runs the
-   parked input in arrival order. A materialized claimant takes the released row as one Arrow section of
+   parked input in arrival order; [Settling an installed claim](#settling-an-installed-claim)
+   describes that save. A materialized claimant takes the released row as one Arrow section of
    the relay's schema, installs it in its state task before anything else of the key, and applies
    the parked batches in arrival order, keeping each key's latest record by timestamp.
 4. Only then does the claimant ask the holder to forget the key: a processor claimant once its
@@ -2758,17 +2764,18 @@ it in. Its key is `(domain, entity, epoch, branch key)`.
 
 Release and forget are idempotent, and the holder keeps a released key's state until it is told to
 forget it, so a failure of either side between the steps loses nothing: a claimant that fails
-retries the claim, and a holder that restarted restores the released key as a live branch and
-releases it again. A released slot or row expires by the branch TTL counted from its release. Claim
-results reach the claimant's supervisor or state task through its own command channel, so a unit
-keeps answering its holders' requests while its own claims are in flight and two units claiming
-from each other cannot deadlock. A claimed branch's build that waits for capacity reports the same
-way, and the end of the unit's moves (its stop, its handoff or its retired transition) ends that
-wait. A retained branch that resumes once its origin is confirmed builds the same way, and a
-forget or the expiry of its released slot while the build waits drops what was built: the key's
-location then resolves as if the slot had never been retained. A failed step is tried again after the runtime's reconnect backoff,
-which grows with each failure; each request is bounded by the partition-transition request's
-deadline.
+retries the claim, a claimant that restarted without the key claims it again, and a holder that
+restarted restores the released key as a live branch and releases it again. A released slot or row
+expires by the branch TTL counted from its release. Claim results reach the claimant's supervisor
+or state task through its own command channel, so a unit keeps answering its holders' requests
+while its own claims are in flight and two units claiming from each other cannot deadlock. A
+claimed branch's build that waits for capacity reports the same way, and the end of the unit's
+moves (its stop, its handoff or its retired transition) ends that wait. A retained branch that
+resumes once its origin is confirmed builds the same way, and a forget or the expiry of its
+released slot while the build waits drops what was built: the key's location then resolves as if
+the slot had never been retained. A failed step is tried again after the runtime's reconnect
+backoff, which grows with each failure; each request is bounded by the partition-transition
+request's deadline.
 
 A materialized read of a key whose row may still lie in its holder reads the key's unit under the
 current count, then the holder, then the current unit again. The holder's row is the value that was
@@ -2826,6 +2833,49 @@ beside their existing tracked lifecycle, offset and installation locks. The rest
 enters the restore-stress selection. Broker I/O, async discovery and immutable origin publication
 remain outside Deloxide's lock detector; real-broker scenarios, the publication Shuttle check and
 the registered representation properties provide their complementary evidence.
+
+### Settling an installed claim
+
+Once a processor claimant has started a claimed key's branch, only its stored lifecycle is missing.
+Until a stored lifecycle names the key, the key's input stays parked, input that arrives meanwhile
+included, and the holder keeps the key. A crash before then brings the unit back without the key.
+The key's next input claims it again, and the holder's copy replaces the one the claimant had
+stored, so the effect of any input that had run would be lost with it. A crash after then restores
+the key here with everything its branch stored.
+
+That holds for a claimant that comes back. The lifecycle is stored on the claimant's node alone, and
+its replicas fetch it and the claimed state afterwards, on their own cadence. A claimant whose node
+is lost for good before they have done so loses the key's state, because the holder has already
+given its copy up. A [separate task](https://app.clickup.com/t/1k5v1m7944m) makes the forget wait
+for the claimant's replicas as well.
+
+The save runs on a task of its own, so that even a large lifecycle holds back neither the unit's
+other keys nor its reads and commands. One save runs at a time. It covers every claim that installed
+before it started, and a claim that installs while it runs waits for the next one. The save takes
+its working set from the bulk memory class and waits for room there. A save that fails starts again
+after the runtime's reconnect backoff while a claim still waits for it. It only stores the
+lifecycle: the unit's periodic snapshot and its paced offers publish it to the replicas on their own
+cadence. A snapshot, an offer or a WASM reset's commit that stores a lifecycle naming the key
+settles its claim just as well. A running reset holds the save back, as it does the snapshots.
+
+The end of the unit gives up a save that still waits for its place and waits for one that writes.
+The unit then stores its lifecycle itself, once, and runs the input of the claims it had installed
+with the rest of its work in motion, before its branches stop or are handed over. The input of a
+claim still in flight is refused, since the key's state lies in its holder. When the lifecycle
+cannot be stored, the input of the installed claims is refused as well: a stop does not wait for a
+failing store.
+
+A unit that ended after that save, and before the holder was told to forget the key, still owes the
+forget. A unit of a direct parametrizer that restores a key the previous count placed in another
+unit therefore reads its catalog at its start, without waiting for input, and tells each holder that
+still names one of its keys to forget it. A unit that restores no such key reads nothing at its
+start. The next input of an inherited key locates its copies, and the unit has the older ones
+forgotten then.
+
+`shuttle_a_claimed_keys_input_and_forget_follow_a_stored_lifecycle_that_names_it` races two claims
+with the saves they wait for over the production moves. The scenario `A key that moved to a new
+partition keeps the window row it saved there when every node is killed` kills every node after the
+claim settled and before the unit's next periodic snapshot.
 
 ## Ordering Fences
 

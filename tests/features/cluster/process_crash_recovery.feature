@@ -493,3 +493,140 @@ Feature: Real process crash recovery
       | cluster_size |
       | 1            |
       | 3            |
+
+  # Four partitions become eight, so beta moves from partition 1 to 5 and lambda from 2 to 6, while
+  # gamma stays in 1. Beta's next row makes partition 5 take beta's window from partition 1, and the
+  # window saves the row there. Lambda stays silent, so the change is still under way when every node
+  # is killed. Each processor partition saves the list of its branches one
+  # RUNTIME_STATE_SNAPSHOT_INTERVAL after its last save, as that interval stood then, so no regular
+  # save of a list falls between beta's move and the kill. Partition 1 therefore returns with beta's
+  # window as it handed it over. Partition 5 has to return knowing that it took beta over: asking
+  # partition 1 again would put that earlier window in place of its own and lose beta's row 2.
+  @claimed_key_restore
+  Scenario Outline: A key that moved to a new partition keeps the window row it saved there when every node is killed on <cluster_size> nodes
+    Given Postgres is running
+    And a <cluster_size> node nervix-server process cluster is started with state snapshot interval "100ms"
+    And Postgres table "moved_window_{{test_id}}" exists
+    And the server process cluster is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA reading (tenant STRING, value I64);
+      CREATE SCHEMA reading_total (tenant STRING, total I64);
+      CREATE WIRE JSON SCHEMA reading_wire MODE STRICT (tenant string, value integer);
+      CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
+      CREATE SCHEMA reading_tenant (tenant STRING);
+      CREATE PARAMETRIZER by_reading_tenant SCHEMA reading_tenant TTL 1h PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_reading_tenant;
+      CREATE RELAY reading_totals SCHEMA reading_total PARAMETRIZED BY by_reading_tenant;
+      CREATE VHOST reading_edge moved-window-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT reading_ingress ON reading_edge PATH '/readings';
+      CREATE HTTP ENDPOINT INGESTOR reading_ingestor
+        FROM reading_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
+        TO readings INHERIT ALL PARAMETRIZED BY by_reading_tenant
+        SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE WINDOW PROCESSOR total_readings FROM readings
+        WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_reading_tenant
+        TO reading_totals
+          SET tenant = FIRST(input.tenant), total = SUM(input.value);
+      CREATE POSTGRES CLIENT totals_postgres
+        POOL SIZE MIN 1 MAX 4
+        CONFIG {
+          'addr' = '{{postgres_addr}}'
+        };
+      CREATE POSTGRES TABLE EMITTER total_output FROM reading_totals
+        TO totals_postgres TABLE 'moved_window_{{test_id}}'
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 5s VALUES {
+          "postgres_user_id" = input.total,
+          "postgres_now" = CAST::< STRING >(NOW()),
+          "postgres_action" = input.tenant
+        } BATCH MAX MESSAGES 64 MAX SIZE 1MiB
+        FLUSH IMMEDIATE;
+      START;
+      """
+    When http payload is posted to server process node "node-1" with host "moved-window-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"beta","value":1}
+      """
+    And http payload is posted to server process node "node-1" with host "moved-window-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"gamma","value":10}
+      """
+    And http payload is posted to server process node "node-1" with host "moved-window-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"lambda","value":100}
+      """
+    # Every branch's window is saved, and so are the lists of the four partitions' branches.
+    And physical time passes for "3s"
+    And these Plexus commands are executed on the server process cluster
+      """
+      ALTER CLUSTER SET RUNTIME_STATE_SNAPSHOT_INTERVAL = 1h;
+      """
+    # The saves planned on the old interval are done.
+    And physical time passes for "2s"
+    And these Plexus commands are executed on the server process cluster
+      """
+      ALTER PARAMETRIZER by_reading_tenant SET PARTITIONS 8;
+      """
+    And http payload is posted to server process node "node-1" with host "moved-window-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"beta","value":2}
+      """
+    Then within "60s" DESCRIBE PARAMETRIZER "by_reading_tenant" on the server process cluster reports these moves, whatever their owners
+      """
+      window_processor total_readings partition 5: held=0 claiming=0 waiting=0 claimed=1
+      """
+    # The windows save at once on the shorter interval. The lists keep their next save an hour away.
+    When these Plexus commands are executed on the server process cluster
+      """
+      ALTER CLUSTER SET RUNTIME_STATE_SNAPSHOT_INTERVAL = 100ms;
+      """
+    And physical time passes for "3s"
+    And all server processes receive SIGKILL
+    And all server processes restart from their existing databases
+    And server process node "node-1" eventually accepts http payload with host "moved-window-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"beta","value":3}
+      """
+    And http payload is posted to server process node "node-1" with host "moved-window-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"gamma","value":20}
+      """
+    And http payload is posted to server process node "node-1" with host "moved-window-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"lambda","value":200}
+      """
+    And http payload is posted to server process node "node-1" with host "moved-window-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"beta","value":4}
+      """
+    And http payload is posted to server process node "node-1" with host "moved-window-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"gamma","value":30}
+      """
+    And http payload is posted to server process node "node-1" with host "moved-window-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"lambda","value":300}
+      """
+    # Beta's window holds 1, 2 and 3. A window that lost beta's row 2 would sum 1, 3 and 4 instead.
+    Then the Postgres table eventually contains a row
+      """
+      {"postgres_user_id":60,"postgres_action":"gamma"}
+      """
+    And the Postgres table eventually contains a row
+      """
+      {"postgres_user_id":600,"postgres_action":"lambda"}
+      """
+    And the Postgres table eventually contains a row
+      """
+      {"postgres_user_id":6,"postgres_action":"beta"}
+      """
+    And the Postgres table eventually contains exactly 3 rows
+    # Partition 1 returned with beta's window too, and has to be told once more to let go of it.
+    And within "90s" DESCRIBE PARAMETRIZER "by_reading_tenant" on the server process cluster reports no partition transition
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |

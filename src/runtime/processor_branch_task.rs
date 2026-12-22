@@ -27,6 +27,7 @@ use nervix_models::DiscardedWorkKind;
 
 use super::{
     capacity_attempt::{CapacityAttempt, DetachedAttempt},
+    claimed_lifecycle::{ClaimedLifecycleSave, LifecycleSaveEnd},
     entity_drop,
     materialized_read::MaterializedStateWait,
     processor_branch_events::{BranchCommands, beside_commands},
@@ -493,6 +494,9 @@ enum UnitEvent {
     Progressed,
     /// The parametrizer partition published a new branch lifetime table.
     BranchTable,
+    /// The save of the unit's lifecycle that its installed claims wait for ended, or the runtime
+    /// ended its task as it shut down.
+    LifecycleSaved(Option<LifecycleSaveEnd>),
 }
 
 async fn until_branch_table_change(receiver: &mut Option<watch::Receiver<u64>>) {

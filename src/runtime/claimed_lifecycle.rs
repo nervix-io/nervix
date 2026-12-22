@@ -1,0 +1,344 @@
+//! The stored lifecycle an installed claim waits for before its key's input runs and its holder
+//! forgets the key.
+//!
+//! Layer: data plane.
+//!
+//! - **Owns.** Which revision of a claimant unit's lifecycle is known to be stored, the newest one
+//!   its installed claims wait for, when a failed save is tried again, and the one save of the
+//!   lifecycle that runs beside the unit's loop for them.
+//! - **Depends on.** A unit's branch keys and lifetimes, the lifecycle's measured encoding, the
+//!   bounded executor and the state store.
+//! - **Must not know.** How a key's state moves between units, what an installed claim does once
+//!   its lifecycle is stored, when the unit's own lifecycle snapshots and offers fall due, or
+//!   Plexus text.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
+)]
+#![cfg_attr(
+    nervix_lint,
+    nervix::context(
+        lifecycle,
+        reason = "claims that installed their keys' branches share one save of their unit's \
+                  lifecycle, again only after a failed one"
+    )
+)]
+
+use arch_into::ArchInto as _;
+use error_stack::{Report, ResultExt as _};
+use nervix_execution::{
+    CooperativeUnits, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation,
+};
+use nervix_primitives::{
+    sync::{CancellationToken, watch},
+    task::AbortOnDropHandle,
+    time::Instant,
+};
+
+use super::{
+    BranchKey, BranchSnapshotEntry, PersistedRuntimeStateEntry, Runtime, RuntimeReconnectBackoff,
+    RuntimeStatePlacement, RuntimeStateStore,
+    branch_lru_state::{BranchLruSnapshotError, LifecycleFootprint},
+};
+
+#[cfg(test)]
+#[path = "claimed_lifecycle_tests.rs"]
+mod tests;
+
+/// Which revision of a claimant unit's lifecycle is known to be stored, and the newest one its
+/// installed claims wait for.
+///
+/// Installing a claimed key's branch changes the unit's lifecycle. The claim settles only once a
+/// stored revision names the key: until then a crash of the unit brings it back without the key,
+/// and the key is claimed again from the holder that still keeps its state. Any save of the
+/// lifecycle settles it, whether made for the claim, by the unit's periodic snapshot, by an offer
+/// to its replicas or by a reset's commit.
+pub(super) struct ClaimedLifecycle {
+    /// The newest stored revision these claims were told of, which each of them waits on.
+    stored: watch::Sender<u64>,
+    /// The newest revision an installed claim waits for, until a stored one covers it.
+    owed: Option<u64>,
+    /// When the save is tried again after it failed, while it is still owed.
+    retry_at: Option<Instant>,
+    backoff: RuntimeReconnectBackoff,
+}
+
+impl ClaimedLifecycle {
+    /// The accounting of a unit that installed no claim yet, whose failed saves are tried again at
+    /// the pace of `backoff`.
+    pub(super) fn new(backoff: RuntimeReconnectBackoff) -> Self {
+        let (stored, _) = watch::channel(0);
+        Self {
+            stored,
+            owed: None,
+            retry_at: None,
+            backoff,
+        }
+    }
+
+    /// Makes a claim, whose key's branch the unit's lifecycle names since `revision`, wait until a
+    /// lifecycle of that revision or a newer one is stored.
+    pub(super) fn await_stored(&mut self, revision: u64) -> StoredRevision {
+        self.owed = match self.owed {
+            Some(owed) => Some(owed.max(revision)),
+            None => Some(revision),
+        };
+        StoredRevision {
+            stored: self.stored.subscribe(),
+            revision,
+        }
+    }
+
+    /// Notes that the unit's lifecycle of `revision` is stored, which ends the wait of every claim
+    /// it covers.
+    pub(super) fn observe_stored(&mut self, revision: u64) {
+        // The unit asks on every pass of its loop, and almost always no claim waits.
+        let Some(owed) = self.owed else {
+            return;
+        };
+        let advanced = self.stored.send_if_modified(|stored| {
+            if revision <= *stored {
+                return false;
+            }
+            *stored = revision;
+            true
+        });
+        if advanced {
+            self.retry_at = None;
+            self.backoff.reset();
+        }
+        if owed <= revision {
+            self.owed = None;
+        }
+    }
+
+    /// Whether a claim waits for a lifecycle no save has stored yet, so the unit starts one now.
+    pub(super) fn owes_save(&self) -> bool {
+        self.owed.is_some() && self.retry_at.is_none()
+    }
+
+    /// Notes that a save failed: it is tried again after the next backoff delay, unless another
+    /// save stored what the claims wait for meanwhile.
+    pub(super) fn save_failed(&mut self) {
+        if self.owed.is_some() {
+            self.retry_at = Some(Instant::now() + self.backoff.take_next_delay());
+        }
+    }
+
+    /// When a failed save is tried again, while it is owed.
+    pub(super) fn next_retry(&self) -> Option<Instant> {
+        self.retry_at
+    }
+
+    /// Lets a failed save start again once its time has come by `now`.
+    pub(super) fn retry_due(&mut self, now: Instant) {
+        if let Some(retry_at) = self.retry_at
+            && retry_at <= now
+        {
+            self.retry_at = None;
+        }
+    }
+}
+
+/// One installed claim's wait for a stored lifecycle that names its key.
+pub(super) struct StoredRevision {
+    stored: watch::Receiver<u64>,
+    revision: u64,
+}
+
+impl StoredRevision {
+    /// Waits until a lifecycle that names the key is stored. Returns whether one is: the unit's
+    /// moves can end first, and with them the claim.
+    pub(super) async fn reached(self) -> bool {
+        let Self {
+            mut stored,
+            revision,
+        } = self;
+        stored.wait_for(|stored| *stored >= revision).await.is_ok()
+    }
+}
+
+/// The save of a claimant unit's lifecycle that runs beside its loop, at most one at a time, so
+/// that a large lifecycle never holds back the unit's input, reads and commands.
+///
+/// It only stores the lifecycle, which is what the claims wait for. The unit's periodic snapshot
+/// and its paced offers still publish it to the unit's replicas, on their own cadence.
+#[derive(Default)]
+pub(super) struct ClaimedLifecycleSave {
+    running: Option<RunningSave>,
+}
+
+struct RunningSave {
+    task: AbortOnDropHandle<LifecycleSaveEnd>,
+    /// Ends the save's waits for memory and for a CPU permit, before it has written anything.
+    waits: CancellationToken,
+}
+
+/// How a save of the lifecycle ended.
+#[derive(Debug)]
+pub(super) enum LifecycleSaveEnd {
+    /// The store holds the unit's lifecycle of `revision`, or a newer one.
+    Stored {
+        revision: u64,
+    },
+    /// The unit ended while the save still waited for its place.
+    Withdrawn,
+    Failed(Report<BranchLruSnapshotError>),
+}
+
+impl ClaimedLifecycleSave {
+    /// Whether a save runs.
+    pub(super) fn runs(&self) -> bool {
+        self.running.is_some()
+    }
+
+    /// Starts storing `branches`, the unit's lifecycle of `revision`, under `placement`. The caller
+    /// starts one save at a time.
+    pub(super) fn start(
+        &mut self,
+        runtime: &Runtime,
+        placement: RuntimeStatePlacement,
+        revision: u64,
+        branches: Vec<BranchSnapshotEntry<Option<BranchKey>>>,
+    ) {
+        debug_assert!(self.running.is_none(), "one save of a lifecycle at a time");
+        let waits = CancellationToken::new();
+        let save = store_lifecycle(
+            runtime.clone(),
+            placement,
+            revision,
+            branches,
+            waits.clone(),
+        );
+        self.running = Some(RunningSave {
+            task: AbortOnDropHandle::new(nervix_primitives::task::spawn(save)),
+            waits,
+        });
+    }
+
+    /// The end of the running save, or nothing once the runtime ended its task as it shut down.
+    /// Pending while none runs. A panic in the save resumes here.
+    pub(super) async fn until_ended(&mut self) -> Option<LifecycleSaveEnd> {
+        let ended = match &mut self.running {
+            Some(save) => (&mut save.task).await,
+            None => std::future::pending().await,
+        };
+        self.running = None;
+        match ended {
+            Ok(end) => Some(end),
+            Err(ended) => match ended.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(_cancelled) => None,
+            },
+        }
+    }
+
+    /// Ends the save as its unit ends: one that still waits for its place gives it up, and one that
+    /// writes finishes, so nothing of the unit is written once it has ended. Returns how the save
+    /// ended, or nothing when none ran.
+    pub(super) async fn finish(&mut self) -> Option<LifecycleSaveEnd> {
+        let running = self.running.as_ref()?;
+        running.waits.cancel();
+        self.until_ended().await
+    }
+}
+
+/// Stores `branches` as the lifecycle of `placement` at `revision`, until `waits` ends it before it
+/// has begun to write.
+///
+/// The write takes no part in a backup's publication fence. The cut of a quiesced domain waits for
+/// the input this save holds back, and every cut reads all lifecycles and checkpoints from one view
+/// of the store, where a claimed key's checkpoint is stored before a lifecycle names the key.
+async fn store_lifecycle(
+    runtime: Runtime,
+    placement: RuntimeStatePlacement,
+    revision: u64,
+    branches: Vec<BranchSnapshotEntry<Option<BranchKey>>>,
+    waits: CancellationToken,
+) -> LifecycleSaveEnd {
+    let Some(store) = runtime.inner.state_store.as_ref() else {
+        // A node without a state store keeps no branch past its process, so no crash can bring the
+        // unit back without the key.
+        return LifecycleSaveEnd::Stored { revision };
+    };
+    let encoded = waits
+        .run_until_cancelled_owned(encode_lifecycle(runtime.executor(), branches))
+        .await;
+    let encoded = match encoded {
+        Some(Ok(encoded)) => encoded,
+        Some(Err(error)) => return LifecycleSaveEnd::Failed(error),
+        None => return LifecycleSaveEnd::Withdrawn,
+    };
+    let snapshot = PersistedRuntimeStateEntry {
+        lsm: revision,
+        payload: encoded.payload,
+    };
+    match store
+        .persist_owned_snapshot(&placement, snapshot, encoded.charge)
+        .await
+    {
+        // The store keeps a newer revision when it holds one, which the unit stored since.
+        Ok(_written) => LifecycleSaveEnd::Stored { revision },
+        Err(error) => LifecycleSaveEnd::Failed(
+            error.change_context(BranchLruSnapshotError::Persist { lsm: revision }),
+        ),
+    }
+}
+
+/// A lifecycle encoded for its save, and the charge that covers the save until it is stored.
+struct EncodedLifecycle {
+    payload: Vec<u8>,
+    charge: Reservation,
+}
+
+/// Encodes the lifecycle of `branches` once the bulk class has room for all the save holds.
+async fn encode_lifecycle(
+    executor: &Executor,
+    branches: Vec<BranchSnapshotEntry<Option<BranchKey>>>,
+) -> error_stack::Result<EncodedLifecycle, BranchLruSnapshotError> {
+    let entries = branches.len();
+    let mut footprint = LifecycleFootprint::default();
+    let mut cooperative = CooperativeUnits::new();
+    for branch in &branches {
+        cooperative.item().await;
+        footprint
+            .add(&branch.key)
+            .ok_or_else(|| Report::new(BranchLruSnapshotError::Encode { entries }))?;
+    }
+    let working = saving_bytes(&footprint, &branches)?;
+    let charge = executor
+        .reserve(MemoryClass::Bulk, working)
+        .await
+        .change_context(BranchLruSnapshotError::Admission { entries })?;
+    executor
+        .run(
+            CpuForm::BySize(CpuSemaphore::DataPath),
+            charge,
+            move |charge, cancellation| {
+                let payload = footprint.encode(&branches, cancellation)?;
+                Ok(EncodedLifecycle { payload, charge })
+            },
+        )
+        .await
+        .change_context(BranchLruSnapshotError::Admission { entries })?
+}
+
+/// The most a save of `branches`, which `footprint` counted, holds at once: the branches and what
+/// encoding them takes, or, once they are encoded, the copies the store makes of the encoding.
+fn saving_bytes(
+    footprint: &LifecycleFootprint,
+    branches: &[BranchSnapshotEntry<Option<BranchKey>>],
+) -> error_stack::Result<u64, BranchLruSnapshotError> {
+    let entries = branches.len();
+    let too_large = || Report::new(BranchLruSnapshotError::Encode { entries });
+    let read: u64 = size_of_val(branches).arch_into();
+    let encoding = footprint
+        .encoding_bytes()
+        .and_then(|encoding| encoding.checked_add(read))
+        .ok_or_else(too_large)?;
+    let payload = footprint.payload_bytes().ok_or_else(too_large)?;
+    let storing = RuntimeStateStore::bounded_snapshot_working_bytes(payload.arch_into())
+        .change_context(BranchLruSnapshotError::Encode { entries })?;
+    Ok(encoding.max(storing))
+}
