@@ -38,6 +38,7 @@ fn checkpoint(arbitrary: &mut Arbitrary<'_>) -> (RuntimeStatePlacement, Checkpoi
         *byte = arbitrary.entropy().byte();
     }
     let copy = CheckpointMetadata {
+        lineage: nervix_models::CheckpointLineage::new(arbitrary.entropy().any_u64()),
         lsm: arbitrary.entropy().any_u64(),
         length: arbitrary.entropy().any_u64(),
         digest,

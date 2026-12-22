@@ -453,13 +453,20 @@ fn exchange_typed_arrow_batch(run: ScenarioRun) -> Result<(), SimulationError> {
                     server
                         .register_handler::<StateSyncRequest, _, _>(|context, request| async move {
                             assert_eq!(context.peer_node_id().as_str(), "client");
-                            assert_eq!(request.after_lsm, Some(0));
+                            assert_eq!(
+                                request.after,
+                                Some(nervix_models::CheckpointRevision::new(
+                                    nervix_models::CheckpointLineage::new(0),
+                                    0,
+                                ))
+                            );
                             assert!(
                                 request.placement == state_frame_placement(1)
                                     || request.placement == state_frame_placement(2)
                             );
                             StateSyncResponse {
                                 result: Ok(Some(StateSnapshotEnvelope {
+                                    lineage: nervix_models::CheckpointLineage::new(0),
                                     lsm: 1,
                                     length: 1,
                                     digest: *blake3::hash(&[7]).as_bytes(),
@@ -601,7 +608,10 @@ fn exchange_typed_arrow_batch(run: ScenarioRun) -> Result<(), SimulationError> {
                                 &server,
                                 StateSyncRequest {
                                     placement: placement.clone(),
-                                    after_lsm: Some(0),
+                                    after: Some(nervix_models::CheckpointRevision::new(
+                                        nervix_models::CheckpointLineage::new(0),
+                                        0,
+                                    )),
                                 },
                             )
                             .await
@@ -611,6 +621,7 @@ fn exchange_typed_arrow_batch(run: ScenarioRun) -> Result<(), SimulationError> {
                         assert_eq!(
                             snapshot.result,
                             Ok(Some(StateSnapshotEnvelope {
+                                lineage: nervix_models::CheckpointLineage::new(0),
                                 lsm: 1,
                                 length: 1,
                                 digest: *blake3::hash(&[7]).as_bytes(),
@@ -621,6 +632,7 @@ fn exchange_typed_arrow_batch(run: ScenarioRun) -> Result<(), SimulationError> {
                                 &server,
                                 Envelope::Control(ControlEnvelope::StateReplicationAck(
                                     StateReplicationAck {
+                                        lineage: nervix_models::CheckpointLineage::new(0),
                                         placement: placement.clone(),
                                         lsm: 1,
                                     },
@@ -634,7 +646,12 @@ fn exchange_typed_arrow_batch(run: ScenarioRun) -> Result<(), SimulationError> {
                                 Envelope::Control(ControlEnvelope::StateCheckpointAvailable(
                                     StateCheckpointAvailable {
                                         placement,
-                                        checkpoint: OfferedCheckpoint::Revision(1),
+                                        checkpoint: OfferedCheckpoint::Revision(
+                                            nervix_models::CheckpointRevision::new(
+                                                nervix_models::CheckpointLineage::new(0),
+                                                1,
+                                            ),
+                                        ),
                                     },
                                 )),
                             )

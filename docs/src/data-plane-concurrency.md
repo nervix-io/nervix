@@ -1846,6 +1846,14 @@ that route from one immutable publication, never from the state, execution or id
 An announcer retains its selected route for its whole lifetime and reads the current primary and
 replica set from the assignment slot.
 
+A reported checkpoint carries both its committed owner history and its local revision. The owner
+history is ordered by the Raft log: a change of owner, a removed and recreated unit, or a newly
+committed run of its owner starts a later history. A write that changes only replicas keeps the same
+history. Replica progress is cleared when that history changes, and a late
+acknowledgement from the old history cannot confirm a new one. The state key still names the same
+placement. This lets an owner restore from its local save and publish a lower numbered checkpoint
+without waiting for its old local counter to pass a replica's copy from the previous run.
+
 Branch-aggregate byte capture keeps the narrow `lifecycle_call` expectation for scanning the
 metrics inventory at an explicit snapshot boundary. Each placement retains one encoded snapshot
 under its own blocking mutex. Capture reads the dirty revision first and chooses that revision's
@@ -1865,9 +1873,10 @@ path adds a shared hot-path lock or a new
 wait-and-notify protocol; Deloxide sees the existing state-store installation lock but cannot see
 stream scheduling or async memory admission.
 
-A replica's progress only rises. Acknowledgements travel independently, and a replica acknowledges
-what it holds again whenever it is offered a checkpoint, so an acknowledgement of an older revision
-can arrive after a newer one; it leaves the newer one in place. The registered [Kani
+A replica's progress only rises within one owner history. Acknowledgements travel independently,
+and a replica acknowledges what it holds again whenever it is offered a checkpoint, so an
+acknowledgement of an older revision can arrive after a newer one; it leaves the newer one in place.
+The registered [Kani
 proofs](./kani-proofs.md), `just test-kani replica-progress`, check that bookkeeping for every
 sequence of up to four reports over three replicas with full-width revisions: a report changes the
 progress exactly when it raises a replica's highest revision or is its first, and the replicas
@@ -2044,6 +2053,12 @@ asks for the changes after the cursor its previous read returned. A cursor of an
 cursor older than the oldest removal the catalog kept, or no cursor at all restarts the listing
 from the catalog's beginning. A listing is paged within the replication frame budget, accounting for both entry layout and
 variable branch keys while preserving ordered cursor progress.
+
+The catalog and each announcement include the owner's committed history beside the local revision.
+A later history wins even when its local revision is lower. When the same owner continues through a
+new committed placement, it reannounces idle branches in the new history so replicas revisit them
+without waiting for another input. A former owner's stored copy retains its earlier history when
+it rejoins as a replica; catch-up replaces it with the current owner's copy.
 
 A round runs when the task starts and when the owner offers a checkpoint or what changed among the
 entity's branches. It synchronizes the lifecycle, reads the catalog's changes, and looks only at the
