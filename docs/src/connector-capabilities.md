@@ -1274,7 +1274,7 @@ Delegated property namespaces: none; only declared keys are accepted. Reserved k
 | `max_message_size` | `CONFIG` | every use of this block | required | positive integer | Nervix; strict | no | none |
 | `max_pull_bytes` | `INGESTOR` | `NATS STREAM` ingestor | required | positive integer | Nervix; strict | no | none |
 | `nkey_seed` | `CONFIG` | every use of this block | optional | string | Nervix; strict | yes | none |
-| `timeout_ms` | `CONFIG` | every use of this block | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `timeout_ms` | `CONFIG` | `NATS STREAM` ingestor and `NATS SUBJECT` emitter | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
 | `tls_ca_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
 | `tls_cert_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
 | `tls_key_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
