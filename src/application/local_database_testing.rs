@@ -24,9 +24,15 @@ use std::path::PathBuf;
 
 use error_stack::{Report, ResultExt as _};
 use fjall::{Database, KeyspaceCreateOptions};
-use meticulous::OptionExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{LocalDatabase, LocalDatabaseOperation, LocalDatabaseStore};
-use nervix_primitives::sync::atomic::{AtomicBool, Ordering};
+use nervix_primitives::{
+    sync::{
+        CancellationToken,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{self, JoinHandle},
+};
 use thiserror::Error;
 
 const FAILURE: &str = "NERVIX_TEST_LOCAL_DATABASE_FAILURE";
@@ -130,12 +136,32 @@ impl Target {
 #[error("the test could not break a flush of the node database")]
 pub(super) struct BackgroundFailureSetup;
 
+/// When the scenario armed a background failure, returns the task that breaks a flush of the node
+/// database `db` once its trigger appears, or ends when the node shuts down first.
+pub(super) fn spawn_background_failure_if_asked(
+    shutdown: &CancellationToken,
+    db: &Database,
+) -> Option<JoinHandle<()>> {
+    if std::env::var_os(BACKGROUND_TRIGGER).is_none() {
+        return None;
+    }
+    let shutdown = shutdown.clone();
+    let db = db.clone();
+    Some(task::spawn(async move {
+        nervix_primitives::select! {
+            biased;
+            () = shutdown.cancelled() => {},
+            broken = fail_background_work(db) => {
+                broken.assured("the test process breaks a flush of its node database");
+            },
+        }
+    }))
+}
+
 /// Once the background trigger appears, makes the storage engine's next flush of a keyspace no
 /// owner uses fail: its tables folder is gone when the flush writes the table. Waits forever
 /// without the trigger.
-pub(super) async fn fail_background_work(
-    db: Database,
-) -> Result<(), Report<BackgroundFailureSetup>> {
+async fn fail_background_work(db: Database) -> Result<(), Report<BackgroundFailureSetup>> {
     super::fatal_shutdown_testing::wait_for_trigger(BACKGROUND_TRIGGER).await;
     let keyspace = db
         .keyspace(BACKGROUND_KEYSPACE, KeyspaceCreateOptions::default)

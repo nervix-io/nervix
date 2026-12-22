@@ -1025,19 +1025,9 @@ impl Application {
             feature = "testing",
             not(any(feature = "shuttle", feature = "turmoil"))
         ))]
-        if std::env::var_os("NERVIX_TEST_LOCAL_DATABASE_BACKGROUND_TRIGGER").is_some() {
-            let test_shutdown = shutdown.clone();
-            let test_db = db.clone();
-            background_tasks.push(nervix_primitives::task::spawn(async move {
-                nervix_primitives::select! {
-                    biased;
-                    _ = test_shutdown.cancelled() => {},
-                    broken = local_database_testing::fail_background_work(test_db) => {
-                        broken.assured("the test process breaks a flush of its node database");
-                    },
-                }
-            }));
-        }
+        background_tasks.extend(local_database_testing::spawn_background_failure_if_asked(
+            &shutdown, &db,
+        ));
         // Armed before this node can begin its first installation, so the hold takes that
         // installation's registry view build.
         #[cfg(all(
@@ -2936,7 +2926,6 @@ impl Application {
         let stopping_fault_injection = fault_injection.clone();
         #[cfg(feature = "testing")]
         let stopping_node = consensus.proposer().local_node_id().clone();
-        let node_database_failures = local_databases.node.clone();
         let database_owner_outcome = ApplicationStartup::close_stores(&executor, move || {
             drop(service);
             drop(runtime);
@@ -2945,7 +2934,7 @@ impl Application {
             drop(interconnect);
             #[cfg(feature = "testing")]
             stopping_fault_injection.flush_node_database_if_armed(&stopping_node, &db);
-            ApplicationStartup::close_node_database(db, &node_database_failures);
+            ApplicationStartup::close_node_database(db, &local_databases.node);
         })
         .await;
         if let Err(error) = &database_owner_outcome {
