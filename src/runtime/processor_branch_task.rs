@@ -298,6 +298,37 @@ struct OwedInput {
     report: OwedActivityReport,
 }
 
+impl OwedInput {
+    /// The batch to run, once its owner recorded the report; a batch whose owner removed or
+    /// replaced its branch is refused here and leaves nothing to run.
+    fn settle(
+        self,
+        record: BranchActivityRecord,
+        branch: &BranchRuntime,
+    ) -> Option<ProcessorBranchInput> {
+        match record {
+            BranchActivityRecord::Recorded => Some(self.input),
+            BranchActivityRecord::Refused(failure) => {
+                self.input.refuse(branch, &failure);
+                None
+            }
+        }
+    }
+}
+
+impl BranchTaskInput {
+    /// The batch to run now, or nothing while the report it owes travels: `owed` then holds the
+    /// batch until the owner answers.
+    fn take_up(self, owed: &mut Option<OwedInput>) -> Option<ProcessorBranchInput> {
+        let Self { input, report } = self;
+        let Some(report) = report else {
+            return Some(input);
+        };
+        *owed = Some(OwedInput { input, report });
+        None
+    }
+}
+
 impl ProcessorBranchInput {
     /// Refuses this batch with `failure`, which its source hears, and ends the work it counted.
     fn refuse(self, branch: &BranchRuntime, failure: &Report<ProcessorBranchTaskError>) {
@@ -1573,7 +1604,7 @@ async fn run_processor_branch_task(
     context: ProcessorRuntimeContext,
     identity: ProcessorBranchRunIdentity,
     mut branch: BranchRuntime,
-    mut input: mpsc::Receiver<BranchTaskInput>,
+    input: mpsc::Receiver<BranchTaskInput>,
     command_rx: mpsc::Receiver<ProcessorBranchCommand>,
     quiesce_counters: Arc<NodeQuiesceCounters>,
     mut snapshot: ProcessorSnapshotTask,
@@ -1618,14 +1649,12 @@ async fn run_processor_branch_task(
     let mut handoff_execution_snapshot = None;
     let mut events = HandledEvents::default();
     let scope = BranchScope::from(&branch.key);
-    // The batch this branch took while its activity report still travelled to the partition owner
-    // on another node. The branch takes no further input until the owner answers, so its batches
-    // run in the order the unit handed them over, and its other events go on meanwhile, as they did
-    // while the unit held the batch for its report.
-    let mut owed = None::<OwedInput>;
+    let mut inputs = BranchInputs {
+        channel: input,
+        owed: None,
+    };
     loop {
         nervix_primitives::task::consume_budget().await;
-        let mut arrived = None::<ProcessorBranchInput>;
         // Commands kept for the end of the last event come before every other, in arrival order,
         // and a drop that threw the last event away ends the branch here.
         if commands.keeps_commands()
@@ -1765,31 +1794,32 @@ async fn run_processor_branch_task(
                     None => snapshot.requests = None,
                 }
             }
-            record = async {
-                owed.as_mut()
-                    .verified("this select branch only runs while the branch holds an owed batch")
-                    .report
-                    .answer(scope)
-                    .await
-            }, if owed.is_some() && !ownership_frozen => {
-                let OwedInput { input: taken, .. } = owed
-                    .take()
-                    .verified("the batch whose report the owner just answered is still held");
-                match record {
-                    BranchActivityRecord::Recorded => arrived = Some(taken),
-                    BranchActivityRecord::Refused(failure) => taken.refuse(&branch, &failure),
-                }
-            }
-            received = input.recv(), if !ownership_frozen && owed.is_none() => {
-                match received {
-                    Some(BranchTaskInput { input: taken, report: None }) => arrived = Some(taken),
-                    Some(BranchTaskInput { input: taken, report: Some(report) }) => {
-                        owed = Some(OwedInput { input: taken, report });
-                    }
-                    None => {
+            next = inputs.next(scope), if !ownership_frozen => {
+                let arrived = match next {
+                    NextBranchInput::Answered { owed, record } => owed.settle(record, &branch),
+                    NextBranchInput::Received(received) => received.take_up(&mut inputs.owed),
+                    NextBranchInput::Ended => {
                         stop_mode = Some(ProcessorBranchStopMode::Detach);
                         break;
                     }
+                };
+                if let Some(ProcessorBranchInput { relay, batch, work }) = arrived {
+                    let accepting = branch.owner.node.in_domain(&domain);
+                    beside_commands!(commands, branch, events, now, |node| {
+                        runtime_handle.inner.fault_injection.run_accepted_processor_input(
+                            &accepting,
+                            branch.accept_processor_input(&processor, node, &relay, batch),
+                        )
+                    });
+                    // Under an ended key nothing holds rows back for an order that no longer
+                    // applies: the batch leaves while it still counts as work in motion.
+                    if ordering == HeldRowOrdering::Ends {
+                        beside_commands!(commands, branch, events, now, |node| {
+                            branch.release_processor_held_rows(node, &execution_snapshot)
+                        });
+                    }
+                    quiesce_gauges.observe(&branch, &processor);
+                    drop(work);
                 }
             }
             _ = async {
@@ -1885,27 +1915,6 @@ async fn run_processor_branch_task(
                 }
             }
         }
-        if let Some(ProcessorBranchInput { relay, batch, work }) = arrived {
-            let accepting = branch.owner.node.in_domain(&domain);
-            beside_commands!(commands, branch, events, now, |node| {
-                runtime_handle
-                    .inner
-                    .fault_injection
-                    .run_accepted_processor_input(
-                        &accepting,
-                        branch.accept_processor_input(&processor, node, &relay, batch),
-                    )
-            });
-            // Under an ended key nothing holds rows back for an order that no longer applies: the
-            // batch leaves while it still counts as work in motion.
-            if ordering == HeldRowOrdering::Ends {
-                beside_commands!(commands, branch, events, now, |node| {
-                    branch.release_processor_held_rows(node, &execution_snapshot)
-                });
-            }
-            quiesce_gauges.observe(&branch, &processor);
-            drop(work);
-        }
     }
     #[cfg(feature = "testing")]
     runtime_handle
@@ -1913,17 +1922,8 @@ async fn run_processor_branch_task(
         .fault_injection
         .delay_processor_branch_finish_if_armed(&domain, &branch.owner.node)
         .await;
-    let mut released = finish_queued_input(
-        &mut branch,
-        &processor,
-        QueuedInput {
-            owed: owed.take(),
-            channel: &mut input,
-        },
-        &stop_mode,
-        &mut quiesce_gauges,
-    )
-    .await;
+    let mut released =
+        finish_queued_input(&mut branch, &processor, inputs, &stop_mode, &mut quiesce_gauges).await;
     // A detached and a handed-off branch both finish with nothing accepted left inside them, so both
     // publish through the one finalizing flush below: collected input, guest buffers and route
     // output. Only eviction drops branch-local work, which is its contract.
@@ -2005,16 +2005,50 @@ async fn run_processor_branch_task(
     }
 }
 
-/// The input a branch still holds as its loop ends: the batch it took while that batch's activity
-/// report still travelled, and what its channel queues behind it.
-struct QueuedInput<'a> {
+/// A branch task's input: the batches its unit hands over, and the one it took while that batch's
+/// activity report still travelled to the partition owner on another node. The branch takes no
+/// further batch until the owner answers, so its batches run in the order the unit handed them
+/// over, and its other events go on meanwhile, as they did while the unit held the batch for its
+/// report.
+struct BranchInputs {
+    channel: mpsc::Receiver<BranchTaskInput>,
     owed: Option<OwedInput>,
-    channel: &'a mut mpsc::Receiver<BranchTaskInput>,
 }
 
-impl QueuedInput<'_> {
-    /// The next batch in the order the unit handed them over, with the report it still owes.
-    fn next(&mut self) -> Option<BranchTaskInput> {
+/// What a branch task's input brings next.
+enum NextBranchInput {
+    /// The owner answered the report of the batch the branch holds.
+    Answered {
+        owed: OwedInput,
+        record: BranchActivityRecord,
+    },
+    /// The unit handed the branch its next batch.
+    Received(BranchTaskInput),
+    /// The unit closed the branch's input.
+    Ended,
+}
+
+impl BranchInputs {
+    /// Waits for the owner's answer to the batch the branch holds, or for the unit's next batch
+    /// while it holds none. Dropped while it waits, it keeps the held batch and loses no batch.
+    async fn next(&mut self, scope: BranchScope) -> NextBranchInput {
+        if let Some(held) = self.owed.as_mut() {
+            let record = held.report.answer(scope).await;
+            let owed = self
+                .owed
+                .take()
+                .verified("the batch whose report the owner just answered is still held");
+            return NextBranchInput::Answered { owed, record };
+        }
+        match self.channel.recv().await {
+            Some(received) => NextBranchInput::Received(received),
+            None => NextBranchInput::Ended,
+        }
+    }
+
+    /// The next batch the branch still holds as its loop ends, in the order the unit handed them
+    /// over, with the report it still owes.
+    fn next_queued(&mut self) -> Option<BranchTaskInput> {
         if let Some(OwedInput { input, report }) = self.owed.take() {
             return Some(BranchTaskInput {
                 input,
@@ -2040,13 +2074,13 @@ impl QueuedInput<'_> {
 async fn finish_queued_input(
     branch: &mut BranchRuntime,
     processor: &ModelName,
-    mut queued: QueuedInput<'_>,
+    mut queued: BranchInputs,
     stop_mode: &Option<ProcessorBranchStopMode>,
     quiesce_gauges: &mut BranchQuiesceGauges,
 ) -> entity_drop::DiscardedWorkCounts {
     let mut released = entity_drop::DiscardedWorkCounts::default();
     let scope = BranchScope::from(&branch.key);
-    while let Some(BranchTaskInput { input, report }) = queued.next() {
+    while let Some(BranchTaskInput { input, report }) = queued.next_queued() {
         if let Some(ProcessorBranchStopMode::Discard(_)) = stop_mode {
             let ProcessorBranchInput { batch, work, .. } = input;
             released.release_batch(DiscardedWorkKind::UnprocessedMessages, batch);
