@@ -391,6 +391,21 @@ producer. Server notices are covered by one frame of each kind (membership, lead
 parameters, runtime and control plane) across the three levels, whose reports print the level and
 the kind beside the text.
 
+Streamed `DESCRIBE` replies are covered by four exchanges, each under its own request identity and
+ending with its one terminal outcome, whose message is the complete description. A deduplicator's
+exchange carries a unit's counts with and without resident memory, a unit with no lines, an
+unassigned unit's `OwnerUnavailable` refusal and the metrics. An inferencer's carries its loaded
+sessions and their native memory, a present published and an absent persisted revision, and one
+replica with a revision and one without. A parametrizer during a repartition sends its header in a
+start and a details record, one node's units in two consecutive records with counts and a
+`NotReady` refusal, unassigned units and its totals; another parametrizer's totals are refused.
+Each reader prints every part with its request identity, so a reader that drops a part, files it
+under another request or takes a part for the answer fails the shared report. The Rust decoder in
+`nervix-client-wire` is held to the same frames, and through it the Rust client, the CLI and the web
+console stream the parts. The Python, Ruby, JVM, C ABI, C and C++ hosts expose no part of a streamed
+`DESCRIBE`: they read its terminal outcome, whose message carries the complete description, like
+any command outcome, so no host probe reads the parts.
+
 `A <runtime> client reads every frame of the conformance corpus the Rust encoder wrote` holds the Go
 reader and the TypeScript reader on Node.js and Bun to the same report. Together with the live
 scenarios, where the Go and TypeScript clients write every request the Rust server reads, this is
