@@ -24,6 +24,15 @@
     nervix_lint,
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
+#![cfg_attr(
+    nervix_lint,
+    nervix::context(
+        lifecycle,
+        reason = "a node joins the wait for a unit another node owns once a waiter registers on \
+                  it, asks the unit's owner again once per answer or change of the awaited units, \
+                  and leaves the owner's entry once no unit there is awaited"
+    )
+)]
 
 use nervix_interconnect::RetryEnd;
 
