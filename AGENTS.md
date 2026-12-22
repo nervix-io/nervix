@@ -191,7 +191,11 @@ ownership. State the target contract and name any contradiction and the layer it
   request resolves it once, and a WebSocket connection keeps its selected route and signaling
   protocol. An ingestor's close or drop ends its exact intake lifetime before the binding is withdrawn,
   so retained routes reject further intake and cannot attach to a replacement ingestor; a request
-  admitted before that ending may finish through the intake it borrowed.
+  admitted before that ending may finish through the intake it borrowed. A copy that ends inside its
+  ingestor's quiesce instead leaves a stand-in on its routes that admits only into that quiesce,
+  which outlives the copy: a request reaching the stand-in, or still holding the ended intake, follows
+  the ingestor's `ON QUIESCE` mode, and what the mode keeps reaches the next copy only through the
+  quiesce. A pause holds new intake through the quiesce alone, never through the domain's clock.
 - Every server-side runtime entity that binds a configured listening port runs on every live node,
   with a listener independent of leadership and placement that stays present across every cluster
   event: leader changes, node joins, node restarts and recovery.

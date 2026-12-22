@@ -253,6 +253,20 @@
           "run": ["observed-handoff", "--nodes", "3"]
         },
         {
+          "id": "paused-endpoint-1",
+          "shard": 4,
+          "budget_minutes": 12,
+          "note": "posts to an HTTP endpoint while statements pause and rebuild its domain",
+          "run": ["paused-endpoint", "--nodes", "1"]
+        },
+        {
+          "id": "paused-endpoint-3",
+          "shard": 7,
+          "budget_minutes": 12,
+          "note": "posts to an HTTP endpoint while statements pause and rebuild its domain",
+          "run": ["paused-endpoint", "--nodes", "3"]
+        },
+        {
           "id": "mixed-seed-136",
           "shard": 3,
           "budget_minutes": 60,

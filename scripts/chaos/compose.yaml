@@ -384,6 +384,46 @@ services:
     networks:
       - chaos
 
+  # The paused-endpoint client posts every record once, never again, from four workers through the
+  # nodes in turn, until the controller's stop file appears. Its ledger of posts goes to its log,
+  # which keeps every line of a run's posts.
+  paused-endpoint-load:
+    image: ${CHAOS_PYTHON_IMAGE:?CHAOS_PYTHON_IMAGE is required}
+    profiles:
+      - paused-endpoint
+    entrypoint:
+      - python3
+      - -I
+      - /opt/chaos/endpoint-client.py
+      - posts
+      - --host
+      - chaos-paused.example
+      - --path
+      - /records
+      - --targets
+      - ${CHAOS_ENDPOINT_TARGETS:-nervix-1:8080}
+      - --workers
+      - "4"
+      - --interval-ms
+      - "20"
+      - --input
+      - /opt/chaos/endpoints/paused-input.ndjson
+      - --control
+      - /opt/chaos/endpoints/control
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: load
+    volumes:
+      - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/endpoint-client.py:/opt/chaos/endpoint-client.py:ro
+      - ${CHAOS_ENDPOINT_DIR:?CHAOS_ENDPOINT_DIR is required}:/opt/chaos/endpoints:ro
+    logging:
+      driver: local
+      options:
+        max-file: "2"
+        max-size: 32m
+    networks:
+      - chaos
+
   # The WebSocket client keeps one connection to CHAOS_ENDPOINT_WEBSOCKET_TARGET open across the
   # replacement of its source, then opens a new one.
   endpoint-websocket:

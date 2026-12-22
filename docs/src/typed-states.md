@@ -1252,6 +1252,9 @@ Server endpoint configuration and ingestor availability are distinct states. The
 table contains configured definitions; a bound ingestor lifetime contains an optional prepared intake.
 Ingestor ending publishes absence through that lifetime before removing its route binding. A retained
 request or WebSocket cannot interpret absence as a replacement ingestor with the same node identity.
+An ending inside the ingestor's quiesce names a stand-in lifetime as its successor and replaces the
+binding with it in one publication; the stand-in's intake holds the quiesce and never the graph, so
+a request that follows the successor reaches the quiesce, not a replacement.
 A lease loaded before ending may complete; later admission sees absence. Domain replacement and
 teardown end the domain's lifetimes and replace all of its route definitions together, preserving
 other domains. Unbind names the exact binding allocation so a preceding ingestor's close cannot end

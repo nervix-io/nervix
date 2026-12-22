@@ -477,7 +477,28 @@ fn bolero_endpoint_sequences_preserve_visible_routes_and_intake_lifetimes() {
                 owner: DomainName,
                 key: HttpRouteKey,
                 handle: EndpointBinding<usize>,
+                /// Whether its own intake is present.
                 live: bool,
+                /// Whether a route, or its domain's withdrawn routes, list it.
+                listed: bool,
+                /// Whether it stands in for a source that handed over to it.
+                stands_in: bool,
+                /// The stand-in this source handed over to.
+                successor: Option<usize>,
+            }
+            // What a lifetime admits through now: its own intake, or else the intake of the
+            // stand-in it handed over to.
+            fn current_intake(bindings: &BTreeMap<usize, Binding>, id: usize) -> Option<usize> {
+                let binding = bindings.get(&id).assured("a checked source exists");
+                if binding.live {
+                    return Some(id);
+                }
+                binding.successor.filter(|successor| {
+                    bindings
+                        .get(successor)
+                        .assured("a successor is a recorded stand-in")
+                        .live
+                })
             }
             struct Retained {
                 route: Arc<EndpointIntakeRoute<usize>>,
@@ -489,7 +510,7 @@ fn bolero_endpoint_sequences_preserve_visible_routes_and_intake_lifetimes() {
             for (step, byte) in bytes.iter().copied().enumerate() {
                 let owner = domain((byte / 5) % 2);
                 let selected_key = key((byte / 10) % 2, (byte / 20) % 2);
-                match byte % 8 {
+                match byte % 10 {
                     0 => {
                         let kind = if byte & 128 == 0 {
                             EndpointType::Http
@@ -497,16 +518,23 @@ fn bolero_endpoint_sequences_preserve_visible_routes_and_intake_lifetimes() {
                             EndpointType::Websockets
                         };
                         routes.replace_domain(&owner, vec![(selected_key.clone(), endpoint(kind))]);
+                        // A stand-in on a route the domain still publishes stays there; every other
+                        // lifetime a route or the domain's withdrawn routes list ends.
+                        let was_withdrawn = withdrawn.remove(&owner).is_some();
+                        for binding in bindings.values_mut() {
+                            if binding.owner != owner || !binding.listed {
+                                continue;
+                            }
+                            if binding.stands_in && binding.key == selected_key && !was_withdrawn {
+                                continue;
+                            }
+                            binding.live = false;
+                            binding.listed = false;
+                        }
                         configured.insert(
                             owner.clone(),
                             ahash::HashMap::from_iter([(selected_key, kind)]),
                         );
-                        withdrawn.remove(&owner);
-                        for binding in bindings.values_mut() {
-                            if binding.owner == owner {
-                                binding.live = false;
-                            }
-                        }
                     }
                     1 => {
                         // A source binds a route its domain publishes, or one its domain's stop
@@ -523,6 +551,12 @@ fn bolero_endpoint_sequences_preserve_visible_routes_and_intake_lifetimes() {
                                 step,
                                 std::slice::from_ref(&selected_key),
                             );
+                            // The source replaces every stand-in of its identity without ending it.
+                            for binding in bindings.values_mut() {
+                                if binding.owner == owner && binding.stands_in {
+                                    binding.listed = false;
+                                }
+                            }
                             bindings.insert(
                                 step,
                                 Binding {
@@ -530,6 +564,9 @@ fn bolero_endpoint_sequences_preserve_visible_routes_and_intake_lifetimes() {
                                     key: selected_key,
                                     handle,
                                     live: true,
+                                    listed: true,
+                                    stands_in: false,
+                                    successor: None,
                                 },
                             );
                         }
@@ -539,6 +576,7 @@ fn bolero_endpoint_sequences_preserve_visible_routes_and_intake_lifetimes() {
                         if let Some(binding) = bindings.get_mut(&(usize::from(byte) % 64)) {
                             routes.unbind(&binding.handle, std::slice::from_ref(&binding.key));
                             binding.live = false;
+                            binding.listed = false;
                         }
                     }
                     3 => {
@@ -546,8 +584,9 @@ fn bolero_endpoint_sequences_preserve_visible_routes_and_intake_lifetimes() {
                         configured.remove(&owner);
                         withdrawn.remove(&owner);
                         for binding in bindings.values_mut() {
-                            if binding.owner == owner {
+                            if binding.owner == owner && binding.listed {
                                 binding.live = false;
+                                binding.listed = false;
                             }
                         }
                     }
@@ -557,7 +596,10 @@ fn bolero_endpoint_sequences_preserve_visible_routes_and_intake_lifetimes() {
                         withdrawn.clear();
                         installed = false;
                         for binding in bindings.values_mut() {
-                            binding.live = false;
+                            if binding.listed {
+                                binding.live = false;
+                                binding.listed = false;
+                            }
                         }
                     }
                     5 => {
@@ -572,14 +614,69 @@ fn bolero_endpoint_sequences_preserve_visible_routes_and_intake_lifetimes() {
                             configured.insert(owner, domain_routes);
                         }
                     }
-                    _ => {
+                    7 => {
                         routes.mark_installed();
                         installed = true;
                     }
+                    8 => {
+                        // A running source stops while its ingestor's quiesce is engaged and hands
+                        // over to a stand-in.
+                        let id = usize::from(byte) % 64;
+                        let handed = bindings.get(&id).and_then(|source| {
+                            (source.live && source.listed && !source.stands_in).then(|| {
+                                let stand_in = routes.hand_over(
+                                    &source.handle,
+                                    step,
+                                    std::slice::from_ref(&source.key),
+                                );
+                                (source.owner.clone(), source.key.clone(), stand_in)
+                            })
+                        });
+                        if let Some((owner, key, handle)) = handed {
+                            // A newer source of the same identity on the route keeps it alone.
+                            let newer = bindings.iter().any(|(other, binding)| {
+                                *other != id
+                                    && binding.owner == owner
+                                    && binding.key == key
+                                    && binding.live
+                                    && binding.listed
+                                    && !binding.stands_in
+                            });
+                            let source = bindings.get_mut(&id).assured("the source was just read");
+                            source.live = false;
+                            source.listed = false;
+                            source.successor = Some(step);
+                            bindings.insert(
+                                step,
+                                Binding {
+                                    owner,
+                                    key,
+                                    handle,
+                                    live: true,
+                                    listed: !newer,
+                                    stands_in: true,
+                                    successor: None,
+                                },
+                            );
+                        }
+                    }
+                    _ => {
+                        // The quiesce the domain's stand-ins admit into is gone.
+                        routes.end_stand_ins(&identity(&owner));
+                        for binding in bindings.values_mut() {
+                            if binding.owner == owner && binding.stands_in && binding.listed {
+                                binding.live = false;
+                                binding.listed = false;
+                            }
+                        }
+                    }
                 }
-                for (id, binding) in &bindings {
-                    let expected = if binding.live { Some(id) } else { None };
-                    assert_eq!(binding.handle.intake().as_deref(), expected);
+                for id in bindings.keys() {
+                    let binding = bindings.get(id).assured("the key was just read");
+                    assert_eq!(
+                        binding.handle.intake().as_deref().copied(),
+                        current_intake(&bindings, *id)
+                    );
                 }
                 for host in 0..2 {
                     for path in 0..2 {
@@ -605,11 +702,12 @@ fn bolero_endpoint_sequences_preserve_visible_routes_and_intake_lifetimes() {
                             .into_route()
                             .assured("the reference contains a configured route");
                         assert_eq!(actual.endpoint_type(), kind);
-                        // A route lists every live source bound to it whose domain's stop has not
-                        // withdrawn it, in the order the sources were bound.
+                        // A route lists every live source and stand-in on it whose domain's stop has
+                        // not withdrawn it, in the order the table created them.
                         let mut expected = Vec::new();
                         for (id, binding) in &bindings {
                             if binding.live
+                                && binding.listed
                                 && binding.key == key
                                 && !withdrawn.contains_key(&binding.owner)
                             {
@@ -629,18 +727,122 @@ fn bolero_endpoint_sequences_preserve_visible_routes_and_intake_lifetimes() {
                     }
                 }
                 for snapshot in &retained {
-                    let mut expected = Vec::new();
-                    for id in &snapshot.intakes {
-                        if bindings
-                            .get(id)
-                            .assured("a retained route names an existing source")
-                            .live
-                        {
-                            expected.push(*id);
-                        }
-                    }
+                    // A retained route admits through each lifetime it lists as that lifetime does
+                    // now: through its own intake, the stand-in it handed over to, or not at all.
+                    let expected: Vec<usize> = snapshot
+                        .intakes
+                        .iter()
+                        .filter_map(|id| current_intake(&bindings, *id))
+                        .collect();
                     assert_eq!(intakes(&snapshot.route), expected);
                 }
             }
         });
+}
+
+/// A source that stops while its ingestor's quiesce is engaged leaves a stand-in on its routes. A
+/// request that still holds the stopped source reaches the stand-in, the domain's next installation
+/// keeps it, and the ingestor's next source replaces it without ending it.
+#[test]
+fn a_source_stopping_inside_its_quiesce_leaves_a_stand_in_until_its_next_source_binds() {
+    let routes = EndpointIntakeRoutes::default();
+    let owner = domain(0);
+    let keys = [key(0, 0)];
+    let definitions = || vec![(keys[0].clone(), endpoint(EndpointType::Http))];
+    routes.replace_domain(&owner, definitions());
+    let source = routes.bind(identity(&owner), 1, &keys);
+    let retained = routes
+        .resolve("host0.example.com", "/path0")
+        .into_route()
+        .assured("the route is installed");
+
+    routes.hand_over(&source, 2, &keys);
+    let (lease, _handoff) = retained.bindings()[0]
+        .borrow_for_handoff()
+        .assured("a request that holds the stopped source reaches its stand-in");
+    assert_eq!(lease.as_deref(), Some(&2));
+    let standing = routes
+        .resolve("host0.example.com", "/path0")
+        .into_route()
+        .assured("the stand-in keeps the route");
+    assert_eq!(intakes(&standing), vec![2]);
+
+    routes.replace_domain(&owner, definitions());
+    let reinstalled = routes
+        .resolve("host0.example.com", "/path0")
+        .into_route()
+        .assured("the domain's next installation keeps the route");
+    assert_eq!(intakes(&reinstalled), vec![2]);
+
+    let next = routes.bind(identity(&owner), 3, &keys);
+    let current = routes
+        .resolve("host0.example.com", "/path0")
+        .into_route()
+        .assured("the next source takes the route");
+    assert_eq!(intakes(&current), vec![3]);
+    assert_eq!(
+        standing.bindings()[0].intake().as_deref(),
+        Some(&2),
+        "a request that still holds the replaced stand-in keeps reaching the quiesce"
+    );
+    routes.unbind(&next, &keys);
+}
+
+/// Ending an ingestor's stand-ins, once the quiesce they admit into is gone, withdraws them and ends
+/// what a request that still holds the stopped source would reach.
+#[test]
+fn ending_an_ingestors_stand_ins_withdraws_them() {
+    let routes = EndpointIntakeRoutes::default();
+    let owner = domain(0);
+    let keys = [key(0, 0)];
+    routes.replace_domain(
+        &owner,
+        vec![(keys[0].clone(), endpoint(EndpointType::Http))],
+    );
+    let source = routes.bind(identity(&owner), 1, &keys);
+    let retained = routes
+        .resolve("host0.example.com", "/path0")
+        .into_route()
+        .assured("the route is installed");
+    routes.hand_over(&source, 2, &keys);
+
+    routes.end_stand_ins(&identity(&owner));
+    let current = routes
+        .resolve("host0.example.com", "/path0")
+        .into_route()
+        .assured("the endpoint definition stays published");
+    assert_eq!(intakes(&current), Vec::<usize>::new());
+    assert!(retained.bindings()[0].borrow_for_handoff().is_none());
+}
+
+/// A source that hands over after the next source of its ingestor already bound leaves the route to
+/// that next source alone, so no request reaches both, while a request that still holds the stopped
+/// source reaches the stand-in.
+#[test]
+fn a_hand_over_after_the_next_source_bound_leaves_the_route_to_it() {
+    let routes = EndpointIntakeRoutes::default();
+    let owner = domain(0);
+    let keys = [key(0, 0)];
+    routes.replace_domain(
+        &owner,
+        vec![(keys[0].clone(), endpoint(EndpointType::Http))],
+    );
+    let stopping = routes.bind(identity(&owner), 1, &keys);
+    let retained = routes
+        .resolve("host0.example.com", "/path0")
+        .into_route()
+        .assured("the route is installed");
+    let next = routes.bind(identity(&owner), 2, &keys);
+
+    routes.hand_over(&stopping, 3, &keys);
+    let current = routes
+        .resolve("host0.example.com", "/path0")
+        .into_route()
+        .assured("the next source keeps the route");
+    assert_eq!(intakes(&current), vec![2]);
+    let (lease, _handoff) = retained.bindings()[0]
+        .borrow_for_handoff()
+        .assured("a request that holds the stopped source reaches its stand-in");
+    assert_eq!(lease.as_deref(), Some(&3));
+    routes.unbind(&next, &keys);
 }

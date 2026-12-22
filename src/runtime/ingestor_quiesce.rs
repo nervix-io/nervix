@@ -579,6 +579,15 @@ pub(in crate::runtime) enum IngestorQuiesceIntake {
 mod arriving;
 pub(in crate::runtime) use arriving::ArrivingQuiesceIntake;
 
+/// Whether an endpoint request a quiesce takes can be let in live while the quiesce is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndpointRetention {
+    /// A running copy of the ingestor took it, so it goes in live when nothing waits ahead of it.
+    LiveWhenOpen,
+    /// A stand-in took it, so it waits in the pause buffer for the ingestor's next copy.
+    ForNextCopy,
+}
+
 pub(super) enum EndpointPauseIntake<'a> {
     Live,
     Buffered,
@@ -942,13 +951,67 @@ impl IngestorQuiesceControl {
             BufferedIngestMetadata::retain(&metadata),
             observed_at,
         );
-        self.retain_endpoint(payload, deadline)
+        self.retain_endpoint(payload, deadline, EndpointRetention::LiveWhenOpen)
+    }
+
+    /// Decides a complete request that reached this ingestor through the stand-in a copy of it left
+    /// when the copy stopped while this quiesce was engaged. Nothing is let in live, since no copy
+    /// runs behind a stand-in. While the quiesce holds, the mode decides as it does for any request.
+    /// Once it has ended, a request that `carries_over` to the ingestor's next copy, as an HTTP
+    /// request does, waits in the pause buffer until that copy delivers it, under the declared
+    /// `BUFFER` bound or the declared refusal; anything else is refused as an ended intake refuses
+    /// it, so a WebSocket connection reaches the next copy anew.
+    pub(super) fn hold_endpoint(
+        &self,
+        payload: &[u8],
+        metadata: IngestMetadataRow<'_>,
+        observed_at: Timestamp,
+        deadline: Option<nervix_primitives::time::Instant>,
+        carries_over: bool,
+    ) -> EndpointPauseIntake<'_> {
+        match self.decision() {
+            IngestorQuiesceDecision::Quiesced { handling, .. }
+                if !matches!(handling, IngestorQuiesceHandling::EndpointBuffer { .. }) =>
+            {
+                self.record_rejected(1);
+                return EndpointPauseIntake::Refused {
+                    cause: EndpointAdmissionRefusal::Suspended,
+                    retry_after: handling.retry_after(),
+                };
+            }
+            IngestorQuiesceDecision::Open if !carries_over => {
+                self.record_rejected(1);
+                return EndpointPauseIntake::Refused {
+                    cause: EndpointAdmissionRefusal::IntakeEnded,
+                    retry_after: None,
+                };
+            }
+            _ => {}
+        }
+        let payload = BufferedIngestPayload::new(
+            payload,
+            BufferedIngestMetadata::retain(&metadata),
+            observed_at,
+        );
+        self.retain_endpoint(payload, deadline, EndpointRetention::ForNextCopy)
+    }
+
+    /// The `MAX SIZE` of the `BUFFER` this ingestor declares, or `None` when it declares another
+    /// mode.
+    fn declared_endpoint_buffer(&self) -> Option<usize> {
+        match &self.published.load().modes.active {
+            IngestQuiesceMode::EndpointBuffer { max_size, .. } => {
+                Some(quiesce_max_size_bytes(max_size))
+            }
+            _ => None,
+        }
     }
 
     fn retain_endpoint(
         &self,
         payload: BufferedIngestPayload,
         deadline: Option<nervix_primitives::time::Instant>,
+        retention: EndpointRetention,
     ) -> EndpointPauseIntake<'_> {
         let mut buffer = self.buffer.lock();
         if buffer.endpoint().ended {
@@ -959,13 +1022,32 @@ impl IngestorQuiesceControl {
         }
         let (max_size, response) = match self.decision() {
             IngestorQuiesceDecision::Open => {
-                if buffer.retained_records() == 0 {
+                if buffer.retained_records() == 0 && retention == EndpointRetention::LiveWhenOpen {
                     return EndpointPauseIntake::Live;
                 }
-                let max_size = buffer
-                    .endpoint()
-                    .max_size
-                    .verified("an endpoint has a budget while its pause buffer drains");
+                let budget = if buffer.retained_records() == 0 {
+                    // Nothing waits, so this is a request a stand-in keeps for the ingestor's next
+                    // copy, under the bound the ingestor declares.
+                    self.declared_endpoint_buffer()
+                } else {
+                    Some(
+                        buffer
+                            .endpoint()
+                            .max_size
+                            .verified("an endpoint has a budget while its pause buffer drains"),
+                    )
+                };
+                let Some(max_size) = budget else {
+                    // An ingestor that declares no buffer refuses as its mode declares.
+                    self.record_rejected(1);
+                    return EndpointPauseIntake::Refused {
+                        cause: EndpointAdmissionRefusal::Suspended,
+                        retry_after: IngestorQuiesceHandling::declared_by(
+                            &self.published.load().modes.active,
+                        )
+                        .retry_after(),
+                    };
+                };
                 (max_size, EndpointPauseResponse::AfterResume)
             }
             IngestorQuiesceDecision::Quiesced {
@@ -1055,6 +1137,33 @@ impl IngestorQuiesceControl {
                 ..
             }
         ) || self.buffered_records.load(Ordering::SeqCst) != 0
+    }
+
+    /// Waits as [`Self::wait_for_change_since`] does, and also returns once the ingestor can take a
+    /// retained payload out for delivery. A stand-in of the ingestor keeps a request for it while
+    /// this quiesce is open, which can land after the ingestor's last look found nothing to
+    /// deliver: the wait registers for the notification that retention sends before it looks at
+    /// the buffer, so that notification is never missed.
+    pub(in crate::runtime) async fn wait_for_change_or_delivery(
+        &self,
+        observation: &mut IngestorQuiesceObservation,
+    ) {
+        let changed = self.changed.notified();
+        let mut changed = std::pin::pin!(changed);
+        changed.as_mut().enable();
+        let current = self.published.load_full();
+        if !StdArc::ptr_eq(&observation.publication, &current) {
+            observation.publication = current;
+            return;
+        }
+        if current.decision.cause().is_none()
+            && self.buffered_records.load(Ordering::SeqCst) != 0
+            && self.buffer.lock().can_take()
+        {
+            return;
+        }
+        changed.await;
+        observation.publication = self.published.load_full();
     }
 
     /// Waits until this ingestor is quiesced, which a delivery of a retained payload must not
@@ -1511,6 +1620,8 @@ impl Runtime {
         if let Some((_, control)) = self.inner.ingestor_quiescence.remove(&key) {
             control.terminate();
         }
+        // An endpoint ingestor's stand-ins admit only into the quiesce that ended here.
+        self.inner.endpoint_intake_routes.end_stand_ins(&key.entity);
     }
 
     pub(super) fn clear_domain_ingestor_quiescence(&self, domain: &DomainName) {
