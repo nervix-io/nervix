@@ -209,6 +209,8 @@ use crate::{
 #[cfg(feature = "benchmarks")]
 #[doc(hidden)]
 pub mod admitted_work_benchmark;
+#[cfg(test)]
+mod arrow_column_cases;
 mod backup_capture_fence;
 mod backup_state;
 mod branch_aggregated_state;
