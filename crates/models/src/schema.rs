@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use strum::{AsRefStr, EnumIter};
 use thiserror::Error;
 
-use crate::{FieldName, SchemaName, WireSchemaName};
+use crate::{DecimalType, FieldName, SchemaName, WireSchemaName};
 
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
@@ -524,6 +524,8 @@ pub enum ParseAsType {
     String,
     Datetime,
     Duration,
+    /// An exact decimal of fixed digits, such as `DECIMAL<10, 2>`.
+    Decimal(DecimalType),
     F32,
     F64,
     Array {
@@ -539,28 +541,6 @@ pub enum ParseAsType {
 }
 
 impl ParseAsType {
-    /// Scalar choices for a structured schema editor. Collection types are built around one of
-    /// these values, so every nested level keeps its exact semantic type and declaration order.
-    pub fn scalar_variants() -> &'static [Self] {
-        &[
-            Self::U8,
-            Self::I8,
-            Self::U16,
-            Self::I16,
-            Self::U32,
-            Self::I32,
-            Self::U64,
-            Self::I64,
-            Self::Bool,
-            Self::String,
-            Self::Datetime,
-            Self::Duration,
-            Self::F32,
-            Self::F64,
-            Self::Bytes,
-        ]
-    }
-
     pub fn contains_bytes(&self) -> bool {
         match self {
             Self::Bytes => true,
@@ -573,6 +553,21 @@ impl ParseAsType {
     /// beneath every `ARRAY` and `VEC` level.
     pub fn holds_duration(&self) -> bool {
         *self.innermost_element() == Self::Duration
+    }
+
+    /// Whether a value of this type is or holds a `DECIMAL`: the type itself, or the element
+    /// beneath every `ARRAY` and `VEC` level.
+    pub fn holds_decimal(&self) -> bool {
+        matches!(self.innermost_element(), Self::Decimal(_))
+    }
+
+    /// The decimal type of a value of this type, or of the element beneath every `ARRAY` and `VEC`
+    /// level, when it is a `DECIMAL`.
+    pub fn innermost_decimal(&self) -> Option<DecimalType> {
+        match self.innermost_element() {
+            Self::Decimal(decimal) => Some(*decimal),
+            _ => None,
+        }
     }
 
     /// The scalar type beneath every `ARRAY` and `VEC` level: the type itself when it is a scalar.
@@ -598,6 +593,106 @@ impl ParseAsType {
     }
 }
 
+/// One kind of scalar type, as a schema editor offers them and a generator draws them: every scalar
+/// type without parameters, each its own kind, and `DECIMAL`, whose digits are chosen apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, strum::Display, strum::EnumIter)]
+#[strum(serialize_all = "UPPERCASE")]
+pub enum ScalarKind {
+    U8,
+    I8,
+    U16,
+    I16,
+    U32,
+    I32,
+    U64,
+    I64,
+    Bool,
+    String,
+    Datetime,
+    Duration,
+    Decimal,
+    F32,
+    F64,
+    Bytes,
+}
+
+impl ScalarKind {
+    /// Every kind, in the order an editor lists them.
+    pub const ALL: [Self; 16] = [
+        Self::U8,
+        Self::I8,
+        Self::U16,
+        Self::I16,
+        Self::U32,
+        Self::I32,
+        Self::U64,
+        Self::I64,
+        Self::Bool,
+        Self::String,
+        Self::Datetime,
+        Self::Duration,
+        Self::Decimal,
+        Self::F32,
+        Self::F64,
+        Self::Bytes,
+    ];
+
+    /// The one type of this kind, or absence for `DECIMAL`, whose type also names its digits.
+    pub const fn parameterless(self) -> Option<ParseAsType> {
+        let ty = match self {
+            Self::U8 => ParseAsType::U8,
+            Self::I8 => ParseAsType::I8,
+            Self::U16 => ParseAsType::U16,
+            Self::I16 => ParseAsType::I16,
+            Self::U32 => ParseAsType::U32,
+            Self::I32 => ParseAsType::I32,
+            Self::U64 => ParseAsType::U64,
+            Self::I64 => ParseAsType::I64,
+            Self::Bool => ParseAsType::Bool,
+            Self::String => ParseAsType::String,
+            Self::Datetime => ParseAsType::Datetime,
+            Self::Duration => ParseAsType::Duration,
+            Self::Decimal => return None,
+            Self::F32 => ParseAsType::F32,
+            Self::F64 => ParseAsType::F64,
+            Self::Bytes => ParseAsType::Bytes,
+        };
+        Some(ty)
+    }
+
+    /// The type of this kind: its one type, or for `DECIMAL` the decimal of `decimal`'s digits.
+    pub fn with_decimal(self, decimal: DecimalType) -> ParseAsType {
+        match self.parameterless() {
+            Some(ty) => ty,
+            None => ParseAsType::Decimal(decimal),
+        }
+    }
+
+    /// The kind of a scalar type, or absence for an `ARRAY` or `VEC`.
+    pub const fn of(ty: &ParseAsType) -> Option<Self> {
+        let kind = match ty {
+            ParseAsType::U8 => Self::U8,
+            ParseAsType::I8 => Self::I8,
+            ParseAsType::U16 => Self::U16,
+            ParseAsType::I16 => Self::I16,
+            ParseAsType::U32 => Self::U32,
+            ParseAsType::I32 => Self::I32,
+            ParseAsType::U64 => Self::U64,
+            ParseAsType::I64 => Self::I64,
+            ParseAsType::Bool => Self::Bool,
+            ParseAsType::String => Self::String,
+            ParseAsType::Datetime => Self::Datetime,
+            ParseAsType::Duration => Self::Duration,
+            ParseAsType::Decimal(_) => Self::Decimal,
+            ParseAsType::F32 => Self::F32,
+            ParseAsType::F64 => Self::F64,
+            ParseAsType::Bytes => Self::Bytes,
+            ParseAsType::Array { .. } | ParseAsType::Vec { .. } => return None,
+        };
+        Some(kind)
+    }
+}
+
 impl std::fmt::Display for ParseAsType {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -616,6 +711,7 @@ impl std::fmt::Display for ParseAsType {
             Self::Bytes => formatter.write_str("BYTES"),
             Self::Datetime => formatter.write_str("DATETIME"),
             Self::Duration => formatter.write_str("DURATION"),
+            Self::Decimal(decimal) => write!(formatter, "{decimal}"),
             Self::Vec { element } => write!(formatter, "VEC<{element}>"),
             Self::Array { element, len } => write!(formatter, "ARRAY<{element}, {len}>"),
         }

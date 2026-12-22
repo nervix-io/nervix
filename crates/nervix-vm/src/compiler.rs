@@ -9,7 +9,7 @@ use arrow_array::{BooleanArray, DurationNanosecondArray, StringArray};
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_models::{HeaderValues, ParseAsType};
+use nervix_models::{DecimalType, HeaderValues, ParseAsType};
 use nervix_primitives::sync::StdArc;
 
 use crate::{
@@ -38,7 +38,7 @@ use crate::{
         ArmExecution, BitwiseOperation, BuiltinLowering, CaseMapping, FloatClass, IntegerBits as _,
         NullPropagation, binary_descriptor, binary_output_type, builtin_descriptor,
         builtin_semantics_for_lowering, builtin_signature, cast_descriptor, expr_semantics,
-        is_temporal_arithmetic, unary_descriptor,
+        holds_decimal, is_temporal_arithmetic, unary_descriptor,
     },
     text_search::ContainsAnyCall,
     total::{TotalFunction, require_total_result},
@@ -606,13 +606,16 @@ impl Compiler {
         }
     }
 
-    fn injected_window_aggregate_call_type(
+    /// The type of a window aggregate call's first argument, which each aggregate's own typing
+    /// reads, once the call passes the checks every aggregate shares: the arity its function
+    /// expects, and no DECIMAL in any argument, a list element included, since no aggregate takes
+    /// one yet.
+    fn window_aggregate_first_argument_type(
         &self,
-        invocation: &WindowAggregateInvocation,
+        function: WindowAggregateFunction,
         args: &[SpannedExpr],
         span: Span,
     ) -> error_stack::Result<DataType, CompileError> {
-        let function = invocation.function;
         if args.len() != function.expected_arity() {
             return Err(Report::new(CompileError {
                 code: CompileErrorCode::InvalidFunctionArity,
@@ -626,6 +629,34 @@ impl Compiler {
             }));
         }
         let first_type = self.infer_expr_type(&args[0])?;
+        for (index, argument) in args.iter().enumerate() {
+            let argument_type = if index == 0 {
+                first_type.clone()
+            } else {
+                self.infer_expr_type(argument)?
+            };
+            if holds_decimal(&argument_type) {
+                return Err(Report::new(CompileError {
+                    code: CompileErrorCode::TypeMismatch,
+                    message: format!(
+                        "function '{}' takes no DECIMAL argument, found {argument_type:?}",
+                        function.plexus_name()
+                    ),
+                    span: argument.span,
+                }));
+            }
+        }
+        Ok(first_type)
+    }
+
+    fn injected_window_aggregate_call_type(
+        &self,
+        invocation: &WindowAggregateInvocation,
+        args: &[SpannedExpr],
+        span: Span,
+    ) -> error_stack::Result<DataType, CompileError> {
+        let function = invocation.function;
+        let first_type = self.window_aggregate_first_argument_type(function, args, span)?;
         match function {
             WindowAggregateFunction::CollectArray => {
                 let Some(width) = self.window_message_width else {
@@ -1570,7 +1601,10 @@ impl Compiler {
                 continue;
             };
             if let Some(expected_type) = &operand_type {
-                if expected_type != &element_type {
+                // Decimals compare by the numbers they hold, so an element may have other digits.
+                let both_decimal = DecimalType::of_arrow(expected_type).is_some()
+                    && DecimalType::of_arrow(&element_type).is_some();
+                if expected_type != &element_type && !both_decimal {
                     let position = SetElementDefect::position(index);
                     return Err(Report::new(CompileError {
                         code: CompileErrorCode::TypeMismatch,
@@ -1681,7 +1715,18 @@ impl Compiler {
                 };
 
                 let Some(output_type) = binary_output_type(*op, &left_type, &right_type) else {
-                    let (code, message) = if left_type == right_type {
+                    let decimal_operand = DecimalType::of_arrow(&left_type).is_some()
+                        || DecimalType::of_arrow(&right_type).is_some();
+                    let (code, message) = if decimal_operand && !op.is_comparison() {
+                        (
+                            CompileErrorCode::UnsupportedBinary,
+                            format!(
+                                "operator {op:?} is not valid for {:?} and {:?}: a DECIMAL takes \
+                                 comparisons only",
+                                left_type, right_type
+                            ),
+                        )
+                    } else if left_type == right_type {
                         (
                             CompileErrorCode::UnsupportedBinary,
                             format!("operator {op:?} is not valid for {:?}", left_type),
@@ -1899,7 +1944,11 @@ impl Compiler {
                 let operand_type = self.infer_expr_type_expected(operand, target.as_ref())?;
                 let low_type = self.infer_expr_type_expected(low, target.as_ref())?;
                 let high_type = self.infer_expr_type_expected(high, target.as_ref())?;
-                if low_type != operand_type || high_type != operand_type {
+                // Decimals compare by the numbers they hold, so the bounds may have other digits.
+                let all_decimal = [&operand_type, &low_type, &high_type]
+                    .into_iter()
+                    .all(|data_type| DecimalType::of_arrow(data_type).is_some());
+                if !all_decimal && (low_type != operand_type || high_type != operand_type) {
                     return Err(Report::new(CompileError {
                         code: CompileErrorCode::TypeMismatch,
                         message: format!(

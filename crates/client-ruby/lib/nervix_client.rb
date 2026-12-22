@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'bigdecimal'
 require 'rbconfig'
 require_relative 'nervix_client/build'
 

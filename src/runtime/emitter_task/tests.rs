@@ -225,6 +225,33 @@ fn an_emitter_names_the_tls_file_its_client_cannot_read_unless_its_connector_des
     );
 }
 
+/// An emitter whose client names a damaged TLS file shows that file with its damage.
+#[test]
+fn an_emitter_names_the_damaged_tls_file_of_its_client() {
+    let directory = tempfile::tempdir().assured("a temporary directory can be created");
+    let key = directory.path().join("client.key");
+    std::fs::write(
+        &key,
+        "-----BEGIN PRIVATE KEY-----MadeUp-----END PRIVATE KEY-----",
+    )
+    .assured("the fixture is writable");
+    let damaged = nervix_connector::TlsFile::read(key.clone(), "TLS private key")
+        .assured("the fixture was just written")
+        .required_private_key()
+        .expect_err("a key on one line is a section without an end")
+        .change_context(nervix_connector::EmitterOpenError::InvalidConfiguration {
+            connector: "HTTP",
+        })
+        .change_context(EmitterRuntimeError::InitializeConnector);
+    assert_eq!(
+        emitter_error_message(&damaged),
+        format!(
+            "TLS private key '{}' has a PEM section without an end",
+            key.display()
+        )
+    );
+}
+
 #[test]
 fn emitter_error_classification_is_explicit_for_every_context() {
     for retryable in [

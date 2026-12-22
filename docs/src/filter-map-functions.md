@@ -267,6 +267,7 @@ names:
 | `BYTES` | `Binary` |
 | `DATETIME` | `Datetime`, or `Timestamp(Nanosecond, Some("+00:00"))` |
 | `DURATION` | `Duration`, or `Duration(Nanosecond)` |
+| `DECIMAL<p, s>` | `DECIMAL<p, s>`, or `Decimal128(p, s)` up to 38 digits and `Decimal256(p, s)` above |
 | `ARRAY`, `VEC` | `FixedSizeList(...)`, `List(...)`, or `Generic` |
 
 ## Literals
@@ -303,8 +304,9 @@ A number literal takes its type from its place, so it rarely needs a conversion.
 - the elements of the list `contains` searches, or the declared parameter of a UDF.
 
 An integer literal takes any integer type and a float literal takes `F32` or `F64`, never the other
-kind: compare an `F32` field with `1.0`, because `1` is refused. A number its type cannot hold
-refuses the statement, such as `integer literal 300 is out of range for UInt8`.
+kind: compare an `F32` field with `1.0`, because `1` is refused. No literal is a `DECIMAL`, so a
+number written in the place of one is refused too. A number its type cannot hold refuses the
+statement, such as `integer literal 300 is out of range for UInt8`.
 
 Where nothing supplies a type, an integer literal is `I64` and a float literal is `F64`. That is so
 for the operand of a conversion, a value on its own in an emitter's `VALUES`, the whole argument of
@@ -496,8 +498,14 @@ A simple `CASE`, `IN`, and `nullif(a, b)` use the same equality rule. Use the
 [array and vector functions](#array-and-vector-functions) to compare elements of `ARRAY` and `VEC`.
 
 The ordering comparisons `<`, `<=`, `>`, and `>=` accept two numeric, `STRING`, `DATETIME`, or
-`DURATION` operands of the same exact type. A shorter duration orders before a longer one.
-An ordering comparison with a null operand returns null.
+`DURATION` operands of the same exact type, or two `DECIMAL` operands of any digits. A shorter
+duration orders before a longer one. An ordering comparison with a null operand returns null.
+
+Decimals are the one exception to the exact-type rule of comparisons: `=`, `!=`, `<`, `<=`, `>`,
+`>=` and `IS [NOT] DISTINCT FROM` compare two decimals of any digits by their numbers, exactly, so
+`19.9` of a `DECIMAL<10, 1>` equals `19.90` of a `DECIMAL<40, 4>`. A decimal and a number of
+another kind, a float or an integer, are refused with `binary operator '…' requires matching
+operand types`. See [Decimals](schemas-and-codecs.md#decimals).
 
 - `BYTES` values compare octet by octet. `STRING` values compare by Unicode code point,
   which is also the order of their UTF-8 bytes. String comparison is case-sensitive.
@@ -534,9 +542,11 @@ produced by a tolerant conversion is a valid member. A failing conversion such a
 `CAST::<U8>(300)` refuses the statement. To test a value against other fields, compare it
 with `=` and combine the comparisons with `OR`.
 
-The operand may be a bare `NULL` or have any numeric type, `BOOL`, `STRING`, `DATETIME`, or
-`DURATION`. The operand and every element with a declared type must share that exact type, which
-each number literal in the set takes, as in `input.priority IN (1, 2, NULL)`.
+The operand may be a bare `NULL` or have any numeric type, `BOOL`, `STRING`, `DATETIME`,
+`DURATION`, or `DECIMAL`. The operand and every element with a declared type must share that exact
+type, which each number literal in the set takes, as in `input.priority IN (1, 2, NULL)`. A decimal
+operand takes decimal elements of any digits instead, each compared by its number. No literal
+writes a decimal, so a decimal set holds only `NULL` until a constant decimal can be written.
 
 Membership always returns a required `BOOL`. A value is in the set if it equals any element.
 For example, `NULL IN (1, NULL)` is true and `NULL IN (1)` is false. `NOT IN` reverses that answer.
@@ -552,8 +562,9 @@ elements still costs each message one lookup.
 
 `x BETWEEN low AND high` is `x >= low AND x <= high` with `x` computed once, so an operand that fails
 reports its error once. The operand and both bounds must have one exact type: any numeric type,
-`STRING`, `DATETIME`, or `DURATION`, the types `<` orders. Both bounds are inclusive, and a range whose low bound
-is above its high bound holds no value; the bounds are never swapped.
+`STRING`, `DATETIME`, or `DURATION`, the types `<` orders, or decimals of any digits, which compare
+by their numbers. Both bounds are inclusive, and a range whose low bound is above its high bound
+holds no value; the bounds are never swapped.
 
 Nulls follow `AND`: a null operand makes the result null, and a null bound makes it null unless the
 comparison with the other bound is false, which makes it false. NaN lies in no range, so `BETWEEN`
@@ -572,7 +583,11 @@ result null. A number literal takes the type of the other operand, so `input.cou
 any integer field. Two fields of different types are rejected with `binary operator Add requires
 matching operand types, found UInt32 and Int64`; convert one of them with [`CAST`](#conversions).
 `+` does not join text, which [`concat`](#string-functions) does. A `DURATION` and a `DATETIME` take
-only the operators [Duration And Datetime Arithmetic](#duration-and-datetime-arithmetic) lists.
+only the operators [Duration And Datetime Arithmetic](#duration-and-datetime-arithmetic) lists. A
+`DECIMAL` takes comparisons only: an arithmetic operator, a numeric or rounding function, an
+aggregate, or a list arithmetic function over a decimal is refused, an operator with `operator Add
+is not valid for Decimal128(10, 2) and Decimal128(10, 2): a DECIMAL takes comparisons only` and a
+function with its numeric-input refusal.
 
 Arithmetic is checked. An operation whose result its type cannot hold reports a per-message error
 and yields null for that message, instead of wrapping, saturating, or producing NaN or an infinity.
@@ -881,6 +896,7 @@ Nervix refuses a conversion that can never succeed when it validates the stateme
 | `PARSE` of a value that is not a `STRING` | `PARSE requires a STRING operand, found Int64. To convert a typed value, use CAST` |
 | `BYTES` to another type, or another type to `BYTES` | `BYTES conversions require bytes_from_utf8, bytes_to_utf8, base64 or hex functions` |
 | `DURATION` to another type, or another type to `DURATION` | `a DURATION converts to no other type, and no other type converts to a DURATION` |
+| `DECIMAL` to another type or to other digits, or another type to `DECIMAL` | `a DECIMAL converts to no other type and to no DECIMAL of other digits, and no other type converts to a DECIMAL` |
 | `PARSE` with a `STRING` result | `PARSE cannot return STRING` |
 | `CAST` of a `STRING` to another type | `to read a Int64 value from STRING, use PARSE` |
 | `BOOL` to `DATETIME`, or `DATETIME` to `BOOL` | `BOOL and DATETIME cannot be converted directly` |
@@ -1009,8 +1025,9 @@ explicitly`; read the text as a `STRING` and convert it with [`PARSE`](#scalar-v
 [`parse_datetime`](#reading-text) for a `DATETIME`, or with a [bytes
 function](#bytes-encodings-and-hashes) for `BYTES`. JSON has no duration either, and no function
 reads one from text, so `DURATION`, including as an element, rejects the statement with
-`JSON_VALUE cannot read DURATION, which no JSON value is`. A value is never converted between
-kinds: a number is not read as text, and text is not read as a number.
+`JSON_VALUE cannot read DURATION, which no JSON value is`. A `DECIMAL`, including as an element,
+rejects the statement with `DECIMAL<p, s>, which a JSON read does not produce`. A value is never
+converted between kinds: a number is not read as text, and text is not read as a number.
 
 | Declared type | Reads | Fails for |
 | --- | --- | --- |

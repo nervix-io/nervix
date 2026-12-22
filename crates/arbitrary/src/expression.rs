@@ -33,25 +33,6 @@ const FUNCTIONS: [&str; 22] = [
     "log",
 ];
 
-/// Every scalar type a conversion names.
-const SCALAR_TYPES: [ParseAsType; 15] = [
-    ParseAsType::U8,
-    ParseAsType::I8,
-    ParseAsType::U16,
-    ParseAsType::I16,
-    ParseAsType::U32,
-    ParseAsType::I32,
-    ParseAsType::U64,
-    ParseAsType::I64,
-    ParseAsType::Bool,
-    ParseAsType::String,
-    ParseAsType::Datetime,
-    ParseAsType::Duration,
-    ParseAsType::F32,
-    ParseAsType::F64,
-    ParseAsType::Bytes,
-];
-
 const BINARY_OPERATORS: [BinaryOperator; 15] = [
     BinaryOperator::Add,
     BinaryOperator::Subtract,
@@ -453,7 +434,7 @@ impl Arbitrary<'_> {
 
     fn declared_type_within(&mut self, depth: u8) -> ParseAsType {
         if depth == 0 {
-            return self.entropy.pick(SCALAR_TYPES);
+            return self.scalar_type();
         }
         let below = operand_depth(depth);
         match self.entropy.byte() % 4 {
@@ -469,7 +450,7 @@ impl Arbitrary<'_> {
                     len: NonZeroU32::new(len).verified("the range above starts at one"),
                 }
             }
-            _ => self.entropy.pick(SCALAR_TYPES),
+            _ => self.scalar_type(),
         }
     }
 
