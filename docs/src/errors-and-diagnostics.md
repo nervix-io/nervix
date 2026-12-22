@@ -113,7 +113,8 @@ certificate/key role without copying PEM contents or configured paths into diagn
 Native client construction is an ordinary blocking call through the node's executor, charged
 before the driver reads or parses TLS files. A refused charge, a failed dispatch or a cancellation
 stays an initialization failure; a native TLS refusal retains the driver's typed cause beneath its
-configuration context.
+configuration context, unless it is about what an identity file holds. The driver's error can then
+repeat the file, so the [failure of that file](#tls-files) stands in its place.
 Explicit files combined with `tls=false` fail offline under the value-free `addr` key context.
 The registry's `ConnectorDeclarationIssue::MongoDbFieldName` refuses a NUL byte in a mapped BSON
 key at CREATE and ALTER; its debug-formatted key escapes control characters in the diagnostic.
@@ -271,7 +272,7 @@ connection error.
 Attachments are not contexts, and the rendered chain does not show them. A printable attachment
 carries the description a connector or a task gives its own failure, and one reader uses it: an
 emitter shows the first printable attachment of a failure as its transient error. Without one it
-shows a cause its host names itself, such as a TLS file the node cannot read, and otherwise the
+shows a cause its host names itself, such as a TLS file the node cannot use, and otherwise the
 outermost context. A typed attachment carries a value for one consumer, as an emitter attaches
 the retry delay its receiver stated for the emitter host to read. Neither replaces a context: a
 caller decides from contexts and typed fields.
@@ -473,7 +474,9 @@ prints the report's debug form: every context, with its attachments.
 The most specific cause of a TLS file the node cannot read is the operating system's reason, which
 names no file. An ingestor's status therefore shows the file and then that reason, such as
 `failed to read TLS CA certificate '/etc/nervix/ca.pem': No such file or directory (os error 2)`.
-So does the status of an emitter that attached no description of its own.
+So does the status of an emitter that attached no description of its own. A file the node read and
+found damaged has no cause beneath it, and both statuses show the file with the kind of its damage,
+as [TLS Files](#tls-files) describes.
 
 ```mermaid
 sequenceDiagram
@@ -1034,8 +1037,11 @@ command displays the refused key, and the runtime displays a safe summary of the
 A ClickHouse client entry the emitter cannot use, a missing required key, a refused value or a TLS
 file it cannot read or parse, keeps its typed `ClientConfigError`, `ClientConfigSchemaError` or
 `TlsClientConfigError` beneath `EmitterOpenError::InvalidConfiguration`, and the start is described
-by that refusal, which names the key or the file and never what the file holds.
-Syslog TLS material reports keep the file, certificate or rustls cause, and stream frame reports
+by that refusal, or for a TLS file by the contract's [description of it](#tls-files). Either names
+the key or the file and never what the file holds.
+A TLS file a Syslog listener cannot use keeps the contract's `ClientConfigError`, which names the
+file, beneath `SyslogConfigError::TlsFile`, which names the client's key. Other Syslog TLS material
+reports keep the certificate or rustls cause, and stream frame reports
 remain beneath the connection failure. Its configured accept capability maps socket failures into
 `SyslogListenerError::StreamAccept` before the listener returns them to the ingestor owner; the test
 injector follows the same typed path. WebSocket signaling compilation and execution retain jaq,
@@ -1069,6 +1075,9 @@ typed causes through the open/write contexts. The emitter's pool-borrow context 
 copy of the report. Its deadline report also attaches the safe operation, key and duration for
 the host's public emitter diagnostic. MySQL initialization changes context on the shared-client
 report rather than reducing it to Display text, so that projection and the typed cause survive.
+A driver error that repeats what a TLS file holds is the one cause that does not: a checkout keeps
+the [failure of that file](#tls-files) beneath `MySqlWriteError::CheckOut` in its place, and the
+maintenance task reports the same.
 Deadline failures are infrastructure outcomes and leave pending rows on the host's retry policy;
 they do not become definite record rejections.
 
@@ -1166,9 +1175,9 @@ above it names, as in `the AMQP handshake with the broker did not finish within 
 
 A RabbitMQ connection that fails is a `RabbitMqConnectError`, owned by the connector's connection
 module: an invalid address, with the address owner's typed reason beneath it, such as an address
-that names no host or port 0; an invalid CA file; an incomplete client identity; a client
-certificate or private key file that cannot be read, keeping the connector contract's file failure
-beneath it, or that holds no PEM certificate or key, naming which; a lookup failure that keeps the
+that names no host or port 0; an incomplete client identity; a CA file, client certificate file or
+private key file it cannot use, keeping the connector contract's [failure of that
+file](#tls-files) beneath it; a lookup failure that keeps the
 resolver's `DnsLookupFailure` as a typed field; no address that accepted a connection, keeping why each
 address it tried took none as a typed attachment, the error the system returned or the share of the
 budget it did not answer within; a socket the
@@ -1314,7 +1323,8 @@ The pool puts failures shared with the ingestor beneath `RedisCommandPoolError::
 opens the client and `RedisCommandPoolError::Connection` when it dials. Both entities keep
 `RedisClientError::MissingConfig { key: "addr" }` for a missing address. The node wraps a pool open
 failure with the client it could not open (`SharedClientError::Open`) and attaches its deepest cause,
-or, for a TLS file it cannot read, the file followed by that cause. `DESCRIBE EMITTER` therefore shows
+or, for a TLS file it cannot use, the contract's [description of it](#tls-files).
+`DESCRIBE EMITTER` therefore shows
 the reason `DESCRIBE INGESTOR` shows for the same client. A checkout waits
 within its own deadline while `bb8` opens connections in the background. A timeout reports the
 authentication or permission refusal Redis last gave if the pool has no established connection. Other
@@ -1364,7 +1374,9 @@ checks them again: an invalid value fails opening the pool with
 configuration failure, not a record rejection. A checkout that runs out of
 `pool_acquire_timeout_ms` keeps the shared `DeadlineElapsed` with the key and its bound, beneath
 `EmitterOpenError::Initialize` while the pool opens and beneath `EmitterWriteError::NotInitialized`
-on a write, which the host retries on its policy.
+on a write, which the host retries on its policy. A checkout whose driver error can repeat what a
+TLS file holds keeps the [failure of that file](#tls-files) beneath the same contexts, and nothing
+of the driver's error.
 
 The Postgres statement key `timeout_ms` is optional and held to PostgreSQL's signed integer
 millisecond range at the offline configuration boundary. A range refusal keeps its typed integer
@@ -1439,7 +1451,8 @@ string longer than MQTT's 65,535 bytes, a keep-alive that is not whole seconds w
 or a `max_packet_size` above MQTT's largest packet; a schema refusal stays beneath its `Schema`
 variant. `CREATE MQTT CLIENT` reports it after rendering the configuration for instance 0. An ingestor
 or emitter whose rendered configuration the vocabulary refuses at connection keeps it beneath the
-connector's `MqttClientOptionsError::Configuration`, and a TLS file it cannot read keeps the
+connector's `MqttClientOptionsError::Configuration`, and a [TLS file it cannot use](#tls-files),
+which it finds before the driver has it, keeps the
 connector contract's `ClientConfigError` beneath `MqttClientOptionsError::TlsFile`, naming the
 file. An ingestor keeps either beneath `MqttTopicIngestorError::ClientConfig`, and an emitter beneath
 `EmitterOpenError::InvalidConfiguration`. If the driver refuses the publication topic during emitter
@@ -1701,10 +1714,10 @@ context as any other failure of that request, so the ingestor host shows it as t
 as `the SQS queue lookup did not finish within timeout_ms 5s`, and an emitter attaches its message
 last, which `DESCRIBE EMITTER` shows. An SQS client whose keys its connections cannot use is
 `InvalidSqsClientKey`, which names the key, above its cause: the contract's `ClientConfigError` for
-a missing key, an unreadable file or an invalid deadline, `TlsClientConfigError::ParseCaCertificate`
-or `AddCaCertificate` for a `tls_ca_file` rustls cannot take as a trust store, and `EmptyCaFile` for
-one without a certificate. Parse and trust-store failures retain the underlying error in the report
-without displaying the file's contents. The ingestor reports it as
+a missing key, an invalid deadline or a `tls_ca_file` it [cannot use](#tls-files), which stands
+beneath `TlsClientConfigError::ParseCaCertificate` when the file is damaged or holds no certificate,
+and `TlsClientConfigError::AddCaCertificate`, above rustls's error, for a certificate that is no
+trust anchor. The ingestor reports it as
 `SqsQueueIngestorError::ClientConfig`, the emitter as `EmitterOpenError::InvalidConfiguration`, and
 `CREATE SQS CLIENT`, which reads the client
 the same way before it commits it, as `OfflineClientConfigError::InvalidKey`, whose public message
@@ -1796,8 +1809,10 @@ configuration failures preserve those reports, and a broker authentication refus
 driver's typed connection failure. Emitter status preserves the driver's connection description,
 including its cause, while the report retains the typed driver error for inspection. Authentication
 preparation already projects credentials-file and seed failures through value-free contexts before
-the driver connects. Public client-validation outcomes continue to expose only reviewed, value-free
-contexts.
+the driver connects. The driver's refusal of a client's TLS files is the exception to its
+description: it can repeat what a file holds, so the [failure of that file](#tls-files) is reported
+in its place, beneath the ingestor's connection context or emitter `Initialize`. Public
+client-validation outcomes continue to expose only reviewed, value-free contexts.
 
 A NATS ingestor whose client loses its connection to the server reports
 `NatsSubjectIngestorError::ConnectionLost` beneath `IngestorError::Read` once it has handed over what the client
@@ -2107,7 +2122,8 @@ property and the storage key that supplies it, as in `ICEBERG TABLE emitter 'out
 client's value is printed. A TLS file that either Iceberg client cannot use stops the emitter at
 open with `EmitterOpenError::InvalidConfiguration`. Beneath it, `IcebergClientTlsError` names the
 catalog or the object-store client, and the shared `TlsClientConfigError` beneath that names the
-file and the step that failed.
+step that failed, above the contract's [failure of the file](#tls-files) when it could not be read
+or is damaged.
 An Iceberg emitter verifies its catalog table before it is ready. A missing namespace or table
 uses `EntityVerificationError::Missing`, carrying `namespace` or `table` and the configured
 name. For example, `DESCRIBE EMITTER` shows
@@ -2958,7 +2974,9 @@ Every OTEL failure keeps the typed cause it came from beneath the connector's co
 configuration the emitter cannot open with keeps the contract's `ClientConfigError` or
 `HttpClientConfigError` beneath `EmitterOpenError::InvalidConfiguration`, and the URL parser's or
 Tonic's error, or the value error of a `RESOURCE` attribute, beneath an `OtelClientConfigError` that
-names what it refuses. An export that ended without an answer keeps Reqwest's error without its
+names what it refuses. Tonic refuses a damaged TLS file without naming it, so the emitter checks the
+client's files before it hands them over, and reports the [file](#tls-files) itself. An export that
+ended without an answer keeps Reqwest's error without its
 request URL, Tonic's status, Prost's decode error or the gzip I/O error beneath `OtelExportError`,
 and an answered status that ends the write is an `OtlpAnswerError` holding that status. The emitter
 describes each failure by its rendered report, which `DESCRIBE EMITTER` shows, such as
@@ -2985,13 +3003,8 @@ instead of rebuilding the TLS failure from text. Native-root loading remains the
 diagnostic; its bundled roots still permit client construction when the native store is empty.
 
 That TLS owner and the connectors that build their TLS themselves read the files a client names
-through the connector contract's `read_tls_file`. A file the node cannot read is
-`ClientConfigError::ReadTlsFile`, which names the file and what the client uses it for, above the
-filesystem's `io::Error`. A caller tells a missing file from one the node may not read by that
-error's kind, and nothing copies the error into text beside it.
-`ClientConfigError::unreadable_tls_file` is what an operator is shown for such a file: the file, then
-the reason. The ingestor host and the emitter host read it for the status they show, and a pooled
-Redis client attaches it. Neither frame quotes what a file holds.
+through the connector contract's `TlsFile`, and [TLS Files](#tls-files) states what a failure says
+of one.
 
 An HTTP polling request whose response exceeds `MAX BODY SIZE` fails that poll with a typed
 `ResponseTooLarge` cause where no `ON RESPONSE` arm tests the body; where one does, the poll raises
@@ -4216,6 +4229,7 @@ the point where a value could otherwise enter a diagnostic:
 | A row a database refuses | The SQLSTATE, code or named rejection; response text that could quote a bound value is discarded |
 | An HTTP request that fails or is refused | The status or the cause of the connection; never the target, a header value, a credential or a body |
 | A broker address or a driver's connection error | The host and the cause of the connection failure; never the credentials of the address or a record |
+| A TLS file | The file, what it is used for, and the filesystem's reason or the [kind of its damage](#tls-files); never what it holds, nor the PEM parser's error, which repeats it |
 | A WASM guest's saved state and a checkpoint transfer | The revision, the lengths and the digest; never guest bytes |
 | A backup or a restore | The section path, the entity and the check that failed; never archive contents, password hashes, resource bytes, payload columns or branch field values |
 | Credentials that do not authenticate a call | The refusal alone, in the call's status |
@@ -4250,6 +4264,70 @@ prints each entry's key and payload with their declared sensitive fields masked 
 remote reads ([Relay](./relay.md)), and an SQS emitter's `FROM BRANCH` group
 is the record's branch key ([Emitters](./emitters.md)).
 
+### TLS Files
+
+A private key in a damaged file is still a secret. A failure therefore names the file, what it is
+used for and the kind of its damage, and says nothing the file holds. A client's private key that
+lost its line breaks, so that the whole key stands on one line, is reported as
+
+```text
+TLS private key '/etc/nervix/client-key.pem' has a PEM section without an end
+```
+
+`nervix-tls` owns the kinds of damage, `PemDamage`. The connector contract and the storage keys'
+Vault authority report them, and nothing beside them:
+
+| `PemDamage` | What is wrong with the file |
+| --- | --- |
+| `SectionWithoutEnd` | A section starts and never ends, as when the line breaks are gone |
+| `MalformedSectionStart` | A line that starts a section is no section start, such as one that lost its last dash |
+| `InvalidBase64` | A section holds something that is not base64 |
+| `SectionTooLarge` | A section is longer than the parser accepts |
+| `NoCertificate`, `NoPrivateKey` | The file holds no certificate or no private key, and what reads it needs one |
+| `Unclassified` | The parser refused the text for a reason this list does not name |
+
+The PEM parser's own error ends where the damage is classified. It repeats what the parser read, the
+label of a section without an end and the whole line of a malformed start, and a key on one line is
+all of either. It never becomes a cause, an attachment, printable or not, or text of a report.
+
+The contract reads the files a client names through `TlsFile`, which knows a file's path and use and
+has no printable form:
+
+- A file the node cannot read is `ClientConfigError::ReadTlsFile`, above the filesystem's
+  `io::Error`. A caller tells a missing file from one the node may not read by that error's kind,
+  and nothing copies the error into text beside it.
+- A file the node read and cannot use is `ClientConfigError::DamagedTlsFile`, which carries the
+  `PemDamage` and has no cause. A client's certificate and its key are parsed one after the other,
+  so the failure names the one that is damaged.
+
+`ClientConfigError::unusable_tls_file` is what an operator is shown for either: the file with the
+filesystem's reason, or the file with its damage. The ingestor host and the emitter host read it for
+the status they show, and a pooled Redis client and a ClickHouse emitter attach it.
+
+A driver that parses the files itself puts the parser's error into its own, and may name no file.
+
+- Where the driver takes the content of a file, as the MQTT driver, Tonic, Smithy and Lapin's client
+  identity do, the connector parses it first, and a damaged file never reaches the driver. A CA file
+  Lapin refuses is parsed after the refusal, because Lapin takes files the parser does not.
+- Where the driver takes only the path, as the NATS, Postgres and MySQL drivers do and the MongoDB
+  driver does for the client's identity, the connector recognizes the driver's failures that can
+  repeat what a file holds, by their type and, where the driver has only text, by how that text
+  starts. It drops such a failure with everything it carries and reports what the contract's
+  `DriverTlsFiles` finds in the files on the node's bounded executor. Every other failure keeps the
+  driver's error.
+
+The files are looked at only once the driver refused them. A client whose files are usable pays
+nothing for it, and no file its driver takes is refused. When nothing is wrong with them any more,
+or only by the driver's own rules, the failure is `ClientConfigError::RefusedTlsFiles`: it says that
+the driver refused the files and that its reason is withheld.
+
+A NATS client without a CA file trusts its host's trust store, which its driver takes only when it
+can read all of it. `ClientConfigError::ReadHostTrust` names each part that could not be read, and a
+damaged file of the store by its damage alone, because the store's reader does not say which file it
+was. The shared TLS owner logs the same description of a store it reads in part.
+
+A driver can also log the parser's error. [The Node's Log](#the-nodes-log) withholds those events.
+
 ### Log Levels
 
 Per-message and per-batch detail belongs at `debug` or `trace`; `info` is for lifecycle,
@@ -4264,7 +4342,8 @@ dependencies log through the `log` crate. Its trace filter is the operator's `RU
 variable is set and parses, and otherwise the node's default: `info` for every target, with
 OpenRaft's heartbeat worker and replication targets at `error`. Beneath whichever filter is in
 force, the subscriber drops every dependency event that carries a record's payload at `info` or
-above. No directive brings such an event back, a span-scoped or field-qualified one included, and
+above, and at any level the events in which a connector's driver repeats what a client's TLS file
+holds. No directive brings such an event back, a span-scoped or field-qualified one included, and
 every other event stays with the filter. The rule takes no decision away from the filter: the
 subscriber's maximum level stays the filter's, and an event the filter refuses costs what it would
 without the rule. The scenario run's subscriber, which writes
@@ -4294,10 +4373,18 @@ The emitter reports the typed refusal through its record outcome. MQTT field-len
 refusals name the field and its bound without carrying the field's content; a response-topic
 refusal retains the vocabulary's typed cause.
 
+Two drivers log the PEM parser's error, which repeats what a damaged [TLS file](#tls-files) holds,
+at `debug`. The NATS driver logs every failed attempt to connect under `async_nats::connector`, and
+SQLx logs a failed attempt to keep a Postgres pool at its minimum under `sqlx_core::pool::inner`.
+The node suppresses the events whose error starts as a refusal of a TLS file does and retains every
+other event of both targets. As with the MQTT driver's warning, the comparison ends with that fixed
+start, so what follows it is never formatted. The connector reports the file and its damage.
+
 A change that makes another payload-bearing dependency event reachable, through a
 dependency upgrade or a driver option a connector starts to use, adds it to the dropped events in
-the same change. Several drivers log messages, requests or frames at `debug` and `trace`; an
-operator who selects those levels for a driver's target chooses to see them.
+the same change, and so does one that makes a driver log what a TLS file holds at any level. Several
+drivers log messages, requests or frames at `debug` and `trace`; an operator who selects those
+levels for a driver's target chooses to see them.
 
 ## Recovery, Panics, And Enforcement
 
@@ -4662,6 +4749,7 @@ refuse, and unit tests beside each owner.
 | A consensus failure keeps its class at a client mutation | `consensus_failure_reports.feature`: creating a domain or a user, cordoning and draining a node, and queueing a transaction statement each report the failure that rejected the proposal |
 | An explicit commit recovers a terminal outcome recorded after an attempt failed | `explicit_commit_recovery.feature` runs the public one- and three-node session cases; `explicit_commit_recovers_the_result_recorded_after_its_attempt_failed` holds a real failed attempt at the transaction owner while another coordinator finishes it |
 | A session ends with the status of its failure | `session_protocol.feature`, `authentication.feature` and `cli_session.feature` |
+| A damaged TLS file is named with its damage and never shown | `client_tls_files.feature` runs ingestors and emitters with a made-up key whose line breaks are gone on one and three nodes, and reads the log of a node process under `info` and `debug`. Unit tests of the contract and of each connector hold every rendering and every attachment of a report to showing none of the key, as text or as byte numbers. The scenario meets the NATS driver's own log line, and a unit test of the Postgres connector holds SQLx's to the words the log rule expects |
 | The formatter reports rejected source with its stage and exit status | `plexus_format.feature` |
 | Input a decoder must refuse fails with the owner's typed error and never panics | The registered Bolero targets `plexus-statement-text`, `models-duration-text`, `wasm-protocol-malformed`, `runtime-arrow-bodies-malformed`, `client-producer-batches-malformed`, `relay-wire-messages-malformed`, `client-discriminators`, `backup-malformed-records` and `consensus-state-corruption` |
 
@@ -4726,6 +4814,7 @@ The model guarantees:
 - A failure of one row or one record costs no report and no formatted message until a policy
   reports it.
 - No context, message error or log names a payload value or the field values of a branch key.
+- No context, attachment, message error or log repeats what a client's TLS file holds.
 
 It does not guarantee:
 
@@ -4759,6 +4848,9 @@ The shipped code falls short of the model in these places:
 - **Storage failures without their cause.** Some runtime state-store reads, writes and
   synchronizations still report their own context without the storage engine's error. Key walks
   used by replica and WASM state operations retain that cause beneath their read context.
+- **The host's trust store in a driver's log.** The AWS SDK's HTTP client and Lapin's TLS stack load
+  the platform's roots themselves and log the store reader's error at `warn`. For a damaged file of
+  that store it repeats a line of the file. A trust store holds public certificates, not keys.
 - **A formatter defect without a statement.** A verification defect the formatter cannot attribute
   to a statement is reported at line 1.
 - **A literal canonical Plexus cannot spell.** A float literal too large for `F64` reads as infinity,
