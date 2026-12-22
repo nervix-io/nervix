@@ -2255,8 +2255,8 @@ Values are text, a `STRING`, on every side but one whose transport types its hea
 the model lists each exact type a value may have and the transport type it travels as. `SQS QUEUE`
 emitters declare `STRING` as `String`, `U8` to `I64` as `Number` and `BYTES` as `Binary`, the data
 types of an SQS message attribute. The registry and the VM accept a `write_header` value only of a
-declared type, so a float, a `BOOL`, a `DATETIME` or a `DURATION` is refused on `SQS QUEUE` and
-anything but a `STRING` on every other emitter.
+declared type, so a float, a `BOOL`, a `DATETIME`, a `DURATION` or a `DECIMAL` is refused on
+`SQS QUEUE` and anything but a `STRING` on every other emitter.
 On the ingest side the model is what `read_header` and `read_headers` find: `read_headers` returns
 a name's values in the order the model keeps them, at most one of them under `last_wins` and
 `sorted_by_name`, and a `lowercase` entity's names are read in lowercase. On the emit side it is what
@@ -2312,8 +2312,9 @@ Typed field adapters bind declarations to draft storage; they do not define anot
 Each ingestor and emitter entity declares its accepted modes, quiesce forms, client kinds, payload
 form, codec and header support, and batching legality in the vocabulary. Direct-value entities
 also declare their mapped-value types there, including [row-store encodings](#row-store-encodings).
-OTEL protocol fields require their declared exact types and refuse `DURATION`. The OTEL connector
-verifies its prepared input schema against that same type table as an internal plan guarantee.
+OTEL protocol fields require their declared exact types and refuse `DURATION` and `DECIMAL`. The
+OTEL connector verifies its prepared input schema against that same type table as an internal plan
+guarantee.
 The registry refuses an impossible mapped type before the connector starts.
 
 The registry checks these declarations against the candidate graph before accepting `CREATE` or
@@ -2347,10 +2348,10 @@ representation and the values that fit, or declares a refusal.
 The generated per-entity tables show the declaration.
 
 The registry refuses a mapping whose type the store cannot hold at `CREATE` or `ALTER`, such as
-`DURATION` in a row store or `U64` in Iceberg. The host checks the actual values in its row
-projection before a write. A value that falls outside its representation, such as a NaN in a JSON
-array or a `DATETIME` finer than a BSON Date, rejects that row with a `validation` error naming the
-field. Other rows keep their own outcomes. Operators can request an explicit conversion in
+`DURATION` or `DECIMAL` in a row store or `U64` in Iceberg. The host checks the actual values in its
+row projection before a write. A value that falls outside its representation, such as a NaN in a
+JSON array or a `DATETIME` finer than a BSON Date, rejects that row with a `validation` error naming
+the field. Other rows keep their own outcomes. Operators can request an explicit conversion in
 `VALUES`. The store then holds the converted value exactly.
 
 ## Ingestor boundary

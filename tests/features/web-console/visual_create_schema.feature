@@ -299,6 +299,41 @@ Feature: Web console visual schema and branch creation
     And selector ".prompt-row input" is pressed with "Enter"
     Then selector ".terminal" contains "CREATE PARAMETRIZER bounded_tenants SCHEMA tenant_key TTL 5m PARTITIONS 4 MAX BRANCHES 6 EVICT LRU;" exactly 2 times
 
+  Scenario: A decimal field states its precision and scale, and the stored schema keeps them
+    Given a 1 node nervix cluster is started
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE DOMAIN {{domain}};
+      """
+    And the web console is opened on the leader node
+    Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
+    Then selector ".topbar-status .pill.ok" contains "CONNECTED"
+    When selector ".create-menu-button" is clicked
+    And selector ".create-menu [data-create-kind='schema']" is clicked
+    And selector ".create-name" is filled with "priced"
+    And selector ".create-add-field" is clicked
+    And selector ".create-field-name" is filled with "price"
+    And selector ".create-field-type [data-type='U32']" is clicked
+    Then selector ".create-decimal-digits" does not exist
+    When selector ".create-field-type [data-type='DECIMAL']" is clicked
+    And selector ".create-submit" is clicked
+    Then selector ".create-validation" contains "needs a DECIMAL precision from 1 to 76 and a scale from 0 to the precision"
+    When selector ".create-decimal-precision" is filled with "10"
+    And selector ".create-decimal-scale" is filled with "11"
+    And selector ".create-submit" is clicked
+    Then selector ".create-validation" contains "needs a DECIMAL precision from 1 to 76 and a scale from 0 to the precision"
+    When selector ".create-decimal-scale" is filled with "2"
+    Then selector ".create-preview" contains "price DECIMAL<10, 2>"
+    When selector ".create-add-vector" is clicked
+    Then selector ".create-preview" contains "price VEC<DECIMAL<10, 2>>"
+    When selector ".create-submit" is clicked
+    Then selector ".create-status" contains "Completed"
+    When selector ".create-close" is clicked
+    And selector ".prompt-row input" is filled with "SHOW CREATE SCHEMA priced;"
+    And selector ".prompt-row input" is pressed with "Enter"
+    Then selector ".terminal" contains "price VEC<DECIMAL<10, 2>>" exactly 2 times
+
   Scenario: A branch form declares inherited partitions and inherited partitions grouped into a count
     Given a 1 node nervix cluster is started
     And the active domain is "{{domain}}"
