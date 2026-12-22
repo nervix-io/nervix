@@ -33,8 +33,13 @@ remains the composition root; enabling a mode changes how its dependencies execu
 a decision or a protocol into the primitive layer.
 
 Ordinary execution re-exports the governed library items directly, with no boundary wrapper,
-allocation, dispatch or scheduling point. Explicit mechanisms such as detached-thread creation
-perform their named operation through ordinary primitives. The atomic and shared-ownership
+allocation, dispatch or scheduling point. The task join is the one exception: `task::JoinHandle`,
+`JoinSet` and `AbortOnDropHandle` wrap the runtime's own handle in every build, so that a join
+never hands back a panic. Each is a newtype over the runtime's handle that adds one branch when a
+join completes, where it turns the runtime's cancellation into `Cancelled` and re-raises a caught
+panic in the awaiting task, and no allocation, lock, refcount or scheduling point ([Panics End The
+Process](./errors-and-diagnostics.md#panics-end-the-process)). Explicit mechanisms such as
+detached-thread creation perform their named operation through ordinary primitives. The atomic and shared-ownership
 families are portable and build for the
 browser console. Everything else is the explicit `native` capability, and asking for a capability or
 a mode the target cannot provide is a compile error rather than another implementation: a mode or

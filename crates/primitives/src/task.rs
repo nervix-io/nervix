@@ -61,7 +61,7 @@ pub use tokio_util::task::TaskTracker;
 pub use tokio_util::task::task_tracker::TaskTrackerToken;
 
 /// The backend's own join types, which can return a task's panic as a value. Nothing outside this
-/// module names them.
+/// module names them. An ordinary build's are Tokio's own, which the join wraps and nothing else.
 mod backend {
     #[cfg(feature = "shuttle")]
     pub(super) use shuttle_tokio::task::{JoinError, JoinHandle, JoinSet, spawn, spawn_blocking};
@@ -69,6 +69,12 @@ mod backend {
     pub(super) use tokio::task::spawn_blocking;
     #[cfg(not(feature = "shuttle"))]
     pub(super) use tokio::task::{JoinError, JoinHandle, JoinSet, spawn};
+
+    // An ordinary build's join wraps Tokio's own handle and set, never another type.
+    #[cfg(not(any(feature = "shuttle", feature = "turmoil", feature = "loom")))]
+    const _: fn(JoinHandle<()>) -> tokio::task::JoinHandle<()> = |handle| handle;
+    #[cfg(not(any(feature = "shuttle", feature = "turmoil", feature = "loom")))]
+    const _: fn(JoinSet<()>) -> tokio::task::JoinSet<()> = |set| set;
 }
 
 /// Why a task's join ended without the task's output: the task was aborted, or its runtime shut
@@ -96,6 +102,11 @@ impl std::error::Error for Cancelled {}
     )
 )]
 fn rejoined(ended: backend::JoinError) -> Cancelled {
+    // A cancellation is read first: Shuttle's join error cannot hand over a panic, and a Shuttle
+    // execution already ends at a task's first panic, so only a cancellation reaches a join there.
+    if ended.is_cancelled() {
+        return Cancelled;
+    }
     match ended.try_into_panic() {
         Ok(payload) => std::panic::resume_unwind(payload),
         Err(_cancelled) => Cancelled,
@@ -227,7 +238,8 @@ impl<T: 'static> JoinSet<T> {
         Some(joined.map_err(rejoined))
     }
 
-    /// Join a task that has already finished, without waiting.
+    /// Join a task that has already finished, without waiting. Shuttle's set has no such join.
+    #[cfg(not(feature = "shuttle"))]
     pub fn try_join_next(&mut self) -> Option<Result<T, Cancelled>> {
         let joined = self.0.try_join_next()?;
         Some(joined.map_err(rejoined))

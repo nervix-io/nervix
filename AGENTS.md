@@ -526,8 +526,11 @@ real primitives in [Execution Primitives](docs/src/execution-primitives.md).
   through its own optional `turmoil` feature. Ordinary graphs with or without defaults exclude
   checkers, simulators, modeled wrappers, detectors, modes and paused clocks. Ordinary builds
   re-export directly with zero added allocations, wrappers, dispatch, locks, refcounts or
-  scheduling points. Only modeled and diagnostic builds adapt while preserving library
-  semantics and stating their observations.
+  scheduling points. The one exception is the task join: `task::JoinHandle`, `JoinSet` and
+  `AbortOnDropHandle` wrap the runtime's own in every build so a join never hands back a panic,
+  with one branch when a join completes and no allocation, lock, refcount or scheduling point
+  ([Panics and recovery](#panics-and-recovery)). Only modeled and diagnostic builds otherwise
+  adapt while preserving library semantics and stating their observations.
 - **Targets.** Atomics and shared ownership work in the browser. Other families need `native`.
   Unsupported modes or capabilities fail with the boundary diagnostic first. Vocabulary and
   browser graphs contain no async runtime or network library. Release-image binaries declare

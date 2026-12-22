@@ -11,7 +11,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use meticulous::{OptionExt as _, ResultExt as _};
+use meticulous::ResultExt as _;
 
 use crate::{
     sync::oneshot,
@@ -105,6 +105,7 @@ pub(super) async fn abort_on_drop_handles_end_their_tasks() {
 #[cfg(not(feature = "shuttle"))]
 pub(super) async fn a_joined_panic_re_raises_in_the_awaiting_task() {
     use futures_util::FutureExt as _;
+    use meticulous::OptionExt as _;
 
     use crate::task::{JoinHandle, JoinSet};
 
