@@ -226,6 +226,27 @@ async fn window_replica_checkpoints_beside_an_older_list(
     .await;
 }
 
+#[given(
+    expr = "correlator {string} has complete checkpoints for both branches on replica {string} of \
+            owner {string}"
+)]
+async fn correlator_replica_checkpoints(
+    world: &mut ScenarioWorld,
+    entity: String,
+    replica: String,
+    owner: String,
+) {
+    branch_replica_checkpoints(
+        world,
+        ModelKind::Correlator,
+        entity,
+        replica,
+        owner,
+        SurvivingBranchList::Current,
+    )
+    .await;
+}
+
 /// Waits until the list of branches `parametrizer`'s partition keeps now would survive the loss of
 /// `owner`.
 #[given(
@@ -331,6 +352,7 @@ async fn branch_replica_checkpoints(
     surviving: SurvivingBranchList,
 ) {
     let state_kind = match owner_kind {
+        ModelKind::Correlator => RuntimeStateKind::Correlator,
         ModelKind::Inferencer => RuntimeStateKind::Inferencer,
         ModelKind::WindowProcessor => RuntimeStateKind::WindowProcessor,
         _ => unreachable!("the step names one supported branch checkpoint owner"),

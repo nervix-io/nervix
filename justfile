@@ -490,6 +490,11 @@ test-window-collection-recovery *args: build-deps build-plexus-format build-test
 # Measure the same focused recovery paths without building unrelated host bindings.
 coverage-window-collection-recovery output *args: build-deps build-plexus-format build-test-cli build-deadlock-report
     ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo llvm-cov --package nervix-scenarios --test scenarios --no-default-ignore-filename-regex --lcov --output-path {{ quote(output) }} -- --input {{ quote(justfile_directory() / "tests/features/cluster/window_collection_recovery{,}.feature") }} {{ quote(args) }}
+
+# Exercise the records a correlator holds through owner loss, a crash restart and planned changes.
+test-correlator-recovery *args: build-deps build-plexus-format build-test-cli build-deadlock-report
+    ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "tests/features/cluster/correlator_{copy_recovery,restart}.feature") }} {{ quote(args) }}
+
 # Node record cases: tags, detected properties and the record's lifecycle on in-process nodes,
 # and the refused start of one server process.
 test-node-record *args: build-deps build-test-cli
