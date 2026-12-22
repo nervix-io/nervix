@@ -16736,10 +16736,10 @@ async fn then_junction_parked_messages(world: &mut ScenarioWorld, junction: Stri
     .expect("the junction parks the messages on their materialized state");
 }
 
-/// A junction reads the state its parked messages wait for again, at its recheck interval and as
-/// state changes. This waits until that many of its reads, which the scenario slowed, run at once,
-/// so the step that follows meets the junction while it reads. With no input on its way, each of
-/// them reads for a message the junction has parked.
+/// A junction reads the state its parked messages wait for again once that state changes. This
+/// waits until that many of its reads, which the scenario slowed, run at once, so the step that
+/// follows meets the junction while it reads. With no input on its way, each of them reads for a
+/// message the junction has parked.
 #[then(expr = "junction {string} is reading its materialized state for {int} parked messages")]
 async fn then_junction_reads_for_parked_messages(
     world: &mut ScenarioWorld,

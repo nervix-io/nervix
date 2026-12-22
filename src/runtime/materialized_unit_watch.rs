@@ -130,18 +130,16 @@ impl Runtime {
             if !changed.is_empty() {
                 return MaterializedUnitsAwaitedResponse { changed };
             }
-            let mut waits = announcements
-                .iter_mut()
-                .map(|announced| {
-                    Box::pin(async move {
-                        announced.changed().await.discarded(
-                            "a closed announcement belongs to a state this node no longer holds, \
-                             and reading the unit again finds what replaced it",
-                        );
-                    })
-                        as Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>
-                })
-                .collect::<Vec<_>>();
+            let mut waits: Vec<Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>> =
+                Vec::new();
+            for announced in announcements.iter_mut() {
+                waits.push(Box::pin(async move {
+                    announced.changed().await.discarded(
+                        "a closed announcement belongs to a state this node no longer holds, and \
+                         reading the unit again finds what replaced it",
+                    );
+                }));
+            }
             for (state, seen) in &held {
                 waits.push(Box::pin(state.held_branches_changed_since(*seen)));
             }
