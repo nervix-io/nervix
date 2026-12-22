@@ -177,7 +177,7 @@ async fn a_batch_of_a_removed_branch_is_delivered_and_ends_its_channels() {
     );
     let mut fanned_out = services.subscription_receiver();
     let (mut branches, _stop) = following_owner(&runtime, &domain, &relay);
-    let batch = RelayRecordBatch::single(
+    let mut batch = RelayRecordBatch::single(
         test_schema(&[]),
         acme.clone(),
         test_runtime_row([]),
@@ -192,7 +192,7 @@ async fn a_batch_of_a_removed_branch_is_delivered_and_ends_its_channels() {
             Unit::SINGLE,
             &services,
             &mut branches,
-            &batch,
+            &mut batch,
         )
         .await
         .expect("the owner delivers a removed branch's batch");

@@ -1618,6 +1618,7 @@ async fn parametrized_root_without_children_acks_success() {
         });
     let mut root = BranchRuntime {
         key: root_key.clone(),
+        work: None,
         remote_ack_timing: runtime.remote_ack_timing().clone(),
         runtime: runtime.clone(),
         domain: root_domain.clone(),

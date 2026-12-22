@@ -144,7 +144,10 @@ unresolved host-buffered rows, its prepared output and a batch it is processing,
 waiting for materialized state, stay with the emitter and are delivered on the emitter's own flush.
 None of them is left unacknowledged because its branch was removed. A destination that is slow or
 unavailable therefore costs those rows latency, however long it holds them back, and never a
-negative acknowledgement. Rows already transferred to a staging connector keep its commit and
+negative acknowledgement. Seen from the branch, an attached emitter's answer is one the branch waits
+for: while the emitter holds a row undelivered, no branch the row went through on the attached path
+[expires](relay.md#ttl). A detached emitter answers when it takes the rows over, and the branch
+counts them no further. Rows already transferred to a staging connector keep its commit and
 acknowledgement lifecycle. These rules apply with and without `BATCH`, and the emitter retains no
 history of completed work.
 

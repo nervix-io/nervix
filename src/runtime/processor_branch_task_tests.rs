@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use ahash::HashMap;
-use nervix_interconnect::BranchTableEntryWire;
+use nervix_interconnect::{BranchTableEntryWire, BranchTableStanding};
 use nervix_models::{
     CommandExecutionReference, CreateSchema, ModelKind, ModelName, NodeRef, ParseAsType, RelayName,
     SchemaField,
@@ -97,23 +97,21 @@ fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
     assert!(targets.is_empty());
 
     let beta = string_branch_key("tenant", "beta").expect("the fixture branch key must be present");
-    let owner_view = BranchTableView::replace_from_wire(
+    let owner_view = BranchTableView::of_test_table(
         named("node-1"),
-        1,
         vec![
             BranchTableEntryWire {
                 key: BranchKey::to_remote_key(&Some(alpha.clone())),
                 incarnation: 1,
-                draining: false,
+                standing: BranchTableStanding::Living,
             },
             BranchTableEntryWire {
                 key: BranchKey::to_remote_key(&Some(beta.clone())),
                 incarnation: 2,
-                draining: true,
+                standing: BranchTableStanding::Draining,
             },
         ],
-    )
-    .expect("the owner view must decode its two branch keys");
+    );
     let targets = processor_reset_target_keys(
         &processor,
         &parametrized,

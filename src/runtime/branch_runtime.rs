@@ -110,6 +110,9 @@ pub(super) enum BranchEntrypointError {
 )]
 pub(super) struct BranchRuntime {
     pub(super) key: Option<BranchKey>,
+    /// What the branch has in motion on this node, resolved when the branch was built. `None` for
+    /// execution no parametrizer partition decides about.
+    pub(super) work: Option<BranchWork>,
     pub(super) runtime: Runtime,
     pub(super) domain: DomainName,
     pub(super) routing: Option<DomainRoutingCache>,
@@ -279,7 +282,7 @@ pub(super) struct BranchExecutionDispatchContext<'a> {
 struct BranchDispatchCompletion {
     key: Option<BranchKey>,
     admission: BranchAdmission,
-    acks: Vec<AckSet>,
+    acks: RowAcks,
     result: Result<Option<Timestamp>, nervix_primitives::task::JoinError>,
 }
 
@@ -594,9 +597,20 @@ impl BranchRuntime {
         for relay in self.relays.values_mut() {
             relay.retire();
         }
+        // A branch that only moved to another partition took the rows of its windows along.
+        let removed = self.work.as_ref().is_some_and(BranchWork::is_removed);
         let executor = self.runtime.executor();
         for (name, processor) in &mut self.processors {
             processor.drop_collected_inputs("processor branch was evicted");
+            let resting = processor.resting_window_rows();
+            if removed && resting > 0 {
+                nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "a branch counts the rows of its windows once, when it is removed",
+                    self.runtime
+                        .observe_dropped_window_rows(&self.domain, name, resting)
+                );
+            }
             if let Err(error) = processor.remove_window_state(executor) {
                 warn!(
                     domain = self.domain.as_str(),
@@ -1298,8 +1312,9 @@ impl BranchExecutionRuntime {
         loop {
             let stale = instances.branches().find_map(|(key, _)| {
                 let branch_key = key.as_ref()?;
+                // A draining branch still delivers what it has in motion.
                 let owner = runtime
-                    .entrypoint_branch_incarnation(domain, parametrizer, branch_key)
+                    .followed_branch_incarnation(domain, parametrizer, branch_key)
                     .ok()?;
                 (owner != instances.incarnation_of(key)).then(|| key.clone())
             });
@@ -1332,7 +1347,7 @@ impl BranchExecutionRuntime {
         branch_key: &BranchKey,
         accepted_at: Timestamp,
         enforced_stop: Option<&watch::Receiver<Option<RouteStop>>>,
-    ) -> Option<u64> {
+    ) -> Option<BranchHold> {
         // A schedule can replace the owner after the route accepted this batch but before its
         // branch lane dispatches it. Ask the current owner to place the key.
         let request = runtime_handle.next_branch_place_request();
@@ -1340,18 +1355,18 @@ impl BranchExecutionRuntime {
         let mut stop_ref = stop_rx.as_mut();
         loop {
             let result = nervix_primitives::select! {
-                result = runtime_handle.place_entrypoint_branch(
+                result = runtime_handle.place_entrypoint_input(
                     domain, parametrizer, branch_key, accepted_at, request,
                 ) => Some(result),
                 () = wait_for_enforced_route_stop(&mut stop_ref) => None,
             };
             match result {
-                Some(Ok(incarnation))
+                Some(Ok(placed))
                     if !stop_ref
                         .as_deref()
                         .is_some_and(|rx| *rx.borrow() == Some(RouteStop::Now)) =>
                 {
-                    return Some(incarnation);
+                    return Some(placed);
                 }
                 Some(Err(error)) => {
                     runtime_handle.events().report_error(format!(
@@ -1437,19 +1452,28 @@ impl BranchExecutionRuntime {
         };
 
         let mut inputs = inputs.into_iter();
-        while let Some(message) = inputs.next() {
+        while let Some(mut message) = inputs.next() {
             nervix_primitives::task::consume_budget().await;
             let key = message.batch.key.clone();
+            // The route counted the batch in its branch, whose lifetime takes it, draining or not.
+            let counted = message
+                .batch
+                .acks
+                .work()
+                .map(BranchHold::branch)
+                .filter(|branch| !branch.is_removed())
+                .map(BranchWork::incarnation);
             let owned_incarnation = match (template.parametrizer.as_ref(), key.as_ref()) {
+                (Some(_), Some(_)) if counted.is_some() => counted,
                 (Some(parametrizer), Some(branch_key)) => {
-                    match runtime_handle.entrypoint_branch_incarnation(
-                        domain,
-                        parametrizer,
-                        branch_key,
-                    ) {
-                        Ok(Some(incarnation)) => Some(incarnation),
+                    // The branch was removed while the batch waited here. The batch goes on in the
+                    // one that lives now, or in a new one.
+                    let living =
+                        runtime_handle.count_entrypoint_input(domain, parametrizer, branch_key);
+                    let hold = match living {
+                        Ok(Some(hold)) => hold,
                         Ok(None) | Err(_) => {
-                            let Some(incarnation) = Self::place_dispatch_branch(
+                            let Some(placed) = Self::place_dispatch_branch(
                                 runtime_handle,
                                 domain,
                                 ingestor,
@@ -1472,9 +1496,12 @@ impl BranchExecutionRuntime {
                                 }
                                 return;
                             };
-                            Some(incarnation)
+                            placed
                         }
-                    }
+                    };
+                    let incarnation = hold.branch().incarnation();
+                    message.batch.acks.count_in(hold);
+                    Some(incarnation)
                 }
                 _ => None,
             };

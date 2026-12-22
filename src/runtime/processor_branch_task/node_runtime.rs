@@ -301,7 +301,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 let stale = entries.into_iter().filter_map(|entry| {
                     let key = entry.key;
                     let branch_key = key.as_ref()?;
-                    let Ok(current) = runtime_handle.entrypoint_branch_incarnation(
+                    // A draining branch keeps its part here until everything it has in motion
+                    // is finished and the owner removes it.
+                    let Ok(current) = runtime_handle.followed_branch_incarnation(
                         &domain,
                         parametrizer,
                         branch_key,

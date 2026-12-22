@@ -39,9 +39,9 @@ use nervix_client_wire::{
     DomainClockTicked, LeaderRedirect, Leadership, NodeEndpoints, NoticeLevel, OutcomeOrigin,
     Reply, ReplyBody, RequestId, RestoreChunk, RestoreReply, RestoreStart, RowSchema, ServerEvent,
     ServerFrame, ServerMessage, SessionEndReason, SessionLimits, SubscribeDisposition,
-    SubscribeRequest, SubscriptionEnded, SubscriptionHandle, SubscriptionType, TransferAssembly,
-    UnsubscribeDisposition, UnsubscribeRequest, UploadChunk, UploadReply, UploadStart,
-    VerifiedFrame,
+    SubscribeRequest, SubscriptionDeliveryLost, SubscriptionEnded, SubscriptionHandle,
+    SubscriptionType, TransferAssembly, UnsubscribeDisposition, UnsubscribeRequest, UploadChunk,
+    UploadReply, UploadStart, VerifiedFrame,
     grpc::{
         ClientBackupDownloadCodec, ClientExchangeCodec, ClientRestoreCodec, ClientUploadCodec,
         DOWNLOAD_BACKUP_PATH, EXCHANGE_PATH, FrameDecoder, RESTORE_BACKUP_PATH,
@@ -190,6 +190,8 @@ pub(crate) struct TestSession {
     delivered_payloads: Vec<String>,
     pending_subscriptions: VecDeque<TestSubscriptionEvent>,
     pending_subscription_ends: VecDeque<SubscriptionEnded>,
+    /// Every report of rows a subscription dropped, in the order the session read them.
+    delivery_losses: Vec<SubscriptionDeliveryLost>,
     pending_server_errors: VecDeque<TestServerEvent>,
     /// Domain clock frames no step has taken yet.
     pending_clock_frames: VecDeque<TestClockFrame>,
@@ -329,6 +331,7 @@ pub(crate) async fn open_session_on_channel(
         delivered_payloads: Vec::new(),
         pending_subscriptions: VecDeque::new(),
         pending_subscription_ends: VecDeque::new(),
+        delivery_losses: Vec::new(),
         pending_server_errors: VecDeque::new(),
         pending_clock_frames: VecDeque::new(),
         clock_log: Vec::new(),
@@ -911,6 +914,7 @@ impl TestSession {
             || !self.subscriptions.is_empty()
             || !self.closed_subscriptions.is_empty()
             || !self.frames_outside_lifetime.is_empty()
+            || !self.delivery_losses.is_empty()
             || !self.clock_log.is_empty()
             || !self.outstanding.is_empty()
             || !self.replies.is_empty()
@@ -1124,6 +1128,7 @@ impl TestSession {
                 if !self.subscriptions.contains_key(&lost.subscription) {
                     self.record_outside_lifetime("a loss report", &lost.subscription);
                 }
+                self.delivery_losses.push(lost);
             }
             ServerEvent::DomainClockObserved(observed) => {
                 self.file_clock_frame(TestClockFrame::Observed(observed));
@@ -1659,6 +1664,41 @@ impl TestSession {
             if !open {
                 return Err(io::Error::other(format!(
                     "the session ended before a subscription ended: {:?}",
+                    self.ended
+                )));
+            }
+        }
+    }
+
+    /// Reads frames until the server has reported at least `rows` dropped rows of `subscription`,
+    /// and returns how many it reported by then, or by the end of `timeout_duration`.
+    pub(crate) async fn read_dropped_rows(
+        &mut self,
+        subscription: &str,
+        rows: u64,
+        timeout_duration: Duration,
+    ) -> io::Result<u64> {
+        let deadline = Instant::now() + timeout_duration;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let reported = self
+                .delivery_losses
+                .iter()
+                .filter(|lost| lost.subscription.name.as_str() == subscription)
+                .map(|lost| lost.dropped_rows.get())
+                .sum();
+            if reported >= rows {
+                return Ok(reported);
+            }
+            let read = nervix_primitives::time::timeout_at(deadline, self.read_frame()).await;
+            let open = match read {
+                Ok(open) => open?,
+                Err(_) => return Ok(reported),
+            };
+            if !open {
+                return Err(io::Error::other(format!(
+                    "the session ended before it reported {rows} dropped rows of subscription \
+                     '{subscription}': {:?}",
                     self.ended
                 )));
             }

@@ -42,9 +42,15 @@ impl SessionServiceImpl {
         let service = self.clone();
         self.inner
             .interconnect
-            .register_handler::<BranchTablePageRequest, _, _>(move |_context, request| {
+            .register_handler::<BranchTablePageRequest, _, _>(move |context, request| {
                 let service = service.clone();
-                async move { service.inner.runtime.answer_branch_table_page(request) }
+                let peer = context.peer_node_id().clone();
+                async move {
+                    service
+                        .inner
+                        .runtime
+                        .answer_branch_table_page(&peer, request)
+                }
             })
             .change_context(AppError::RegisterInterconnectRequestHandler)
     }

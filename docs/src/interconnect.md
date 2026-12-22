@@ -692,6 +692,10 @@ the revision, branch incarnation, tensor shapes and float bits. The interconnect
 bounded frame through the existing snapshot bulk quota; the inferencer codec validates its shape.
 A deduplicator checkpoint records the incarnation of the branch its keys belong to, which the
 deduplicator codec reads, so nodes that exchange one also agree on that shape.
+The fingerprint also covers how the nodes tell the owner of a parametrizer partition what a branch
+[has in motion](#parametrizer-partition-decisions): the `ReadWork` and `Finished` requests with
+their answers, the drain decision and the draining standing of a branch in the owner's table, and
+the branch incarnation and origin that a relay payload carries.
 Checkpoint descriptions, branch catalogs and announcements, fetch requests, replication
 acknowledgements, and Kafka offset stream headers carry the committed owner history with the local
 revision. Receivers compare the pair in that order and reject a fetch or acknowledgement from a
@@ -2128,12 +2132,31 @@ names the same revision and total. Each page uses at most half of the configured
 limit; the other half covers the enclosing reply and its accounting. The owner serves these pages
 without taking its placement lock, so it can answer while waiting for the node to finish.
 
-Activity reports distinguish entry-point input, processor input, generator input and a
-generator's own output; the last does not refresh TTL. The protocol also carries drain decisions,
-the count of work a follower still owns for a draining branch, requests that take only an already
-drained place, and withdrawal of a request whose entry point stopped. These shapes allow the
-draining and waiting rules to use the same request path when those rules are enabled. The
-ownership-handoff poll interval supplies the retry cadence after an owner becomes unavailable.
+An entry point reports each accepted batch with its key, the incarnation of the branch it counted the
+batch in and the domain time of its acceptance. That is the only report that refreshes a branch. An
+incarnation the owner no longer serves, or one that is draining, refuses the report, and the entry
+point places the key again.
+
+The owner decides that a branch is [drained](data-plane-concurrency.md#what-a-branch-has-in-motion)
+from what the nodes tell it:
+
+- `ReadWork` asks a node about a page of branches, each named by its key and incarnation. The node
+  answers for each whether it has heard that the branch drains, whether something the branch accepted
+  or made by itself is in motion there, how many holds it has taken, and when the last accepted one
+  ended. A node that does not follow the owner's table yet refuses as not ready.
+- a `Drain` decision in a table publication tells every node that a branch starts nothing new. It is
+  distinct from `Release`, with which a partition gives a key up to the partition that claims it.
+- `Finished` tells the owner of draining branches whose last work on the sending node has ended. The
+  node sends it again until the owner answers, and an owner that was installed since asks about every
+  draining branch by itself.
+
+Each list of names uses at most half of the configured command payload limit, like a table page. A
+relay delivery names its branch's incarnation and whether its rows came from input or from the branch
+itself, so the receiving node counts it in the same branch before it admits the delivery.
+
+The protocol also carries requests that take only an already drained place, and withdrawal of a
+request whose entry point stopped. The ownership-handoff poll interval supplies the retry cadence
+after an owner becomes unavailable.
 
 ## Membership, Consensus, And Bulk Transfer
 

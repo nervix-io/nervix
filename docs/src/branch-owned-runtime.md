@@ -4,6 +4,12 @@ In a [parametrized graph](parametrization.md), each branch holds its relay parts
 timers and state. The ownership rule assigns branch membership to the parametrizer partition,
 which tells the parts when a branch starts or ends.
 
+The partition also decides when a branch has been idle for its `TTL`, and only the nodes know what
+the branch still has in motion. So each node keeps a count of that as one more part of the branch,
+and the partition's owner asks for it before it removes the branch, as [What a branch has in
+motion](data-plane-concurrency.md#what-a-branch-has-in-motion) describes. No processor, relay or
+entry point decides that a branch is idle, and none keeps a list of keys to find out.
+
 A record stays in the same parametrization and partition between its entry point and the
 reingestor or emitter that ends the branch. A reingestor can enter a different parametrization by
 computing its destination key, or send the record onward unparametrized. An emitter is not a part

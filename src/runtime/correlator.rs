@@ -2146,6 +2146,7 @@ mod tests {
             });
         BranchRuntime {
             key: None,
+            work: None,
             remote_ack_timing: runtime.remote_ack_timing().clone(),
             runtime: runtime.clone(),
             domain: domain.clone(),

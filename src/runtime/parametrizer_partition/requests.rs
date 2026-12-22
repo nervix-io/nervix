@@ -68,8 +68,10 @@ impl Runtime {
             .table
             .branches
             .get(&key)
-            .is_some_and(|entry| entry.draining)
+            .is_some_and(|entry| !entry.is_living())
         {
+            // A draining branch takes nothing new. Its key's next record waits until the branch is
+            // removed, and one released to another partition until that partition placed it.
             return Err(RemoteOperationFailure::not_ready(subject_failure(&subject)));
         }
         // An HTTP or reingestor entry point can run on a node without a scheduled graph unit.
@@ -119,16 +121,18 @@ impl Runtime {
                         &key,
                         Some(BranchEvictionReason::Lru),
                     ),
-                    BranchDecisionKind::Keep | BranchDecisionKind::Drain => {}
+                    BranchDecisionKind::Keep
+                    | BranchDecisionKind::Release
+                    | BranchDecisionKind::Drain => {}
                 }
             }
-            service.publish(publication);
+            self.follow_publication(&service, publication);
         }
         if owner.needs_resync {
             self.persist_partition_registry(owner).map_err(|error| {
                 RemoteOperationFailure::failed(subject_failure(&subject), format!("{error:#}"))
             })?;
-            service.replace_from_owner(owner);
+            service.replace_from_owner(owner, &self.former_views(&service));
             nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "one missed publication makes this owner resynchronize its scheduled followers \
@@ -163,7 +167,6 @@ impl Runtime {
             subject,
             key,
             incarnation,
-            source,
             accepted_at,
         } = request
         else {
@@ -192,38 +195,36 @@ impl Runtime {
             return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
         }
         let _backup_publication = self.backup_publication(&subject.domain);
-        if source != BranchActivitySource::GeneratorOutput {
-            let (reported, publication) = owner.report(&key, incarnation, accepted_at);
-            if !reported {
-                return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
-            }
-            if let Some(publication) = &publication {
-                service.publish(publication);
-            }
-            if owner.needs_resync {
-                self.persist_partition_registry(owner).map_err(|error| {
-                    RemoteOperationFailure::failed(subject_failure(&subject), format!("{error:#}"))
-                })?;
-                service.replace_from_owner(owner);
-                nervix_primitives::expect_lint!(
-                    nervix::lifecycle_call,
-                    "a missed branch-table revision makes the owner resynchronize its followers \
-                     before it answers another activity report",
-                    self.send_partition_table_snapshot(owner),
-                )
-                .await?;
-                owner.needs_resync = false;
-            } else if let Some(publication) = publication
-                && let Err(error) = nervix_primitives::expect_lint!(
-                    nervix::lifecycle_call,
-                    "the inherited key's new origin is sent to the partition followers",
-                    self.send_partition_publication(owner, publication),
-                )
-                .await
-            {
-                owner.needs_resync = true;
-                return Err(error);
-            }
+        let (reported, publication) = owner.report(&key, incarnation, accepted_at);
+        if !reported {
+            return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
+        }
+        if let Some(publication) = &publication {
+            self.follow_publication(&service, publication);
+        }
+        if owner.needs_resync {
+            self.persist_partition_registry(owner).map_err(|error| {
+                RemoteOperationFailure::failed(subject_failure(&subject), format!("{error:#}"))
+            })?;
+            service.replace_from_owner(owner, &self.former_views(&service));
+            nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "a missed branch-table revision makes the owner resynchronize its followers \
+                 before it answers another activity report",
+                self.send_partition_table_snapshot(owner),
+            )
+            .await?;
+            owner.needs_resync = false;
+        } else if let Some(publication) = publication
+            && let Err(error) = nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "the inherited key's new origin is sent to the partition followers",
+                self.send_partition_publication(owner, publication),
+            )
+            .await
+        {
+            owner.needs_resync = true;
+            return Err(error);
         }
         Ok(BranchOwnershipAnswer::Reported)
     }
@@ -255,29 +256,11 @@ impl Runtime {
             report @ BranchOwnershipRequest::Report { .. } => {
                 self.answer_activity_report(report).await
             }
-            BranchOwnershipRequest::Progress {
-                subject,
-                key,
-                incarnation: _,
-                part: _,
-                pending_work: _,
-            } => {
-                let service = self
-                    .branch_partition_service(&subject)
-                    .map_err(|_| RemoteOperationFailure::unavailable(subject_failure(&subject)))?;
-                if !self.serves_branch_partition(&subject)
-                    || nervix_primitives::expect_lint!(
-                        nervix::sync_acquisition,
-                        "one short owner lock checks whether a progress report targets an \
-                         installed partition",
-                        service.owner.lock().await,
-                    )
-                    .is_none()
-                    || BranchKey::from_remote_key(key).ok().flatten().is_none()
-                {
-                    return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
-                }
-                Ok(BranchOwnershipAnswer::Reported)
+            BranchOwnershipRequest::ReadWork { subject, branches } => {
+                self.answer_branch_work(peer, &subject, branches)
+            }
+            BranchOwnershipRequest::Finished { subject, branches } => {
+                self.hear_finished_branches(&subject, branches)
             }
             BranchOwnershipRequest::Publish(publication) => {
                 let subject = &publication.subject;
@@ -292,7 +275,7 @@ impl Runtime {
                     // current owner will retry with a complete table instead.
                     return Err(RemoteOperationFailure::not_ready(subject_failure(subject)));
                 }
-                if !service.publish(&publication) {
+                if !self.follow_publication(&service, &publication) {
                     return Err(RemoteOperationFailure::rejected(subject_failure(subject)));
                 }
                 Ok(BranchOwnershipAnswer::Published {
@@ -311,7 +294,7 @@ impl Runtime {
                 }
                 // The owner is waiting for this reply while it holds its placement lock. Query
                 // pages read its immutable published view without taking that lock.
-                let view = Box::pin(self.fetch_branch_partition_view(
+                let table = Box::pin(self.fetch_branch_partition_table(
                     &subject,
                     peer.clone(),
                     Some(version),
@@ -323,7 +306,7 @@ impl Runtime {
                         format!("could not fetch the branch table: {error:#}"),
                     )
                 })?;
-                service.replace_view_after_handoff(view);
+                service.replace_view_after_handoff(table, &self.former_views(&service));
                 Ok(BranchOwnershipAnswer::Published { version })
             }
         }
@@ -333,10 +316,12 @@ impl Runtime {
     /// every shared command stream is holding a branch placement request open.
     pub(crate) fn answer_branch_table_page(
         &self,
+        peer: &ClusterNodeName,
         request: BranchTablePageRequest,
     ) -> BranchOwnershipResponse {
         BranchOwnershipResponse {
             result: self.answer_branch_table_query(
+                peer,
                 &request.subject,
                 request.version,
                 request.offset,
@@ -348,6 +333,7 @@ impl Runtime {
     /// answer while it holds that lock to complete a follower's resynchronization.
     fn answer_branch_table_query(
         &self,
+        peer: &ClusterNodeName,
         subject: &BranchPartitionSubject,
         version: Option<u64>,
         offset: u64,
@@ -369,12 +355,15 @@ impl Runtime {
         {
             return Err(RemoteOperationFailure::not_ready(subject_failure(subject)));
         }
+        service.note_reader(peer);
+        // The owner's own view holds its complete table, and so only branches it decided about.
+        let branches = view.branches.len();
         let start = usize::try_from(offset)
             .map_err(|_| RemoteOperationFailure::rejected(subject_failure(subject)))?;
-        if start > view.branches.len() {
+        if start > branches {
             return Err(RemoteOperationFailure::rejected(subject_failure(subject)));
         }
-        let total = u64::try_from(view.branches.len())
+        let total = u64::try_from(branches)
             .map_err(|_| RemoteOperationFailure::rejected(subject_failure(subject)))?;
         // Derive the page budget from the configured command limit. The other half leaves room
         // for the enclosing interconnect response and its accounting. Encoded keys vary in
@@ -382,17 +371,16 @@ impl Runtime {
         let limit = PoolClass::Commands.payload_limit(&dispatcher.executor) / 2;
         let max_entries = usize::try_from(limit).unwrap_or(usize::MAX)
             / std::mem::size_of::<BranchTableEntryWire>();
-        let mut count = (view.branches.len() - start).min(max_entries.max(1));
+        let mut count = (branches - start).min(max_entries.max(1));
         loop {
             let entries = view
-                .branches
-                .iter()
+                .decided()
                 .skip(start)
                 .take(count)
                 .map(|(key, entry)| BranchTableEntryWire {
                     key: BranchKey::to_remote_key(&Some(key.clone())),
                     incarnation: entry.incarnation,
-                    draining: entry.draining,
+                    standing: entry.standing,
                 })
                 .collect();
             let answer = BranchOwnershipAnswer::Table {

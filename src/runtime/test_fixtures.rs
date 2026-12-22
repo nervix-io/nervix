@@ -342,6 +342,14 @@ pub(super) fn string_branch_key(field: &str, value: &str) -> Option<BranchKey> {
     branch_key([(named(field), RuntimeValue::String(value.to_string()))])
 }
 
+/// A living branch of `tenant` with nothing in motion on this node.
+pub(super) fn counted_branch(tenant: &str) -> BranchWork {
+    let clock = DomainClockLifecycle::new(named("default"));
+    clock.install_held(Timestamp::from_unix_nanos(1));
+    let key = string_branch_key("tenant", tenant).expect("one string field forms a branch key");
+    BranchWork::new(key, 7, DecidingView(1), clock)
+}
+
 pub(super) fn u32_branch_key(field: &str, value: u32) -> Option<BranchKey> {
     branch_key([(named(field), RuntimeValue::U32(value))])
 }

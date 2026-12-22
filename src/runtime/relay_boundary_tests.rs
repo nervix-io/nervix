@@ -906,6 +906,7 @@ async fn inbound_subscription_wait_does_not_hold_domain_execution() {
                 domain: inbound_domain,
                 relay,
                 unit: Unit::SINGLE,
+                branch: None,
                 key: nervix_models::RemoteBranchKey::Unparametrized,
                 batch_ipc,
                 metadata: vec![metadata],
@@ -1102,6 +1103,7 @@ impl JoinedRelayOwner {
             domain: self.domain.clone(),
             relay: self.relay.clone(),
             unit: Unit::SINGLE,
+            branch: None,
             key: BranchKey::to_remote_key(key),
             batch_ipc,
             metadata: vec![
@@ -1350,6 +1352,7 @@ async fn a_routed_attached_delivery_fails_on_a_node_that_no_longer_runs_its_cons
                 domain: domain.clone(),
                 relay: relay.clone(),
                 unit: Unit::SINGLE,
+                branch: None,
                 key: BranchKey::to_remote_key(&None),
                 batch_ipc,
                 metadata: vec![test_runtime_row([]).metadata().to_remote()],
@@ -1445,6 +1448,7 @@ async fn a_remote_payload_that_does_not_decode_names_its_defect() {
                     domain: domain.clone(),
                     relay: relay.clone(),
                     unit: Unit::SINGLE,
+                    branch: None,
                     key,
                     batch_ipc: batch_ipc.clone(),
                     metadata,
@@ -1535,6 +1539,7 @@ async fn a_subscription_fanout_that_does_not_decode_is_refused() {
                 domain: domain.clone(),
                 relay: relay.clone(),
                 unit: Unit::SINGLE,
+                branch: None,
                 key: nervix_models::RemoteBranchKey::Unparametrized,
                 batch_ipc: batch_ipc.clone(),
                 metadata,
@@ -1569,10 +1574,10 @@ async fn a_routed_batch_is_counted_while_waiting_for_a_subscription() {
         .receivers()
         .set_capacity(nonzero!(1usize));
     let subscription = services.subscription_receiver();
-    let batch = quiesce_test_batch();
+    let mut batch = quiesce_test_batch();
     services.fanout_local_subscriptions(&batch).await;
 
-    let dispatch = services.inject_remote_message(Unit::SINGLE, &batch);
+    let dispatch = services.inject_remote_message(Unit::SINGLE, &mut batch);
     assert_eq!(services.fanout.transit().held(), 1);
     let mut dispatch = std::pin::pin!(dispatch);
     assert!(futures_util::poll!(&mut dispatch).is_pending());
@@ -1592,8 +1597,8 @@ async fn a_routed_batch_is_counted_while_waiting_for_a_subscription() {
 #[test]
 fn cancelling_a_routed_batch_before_its_first_poll_releases_its_admission() {
     let services = test_relay_boundary_services();
-    let batch = quiesce_test_batch();
-    let dispatch = services.inject_remote_message(Unit::SINGLE, &batch);
+    let mut batch = quiesce_test_batch();
+    let dispatch = services.inject_remote_message(Unit::SINGLE, &mut batch);
     assert_eq!(services.fanout.transit().held(), 1);
 
     drop(dispatch);
@@ -1605,10 +1610,10 @@ fn cancelling_a_routed_batch_before_its_first_poll_releases_its_admission() {
 async fn a_routed_attached_batch_fails_its_acknowledgement_without_an_attached_consumer() {
     let services = test_relay_boundary_services();
     let (acks, completion) = AckSet::root();
-    let batch = routed_test_batch(test_schema(&[("value", ParseAsType::I64)]), acks);
+    let mut batch = routed_test_batch(test_schema(&[("value", ParseAsType::I64)]), acks);
 
     services
-        .inject_remote_message(Unit::SINGLE, &batch)
+        .inject_remote_message(Unit::SINGLE, &mut batch)
         .await
         .expect_err("no attached consumer of the relay runs on this node");
 
@@ -1626,13 +1631,12 @@ async fn a_routed_attached_batch_completes_when_its_attached_consumer_does() {
     let services = test_relay_boundary_services();
     let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
     let (acks, completion) = AckSet::root();
-    let batch = routed_test_batch(test_schema(&[("value", ParseAsType::I64)]), acks.clone());
+    let mut batch = routed_test_batch(test_schema(&[("value", ParseAsType::I64)]), acks);
 
     services
-        .inject_remote_message(Unit::SINGLE, &batch)
+        .inject_remote_message(Unit::SINGLE, &mut batch)
         .await
         .expect("the attached consumer on this node takes the routed batch");
-    acks.ack_success();
     let completion = completion.wait();
     tokio::pin!(completion);
     assert!(
@@ -1664,14 +1668,12 @@ async fn a_routed_batch_for_a_dropped_consumer_counts_its_share_as_done() {
     assert!(consumer.depart_releasing().is_empty());
     drop(consumer);
     let (acks, completion) = AckSet::root();
-    let batch = routed_test_batch(test_schema(&[("value", ParseAsType::I64)]), acks.clone());
+    let mut batch = routed_test_batch(test_schema(&[("value", ParseAsType::I64)]), acks);
 
     services
-        .inject_remote_message(Unit::SINGLE, &batch)
+        .inject_remote_message(Unit::SINGLE, &mut batch)
         .await
         .expect("a batch routed for a consumer a drop destroyed here is taken");
-    // The routed share is the one the delivery's handler resolves once the batch is taken.
-    acks.ack_success();
     assert_eq!(
         timeout(Duration::from_secs(1), completion.wait())
             .await
@@ -1685,9 +1687,9 @@ async fn a_routed_batch_for_a_dropped_consumer_counts_its_share_as_done() {
     services.remove_local_runtime_consumer(AckMode::Attached);
     drop(consumer);
     let (acks, completion) = AckSet::root();
-    let batch = routed_test_batch(test_schema(&[("value", ParseAsType::I64)]), acks);
+    let mut batch = routed_test_batch(test_schema(&[("value", ParseAsType::I64)]), acks);
     services
-        .inject_remote_message(Unit::SINGLE, &batch)
+        .inject_remote_message(Unit::SINGLE, &mut batch)
         .await
         .expect_err("no attached consumer of the relay runs on this node any more");
     assert!(matches!(
@@ -1704,12 +1706,11 @@ async fn a_dropped_consumer_releases_the_share_of_a_batch_it_had_not_taken() {
     let mut dropped = services.add_local_runtime_consumer(AckMode::Attached);
     let mut staying = services.add_local_runtime_consumer(AckMode::Attached);
     let (acks, completion) = AckSet::root();
-    let batch = routed_test_batch(test_schema(&[("value", ParseAsType::I64)]), acks.clone());
+    let mut batch = routed_test_batch(test_schema(&[("value", ParseAsType::I64)]), acks);
     services
-        .inject_remote_message(Unit::SINGLE, &batch)
+        .inject_remote_message(Unit::SINGLE, &mut batch)
         .await
         .expect("both attached consumers take the routed batch");
-    acks.ack_success();
 
     services.remove_dropped_unit_runtime_consumer(AckMode::Attached, Unit::SINGLE);
     for taken in dropped.depart_releasing() {
@@ -1745,7 +1746,7 @@ async fn a_routed_detached_batch_needs_no_attached_consumer() {
     let services = test_relay_boundary_services();
 
     services
-        .inject_remote_message(Unit::SINGLE, &quiesce_test_batch())
+        .inject_remote_message(Unit::SINGLE, &mut quiesce_test_batch())
         .await
         .expect("a detached routed batch carries no acknowledgement to complete");
 }
@@ -2479,7 +2480,7 @@ async fn a_three_destination_fanout_shares_one_encoded_body() {
         .with_ingested_at_watermarks(Timestamp::from_unix_nanos(11))
         .metadata()
         .clone()]),
-        acks: vec![AckSet::empty()],
+        acks: vec![AckSet::empty()].into(),
         relay_hold: None,
         claimed: false,
     };

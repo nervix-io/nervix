@@ -22,38 +22,34 @@ pub(crate) enum BranchPlacementDecision<K> {
     Create { retire: Option<K> },
 }
 
-/// Why an existing branch is being considered for the next lifetime transition.
+/// Which step of a claim asks the partition that holds a key about its branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BranchLifetimeIntent {
     ReleaseForClaim,
     ForgetAfterClaim,
-    ExpireIdle,
 }
 
 /// The synchronous membership choice made before the owner changes its registry or publishes a
-/// table revision. A repeated release of an already draining key keeps that same lifetime.
+/// table revision. A repeated release of an already released key keeps that same lifetime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BranchLifetimeDecision {
     Keep,
-    Drain,
+    Release,
     Remove,
 }
 
 pub(crate) fn decide_branch_lifetime(
     present: bool,
-    draining: bool,
+    released: bool,
     intent: BranchLifetimeIntent,
 ) -> BranchLifetimeDecision {
     if !present {
         return BranchLifetimeDecision::Keep;
     }
     match intent {
-        BranchLifetimeIntent::ReleaseForClaim if !draining => BranchLifetimeDecision::Drain,
+        BranchLifetimeIntent::ReleaseForClaim if released => BranchLifetimeDecision::Keep,
+        BranchLifetimeIntent::ReleaseForClaim => BranchLifetimeDecision::Release,
         BranchLifetimeIntent::ForgetAfterClaim => BranchLifetimeDecision::Remove,
-        BranchLifetimeIntent::ExpireIdle if !draining => BranchLifetimeDecision::Remove,
-        BranchLifetimeIntent::ReleaseForClaim | BranchLifetimeIntent::ExpireIdle => {
-            BranchLifetimeDecision::Keep
-        }
     }
 }
 
@@ -114,17 +110,13 @@ mod tests {
     }
 
     #[test]
-    fn a_claim_drains_once_and_only_forget_removes_its_held_branch() {
+    fn a_claim_releases_once_and_only_forget_removes_its_held_branch() {
         assert_eq!(
             decide_branch_lifetime(true, false, BranchLifetimeIntent::ReleaseForClaim),
-            BranchLifetimeDecision::Drain
+            BranchLifetimeDecision::Release
         );
         assert_eq!(
             decide_branch_lifetime(true, true, BranchLifetimeIntent::ReleaseForClaim),
-            BranchLifetimeDecision::Keep
-        );
-        assert_eq!(
-            decide_branch_lifetime(true, true, BranchLifetimeIntent::ExpireIdle),
             BranchLifetimeDecision::Keep
         );
         assert_eq!(

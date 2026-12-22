@@ -37,7 +37,7 @@ use rkyv::{
 
 use super::{
     PoolClass, RelayAdmissionStatus, RelayDelivery, RelayGrantRefusal, RelayPayload,
-    RelayPayloadRoute, TransportError,
+    RelayPayloadBranch, RelayPayloadRoute, TransportError,
 };
 
 #[cfg_attr(
@@ -60,8 +60,8 @@ const INITIAL_MESSAGE_CHARGE: u64 = 4 * 1024;
     )
 )]
 pub const WIRE_CONTRACT: WireContractFingerprint = WireContractFingerprint::from_digest([
-    0x31, 0xbc, 0x20, 0x7f, 0x55, 0x27, 0x0e, 0x15, 0x86, 0x30, 0xd1, 0x25, 0x37, 0x9f, 0x42, 0xbc,
-    0x81, 0x68, 0x5c, 0x42, 0x48, 0xf1, 0x1e, 0x22, 0x1e, 0x0b, 0x40, 0x15, 0x4d, 0x41, 0xf2, 0x0a,
+    0x53, 0x49, 0x60, 0x9e, 0x81, 0x3c, 0x24, 0x2f, 0x98, 0x3d, 0xb9, 0xe4, 0x01, 0xbd, 0x30, 0xb4,
+    0x84, 0x53, 0x03, 0x12, 0xbd, 0x69, 0x4a, 0xbd, 0x76, 0xa2, 0xe1, 0x51, 0x51, 0x88, 0x65, 0x21,
 ]);
 
 /// The first message of every connection: who dials, for which pool, and everything the dialing
@@ -201,6 +201,7 @@ pub(crate) struct RelayMetadata {
     pub(crate) domain: nervix_models::DomainName,
     pub(crate) relay: nervix_models::RelayName,
     pub(crate) unit: nervix_models::Unit,
+    pub(crate) branch: Option<RelayPayloadBranch>,
     pub(crate) key: nervix_models::RemoteBranchKey,
     pub(crate) metadata: Vec<nervix_models::RemoteRuntimeRecordMetadata>,
     pub(crate) acks: Vec<Option<nervix_models::RemoteAckRegistration>>,
@@ -216,6 +217,7 @@ impl RelayMetadata {
             domain: payload.domain.clone(),
             relay: payload.relay.clone(),
             unit: payload.unit,
+            branch: payload.branch,
             key: payload.key.clone(),
             metadata: payload.metadata.clone(),
             acks: payload.acks.clone(),
@@ -236,6 +238,7 @@ impl RelayMetadata {
             domain: self.domain,
             relay: self.relay,
             unit: self.unit,
+            branch: self.branch,
             key: self.key,
             batch_ipc,
             metadata: self.metadata,

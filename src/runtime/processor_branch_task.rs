@@ -29,6 +29,7 @@ use super::{
     capacity_attempt::{CapacityAttempt, DetachedAttempt},
     entity_drop,
     materialized_read::MaterializedStateWait,
+    parametrizer_partition::FollowedBranch,
     processor_branch_events::{BranchCommands, beside_commands},
     processor_partition_moves::{
         ClaimProgress, ClaimProgressOutcome, HolderKeyRequest, HolderStepStart,
@@ -495,7 +496,7 @@ enum UnitEvent {
     BranchTable,
 }
 
-async fn until_branch_table_change(receiver: &mut Option<watch::Receiver<u64>>) {
+pub(super) async fn until_branch_table_change(receiver: &mut Option<watch::Receiver<u64>>) {
     match receiver {
         Some(receiver) => {
             if receiver.changed().await.is_err() {
@@ -630,6 +631,42 @@ pub(super) async fn dispatch_processor_node_input(
     }
 }
 
+/// The lifetime of its key's branch that `batch` belongs to, or nothing once the partition has
+/// removed that branch.
+///
+/// The batch is counted in its branch on this node, so the count names the lifetime and says
+/// whether it lasts. The table is read for a batch no branch counts.
+async fn incarnation_of_input(
+    runtime_handle: &Runtime,
+    domain: &DomainName,
+    parametrizer: &ParametrizerName,
+    key: &BranchKey,
+    batch: &RelayRecordBatch,
+) -> Option<u64> {
+    if let Some(hold) = batch.acks.work() {
+        let branch = hold.branch();
+        return (!branch.is_removed()).then(|| branch.incarnation());
+    }
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        match runtime_handle
+            .follow_branch(domain, parametrizer, key)
+            .await
+        {
+            FollowedBranch::Held(incarnation) => return Some(incarnation),
+            FollowedBranch::Removed => return None,
+            FollowedBranch::Unknown => {
+                nervix_primitives::declare_timer!(
+                    retry,
+                    "Retry the branch table refresh after an owner or transport failure",
+                    setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(runtime_handle.branch_follow_retry_interval())
+                )
+                .await;
+            }
+        }
+    }
+}
+
 /// Dispatch one batch to its branch. When the batch's key has no branch, the dispatch builds one,
 /// alone while the build makes progress; a build that waits for capacity goes on on a task of its
 /// own and comes back with the batch, which follows it.
@@ -680,112 +717,27 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
     let owned_incarnation = if let (Some(parametrizer), Some(branch_key)) =
         (template.parametrizer.as_ref(), key.as_ref())
     {
-        let incarnation = loop {
-            if let Ok(Some(incarnation)) =
-                runtime_handle.entrypoint_branch_incarnation(domain, parametrizer, branch_key)
-            {
-                break incarnation;
-            }
-            match runtime_handle
-                .refresh_branch_partition_view(domain, parametrizer, branch_key)
-                .await
-            {
-                Ok(()) => match runtime_handle.entrypoint_branch_incarnation(
-                    domain,
-                    parametrizer,
-                    branch_key,
-                ) {
-                    Ok(Some(incarnation)) => break incarnation,
-                    Ok(None) => {
-                        // A complete current-owner table says this branch was removed while
-                        // its input was in flight. The old lifetime cannot consume it.
-                        runtime_handle.handle_internal_processor_error_for_acks(
-                            domain,
-                            template.owner.node.kind,
-                            &template.owner.node.identifier,
-                            batch.acks.iter(),
-                            &Report::new(ProcessorBranchTaskError::OwnerDecision {
-                                branch: BranchScope::from(&key),
-                            }),
-                        );
-                        return DispatchedInput::Done;
-                    }
-                    Err(_) => {}
-                },
-                Err(error) => runtime_handle.events().report_error(format!(
-                    "processor branch table refresh in domain '{}' will retry: {error:#}",
-                    domain.as_str(),
-                )),
-            }
-            nervix_primitives::declare_timer!(
-                retry,
-                "Retry the branch table refresh after an owner or transport failure",
-                setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(runtime_handle.branch_follow_retry_interval())
-            )
-            .await;
+        let Some(incarnation) =
+            incarnation_of_input(runtime_handle, domain, parametrizer, branch_key, &batch).await
+        else {
+            // The branch was removed while its input was in flight. The old lifetime cannot
+            // consume it.
+            runtime_handle.handle_internal_processor_error_for_acks(
+                domain,
+                template.owner.node.kind,
+                &template.owner.node.identifier,
+                batch.acks.iter(),
+                &Report::new(ProcessorBranchTaskError::OwnerDecision {
+                    branch: BranchScope::from(&key),
+                }),
+            );
+            return DispatchedInput::Done;
         };
         Some(incarnation)
     } else {
         None
     };
     if let Some(incarnation) = owned_incarnation {
-        if let (Some(parametrizer), Some(branch_key)) =
-            (template.parametrizer.as_ref(), key.as_ref())
-        {
-            loop {
-                match runtime_handle
-                    .report_branch_activity(
-                        domain,
-                        parametrizer,
-                        branch_key,
-                        incarnation,
-                        nervix_interconnect::BranchActivitySource::ProcessorInput,
-                        accepted_at,
-                    )
-                    .await
-                {
-                    Ok(()) => break,
-                    Err(error) => {
-                        if runtime_handle
-                            .refresh_branch_partition_view(domain, parametrizer, branch_key)
-                            .await
-                            .is_ok()
-                            && let Ok(decision) = runtime_handle.entrypoint_branch_incarnation(
-                                domain,
-                                parametrizer,
-                                branch_key,
-                            )
-                            && decision != Some(incarnation)
-                        {
-                            runtime_handle.handle_internal_processor_error_for_acks(
-                                domain,
-                                template.owner.node.kind,
-                                &template.owner.node.identifier,
-                                batch.acks.iter(),
-                                &error.change_context(ProcessorBranchTaskError::OwnerDecision {
-                                    branch: BranchScope::from(&key),
-                                }),
-                            );
-                            return DispatchedInput::Done;
-                        }
-                        tracing::debug!(
-                            domain = domain.as_str(),
-                            branch = %BranchScope::from(&key),
-                            error = %format_args!("{error:#}"),
-                            "processor branch activity will retry after owner handoff"
-                        );
-                        nervix_primitives::declare_timer!(
-                            retry,
-                            "Retry reporting processor branch activity after an owner or transport failure",
-                            setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(
-                                runtime_handle.branch_follow_retry_interval(),
-                            )
-                        )
-                        .await;
-                    }
-                }
-            }
-        }
         if instances
             .incarnation_of(&key)
             .is_some_and(|stored| stored != incarnation)
@@ -1546,6 +1498,9 @@ async fn run_processor_branch_task(
         // participant answered this one. A frozen branch that still holds output is about to thaw
         // and answers once it has.
         let takes_force_flush = branch.processor_takes_force_flush(&processor, ownership_frozen);
+        // A draining branch has no deadline for what it would start by itself, such as closing a
+        // window by time. Those deadlines count again if the branch lives again.
+        let draining = branch.work.as_ref().filter(|work| !work.is_living());
         nervix_primitives::select! {
             biased;
             command = commands.recv() => {
@@ -1692,6 +1647,12 @@ async fn run_processor_branch_task(
                 completion.complete();
             }
             _ = freeze.changed(), if ownership_frozen => {}
+            () = async {
+                draining
+                    .verified("this select branch only runs for a draining branch")
+                    .lives()
+                    .await
+            }, if draining.is_some() => {}
             result = wait_for_branch_buffer_deadlines(&domain_clock, buffer_deadlines),
                 if has_buffer_deadlines =>
             {

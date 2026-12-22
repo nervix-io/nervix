@@ -7,6 +7,8 @@
 
 #[path = "whole_nodes_turmoil/credential_reload.rs"]
 mod credential_reload;
+#[path = "whole_nodes_turmoil/delayed_answer.rs"]
+mod delayed_answer;
 #[path = "common/node_detection.rs"]
 mod node_detection;
 #[path = "common/presented_certificate.rs"]
@@ -653,6 +655,22 @@ fn whole_nodes_read_filtered_state_table_from_remote_owner() {
     });
 }
 
+#[test]
+fn whole_nodes_keep_a_branch_until_the_answer_it_waits_for_arrives_from_another_node() {
+    Scenario {
+        name: "a branch's TTL counts from the delayed answer of another node",
+        fault_plan: "hold the link between a parametrizer partition's node and the node that \
+                     finishes the branch's only record for longer than the branch's TTL, then \
+                     release the held answer",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::DelayedAnswer)
+    });
+}
+
 fn configuration(seed: u64) -> SimulationConfig {
     SimulationConfig {
         seed,
@@ -696,6 +714,7 @@ enum Check {
     RestartedOwnerHistory,
     FormerOwnerHistory,
     BranchFollowing,
+    DelayedAnswer,
     CredentialReload,
     FilteredStateTable,
     Retirement(RetirementFault),
@@ -998,6 +1017,7 @@ impl Fixture {
             | Check::OneWayLoss(_)
             | Check::Barrier(_)
             | Check::BranchFollowing
+            | Check::DelayedAnswer
             | Check::CredentialReload
             | Check::FilteredStateTable
             | Check::Retirement(_)
@@ -1101,7 +1121,7 @@ impl Fixture {
             )
             .map_err(|report| io::Error::other(report.into_error()))?;
         }
-        if check == Check::BranchFollowing {
+        if matches!(check, Check::BranchFollowing | Check::DelayedAnswer) {
             settings.runtime.data_plane = nervix_models::DataPlaneSettings::resolve(
                 nervix_models::DataPlaneSettingOverrides {
                     branch_expiration_scan: Some(FOLLOWING_SCAN),
@@ -1252,6 +1272,10 @@ async fn exercise(
         }
         Check::BranchFollowing => {
             return branch_following_plan(trace, [&first, &second, &third], &faults, &leader).await;
+        }
+        Check::DelayedAnswer => {
+            let sessions = [&first, &second, &third];
+            return delayed_answer::delayed_answer_plan(trace, sessions, &faults, &leader).await;
         }
         Check::CredentialReload => {
             let root = resource_dir
@@ -3135,8 +3159,8 @@ async fn resource_fault_plan(
     Ok(())
 }
 
-/// How often each node's parametrizer partitions scan for expired branches in the branch following
-/// check, so the partition removes an idle branch soon after its TTL.
+/// How often each node's parametrizer partitions scan for expired branches in the checks of a
+/// branch's removal, so the partition removes an idle branch soon after its TTL.
 const FOLLOWING_SCAN: Duration = Duration::from_millis(100);
 /// The parametrizer's TTL in `FOLLOWING_GRAPH`: long enough for the observer to hold the link
 /// before the partition removes the branch.
@@ -3456,6 +3480,17 @@ async fn wait_for_held_rows(client: &Client, node: &str, table: &str, rows: u64)
 }
 
 async fn publish_tenant(client: &Client, tenant: &str, value: i64) -> io::Result<()> {
+    publish_tenant_into(client, "tenant_in", tenant, value).await
+}
+
+/// Publishes one row of `tenant` through the client producer ingestor `ingestor`, and returns once
+/// the producer heard that it completed.
+async fn publish_tenant_into(
+    client: &Client,
+    ingestor: &str,
+    tenant: &str,
+    value: i64,
+) -> io::Result<()> {
     let limits = ClientProducerLimits {
         batches: NonZeroU32::MIN,
         bytes: NonZeroU64::new(65_536).assured("the test permits one small Arrow batch"),
@@ -3470,7 +3505,7 @@ async fn publish_tenant(client: &Client, tenant: &str, value: i64) -> io::Result
         field("tenant", ParseAsType::String),
         field("value", ParseAsType::I64),
     ];
-    let name = "tenant_in"
+    let name = ingestor
         .parse()
         .assured("the fixture ingestor name is valid");
     let producer = client

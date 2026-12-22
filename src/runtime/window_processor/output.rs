@@ -64,16 +64,15 @@ pub(super) async fn build_window_output(
     // rows it was computed from, which the window answered as it took them in.
     // Retained input rows can still carry the branch's former inherited partition. A newly
     // emitted result belongs to the branch's current partition after the topology changes.
-    RelayRecordBatch::single(schema, dispatch.branch.key.clone(), record, roots.start()).map_err(
-        |error| {
-            window_output_with_partial(
-                error.change_context(WindowProcessorError::OutputBatch {
-                    relay: relay.clone(),
-                }),
-                finalized_partial_output(&output, 0),
-            )
-        },
-    )
+    let acks = roots.start(state.results_origin());
+    RelayRecordBatch::single(schema, dispatch.branch.key.clone(), record, acks).map_err(|error| {
+        window_output_with_partial(
+            error.change_context(WindowProcessorError::OutputBatch {
+                relay: relay.clone(),
+            }),
+            finalized_partial_output(&output, 0),
+        )
+    })
 }
 
 pub(super) fn window_output_with_partial(

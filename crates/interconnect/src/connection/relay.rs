@@ -1642,6 +1642,7 @@ mod interrupted_body_tests {
             domain: DomainName::parse("interrupted").expect("valid domain"),
             relay: RelayName::parse("records").expect("valid relay"),
             unit: nervix_models::Unit::SINGLE,
+            branch: None,
             key: nervix_models::RemoteBranchKey::Unparametrized,
             batch_ipc: Executor::default()
                 .try_charge_owned(MemoryClass::Relay, vec![7; 8])

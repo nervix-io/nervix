@@ -236,6 +236,7 @@ impl RelayBoundaryServices {
                     domain: domain.clone(),
                     relay: relay.clone(),
                     unit,
+                    branch: payload_branch(batch),
                     key: BranchKey::to_remote_key(&batch.key),
                     batch_ipc,
                     metadata: batch.metadata.to_remote(),

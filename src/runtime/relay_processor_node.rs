@@ -403,7 +403,7 @@ impl RelayProcessorNode {
     pub(super) fn drop_collected_inputs(&mut self, reason: &str) {
         for collector in self.input_collectors.values_mut() {
             for batch in collector.take_pending() {
-                for ack in batch.acks {
+                for ack in &batch.acks {
                     ack.no_ack(reason.to_string());
                 }
             }
@@ -516,6 +516,8 @@ impl RelayProcessorNode {
     ///
     /// A published lifetime that cannot be read leaves the window withdrawn, as a removal did
     /// before branch lifetimes were compared, and is returned for the caller to report.
+    ///
+    /// The rows that rested in the window go with it: [`Self::resting_window_rows`] says how many.
     pub(super) fn remove_window_state(
         &mut self,
         executor: &Executor,
@@ -545,6 +547,14 @@ impl RelayProcessorNode {
             StateRemoval::Leave => replicated_state.generations.discard_live_changes(),
         }
         Ok(())
+    }
+
+    /// How many rows rest in this window, or none for a processor of another kind.
+    pub(super) fn resting_window_rows(&self) -> usize {
+        match &self.operation {
+            RelayProcessorOperationNode::WindowProcessor { state, .. } => state.entries.len(),
+            _ => 0,
+        }
     }
 
     /// When this window continued from a running copy as its branch was built, the domain time the
@@ -814,6 +824,9 @@ impl RelayProcessorNode {
                 }
             };
             let batch = self.take_input(input);
+            // The branch counts the batch until this step is over. The step can answer the rows
+            // before it hands on what it made of them, as a window does.
+            let _in_motion = batch.acks.work().cloned();
             let Some(batch) = self
                 .filter_input_batch(
                     branch,
@@ -1194,6 +1207,7 @@ impl RelayProcessorNode {
                                 output_routes,
                                 materialized_state: &self.materialized_state,
                                 result_roots,
+                                closing: WindowClosing::ByInput,
                                 execution_now,
                             },
                             state,
@@ -1835,6 +1849,7 @@ impl RelayProcessorNode {
                             output_routes,
                             materialized_state: &self.materialized_state,
                             result_roots,
+                            closing: WindowClosing::ByTime,
                             execution_now: now,
                         },
                         state,
@@ -1951,6 +1966,19 @@ impl RelayProcessorNode {
                     state_reset,
                     ..
                 } => {
+                    if wasm_instance_next_deadline(instance.as_deref())
+                        .is_none_or(|deadline| deadline > now)
+                    {
+                        return;
+                    }
+                    // The branch counts what its guest is about to emit before the guest runs.
+                    let _making = match result_roots.begin(WorkOrigin::Generated) {
+                        OwnOutput::Begun(making) => making,
+                        // The branch is ending, so its guest makes nothing new. Only the guest can
+                        // decide an input it still holds, so until then its timeouts go on.
+                        OwnOutput::Refused if ack_map.is_empty() => return,
+                        OwnOutput::Refused => None,
+                    };
                     let Some(live) = instance.as_mut() else {
                         return;
                     };
@@ -2032,6 +2060,7 @@ impl RelayProcessorNode {
                                             .module,
                                         callback: WasmCallbackOutput::Timeout,
                                         result_roots,
+                                        origin: WorkOrigin::Generated,
                                         execution_now: now,
                                     },
                                     outputs,
@@ -2243,6 +2272,9 @@ impl RelayProcessorNode {
                                 .module,
                             callback: WasmCallbackOutput::QuiesceFlush,
                             result_roots,
+                            // The host asked, and what the guest answers with it buffered of the
+                            // input it took.
+                            origin: WorkOrigin::Accepted,
                             execution_now,
                         },
                         outputs,
@@ -2512,8 +2544,13 @@ impl RelayProcessorNode {
             RelayProcessorOperationNode::WindowProcessor {
                 width_duration,
                 state,
+                result_roots,
                 ..
-            } => window_next_deadline(state, *width_duration),
+            } => {
+                // A window of an ending branch closes no more, so its width is no deadline.
+                let width_duration = width_duration.filter(|_| result_roots.may_begin());
+                window_next_deadline(state, width_duration)
+            }
             RelayProcessorOperationNode::Junction { .. } => None,
             RelayProcessorOperationNode::Reorderer {
                 max_time,
@@ -2528,7 +2565,16 @@ impl RelayProcessorNode {
                 max_time, state, ..
             } => state.next_timeout(*max_time),
             RelayProcessorOperationNode::Inferencer { .. } => None,
-            RelayProcessorOperationNode::WasmProcessor { instance, .. } => {
+            RelayProcessorOperationNode::WasmProcessor {
+                instance,
+                ack_map,
+                result_roots,
+                ..
+            } => {
+                // The guest of an ending branch runs at its timeouts only while it holds input.
+                if ack_map.is_empty() && !result_roots.may_begin() {
+                    return None;
+                }
                 wasm_instance_next_deadline(instance.as_deref())
             }
         }

@@ -1015,7 +1015,7 @@ async fn an_owner_batch_waits_for_a_swap_and_reaches_the_consumer_it_installed()
     let previous = services.add_local_runtime_consumer(AckMode::Attached);
     let (acks, completion) = AckSet::root();
     let mut batch = quiesce_test_batch();
-    batch.acks = vec![acks];
+    batch.acks = vec![acks].into();
     let gate = services.fanout.dispatch_gate();
     let mut lease = RelayDispatchGateLease::engage(
         gate,
@@ -1031,7 +1031,7 @@ async fn an_owner_batch_waits_for_a_swap_and_reaches_the_consumer_it_installed()
                 &domain("default"),
                 &named("orders"),
                 Unit::SINGLE,
-                &batch,
+                &mut batch,
                 &ConfiguredFaultInjection::default(),
                 &owner_stop,
             )
@@ -1073,7 +1073,7 @@ async fn a_producers_hold_lets_an_owner_batch_reach_its_consumer() {
     let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
     let (acks, completion) = AckSet::root();
     let mut batch = quiesce_test_batch();
-    batch.acks = vec![acks];
+    batch.acks = vec![acks].into();
     let mut lease = RelayDispatchGateLease::engage_producers(
         services.fanout.dispatch_gate(),
         Instant::now() + Duration::from_secs(1),
@@ -1086,7 +1086,7 @@ async fn a_producers_hold_lets_an_owner_batch_reach_its_consumer() {
             &domain("default"),
             &named("orders"),
             Unit::SINGLE,
-            &batch,
+            &mut batch,
             &ConfiguredFaultInjection::default(),
             &watch::channel(false).1,
         ),
@@ -1111,7 +1111,7 @@ async fn a_stopping_owner_fails_a_batch_a_swap_holds_back() {
     let _consumer = services.add_local_runtime_consumer(AckMode::Attached);
     let (acks, completion) = AckSet::root();
     let mut batch = quiesce_test_batch();
-    batch.acks = vec![acks];
+    batch.acks = vec![acks].into();
     let mut lease = RelayDispatchGateLease::engage(
         services.fanout.dispatch_gate(),
         Instant::now() + Duration::from_secs(1),
@@ -1126,7 +1126,7 @@ async fn a_stopping_owner_fails_a_batch_a_swap_holds_back() {
             &domain("default"),
             &named("orders"),
             Unit::SINGLE,
-            &batch,
+            &mut batch,
             &ConfiguredFaultInjection::default(),
             &owner_stop,
         ),

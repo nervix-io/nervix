@@ -1,0 +1,875 @@
+//! When a partition's owner drains and removes the branches whose `TTL` has passed.
+//!
+//! Layer: data plane.
+//!
+//! - **Owns.** Which branches the owner asks the domain's nodes about, the rounds of those
+//!   questions, what the answers change in the registry and the table, this node's own answers, and
+//!   its reports of the draining branches that finished here.
+//! - **Depends on.** The registry's order, the choices about a quiet and about a draining branch,
+//!   this node's counts, and typed interconnect requests.
+//! - **Must not know.** What a count's holds travel with, Plexus text, message payloads or another
+//!   partition's registry.
+//!
+//! A branch's `TTL` counts from the moment it is drained, and only the nodes know what it has in
+//! motion. The owner keeps no copy of their counts: it asks every node about a branch that took no
+//! input for its `TTL`, and holds no lock while it waits, so input goes on being placed and
+//! reported. A branch that still finishes something it accepted counts its `TTL` on from there.
+//! Any other one drains, which every node hears, and is removed once nothing of it is in motion on
+//! any node. A draining branch that is not that far stays, and the node that finishes the last of
+//! it says so.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
+)]
+
+use futures_util::future::try_join_all;
+use nervix_branches::{
+    DrainingBranch, NodeRounds, NodeWork, QuietBranch, decide_draining_branch, decide_quiet_branch,
+};
+use nervix_interconnect::{BranchWorkReport, RetryEnd};
+use nervix_models::ClusterNodeIncarnation;
+
+use super::*;
+use crate::runtime::remote_dispatch::RemoteDispatcher;
+
+/// What an owner keeps from one expiry scan to the next about the nodes it asks.
+pub(super) struct BranchExpiry {
+    /// The other nodes that run a part of the domain's graph. Each can hold something of any
+    /// branch, so the owner decides nothing while one of them cannot answer.
+    scheduled: Vec<ClusterNodeName>,
+    /// The runs of the nodes that last said what they have in motion of the draining branches. A
+    /// node that still finishes one of them says when it is done, for as long as its run lasts.
+    heard: Vec<NodeRun>,
+    /// Whether a node's word about a draining branch is missing, so that the next look asks about
+    /// every draining branch.
+    asks_again: bool,
+}
+
+/// One branch: its key, and the incarnation the partition gave it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NamedBranch {
+    key: BranchKey,
+    incarnation: u64,
+}
+
+/// One run of a node: its name, and the incarnation of its process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NodeRun {
+    node: ClusterNodeName,
+    incarnation: ClusterNodeIncarnation,
+}
+
+/// The branches one scan looks at, and the nodes it asks about them.
+struct ExpiryScan {
+    dispatcher: StdArc<RemoteDispatcher>,
+    nodes: Vec<NodeRun>,
+    /// The living branches that took no input for their `TTL`.
+    quiet: Vec<NamedBranch>,
+    draining: Vec<NamedBranch>,
+}
+
+/// A branch with what every asked node said about it in one round.
+struct AskedBranch {
+    branch: NamedBranch,
+    answers: Vec<NodeWork>,
+}
+
+/// What two rounds of answers settled about draining branches.
+struct SettledBranches {
+    /// The removal of those that are drained.
+    removal: Option<BranchTablePublication>,
+    /// Those that something passed through between the rounds.
+    moving: Vec<NamedBranch>,
+    /// Whether a node had not heard that one of them is draining.
+    unheard: bool,
+}
+
+/// Why an owner cannot tell what a branch has in motion.
+#[derive(Debug, thiserror::Error)]
+enum BranchWorkError {
+    #[error("node '{node}' did not answer")]
+    Unanswered { node: ClusterNodeName },
+    #[error("node '{node}' cannot say it now: {failure}")]
+    Refused {
+        node: ClusterNodeName,
+        failure: RemoteOperationFailure,
+    },
+    #[error("node '{node}' returned an unexpected answer")]
+    UnexpectedAnswer { node: ClusterNodeName },
+    #[error("this node does not follow the owner's table yet")]
+    NoTable,
+    #[error("a node missed one of the owner's decisions")]
+    Unheard,
+}
+
+impl BranchExpiry {
+    pub(super) fn new(scheduled: &[ClusterNodeName]) -> Self {
+        Self {
+            scheduled: scheduled.to_vec(),
+            heard: Vec::new(),
+            asks_again: false,
+        }
+    }
+
+    /// Ask the nodes that a changed schedule places the domain's graph on.
+    pub(super) fn follow_schedule(&mut self, scheduled: &[ClusterNodeName]) {
+        self.scheduled = scheduled.to_vec();
+    }
+
+    /// Ask about every draining branch the next time.
+    pub(super) fn ask_again(&mut self) {
+        self.asks_again = true;
+    }
+
+    /// Whether a scan that asks `nodes` has to ask about every draining branch, because a node that
+    /// would have said when it is done with one of them cannot be relied on. The scan makes good for
+    /// it, unless it calls [`Self::ask_again`].
+    fn asks_about_every_draining_branch(&mut self, nodes: &[NodeRun]) -> bool {
+        let asks_again = std::mem::take(&mut self.asks_again) || self.heard != nodes;
+        if asks_again {
+            self.heard = nodes.to_vec();
+        }
+        asks_again
+    }
+}
+
+impl NamedBranch {
+    fn reference(&self) -> BranchReference {
+        BranchReference {
+            key: BranchKey::to_remote_key(&Some(self.key.clone())),
+            incarnation: self.incarnation,
+        }
+    }
+
+    fn from_reference(reference: BranchReference) -> Option<Self> {
+        Some(Self {
+            key: BranchKey::from_remote_key(reference.key).ok().flatten()?,
+            incarnation: reference.incarnation,
+        })
+    }
+
+    fn change(&self, kind: BranchDecisionKind) -> BranchDecisionChange {
+        BranchDecisionChange {
+            key: BranchKey::to_remote_key(&Some(self.key.clone())),
+            incarnation: self.incarnation,
+            kind,
+        }
+    }
+}
+
+fn report_of(work: NodeWork) -> BranchWorkReport {
+    let NodeWork {
+        draining,
+        accepted,
+        generated,
+        taken,
+        finished_at,
+    } = work;
+    BranchWorkReport {
+        draining,
+        accepted,
+        generated,
+        taken,
+        finished_at,
+    }
+}
+
+fn work_of(report: BranchWorkReport) -> NodeWork {
+    let BranchWorkReport {
+        draining,
+        accepted,
+        generated,
+        taken,
+        finished_at,
+    } = report;
+    NodeWork {
+        draining,
+        accepted,
+        generated,
+        taken,
+        finished_at,
+    }
+}
+
+impl ParametrizerPartition {
+    /// The living branches that took no input for their `TTL` at `now`, least recently active
+    /// first. The partition that a key moves to decides about the key's branch, so a branch of such
+    /// a key is not among them.
+    fn quiet_branches(&self, now: Timestamp) -> Vec<NamedBranch> {
+        let idle = self.registry.idle_keys(now, self.ttl, |key, _| {
+            !self.is_living(key)
+                || self
+                    .transition
+                    .as_ref()
+                    .is_some_and(|transition| transition.misplaces(&Some(key.clone())))
+        });
+        idle.into_iter()
+            .filter_map(|key| {
+                let incarnation = self.registry.incarnation_of(&key)?;
+                Some(NamedBranch { key, incarnation })
+            })
+            .collect()
+    }
+
+    fn draining_branches(&self) -> Vec<NamedBranch> {
+        self.table
+            .branches
+            .iter()
+            .filter(|(_, entry)| entry.standing == BranchTableStanding::Draining)
+            .map(|(key, entry)| NamedBranch {
+                key: key.clone(),
+                incarnation: entry.incarnation,
+            })
+            .collect()
+    }
+
+    /// Whether the table still holds `branch`, and with `standing`.
+    fn holds(&self, branch: &NamedBranch, standing: BranchTableStanding) -> bool {
+        self.table.branches.get(&branch.key).is_some_and(|entry| {
+            entry.incarnation == branch.incarnation && entry.standing == standing
+        })
+    }
+
+    /// Settle what the nodes said after `now` was read about branches that were quiet then. A
+    /// branch that had accepted work in hand counts its idle time on from there, and the others
+    /// drain. Returns those, with the decision for the nodes to hear.
+    fn drain_idle_branches(
+        &mut self,
+        now: Timestamp,
+        quiet: Vec<AskedBranch>,
+    ) -> (Vec<AskedBranch>, Option<BranchTablePublication>) {
+        let mut changes = Vec::new();
+        let mut draining = Vec::new();
+        for asked in quiet {
+            let branch = &asked.branch;
+            // The branch can have taken input, moved to another partition or been removed while the
+            // nodes answered.
+            if !self.holds(branch, BranchTableStanding::Living)
+                || !self.registry.is_idle(&branch.key, now, self.ttl)
+            {
+                continue;
+            }
+            match decide_quiet_branch(now, self.ttl, asked.answers.iter().copied()) {
+                QuietBranch::IdleSince(at) => self.registry.count_idle_from(&branch.key, at),
+                QuietBranch::Expired => {
+                    if let Some(entry) = self.table.branches.get_mut(&branch.key) {
+                        entry.standing = BranchTableStanding::Draining;
+                    }
+                    changes.push(branch.change(BranchDecisionKind::Drain));
+                    draining.push(asked);
+                }
+            }
+        }
+        if changes.is_empty() {
+            return (draining, None);
+        }
+        let version = self.next_revision();
+        let publication = BranchTablePublication {
+            subject: self.subject.clone(),
+            version,
+            changes,
+        };
+        (draining, Some(publication))
+    }
+
+    /// Settle what the nodes said about draining branches in two successive rounds, and remove
+    /// those that are drained.
+    fn settle_draining_branches(
+        &mut self,
+        rounds: impl IntoIterator<Item = (AskedBranch, AskedBranch)>,
+    ) -> SettledBranches {
+        let mut changes = Vec::new();
+        let mut moving = Vec::new();
+        let mut unheard = false;
+        for (before, now) in rounds {
+            let branch = now.branch;
+            // The key can have moved to another partition while the nodes answered.
+            if !self.holds(&branch, BranchTableStanding::Draining) {
+                continue;
+            }
+            let nodes = before.answers.into_iter().zip(now.answers);
+            let decision = decide_draining_branch(nodes.map(|(before, now)| NodeRounds {
+                before: Some(before),
+                now,
+            }));
+            match decision {
+                DrainingBranch::Drained => {
+                    self.registry.remove(&branch.key);
+                    self.table.branches.remove(&branch.key);
+                    changes.push(branch.change(BranchDecisionKind::Remove));
+                }
+                DrainingBranch::Finishing => {}
+                DrainingBranch::Moving => moving.push(branch),
+                DrainingBranch::Unheard => unheard = true,
+            }
+        }
+        let removal = (!changes.is_empty()).then(|| {
+            self.refresh_holdings();
+            self.table.version = self.registry.version();
+            BranchTablePublication {
+                subject: self.subject.clone(),
+                version: self.table.version,
+                changes,
+            }
+        });
+        SettledBranches {
+            removal,
+            moving,
+            unheard,
+        }
+    }
+}
+
+impl ParametrizerPartitionService {
+    /// The draining branches that were finished since the last call: here, or, on the owner's node,
+    /// on another one that said so.
+    fn take_finished_branches(&self) -> Vec<NamedBranch> {
+        // A branch can finish while the view that says it drains is still being stored.
+        drop(self.view_updates.lock());
+        let view = self.view.load();
+        let mut finished = Vec::new();
+        for (key, entry) in &view.branches {
+            let BranchViewEntry::Decided { decision, work } = entry else {
+                continue;
+            };
+            if decision.standing == BranchTableStanding::Draining && work.take_finished() {
+                finished.push(NamedBranch {
+                    key: key.clone(),
+                    incarnation: decision.incarnation,
+                });
+            }
+        }
+        finished
+    }
+
+    /// Have whoever looks for finished branches on this node look at `branches` again.
+    fn note_finished_branches(&self, branches: &[NamedBranch]) {
+        if branches.is_empty() {
+            return;
+        }
+        let view = self.view.load();
+        for branch in branches {
+            if let Some(work) = view.work(&branch.key, branch.incarnation) {
+                work.note_finished();
+            }
+        }
+        self.finished.notify_one();
+    }
+
+    /// Say of every draining branch that has nothing in motion here that it is finished. A node
+    /// that takes in its partition's whole table does so, because what it said before can have gone
+    /// with the service it installed this one in place of.
+    pub(super) fn repeat_finished_branches(&self) {
+        for entry in self.view.load().branches.values() {
+            for work in entry.works() {
+                work.repeat_finish();
+            }
+        }
+        self.finished.notify_one();
+    }
+
+    /// What this node has in motion of each of `branches`. `None` until this node follows the
+    /// owner's table: something of a branch can then count here without the owner's name for it.
+    fn work_in_motion(
+        &self,
+        branches: &[NamedBranch],
+        former: &FormerViews,
+    ) -> Option<Vec<NodeWork>> {
+        let view = self.view.load();
+        if view.owner.as_ref() != Some(&self.scheduled_owner) {
+            return None;
+        }
+        let work = |branch: &NamedBranch| {
+            view.work(&branch.key, branch.incarnation)
+                .or_else(|| former.work(&branch.key, branch.incarnation))
+                .map_or(NodeWork::UNKNOWN, BranchWork::read)
+        };
+        Some(branches.iter().map(work).collect())
+    }
+}
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "a partition's owner looks at its idle branches once per declared expiry scan, \
+                  and at a draining branch once more when a node finished the last of it"
+    )
+)]
+impl Runtime {
+    /// Drain the branches whose `TTL` has passed, and remove the draining ones that have nothing in
+    /// motion any more. A scan, at `now`, looks for both. Between scans, without a `now`, only
+    /// draining branches are looked at: those that a node finished, or all of them when a node's
+    /// word about one is missing.
+    pub(super) async fn expire_branches(
+        &self,
+        service: &Arc<ParametrizerPartitionService>,
+        now: Option<Timestamp>,
+    ) {
+        let Some(scan) = self.begin_expiry_scan(service, now).await else {
+            return;
+        };
+        let Err(error) = self.settle_expiry_scan(service, now, &scan).await else {
+            return;
+        };
+        // Whatever keeps a node from answering ends with that node, its link or the schedule, and
+        // the next scan asks again.
+        tracing::debug!(
+            domain = service.subject.domain.as_str(),
+            parametrizer = service.subject.parametrizer.as_str(),
+            error = %format_args!("{error:#}"),
+            "the owner of a partition cannot tell yet which of its branches are drained"
+        );
+        let mut guard = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "one short owner lock after a scan that a node left unanswered makes the next one ask \
+             about every draining branch",
+            service.owner.lock().await,
+        );
+        if let Some(owner) = guard.as_mut() {
+            owner.expiry.ask_again();
+        }
+    }
+
+    /// Choose the branches a scan looks at. `None` when there is none, or while the nodes cannot
+    /// be asked.
+    async fn begin_expiry_scan(
+        &self,
+        service: &Arc<ParametrizerPartitionService>,
+        now: Option<Timestamp>,
+    ) -> Option<ExpiryScan> {
+        let dispatcher = self.inner.remote_dispatcher.load_full()?;
+        let mut guard = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "one short owner lock per scan reads the idle and the draining branches",
+            service.owner.lock().await,
+        );
+        let owner = guard.as_mut()?;
+        // A partition that was installed again decides in its newest service alone. An owner whose
+        // followers miss a decision sends them its whole table before it asks them anything.
+        if !self.is_installed(service) || owner.needs_resync {
+            return None;
+        }
+        let nodes = nodes_with_branch_parts(&dispatcher, owner)?;
+        let mut draining = service.take_finished_branches();
+        if owner.expiry.asks_about_every_draining_branch(&nodes) {
+            draining = owner.draining_branches();
+        }
+        let quiet = match now {
+            Some(now) => owner.quiet_branches(now),
+            None => Vec::new(),
+        };
+        if quiet.is_empty() && draining.is_empty() {
+            return None;
+        }
+        Some(ExpiryScan {
+            dispatcher,
+            nodes,
+            quiet,
+            draining,
+        })
+    }
+
+    async fn settle_expiry_scan(
+        &self,
+        service: &Arc<ParametrizerPartitionService>,
+        now: Option<Timestamp>,
+        scan: &ExpiryScan,
+    ) -> error_stack::Result<(), BranchWorkError> {
+        // Input can be waiting for a draining branch's key, so those come first.
+        for page in branch_pages(&scan.dispatcher, &scan.draining) {
+            let asked = self.ask_about(service, scan, page).await?;
+            self.remove_drained_branches(service, scan, asked).await?;
+        }
+        let Some(now) = now else {
+            return Ok(());
+        };
+        for page in branch_pages(&scan.dispatcher, &scan.quiet) {
+            let asked = self.ask_about(service, scan, page).await?;
+            let draining = self.drain_answered_branches(service, now, asked).await?;
+            self.remove_drained_branches(service, scan, draining).await?;
+        }
+        Ok(())
+    }
+
+    /// Drain the quiet branches that `asked` shows idle, and let every node hear it. Returns them.
+    async fn drain_answered_branches(
+        &self,
+        service: &Arc<ParametrizerPartitionService>,
+        now: Timestamp,
+        asked: Vec<AskedBranch>,
+    ) -> error_stack::Result<Vec<AskedBranch>, BranchWorkError> {
+        let mut guard = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "one owner lock per page of idle branches serializes the decision to drain them with \
+             placement and reports",
+            service.owner.lock().await,
+        );
+        let Some(owner) = guard.as_mut() else {
+            return Ok(Vec::new());
+        };
+        if !self.is_installed(service) {
+            return Ok(Vec::new());
+        }
+        let _backup_publication = self.backup_publication(&owner.subject.domain);
+        let (draining, publication) = owner.drain_idle_branches(now, asked);
+        let Some(publication) = publication else {
+            return Ok(draining);
+        };
+        self.follow_publication(service, &publication);
+        let sent = nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "the nodes hear once that a branch is draining, before the owner asks them what it \
+             still has in motion",
+            self.send_partition_publication(owner, publication),
+        )
+        .await;
+        if let Err(error) = sent {
+            owner.needs_resync = true;
+            self.events().report_error(format!(
+                "failed to publish draining branches of parametrizer '{}' in domain '{}': {error}",
+                owner.subject.parametrizer.as_str(),
+                owner.subject.domain.as_str(),
+            ));
+            // The nodes hear of these branches with the owner's whole table, and are asked then.
+            return Err(Report::new(BranchWorkError::Unheard));
+        }
+        Ok(draining)
+    }
+
+    /// Ask once more about draining branches the nodes have `answered` about, and remove those that
+    /// are drained.
+    async fn remove_drained_branches(
+        &self,
+        service: &Arc<ParametrizerPartitionService>,
+        scan: &ExpiryScan,
+        answered: Vec<AskedBranch>,
+    ) -> error_stack::Result<(), BranchWorkError> {
+        if answered.is_empty() {
+            return Ok(());
+        }
+        let branches = answered.iter().map(|asked| asked.branch.clone()).collect();
+        let again = self.ask_about(service, scan, branches).await?;
+        let mut guard = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "one owner lock per page of draining branches serializes their removal with placement \
+             and reports",
+            service.owner.lock().await,
+        );
+        let Some(owner) = guard.as_mut() else {
+            return Ok(());
+        };
+        // A node that joined or started again since the first round can hold something of a branch
+        // that no answer told of.
+        if !self.is_installed(service)
+            || nodes_with_branch_parts(&scan.dispatcher, owner).as_ref() != Some(&scan.nodes)
+        {
+            owner.expiry.ask_again();
+            return Ok(());
+        }
+        let _backup_publication = self.backup_publication(&owner.subject.domain);
+        let settled = owner.settle_draining_branches(answered.into_iter().zip(again));
+        service.note_finished_branches(&settled.moving);
+        if let Some(removal) = settled.removal {
+            self.publish_partition_removals(service, owner, removal, BranchEvictionReason::Ttl)
+                .await;
+        }
+        owner.needs_resync |= settled.unheard;
+        if owner.needs_resync {
+            return Err(Report::new(BranchWorkError::Unheard));
+        }
+        Ok(())
+    }
+
+    /// Whether `service` is the one this node runs its partition with, rather than an earlier one
+    /// that still answers the entry points of the revision before.
+    fn is_installed(&self, service: &ParametrizerPartitionService) -> bool {
+        nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "one short lookup per scan step reads the partition's installed service",
+            self.inner
+                .parametrizer_partitions
+                .get(&partition_key(&service.subject)),
+        )
+        .is_some_and(|installed| installed.generation == service.generation)
+    }
+
+    /// Ask every node of the scan, and this one, what it has in motion of `branches`.
+    async fn ask_about(
+        &self,
+        service: &Arc<ParametrizerPartitionService>,
+        scan: &ExpiryScan,
+        branches: Vec<NamedBranch>,
+    ) -> error_stack::Result<Vec<AskedBranch>, BranchWorkError> {
+        let references = branches
+            .iter()
+            .map(NamedBranch::reference)
+            .collect::<Vec<_>>();
+        let questions = scan
+            .nodes
+            .iter()
+            .map(|asked| ask_node(&scan.dispatcher, &service.subject, &asked.node, &references));
+        let mut answers = try_join_all(questions).await?;
+        answers.push(
+            service
+                .work_in_motion(&branches, &self.former_views(service))
+                .ok_or_else(|| Report::new(BranchWorkError::NoTable))?,
+        );
+        let mut asked = branches
+            .into_iter()
+            .map(|branch| AskedBranch {
+                branch,
+                answers: Vec::with_capacity(answers.len()),
+            })
+            .collect::<Vec<_>>();
+        for node in answers {
+            for (asked, answer) in asked.iter_mut().zip(node) {
+                asked.answers.push(answer);
+            }
+        }
+        Ok(asked)
+    }
+
+    /// Answer the partition's owner what this node has in motion of `branches`.
+    pub(super) fn answer_branch_work(
+        &self,
+        peer: &ClusterNodeName,
+        subject: &BranchPartitionSubject,
+        branches: Vec<BranchReference>,
+    ) -> Result<BranchOwnershipAnswer, RemoteOperationFailure> {
+        let service = self
+            .branch_partition_service(subject)
+            .map_err(|_| RemoteOperationFailure::unavailable(subject_failure(subject)))?;
+        if &service.scheduled_owner != peer {
+            return Err(RemoteOperationFailure::rejected(subject_failure(subject)));
+        }
+        let branches = named_branches(subject, branches)?;
+        let work = service
+            .work_in_motion(&branches, &self.former_views(&service))
+            .ok_or_else(|| RemoteOperationFailure::not_ready(subject_failure(subject)))?;
+        Ok(BranchOwnershipAnswer::Work {
+            reports: work.into_iter().map(report_of).collect(),
+        })
+    }
+
+    /// Note that a node finished the last it had in motion of `branches`. The owner's next look at
+    /// them asks every node, so this alone decides nothing.
+    pub(super) fn hear_finished_branches(
+        &self,
+        subject: &BranchPartitionSubject,
+        branches: Vec<BranchReference>,
+    ) -> Result<BranchOwnershipAnswer, RemoteOperationFailure> {
+        let service = self
+            .branch_partition_service(subject)
+            .map_err(|_| RemoteOperationFailure::unavailable(subject_failure(subject)))?;
+        if !self.serves_branch_partition(subject) {
+            return Err(RemoteOperationFailure::rejected(subject_failure(subject)));
+        }
+        service.note_finished_branches(&named_branches(subject, branches)?);
+        Ok(BranchOwnershipAnswer::Reported)
+    }
+
+    /// Tell the partition's owner of each draining branch whose last work in motion on this node
+    /// ends, for as long as this node follows the partition with `service`.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "installation starts one reporting task for a followed partition"
+        )
+    )]
+    pub(super) fn start_finished_branch_reports(
+        &self,
+        service: &Arc<ParametrizerPartitionService>,
+    ) {
+        let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
+            return;
+        };
+        let runtime = self.clone();
+        let subject = service.subject.clone();
+        let owner = service.scheduled_owner.clone();
+        let generation = service.generation;
+        let finished = service.finished.clone();
+        #[cfg_attr(
+            nervix_lint,
+            nervix::context(
+                recurring,
+                reason = "a followed partition's draining branches are reported once each, when \
+                          this node finished the last of them"
+            )
+        )]
+        let task = nervix_primitives::task::spawn(async move {
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                finished.notified().await;
+                let branches = match runtime.branch_partition_service(&subject) {
+                    Ok(service) if service.generation == generation => {
+                        service.take_finished_branches()
+                    }
+                    // Another service follows the partition here by now, with reports of its own.
+                    Ok(_) | Err(_) => break,
+                };
+                for page in branch_pages(&dispatcher, &branches) {
+                    let report = BranchOwnershipRequest::Finished {
+                        subject: subject.clone(),
+                        branches: page.iter().map(NamedBranch::reference).collect(),
+                    };
+                    report_finished_branches(&dispatcher, &owner, report).await;
+                }
+            }
+        });
+        *service.maintenance.lock() = Some(AbortOnDropHandle::new(task));
+    }
+}
+
+/// The other nodes that can hold something of the partition's branches: those that run a part of
+/// the domain's graph, and those that only take input for it. `None` while one of the first is not
+/// in the cluster, since nobody can tell then what it holds. A node of the second kind that left
+/// took what it held with it.
+fn nodes_with_branch_parts(
+    dispatcher: &RemoteDispatcher,
+    owner: &ParametrizerPartition,
+) -> Option<Vec<NodeRun>> {
+    let scheduled = &owner.expiry.scheduled;
+    let run = |node: &ClusterNodeName| {
+        let incarnation = dispatcher.cluster.live_node_incarnation(node)?;
+        Some(NodeRun {
+            node: node.clone(),
+            incarnation,
+        })
+    };
+    let mut nodes = scheduled.iter().map(run).collect::<Option<Vec<_>>>()?;
+    let others = owner.peers.iter().filter(|node| !scheduled.contains(*node));
+    nodes.extend(others.filter_map(run));
+    Some(nodes)
+}
+
+/// Split `branches` into lists that each fit into one command, with half of it left for what a
+/// request or a publication says beside the names.
+fn branch_pages(dispatcher: &RemoteDispatcher, branches: &[NamedBranch]) -> Vec<Vec<NamedBranch>> {
+    let limit = PoolClass::Commands.payload_limit(&dispatcher.executor) / 2;
+    let mut pages = Vec::new();
+    let mut page = Vec::new();
+    let mut left = limit;
+    for branch in branches {
+        let size = match rkyv::to_bytes::<rkyv::rancor::Error>(&branch.reference()) {
+            Ok(encoded) => encoded.len().arch_into(),
+            // The request with this name fails to encode too, which ends its page's round.
+            Err(_) => limit,
+        };
+        left = match left.checked_sub(size) {
+            Some(left) => left,
+            None => {
+                if !page.is_empty() {
+                    pages.push(std::mem::take(&mut page));
+                }
+                // A name longer than the limit has a page to itself.
+                limit.saturating_sub(size)
+            }
+        };
+        page.push(branch.clone());
+    }
+    if !page.is_empty() {
+        pages.push(page);
+    }
+    pages
+}
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "a partition's owner asks each node about a page of idle or draining branches"
+    )
+)]
+async fn ask_node(
+    dispatcher: &RemoteDispatcher,
+    subject: &BranchPartitionSubject,
+    node: &ClusterNodeName,
+    references: &[BranchReference],
+) -> error_stack::Result<Vec<NodeWork>, BranchWorkError> {
+    let question = BranchOwnershipRequest::ReadWork {
+        subject: subject.clone(),
+        branches: references.to_vec(),
+    };
+    let answer = dispatcher
+        .request(node, question)
+        .await
+        .change_context_lazy(|| BranchWorkError::Unanswered { node: node.clone() })?;
+    match answer.result {
+        Ok(BranchOwnershipAnswer::Work { reports }) if reports.len() == references.len() => {
+            Ok(reports.into_iter().map(work_of).collect())
+        }
+        Ok(_) => Err(Report::new(BranchWorkError::UnexpectedAnswer {
+            node: node.clone(),
+        })),
+        Err(failure) => Err(Report::new(BranchWorkError::Refused {
+            node: node.clone(),
+            failure,
+        })),
+    }
+}
+
+/// Send `report` to `owner` until it answers, whatever the answer is: an owner that refuses it was
+/// installed again since, and asks about every draining branch itself. An owner that left the
+/// cluster hears it when it returns.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "each page of draining branches that finished on a node is reported once"
+    )
+)]
+async fn report_finished_branches(
+    dispatcher: &RemoteDispatcher,
+    owner: &ClusterNodeName,
+    report: BranchOwnershipRequest,
+) {
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let answered = dispatcher
+            .retry::<BranchOwnershipRequest>(owner)
+            .until_answered(|| dispatcher.request(owner, report.clone()))
+            .await;
+        match answered {
+            Err(error) if RetryEnd::of(&error) == Some(RetryEnd::MemberLeft) => {
+                dispatcher.target_returned(owner).await;
+            }
+            Err(error) => {
+                tracing::debug!(
+                    %owner,
+                    error = %format_args!("{error:#}"),
+                    "a partition's owner was not told which draining branches finished here"
+                );
+                return;
+            }
+            Ok(_) => return,
+        }
+    }
+}
+
+fn named_branches(
+    subject: &BranchPartitionSubject,
+    branches: Vec<BranchReference>,
+) -> Result<Vec<NamedBranch>, RemoteOperationFailure> {
+    branches
+        .into_iter()
+        .map(NamedBranch::from_reference)
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| RemoteOperationFailure::rejected(subject_failure(subject)))
+}
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod tests;
+
+#[cfg(all(test, feature = "shuttle"))]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "explores the owner's scan against a branch's messages")
+)]
+mod shuttle_tests;

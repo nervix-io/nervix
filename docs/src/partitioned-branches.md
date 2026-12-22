@@ -505,7 +505,9 @@ Keys then move one at a time, when they are needed:
   is read far more often than it is written.
 - A record that `REQUIRED WAIT` held in the old partition when its key moved is refused, and its
   source sends it again to the new partition.
-- A key that never reappears expires by its TTL in the unit that holds it.
+- A key that never reappears expires in the unit that holds it, one `TTL` after its last record was
+  finished. A record that a unit still holds for such a key, as one that waits for required state,
+  keeps the transition open until it is finished.
 - An inherited key is found by its origin and epoch. Holding units stay scheduled across later
   topology changes, and a claim takes the newest copy of the key.
 

@@ -992,7 +992,7 @@ impl EmitterPublishBatch {
                 let RelayRecordBatchFailure { error, preserved } = *failure;
                 Err(UnsplitFailedBatch {
                     error,
-                    owed: BufferedRow::owed(&rows, preserved.acks),
+                    owed: BufferedRow::owed(&rows, preserved.acks.into_rows()),
                 })
             }
         }
@@ -1110,6 +1110,7 @@ impl EmitterPublishBatch {
                 self.holding.stage_row();
             }
         }
+        self.batch.acks.let_go(row);
         Ok(())
     }
 
@@ -1125,6 +1126,7 @@ impl EmitterPublishBatch {
         }
         *state = BufferedRow::Rejected;
         self.holding.resolve_row();
+        self.batch.acks.let_go(row);
         Ok(true)
     }
 
@@ -1192,12 +1194,10 @@ impl EmitterPublishBatch {
         pending
     }
 
-    /// The acknowledgements of `rows`, for an emitter that takes them with the write.
+    /// The acknowledgements of `rows`, for an emitter that takes them with the write. They stay
+    /// counted in their branch until the emitter answers them.
     pub(super) fn acks_for_rows(&self, rows: &[usize]) -> AckSet {
-        AckSet::merged(
-            rows.iter()
-                .filter_map(|row| self.batch.acks.get(*row).cloned()),
-        )
+        self.batch.acks.merged_rows(rows.iter().copied())
     }
 }
 

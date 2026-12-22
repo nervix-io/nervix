@@ -1,0 +1,983 @@
+@drained_branch_ttl
+Feature: A branch's TTL counts from the moment the branch is drained
+  A branch is drained once none of its parts holds a message in motion or waits for an answer. Its
+  TTL starts there, so neither a quiet period nor a destination outage ends a branch that still has
+  accepted work, and the branch expires one TTL after it let go of the last of it. State keeps no
+  branch alive: the rows resting in a window go with it. Neither does what the branch's own
+  generator makes, which is still delivered before the branch is removed, nor a session that reads
+  slowly or not at all.
+
+  # Each holder keeps its records for nine seconds, three times the TTL, and then lets them go. In a
+  # cluster the processor runs on another node than the HTTP entry point.
+  Scenario Outline: A branch whose records wait in <holder> outlives its TTL and expires one TTL after they are through on <cluster_size> nodes
+    Given branch expiration scan interval is configured as "100ms"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA parcel (tenant STRING, seq I64);
+      CREATE JAQ JSON CODEC parcel_codec TO SCHEMA parcel WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE SCHEMA parcel_order (seq I64);
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 3s MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY parcels SCHEMA parcel PARAMETRIZED BY by_tenant;
+      CREATE RELAY released SCHEMA parcel PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge drained-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/parcels';
+      CREATE HTTP ENDPOINT INGESTOR parcel_ingestor FROM ingress MODE ACK MAX 8 ACK TIMEOUT 2m
+        ON QUIESCE REJECT RETRY AFTER 1s DECODE USING parcel_codec
+        TO parcels INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH <ingestor_flush>;
+      CREATE <processor>
+        PARAMETRIZED BY by_tenant
+        TO released INHERIT ALL FLUSH <processor_flush>;
+      CREATE PLACEMENT holder FOR hold REQUIRE NODES WHERE node.name = '<holder_node>';
+      START;
+      """
+    And these Plexus commands are executed on node "node-1"
+      """
+      CREATE SUBSCRIPTION released_seen TO released;
+      """
+    And http payload begins posting in the background to node "node-1" with host "drained-{{test_id}}.example.com" path "/parcels"
+      """
+      [{"tenant":"acme","seq":1},{"tenant":"beta","seq":1},{"tenant":"acme","seq":2},{"tenant":"beta","seq":2}]
+      """
+    Then cluster observability metric "nervix_branches" with labels eventually totals 2
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      """
+    And cluster observability metric "nervix_branches" with labels totals 2 throughout "5s"
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      """
+    And within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "tenant":"acme" | "seq":1
+      "tenant":"beta" | "seq":1
+      "tenant":"acme" | "seq":2
+      "tenant":"beta" | "seq":2
+      """
+    And the background http publish succeeds
+    # The records are through, and only now the TTL counts.
+    And cluster observability metric "nervix_branches" with labels totals 2 throughout "1500ms"
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      """
+    And cluster observability metric "nervix_branches" with labels eventually totals 0
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      """
+    And cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 2
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      reason="ttl"
+      """
+
+    Examples:
+      | cluster_size | holder_node | holder                      | ingestor_flush              | processor                                                                     | processor_flush             |
+      | 1            | node-1      | the ingestor's route buffer | EACH 9s MAX BATCH SIZE 1MiB | JUNCTION hold FROM parcels                                                    | IMMEDIATE                   |
+      | 3            | node-2      | the ingestor's route buffer | EACH 9s MAX BATCH SIZE 1MiB | JUNCTION hold FROM parcels                                                    | IMMEDIATE                   |
+      | 1            | node-1      | a collected batch           | IMMEDIATE                   | JUNCTION hold FROM parcels COLLECT FOR 9s                                     | IMMEDIATE                   |
+      | 3            | node-2      | a collected batch           | IMMEDIATE                   | JUNCTION hold FROM parcels COLLECT FOR 9s                                     | IMMEDIATE                   |
+      | 1            | node-1      | a detached junction's batch | IMMEDIATE                   | JUNCTION hold FROM parcels COLLECT FOR 9s DETACHED                            | IMMEDIATE                   |
+      | 3            | node-2      | a detached junction's batch | IMMEDIATE                   | JUNCTION hold FROM parcels COLLECT FOR 9s DETACHED                            | IMMEDIATE                   |
+      | 1            | node-1      | a junction's route buffer   | IMMEDIATE                   | JUNCTION hold FROM parcels                                                    | EACH 9s MAX BATCH SIZE 1MiB |
+      | 3            | node-2      | a junction's route buffer   | IMMEDIATE                   | JUNCTION hold FROM parcels                                                    | EACH 9s MAX BATCH SIZE 1MiB |
+      | 1            | node-1      | a reorderer                 | IMMEDIATE                   | REORDERER hold FROM parcels BY SCHEMA parcel_order INHERIT seq MAX TIME 9s    | IMMEDIATE                   |
+      | 3            | node-2      | a reorderer                 | IMMEDIATE                   | REORDERER hold FROM parcels BY SCHEMA parcel_order INHERIT seq MAX TIME 9s    | IMMEDIATE                   |
+
+  Scenario Outline: Records parked on REQUIRED WAIT keep their branches until the state they need arrives on <cluster_size> nodes
+    Given branch expiration scan interval is configured as "100ms"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA parcel (tenant STRING, seq I64);
+      CREATE JAQ JSON CODEC parcel_codec TO SCHEMA parcel WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE SCHEMA assignment (tenant STRING, dock STRING);
+      CREATE JAQ JSON CODEC assignment_codec TO SCHEMA assignment WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE SCHEMA docked_parcel (tenant STRING, seq I64, dock STRING);
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 3s MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY parcels SCHEMA parcel PARAMETRIZED BY by_tenant;
+      CREATE RELAY assignments SCHEMA assignment PARAMETRIZED BY by_tenant
+        WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY docked SCHEMA docked_parcel PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge parked-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT parcel_ingress ON edge PATH '/parcels';
+      CREATE HTTP ENDPOINT assignment_ingress ON edge PATH '/assignments';
+      CREATE HTTP ENDPOINT INGESTOR parcel_ingestor FROM parcel_ingress MODE ACK MAX 8 ACK TIMEOUT 2m
+        ON QUIESCE REJECT RETRY AFTER 1s DECODE USING parcel_codec
+        TO parcels INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE HTTP ENDPOINT INGESTOR assignment_ingestor FROM assignment_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING assignment_codec
+        TO assignments INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE JUNCTION hold FROM parcels PARAMETRIZED BY by_tenant
+        USING MATERIALIZED STATE assignments REQUIRED WAIT
+        TO docked INHERIT ALL SET dock = relay_state.assignments.dock FLUSH IMMEDIATE;
+      CREATE PLACEMENT holder FOR hold REQUIRE NODES WHERE node.name = '<holder_node>';
+      START;
+      """
+    And these Plexus commands are executed on node "node-1"
+      """
+      CREATE SUBSCRIPTION docked_seen TO docked;
+      """
+    And http payload begins posting in the background to node "node-1" with host "parked-{{test_id}}.example.com" path "/parcels"
+      """
+      [{"tenant":"acme","seq":1},{"tenant":"beta","seq":1},{"tenant":"acme","seq":2},{"tenant":"beta","seq":2}]
+      """
+    Then cluster observability metric "nervix_branches" with labels eventually totals 2
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      """
+    And cluster observability metric "nervix_branches" with labels totals 2 throughout "7s"
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      """
+    When http payload is posted to node "node-1" with host "parked-{{test_id}}.example.com" path "/assignments"
+      """
+      [{"tenant":"acme","dock":"north"},{"tenant":"beta","dock":"south"}]
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "tenant":"acme" | "seq":1 | "dock":"north"
+      "tenant":"beta" | "seq":1 | "dock":"south"
+      "tenant":"acme" | "seq":2 | "dock":"north"
+      "tenant":"beta" | "seq":2 | "dock":"south"
+      """
+    And the background http publish succeeds
+    And cluster observability metric "nervix_branches" with labels totals 2 throughout "1500ms"
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      """
+    And cluster observability metric "nervix_branches" with labels eventually totals 0
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      """
+
+    Examples:
+      | cluster_size | holder_node |
+      | 1            | node-1      |
+      | 3            | node-2      |
+
+  # An emitter belongs to no branch. The records it cannot deliver reach the branches before it as
+  # the answers their last parts wait for, across the reingestor as well.
+  Scenario Outline: A destination down for longer than the TTL ends no branch before it and gets every record once it returns on <cluster_size> nodes
+    Given branch expiration scan interval is configured as "100ms"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the ZeroMQ emission endpoint refuses connections
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA parcel (tenant STRING, region STRING, seq I64);
+      CREATE JAQ JSON CODEC parcel_codec TO SCHEMA parcel WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE WIRE JSON SCHEMA parcel_wire MODE STRICT (tenant string, region string, seq integer);
+      CREATE WIRE JSON CODEC parcel_wire_codec FROM WIRE SCHEMA parcel_wire TO SCHEMA parcel;
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE SCHEMA region_key (region STRING);
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 3s MAX BRANCHES 1024 EVICT LRU;
+      CREATE PARAMETRIZER by_region SCHEMA region_key TTL 3s MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY parcels SCHEMA parcel PARAMETRIZED BY by_tenant;
+      CREATE RELAY shipments SCHEMA parcel PARAMETRIZED BY by_region;
+      CREATE VHOST edge outage-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/parcels';
+      CREATE HTTP ENDPOINT INGESTOR parcel_ingestor FROM ingress MODE ACK MAX 8 ACK TIMEOUT 2m
+        ON QUIESCE REJECT RETRY AFTER 1s DECODE USING parcel_codec
+        TO parcels INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE REINGESTOR regroup FROM parcels ATTACHED
+        TO shipments INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
+        FLUSH IMMEDIATE;
+      CREATE ZEROMQ CLIENT warehouse CONFIG {
+        'addr' = '{{zeromq_emit_addr}}',
+        'bind' = 'false',
+        'connect_timeout_ms' = '1000',
+        'max_message_size' = '16777216'
+      };
+      CREATE ZEROMQ PUSH EMITTER published FROM shipments ATTACHED
+        TO warehouse MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 1s
+        ENCODE USING parcel_wire_codec INHERIT ALL FLUSH IMMEDIATE;
+      CREATE PLACEMENT publisher FOR published REQUIRE NODES WHERE node.name = '<emitter_node>';
+      START;
+      """
+    And http payload begins posting in the background to node "node-1" with host "outage-{{test_id}}.example.com" path "/parcels"
+      """
+      [{"tenant":"acme","region":"north","seq":1},{"tenant":"beta","region":"south","seq":1},
+       {"tenant":"acme","region":"south","seq":2},{"tenant":"beta","region":"north","seq":2}]
+      """
+    Then cluster observability metric "nervix_branches" with labels eventually totals 2
+      """
+      domain="{{domain}}"
+      parametrizer="by_region"
+      """
+    And cluster observability metric "nervix_branches" with labels totals 2 throughout "7s"
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      """
+    And cluster observability metric "nervix_branches" with labels totals 2 throughout "1s"
+      """
+      domain="{{domain}}"
+      parametrizer="by_region"
+      """
+    When a ZeroMQ peer starts listening on the emission endpoint
+    Then within "30s" the observed broker receives exactly these payloads
+      """
+      {"region":"north","seq":1,"tenant":"acme"}
+      {"region":"south","seq":1,"tenant":"beta"}
+      {"region":"south","seq":2,"tenant":"acme"}
+      {"region":"north","seq":2,"tenant":"beta"}
+      """
+    And the background http publish succeeds
+    And cluster observability metric "nervix_branches" with labels eventually totals 0
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      """
+    And cluster observability metric "nervix_branches" with labels eventually totals 0
+      """
+      domain="{{domain}}"
+      parametrizer="by_region"
+      """
+
+    Examples:
+      | cluster_size | emitter_node |
+      | 1            | node-1       |
+      | 3            | node-2       |
+
+  # The detached reingestor sends no answer back, so by_tenant's branches are done when it has taken
+  # their records. From there on the records are by_region's work, whose branches wait for the
+  # destination's answer.
+  Scenario Outline: A detached reingestor ends its producer's wait, and the branches it feeds count for themselves on <cluster_size> nodes
+    Given HTTP receiver "api" is running
+    And HTTP receiver "api" answers unscripted requests with "hold response until released"
+    And branch expiration scan interval is configured as "100ms"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA parcel (tenant STRING, region STRING, seq I64);
+      CREATE JAQ JSON CODEC parcel_codec TO SCHEMA parcel
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE SCHEMA region_key (region STRING);
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 3s MAX BRANCHES 1024 EVICT LRU;
+      CREATE PARAMETRIZER by_region SCHEMA region_key TTL 3s MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY parcels SCHEMA parcel PARAMETRIZED BY by_tenant;
+      CREATE RELAY shipments SCHEMA parcel PARAMETRIZED BY by_region;
+      CREATE VHOST edge detached-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/parcels';
+      CREATE HTTP ENDPOINT INGESTOR parcel_ingestor FROM ingress MODE ACK MAX 8 ACK TIMEOUT 2m
+        ON QUIESCE REJECT RETRY AFTER 1s DECODE USING parcel_codec
+        TO parcels INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE REINGESTOR regroup FROM parcels DETACHED
+        TO shipments INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
+        FLUSH IMMEDIATE;
+      CREATE HTTP CLIENT api CONFIG {
+        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 60000
+      };
+      CREATE HTTP REQUEST EMITTER published FROM shipments ATTACHED
+        TO api METHOD 'POST' PATH '/shipments'
+          ON RESPONSE 2xx OK
+          ON RESPONSE ANY REFUSED
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING parcel_codec
+        INHERIT ALL FLUSH IMMEDIATE;
+      CREATE PLACEMENT publisher FOR published REQUIRE NODES WHERE node.name = '<emitter_node>';
+      START;
+      """
+    And http payload is acknowledged within "60s" by node "node-1" with host "detached-{{test_id}}.example.com" path "/parcels"
+      """
+      [{"tenant":"acme","region":"north","seq":1},{"tenant":"beta","region":"south","seq":1}]
+      """
+    Then cluster observability metric "nervix_branches" with labels eventually totals 2
+      """
+      domain="{{domain}}"
+      parametrizer="by_region"
+      """
+    And cluster observability metric "nervix_branches" with labels totals 2 throughout "7s"
+      """
+      domain="{{domain}}"
+      parametrizer="by_region"
+      """
+    And cluster observability metric "nervix_branches" with labels eventually totals 0
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      """
+    And cluster observability metric "nervix_branches" with labels totals 2 throughout "500ms"
+      """
+      domain="{{domain}}"
+      parametrizer="by_region"
+      """
+    When HTTP receiver "api" releases its held responses with "respond 204"
+    Then HTTP receiver "api" eventually captures requests that are
+      """
+      POST /shipments
+
+      {"region":"north","seq":1,"tenant":"acme"}
+      """
+    And HTTP receiver "api" eventually captures requests that are
+      """
+      POST /shipments
+
+      {"region":"south","seq":1,"tenant":"beta"}
+      """
+    And cluster observability metric "nervix_branches" with labels eventually totals 0
+      """
+      domain="{{domain}}"
+      parametrizer="by_region"
+      """
+    And HTTP receiver "api" has captured exactly 2 requests
+
+    Examples:
+      | cluster_size | emitter_node |
+      | 1            | node-1       |
+      | 3            | node-2       |
+
+  # Logical time runs at half the speed of the wall clock, so the TTL of three logical seconds takes
+  # six physical ones.
+  Scenario Outline: A paced domain counts the TTL of a drained branch in logical time on <cluster_size> nodes
+    Given HTTP receiver "api" is running
+    And HTTP receiver "api" answers unscripted requests with "hold response until released"
+    And branch expiration scan interval is configured as "100ms"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    # SKEW equals PERIOD, so every TIMESTAMP NOW row lies within SKEW of a reached tick center and
+    # is admitted.
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE PACED DOMAIN {{domain}} WITH PERIOD 100ms SKEW 100ms;
+      """
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA parcel (tenant STRING, seq I64);
+      CREATE JAQ JSON CODEC parcel_codec TO SCHEMA parcel
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 3s MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY parcels SCHEMA parcel PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge paced-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/parcels';
+      CREATE HTTP ENDPOINT INGESTOR parcel_ingestor FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING parcel_codec TIMESTAMP NOW
+        TO parcels INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE HTTP CLIENT api CONFIG {
+        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 60000
+      };
+      CREATE HTTP REQUEST EMITTER published FROM parcels ATTACHED
+        TO api METHOD 'POST' PATH '/parcels'
+          ON RESPONSE 2xx OK
+          ON RESPONSE ANY REFUSED
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING parcel_codec
+        INHERIT ALL FLUSH IMMEDIATE;
+      CREATE PLACEMENT publisher FOR published REQUIRE NODES WHERE node.name = '<emitter_node>';
+      START AT NOW TIME RATE 0.5;
+      """
+    And http payload is posted to node "node-1" with host "paced-{{test_id}}.example.com" path "/parcels"
+      """
+      [{"tenant":"acme","seq":1},{"tenant":"beta","seq":1}]
+      """
+    Then cluster observability metric "nervix_branches" with labels eventually totals 2
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      """
+    And cluster observability metric "nervix_branches" with labels totals 2 throughout "9s"
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      """
+    When HTTP receiver "api" releases its held responses with "respond 204"
+    # Four physical seconds are only two logical ones.
+    Then cluster observability metric "nervix_branches" with labels totals 2 throughout "4s"
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      """
+    And cluster observability metric "nervix_branches" with labels eventually totals 0
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      """
+    And HTTP receiver "api" has captured exactly 2 requests
+
+    Examples:
+      | cluster_size | emitter_node |
+      | 1            | node-1       |
+      | 3            | node-2       |
+
+  # A window confirms a row when it takes it, so a row resting there is state: it keeps no branch
+  # alive, and no source sends it again.
+  Scenario Outline: A quiet key's branch expires with the rows resting in its window on <cluster_size> nodes
+    Given branch expiration scan interval is configured as "100ms"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA parcel (tenant STRING, weight I64);
+      CREATE JAQ JSON CODEC parcel_codec TO SCHEMA parcel WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE SCHEMA load (tenant STRING, parcels I64, weight I64);
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 3s MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY parcels SCHEMA parcel PARAMETRIZED BY by_tenant;
+      CREATE RELAY loads SCHEMA load PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge quiet-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/parcels';
+      CREATE HTTP ENDPOINT INGESTOR parcel_ingestor FROM ingress MODE ACK MAX 8 ACK TIMEOUT 2m
+        ON QUIESCE REJECT RETRY AFTER 1s DECODE USING parcel_codec
+        TO parcels INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE WINDOW PROCESSOR triples FROM parcels WIDTH 3 MESSAGES STEP 3 MESSAGES
+        PARAMETRIZED BY by_tenant
+        TO loads SET tenant = FIRST(input.tenant), parcels = COUNT(input.weight),
+          weight = SUM(input.weight);
+      CREATE PLACEMENT holder FOR triples REQUIRE NODES WHERE node.name = '<holder_node>';
+      START;
+      """
+    And these Plexus commands are executed on node "node-1"
+      """
+      CREATE SUBSCRIPTION loads_seen TO loads;
+      """
+    And http payload is acknowledged within "60s" by node "node-1" with host "quiet-{{test_id}}.example.com" path "/parcels"
+      """
+      [{"tenant":"acme","weight":1},{"tenant":"beta","weight":5},{"tenant":"acme","weight":2},{"tenant":"beta","weight":6}]
+      """
+    Then cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 2
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      reason="ttl"
+      """
+    And cluster observability metric "nervix_window_dropped_rows_total" with labels eventually totals 4
+      """
+      domain="{{domain}}"
+      window="triples"
+      """
+    # Each key's next window starts empty: two rows from before would close it on the first new one.
+    When http payload is acknowledged within "60s" by node "node-1" with host "quiet-{{test_id}}.example.com" path "/parcels"
+      """
+      [{"tenant":"acme","weight":10},{"tenant":"beta","weight":50},{"tenant":"acme","weight":20},
+       {"tenant":"beta","weight":60},{"tenant":"acme","weight":30},{"tenant":"beta","weight":70}]
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "tenant":"acme" | "parcels":3 | "weight":60
+      "tenant":"beta" | "parcels":3 | "weight":180
+      """
+    And cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 4
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      reason="ttl"
+      """
+    # Nothing rested in the windows that closed.
+    And cluster observability metric "nervix_window_dropped_rows_total" with labels eventually totals 4
+      """
+      domain="{{domain}}"
+      window="triples"
+      """
+
+    Examples:
+      | cluster_size | holder_node |
+      | 1            | node-1      |
+      | 3            | node-2      |
+
+  # The generator runs for as long as its branch lives, so its own output must not keep the branch
+  # alive. Its route buffers for a minute, and what waits there when the TTL passes is delivered
+  # before the branch goes.
+  Scenario Outline: A branch without input expires although its generator runs, and what that made is delivered on <cluster_size> nodes
+    Given HTTP receiver "api" is running
+    And HTTP receiver "api" answers unscripted requests with "respond 204"
+    And branch expiration scan interval is configured as "100ms"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA reading (tenant STRING, amount I64);
+      CREATE JAQ JSON CODEC reading_codec TO SCHEMA reading
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 3s MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant
+        WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY heartbeats SCHEMA reading PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge heartbeat-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/readings';
+      CREATE HTTP ENDPOINT INGESTOR reading_ingestor FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec TIMESTAMP NOW
+        TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE GENERATOR beat USING MATERIALIZED STATE readings EACH 500ms PARAMETRIZED BY by_tenant
+        TO heartbeats SET tenant = branch.tenant, amount = relay_state.readings.amount
+        FLUSH EACH 1m MAX BATCH SIZE 1MiB;
+      CREATE HTTP CLIENT api CONFIG {
+        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 60000
+      };
+      CREATE HTTP REQUEST EMITTER published FROM heartbeats ATTACHED
+        TO api METHOD 'POST' PATH '/heartbeats'
+          ON RESPONSE 2xx OK
+          ON RESPONSE ANY REFUSED
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING reading_codec
+        INHERIT ALL FLUSH IMMEDIATE;
+      CREATE PLACEMENT generator_owner FOR beat REQUIRE NODES WHERE node.name = '<generator_node>';
+      START;
+      """
+    And http payload is posted to node "node-1" with host "heartbeat-{{test_id}}.example.com" path "/readings"
+      """
+      [{"tenant":"acme","amount":10},{"tenant":"beta","amount":20}]
+      """
+    Then cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 2
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      reason="ttl"
+      """
+    And cluster observability metric "nervix_branches" with labels eventually totals 0
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      """
+    And HTTP receiver "api" eventually captures requests that are
+      """
+      POST /heartbeats
+
+      {"amount":10,"tenant":"acme"}
+      """
+    And HTTP receiver "api" eventually captures requests that are
+      """
+      POST /heartbeats
+
+      {"amount":20,"tenant":"beta"}
+      """
+
+    Examples:
+      | cluster_size | generator_node |
+      | 1            | node-1         |
+      | 3            | node-2         |
+
+  # The destination takes the first generated row and answers nothing, so the emitter holds the rest.
+  # The TTL passes meanwhile: the branches drain, which stops their generator, and they are removed
+  # once the destination has answered.
+  Scenario Outline: A branch whose generated output cannot be delivered drains until it is on <cluster_size> nodes
+    Given HTTP receiver "api" is running
+    And HTTP receiver "api" answers unscripted requests with "hold response until released"
+    And branch expiration scan interval is configured as "100ms"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA reading (tenant STRING, amount I64);
+      CREATE JAQ JSON CODEC reading_codec TO SCHEMA reading
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 3s MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant
+        WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY heartbeats SCHEMA reading PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge draining-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/readings';
+      CREATE HTTP ENDPOINT INGESTOR reading_ingestor FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec TIMESTAMP NOW
+        TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE GENERATOR beat USING MATERIALIZED STATE readings EACH 500ms PARAMETRIZED BY by_tenant
+        TO heartbeats SET tenant = branch.tenant, amount = relay_state.readings.amount
+        FLUSH IMMEDIATE;
+      CREATE HTTP CLIENT api CONFIG {
+        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 60000
+      };
+      CREATE HTTP REQUEST EMITTER published FROM heartbeats ATTACHED
+        TO api METHOD 'POST' PATH '/heartbeats'
+          ON RESPONSE 2xx OK
+          ON RESPONSE ANY REFUSED
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING reading_codec
+        INHERIT ALL FLUSH IMMEDIATE;
+      CREATE PLACEMENT generator_owner FOR beat REQUIRE NODES WHERE node.name = '<generator_node>';
+      START;
+      """
+    And http payload is posted to node "node-1" with host "draining-{{test_id}}.example.com" path "/readings"
+      """
+      [{"tenant":"acme","amount":10},{"tenant":"beta","amount":20}]
+      """
+    Then HTTP receiver "api" eventually receives at least 1 request
+    And cluster observability metric "nervix_branches" with labels totals 2 throughout "7s"
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      """
+    # A subscription shows only what is made from now on. A living branch's generator would make a
+    # row every half second.
+    When these Plexus commands are executed on node "node-1"
+      """
+      CREATE SUBSCRIPTION heartbeats_seen TO heartbeats;
+      """
+    Then the relay subscription does not receive a payload within "2s"
+    # A new record of a draining branch's key waits until that branch is gone and starts a new one.
+    When http payload is posted to node "node-1" with host "draining-{{test_id}}.example.com" path "/readings"
+      """
+      [{"tenant":"acme","amount":30}]
+      """
+    Then the relay subscription does not receive a payload within "1s"
+    When HTTP receiver "api" releases its held responses with "respond 204"
+    Then cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 3
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      reason="ttl"
+      """
+    And within "30s" the relay subscription receives a payload
+      """
+      {"amount":30,"tenant":"acme"}
+      """
+    And HTTP receiver "api" eventually captures requests that are
+      """
+      POST /heartbeats
+
+      {"amount":30,"tenant":"acme"}
+      """
+    And cluster observability metric "nervix_branches" with labels eventually totals 0
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      """
+
+    Examples:
+      | cluster_size | generator_node |
+      | 1            | node-1         |
+      | 3            | node-2         |
+
+  # The filler keeps the session's queue full while the scenario reads nothing from the session, so
+  # the rows of the blocking subscription find no room there.
+  Scenario Outline: A branch whose blocking subscription stopped reading expires, and the session is told what it missed on <cluster_size> nodes
+    Given branch expiration scan interval is configured as "100ms"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA seed (text STRING);
+      CREATE WIRE JSON SCHEMA seed_wire MODE STRICT (text string);
+      CREATE WIRE JSON CODEC seed_codec FROM WIRE SCHEMA seed_wire TO SCHEMA seed;
+      CREATE RELAY seeds SCHEMA seed UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY fillers SCHEMA seed UNPARAMETRIZED;
+      CREATE SCHEMA parcel (tenant STRING, seq I64);
+      CREATE JAQ JSON CODEC parcel_codec TO SCHEMA parcel WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 3s MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY parcels SCHEMA parcel PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge unread-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT seed_ingress ON edge PATH '/seeds';
+      CREATE HTTP ENDPOINT parcel_ingress ON edge PATH '/parcels';
+      CREATE HTTP ENDPOINT INGESTOR seed_ingestor FROM seed_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING seed_codec TIMESTAMP NOW
+        TO seeds INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE HTTP ENDPOINT INGESTOR parcel_ingestor FROM parcel_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING parcel_codec
+        TO parcels INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE GENERATOR filler USING MATERIALIZED STATE seeds EACH 10ms UNPARAMETRIZED
+        TO fillers SET text = repeat(relay_state.seeds.text, 4096) FLUSH IMMEDIATE;
+      START;
+      """
+    And these Plexus commands are executed on node "node-1"
+      """
+      CREATE SUBSCRIPTION parcels_seen TO parcels BLOCKING;
+      """
+    And these Plexus commands are executed on the active session
+      """
+      CREATE SUBSCRIPTION fillers_seen TO fillers DROPPING;
+      """
+    And http payload is posted to node "node-1" with host "unread-{{test_id}}.example.com" path "/seeds"
+      """
+      {"text":"x"}
+      """
+    Then within "60s" node "node-1" observability metric "nervix_session_subscription_dropped_rows_total" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      relay="fillers"
+      """
+    When http payload is posted to node "node-1" with host "unread-{{test_id}}.example.com" path "/parcels"
+      """
+      [{"tenant":"acme","seq":1},{"tenant":"beta","seq":1},{"tenant":"acme","seq":2},{"tenant":"beta","seq":2}]
+      """
+    Then cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 2
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      reason="ttl"
+      """
+    And node "node-1" observability metric "nervix_session_subscription_dropped_rows_total" with labels eventually equals 4
+      """
+      domain="{{domain}}"
+      relay="parcels"
+      """
+    And within "60s" the active session is told that subscription "parcels_seen" dropped 4 rows
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # While its branch lives, a blocking subscription holds the producers back for as long as its
+  # session does not read. The relay keeps two batches, so the later records cannot reach the emitter.
+  Scenario Outline: A blocking subscription holds back the producers of a living branch on <cluster_size> nodes
+    Given HTTP receiver "api" is running
+    And HTTP receiver "api" answers unscripted requests with "respond 204"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA seed (text STRING);
+      CREATE WIRE JSON SCHEMA seed_wire MODE STRICT (text string);
+      CREATE WIRE JSON CODEC seed_codec FROM WIRE SCHEMA seed_wire TO SCHEMA seed;
+      CREATE RELAY seeds SCHEMA seed UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY fillers SCHEMA seed UNPARAMETRIZED;
+      CREATE SCHEMA parcel (tenant STRING, seq I64);
+      CREATE JAQ JSON CODEC parcel_codec TO SCHEMA parcel
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.' ON EMITTING '.';
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY parcels SCHEMA parcel PARAMETRIZED BY by_tenant CAPACITY 2;
+      CREATE VHOST edge held-back-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT seed_ingress ON edge PATH '/seeds';
+      CREATE HTTP ENDPOINT parcel_ingress ON edge PATH '/parcels';
+      CREATE HTTP ENDPOINT INGESTOR seed_ingestor FROM seed_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING seed_codec TIMESTAMP NOW
+        TO seeds INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE HTTP ENDPOINT INGESTOR parcel_ingestor FROM parcel_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING parcel_codec
+        TO parcels INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE GENERATOR filler USING MATERIALIZED STATE seeds EACH 10ms UNPARAMETRIZED
+        TO fillers SET text = repeat(relay_state.seeds.text, 4096) FLUSH IMMEDIATE;
+      CREATE HTTP CLIENT api CONFIG {
+        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 60000
+      };
+      CREATE HTTP REQUEST EMITTER published FROM parcels ATTACHED
+        TO api METHOD 'POST' PATH '/parcels'
+          ON RESPONSE 2xx OK
+          ON RESPONSE ANY REFUSED
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING parcel_codec
+        INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    And these Plexus commands are executed on node "node-1"
+      """
+      CREATE SUBSCRIPTION parcels_seen TO parcels BLOCKING;
+      """
+    And these Plexus commands are executed on the active session
+      """
+      CREATE SUBSCRIPTION fillers_seen TO fillers DROPPING;
+      """
+    And http payload is posted to node "node-1" with host "held-back-{{test_id}}.example.com" path "/seeds"
+      """
+      {"text":"x"}
+      """
+    Then within "60s" node "node-1" observability metric "nervix_session_subscription_dropped_rows_total" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      relay="fillers"
+      """
+    When http payload is posted to node "node-1" with host "held-back-{{test_id}}.example.com" path "/parcels"
+      """
+      {"tenant":"acme","seq":1}
+      """
+    And http payload is posted to node "node-1" with host "held-back-{{test_id}}.example.com" path "/parcels"
+      """
+      {"tenant":"beta","seq":2}
+      """
+    And http payload is posted to node "node-1" with host "held-back-{{test_id}}.example.com" path "/parcels"
+      """
+      {"tenant":"acme","seq":3}
+      """
+    And http payload is posted to node "node-1" with host "held-back-{{test_id}}.example.com" path "/parcels"
+      """
+      {"tenant":"beta","seq":4}
+      """
+    And http payload is posted to node "node-1" with host "held-back-{{test_id}}.example.com" path "/parcels"
+      """
+      {"tenant":"acme","seq":5}
+      """
+    And http payload is posted to node "node-1" with host "held-back-{{test_id}}.example.com" path "/parcels"
+      """
+      {"tenant":"beta","seq":6}
+      """
+    And http payload is posted to node "node-1" with host "held-back-{{test_id}}.example.com" path "/parcels"
+      """
+      {"tenant":"acme","seq":7}
+      """
+    And http payload is posted to node "node-1" with host "held-back-{{test_id}}.example.com" path "/parcels"
+      """
+      {"tenant":"beta","seq":8}
+      """
+    Then HTTP receiver "api" eventually captures requests that are
+      """
+      POST /parcels
+
+      {"seq":1,"tenant":"acme"}
+      """
+    When physical time passes for "3s"
+    Then HTTP receiver "api" captured no request whose body contains '"seq":8'
+    When the active session reads its frames for "10s"
+    Then HTTP receiver "api" eventually captures requests that are
+      """
+      POST /parcels
+
+      {"seq":7,"tenant":"acme"}
+      """
+    And HTTP receiver "api" eventually captures requests that are
+      """
+      POST /parcels
+
+      {"seq":8,"tenant":"beta"}
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # Under four partitions eta stays where it is, and xi moves under eight. The deduplicator keeps both
+  # keys and parks their records, whose state is missing. xi gets no further record, so its old
+  # partition holds it until the parked record is through and one TTL has passed.
+  Scenario Outline: A retired partition epoch waits for a parked record and retires one TTL after it on <cluster_size> nodes
+    Given branch expiration scan interval is configured as "100ms"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA parcel (tenant STRING, seq I64);
+      CREATE JAQ JSON CODEC parcel_codec TO SCHEMA parcel WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE SCHEMA assignment (tenant STRING, dock STRING);
+      CREATE JAQ JSON CODEC assignment_codec TO SCHEMA assignment WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE SCHEMA docked_parcel (tenant STRING, seq I64, dock STRING);
+      CREATE SCHEMA parcel_key (seq I64);
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 3s PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY parcels SCHEMA parcel PARAMETRIZED BY by_tenant;
+      CREATE RELAY assignments SCHEMA assignment PARAMETRIZED BY by_tenant
+        WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY docked SCHEMA docked_parcel PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge epoch-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT parcel_ingress ON edge PATH '/parcels';
+      CREATE HTTP ENDPOINT assignment_ingress ON edge PATH '/assignments';
+      CREATE HTTP ENDPOINT INGESTOR parcel_ingestor FROM parcel_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING parcel_codec
+        TO parcels INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE HTTP ENDPOINT INGESTOR assignment_ingestor FROM assignment_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING assignment_codec
+        TO assignments INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR distinct_parcels FROM parcels
+        DEDUPLICATE ON SCHEMA parcel_key INHERIT seq MAX TIME 10m PARAMETRIZED BY by_tenant
+        USING MATERIALIZED STATE assignments REQUIRED WAIT
+        TO docked INHERIT ALL SET dock = relay_state.assignments.dock FLUSH IMMEDIATE;
+      START;
+      """
+    And these Plexus commands are executed on node "node-1"
+      """
+      CREATE SUBSCRIPTION docked_seen TO docked;
+      """
+    And http payload is posted to node "node-1" with host "epoch-{{test_id}}.example.com" path "/parcels"
+      """
+      [{"tenant":"eta","seq":1},{"tenant":"xi","seq":1}]
+      """
+    Then cluster observability metric "nervix_branches" with labels eventually totals 2
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
+      """
+    # The TTL passes twice while the records are parked.
+    And physical time passes for "7s"
+    Then within "10s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" contains
+      """
+      previous partitions: 4
+      """
+    When http payload is posted to node "node-1" with host "epoch-{{test_id}}.example.com" path "/assignments"
+      """
+      [{"tenant":"eta","dock":"north"},{"tenant":"xi","dock":"south"}]
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "tenant":"eta" | "seq":1 | "dock":"north"
+      "tenant":"xi" | "seq":1 | "dock":"south"
+      """
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
+    And cluster observability metric "nervix_branches" with labels eventually totals 0
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |

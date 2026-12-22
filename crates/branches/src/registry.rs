@@ -18,6 +18,8 @@ use meticulous::OptionExt as _;
 use nervix_models::Timestamp;
 use nervix_primitives::sync::Arc;
 
+use crate::expiry::idle_for;
+
 pub struct BranchRegistry<K, V>
 where
     K: Clone + Eq + Hash,
@@ -29,7 +31,11 @@ where
 }
 
 struct BranchEntry<V> {
-    last_ingestion: Timestamp,
+    /// When the branch last took input, which gives it its place in the eviction order.
+    last_input: Timestamp,
+    /// When the branch's idle time counts from: its last input, or the later moment it was last
+    /// known to have work in hand.
+    idle_since: Timestamp,
     incarnation: u64,
     state: Arc<V>,
 }
@@ -38,6 +44,8 @@ struct BranchEntry<V> {
 #[derive(Debug, Clone)]
 pub struct BranchSnapshotEntry<K> {
     pub key: K,
+    /// When the branch's idle time counts from: its last input, or the later moment it was last
+    /// known to have work in hand. The order of the entries is that of their last input.
     pub last_ingestion: Timestamp,
     pub incarnation: u64,
 }
@@ -106,7 +114,7 @@ where
             .iter()
             .map(|(key, entry)| BranchSnapshotEntry {
                 key: key.clone(),
-                last_ingestion: entry.last_ingestion,
+                last_ingestion: entry.idle_since,
                 incarnation: entry.incarnation,
             })
             .collect()
@@ -147,7 +155,50 @@ where
 
     /// The latest accepted activity of this lifetime, without changing its LRU position.
     pub fn last_activity_of(&self, key: &K) -> Option<Timestamp> {
-        self.entries.get(key).map(|entry| entry.last_ingestion)
+        self.entries.get(key).map(|entry| entry.last_input)
+    }
+
+    /// When the idle time of this lifetime counts from.
+    pub fn idle_since(&self, key: &K) -> Option<Timestamp> {
+        self.entries.get(key).map(|entry| entry.idle_since)
+    }
+
+    /// Whether the branch has been idle for at least `max_idle` at `now`.
+    pub fn is_idle(&self, key: &K, now: Timestamp, max_idle: Duration) -> bool {
+        self.entries
+            .get(key)
+            .is_some_and(|entry| idle_for(now, entry.idle_since, max_idle))
+    }
+
+    /// Count the branch's idle time from `at`, a moment at which it had work in hand, unless it
+    /// counts from a later one already. The branch keeps its place in the eviction order, which
+    /// follows its input alone.
+    pub fn count_idle_from(&mut self, key: &K, at: Timestamp) {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return;
+        };
+        if entry.idle_since >= at {
+            return;
+        }
+        entry.idle_since = at;
+        self.bump_version();
+    }
+
+    /// Give each branch a checkpoint restored a time for its last input, once all are inserted in
+    /// the checkpoint's order. The checkpoint keeps that order and, for each branch, only the
+    /// moment its idle time counts from. No branch took input after any branch behind it began to
+    /// count, so the earliest of those moments bounds its last input, and [`Self::idle_keys`] can
+    /// end its scan there without missing an idle branch.
+    pub fn settle_restored_order(&mut self) {
+        let mut bound = None;
+        for (_, entry) in self.entries.iter_mut().rev() {
+            let last_input = match bound {
+                Some(bound) => entry.idle_since.min(bound),
+                None => entry.idle_since,
+            };
+            entry.last_input = last_input;
+            bound = Some(last_input);
+        }
     }
 
     /// Replace the state of one existing branch, keeping its lifetime, its activity and its place
@@ -181,7 +232,8 @@ where
         let replaced = self.entries.insert(
             key,
             BranchEntry {
-                last_ingestion,
+                last_input: last_ingestion,
+                idle_since: last_ingestion,
                 incarnation,
                 state: state.clone(),
             },
@@ -255,7 +307,8 @@ where
         self.entries.insert(
             key,
             BranchEntry {
-                last_ingestion: now,
+                last_input: now,
+                idle_since: now,
                 incarnation,
                 state: state.clone(),
             },
@@ -278,7 +331,8 @@ where
                 .get_index_mut(index)
                 .verified("the index was just returned by get_index_of on this same map")
                 .1;
-            entry.last_ingestion = now;
+            entry.last_input = now;
+            entry.idle_since = entry.idle_since.max(now);
             entry.state.clone()
         };
         self.bump_version();
@@ -304,14 +358,7 @@ where
     pub fn expire(&mut self, now: Timestamp, max_idle: Duration) -> Vec<(K, Arc<V>)> {
         let mut expired = Vec::new();
         while let Some((key, entry)) = self.entries.get_index(0) {
-            let Ok(idle) = now
-                .into_datetime()
-                .signed_duration_since(entry.last_ingestion.into_datetime())
-                .to_std()
-            else {
-                break;
-            };
-            if idle < max_idle {
+            if !idle_for(now, entry.idle_since, max_idle) {
                 break;
             }
             let key = key.clone();
@@ -328,9 +375,10 @@ where
     }
 
     /// The keys of the branches idle for at least `max_idle` at `now`, least recently active
-    /// first, without removing any. As in [`Self::expire`], the scan ends at the first branch
-    /// active within `max_idle`. A branch `passed_over` names is skipped wherever it lies: it is
-    /// neither selected nor ends the scan.
+    /// first, without removing any. The scan ends at the first branch that took input within
+    /// `max_idle`, since every branch behind it took input later still. A branch that took none but
+    /// had work in hand since is skipped, and so is a branch `passed_over` names, wherever it lies:
+    /// neither is selected nor ends the scan.
     pub fn idle_keys(
         &self,
         now: Timestamp,
@@ -342,15 +390,11 @@ where
             if passed_over(key, &entry.state) {
                 continue;
             }
-            let Ok(elapsed) = now
-                .into_datetime()
-                .signed_duration_since(entry.last_ingestion.into_datetime())
-                .to_std()
-            else {
+            if !idle_for(now, entry.last_input, max_idle) {
                 break;
-            };
-            if elapsed < max_idle {
-                break;
+            }
+            if !idle_for(now, entry.idle_since, max_idle) {
+                continue;
             }
             idle.push(key.clone());
         }
@@ -875,6 +919,69 @@ mod tests {
         let idle = registry.idle_keys(base, Duration::from_secs(30), |key, _| key == "acme");
 
         assert_eq!(idle, vec!["globex".to_string()]);
+    }
+
+    #[test]
+    fn a_branch_with_work_in_hand_is_not_idle_and_keeps_its_place_in_the_eviction_order() {
+        let ttl = Duration::from_secs(30);
+        let mut registry = BranchRegistry::<String, usize>::new();
+        registry.get_or_create_with("acme".to_string(), timestamp(0, 0), |_| 1);
+        registry.get_or_create_with("globex".to_string(), timestamp(1, 0), |_| 2);
+        let version = registry.version();
+
+        registry.count_idle_from(&"acme".to_string(), timestamp(31, 0));
+        assert_eq!(registry.version(), version + 1, "the checkpoint changes");
+        registry.count_idle_from(&"acme".to_string(), timestamp(5, 0));
+        assert_eq!(
+            registry.idle_since(&"acme".to_string()),
+            Some(timestamp(31, 0)),
+            "an earlier moment does not move it back"
+        );
+
+        assert_eq!(
+            registry.idle_keys(timestamp(32, 0), ttl, |_, _| false),
+            vec!["globex".to_string()],
+            "the busy branch in front ends no scan"
+        );
+        assert_eq!(
+            registry.last_activity_of(&"acme".to_string()),
+            Some(timestamp(0, 0))
+        );
+        assert_eq!(
+            registry.ordered_keys(),
+            vec!["acme".to_string(), "globex".to_string()]
+        );
+        assert_eq!(
+            registry.idle_keys(timestamp(61, 0), ttl, |_, _| false),
+            vec!["acme".to_string(), "globex".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_restored_registry_finds_every_idle_branch_behind_one_that_was_busy() {
+        let ttl = Duration::from_secs(30);
+        let mut before = BranchRegistry::<String, usize>::new();
+        before.get_or_create_with("acme".to_string(), timestamp(0, 0), |_| 1);
+        before.get_or_create_with("globex".to_string(), timestamp(10, 0), |_| 2);
+        before.get_or_create_with("initech".to_string(), timestamp(40, 0), |_| 3);
+        before.count_idle_from(&"acme".to_string(), timestamp(35, 0));
+
+        let mut restored = BranchRegistry::<String, usize>::new();
+        for entry in before.snapshot_entries() {
+            restored.insert_restored(entry.key, entry.last_ingestion, entry.incarnation, 0);
+        }
+        restored.settle_restored_order();
+
+        for now in [timestamp(41, 0), timestamp(65, 0), timestamp(70, 0)] {
+            assert_eq!(
+                restored.idle_keys(now, ttl, |_, _| false),
+                before.idle_keys(now, ttl, |_, _| false),
+            );
+        }
+        assert_eq!(
+            restored.idle_keys(timestamp(41, 0), ttl, |_, _| false),
+            vec!["globex".to_string()]
+        );
     }
 
     #[test]

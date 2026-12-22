@@ -1996,6 +1996,70 @@ async fn a_removed_branch_withdraws_the_window_it_saved() {
     );
 }
 
+/// The rows that rest in a window go with its branch. The node counts them when the partition
+/// removed the branch, and not when only the branch's key left this unit for another partition,
+/// which took the rows along.
+#[nervix_primitives::test]
+async fn the_rows_that_go_with_a_removed_branch_are_counted() {
+    let mut fixture = OpenWindowFixture::new();
+    let directory = tempfile::tempdir().expect("the state directory opens");
+    let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
+    attach_loopback_cluster(&runtime, &named::<ClusterNodeName>("node-1")).await;
+    let partition = parametrize(&mut fixture, &runtime, &domain);
+    let mut branches = Vec::new();
+    for (tenant, latency) in [("moved", 10), ("removed", 20)] {
+        let key = string_branch_key("tenant", tenant);
+        let placed = key.as_ref().expect("the fixture's branches have keys");
+        let incarnation = partition
+            .place(placed, Timestamp::from_unix_nanos(latency))
+            .await;
+        branches.push(OpenBranch {
+            key,
+            incarnation,
+            latency,
+        });
+    }
+    fixture
+        .store_checkpoints(&runtime, &domain, 5, &branches)
+        .await;
+
+    let ends = [
+        (3, BranchDecisionKind::Release, None),
+        (4, BranchDecisionKind::Remove, Some(1)),
+    ];
+    for (branch, (version, decision, counted)) in branches.iter().zip(ends) {
+        let task = fixture
+            .build_branch(
+                &runtime,
+                &domain,
+                &branch.key,
+                ProcessorBranchLifetime::Restored,
+                branch.incarnation,
+            )
+            .await;
+        let key = branch
+            .key
+            .clone()
+            .expect("the fixture's branches have keys");
+        partition.publish(version, [(key, branch.incarnation, decision)]);
+        fixture
+            .end_branch(
+                &runtime,
+                &domain,
+                &branch.key,
+                &task,
+                ProcessorBranchStopMode::Evict,
+            )
+            .await;
+        assert_eq!(
+            window_counter(&runtime, "nervix_window_dropped_rows_total"),
+            counted,
+            "after the end of {:?}",
+            branch.key
+        );
+    }
+}
+
 /// A processor whose restore is waiting refuses to checkpoint or reset its unrestored branches
 /// while its input stays queued. It resumes the open windows before processing the waiting input.
 #[nervix_primitives::test]

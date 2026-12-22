@@ -103,7 +103,7 @@ pub(super) struct PendingProcessorOutputBatch {
 impl PendingProcessorOutputBatch {
     pub(super) fn into_relay_batch(
         self,
-        acks: Vec<AckSet>,
+        acks: RowAcks,
     ) -> error_stack::Result<RelayRecordBatch, ProcessorOutputError> {
         RelayRecordBatch::from_filtered_parts(self.key, self.batch, self.metadata, acks)
             .change_context(ProcessorOutputError::RelayBatch)
@@ -546,6 +546,9 @@ pub(super) async fn dispatch_selected_processor_outputs(
     }
 
     let RelayRecordBatch { acks, .. } = batch;
+    // Every output row stays in the branch of its input row, so each output batch counts there by
+    // the one hold its input batch had.
+    let (acks, work) = acks.into_parts();
     let mut ack_queues = Vec::with_capacity(delivery_counts.len());
     for (row, ack) in acks.into_iter().enumerate() {
         let delivery_count = delivery_counts[row];
@@ -594,7 +597,7 @@ pub(super) async fn dispatch_selected_processor_outputs(
         }
         let output_index = pending_batch.output_index;
         let error_acks = batch_acks.clone();
-        match pending_batch.into_relay_batch(batch_acks) {
+        match pending_batch.into_relay_batch(RowAcks::new(batch_acks, work.clone())) {
             Ok(batch) => batches_by_output[output_index].push(batch),
             Err(error) => {
                 context
@@ -613,9 +616,12 @@ pub(super) async fn dispatch_selected_processor_outputs(
     }
 
     for (output_index, error) in pending_errors {
-        let Some(acks) = ack_queues[error.row].pop_front() else {
+        let Some(mut acks) = ack_queues[error.row].pop_front() else {
             continue;
         };
+        if let Some(work) = &work {
+            acks.hold(work.clone());
+        }
         context
             .branch
             .runtime
@@ -683,7 +689,7 @@ pub(super) async fn dispatch_selected_processor_outputs(
                         .iter()
                         .flat_map(|batch| batch.acks.iter().cloned())
                         .collect::<Vec<_>>();
-                    acks.extend(remaining.flat_map(|batch| batch.acks.into_iter()));
+                    acks.extend(remaining.flat_map(|batch| batch.acks.into_rows()));
                     context
                         .branch
                         .runtime

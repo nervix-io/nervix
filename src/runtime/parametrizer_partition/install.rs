@@ -54,7 +54,7 @@ impl Runtime {
         }
         self.persist_partition_registry(owner)?;
         if let Some(service) = service {
-            service.publish(&publication);
+            self.follow_publication(service, &publication);
         }
         Ok(())
     }
@@ -123,8 +123,7 @@ impl Runtime {
             {
                 owner.restore_entry(key, last_ingestion, incarnation);
             }
-            owner.registry.set_version(version);
-            owner.table.version = version;
+            owner.finish_restore(version);
             if let Some(restored) = restored {
                 self.release_restored_branch_lru_snapshot(restored);
             }
@@ -141,8 +140,7 @@ impl Runtime {
                 let key = key.ok_or_else(|| Report::new(BranchOwnershipError::Restore))?;
                 owner.restore_entry(key, last_ingestion, incarnation);
             }
-            owner.registry.set_version(lsm);
-            owner.table.version = lsm;
+            owner.finish_restore(lsm);
             owner.last_persisted_lsm = lsm;
             self.release_restored_branch_lru_snapshot(restored);
         }
@@ -193,6 +191,11 @@ impl Runtime {
             .into_iter()
             .filter(|peer| peer != local_node_id)
             .collect::<Vec<_>>();
+        // The clock outlives its generations, so a partition installed while the domain starts
+        // counts by the generation that starts.
+        let clock = self
+            .domain_clock_lifecycle(domain)
+            .change_context(BranchOwnershipError::Clock)?;
         let mut expected = Vec::new();
         for node in revision.nodes.values() {
             let Some(declaration) = &node.parametrizer else {
@@ -251,6 +254,7 @@ impl Runtime {
                         // place request. Keep its publication subscription across a revision
                         // that leaves this owner in place.
                         retain_scheduled_peers(current, &peers);
+                        current.expiry.follow_schedule(&peers);
                         self.enforce_installed_partition_limit(current, Some(existing))?;
                         continue;
                     }
@@ -307,19 +311,27 @@ impl Runtime {
                 } else {
                     None
                 };
+                let transition = UnitPartitionTransition::of(node, unit);
                 let service = ParametrizerPartitionService::new(
                     subject.clone(),
                     owner,
                     scheduled_owner,
                     partitioning,
                     self.next_branch_place_request(),
+                    clock.clone(),
+                    ServiceOrigin {
+                        former: self.views_before(&subject, transition.as_ref()),
+                        transition,
+                        replaced: existing.as_deref(),
+                    },
                 );
                 self.inner
                     .parametrizer_partitions
                     .insert(service_key, service.clone());
-                if node.unit_executes_on(unit, local_node_id) {
-                    self.start_parametrizer_partition_maintenance(&service);
-                }
+                self.start_parametrizer_partition_tasks(
+                    &service,
+                    node.unit_executes_on(unit, local_node_id),
+                );
             }
         }
         self.move_stale_partition_services(domain, &expected);

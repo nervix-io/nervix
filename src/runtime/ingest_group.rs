@@ -1233,7 +1233,7 @@ impl EntrypointDispatchBatch {
             batches.push(parts.batch);
             metadata_parts.push(parts.metadata);
             keys.extend(parts.keys);
-            acks.extend(parts.acks);
+            acks.extend(parts.acks.into_rows());
         }
         let metadata = RecordMetadataColumns::concat(&metadata_parts);
         let batch_refs = batches.iter().map(Arc::as_ref).collect::<Vec<_>>();
@@ -1402,7 +1402,7 @@ impl EntrypointDispatchBatch {
                 BranchAckBoundary::Preserve => self.acks[*row].clone(),
                 BranchAckBoundary::Reingestor(_) => AckSet::empty(),
             })
-            .collect();
+            .collect::<Vec<_>>();
         let mut batch = match RelayRecordBatch::from_filtered_parts(
             selection.key,
             filtered_batch,
@@ -1423,10 +1423,12 @@ impl EntrypointDispatchBatch {
         match ack_boundary {
             BranchAckBoundary::Preserve => {}
             BranchAckBoundary::Reingestor(AckMode::Attached) => {
-                for (row, ack) in selected_rows.iter().zip(&mut batch.acks) {
-                    *ack = self.acks[*row].attached();
-                    self.acks[*row].ack_success();
+                let mut attached = Vec::with_capacity(selected_rows.len());
+                for row in selected_rows {
+                    attached.push(self.acks[row].attached());
+                    self.acks[row].ack_success();
                 }
+                batch.acks = RowAcks::from(attached);
             }
             BranchAckBoundary::Reingestor(AckMode::Detached) => {
                 for row in selected_rows {

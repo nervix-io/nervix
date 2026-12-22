@@ -241,6 +241,30 @@ impl Runtime {
         );
     }
 
+    /// Count `rows` rows that rested in `window` when the parametrizer partition removed their
+    /// branch.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a removed branch reports the rows of its window once"
+        )
+    )]
+    pub(super) fn observe_dropped_window_rows(
+        &self,
+        domain: &DomainName,
+        window: &ModelName,
+        rows: usize,
+    ) {
+        let dispatcher = self.inner.remote_dispatcher.load();
+        self.inner.metrics.record_dropped_window_rows(
+            domain,
+            window,
+            dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
+            rows,
+        );
+    }
+
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -762,7 +786,7 @@ impl Runtime {
             let Ok(view) = self.branch_partition_view_for_unit(domain, &parametrizer, unit) else {
                 continue;
             };
-            branches.extend(view.branches.keys().map(|key| {
+            branches.extend(view.decided().map(|(key, _)| {
                 nervix_dataflow_graph::DataflowBranchStatistics {
                     branch: key.fingerprint().to_string(),
                     statistics: Default::default(),

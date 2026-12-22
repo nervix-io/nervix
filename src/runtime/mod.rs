@@ -60,8 +60,8 @@ use nervix_execution::{ChargedBytes, Executor};
 use nervix_interconnect::{
     EntityDrainStep, EntityGatePurpose, Envelope, InterconnectRequest, RelayAdmission,
     RelayAdmissionDecision, RelayAdmissionStatus, RelayCancellationGuard, RelayDelivery,
-    RelayMessagePosition, RelayMessageSpan, RelayPayload, RelayPayloadKind, RelayPayloadRoute,
-    Transport, WasmStateResetTarget,
+    RelayMessagePosition, RelayMessageSpan, RelayPayload, RelayPayloadBranch, RelayPayloadKind,
+    RelayPayloadRoute, RelayRowsOrigin, Transport, WasmStateResetTarget,
 };
 use nervix_models::{
     AckMode, BranchKeyFingerprint, CheckpointLineage, ClientConfigEntry, ClientName,
@@ -218,6 +218,7 @@ mod branch_key;
 mod branch_lifecycle_state;
 mod branch_lru_state;
 mod branch_runtime;
+pub(crate) mod branch_work;
 mod capacity_attempt;
 mod client_emitter;
 mod client_ingestor;
@@ -387,6 +388,7 @@ mod resources;
 pub mod revision_index_inspection;
 pub(crate) use resources::RuntimeResourceError;
 mod connector_host_settings;
+mod row_acks;
 mod runtime_lifecycle;
 mod runtime_settings;
 pub use connector_host_settings::{
@@ -451,6 +453,7 @@ use branch_runtime::{
     MaterializedDomainHandles, PendingMaterializedBatch, RouteStop, branch_lru_placement,
     flush_branch_junction, persist_branch_lru_snapshot, publish_branch_lru_snapshot,
 };
+use branch_work::{BranchHold, BranchWork, WorkOrigin};
 use capacity_attempt::AttemptProgress;
 #[cfg(test)]
 pub(crate) use client_emitter::ClientAttemptFailure;
@@ -673,8 +676,9 @@ use processor_template::{
 use processors::{
     BranchTemplate, CompiledCorrelatorOutputProgram, CompiledCorrelatorWhereProgram,
     CompiledInferencerInputProgram, CompiledReordererProgram, CompiledWindowAggregateProgram,
-    FilterMapPlan, IngestorRouteTemplate, JunctionFlushContext, NewRowRoots, PlannedGeneralError,
-    PlannedGeneralFailure, PlannedGeneralResult, PlannedMessageError, PlannedSidecar,
+    FilterMapPlan, IngestorRouteTemplate, JunctionFlushContext, NewRowRoots, OwnOutput,
+    PlannedGeneralError, PlannedGeneralFailure, PlannedGeneralResult, PlannedMessageError,
+    PlannedSidecar,
     ProcessorCompileError, ProcessorLiveStateError, ProcessorMaterializedError,
     ProcessorPlanRevision, ProcessorUnitRevision, ProgramName, PublishedProcessorPlan,
     RelayProcessorNode, RelayProcessorOperationNode, RelayProcessorOperationTemplate,
@@ -682,7 +686,7 @@ use processors::{
     RelayProcessorOutputsTemplate, RelayProcessorRelayTemplate, RelayProcessorTemplate,
     ReorderKeyPart, ReordererOrdering, ReordererOutputBuffer, ReordererRowOrder, WasmAckContext,
     WasmAckMap, WasmCompiledBranchProcessor, WasmFlushContext, WasmHeldInputs, WindowBounds,
-    WindowFlushContext,
+    WindowClosing, WindowFlushContext,
 };
 pub(in crate::runtime) use reconnect_backoff::{AcknowledgementKeepalive, RuntimeReconnectBackoff};
 use record_metadata::RecordMetadataColumns;
@@ -713,6 +717,7 @@ use relay_transit::{
 use remote_ack_owner::RemoteDispatchRegistry;
 use remote_dispatch::{RemoteAckStorage, RemoteDispatcher, SharedRemoteAckTiming};
 use reorderer::{ReordererFlushContext, RowKey, flush_branch_reorderer_output};
+use row_acks::RowAcks;
 pub(crate) use schedule_apply::CommittedRuntimeFacts;
 use schedule_apply::ScheduleApplication;
 use scheduled_node::{

@@ -29,6 +29,7 @@ fn relay_payload(registrar: &ClusterNodeName, sequence: u64) -> RelayPayload {
         domain: DomainName::parse("test").expect("test domain should be valid"),
         relay: RelayName::parse("relay").expect("test relay should be valid"),
         unit: nervix_models::Unit::SINGLE,
+        branch: None,
         key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
             .try_charge_owned(MemoryClass::Relay, vec![1])

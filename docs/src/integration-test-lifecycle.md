@@ -1554,8 +1554,9 @@ had not already published.
 
 ## Product Deadlines And Harness Deadlines
 
-TTL lifecycle scenarios account for the expiry scan as well as the idle duration. Relay and
-processor owners expire branches on scans; observing a branch neither scans nor refreshes it.
+TTL lifecycle scenarios account for the expiry scan as well as the idle duration. The owner of a
+parametrizer partition drains and removes idle branches on scans, and a branch is idle only once it
+has nothing in motion on any node; observing a branch neither scans nor refreshes it.
 The production scan cadence is 30 seconds, so a 30-second TTL and a 60-second observation leave
 almost no margin when the first scan precedes the branch's expiry and the next scan runs late.
 Focused TTL scenarios configure the existing branch expiration scan override to 100 milliseconds

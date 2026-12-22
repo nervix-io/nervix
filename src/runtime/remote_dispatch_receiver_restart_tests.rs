@@ -143,6 +143,7 @@ impl RelaySender {
             domain: named("default"),
             relay: named("orders"),
             unit: Unit::SINGLE,
+            branch: None,
             key: nervix_models::RemoteBranchKey::Unparametrized,
             batch_ipc: self
                 .dispatcher

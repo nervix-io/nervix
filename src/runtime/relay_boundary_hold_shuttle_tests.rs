@@ -105,7 +105,7 @@ async fn hold_while_batches_are_on_their_way(
     let (_owner_runs, owner_stop) = watch::channel(false);
     let owner_task = nervix_primitives::task::spawn(async move {
         for _ in 0..BATCHES {
-            let batch = owner_receiver
+            let mut batch = owner_receiver
                 .recv()
                 .await
                 .assured("the owner buffer outlives the owner's loop");
@@ -114,7 +114,7 @@ async fn hold_while_batches_are_on_their_way(
                     &domain("default"),
                     &named("shared"),
                     Unit::SINGLE,
-                    &batch,
+                    &mut batch,
                     &ConfiguredFaultInjection::default(),
                     &owner_stop,
                 )
@@ -164,7 +164,7 @@ async fn hold_while_batches_are_on_their_way(
         let (root, completion) = AckSet::root();
         completions.push(completion);
         let mut batch = quiesce_test_batch();
-        batch.acks = vec![root];
+        batch.acks = vec![root].into();
         sent.push(batch);
     }
     let sending = writer_gate.clone();

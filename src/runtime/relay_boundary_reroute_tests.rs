@@ -58,7 +58,7 @@ async fn runtime_forwarding_to_a_departed_owner() -> (Runtime, Arc<RelayBoundary
 fn acknowledged_batch() -> (RelayRecordBatch, AckSet, AckCompletion) {
     let (acks, completion) = AckSet::root();
     let mut batch = quiesce_test_batch();
-    batch.acks = vec![acks.clone()];
+    batch.acks = vec![acks.clone()].into();
     (batch, acks, completion)
 }
 

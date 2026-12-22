@@ -104,6 +104,7 @@ The registered families cover the decisions listed below.
 | Float conversions | `nervix-vm` | `conversion-float-whole-` for `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `u64` and `i64`, and `conversion-float-narrowing` | Full width: every `F64` bit pattern, against each integer type's range and against `F32` | [Conversions](./filter-map-functions.md#conversions) |
 | Parametrizer branch shares | `nervix-models` | `branch-shares-limit`, `branch-shares-partition`, `branch-shares-unit`, `branch-shares-groups` | Full width: every positive `u64` total, positive `u16` count for direct and inherited layouts, and `u32` partition index | [The Branch Maximum](./relay.md#the-branch-maximum) |
 | Branch lifetimes of published state | `nervix-branches` | `branch-lifetime-own`, `branch-lifetime-order`, `branch-lifetime-creation` | Full width: every pair of `Option<u64>` incarnations, the branch's and the published state's | [The lifetimes of a branch key](./data-plane-concurrency.md#the-lifetimes-of-a-branch-key) |
+| Idle and draining branches | `nervix-branches` | `branch-expiry-quiet`, `branch-expiry-drained` | Three nodes that answer in any order, with any number of messages between any two answers: every `u64` count of taken messages, every positive `Duration` as the `TTL`, and last messages finished from 128 ns before to 127 ns after the round began | [What a branch has in motion](./data-plane-concurrency.md#what-a-branch-has-in-motion) |
 
 Each family's decision meets all four criteria. The relay decides whether a batch fits, and a
 one-byte error keeps a batch waiting when it fits or admits one that does not. Its packed budget
@@ -133,7 +134,14 @@ lifetime rule decides whether a branch continues from, leaves or withdraws the s
 its key. One wrong comparison at equal or neighboring incarnations either destroys the rows a key's
 present branch saved or lets a branch read the state of a lifetime that has ended. The proofs compare
 the rule with equality and with comparisons widened to `u128`, for every pair of incarnations, as
-well as for unparametrized work and for state that names none.
+well as for unparametrized work and for state that names none. The expiry rule decides from the
+answers of several nodes whether a branch is idle and whether a draining branch is drained. The
+nodes answer one after another while messages move between them, so a rule that trusts one round,
+or overlooks a message that was finished since, removes a branch with a message still in it. The
+proofs run the production decisions over every answer three nodes can give while they start, pass on
+and finish any number of messages between their answers. The expired branch had no accepted message in
+motion as the round began, and the drained one has nothing in motion after its second round and
+starts nothing later.
 
 ### Where Another Method Owns The Claim
 

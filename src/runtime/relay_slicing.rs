@@ -154,6 +154,7 @@ impl RemoteDispatcher {
                         domain: payload.domain.clone(),
                         relay: payload.relay.clone(),
                         unit: payload.unit,
+                        branch: payload.branch,
                         key: payload.key.clone(),
                         batch_ipc: encoded,
                         metadata: payload.metadata[cursor.admitted_rows()..end].to_vec(),

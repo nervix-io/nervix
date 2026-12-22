@@ -1702,8 +1702,7 @@ pub(super) async fn route_row_error(
     let acks = batch
         .relay_batch()
         .acks
-        .get(row_index)
-        .cloned()
+        .copy_row(row_index)
         .ok_or_else(|| {
             Report::new(EmitterRuntimeError::EncodeBatch).attach_printable(format!(
                 "record rejection row {row_index} has no acknowledgment set"

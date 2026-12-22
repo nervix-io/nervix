@@ -36,7 +36,8 @@ use super::{
 };
 use crate::{
     PoolClass, RelayAdmissionStatus, RelayDelivery, RelayGrantRefusal, RelayMessagePosition,
-    RelayPayload, RelayPayloadKind, RelayPayloadRoute, TransportError,
+    RelayPayload, RelayPayloadBranch, RelayPayloadKind, RelayPayloadRoute, RelayRowsOrigin,
+    TransportError,
 };
 
 /// Decode `bytes` as a receiver does: within room for the decoded value as large as the body,
@@ -298,6 +299,10 @@ fn assert_same_metadata(actual: &RelayMetadata, expected: &RelayMetadata) {
         "the concrete relay unit is kept"
     );
     assert_eq!(
+        actual.branch, expected.branch,
+        "the lifetime and the origin of the rows are kept"
+    );
+    assert_eq!(
         ExactValue::key(&actual.key),
         ExactValue::key(&expected.key),
         "the branch key is kept to the bit"
@@ -362,6 +367,17 @@ impl WireCase {
         let class = arbitrary.entropy().pick(PoolClass::ALL);
         let slot = usize::from(arbitrary.entropy().byte()) % class.connections_per_peer();
         let binding_sequence = arbitrary.entropy().any_u64();
+        let branch = match arbitrary.entropy().byte() % 3 {
+            0 => None,
+            1 => Some(RelayPayloadBranch {
+                incarnation: arbitrary.entropy().any_u64(),
+                origin: RelayRowsOrigin::Accepted,
+            }),
+            _ => Some(RelayPayloadBranch {
+                incarnation: arbitrary.entropy().any_u64(),
+                origin: RelayRowsOrigin::Generated,
+            }),
+        };
         let key = branch_key(arbitrary);
         let rows = arbitrary.entropy().count(ROWS);
         let mut metadata = Vec::with_capacity(rows);
@@ -407,6 +423,7 @@ impl WireCase {
             domain: arbitrary.rule_name::<DomainName>(),
             relay: arbitrary.rule_name::<RelayName>(),
             unit: arbitrary.unit(),
+            branch,
             key,
             batch_ipc: executor
                 .try_charge_owned(MemoryClass::Relay, body)
@@ -901,6 +918,7 @@ fn a_grant_request_refused_for_a_registrar_frees_the_registrations_read_before_i
             domain: DomainName::parse("orders").assured("a literal domain name"),
             relay: RelayName::parse("accepted").assured("a literal relay name"),
             unit: nervix_models::Unit::SINGLE,
+            branch: None,
             key: nervix_models::RemoteBranchKey::Unparametrized,
             metadata: Vec::new(),
             acks: vec![

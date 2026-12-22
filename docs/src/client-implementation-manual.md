@@ -577,7 +577,9 @@ reset. A genuine reset failure arrives as `RequestFailed` and follows the failur
   without sending `UnsubscribeRequest`, because the server keeps an ended name only until it is
   reused or its session ends.
 - **S-5.** A client MUST surface `SubscriptionDeliveryLost` and `SubscriptionRowsSkipped` as gaps
-  with their counts, and MUST NOT present the rows around a gap as continuous.
+  with their counts, and MUST NOT present the rows around a gap as continuous. It MUST expect
+  `SubscriptionDeliveryLost` from a `BLOCKING` subscription as well: the server discards rows the
+  client left unread when their branch ended.
 - **S-6.** After `UnsubscribeOutcome` reports `SubscriptionDeleted`, nothing about that generation
   follows, and the client MAY reuse the name at once.
 - **S-7.** A client that keeps a subscription across sessions MUST open it again as a new generation
@@ -604,8 +606,9 @@ reset. A genuine reset failure arrives as `RequestFailed` and follows the failur
   the transport. The native client uses its typed capabilities for subscription and notice
   retention, its request, upload and restore queues and its restoration waits; see
   [Connection Capabilities](client-tools-cli.md#connection-capabilities).
-- **S-9.** A client that stops reading a `BLOCKING` subscription holds back the relay it reads. A
-  client that cannot keep up SHOULD use `DROPPING` delivery.
+- **S-9.** A client that stops reading a `BLOCKING` subscription holds back the relay it reads for
+  as long as the branches of the unread rows take records, and keeps none of them alive. A client
+  that cannot keep up SHOULD use `DROPPING` delivery.
 
 ## Reading Rows
 

@@ -114,7 +114,8 @@ owned unit per partition. A branch key selects the same partition index througho
 Each unit has its own supervisor, branch handles, collection and output buffers, retained state,
 and state replicas. The scheduled parametrizer partition owns the branch registry and makes the
 TTL and `MAX BRANCHES` decisions for its partition. A processor follows its published table and
-removes its local branch part when that owner removes or replaces the branch. Each partition's
+removes its local branch part when that owner removes or replaces the branch. The owner removes a
+branch by its `TTL` only once no node [has anything of it in motion](relay.md#ttl). Each partition's
 share of `MAX BRANCHES` bounds its live branches, and the shares add up to the parametrizer's total
 (see [The Branch Maximum](relay.md#the-branch-maximum)).
 
@@ -195,8 +196,9 @@ and share the processor's exact parametrization. Duplicate dependencies are inva
 Dependencies execute in written order. Real state binds immediately; `DEFAULT` binds a typed
 constant record; `REQUIRED SKIP` suppresses the input successfully; and `REQUIRED WAIT` retains the
 message in memory, keeps its acknowledgement open, and applies backpressure. When state arrives,
-resolution restarts at the first declaration. Whole-branch eviction drops both state and suspended
-work.
+resolution restarts at the first declaration. A suspended message keeps its branch from expiring by
+its [`TTL`](relay.md#ttl), however long the state takes. Eviction by `MAX BRANCHES` drops both state
+and suspended work.
 
 `REQUIRED SKIP` and `REQUIRED WAIT` gate a node's input. Dependencies resolve once per batch, and
 every output route of that batch reads the same resolved values, including the constants bound by
@@ -670,7 +672,10 @@ every row, is reported as an `INTERNAL` error that names no row, so no error rul
 tried again at the next publication. A single result that fails is handled by its route's error
 rules, as above, and the window steps as after any result. A window that cannot compute its
 results at all reports the failure the same way and keeps its rows. Only the eviction
-or expiry of a branch, and a window whose routes are all gone, clear rows the window accepted.
+or expiry of a branch, and a window whose routes are all gone, clear rows the window accepted. The
+rows that go with a removed branch are counted by
+[`nervix_window_dropped_rows_total`](metrics-and-observability.md#raw-metrics), and raise no error: a
+key that goes quiet is normal.
 
 A planned operation carries the window with every row it admitted: `STOP` and `START`, a restart in
 order, `RELOCATE`, `DRAIN NODE`, a [partition move](relay.md#changing-the-partition-count), and a

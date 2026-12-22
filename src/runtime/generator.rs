@@ -21,7 +21,10 @@
 use error_stack::{Report, ResultExt as _};
 use nervix_primitives::sync::CancellationToken;
 
-use super::{materialized_read::MaterializedGenerationReadCache, *};
+use super::{
+    materialized_read::MaterializedGenerationReadCache,
+    processor_branch_task::until_branch_table_change, *,
+};
 
 /// Every way a generator fails to start on this node, or its task fails to prepare or run one
 /// route for its branch. A failure to start reports its step beneath
@@ -362,7 +365,46 @@ impl GeneratorSourceGates {
 
 #[derive(Default)]
 pub(super) struct GeneratorBranchTaskState {
+    /// The branch's count of what it has in motion here, which also says whether the branch still
+    /// takes new output. None for the one scope of a source without branches.
+    work: Option<BranchWork>,
     pub(super) routes: Vec<GeneratorRouteBranchTaskState>,
+}
+
+/// What a generator may add to one branch at one occurrence of its cadence.
+enum GeneratorOccurrence {
+    /// The branch lives, or the source has no branches. What the occurrence makes stays counted in
+    /// the branch by this hold.
+    Begun(Option<BranchHold>),
+    /// The branch takes nothing new any more.
+    Refused,
+}
+
+impl GeneratorBranchTaskState {
+    fn of_routes(work: Option<BranchWork>, routes: usize) -> Self {
+        Self {
+            work,
+            routes: (0..routes)
+                .map(|_| GeneratorRouteBranchTaskState::default())
+                .collect(),
+        }
+    }
+
+    /// Whether the partition ends the branch, so the generator adds nothing to it any more.
+    fn is_ending(&self) -> bool {
+        self.work.as_ref().is_some_and(|work| !work.is_living())
+    }
+
+    /// Begin what one occurrence makes for the branch.
+    fn begin_occurrence(&self) -> GeneratorOccurrence {
+        let Some(work) = &self.work else {
+            return GeneratorOccurrence::Begun(None);
+        };
+        match work.start(WorkOrigin::Generated) {
+            Some(hold) => GeneratorOccurrence::Begun(Some(hold)),
+            None => GeneratorOccurrence::Refused,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -612,6 +654,50 @@ impl Runtime {
         }
     }
 
+    /// Delivers at once what the routes buffered for every branch its partition is ending, so that
+    /// no flush deadline holds the end of the branch back, and forgets the branch. What a branch
+    /// that is already removed left here goes with it.
+    async fn release_ending_generator_branches(
+        &self,
+        domain: &DomainName,
+        generator: &GeneratorName,
+        routes: &[(GeneratorTaskRouteSpec, RuntimeFlushPolicy)],
+        task_events: &RuntimeEvents,
+        branch_states: &mut HashMap<Option<BranchKey>, GeneratorBranchTaskState>,
+    ) {
+        for (branch_key, state) in &mut *branch_states {
+            nervix_primitives::task::consume_budget().await;
+            if !state.is_ending() {
+                continue;
+            }
+            let removed = state.work.as_ref().is_some_and(BranchWork::is_removed);
+            for ((route, _), mut route_state) in routes.iter().zip(std::mem::take(&mut state.routes))
+            {
+                let pending = route_state.take_pending();
+                if pending.is_empty() || removed {
+                    continue;
+                }
+                let mut pending_group = vec![(branch_key.clone(), pending)];
+                flush_generator_groups(
+                    GeneratorFlushContext {
+                        runtime: self,
+                        domain,
+                        generator,
+                        output_relay: &route.relay,
+                        output_schema: &route.output_schema,
+                        output_services: &route.output_services,
+                        task_events,
+                    },
+                    &mut pending_group,
+                )
+                .await;
+            }
+        }
+        // A released branch has no route buffers left. One that began to end meanwhile keeps its
+        // own until the next turn delivers them.
+        branch_states.retain(|_, state| !state.routes.is_empty());
+    }
+
     /// Starts the task of one generator unit. It ends when its domain stops or when the returned
     /// handle stops it, and either way it first finishes the occurrence in hand and flushes what
     /// its routes buffered.
@@ -733,6 +819,12 @@ impl Runtime {
             )]
             let mut branch_states =
                 HashMap::<Option<BranchKey>, GeneratorBranchTaskState>::default();
+            let mut branch_changes =
+                source_parametrization
+                    .parametrizer()
+                    .and_then(|parametrizer| {
+                        runtime.branch_partition_changes(&task_domain, parametrizer, unit)
+                    });
 
             loop {
                 nervix_primitives::task::consume_budget().await;
@@ -831,6 +923,15 @@ impl Runtime {
                 }
                 activity.set_active(true);
                 let mut did_scheduled_work = false;
+                runtime
+                    .release_ending_generator_branches(
+                        &task_domain,
+                        &task_generator,
+                        &routes,
+                        &task_events,
+                        &mut branch_states,
+                    )
+                    .await;
 
                 if let Some(occurrence) = pending_occurrence.take() {
                     did_scheduled_work = true;
@@ -972,18 +1073,47 @@ impl Runtime {
                             .keys()
                             .cloned()
                             .collect::<HashSet<_>>();
-                        branch_states
-                            .retain(|branch_key, _| active_branch_keys.contains(branch_key));
+                        // A branch that began to end since the last turn keeps its buffers here
+                        // until the next one delivers them.
+                        branch_states.retain(|branch_key, state| {
+                            active_branch_keys.contains(branch_key) || state.is_ending()
+                        });
                         for (branch_key, records) in source_state_by_branch {
                             nervix_primitives::task::consume_budget().await;
-                            let branch_state = branch_states
-                                .entry(branch_key.clone())
-                                .or_insert_with(|| GeneratorBranchTaskState {
-                                    routes: routes
-                                        .iter()
-                                        .map(|_| GeneratorRouteBranchTaskState::default())
-                                        .collect(),
-                                });
+                            let branch_state = match branch_states.entry(branch_key.clone()) {
+                                std::collections::hash_map::Entry::Occupied(state) => {
+                                    state.into_mut()
+                                }
+                                std::collections::hash_map::Entry::Vacant(place) => {
+                                    let work = match (
+                                        source_parametrization.parametrizer(),
+                                        branch_key.as_ref(),
+                                    ) {
+                                        (Some(parametrizer), Some(key)) => {
+                                            let Some(work) = runtime.living_branch_work(
+                                                &task_domain,
+                                                parametrizer,
+                                                key,
+                                            ) else {
+                                                continue;
+                                            };
+                                            Some(work)
+                                        }
+                                        _ => None,
+                                    };
+                                    place.insert(GeneratorBranchTaskState::of_routes(
+                                        work,
+                                        routes.len(),
+                                    ))
+                                }
+                            };
+                            // The branch counts what this occurrence makes from before the
+                            // programs run until the output has been delivered.
+                            let GeneratorOccurrence::Begun(in_motion) =
+                                branch_state.begin_occurrence()
+                            else {
+                                continue;
+                            };
 
                             for source_record in records {
                                 nervix_primitives::task::consume_budget().await;
@@ -1036,8 +1166,11 @@ impl Runtime {
                                     {
                                         Ok(GeneratorProgramOutcome::Filtered) => {}
                                         Ok(GeneratorProgramOutcome::Output(record)) => {
-                                            let (acks, _completion) =
+                                            let (mut acks, _completion) =
                                                 AckSet::tracked_root(ack_tracker.clone());
+                                            if let Some(in_motion) = &in_motion {
+                                                acks.hold(in_motion.clone());
+                                            }
                                             let failure_acks = acks.clone();
                                             let route_state = &mut branch_state.routes[route_index];
                                             let flush_snapshot = match domain_clock.snapshot() {
@@ -1132,8 +1265,11 @@ impl Runtime {
                                                      continues when it cannot",
                                                 )
                                                 .clone();
-                                            let (acks, _completion) =
+                                            let (mut acks, _completion) =
                                                 AckSet::tracked_root(ack_tracker.clone());
+                                            if let Some(in_motion) = &in_motion {
+                                                acks.hold(in_motion.clone());
+                                            }
                                             runtime
                                                 .handle_structured_message_error(
                                                     MessageErrorHandling {
@@ -1299,6 +1435,8 @@ impl Runtime {
                         }
                     }
                     _ = source_gate.wait_closed() => {}
+                    // The turn that follows delivers what an ending branch's routes buffered.
+                    () = until_branch_table_change(&mut branch_changes) => {}
                 }
             }
             runtime

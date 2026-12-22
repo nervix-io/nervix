@@ -41,6 +41,8 @@ pub(super) struct ProcessorNodeBranch<'a> {
     pub(super) key: &'a Option<BranchKey>,
     /// The incarnation of the branch lifetime, which its retained state belongs to.
     pub(super) incarnation: u64,
+    /// What the branch has in motion on this node, when a parametrizer partition decides about it.
+    pub(super) work: Option<&'a BranchWork>,
 }
 
 /// Every way applying a refreshed template to a running processor, or instantiating a processor
@@ -499,6 +501,7 @@ impl RelayProcessorTemplate {
             unit,
             key,
             incarnation,
+            work,
         } = branch;
         let held_buffers = runtime
             .executor()
@@ -639,7 +642,10 @@ impl RelayProcessorTemplate {
                         state: restored.state.account(replicated_state.held_state.as_ref()),
                         replicated_state,
                         // The branch resolves where its results start their roots once, here.
-                        result_roots: NewRowRoots::new(runtime.domain_ack_root_tracker(domain)),
+                        result_roots: NewRowRoots::new(
+                            runtime.domain_ack_root_tracker(domain),
+                            work.cloned(),
+                        ),
                         continued_from: restored.continued_from,
                     }
                 }
@@ -817,7 +823,10 @@ impl RelayProcessorTemplate {
                         pending: Vec::new(),
                         // The branch resolves where its guest's rows without input start their
                         // roots once, here.
-                        result_roots: NewRowRoots::new(runtime.domain_ack_root_tracker(domain)),
+                        result_roots: NewRowRoots::new(
+                            runtime.domain_ack_root_tracker(domain),
+                            work.cloned(),
+                        ),
                         state_reset: WasmGuestStateResetFence::Open,
                     }
                 }
@@ -944,6 +953,13 @@ impl BranchTemplate {
         // because opening a persisted snapshot is admitted, charged work that this synchronous
         // instantiation cannot wait for.
         let materialized_states = HashMap::default();
+        // The branch resolves its count of messages in motion on this node once, here.
+        let work = match (&self.parametrizer, &key) {
+            (Some(parametrizer), Some(key)) => {
+                runtime.branch_work_of_part(domain, parametrizer, key, incarnation)
+            }
+            (None, _) | (_, None) => None,
+        };
         let mut processors = HashMap::default();
         for (processor, template) in &self.processors {
             nervix_primitives::task::consume_budget().await;
@@ -955,6 +971,7 @@ impl BranchTemplate {
                         unit: self.owner.unit,
                         key: &key,
                         incarnation,
+                        work: work.as_ref(),
                     },
                     &self.revision,
                     opening,
@@ -1057,6 +1074,7 @@ impl BranchTemplate {
         }
         let state = Mutex::new(BranchRuntime {
             key,
+            work,
             remote_ack_timing: runtime.remote_ack_timing().clone(),
             runtime: runtime.clone(),
             domain: domain.clone(),
@@ -1160,6 +1178,7 @@ mod tests {
                     unit: Unit::SINGLE,
                     key: &None,
                     incarnation: 1,
+                    work: None,
                 },
                 &revision,
                 &RetainedStateOpening::OnNodeExecutor,
@@ -1269,6 +1288,7 @@ mod tests {
                     unit: Unit::SINGLE,
                     key: &None,
                     incarnation: 1,
+                    work: None,
                 },
                 &ProcessorPlanRevision::new(),
                 &RetainedStateOpening::OnNodeExecutor,
@@ -1525,6 +1545,7 @@ mod tests {
                     unit: Unit::SINGLE,
                     key: &None,
                     incarnation: 1,
+                    work: None,
                 },
                 &revision,
                 &RetainedStateOpening::OnNodeExecutor,

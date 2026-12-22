@@ -153,7 +153,7 @@ impl IngestorRouteTask {
         mut stop_rx: Option<&mut watch::Receiver<Option<RouteStop>>>,
     ) -> bool {
         let mut prepared = self.prepare_input(input).await.into_iter();
-        'batch: while let Some(batch) = prepared.next() {
+        'batch: while let Some(mut batch) = prepared.next() {
             nervix_primitives::task::consume_budget().await;
             let branch_key = batch.key.clone();
             if let (Some(parametrizer), Some(key)) = (
@@ -170,21 +170,19 @@ impl IngestorRouteTask {
                         continue;
                     }
                 };
-                let mut decision = self.runtime_handle.entrypoint_branch_incarnation(
-                    &self.domain,
-                    parametrizer,
-                    key,
-                );
+                let mut counted =
+                    self.runtime_handle
+                        .count_entrypoint_input(&self.domain, parametrizer, key);
                 'resolve: loop {
-                    match decision {
-                        Ok(Some(incarnation)) => {
+                    match counted {
+                        Ok(Some(hold)) => {
+                            let incarnation = hold.branch().incarnation();
                             let mut reported = false;
                             let mut changed = false;
                             loop {
                                 let result = nervix_primitives::select! {
                                     result = self.runtime_handle.report_branch_activity(
                                         &self.domain, parametrizer, key, incarnation,
-                                        nervix_interconnect::BranchActivitySource::EntrypointInput,
                                         accepted_at,
                                     ) => Some(result),
                                     () = wait_for_enforced_route_stop(&mut stop_rx) => None,
@@ -205,15 +203,13 @@ impl IngestorRouteTask {
                                             .await
                                             .is_ok()
                                         {
-                                            decision =
+                                            let living =
                                                 self.runtime_handle.entrypoint_branch_incarnation(
                                                     &self.domain,
                                                     parametrizer,
                                                     key,
                                                 );
-                                            if decision.as_ref().ok().copied().flatten()
-                                                != Some(incarnation)
-                                            {
+                                            if living.ok().flatten() != Some(incarnation) {
                                                 changed = true;
                                                 break;
                                             }
@@ -239,6 +235,11 @@ impl IngestorRouteTask {
                                 }
                             }
                             if changed {
+                                counted = self.runtime_handle.count_entrypoint_input(
+                                    &self.domain,
+                                    parametrizer,
+                                    key,
+                                );
                                 continue 'resolve;
                             }
                             if !reported {
@@ -247,6 +248,7 @@ impl IngestorRouteTask {
                                 );
                                 return false;
                             }
+                            batch.acks.count_in(hold);
                             break 'resolve;
                         }
                         Ok(None) | Err(_) => {
@@ -267,15 +269,19 @@ impl IngestorRouteTask {
                             };
                             drop(batch);
                             let request = self.runtime_handle.next_branch_place_request();
+                            let mut placed = None;
                             loop {
                                 let result = nervix_primitives::select! {
-                                    result = self.runtime_handle.place_entrypoint_branch(
+                                    result = self.runtime_handle.place_entrypoint_input(
                                         &self.domain, parametrizer, key, accepted_at, request,
                                     ) => Some(result),
                                     () = wait_for_enforced_route_stop(&mut stop_rx) => None,
                                 };
                                 match result {
-                                    Some(Ok(_)) => break,
+                                    Some(Ok(hold)) => {
+                                        placed = Some(hold);
+                                        break;
+                                    }
                                     Some(Err(error)) => {
                                         self.runtime_handle.events().report_error(format!(
                                             "branch place for '{}' in domain '{}' will retry: \
@@ -329,7 +335,7 @@ impl IngestorRouteTask {
                             // The owner waited for only the first record. Once it answers, keep
                             // the existing branch batch together so downstream processors and
                             // emitters see the same batch shape they saw before this wait.
-                            let resumed = if let Some(remainder) = remainder {
+                            let mut resumed = if let Some(remainder) = remainder {
                                 let acks = first
                                     .acks
                                     .iter()
@@ -351,6 +357,9 @@ impl IngestorRouteTask {
                             } else {
                                 first
                             };
+                            if let Some(hold) = placed {
+                                resumed.acks.count_in(hold);
+                            }
                             self.accept_prepared(resumed, domain_clock).await;
                             continue 'batch;
                         }

@@ -1104,6 +1104,9 @@ impl Runtime {
         }
 
         let RelayRecordBatch { acks, .. } = batch;
+        // What the routes made of the batch counts in the batch's branch until the reingestor
+        // passes it on.
+        let (acks, work) = acks.into_parts();
         let mut ack_queues = Vec::with_capacity(delivery_counts.len());
         for (row, ack) in acks.into_iter().enumerate() {
             let delivery_count = delivery_counts[row];
@@ -1143,7 +1146,7 @@ impl Runtime {
             let output_index = pending_batch.output_index;
             let rows = std::mem::take(&mut pending_batch.input_rows);
             let error_acks = batch_acks.clone();
-            match pending_batch.into_relay_batch(batch_acks) {
+            match pending_batch.into_relay_batch(RowAcks::new(batch_acks, work.clone())) {
                 Ok(batch) => batches_by_output[output_index].push(ReingestorRouteBatch {
                     batch,
                     positions: input_positions.for_route(rows),
@@ -1161,6 +1164,13 @@ impl Runtime {
             }
         }
         // Every output took its shares, so what is left are the shares of the route errors.
+        if let Some(work) = &work {
+            for route_error in &pending_errors {
+                for share in &mut ack_queues[route_error.error.row] {
+                    share.hold(work.clone());
+                }
+            }
+        }
         Some(ReingestorSplitBatch {
             batches_by_output,
             error_shares: ack_queues,
@@ -1360,7 +1370,7 @@ impl Runtime {
         if batches.is_empty() {
             return ReingestorWorkEnd::Finished;
         }
-        let forwarded = match RelayRecordBatch::concat_preserving(batches) {
+        let mut forwarded = match RelayRecordBatch::concat_preserving(batches) {
             Ok(batch) => batch,
             Err(failure) => {
                 self.handle_internal_processor_error_for_acks(
@@ -1398,10 +1408,13 @@ impl Runtime {
             return ReingestorWorkEnd::Dropped;
         };
         match reserved {
-            Ok(place) => place.send(forwarded),
+            Ok(place) => {
+                forwarded.acks.pass_on();
+                place.send(forwarded);
+            }
             Err(_closed) => {
                 if mode == AckMode::Detached {
-                    for ack in forwarded.acks {
+                    for ack in &forwarded.acks {
                         ack.ack_success();
                     }
                     return ReingestorWorkEnd::Finished;
@@ -1438,7 +1451,8 @@ impl Runtime {
                     for key in output_buffers.keys() {
                         nervix_primitives::task::consume_budget().await;
                         let pending = output_buffers.take(&key);
-                        acks.extend(pending.batches.into_iter().flat_map(|batch| batch.acks));
+                        let batches = pending.batches.into_iter();
+                        acks.extend(batches.flat_map(|batch| batch.acks.into_rows()));
                     }
                     self.handle_internal_processor_error_for_acks(
                         context.domain,
@@ -1712,7 +1726,8 @@ impl Runtime {
                         .line(nervix_models::HeldMemoryHolder::Buffers),
                 ),
                 None => RelayInteractionInput::immediate(task_from_relay.clone(), receiver),
-            };
+            }
+            .outside_branches(task_mode);
             let mut interaction = RelayInteraction::with_stop(
                 vec![interaction_input],
                 shutdown_rx,

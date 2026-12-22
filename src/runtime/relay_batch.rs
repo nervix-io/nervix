@@ -13,7 +13,7 @@ use nervix_primitives::sync::{Arc, StdArc};
 
 use super::{
     AcknowledgementKeepalive, BranchKey, RecordMetadataColumns,
-    relay_held_messages::RelayMessageHold,
+    relay_held_messages::RelayMessageHold, row_acks::RowAcks,
 };
 use crate::{
     metrics::DeliveryObservation,
@@ -34,7 +34,7 @@ pub(crate) struct RelayRecordBatch {
     pub(super) keys: Vec<Option<BranchKey>>,
     pub(super) batch: Arc<RuntimeRecordBatch>,
     pub(super) metadata: RecordMetadataColumns,
-    pub(super) acks: Vec<AckSet>,
+    pub(super) acks: RowAcks,
     /// Lives across the owner buffer, dispatch and runtime consumer queues. The consumer drops
     /// its share of this hold when it takes the batch.
     pub(super) relay_hold: Option<Arc<RelayMessageHold>>,
@@ -147,7 +147,7 @@ pub(super) struct UnkeyedRelayBatchParts {
     pub(super) batch: Arc<RuntimeRecordBatch>,
     pub(super) metadata: RecordMetadataColumns,
     pub(super) keys: Vec<Option<BranchKey>>,
-    pub(super) acks: Vec<AckSet>,
+    pub(super) acks: RowAcks,
 }
 
 impl RelayRecordBatch {
@@ -155,7 +155,7 @@ impl RelayRecordBatch {
     /// that a drop destroyed before they took this batch.
     pub(super) fn release_shares_as_done(&self, shares: usize) {
         for _ in 0..shares {
-            for acks in &self.acks {
+            for acks in self.acks.iter() {
                 acks.ack_success();
             }
         }
@@ -180,7 +180,7 @@ impl RelayRecordBatch {
             keys: self.keys[offset..end].to_vec(),
             batch: Arc::new(batch),
             metadata: self.metadata.slice(offset, length),
-            acks: self.acks[offset..end].to_vec(),
+            acks: self.acks.slice(offset..end),
             relay_hold: None,
             claimed: self.claimed,
         })
@@ -245,13 +245,9 @@ impl RelayRecordBatch {
                 .clone();
             let acks = self
                 .acks
-                .get_mut(*row)
+                .take_row(*row)
                 .verified("the row was addressed above, and every sidecar holds one entry per row");
-            messages.push(RelayMessage {
-                key,
-                record,
-                acks: std::mem::take(acks),
-            });
+            messages.push(RelayMessage { key, record, acks });
         }
         Ok(messages)
     }
@@ -304,7 +300,7 @@ impl RelayRecordBatch {
             keys,
             batch,
             metadata,
-            acks,
+            acks: acks.into(),
             relay_hold: None,
             claimed: false,
         })
@@ -315,8 +311,9 @@ impl RelayRecordBatch {
         key: Option<BranchKey>,
         batch: RuntimeRecordBatch,
         metadata: RecordMetadataColumns,
-        acks: Vec<AckSet>,
+        acks: impl Into<RowAcks>,
     ) -> error_stack::Result<Self, RelayRecordBatchError> {
+        let acks = acks.into();
         let row_count = batch.batch().num_rows();
         if row_count != acks.len() {
             return Err(Report::new(RelayRecordBatchError::SidecarRowCount {
@@ -357,8 +354,9 @@ impl RelayRecordBatch {
         key: Option<BranchKey>,
         batch: RuntimeRecordBatch,
         metadata: RecordMetadataColumns,
-        acks: Vec<AckSet>,
+        acks: impl Into<RowAcks>,
     ) -> error_stack::Result<Self, RelayRecordBatchError> {
+        let acks = acks.into();
         let row_count = batch.batch().num_rows();
         if metadata.len() != row_count {
             return Err(Report::new(RelayRecordBatchError::SidecarRowCount {
@@ -386,7 +384,7 @@ impl RelayRecordBatch {
         })
     }
 
-    pub(super) fn take(self, rows: &[usize]) -> Result<Self, RelayRecordBatchFailure<Vec<AckSet>>> {
+    pub(super) fn take(self, rows: &[usize]) -> Result<Self, RelayRecordBatchFailure<RowAcks>> {
         let row_count = self.batch.batch().num_rows();
         if self.metadata.len() != row_count
             || self.keys.len() != row_count
@@ -466,7 +464,7 @@ impl RelayRecordBatch {
             keys: select(keys, rows),
             batch: Arc::new(batch),
             metadata,
-            acks: select(acks, rows),
+            acks: acks.map_rows(|acks| select(acks, rows)),
             relay_hold: None,
             claimed: false,
         })
@@ -557,7 +555,7 @@ impl RelayRecordBatch {
             keys: reorder_owned_values(keys, row_order),
             batch: Arc::new(reordered_batch),
             metadata,
-            acks: reorder_owned_values(acks, row_order),
+            acks: acks.map_rows(|acks| reorder_owned_values(acks, row_order)),
             relay_hold: None,
             claimed: false,
         })
@@ -619,7 +617,7 @@ impl RelayRecordBatch {
         };
         let Self { keys, acks, .. } = self;
         let mut messages = Vec::with_capacity(row_count);
-        for ((record, acks), key) in rows.into_iter().zip(acks).zip(keys) {
+        for ((record, acks), key) in rows.into_iter().zip(acks.into_rows()).zip(keys) {
             messages.push(RelayMessage { key, record, acks });
         }
         Ok(messages)
@@ -674,12 +672,11 @@ impl RelayRecordBatch {
         };
 
         let metadata = RecordMetadataColumns::concat(batches.iter().map(|batch| &batch.metadata));
-        let total_acks = batches.iter().map(|batch| batch.acks.len()).sum::<usize>();
         let total_keys = batches.iter().map(|batch| batch.keys.len()).sum::<usize>();
-        let mut acks = Vec::with_capacity(total_acks);
+        let mut acks = Vec::with_capacity(batches.len());
         let mut keys = Vec::with_capacity(total_keys);
         for batch in batches {
-            acks.extend(batch.acks);
+            acks.push(batch.acks);
             keys.extend(batch.keys);
         }
 
@@ -688,7 +685,7 @@ impl RelayRecordBatch {
             keys,
             batch: Arc::new(concatenated),
             metadata,
-            acks,
+            acks: RowAcks::concat(acks),
             relay_hold: None,
             claimed: false,
         })
@@ -700,9 +697,38 @@ impl RelayRecordBatch {
             keys: self.keys.clone(),
             batch: self.batch.clone(),
             metadata: self.metadata.clone(),
-            acks: vec![AckSet::empty(); self.acks.len()],
+            acks: self.acks.detached(),
             relay_hold: None,
             claimed: self.claimed,
+        }
+    }
+
+    /// A copy for sessions, which answer nothing and keep no branch alive.
+    pub(super) fn for_sessions(&self) -> Self {
+        Self {
+            key: self.key.clone(),
+            keys: self.keys.clone(),
+            batch: self.batch.clone(),
+            metadata: self.metadata.clone(),
+            acks: self.acks.for_readers(),
+            relay_hold: None,
+            claimed: self.claimed,
+        }
+    }
+
+    /// Leaves the batch to the sessions that still read it, once every runtime consumer has it and
+    /// its source has been answered. From here on the batch does not keep its branch alive.
+    pub(super) fn leave_to_sessions(&mut self) {
+        self.acks = self.acks.for_readers();
+    }
+
+    /// Completes once the branch of these rows is draining or removed, and never for rows of no
+    /// branch. A session holds nobody back for such rows any more: what a draining branch still has
+    /// in motion could otherwise wait behind them for as long as the session does not read.
+    pub(crate) async fn branch_drains(&self) {
+        match self.acks.branch() {
+            Some(branch) => branch.drains().await,
+            None => std::future::pending().await,
         }
     }
 
@@ -712,7 +738,7 @@ impl RelayRecordBatch {
             keys: self.keys.clone(),
             batch: self.batch.clone(),
             metadata: self.metadata.clone(),
-            acks: self.acks.iter().map(AckSet::attached).collect::<Vec<_>>(),
+            acks: self.acks.attached(),
             relay_hold: None,
             claimed: self.claimed,
         }
@@ -724,11 +750,7 @@ impl RelayRecordBatch {
             keys: self.keys.clone(),
             batch: self.batch.clone(),
             metadata: self.metadata.clone(),
-            acks: self
-                .acks
-                .iter()
-                .map(|acks| acks.attached_for_receivers(receivers))
-                .collect::<Vec<_>>(),
+            acks: self.acks.attached_for_receivers(receivers),
             relay_hold: self.relay_hold.clone(),
             claimed: self.claimed,
         }
@@ -814,13 +836,13 @@ impl RelayRecordBatch {
     }
 
     pub(super) fn ack_success(&self) {
-        for ack in &self.acks {
+        for ack in self.acks.iter() {
             ack.ack_success();
         }
     }
 
     pub(super) fn merged_acks(&self) -> AckSet {
-        AckSet::merged(self.acks.iter().cloned())
+        self.acks.merged()
     }
 
     /// Whether a row of this batch carries an acknowledgement that a consumer must complete.
@@ -847,12 +869,12 @@ impl RelayRecordBatch {
 
 impl AcknowledgementKeepalive for RelayRecordBatch {
     fn needs_keepalive(&self) -> bool {
-        self.acks.as_slice().needs_keepalive()
+        self.acks.needs_keepalive()
     }
 
     /// Reports every row's acknowledgement alive to its source.
     fn keep_alive(&self) {
-        for acks in &self.acks {
+        for acks in self.acks.iter() {
             acks.ack_alive();
         }
     }
@@ -919,7 +941,7 @@ pub(super) fn build_stream_record_batch_preserving_acks(
         keys,
         batch,
         metadata: RecordMetadataColumns::from_rows(metadata),
-        acks,
+        acks: acks.into(),
         relay_hold: None,
         claimed: false,
     })

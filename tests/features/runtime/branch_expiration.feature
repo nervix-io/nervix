@@ -161,7 +161,9 @@ Feature: Parametrized branch expiration
       | 1            | 0             |
       | 3            | 1             |
 
-  Scenario Outline: Correlator branch expiration drops pending correlation state
+  # A record a correlator holds waits for its match, so its branch lives until the match arrives or
+  # MAX TIME ends the wait. User 42's match arrives after three TTLs, and user 7's never does.
+  Scenario Outline: A correlator's unmatched records keep their branches until they match or time out on <cluster_size> nodes
     Given branch expiration scan interval is configured as "100ms"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -185,7 +187,7 @@ Feature: Parametrized branch expiration
 
       CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
 
-      CREATE IF NOT EXISTS PARAMETRIZER by_correlated_users SCHEMA user_id_branch TTL 5s MAX BRANCHES 1024 EVICT LRU;
+      CREATE IF NOT EXISTS PARAMETRIZER by_correlated_users SCHEMA user_id_branch TTL 3s MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY left_events SCHEMA notification PARAMETRIZED BY by_correlated_users;
 
@@ -226,7 +228,7 @@ Feature: Parametrized branch expiration
         RIGHT FROM right_events
         CORRELATE WHERE left.user_id = right.user_id
         MATCH EARLIEST
-        MAX TIME 10m
+        MAX TIME 20s
         ON CORRELATION TIMEOUT DROP, DROP
         PARAMETRIZED BY by_correlated_users
         TO correlated_events
@@ -241,35 +243,46 @@ Feature: Parametrized branch expiration
       """
       {"user_id":42}
       """
-    Then within "5s" node "node-1" eventually reports describe relay as "exists"
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/left"
       """
-      DESCRIBE RELAY left_events WHERE (user_id = 42);
+      {"user_id":7}
       """
-    And cluster observability metric "nervix_branches" with labels eventually totals 1
+    Then cluster observability metric "nervix_branches" with labels eventually totals 2
       """
       domain="{{domain}}"
       parametrizer="by_correlated_users"
       """
-    And within "30s" node "node-1" eventually reports describe relay as "not exists"
+    And cluster observability metric "nervix_branches" with labels totals 2 throughout "9s"
       """
-      DESCRIBE RELAY left_events WHERE (user_id = 42);
+      domain="{{domain}}"
+      parametrizer="by_correlated_users"
       """
+    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/right"
+      """
+      {"user_id":42}
+      """
+    Then the relay subscription receives a payload
+      """
+      "user_id":42
+      """
+    # Both waits are over: one matched, the other reached MAX TIME.
     And cluster observability metric "nervix_branches" with labels eventually totals 0
       """
       domain="{{domain}}"
       parametrizer="by_correlated_users"
       """
-    Then the relay subscription does not receive a payload within "500ms"
+    And cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 2
+      """
+      domain="{{domain}}"
+      parametrizer="by_correlated_users"
+      reason="ttl"
+      """
+    # The next records of an expired key start a new branch, which correlates them.
     When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/right"
-      """
-      {"user_id":42}
-      """
-    Then the relay subscription does not receive a payload within "1s"
-    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/left"
       """
       {"user_id":7}
       """
-    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/right"
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/left"
       """
       {"user_id":7}
       """
