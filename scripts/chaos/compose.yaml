@@ -424,6 +424,53 @@ services:
     networks:
       - chaos
 
+  # The hostname-handover clients post every record once, never again, to the node, hostname and path
+  # the record names: one client asks the node the scenario holds back, the other the nodes that stay
+  # connected. The workers of a client take turns over its records as the records take turns over the
+  # routes, so each worker keeps to one route. A client's ledger of posts goes to its log, which keeps
+  # every line of a run's posts.
+  hostname-handover-held-load: &hostname-handover-load
+    image: ${CHAOS_PYTHON_IMAGE:?CHAOS_PYTHON_IMAGE is required}
+    profiles:
+      - hostname-handover
+    entrypoint:
+      - python3
+      - -I
+      - /opt/chaos/endpoint-client.py
+      - routes
+      - --interval-ms
+      - "100"
+      - --attempt-timeout-seconds
+      - "60"
+      - --control
+      - /opt/chaos/endpoints/control
+    command:
+      - --workers
+      - "24"
+      - --input
+      - /opt/chaos/endpoints/handover-held-input.ndjson
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: load
+    volumes:
+      - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/endpoint-client.py:/opt/chaos/endpoint-client.py:ro
+      - ${CHAOS_ENDPOINT_DIR:?CHAOS_ENDPOINT_DIR is required}:/opt/chaos/endpoints:ro
+    logging:
+      driver: local
+      options:
+        max-file: "2"
+        max-size: 64m
+    networks:
+      - chaos
+
+  hostname-handover-connected-load:
+    <<: *hostname-handover-load
+    command:
+      - --workers
+      - "16"
+      - --input
+      - /opt/chaos/endpoints/handover-connected-input.ndjson
+
   # The WebSocket client keeps one connection to CHAOS_ENDPOINT_WEBSOCKET_TARGET open across the
   # replacement of its source, then opens a new one.
   endpoint-websocket:

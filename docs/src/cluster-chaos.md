@@ -92,7 +92,7 @@ Bolero obligation, and none of those discharges a suite.
 | `outward-tls.sh`, `tls-probe.py`, `tls-probe-openssl.cnf` | The three-node leader crash's outward TLS observations, the restricted TLS probe that runs inside the pinned Python image, and the probe's OpenSSL configuration |
 | `continuous-load.sh`, `observe-nodes.sh`, `observe-clock.sh` | The paced producer, the listener observer and the domain-clock observer, each running inside a container |
 | `connector-metrics.sh`, `connector_metrics.py` | The held input boundary and maintained-parser evidence checks for fresh connector counters and progress after an owner crash |
-| `endpoint-client.py` | The [endpoints](#endpoints) scenario's HTTP and WebSocket client and the [paused-endpoint](#paused-endpoint) scenario's posts, which run inside the pinned Python image and write their ledgers to their logs |
+| `endpoint-client.py` | The [endpoints](#endpoints) scenario's HTTP and WebSocket client and the posts of the [paused-endpoint](#paused-endpoint) and [hostname-handover](#hostname-handover) scenarios, which run inside the pinned Python image and write their ledgers to their logs |
 | `binding_client.py`, `binding_evidence.py`, `binding-scenario.sh`, `binding-image.sh`, `install_binding.py` | The binding endpoint scenario's Python-package producer/consumer, its exact effect and settlement verdict, fault coordination, source/wheel identity checks and offline image preparation |
 | `docker-event-recording.sh` | The run's live Docker event recording and its marker windows |
 | `output-boundary.sh`, `consumer-group.sh`, `startup-status.sh`, `image-package-check.sh`, `image-identity.sh`, `tool-images.sh`, `select-subnet.sh`, `require-jq.sh` | Kafka end-offset observations and the output boundary, the ingestor consumer group's members and the nodes that run them, startup status publication, the image-package check, image identity rules, the tool image pins, network selection and the jq requirement |
@@ -238,6 +238,7 @@ reference to one repository digest before shards start. A run builds and install
 | `fixtures/returning-branch.plexus`, `fixtures/generate-returning-branch.jq` | The [returning-branch](#returning-branch) domain's graph and its records: a window under a parametrizer that holds two branches, and the readings and the touch of three keys, each record naming its step, its key's lifetime and its sequence |
 | `fixtures/relocated-chain.plexus`, `fixtures/generate-relocated-chain.jq` | The [relocated-chain](#relocated-chain) domain's graph and its burst readings: a collecting junction that feeds a window from an acknowledged and an unacknowledged source, a second window with an unacknowledged source of its own, and six interleaved branches per source |
 | `fixtures/observed-handoff.plexus`, `fixtures/generate-observed-handoff.jq` | The [observed-handoff](#observed-handoff) domain's graph and its burst records: a Kafka reader with one instance for each of its topic's 32 partitions, and one record for every partition in each burst |
+| `fixtures/hostname-handover.plexus`, `fixtures/generate-hostname-handover.jq` | The graph each [hostname-handover](#hostname-handover) domain installs with its own hostnames, path, node and output topic, and the records of one client, which take turns over its routes and each name the node, the hostname and the path they are posted to |
 | `fixtures/wasm/processors/branch-counter.wat` | The stateful scenario's prebuilt WASM guest, in WebAssembly text |
 | `fixtures/restore-state.plexus` | The restore scenarios' padded guest: a Kafka ingestor with domain-owned offsets and a detached, parametrized WASM processor |
 | `fixtures/wasm/padded-state-wat.sh` | Writes the padded guest in WebAssembly text for a save size: each branch saves exactly that many pseudo-random bytes, restores only a save of that size, and emits nothing |
@@ -303,10 +304,10 @@ A run needs a Linux Docker host with the following.
   `parameter-live` mounts it into Pumba's container, after checking Pumba's version and its access
   with a dry run.
 - **Network fault support.** The partition, degraded-link, former-owner, backup-fault,
-  restore-fault, graceful-stop and observed-handoff scenarios, the `owner-partition` and
-  `voter-partition` faults and mixed instability need a kernel that offers the `prio`, `sfq` and
-  `netem` queueing disciplines and `iptables` inside container network namespaces. Each run proves
-  this on the worker before it starts; see [Network Preflight](#network-preflight).
+  restore-fault, graceful-stop, observed-handoff and hostname-handover scenarios, the
+  `owner-partition` and `voter-partition` faults and mixed instability need a kernel that offers the
+  `prio`, `sfq` and `netem` queueing disciplines and `iptables` inside container network namespaces.
+  Each run proves this on the worker before it starts; see [Network Preflight](#network-preflight).
   - GitHub-hosted `ubuntu-24.04` workers qualify once the job has loaded `sch_prio`, `sch_sfq` and
     `sch_netem`. The repository's CI shards run on them, and their job loads those modules before it
     pulls the image and stops the shard there when the kernel cannot provide one.
@@ -467,7 +468,7 @@ take.
 | `--max-backlog N`, `--min-throughput-pct N` | `degraded-links` | 1 to 1,000, default 200; 1 to 100, default 50 |
 | `--max-recovery-backlog N`, `--max-memory-bytes N`, `--max-pending N` | `degraded-links`, `mixed-instability` | 0 to `--max-backlog`, default 20; at least 1 MiB, default 1 GiB; at least 1, default 128 |
 | `--seed N`, `--duration D`, `--policy POLICY`, `--coverage LIST`, `--plan FILE` | `mixed-instability` | See [Mixed Instability](#mixed-instability) |
-| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `inferencer-errors`, `window-result`, `window-terminal`, `returning-branch`, `relocated-chain`, `observed-handoff` and `paused-endpoint` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
+| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `inferencer-errors`, `window-result`, `window-terminal`, `returning-branch`, `relocated-chain`, `observed-handoff`, `paused-endpoint` and `hostname-handover` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
 
 The focused checks run parts of the runner on their own:
 
@@ -504,6 +505,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-returning-branch` | The option rules of [returning-branch](#returning-branch), its record generator, the results it expects from accepted records, three readings at a time per lifetime of each branch with the touch and the windows of an ended lifetime left out, and its verdict on an exact ledger, a lost returning reading, a result produced twice and a result whose total differs from its readings |
 | `just test-chaos-relocated-chain` | The option rules of [relocated-chain](#relocated-chain), its burst generator, the results it expects from accepted readings, three at a time per branch with an incomplete window left out, and its verdict on exact ledgers, readings either window passed over, a last result that is missing, a result produced twice, a window without results, negative outcomes and a refused move |
 | `just test-chaos-observed-handoff` | The option rules of [observed-handoff](#observed-handoff), its record generator, the transaction it makes, the changes that count as exercised, and its verdict on an exact ledger, a stalled reader whose change was reported as failed, a record delivered twice, a committed change reported as failed although its records arrived, and a change refused before its commit |
+| `just test-chaos-hostname-handover` | The option rules of [hostname-handover](#hostname-handover), the graphs, plan, routes and records it derives, its client's routes mode against a stub endpoint, the revisions it reads from node logs, the runs that count as exercised, and its verdict on one clean switch, posts under way at the switch, a path of either owner outside its time, a gap, a release a connected node did not install, a record another domain took, a record lost, repeated or delivered although it was refused, an unanswered post and a refused statement |
 | `just verify-chaos-clock ARGS` | The clock verifier over retained observer transcripts |
 | `just coverage-chaos-*` | The same controls under kcov, keeping their shell coverage under `target/chaos-*-coverage/` |
 | `just coverage-chaos-baseline IMAGE [NODES] [TIMEOUT] [RUN_ID]` | The complete baseline controller under kcov against a prebuilt image; use a fresh run ID for each collection |
@@ -1015,6 +1017,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `relocated-chain` | 3 | Four rounds of `RELOCATE` while readings cross a slow link on their way to a window: a collecting junction together with the window it feeds, from two nodes, and a window alone | 1 s, and burst loads of one acknowledged and two unacknowledged sources | 180, 1,800 s |
 | `observed-handoff` | 3 | None; 25 ms on every link between two nodes while one transaction moves a Kafka reader's 32 instances and makes the leader observe their topic again, three times | 1 s, and a burst of one record per partition before and after every change | 180, 1,200 s |
 | `paused-endpoint` | 1 or 3 | None; thirty statements, one at a time, that each pause the domain of an HTTP endpoint and rebuild it | 1 s, and HTTP posts at about 200 a second, each sent once | 180, 1,200 s |
+| `hostname-handover` | 3 | A follower isolated from the other nodes while two hostnames pass from one domain to another, one release and one claim each, and healed once both claims are answered | 1 s, and HTTP posts at up to 240 a second to the isolated node and 160 a second to the other two, each sent once | 1,000, 1,800 s |
 
 A fixture runs out when the load has produced its last record, so its size bounds how long faults
 can be observed:
@@ -4100,6 +4103,108 @@ option rules, the record generator, the statement, the client's posts mode again
 the answers by status, when a run exercised the pause, the count of restarts and the verdict, without
 Docker.
 
+### Hostname Handover
+
+```bash
+just chaos run hostname-handover --image nervix:al2023
+just chaos run hostname-handover --image <image of the base revision> \
+    --expect-failure mixed-routes,hostname-gap,released-routes-kept
+```
+
+This is the chaos reproduction of [Raft Admission 02: Publish a hostname's complete set of routes
+together when domains change](https://app.clickup.com/t/1k5v1m78qnw). Two hostnames pass from one
+domain to another while a node is cut off from the cluster, so that node learns of each release and
+its claim at once. Until it switches it must serve every path of the former owner, from then on every
+path of the next one, and never a mix or nothing in between. A node that installs the release on its
+own must show the hostname gone.
+
+**The graphs.** Four domains each install `fixtures/hostname-handover.plexus` with their own
+hostnames, path, node and output topic:
+
+| Hostname | Given up by | Taken over by |
+| --- | --- | --- |
+| `chaos-shop.example` | `chaos_handover_orders` | `chaos_handover_billing`, whose name sorts first |
+| `chaos-depot.example` | `chaos_handover_catalog` | `chaos_handover_parcels`, whose name sorts last |
+
+Each hostname has an alias. The former owner serves `/shared` and `/given`, the next owner `/shared`
+and `/claimed`, each path through an `HTTP ENDPOINT` ingestor in `MODE ACK` with `ON QUIESCE REJECT`,
+so an answer of 200 says the record reached the domain's Kafka topic. A domain-wide node rule keeps
+the relay and the emitter of each former owner on the follower that will be cut off, and those of
+each next owner on the leader, so the isolation moves no work.
+
+**The clients.** `endpoint-client.py routes` runs in the pinned Python image, once for the node that
+will be cut off and once for the two others. A record names the node, the hostname and the path it is
+posted to, and is posted once and never again, whatever its answer. Every post is one line of the
+client's ledger, with its route, its status and its times. 24 workers ask the held node on eight
+routes, so each route is asked by three of them, and 16 workers ask the other nodes, one to a route.
+A worker posts at most one record every 100 ms.
+
+**The sequence.**
+
+1. The four graphs are installed, and `START` follows in the two domains that hold the hostnames. The
+   first client starts, and within 90 seconds every route of the held node must have answered ten
+   times as the former owner's set does: 200 on its own paths, and 404 on `/claimed`.
+2. Peer-side rules isolate the held node. It keeps its clients and the broker, and every packet
+   between it and the other nodes is dropped. Its posts go on.
+3. Once the leader records the node as lost, each former owner drops its ingestors, endpoints and
+   VHOST in one transaction. The second client starts, and three seconds later `START` runs in each
+   next owner. The connected nodes therefore install the release and the claim one after the other.
+   The second client asks nothing earlier, because a request a connected node took for a former owner
+   would wait for the relay on the isolated node.
+4. Three seconds after the connected nodes serve both next owners, the isolation heals, and the held
+   node catches up. Five seconds after it serves both next owners, the clients stop.
+5. The cluster settles, the output topics must stand still for three observations five seconds
+   apart, and every node's log since the scenario began is kept.
+
+A run judges nothing unless it exercised the switch:
+
+- The held node had applied neither release while it was isolated, and its log shows that its first
+  installation after the isolation held both claims. A node that catches up in two steps really
+  installs the release on its own.
+- Every route was asked within two seconds of the switch on either side of it, and the answers leave
+  a window of at most 500 ms for the switch, or a post was refused inside it. A wider window could
+  hide a gap no post met.
+- Every route of the connected nodes was asked between the release and the claim.
+
+A run that misses one of these fails as an injection failure.
+
+**The verdict.** `verify-hostname-handover.jq` looks for one instant for each hostname that explains
+every answer the held node gave: the former owner's set before it, the next owner's after it. A post
+under way at that instant may meet either owner, or be refused with 503 because it reached the former
+owner as its intake ended; the verdict records how many were. The strict verdict judges the four
+output topics over the records answered 200:
+
+| Symptom | When |
+| --- | --- |
+| `mixed-routes` | The held node answered from a path of the former owner after the switch, or of the next owner before it |
+| `hostname-gap` | A post to a path that one of the owners serves was refused, although no switch was under way |
+| `released-routes-kept` | A connected node answered anything but 404 on a path of a hostname that no domain held, or on `/given` after the claim |
+| `hostname-not-taken-over` | The held node never answered from the next owner |
+| `cross-delivery` | A record arrived in the topic of a domain that does not serve its path |
+| `unanswered-posts`, `unexpected-answers` | A post ended without an answer, or with a status other than 200, 404 and 503 |
+| `statement-refused` | A release or a claim failed |
+| `missing-records`, `duplicate-records`, `changed-records`, `unexpected-records` | A record answered 200 did not arrive exactly once with its content, or a refused record arrived |
+
+A post that ended without an answer may or may not have been taken, so the strict verdict leaves its
+record out; its own symptom judges it.
+
+**On the base revision.** The held node installs one domain after the other. The former owners'
+ingestors end as their domains are installed, and the next owners' start only once every node has
+prepared the revision, so both hostnames refuse every post for about a second. Dropping an endpoint
+rebuilds nothing, so its route is never taken off: `/given` answers 503 instead of 404 for as long as
+the run asks it, on every node, which is `mixed-routes` on the held node and `released-routes-kept` on
+the connected ones.
+
+**Evidence.** `hostname-handover/` keeps the plan and the routes of both clients, both ledgers of
+posts, every statement's answer and `statements.ndjson`, the statuses before the releases and after
+the claims, `catch-up.json` with the revisions the held node installed, the settle observations, the
+node logs, the accepted and delivered ledgers, `delivery.json` and `verdict.json`. For every hostname
+the verdict records the window its answers leave for the switch, the instant it judged with, the posts
+refused around it and how close to it each route was asked.
+`results/hostname-handover-progress.json` summarizes them. `just test-chaos-hostname-handover` checks
+the option rules, the graphs, the records, the client's routes mode against a stub endpoint, when a
+run counts and the verdict, without Docker.
+
 ### Burst Loads
 
 `burst-load.sh` produces a backlog: every line of a fixture as one Kafka message, with one kcat
@@ -4298,7 +4403,8 @@ Two kinds of violation are handled differently:
   to one file per family of scenarios:
   - partitions: `results/partition-findings.ndjson`
   - the recovery, backup-fault, fresh-cluster restore, stateful, domain-time, mixed, graceful-stop,
-    observed-handoff and node-settings scenarios: `results/recovery-findings.ndjson`
+    observed-handoff, hostname-handover and node-settings scenarios:
+    `results/recovery-findings.ndjson`
   - degraded links: `degraded/findings.ndjson`
 - **Stopping failures.** A failure that makes the later steps meaningless stops the run at once,
   after it records every node's own status. Examples are an ineffective or unremovable fault, no
@@ -4396,7 +4502,7 @@ Each run writes bounded evidence under `ARTIFACTS/RUN_ID/`, by default `target/c
 | `traffic/` | Accepted input, observed output, every Kafka end-offset read, the output-boundary polls, consumer groups, load timestamps and producer results |
 | `results/` | The verdicts: the scenario's result and progress, the ledger, the output boundary, load pacing, container images, a diagnostic run's evidence verdict, `finding.json`, and the symptoms of a scenario whose verdict names them, `symptoms.json`. Also the verifier self-check's output, `verifier-self-test.txt`, and in a run of a suite the record it adopted, `verifier-self-check.json` |
 | `diagnostics/` | The live event recording and its bounds, container inspection, Compose logs (a fresh-cluster restore adds `fresh-compose-ps.json` and `fresh-compose.log` for its second project), the image-package and startup-status records, preflight and healing records, cleanup output. Also `verifier-self-test/`, the evidence of a [verifier self-check](#the-verifier-self-check) that did not pass or left something behind |
-| `backup/`, `backup-cycles/`, `backup-fault/`, `restore-fresh/`, `restore-fault/`, `restore-volume/`, `restarts/`, `crash/`, `pauses/`, `partitions/`, `degraded/`, `stale/`, `former-owner/`, `restart/`, `capability-roll/`, `parameter-return/`, `parameter-live/`, `prerequisite-refusal/`, `credential-renewal/`, `stateful/`, `domain-time/`, `graceful-stop/`, `observed-handoff/`, `mixed/` | Each scenario's own evidence, in catalog order: `restarts/` belongs to rolling restarts and `restart/` to cluster restarts |
+| `backup/`, `backup-cycles/`, `backup-fault/`, `restore-fresh/`, `restore-fault/`, `restore-volume/`, `restarts/`, `crash/`, `pauses/`, `partitions/`, `degraded/`, `stale/`, `former-owner/`, `restart/`, `capability-roll/`, `parameter-return/`, `parameter-live/`, `prerequisite-refusal/`, `credential-renewal/`, `stateful/`, `domain-time/`, `graceful-stop/`, `observed-handoff/`, `hostname-handover/`, `mixed/` | Each scenario's own evidence, in catalog order: `restarts/` belongs to rolling restarts and `restart/` to cluster restarts |
 | `node-launch/` | A node-settings run's launch settings: each node's `settings.env` and every change to them in `changes.ndjson` |
 | `deadlock/` | A diagnostic run's per-node evidence files, their inspections and qualifications, in `node-N/` for the run's nodes and `fresh-N/` for a fresh-cluster restore's |
 | `tls/` | The run's certificates. The private keys are removed when the run ends |
@@ -4617,7 +4723,7 @@ shards:
 
 | Shard | Entries, with budgets in minutes |
 | ---: | --- |
-| 1 | `mixed-seed-42` (seed 42, `preserve-quorum`, 30 minutes) 60; `baseline-1` 3; `baseline-3` 4; `cluster-restart-1` 6; `cluster-restart-3` 7 |
+| 1 | `mixed-seed-42` (seed 42, `preserve-quorum`, 30 minutes) 60; `baseline-1` 3; `baseline-3` 4; `cluster-restart-1` 6; `cluster-restart-3` 7; `hostname-handover` 12 |
 | 2 | `mixed-seed-45` (seed 45, `temporary-quorum-loss`) 60; `relocated-chain` 15; `leader-crash-1` 6; `leader-crash-3` 7; `follower-crash` 5; `observed-handoff` 12 |
 | 3 | `mixed-seed-136` (seed 136, `temporary-quorum-loss`) 60; `ingestor-owner-crash` 6; `ingestor-instances-owner-crash` 7; `emitter-owner-crash` 5; `stale-follower` 4; `former-owner-restart` 10 |
 | 4 | `mixed-rotating-preserve` 60; `rolling-restart-1` 5; `rolling-restart-3` 7; `backup-1` 4; `backup-3` 4; `paused-endpoint-1` 12 |
@@ -4673,6 +4779,12 @@ A few soak entries need explanation:
   They join soak shards 4 and 7, the lightest, with 12 minutes each. On a developer worker, runs
   against the image of the base revision took under six minutes, the verifier self-check included.
   The first runs on the CI worker against the image of the fix measure them again.
+- **`hostname-handover`.** The chaos reproduction of [Publish a hostname's complete set of routes
+  together when domains change](https://app.clickup.com/t/1k5v1m78qnw), so a node that shows two
+  owners of a hostname, or neither, while it catches up cannot return unnoticed. It joins the
+  lightest shard with 12 minutes. On a developer worker, runs against the image of the base revision
+  took under four minutes without the verifier self-check, which a suite runs once for every entry.
+  The first runs on the CI worker against the image of the fix measure it again.
 - **The repartition entries.** The [repartition](#repartition) runs join smoke shard 4 and soak
   shards 12, 13 and 15 to 18 with about two and a half times their duration.
   `repartition-holder-crash` first took 7 minutes 58 seconds on the CI worker, so it has 20

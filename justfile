@@ -6121,6 +6121,11 @@ test-chaos-observed-handoff:
 test-chaos-paused-endpoint:
     exec bash scripts/chaos/tests/paused-endpoint-self-test.sh
 
+# Run the hostname-handover option checks, its record generator, its client's routes mode and its
+# verdict without the other external harness checks.
+test-chaos-hostname-handover:
+    exec bash scripts/chaos/tests/hostname-handover-self-test.sh
+
 # Retain shell coverage of the lifetimes verifier controls.
 coverage-chaos-lifetimes-verifiers:
     #!/usr/bin/env bash
