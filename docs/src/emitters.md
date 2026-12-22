@@ -1863,7 +1863,9 @@ destination change, applied with `ENTITY_PAUSE`.
 
 ## TLS Client Configuration
 
-Emitter TLS is configured on the referenced `CLIENT` exactly the same way as ingestor TLS.
+Emitter TLS is configured on the referenced `CLIENT` exactly the same way as [ingestor
+TLS](./ingestors.md#tls-client-configuration). `DESCRIBE EMITTER` names a damaged TLS file, and what
+is wrong with it, in the same words.
 
 Common pattern:
 

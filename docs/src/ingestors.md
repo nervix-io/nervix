@@ -1121,6 +1121,13 @@ Transport-specific schemes and keys:
 - `SYSLOG`: select `'protocol' = 'tls'`. An ingestor requires `tls_cert_file` and
   `tls_key_file`; optional `tls_client_ca_file` enables required client-certificate verification.
 
+A damaged TLS file keeps the ingestor from starting or from connecting. The answer of the statement
+that starts it, or `DESCRIBE INGESTOR`, then names the file and what is wrong with it, such as
+`TLS private key '/etc/nervix/client-key.pem' has a PEM section without an end` for a key that lost
+its line breaks. Kafka's driver names its property instead, such as `ssl.key.location`. No answer,
+status or log line shows what such a file holds. [TLS Files](./errors-and-diagnostics.md#tls-files)
+lists the kinds of damage.
+
 `HTTP REQUEST` and `PROMETHEUS QUERY` ingestors resolve endpoint names through the node's
 configured DNS resolver.
 A client `timeout_ms` covers name resolution, connection establishment, TLS, and the response.
@@ -2767,8 +2774,9 @@ An `amqps` connection trusts the platform roots and the PEM certificates in `tls
 verifies the broker certificate against the host `addr` names, whichever of its addresses was
 dialled. A client names `tls_cert_file` and `tls_key_file` together or not at all. With them, the
 connection presents that PEM certificate chain and its unencrypted PEM private key, PKCS #8,
-PKCS #1 or SEC1, to a broker that asks for a client certificate. A file that cannot be read, or that
-holds no PEM certificate or no private key, fails the connection as a configuration error. A broker
+PKCS #1 or SEC1, to a broker that asks for a client certificate. A file that cannot be read, that is
+damaged, or that holds no PEM certificate or no private key, fails the connection as a configuration
+error that [names the file](#tls-client-configuration). A broker
 that requires a client certificate and receives none, or one it does not accept, ends the TLS
 session with an alert: `DESCRIBE INGESTOR` shows that the broker refused the TLS session, naming the
 alert, as the transient error, and the instance tries again on its

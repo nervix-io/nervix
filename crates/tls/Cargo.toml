@@ -21,6 +21,7 @@ nervix-crypto = { workspace = true }
 nervix-crypto-policy = { workspace = true }
 nervix-primitives = { workspace = true, features = ["native"] }
 rustls = { workspace = true }
+thiserror = { workspace = true }
 
 [dev-dependencies]
 nervix-model-harness = { workspace = true }

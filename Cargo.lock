@@ -7479,11 +7479,14 @@ dependencies = [
  "nervix-arbitrary",
  "nervix-connector",
  "nervix-connector-fake",
+ "nervix-execution",
  "nervix-models",
  "nervix-primitives",
  "nervix-recovery",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "url",
 ]
@@ -7513,6 +7516,7 @@ dependencies = [
  "nkeys 0.4.5 (registry+https://github.com/rust-lang/crates.io-index)",
  "nkeys 0.4.5 (git+https://github.com/nervix-io/nkeys.git?rev=248dc49a1a8d4ebc47504358cc011f5c26583dfe)",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "zeroize",
@@ -7566,12 +7570,17 @@ dependencies = [
  "meticulous",
  "nervix-connector",
  "nervix-connector-fake",
+ "nervix-execution",
  "nervix-models",
  "nervix-primitives",
  "nervix-test-environment",
+ "rustls-pki-types",
  "sqlx",
+ "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
+ "tracing-subscriber",
  "url",
 ]
 
@@ -7736,7 +7745,6 @@ dependencies = [
  "nervix-test-environment",
  "rcgen 0.13.2",
  "rustls",
- "rustls-pki-types",
  "shuttle",
  "tempfile",
  "thiserror 2.0.21",
@@ -8761,6 +8769,7 @@ dependencies = [
  "nervix-model-harness",
  "nervix-primitives",
  "rustls",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

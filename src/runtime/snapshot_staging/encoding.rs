@@ -22,6 +22,7 @@ use nervix_execution::{Cancellation, Executor, Reservation};
 use nervix_primitives::sync::Arc;
 
 use super::{SnapshotStagingError, StagedArtifact, StagedSnapshotWriter};
+use crate::node_files::{NodeFile, NodeFileOperation as Op, NodeFileReader};
 
 impl StagedSnapshotWriter {
     /// The buffer a caller accounts for in the reservation it hands to the encoding job.
@@ -86,13 +87,17 @@ impl StagedSnapshotWriter {
         let chunk_bytes = usize::try_from(Self::encoding_buffer_bytes(&executor))
             .assured("the validated bulk chunk fits the node address width");
         let mut quota = self._reservation;
+        let files = self.files.clone();
         executor
             .run_blocking(charge, move |_charge, cancellation| {
                 cancellation
                     .check()
                     .change_context(SnapshotStagingError::Cancelled)?;
                 let (length, result) = {
-                    let mut buffered = BufWriter::with_capacity(chunk_bytes, file.as_file_mut());
+                    let mut buffered = BufWriter::with_capacity(
+                        chunk_bytes,
+                        files.writer(NodeFile::StagedArtifact, file.as_file_mut()),
+                    );
                     let mut writer = EncodingWriter {
                         file: &mut buffered,
                         hasher: &mut hasher,
@@ -111,8 +116,10 @@ impl StagedSnapshotWriter {
                 cancellation
                     .check()
                     .change_context(SnapshotStagingError::Cancelled)?;
-                file.as_file()
-                    .sync_all()
+                files
+                    .attempt(NodeFile::StagedArtifact, Op::Sync, || {
+                        file.as_file().sync_all()
+                    })
                     .map_err(Report::new)
                     .change_context(SnapshotStagingError::Encode)?;
                 let blocks = usize::try_from(length.div_ceil(super::STAGING_PERMIT_BYTES).max(1))
@@ -128,6 +135,7 @@ impl StagedSnapshotWriter {
                         length,
                         digest: *hasher.finalize().as_bytes(),
                         executor: artifact_executor,
+                        files,
                         _reservation: quota,
                     },
                     result,
@@ -189,17 +197,28 @@ impl StagedArtifact {
         }
     }
 
-    /// The artifact's file, opened to read from `position`.
-    fn open_at(&self, position: u64) -> Result<std::fs::File, Report<SnapshotStagingError>> {
+    /// The artifact's file, opened to read from `position` in the caller's blocking job. Every
+    /// read and seek of it is a node-owned file operation, so a fault of the staging disk reaches
+    /// the node's owner.
+    pub(crate) fn open_at(
+        &self,
+        position: u64,
+    ) -> Result<NodeFileReader<std::fs::File>, Report<SnapshotStagingError>> {
         use std::io::{Seek as _, SeekFrom};
 
-        let mut file = std::fs::File::open(self.path())
+        let file = self
+            .files
+            .attempt(NodeFile::StagedArtifact, Op::Open, || {
+                std::fs::File::open(self.file.path())
+            })
             .map_err(Report::new)
             .change_context(SnapshotStagingError::Read)?;
-        file.seek(SeekFrom::Start(position))
+        let mut reader = self.files.reader(NodeFile::StagedArtifact, file);
+        reader
+            .seek(SeekFrom::Start(position))
             .map_err(Report::new)
             .change_context(SnapshotStagingError::Read)?;
-        Ok(file)
+        Ok(reader)
     }
 
     /// Read at most one transfer chunk at an exact position. The reservation covers the read
