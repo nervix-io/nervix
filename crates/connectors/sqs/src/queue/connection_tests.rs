@@ -942,7 +942,7 @@ async fn a_ca_file_that_cannot_be_read_is_a_configuration_failure() {
         message_of(&report),
         Some(
             "invalid SQS client config key 'tls_ca_file': failed to read TLS CA certificate \
-             '/nonexistent/nervix-sqs-ca.pem'"
+             '/nonexistent/nervix-sqs-ca.pem': No such file or directory (os error 2)"
         ),
         "the emitter leads its report with the whole chain, which DESCRIBE EMITTER shows"
     );

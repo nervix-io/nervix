@@ -74,6 +74,57 @@ public final class NoticeTests {
     }
 
     @Test
+    void aRecordTooLargeForItsDestinationIsADestinationLimitNotice() throws Exception {
+        var cluster = new Cluster();
+        String prefix = cluster.unique("audited");
+        String rows = prefix + "_rows", event = prefix + "_event", codec = prefix + "_codec";
+        String collector = prefix + "_collector", emitter = prefix + "_log", ingestor = prefix + "_in";
+        try (var session = cluster.connect()) {
+            completed(session, "CREATE RELAY " + rows + " SCHEMA suite_row UNPARAMETRIZED;");
+            completed(session, "CREATE SCHEMA " + event + " (facility U8, severity U8, message STRING);");
+            completed(session, "CREATE SYSLOG CODEC " + codec + " TO SCHEMA " + event + ";");
+            // The emitter refuses the record before it sends anything, so nothing listens at the address.
+            completed(session, "CREATE SYSLOG CLIENT " + collector
+                + " CONFIG { 'protocol' = 'udp', 'addr' = '127.0.0.1:1' };");
+            // A datagram carries at most 65,507 bytes, and the message alone is longer than that.
+            completed(session, "CREATE SYSLOG COLLECTOR EMITTER " + emitter + " FROM " + rows + " TO " + collector
+                + " MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING " + codec
+                + " SET facility = CAST::< U8 >(1), severity = CAST::< U8 >(3), message = repeat('x', 65508) "
+                + "FLUSH IMMEDIATE;");
+            completed(session, "CREATE CLIENT PRODUCER INGESTOR " + ingestor + " FROM SCHEMA suite_row "
+                + "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
+                + "TIMESTAMP NOW TO " + rows + " INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;");
+            try (var producer = cluster.producer(session, ingestor); var schema = producer.schema();
+                    var batch = build(schema, 1302); var cancel = deadline()) {
+                long submitted = producer.submit(batch, cancel);
+                try (var result = producer.rejoin(submitted, cancel)) {
+                    var info = result.info();
+                    assertEquals(Nervix.SubmissionResult.PROCESSING_FAILED, info.result(), info.message());
+                    assertEquals(Nervix.ProcessingFailure.REJECTED, info.failure());
+                }
+                producer.end(cancel);
+            }
+            try (var cancel = deadline()) {
+                var notice = session.nextNotice(cancel);
+                while (!emitter.equals(notice.errorNode())) notice = session.nextNotice(cancel);
+                assertEquals(Nervix.NoticeKind.RUNTIME, notice.kind());
+                assertEquals(Nervix.NoticeLevel.ERROR, notice.level());
+                // The class names the destination's own limit, not the general `limit` it refines.
+                assertEquals("destination_limit", notice.errorClass());
+                assertEquals("emitter", notice.errorNodeKind());
+                String origin = "emitter '" + emitter + "' message error in domain '" + cluster.domain + "'";
+                assertTrue(notice.message().contains(origin), notice.message());
+            }
+            completed(session, "DROP INGESTOR " + ingestor + ";");
+            completed(session, "DROP EMITTER " + emitter + ";");
+            completed(session, "DROP CLIENT " + collector + ";");
+            completed(session, "DROP CODEC " + codec + ";");
+            completed(session, "DROP SCHEMA " + event + ";");
+            completed(session, "DROP RELAY " + rows + ";");
+        }
+    }
+
+    @Test
     void noticeWaitsEndAtTheirDeadlineOrCancellation() throws Exception {
         var cluster = new Cluster();
         try (var session = cluster.connect()) {

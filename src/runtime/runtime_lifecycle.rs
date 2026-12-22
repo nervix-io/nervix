@@ -72,6 +72,24 @@ impl ExecutionsStop {
     }
 }
 
+/// What the stop of a domain's execution does with the domain's endpoint routes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum ExecutionRoutes {
+    /// Withdraws them and ends every lifetime still bound to them.
+    Withdraw,
+    /// Keeps them published for the execution that replaces this one, whose installation replaces
+    /// them: the stop of a rebuild.
+    KeepForReplacement,
+}
+
+/// How the stop of a domain's execution ends the domain's routes.
+struct StopRoutes {
+    /// The domain's endpoint routes.
+    endpoints: ExecutionRoutes,
+    /// Every parametrized route of a reingestor.
+    parametrized: RouteStop,
+}
+
 impl Runtime {
     pub(crate) fn data_plane_settings(&self) -> nervix_models::DataPlaneSettings {
         self.inner.data_plane
@@ -971,13 +989,34 @@ impl Runtime {
         execution: DomainExecution,
         emitter_finish_deadline: Instant,
     ) {
+        self.stop_domain_execution_with_routes(
+            domain,
+            execution,
+            emitter_finish_deadline,
+            ExecutionRoutes::Withdraw,
+        )
+        .await;
+    }
+
+    /// Stops `execution` as [`Self::stop_domain_execution`] does, doing with the domain's endpoint
+    /// routes as `routes` says.
+    pub(in crate::runtime) async fn stop_domain_execution_with_routes(
+        &self,
+        domain: &DomainName,
+        execution: DomainExecution,
+        emitter_finish_deadline: Instant,
+        routes: ExecutionRoutes,
+    ) {
         let route_stop = self.domain_route_stop(domain);
         let wait = self.domain_task_stop(domain);
         self.stop_domain_execution_ending_routes(
             domain,
             execution,
             emitter_finish_deadline,
-            route_stop,
+            StopRoutes {
+                endpoints: routes,
+                parametrized: route_stop,
+            },
             wait,
             self.graceful_task_stop(),
         )
@@ -995,10 +1034,14 @@ impl Runtime {
         domain: &DomainName,
         execution: DomainExecution,
         emitter_finish_deadline: Instant,
-        route_stop: RouteStop,
+        routes: StopRoutes,
         wait: TaskStopWait,
         client_wait: TaskStopWait,
     ) {
+        let StopRoutes {
+            endpoints,
+            parametrized: route_stop,
+        } = routes;
         // An enforced stop also gives its emitters no time to finish, and leaves the last snapshot
         // of every branch state as it was.
         let enforced = self
@@ -1012,7 +1055,9 @@ impl Runtime {
         if enforced {
             self.inner.state_snapshot_tasks.abandon_last_writes(domain);
         }
-        self.inner.endpoint_intake_routes.withdraw_domain(domain);
+        if endpoints == ExecutionRoutes::Withdraw {
+            self.inner.endpoint_intake_routes.withdraw_domain(domain);
+        }
         for emitter_task in execution.emitter_tasks.values() {
             emitter_task.finish_by(emitter_finish_deadline);
         }
@@ -1255,7 +1300,10 @@ impl Runtime {
                     domain,
                     execution,
                     emitter_finish_deadline,
-                    stop.route_stop(self, domain),
+                    StopRoutes {
+                        endpoints: ExecutionRoutes::Withdraw,
+                        parametrized: stop.route_stop(self, domain),
+                    },
                     stop.task_stop(self, domain),
                     stop.client_stop(self),
                 )

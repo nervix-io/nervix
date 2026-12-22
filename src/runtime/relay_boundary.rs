@@ -25,8 +25,8 @@ use nervix_primitives::time::uuid_v7;
 
 use super::{
     relay_channel::{
-        RelayAudience, RelayConsumerSelection, RelayDispatchPermit, RelayPublication,
-        RelayTryBroadcast,
+        RelayAudience, RelayConsumerBacklog, RelayConsumerSelection, RelayDispatchPermit,
+        RelayPublication, RelayTryBroadcast,
     },
     relay_held_messages::RelayHeldMessages,
     *,
@@ -1120,6 +1120,28 @@ impl RelayBoundaryFanout {
             .sum()
     }
 
+    /// What the partitions `units` names hold in transit on this node, or the whole relay without a
+    /// selection.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            observer,
+            reason = "a planned move's drain observes the retained transit of the relays it \
+                      leaves open"
+        )
+    )]
+    pub(super) fn transits(&self, units: Option<&BTreeSet<Unit>>) -> Vec<Arc<RelayTransit>> {
+        let Some(units) = units else {
+            return vec![self.transit().clone()];
+        };
+        let audiences = self.consumers().unit_audiences.lock();
+        units
+            .iter()
+            .filter_map(|unit| audiences.get(unit))
+            .map(|audience| audience.transit.clone())
+            .collect()
+    }
+
     pub(super) fn consumers(&self) -> &RelayConsumerFanout {
         match self {
             Self::Direct(fanout) => fanout,
@@ -1391,6 +1413,11 @@ impl RelayRuntimeFanIn {
 
     pub(super) fn pending_len(&self) -> usize {
         self.receiver.len()
+    }
+
+    /// This consumer's backlog, for the drain of the graph node that reads it.
+    pub(super) fn backlog(&self) -> RelayConsumerBacklog<RelayRecordBatch> {
+        self.receiver.backlog()
     }
 
     /// Polls one relay batch while keeping quiesce accounting continuous across dequeue.
@@ -2968,3 +2995,7 @@ mod reroute_tests;
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "relay_branch_following_shuttle_tests.rs"]
 mod branch_following_shuttle_tests;
+
+#[cfg(all(test, feature = "shuttle"))]
+#[path = "relay_boundary_hold_shuttle_tests.rs"]
+mod hold_shuttle_tests;

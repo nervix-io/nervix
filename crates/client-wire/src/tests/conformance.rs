@@ -24,10 +24,11 @@ use nervix_models::{
     ClientProducerAdmission, ClientProducerDescription, ClientProducerEndReason,
     ClientProducerRefusal, ClientSubmissionOutcome, ClientSubmissionRefusal,
     CommandExecutionReference, DomainClockObservation, DomainClockObservedState,
-    DomainClockTickObservation, DropReport, ModelKind, ModelName, NodeRef, NodeStopReport,
-    ParseAsType, PlacementPolicy, RequestedResourceVersion, ResourceUploadIdentity, RestoreArchive,
-    RestoreMode, RestoreReport, RestoreStep, RestoreStepOutcome, RestoreStepReport, RestoredDomain,
-    RestoredUsers, SchemaField, StopEnding, StopReport, StopRequestId, Timestamp,
+    DomainClockTickObservation, DropReport, MessageErrorClass, ModelKind, ModelName, NodeRef,
+    NodeStopReport, ParseAsType, PlacementPolicy, ReportedError, RequestedResourceVersion,
+    ResourceUploadIdentity, RestoreArchive, RestoreMode, RestoreReport, RestoreStep,
+    RestoreStepOutcome, RestoreStepReport, RestoredDomain, RestoredUsers, SchemaField, StopEnding,
+    StopReport, StopRequestId, Timestamp,
 };
 
 use super::{
@@ -215,22 +216,21 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
         .assured("a corpus notice fits the default limits")
         .into_bytes()
     };
-    let runtime_error_notice = ServerNotice {
-        level: NoticeLevel::Error,
-        kind: NoticeKind::Runtime,
-        message: "ingestor 'orders_in' message error in domain 'tenant': decode rejection"
-            .to_string(),
-        error: Some(nervix_models::ReportedError {
-            class: nervix_models::MessageErrorClass::CODEC,
-            node: nervix_models::NodeRef::new(
-                nervix_models::ModelKind::Ingestor,
-                nervix_models::ModelName::parse("orders_in").assured("a valid node name"),
-            ),
-        }),
-    }
-    .encode(&limits())
-    .assured("a corpus notice fits the default limits")
-    .into_bytes();
+    let runtime_error_notice =
+        |class: MessageErrorClass, kind: ModelKind, node: &str, message: &str| {
+            ServerNotice {
+                level: NoticeLevel::Error,
+                kind: NoticeKind::Runtime,
+                message: message.to_string(),
+                error: Some(ReportedError {
+                    class,
+                    node: NodeRef::new(kind, ModelName::parse(node).assured("a valid node name")),
+                }),
+            }
+            .encode(&limits())
+            .assured("a corpus notice fits the default limits")
+            .into_bytes()
+        };
     let download = |frame: crate::EncodedFrame<BackupDownloadFrame>| frame.into_bytes();
     let backup = CommandOutcome {
         backup: Some(Box::new(backup_archive())),
@@ -1072,7 +1072,25 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
                 "node 'node-2' restarted (incarnation 1793845627114630656)",
             ),
         ),
-        ("server_notice_runtime.nxsm", runtime_error_notice),
+        (
+            "server_notice_runtime.nxsm",
+            runtime_error_notice(
+                MessageErrorClass::CODEC,
+                ModelKind::Ingestor,
+                "orders_in",
+                "ingestor 'orders_in' message error in domain 'tenant': decode rejection",
+            ),
+        ),
+        (
+            "server_notice_runtime_destination_limit.nxsm",
+            runtime_error_notice(
+                MessageErrorClass::DESTINATION_LIMIT,
+                ModelKind::Emitter,
+                "audit_log",
+                "emitter 'audit_log' message error in domain 'tenant': encoded Syslog UDP payload \
+                 is 65541 bytes; maximum is 65507",
+            ),
+        ),
         (
             "server_producer_admission.nxsm",
             producer_admission.into_bytes(),
@@ -1366,8 +1384,343 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             reply(27, ReplyBody::WasmStateRecord(Box::new(record))),
         )
     }));
+    frames.extend(
+        describe_streams()
+            .into_iter()
+            .map(|(name, id, body)| (name, reply(id, body))),
+    );
     frames.sort_by_key(|(name, _)| *name);
     frames
+}
+
+/// Four streamed `DESCRIBE` replies, each named in the order its parts arrive. A stream answers
+/// one command request: its records in the order they became ready, then one terminal outcome
+/// whose message is the complete description, units in unit order, all under that request's
+/// identity. A deduplicator reports a unit's counts with and without its resident memory, a unit
+/// with no lines and an unassigned unit's refusal. An inferencer reports the native memory of its
+/// loaded sessions and each replica's revision, one of them absent. A parametrizer moving keys
+/// reports its header in two records, one node's units in two consecutive records, unassigned
+/// units and its totals. Another parametrizer's totals are refused.
+fn describe_streams() -> Vec<(&'static str, u64, ReplyBody)> {
+    use nervix_models::{
+        ClusterNodeName, DomainNodeRef, InferencerReplicaProgress, InferencerStateSummary,
+        NodeUnitRef, PartitionTransitionTotals, ResidentStateMemory, StateInspectionCounts,
+        StateInspectionRejection, Unit, UnitPartitionCounts,
+    };
+
+    use crate::{DescribeRecord, DescribeUnitResult, ParametrizerUnitReport};
+
+    let owned =
+        |lines: &[&str]| -> Vec<String> { lines.iter().map(|line| (*line).to_string()).collect() };
+    let entity = |kind, identifier: &str| {
+        DomainNodeRef::new(
+            name("sales"),
+            NodeRef::new(kind, name::<ModelName>(identifier)),
+        )
+    };
+    let owner = |node: &str| Some(name::<ClusterNodeName>(node));
+    let unit = |kind, identifier: &str, partition| {
+        NodeUnitRef::new(
+            NodeRef::new(kind, name::<ModelName>(identifier)),
+            Unit::partition(partition),
+        )
+    };
+    let record = |record: DescribeRecord| ReplyBody::DescribeRecord(Box::new(record));
+    let outcome = |parts: &[&[&str]]| {
+        let mut outcome = command_outcome(CommandDisposition::Completed {
+            already_existed: false,
+        });
+        outcome.message = parts.concat().join("\n");
+        outcome.diagnostics = Vec::new();
+        outcome.statements = Vec::new();
+        outcome.transaction = None;
+        outcome.transaction_admission = None;
+        ReplyBody::Command(Box::new(outcome))
+    };
+
+    let deduplicator = ["deduplicator: seen_orders", "", "key schema: tenant_key Δ"];
+    let counted = ["partition 0: owner=node-1 branches=18446744073709551615 rows=0 bytes=1"];
+    let refused = ["partition 2: unavailable (owner_unavailable)"];
+    let metrics = ["nervix_deduplicator_keys{partition=\"0\"} 7"];
+    let inferencer = ["inferencer: running", "state: carried"];
+    let sessions = [
+        "owner=node-1 branches=3 state_bytes=18446744073709551615 sessions=2 \
+         session_bytes=268435456",
+    ];
+    let parametrizer = [
+        "parametrizer: by_tenant",
+        "schema: tenant_key",
+        "ttl: 5m",
+        "max branches: 1024",
+        "partitions: 8",
+    ];
+    let details = [
+        "partition shares: 128 in partitions 0-7",
+        "partition epoch: 2",
+        "previous partitions: 4",
+        "previous partition shares: 256 in partitions 0-3",
+    ];
+    let first_piece = [
+        "deduplicator seen_orders partition 0: owner=node-1 held=18446744073709551615 claiming=0 \
+         waiting=1 claimed=2",
+        "relay profiles partition 2: owner=node-1 unavailable (not_ready)",
+    ];
+    let second_piece = [
+        "window_processor windows partition 5: owner=node-1 held=0 claiming=0 waiting=0 claimed=0",
+    ];
+    let unassigned = ["deduplicator seen_orders partition 7: unavailable (owner_unavailable)"];
+    let totals = ["keys pending: 3", "keys claimed: 18446744073709551615"];
+    let unreported = ["parametrizer: by_account", "partitions: 2"];
+    let unreported_unit =
+        ["deduplicator seen_accounts partition 1: unavailable (owner_unavailable)"];
+    let unreported_totals = [
+        "keys pending: unavailable (owner_unavailable)",
+        "keys claimed: unavailable (owner_unavailable)",
+    ];
+
+    vec![
+        (
+            "server_describe_deduplicator_1_started.nxsm",
+            32,
+            record(DescribeRecord::Started {
+                entity: entity(ModelKind::Deduplicator, "seen_orders"),
+                statement: 1,
+                unit_count: 3,
+                lines: owned(&deduplicator),
+            }),
+        ),
+        (
+            "server_describe_deduplicator_2_unit_counted.nxsm",
+            32,
+            record(DescribeRecord::Unit {
+                unit: Unit::partition(0),
+                owner: owner("node-1"),
+                result: DescribeUnitResult::Counts(StateInspectionCounts {
+                    branches: u64::MAX,
+                    rows: 0,
+                    bytes: 1,
+                    resident_memory: Some(ResidentStateMemory {
+                        private_bytes: u64::MAX,
+                        shared_input_bytes: 0,
+                    }),
+                }),
+                lines: owned(&counted),
+            }),
+        ),
+        (
+            "server_describe_deduplicator_3_unit_refused.nxsm",
+            32,
+            record(DescribeRecord::Unit {
+                unit: Unit::partition(2),
+                owner: None,
+                result: DescribeUnitResult::Refused(StateInspectionRejection::OwnerUnavailable),
+                lines: owned(&refused),
+            }),
+        ),
+        (
+            "server_describe_deduplicator_4_unit_without_memory.nxsm",
+            32,
+            record(DescribeRecord::Unit {
+                unit: Unit::partition(1),
+                owner: owner("node-2"),
+                result: DescribeUnitResult::Counts(StateInspectionCounts {
+                    branches: 0,
+                    rows: 0,
+                    bytes: 0,
+                    resident_memory: None,
+                }),
+                lines: Vec::new(),
+            }),
+        ),
+        (
+            "server_describe_deduplicator_5_metrics.nxsm",
+            32,
+            record(DescribeRecord::Metrics {
+                lines: owned(&metrics),
+            }),
+        ),
+        (
+            "server_describe_deduplicator_6_outcome.nxsm",
+            32,
+            outcome(&[
+                &deduplicator,
+                &counted,
+                &["partition 1: owner=node-2 branches=0 rows=0 bytes=0"],
+                &refused,
+                &metrics,
+            ]),
+        ),
+        (
+            "server_describe_inferencer_1_started.nxsm",
+            33,
+            record(DescribeRecord::Started {
+                entity: entity(ModelKind::Inferencer, "running"),
+                statement: 0,
+                unit_count: 1,
+                lines: owned(&inferencer),
+            }),
+        ),
+        (
+            "server_describe_inferencer_2_unit_sessions.nxsm",
+            33,
+            record(DescribeRecord::Unit {
+                unit: Unit::SINGLE,
+                owner: owner("node-1"),
+                result: DescribeUnitResult::Inferencer(InferencerStateSummary {
+                    branches: 3,
+                    state_bytes: u64::MAX,
+                    sessions: 2,
+                    session_bytes: 268_435_456,
+                    published_revision: Some(u64::MAX),
+                    persisted_revision: None,
+                    replicas: vec![
+                        InferencerReplicaProgress {
+                            node: name("node-2"),
+                            replicated_revision: Some(0),
+                        },
+                        InferencerReplicaProgress {
+                            node: name("node-3"),
+                            replicated_revision: None,
+                        },
+                    ],
+                }),
+                lines: owned(&sessions),
+            }),
+        ),
+        (
+            "server_describe_inferencer_3_outcome.nxsm",
+            33,
+            outcome(&[&inferencer, &sessions]),
+        ),
+        (
+            "server_describe_parametrizer_1_started.nxsm",
+            34,
+            record(DescribeRecord::Started {
+                entity: entity(ModelKind::Parametrizer, "by_tenant"),
+                statement: 0,
+                unit_count: 4,
+                lines: owned(&parametrizer),
+            }),
+        ),
+        (
+            "server_describe_parametrizer_2_details.nxsm",
+            34,
+            record(DescribeRecord::Details {
+                lines: owned(&details),
+            }),
+        ),
+        (
+            "server_describe_parametrizer_3_owner.nxsm",
+            34,
+            record(DescribeRecord::ParametrizerOwner {
+                owner: owner("node-1"),
+                units: vec![
+                    ParametrizerUnitReport {
+                        unit: unit(ModelKind::Deduplicator, "seen_orders", 0),
+                        result: Ok(UnitPartitionCounts {
+                            held: u64::MAX,
+                            claiming: 0,
+                            waiting: 1,
+                            claimed: 2,
+                        }),
+                    },
+                    ParametrizerUnitReport {
+                        unit: unit(ModelKind::Relay, "profiles", 2),
+                        result: Err(StateInspectionRejection::NotReady),
+                    },
+                ],
+                lines: owned(&first_piece),
+            }),
+        ),
+        (
+            "server_describe_parametrizer_4_owner_continued.nxsm",
+            34,
+            record(DescribeRecord::ParametrizerOwner {
+                owner: owner("node-1"),
+                units: vec![ParametrizerUnitReport {
+                    unit: unit(ModelKind::WindowProcessor, "windows", 5),
+                    result: Ok(UnitPartitionCounts {
+                        held: 0,
+                        claiming: 0,
+                        waiting: 0,
+                        claimed: 0,
+                    }),
+                }],
+                lines: owned(&second_piece),
+            }),
+        ),
+        (
+            "server_describe_parametrizer_5_owner_unassigned.nxsm",
+            34,
+            record(DescribeRecord::ParametrizerOwner {
+                owner: None,
+                units: vec![ParametrizerUnitReport {
+                    unit: unit(ModelKind::Deduplicator, "seen_orders", 7),
+                    result: Err(StateInspectionRejection::OwnerUnavailable),
+                }],
+                lines: owned(&unassigned),
+            }),
+        ),
+        (
+            "server_describe_parametrizer_6_totals.nxsm",
+            34,
+            record(DescribeRecord::ParametrizerTotals {
+                result: Ok(PartitionTransitionTotals {
+                    pending: 3,
+                    claimed: u64::MAX,
+                }),
+                lines: totals.map(str::to_string),
+            }),
+        ),
+        (
+            "server_describe_parametrizer_7_outcome.nxsm",
+            34,
+            outcome(&[
+                &parametrizer,
+                &details,
+                &totals,
+                &first_piece[..1],
+                &unassigned,
+                &first_piece[1..],
+                &second_piece,
+            ]),
+        ),
+        (
+            "server_describe_parametrizer_unreported_1_started.nxsm",
+            35,
+            record(DescribeRecord::Started {
+                entity: entity(ModelKind::Parametrizer, "by_account"),
+                statement: 0,
+                unit_count: 1,
+                lines: owned(&unreported),
+            }),
+        ),
+        (
+            "server_describe_parametrizer_unreported_2_owner_unassigned.nxsm",
+            35,
+            record(DescribeRecord::ParametrizerOwner {
+                owner: None,
+                units: vec![ParametrizerUnitReport {
+                    unit: unit(ModelKind::Deduplicator, "seen_accounts", 1),
+                    result: Err(StateInspectionRejection::OwnerUnavailable),
+                }],
+                lines: owned(&unreported_unit),
+            }),
+        ),
+        (
+            "server_describe_parametrizer_unreported_3_totals_refused.nxsm",
+            35,
+            record(DescribeRecord::ParametrizerTotals {
+                result: Err(StateInspectionRejection::OwnerUnavailable),
+                lines: unreported_totals.map(str::to_string),
+            }),
+        ),
+        (
+            "server_describe_parametrizer_unreported_4_outcome.nxsm",
+            35,
+            outcome(&[&unreported, &unreported_totals, &unreported_unit]),
+        ),
+    ]
 }
 
 /// A backup summary at the edges of every field's range: the largest archive, the earliest and
@@ -1692,6 +2045,9 @@ fn render_server(message: &ServerMessage, lines: &mut Vec<String>) {
                 }
                 ReplyBody::WasmStateRecord(record) => {
                     render_wasm_state_record(id.get(), record, lines);
+                }
+                ReplyBody::DescribeRecord(record) => {
+                    render_describe_record(id.get(), record, lines);
                 }
                 ReplyBody::Rejected(rejected) => {
                     let field = rejected.field.as_deref().unwrap_or("none");
@@ -2320,7 +2676,9 @@ fn render_command(head: &str, outcome: &CommandOutcome, lines: &mut Vec<String>)
                     for line in &report.lines {
                         lines.push(format!(
                             "NODE_HELD_LINE holder={} bytes={}",
-                            crate::wire::NodeHeldMemoryHolder::from(line.holder).0,
+                            schema_name(
+                                wire::NodeHeldMemoryHolder::from(line.holder).variant_name()
+                            ),
                             line.bytes
                         ));
                     }
@@ -2933,6 +3291,137 @@ fn render_wasm_state_record(id: u64, record: &crate::WasmStateRecord, lines: &mu
             ));
         }
     }
+}
+
+/// One part of a streamed `DESCRIBE`: its kind under the request it answers, the typed facts it
+/// carries, then each line a reader prints for it. The request's terminal outcome is rendered as
+/// every command outcome is, so a reader that took a part for the answer prints another report.
+fn render_describe_record(id: u64, record: &crate::DescribeRecord, lines: &mut Vec<String>) {
+    use crate::{DescribeRecord, DescribeUnitResult};
+
+    match record {
+        DescribeRecord::Started {
+            entity,
+            statement,
+            unit_count,
+            lines: shown,
+        } => {
+            lines.push(format!(
+                "REPLY {id} DESCRIBE_STARTED statement={statement} units={unit_count}"
+            ));
+            lines.push(format!(
+                "STATE domain={} kind={:?} name={}",
+                entity.domain,
+                entity.kind(),
+                entity.identifier()
+            ));
+            describe_lines(shown, lines);
+        }
+        DescribeRecord::Unit {
+            unit,
+            owner,
+            result,
+            lines: shown,
+        } => {
+            lines.push(format!(
+                "REPLY {id} DESCRIBE_UNIT placement={} owner={}",
+                state_placement(*unit),
+                optional_text(owner.as_ref().map(|owner| owner.as_str()))
+            ));
+            match result {
+                DescribeUnitResult::Counts(counts) => lines.push(format!(
+                    "DESCRIBE_COUNTS branches={} rows={} bytes={} resident_memory={}",
+                    counts.branches,
+                    counts.rows,
+                    counts.bytes,
+                    match counts.resident_memory {
+                        Some(memory) => format!(
+                            "private:{},shared_input:{}",
+                            memory.private_bytes, memory.shared_input_bytes
+                        ),
+                        None => "none".to_string(),
+                    }
+                )),
+                DescribeUnitResult::Inferencer(summary) => {
+                    lines.push(format!(
+                        "DESCRIBE_INFERENCER branches={} state_bytes={} sessions={} \
+                         session_bytes={} published_revision={} persisted_revision={}",
+                        summary.branches,
+                        summary.state_bytes,
+                        summary.sessions,
+                        summary.session_bytes,
+                        optional_text(summary.published_revision),
+                        optional_text(summary.persisted_revision)
+                    ));
+                    for replica in &summary.replicas {
+                        lines.push(format!(
+                            "DESCRIBE_REPLICA node={} replicated_revision={}",
+                            replica.node.as_str(),
+                            optional_text(replica.replicated_revision)
+                        ));
+                    }
+                }
+                DescribeUnitResult::Refused(reason) => {
+                    lines.push(format!("DESCRIBE_REFUSED reason={reason:?}"));
+                }
+            }
+            describe_lines(shown, lines);
+        }
+        DescribeRecord::Metrics { lines: shown } => {
+            lines.push(format!("REPLY {id} DESCRIBE_METRICS"));
+            describe_lines(shown, lines);
+        }
+        DescribeRecord::Details { lines: shown } => {
+            lines.push(format!("REPLY {id} DESCRIBE_DETAILS"));
+            describe_lines(shown, lines);
+        }
+        DescribeRecord::ParametrizerOwner {
+            owner,
+            units,
+            lines: shown,
+        } => {
+            lines.push(format!(
+                "REPLY {id} DESCRIBE_PARAMETRIZER_OWNER owner={}",
+                optional_text(owner.as_ref().map(|owner| owner.as_str()))
+            ));
+            for report in units {
+                let result = match &report.result {
+                    Ok(counts) => format!(
+                        "held={} claiming={} waiting={} claimed={}",
+                        counts.held, counts.claiming, counts.waiting, counts.claimed
+                    ),
+                    Err(reason) => format!("refused={reason:?}"),
+                };
+                lines.push(format!(
+                    "DESCRIBE_PARAMETRIZER_UNIT kind={:?} name={} placement={} {result}",
+                    report.unit.node.kind,
+                    report.unit.node.identifier,
+                    state_placement(report.unit.unit)
+                ));
+            }
+            describe_lines(shown, lines);
+        }
+        DescribeRecord::ParametrizerTotals {
+            result,
+            lines: shown,
+        } => {
+            let totals = match result {
+                Ok(totals) => format!("pending={} claimed={}", totals.pending, totals.claimed),
+                Err(reason) => format!("refused={reason:?}"),
+            };
+            lines.push(format!("REPLY {id} DESCRIBE_PARAMETRIZER_TOTALS {totals}"));
+            describe_lines(shown, lines);
+        }
+    }
+}
+
+/// The lines a reader prints for one part of a `DESCRIBE`, as UTF-8 bytes.
+fn describe_lines(shown: &[String], lines: &mut Vec<String>) {
+    lines.extend(
+        shown
+            .iter()
+            .map(|line| format!("DESCRIBE_LINE {}", text(line))),
+    );
 }
 
 fn render_wasm_unit_state(state: &nervix_models::WasmUnitStateInspection, lines: &mut Vec<String>) {

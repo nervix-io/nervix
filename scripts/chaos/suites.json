@@ -235,6 +235,13 @@
           "run": ["mixed-instability", "--seed", "45", "--duration", "30m", "--policy", "temporary-quorum-loss"]
         },
         {
+          "id": "relocated-chain",
+          "shard": 2,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of rows lost by a RELOCATE while they were on their way",
+          "run": ["relocated-chain", "--nodes", "3"]
+        },
+        {
           "id": "leader-crash-1",
           "shard": 2,
           "budget_minutes": 6,
@@ -258,6 +265,20 @@
           "budget_minutes": 12,
           "note": "a change that moves a reader while the leader observes its topic again",
           "run": ["observed-handoff", "--nodes", "3"]
+        },
+        {
+          "id": "paused-endpoint-1",
+          "shard": 4,
+          "budget_minutes": 12,
+          "note": "posts to an HTTP endpoint while statements pause and rebuild its domain",
+          "run": ["paused-endpoint", "--nodes", "1"]
+        },
+        {
+          "id": "paused-endpoint-3",
+          "shard": 7,
+          "budget_minutes": 12,
+          "note": "posts to an HTTP endpoint while statements pause and rebuild its domain",
+          "run": ["paused-endpoint", "--nodes", "3"]
         },
         {
           "id": "mixed-seed-136",

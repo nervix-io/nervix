@@ -143,6 +143,13 @@ control-probe budgets and their margins are recorded under
 
 ## Focused Native Command Recovery
 
+To select an example by a name containing spaces, pass the name as one quoted argument. The
+recipe preserves that argument intact for the scenario runner.
+
+```bash
+just test-scenarios --input tests/features/tools/cli_session.feature --name 'The CLI exits with the status of each outcome'
+```
+
 `just test-client-foreign-execution` runs exactly the native-client and CLI foreign-reference
 outlines on one and three nodes, and `just test-client-reply-kind` the native-client and CLI
 outlines whose command is answered with a reply of another kind, each with retries disabled. Both
@@ -1815,9 +1822,11 @@ The harness keeps these boundaries explicit.
   whose reply carries no transaction status, so closing an intermediate exchange cannot revert
   its transaction before recovery resolves.
 
-  A setup session that holds nothing moves to the node that answered. A held session's stateless
-  commands retain their original exchange. A transaction-binding command retains the answering
-  exchange, so BEGIN, appends, COMMIT and REVERT continue with the recovered binding. When the
+  For example, if a held session's `BEGIN` returns `OutcomeUnknown` after a leadership change,
+  the step repeats the prepared `BEGIN` under its original reference on the leader that can
+  answer. A setup session that holds nothing moves to the node that answered. A held session's
+  stateless commands retain their original exchange. A transaction-binding command retains the
+  answering exchange, so BEGIN, appends, COMMIT and REVERT continue with the recovered binding. When the
   original exchange owns subscriptions, clock observations, lifetime diagnostics, unfinished
   reply transfers, unread requests or replies, it stays
   alive and a retained command peer carries the recovered transaction. Ordinary commands use that

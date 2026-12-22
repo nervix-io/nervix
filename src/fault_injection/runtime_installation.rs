@@ -172,9 +172,46 @@ impl FaultInjection {
         self.release_command_pause(&CommandPausePoint::DomainTeardown(domain.clone()));
     }
 
-    pub(crate) async fn pause_domain_teardown_if_armed(&self, domain: &DomainName) {
+    /// Holds the next rebuild of `domain` that `node_id` begins, at the point
+    /// [`Self::pause_domain_teardown`] holds any node's, so a test can act on the node it holds.
+    pub fn pause_domain_teardown_on(&self, node_id: ClusterNodeName, domain: DomainName) {
+        self.arm_command_pause(CommandPausePoint::NodeDomainTeardown {
+            node: node_id,
+            domain,
+        });
+    }
+
+    pub async fn wait_for_domain_teardown_pause_on(
+        &self,
+        node_id: &ClusterNodeName,
+        domain: &DomainName,
+    ) {
+        self.wait_for_command_pause(&CommandPausePoint::NodeDomainTeardown {
+            node: node_id.clone(),
+            domain: domain.clone(),
+        })
+        .await;
+    }
+
+    pub fn release_domain_teardown_pause_on(&self, node_id: &ClusterNodeName, domain: &DomainName) {
+        self.release_command_pause(&CommandPausePoint::NodeDomainTeardown {
+            node: node_id.clone(),
+            domain: domain.clone(),
+        });
+    }
+
+    pub(crate) async fn pause_domain_teardown_if_armed(
+        &self,
+        node_id: &ClusterNodeName,
+        domain: &DomainName,
+    ) {
         self.pause_command_if_armed(CommandPausePoint::DomainTeardown(domain.clone()))
             .await;
+        self.pause_command_if_armed(CommandPausePoint::NodeDomainTeardown {
+            node: node_id.clone(),
+            domain: domain.clone(),
+        })
+        .await;
     }
 
     pub fn pause_runtime_preparation_on(&self, node_id: ClusterNodeName) {
