@@ -1939,7 +1939,7 @@ Feature: Web console Plexus REPL
       CREATE RELAY default_notifications SCHEMA notification UNPARAMETRIZED;
       CREATE RELAY ordered_notifications SCHEMA notification UNPARAMETRIZED;
       CREATE DEDUPLICATOR route_notifications FROM notifications DEDUPLICATE ON SCHEMA notification INHERIT ALL MAX TIME 10m UNPARAMETRIZED TO priority_notifications INHERIT ALL WHERE user_id = 1 FLUSH EACH 100ms MAX BATCH SIZE 1MiB TO default_notifications INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
-      CREATE REORDERER order_notifications FROM default_notifications BY input.user_id MAX TIME 10s UNPARAMETRIZED TO ordered_notifications INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+      CREATE REORDERER order_notifications FROM default_notifications BY SCHEMA notification INHERIT ALL MAX TIME 10s UNPARAMETRIZED TO ordered_notifications INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     And the web console is opened on the leader node
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"

@@ -2,9 +2,9 @@
 set -euo pipefail
 
 # Self-test of the relocated-chain scenario: its option checks, its burst generator, the results it
-# expects from the accepted readings, the readings it names as lost, and its strict verdict over
-# synthetic ledgers and negative-outcome comparisons. Every check runs without Docker or a product
-# image.
+# expects from the accepted readings, the readings it names as lost, its strict verdict over
+# synthetic ledgers and negative-outcome comparisons, and when it takes direct_input as full before a
+# window moves alone. Every check runs without Docker or a product image.
 
 chaos_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 tmp_dir="$(mktemp -d)"
@@ -144,5 +144,56 @@ verdict "${exact}" "${exact}" "${clean_outcomes}" | jq -e '
     .verdict == "fail"
     and .symptoms == [{name: "moves-refused", count: 1, moves: ["relocate-0-direct"]}]
 ' >/dev/null || fail 'a refused move is not a symptom'
+
+# --- When direct_input is full -------------------------------------------------------------------
+
+# The scenario's own rule, in a subshell so that nothing it defines meets the checks above.
+(
+    # shellcheck disable=SC2034
+    script_dir="${chaos_dir}"
+    # shellcheck disable=SC2034
+    artifact_dir="${tmp_dir}/run"
+    # shellcheck source=../relocated-chain-scenario.sh
+    source "${chaos_dir}/relocated-chain-scenario.sh"
+
+    # From an empty relay, sixteen readings entering it and sixteen more held back do not fill it yet;
+    # a seventeenth on either side does.
+    relocated_chain_fills_direct_input 0 32 16 17 && fail 'sixteen entered and sixteen held count as full'
+    relocated_chain_fills_direct_input 0 17 17 17 || fail 'seventeen readings entering the relay do not fill it'
+    relocated_chain_fills_direct_input 0 33 16 17 || fail 'seventeen readings held back do not fill the relay'
+    # A round that starts with readings of earlier trickles still held back finds the relay full,
+    # although fewer than seventeen enter it while the slow link takes one batch every few seconds:
+    # these are the counts of round 2 of cu-1k5v1m78y2z-final3-release-3.
+    relocated_chain_fills_direct_input 1732 3672 1747 17 || fail 'a relay behind a held backlog is not full'
+    relocated_chain_fills_direct_input 1732 1747 1747 17 && fail 'fifteen readings entering an idle relay fill it'
+
+    # The rule reads the readings the direct ingestor read and those it sent into direct_input, on
+    # every node, and nothing else.
+    ingestor_rows=''
+    capture_all_metrics() {
+        mkdir -p "$1"
+        printf '%s\n' "${ingestor_rows}" >"$1/metrics-nervix-2.txt"
+        printf '%s\n' 'nervix_messages_total{direction="received",domain="chaos_chain",instance="0",partition="-",peer="chain_input",peer_kind="RELAY",physical_node_id="node-1",relay="chain_input",target="chain_collect",target_kind="JUNCTION"} 9000' \
+            >"$1/metrics-nervix-1.txt"
+    }
+    ingestor() {
+        printf 'nervix_messages_total{direction="%s",domain="chaos_chain",instance="0",partition="-",peer="%s",peer_kind="%s",physical_node_id="node-2",relay="%s",target="chain_direct",target_kind="INGESTOR"} %s\n' \
+            "$@"
+    }
+    ingestor_rows="$(
+        ingestor received - - - 3672
+        ingestor sent - - - 0
+        ingestor sent direct_input RELAY direct_input 1747
+    )"
+    relocated_chain_direct_input_full "${tmp_dir}/full" 1732 17 \
+        || fail 'the recorded counts of a relay behind a held backlog do not fill it'
+    ingestor_rows="$(
+        ingestor received - - - 1747
+        ingestor sent direct_input RELAY direct_input 1747
+    )"
+    relocated_chain_direct_input_full "${tmp_dir}/idle" 1732 17 \
+        && fail 'the recorded counts of fifteen readings entering an idle relay fill it'
+    exit 0
+) || exit 1
 
 printf 'relocated-chain self-test passed\n'

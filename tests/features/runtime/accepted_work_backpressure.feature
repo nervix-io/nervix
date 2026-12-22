@@ -300,7 +300,8 @@ Feature: Accepted work waits for internal CPU room
       CREATE IF NOT EXISTS SCHEMA unique_events_key (id STRING);
       CREATE DEDUPLICATOR unique_events FROM accepted DEDUPLICATE ON SCHEMA unique_events_key INHERIT id MAX TIME 5m
         PARAMETRIZED BY tenants TO unique_events INHERIT ALL FLUSH IMMEDIATE;
-      CREATE REORDERER ordered_events FROM unique_events BY input.value MAX TIME 1ms
+      CREATE SCHEMA ordered_events_key ( value I64 );
+      CREATE REORDERER ordered_events FROM unique_events BY SCHEMA ordered_events_key INHERIT value MAX TIME 1ms
         PARAMETRIZED BY tenants TO ordered_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR windows FROM ordered_events WIDTH 2 MESSAGES STEP 1 MESSAGES
         PARAMETRIZED BY tenants

@@ -104,7 +104,9 @@ async fn runtime_report_chain_branch_routing_logs() {
         branch.processors.insert(named("calculate"), calculate);
         branch.retry_materialized_waiters(&named("profiles")).await;
         branch.tick(&snapshot).await;
-        branch.force_flush(&snapshot).await;
+        branch
+            .force_flush(HeldRowOrdering::Continues, &snapshot)
+            .await;
     })
     .await;
     for message in [

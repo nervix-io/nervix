@@ -57,9 +57,11 @@ relocated_chain_rest=4
 # The readings each branch of the source without acknowledgements receives in a round's flood.
 relocated_chain_flood=400
 # The readings each branch of the direct window's source receives in a round's trickle, which takes
-# seconds to produce, and how many readings have to enter direct_input before the window moves: one
-# more than the sixteen batches the relay holds. The slow link passes about one of these small batches
-# on every one to three seconds, so most of them are still on their way when the move begins.
+# seconds to produce, and how many readings fill direct_input before the window moves: one more than
+# the sixteen batches the relay holds, either entered into it or held back by its ingestor for want
+# of room. The slow link passes about one of these small batches on every one to three seconds, so
+# most of them are still on their way when the move begins, and a later round starts while the
+# ingestor still holds readings of the trickles before it.
 relocated_chain_trickle=200
 relocated_chain_trickle_entered=17
 # The entity gate deadline of the scenario's cluster. Over the slow link a relay hands on about one
@@ -183,15 +185,16 @@ relocated_chain_produce() {
     relocated_chain_produced[${source}]=$((first + count))
 }
 
-# The label pairs that count the readings the junction received, and those that entered direct_input.
+# The label pairs that count the readings the junction received, those that entered direct_input, and
+# those its ingestor read.
 relocated_chain_rested=('target_kind="JUNCTION"' 'target="chain_collect"' 'direction="received"')
 relocated_chain_entered=('target_kind="INGESTOR"' 'target="chain_direct"' 'direction="sent"')
+relocated_chain_read=('target_kind="INGESTOR"' 'target="chain_direct"' 'direction="received"')
 
-# The readings nervix_messages_total counts so far under every LABEL pair, over every node.
-relocated_chain_counted() {
+# The readings nervix_messages_total holds under every LABEL pair in the metrics recorded into DIR.
+relocated_chain_total() {
     local dir="$1"
     shift
-    capture_all_metrics "${dir}" || return 1
     local readings
     readings="$(metric_series_total "${dir}" nervix_messages_total \
         "domain=\"${relocated_chain_domain}\"" "$@")" || return 1
@@ -199,6 +202,42 @@ relocated_chain_counted() {
         readings=0
     fi
     printf '%s\n' "${readings}"
+}
+
+# The readings nervix_messages_total counts so far under every LABEL pair, over every node.
+relocated_chain_counted() {
+    local dir="$1"
+    shift
+    capture_all_metrics "${dir}" || return 1
+    relocated_chain_total "${dir}" "$@"
+}
+
+# Whether direct_input is full of readings for the slow link: COUNT readings entered it since it had
+# taken SENT_BEFORE, or its ingestor, which has READ readings and sent SENT into it, holds COUNT of them
+# back. The ingestor flushes each reading into the relay beside it at once, so it holds readings back
+# only while the relay has no room. A round that starts while the ingestor still holds readings of an
+# earlier trickle finds the relay full at once, and readings then enter it only at the slow link's
+# pace.
+relocated_chain_fills_direct_input() {
+    local sent_before="$1"
+    local read="$2"
+    local sent="$3"
+    local count="$4"
+    ((sent - sent_before >= count || read - sent >= count))
+}
+
+# True once direct_input is full of readings for the slow link, by every node's metrics recorded into
+# DIR now, with SENT_BEFORE readings entered into it when the trickle started and COUNT filling it.
+relocated_chain_direct_input_full() {
+    local dir="$1"
+    local sent_before="$2"
+    local count="$3"
+    capture_all_metrics "${dir}" || return 1
+    local read
+    local sent
+    read="$(relocated_chain_total "${dir}" "${relocated_chain_read[@]}")" || return 1
+    sent="$(relocated_chain_total "${dir}" "${relocated_chain_entered[@]}")" || return 1
+    relocated_chain_fills_direct_input "${sent_before}" "${read}" "${sent}" "${count}"
 }
 
 # True once COUNT more readings than BEFORE are counted under every LABEL pair.
@@ -256,9 +295,8 @@ relocated_chain_start_trickle() {
     relocated_chain_trickle_pid=$!
     # The background shell counted what it produces in a copy of this count.
     relocated_chain_produced[direct]=$((relocated_chain_produced[direct] + relocated_chain_trickle))
-    wait_for "round ${round}: direct_input full of readings for the slow link" 60 relocated_chain_counted_more \
+    wait_for "round ${round}: direct_input full of readings for the slow link" 60 relocated_chain_direct_input_full \
         "${case_dir}/metrics-entered-${round}" "${before}" "${relocated_chain_trickle_entered}" \
-        "${relocated_chain_entered[@]}" \
         || relocated_chain_fail observation "the trickle of round ${round} did not fill direct_input"
 }
 
