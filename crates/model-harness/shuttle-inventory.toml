@@ -388,6 +388,8 @@ checks = [
   "runtime::ingestors::composition_shuttle_tests::shuttle_a_pause_decides_on_what_a_composed_unit_of_an_acknowledging_entity_read",
   "runtime::ingestors::composition_shuttle_tests::shuttle_a_pause_decides_on_what_a_composed_unit_that_flushes_each_intake_read",
   "runtime::ingestors::composition_shuttle_tests::shuttle_a_pause_dispatches_what_a_composed_unit_of_a_suspending_entity_read",
+  "runtime::ingestors::composition_shuttle_tests::shuttle_a_payload_a_composed_unit_read_stays_in_hand_until_its_route_holds_it",
+  "runtime::ingestors::composition_shuttle_tests::shuttle_a_stops_drain_finds_a_replayed_payload_or_leaves_it_retained",
   "runtime::ingestors::composition_shuttle_tests::shuttle_a_composed_unit_commits_its_domain_offsets_through_every_rebind",
   "runtime::ingestors::composition_shuttle_tests::shuttle_a_unit_waiting_for_its_partitions_is_told_of_the_installation_that_commits_them",
   "runtime::ingestors::composition_shuttle_tests::shuttle_each_request_gets_its_own_acknowledgement_through_the_shared_intake",
