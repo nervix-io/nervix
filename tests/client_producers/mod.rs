@@ -42,6 +42,9 @@ use crate::common::producer_session::{ProducerFrame, RawProducerSession};
 const PRODUCER_EXPECTATION_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often a step re-reads a state the Rust client keeps for a producer.
 const PRODUCER_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How many batches a step submits in search of one that stays pending before it gives up. Far more
+/// than every place between a producer and a reader that stopped.
+const MOST_BATCHES_WITHOUT_PENDING: usize = 512;
 /// The window a producer asks for unless a step names its own.
 const DEFAULT_PRODUCER_BATCHES: u32 = 16;
 const DEFAULT_PRODUCER_BYTES: u64 = 8 * 1024 * 1024;
@@ -1169,6 +1172,162 @@ async fn when_producer_submits_interleaved_rows(
     .await;
 }
 
+/// Submits batches of one row each, each once the one before completed, because a producer's batches
+/// keep their order only while one of them is outstanding. A batch is named `<sender> <n>` after its
+/// row's place in the order of that sender's rows, which starts at 1 and goes on from step to step.
+#[when(
+    expr = "producer {string} submits {int} batch(es) of tenant {string} with {int}-byte ids as \
+            {string}"
+)]
+async fn when_producer_submits_numbered_batches(
+    world: &mut ScenarioWorld,
+    producer: String,
+    count: usize,
+    tenant: String,
+    id_bytes: usize,
+    sender: String,
+) {
+    let mut outstanding = None;
+    for number in world.numbered_records.next_of(&sender, count) {
+        nervix_primitives::task::consume_budget().await;
+        if let Some(batch) = outstanding {
+            assert_outcome(world, batch, "completed", "").await;
+        }
+        let row = relay_branch_parts::NumberedRecord::new(&sender, number);
+        submit_numbered_batch(world, &producer, &tenant, &row, id_bytes).await;
+        outstanding = Some(row.batch());
+    }
+}
+
+/// Submits batches of one row each without waiting for the one before, so as many are outstanding as
+/// the producer's window holds and the ingestor may let them in in any order. They are named as the
+/// step above names them.
+#[when(
+    expr = "producer {string} submits {int} batches of tenant {string} with {int}-byte ids at \
+            once as {string}"
+)]
+async fn when_producer_submits_numbered_batches_at_once(
+    world: &mut ScenarioWorld,
+    producer: String,
+    count: usize,
+    tenant: String,
+    id_bytes: usize,
+    sender: String,
+) {
+    for number in world.numbered_records.next_of(&sender, count) {
+        nervix_primitives::task::consume_budget().await;
+        let row = relay_branch_parts::NumberedRecord::new(&sender, number);
+        submit_numbered_batch(world, &producer, &tenant, &row, id_bytes).await;
+    }
+}
+
+/// Submits one numbered batch after another, each once the one before completed, until one is
+/// still pending after `wait`: the first that finds no room anywhere on its way.
+#[when(
+    expr = "producer {string} submits batches of tenant {string} with {int}-byte ids as {string} \
+            until one stays pending for {string}"
+)]
+async fn when_producer_submits_until_one_stays_pending(
+    world: &mut ScenarioWorld,
+    producer: String,
+    tenant: String,
+    id_bytes: usize,
+    sender: String,
+    wait: String,
+) {
+    let wait = parse_duration_text(&wait).assured("a scenario writes a literal duration");
+    for _ in 0..MOST_BATCHES_WITHOUT_PENDING {
+        nervix_primitives::task::consume_budget().await;
+        for number in world.numbered_records.next_of(&sender, 1) {
+            let row = relay_branch_parts::NumberedRecord::new(&sender, number);
+            submit_numbered_batch(world, &producer, &tenant, &row, id_bytes).await;
+            if !completes_within(world, &row.batch(), wait).await {
+                append_cucumber_log_line(&format!(
+                    "batch '{}' of producer '{producer}' stays pending for {wait:?}",
+                    row.batch()
+                ));
+                return;
+            }
+        }
+    }
+    panic!(
+        "each of {MOST_BATCHES_WITHOUT_PENDING} batches of '{sender}' completed within {wait:?}"
+    );
+}
+
+async fn submit_numbered_batch(
+    world: &mut ScenarioWorld,
+    producer: &str,
+    tenant: &str,
+    row: &relay_branch_parts::NumberedRecord,
+    id_bytes: usize,
+) {
+    let fields = world
+        .scenario_producer(producer)
+        .description()
+        .fields
+        .clone();
+    assert_eq!(
+        fields
+            .iter()
+            .map(|field| field.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["id", "amount", "tenant"]
+    );
+    let columns: Vec<ArrayRef> = vec![
+        StdArc::new(StringArray::from(vec![row.id(id_bytes)])),
+        StdArc::new(Int64Array::from(vec![row.amount()])),
+        StdArc::new(StringArray::from(vec![tenant])),
+    ];
+    let rows = RecordBatch::try_new(StdArc::new(SchemaField::arrow_schema(&fields)), columns)
+        .assured("the three columns match the producer schema checked above");
+    submit(
+        world,
+        producer.to_owned(),
+        row.batch(),
+        SubmittedBody::Rows(rows),
+        CreditUse::Exact,
+    )
+    .await;
+}
+
+/// Whether `batch`, which the Rust client submitted, completes within `wait`. Any other outcome
+/// fails the step, and a batch still pending then goes on being waited for.
+async fn completes_within(world: &mut ScenarioWorld, batch: &str, wait: Duration) -> bool {
+    let submission = world
+        .producers
+        .submissions
+        .get_mut(batch)
+        .unwrap_or_else(|| panic!("batch '{batch}' was never submitted"));
+    let SubmissionState::Native(native) = &mut submission.state else {
+        panic!("batch '{batch}' was not submitted through the Rust client");
+    };
+    if native.answered.is_none() {
+        let pending = native
+            .wait
+            .as_mut()
+            .assured("a batch without an outcome is still waited for");
+        let Ok(joined) = nervix_primitives::time::timeout(wait, pending).await else {
+            return false;
+        };
+        let result = joined.unwrap_or_else(|error| panic!("batch '{batch}' task: {error}"));
+        let answered = result.unwrap_or_else(|error| panic!("batch '{batch}': {error}"));
+        native.wait = None;
+        native.answered = Some(answered);
+    }
+    assert_outcome(world, batch.to_owned(), "completed", "").await;
+    true
+}
+
+#[then(expr = "every batch of {string} completes")]
+async fn then_every_numbered_batch_completes(world: &mut ScenarioWorld, sender: String) {
+    for number in 1..=world.numbered_records.sent_by(&sender) {
+        nervix_primitives::task::consume_budget().await;
+        let row = relay_branch_parts::NumberedRecord::new(&sender, number);
+        assert_outcome(world, row.batch(), "completed", "").await;
+    }
+}
+
 #[when(expr = "producer {string} submits batch {string} with one {int}-byte id")]
 async fn when_producer_submits_long_id(
     world: &mut ScenarioWorld,
@@ -1254,6 +1413,17 @@ async fn when_producer_submits_iceberg_file_bound_rows(
         CreditUse::Exact,
     )
     .await;
+}
+
+#[then(expr = "the last batch of {string} remains pending for {string}")]
+async fn then_last_numbered_batch_remains_pending(
+    world: &mut ScenarioWorld,
+    sender: String,
+    duration: String,
+) {
+    let last = world.numbered_records.sent_by(&sender);
+    let batch = relay_branch_parts::NumberedRecord::new(&sender, last).batch();
+    then_batch_remains_pending(world, batch, duration).await;
 }
 
 #[then(expr = "batch {string} remains pending for {string}")]

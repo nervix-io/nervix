@@ -319,6 +319,7 @@ mod rabbitmq_message_size;
 mod rabbitmq_no_ack_window;
 mod rabbitmq_properties;
 mod redis_tls;
+mod relay_branch_parts;
 mod relay_partitions;
 mod restarted_voter;
 mod runtime_settings;
@@ -948,6 +949,8 @@ struct ScenarioWorld {
     consumers: client_consumers::ScenarioConsumers,
     /// The distinct-tenant payloads the last generating step posted and no assertion has received.
     generated_payloads: generated_payloads::GeneratedPayloads,
+    /// How many numbered records each of the scenario's senders sent, and its running streams.
+    numbered_records: relay_branch_parts::NumberedRecords,
     /// The authentication counts one node exported before a scenario's attempts, which its
     /// assertions compare the node's later counts with.
     client_authentication_baseline: client_traffic::AuthenticationBaseline,
