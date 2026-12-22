@@ -27,11 +27,14 @@ use nervix_primitives::sync::{
 use super::EndpointRequestPlan;
 use crate::metrics::EndpointIntakeOutcome;
 
+#[derive(Clone)]
 pub(super) enum EndpointRequestPolicy {
     NoAck,
     Ack(EndpointRequestWindow),
 }
 
+/// An acknowledged ingestor's response window. A copy of it shares the window's capacity.
+#[derive(Clone)]
 pub(super) struct EndpointRequestWindow {
     capacity: Arc<EndpointRequestCapacity>,
     max: usize,

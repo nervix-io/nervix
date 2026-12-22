@@ -413,14 +413,17 @@ prepared the published runtime revision before the destination activates, so suc
 part in its activation deadline either. Every other planned handoff activates after the
 cluster-wide runtime-revision barrier of the command that moved it.
 Ownership-handoff engagement answers after admission is fenced and its force flush is requested.
-The coordinator then asks every participant at once to answer when its hold drains. Each participant
-observes its retained work and requests more flushes as the work moves. It streams the latest
-pending counts for timeout diagnostics and eventually answers drained. Capture requires that
-coordination identity's freeze, published with the drained answer, and the held gate.
+The coordinator then drains the hold. When the rows of the move can pass between cluster nodes it
+takes two steps, and asks every participant each of them at once: first to answer when its share
+handed on everything it held, and, once all of them have, to answer when its share settled. Otherwise
+it asks for the second step alone. Each participant observes its retained work and requests more
+flushes as the work moves. It streams the latest pending counts for timeout diagnostics and
+eventually answers drained. The answer to the second step publishes the freeze of the hold's
+coordination identity. Capture requires that freeze and the held gate.
 
 The [drain exchange](#drain-exchange) carries these questions with every other drain the
-coordinator asks the participant about. The receiver observes only holds already registered under
-the questions' identities.
+coordinator asks the participant about. Each question names the hold it asks about, and the receiver
+observes only holds already registered under that identity.
 
 A hold of an ingestor also waits until the ingestor's records are finished, wherever they are. While
 a participant's newest counts show outstanding acknowledgements, the coordinator asks each node that
@@ -535,7 +538,7 @@ using a different trust set from its peers will have its new connections refused
 restart, check voters and connectivity from the cluster status before returning it to service.
 
 For a renewal under the same CA, install the certificate and key together and then send the node
-SIGHUP, which [reloads its files](node-settings.md#reloading-node-files). If the candidate fails
+SIGHUP, which [reloads its files](node-file-reload.md). If the candidate fails
 validation, the node keeps the active bundle and logs the refusal. Plan a trust-anchor change across
 all nodes, including any that are offline when the other nodes change.
 
@@ -711,7 +714,7 @@ Emitter statements exchanged through the control plane use explicit `KEY` expres
 `WIRE_CONTRACT` fingerprint identifies the replicated changes of a domain's schedule, each with
 [what it depends on and the Models and unit records it
 writes](./consensus-storage-and-replication.md#domain-schedule-records), and that archived Model
-layout, including the structured conversion function and its optional written result type, the `parametrizer` Model with a required positive branch maximum, rate-limit clauses on NATS subject, Redis pub/sub and WebSocket connection ingestors, the error arms of each route and emitter with the changes an `ALTER` makes to them, an
+layout, including the structured conversion function and its optional written result type and the optional written result type of each JSON value read, the `parametrizer` Model with a required positive branch maximum, rate-limit clauses on NATS subject, Redis pub/sub and WebSocket connection ingestors, the error arms of each route and emitter with the changes an `ALTER` makes to them, an
 inferencer's required `WORKING MEMORY` policy, a WASM processor's required `MAX TABLE ELEMENTS`, a
 codec's `ISO8601`, `NANOS`, `MICROS`, `MILLIS` and `SECONDS` rules with their rounding words, the
 typed `payload` expression scope, the `list_range` call that selects consecutive list items,
@@ -733,13 +736,13 @@ retry policy's optional `GIVE UP AFTER`, the client emitter description a forwar
 receives with that limit, and the dataflow node status that says whether an emitter's retried
 failure is a misconfiguration and how long remains before it gives up its oldest retried unit,
 the partition-transition holdings answer with each unit's held, claiming, waiting and claimed
-key counts, and the [drain exchange](#drain-exchange)'s questions of every kind, an entity gate's
-drain, a paused domain's with the revision that paused it, each step of a backup cut's, a
-drop's report and the delivery of the records an ingestor's hold waits for, with their readings and
-answers. It also covers the states a forced recovery reports
-it reset, among them those [no replica keeps](./control-plane.md#what-each-graph-node-keeps), with
-the `no_replica` cause, in the committed schedule's ownership transitions and in a destination's
-answer to the recovery's preparation. Peers must match it exactly.
+key counts, and the [drain exchange](#drain-exchange)'s questions of every kind, each step of an
+entity gate's drain with the hold it asks about, a paused domain's with the revision that paused it,
+each step of a backup cut's, a drop's report and the delivery of the records an ingestor's hold
+waits for, with their readings and answers. It also covers the states a forced recovery reports it
+reset, among them those [no replica keeps](./control-plane.md#what-each-graph-node-keeps), with the
+`no_replica` cause, in the committed schedule's ownership transitions and in a destination's answer
+to the recovery's preparation. Peers must match it exactly.
 
 Execution-unit identities use an eight-byte rank with four-byte archive alignment. Single and
 partition relay grants retain that bounded footprint when other entities declare external
@@ -1199,9 +1202,17 @@ coordination identity. A question either settles, and the node answers it once i
 asked state, or stands, and the node acts on it and announces each new reading until the coordinator
 withdraws it:
 
-- **Entity.** Settles once the node's part of an entity gate's hold drained, as
-  [The Hold Of A Planned Move](./control-plane.md#the-hold-of-a-planned-move) and the gates of
-  model changes use it.
+- **Entity.** One step of the drain of an entity gate's hold, which the question names beside its own
+  identity. The relay step settles once the relays the hold closed handed on every batch they
+  accepted, whatever their readers hold. The hand-on step settles once the node's share of the hold
+  handed on everything it held, whatever its ingestors still wait for and whatever another participant
+  hands on to it later. The settle step settles once the share holds nothing and no acknowledgement of
+  its ingestors is outstanding, and then freezes what a planned move moves. A planned move asks for
+  the steps each phase of its hold needs, the next one once every participant answered, as
+  [Planned Ownership Handoffs](./control-plane.md#planned-ownership-handoffs-and-failover) explains.
+  The gate of a model change asks the settle step alone. A phase of its hold asks the hand-on step
+  before it when rows can pass between the cluster nodes the hold covers, because the next phase
+  relies on what every one of them handed on.
 - **Paused domain.** Stands. The node announces its part of a paused domain: whether an ingestor
   admits, a generator produces, an acknowledgement root is unresolved or an emitter holds a message.
   The coordinator finishes once every node's newest reading shows none of them. The question names
@@ -3599,7 +3610,7 @@ connection, or the deadline its caller named passes first, which fails the excha
 describes what it means for commits.
 
 Interconnect certificate, key, and CA files are one credential bundle, which a node reads again only
-when SIGHUP asks it to [reload its files](node-settings.md#reloading-node-files). The operator
+when SIGHUP asks it to [reload its files](node-file-reload.md). The operator
 signals once every file is installed, so a multi-file update cannot install a mixed generation. A
 candidate replaces the active bundle only when it is complete and valid, and only when every other
 file the reload reads passed its check too. Valid means it passes every check startup makes, as

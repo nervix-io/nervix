@@ -826,6 +826,12 @@ func serverLines(frame []byte, fields, keys []field) ([]string, error) {
 				return nil, err
 			}
 			return wasmStateRecordLines(id, record)
+		case session.ReplyBodyDescribeRecord:
+			record := new(session.DescribeRecord)
+			if err := union(value.Body, record); err != nil {
+				return nil, err
+			}
+			return describeRecordLines(id, record)
 		case session.ReplyBodyRequestRejected:
 			rejected := new(session.RequestRejected)
 			if err := union(value.Body, rejected); err != nil {
@@ -1721,6 +1727,181 @@ func wasmStateRecordLines(id uint64, record *session.WasmStateRecord) ([]string,
 	}
 }
 
+// describeRecordLines renders one part of a streamed DESCRIBE under the request it answers: its
+// kind, the typed facts it carries, then each line a reader prints for it. The request's terminal
+// outcome follows the last part as an ordinary command outcome.
+func describeRecordLines(id uint64, record *session.DescribeRecord) ([]string, error) {
+	switch record.BodyType() {
+	case session.DescribeRecordBodyDescribeStarted:
+		start := new(session.DescribeStarted)
+		if err := union(record.Body, start); err != nil {
+			return nil, err
+		}
+		entity := start.Entity(nil)
+		if entity == nil {
+			return nil, errors.New("a description lacks its entity")
+		}
+		node := entity.Node(nil)
+		if node == nil || node.Kind() == nil {
+			return nil, errors.New("a description lacks its node identity")
+		}
+		lines := []string{
+			fmt.Sprintf("REPLY %d DESCRIBE_STARTED statement=%d units=%d", id, start.Statement(), start.UnitCount()),
+			fmt.Sprintf("STATE domain=%s kind=%s name=%s", entity.Domain(), session.EnumNamesModelKind[*node.Kind()], node.Name()),
+		}
+		return describeLines(lines, start.LinesLength(), start.Lines), nil
+	case session.DescribeRecordBodyDescribeUnitRecord:
+		unit := new(session.DescribeUnitRecord)
+		if err := union(record.Body, unit); err != nil {
+			return nil, err
+		}
+		placement, err := statePlacement(unit.UnitType(), unit.Unit)
+		if err != nil {
+			return nil, err
+		}
+		lines := []string{fmt.Sprintf("REPLY %d DESCRIBE_UNIT placement=%s owner=%s", id, placement, orNone(unit.Owner()))}
+		switch unit.ResultType() {
+		case session.DescribeUnitResultStateInspectionCounts:
+			counts := new(session.StateInspectionCounts)
+			if err := union(unit.Result, counts); err != nil {
+				return nil, err
+			}
+			resident := "none"
+			if memory := counts.ResidentMemory(nil); memory != nil {
+				resident = fmt.Sprintf("private:%d,shared_input:%d", memory.PrivateBytes(), memory.SharedInputBytes())
+			}
+			lines = append(lines, fmt.Sprintf("DESCRIBE_COUNTS branches=%d rows=%d bytes=%d resident_memory=%s", counts.Branches(), counts.Rows(), counts.Bytes(), resident))
+		case session.DescribeUnitResultInferencerUnitFacts:
+			facts := new(session.InferencerUnitFacts)
+			if err := union(unit.Result, facts); err != nil {
+				return nil, err
+			}
+			lines = append(lines, fmt.Sprintf("DESCRIBE_INFERENCER branches=%d state_bytes=%d sessions=%d session_bytes=%d published_revision=%s persisted_revision=%s", facts.Branches(), facts.StateBytes(), facts.Sessions(), facts.SessionBytes(), optionalNumber(facts.PublishedRevision()), optionalNumber(facts.PersistedRevision())))
+			replica := new(session.InferencerReplicaFacts)
+			for r := 0; r < facts.ReplicasLength(); r++ {
+				if !facts.Replicas(replica, r) {
+					return nil, errors.New("an inferencer replica is missing")
+				}
+				lines = append(lines, fmt.Sprintf("DESCRIBE_REPLICA node=%s replicated_revision=%s", replica.Node(), optionalNumber(replica.ReplicatedRevision())))
+			}
+		case session.DescribeUnitResultStateInspectionRefused:
+			reason, err := describeRefusal(unit.Result)
+			if err != nil {
+				return nil, err
+			}
+			lines = append(lines, "DESCRIBE_REFUSED reason="+reason)
+		default:
+			return nil, fmt.Errorf("unknown description unit result %d", unit.ResultType())
+		}
+		return describeLines(lines, unit.LinesLength(), unit.Lines), nil
+	case session.DescribeRecordBodyDescribeMetricsRecord:
+		metrics := new(session.DescribeMetricsRecord)
+		if err := union(record.Body, metrics); err != nil {
+			return nil, err
+		}
+		return describeLines([]string{fmt.Sprintf("REPLY %d DESCRIBE_METRICS", id)}, metrics.LinesLength(), metrics.Lines), nil
+	case session.DescribeRecordBodyDescribeDetailsRecord:
+		details := new(session.DescribeDetailsRecord)
+		if err := union(record.Body, details); err != nil {
+			return nil, err
+		}
+		return describeLines([]string{fmt.Sprintf("REPLY %d DESCRIBE_DETAILS", id)}, details.LinesLength(), details.Lines), nil
+	case session.DescribeRecordBodyDescribeParametrizerOwner:
+		owner := new(session.DescribeParametrizerOwner)
+		if err := union(record.Body, owner); err != nil {
+			return nil, err
+		}
+		lines := []string{fmt.Sprintf("REPLY %d DESCRIBE_PARAMETRIZER_OWNER owner=%s", id, orNone(owner.Owner()))}
+		unit := new(session.DescribeParametrizerUnit)
+		for u := 0; u < owner.UnitsLength(); u++ {
+			if !owner.Units(unit, u) {
+				return nil, errors.New("a parametrizer unit is missing")
+			}
+			node := unit.Node(nil)
+			if node == nil || node.Kind() == nil {
+				return nil, errors.New("a parametrizer unit lacks its node identity")
+			}
+			placement, err := statePlacement(unit.UnitType(), unit.Unit)
+			if err != nil {
+				return nil, err
+			}
+			var result string
+			switch unit.ResultType() {
+			case session.ParametrizerUnitResultParametrizerUnitCounts:
+				counts := new(session.ParametrizerUnitCounts)
+				if err := union(unit.Result, counts); err != nil {
+					return nil, err
+				}
+				result = fmt.Sprintf("held=%d claiming=%d waiting=%d claimed=%d", counts.Held(), counts.Claiming(), counts.Waiting(), counts.Claimed())
+			case session.ParametrizerUnitResultStateInspectionRefused:
+				reason, err := describeRefusal(unit.Result)
+				if err != nil {
+					return nil, err
+				}
+				result = "refused=" + reason
+			default:
+				return nil, fmt.Errorf("unknown parametrizer unit result %d", unit.ResultType())
+			}
+			lines = append(lines, fmt.Sprintf("DESCRIBE_PARAMETRIZER_UNIT kind=%s name=%s placement=%s %s", session.EnumNamesModelKind[*node.Kind()], node.Name(), placement, result))
+		}
+		return describeLines(lines, owner.LinesLength(), owner.Lines), nil
+	case session.DescribeRecordBodyDescribeParametrizerTotals:
+		totals := new(session.DescribeParametrizerTotals)
+		if err := union(record.Body, totals); err != nil {
+			return nil, err
+		}
+		var result string
+		switch totals.ResultType() {
+		case session.ParametrizerTotalsResultParametrizerKeyTotals:
+			keys := new(session.ParametrizerKeyTotals)
+			if err := union(totals.Result, keys); err != nil {
+				return nil, err
+			}
+			result = fmt.Sprintf("pending=%d claimed=%d", keys.Pending(), keys.Claimed())
+		case session.ParametrizerTotalsResultStateInspectionRefused:
+			reason, err := describeRefusal(totals.Result)
+			if err != nil {
+				return nil, err
+			}
+			result = "refused=" + reason
+		default:
+			return nil, fmt.Errorf("unknown parametrizer totals result %d", totals.ResultType())
+		}
+		pending, claimed := totals.PendingLine(), totals.ClaimedLine()
+		if pending == nil || claimed == nil {
+			return nil, errors.New("parametrizer totals lack their lines")
+		}
+		return []string{
+			fmt.Sprintf("REPLY %d DESCRIBE_PARAMETRIZER_TOTALS %s", id, result),
+			"DESCRIBE_LINE " + text(pending),
+			"DESCRIBE_LINE " + text(claimed),
+		}, nil
+	default:
+		return nil, fmt.Errorf("unknown description record %d", record.BodyType())
+	}
+}
+
+// describeLines appends a DESCRIBE_LINE for each line a reader prints, as UTF-8 bytes.
+func describeLines(lines []string, length int, line func(int) []byte) []string {
+	for l := 0; l < length; l++ {
+		lines = append(lines, "DESCRIBE_LINE "+text(line(l)))
+	}
+	return lines
+}
+
+// describeRefusal names the typed reason a refused part of a description carries.
+func describeRefusal(read func(*flatbuffers.Table) bool) (string, error) {
+	refused := new(session.StateInspectionRefused)
+	if err := union(read, refused); err != nil {
+		return "", err
+	}
+	reason := refused.Reason()
+	if reason == nil {
+		return "", errors.New("a refused part of a description has no reason")
+	}
+	return session.EnumNamesStateInspectionRejection[*reason], nil
+}
+
 // wasmUnitLines renders one unit's WASM guest-state counts and its latest reset.
 func wasmUnitLines(state *session.WasmUnitStateFacts) ([]string, error) {
 	checkpoints := state.Checkpoints(nil)
@@ -2117,7 +2298,8 @@ func nodeInspectionLines(value *session.NodeInspection) ([]string, error) {
 				if !report.Lines(line, position) || line.Holder() == nil || line.Bytes() == nil {
 					return nil, errors.New("a held memory line lacks its holder or bytes")
 				}
-				lines = append(lines, fmt.Sprintf("NODE_HELD_LINE holder=%d bytes=%d", *line.Holder(), *line.Bytes()))
+				lines = append(lines, fmt.Sprintf("NODE_HELD_LINE holder=%s bytes=%d",
+					session.EnumNamesNodeHeldMemoryHolder[*line.Holder()], *line.Bytes()))
 			}
 		case session.NodeHeldMemoryNodeHeldMemoryUnavailable:
 			unavailable := new(session.NodeHeldMemoryUnavailable)

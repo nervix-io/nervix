@@ -61,7 +61,7 @@ action; a diagnostic node whose deadlock diagnostics cannot start refuses to sta
 that arrives while the node is still starting is held rather than lost: it takes effect once startup
 completes.
 
-SIGHUP never stops a node. It asks the node to [reload its files](node-settings.md#reloading-node-files)
+SIGHUP never stops a node. It asks the node to [reload its files](node-file-reload.md)
 and logs `file reload signal received; reloading the node's files`. The signal thread only hands the
 request to the node's reload owner, so a reload whose file read never returns holds up neither a
 termination signal nor the forced exit a repeated one asks for. Once the node's stop was requested,
@@ -379,8 +379,9 @@ observability, and console listeners and closes the client connections those lis
 Closing admission ends every session the listeners carry, native gRPC and console alike. Each
 session is told that the server is shutting down: it writes `SessionEnding` with reason
 `ServerShuttingDown` after the replies already queued for its client, and that ending is its last
-frame. The session reads nothing more from its client, so a native session's call ends with status
-`OK` right after the ending, and a console session's WebSocket closes normally right after it.
+frame. The native exchange then ends with gRPC status `OK`, and the console WebSocket closes
+normally. Outstanding commands still need their own outcome. A client reconnects and recovers
+them under their original execution references.
 Ending a session never waits for its client to read anything: the session stops at once, its
 subscriptions stop and release the relays they held, and every request it had not yet admitted is
 cancelled before admission and never begins an effect, so the client can send it again, with the
@@ -452,7 +453,10 @@ discards the body if it is still in the pause buffer.
 
 Endpoint ingestor close and terminal table clearing end each exact intake lifetime before withdrawing
 its binding. HTTP requests and WebSocket sessions that retained a route then see absent intake on
-later admission; a replacement ingestor does not reopen that retained lifetime. A request already
+later admission; a replacement ingestor does not reopen that retained lifetime. Only an ingestor
+whose quiesce is engaged when it closes leaves a stand-in that admits into that quiesce, and a
+node's termination engages the quiesce of every ingestor with its shutdown cause, which refuses
+whatever the mode, so the stand-in refuses too. A request already
 holding an intake lease may finish within the listeners' grace period. Endpoint definitions and
 intake leases are volatile publications and are reconstructed from the installed revision on startup.
 
@@ -882,15 +886,16 @@ nothing on its transport any more, so the node that takes the ingestor over can 
 again, as it does any record whose acknowledgement was open when the save ended.
 
 Each participant closes intake and boundary gates, requests a force flush and confirms its
-admission hold. The coordinator asks all participants at once when their part of the hold drains.
-Each participant tracks its own admitted work and keeps flushing it as it moves. It publishes its
-capture freeze under the retained hold when it answers that the hold has drained. Capture verifies
-both the held operation and its exact freeze identity, so a pending flush cannot make mutable state
-ready for capture.
+admission hold. The coordinator asks all participants at once to drain their part of the hold. Where
+rows can pass between nodes it asks twice: first until every participant handed on what it held, then
+until what arrived meanwhile has settled. Each participant tracks its own admitted work and keeps
+flushing it as it moves. It publishes its capture freeze under the retained hold when it answers the
+last question. Capture verifies both the held operation and its exact freeze identity, so a pending
+flush cannot make mutable state ready for capture.
 Frozen owners retain state until capture and activation finish. Preparation retains its original
 deadline, which bounds neither the hold nor the activation. A pending-drain timeout reports its node
-and counts,
-releases every attempted hold, and leaves independent schedule units available for later moves.
+and counts, releases every attempted hold, and leaves independent schedule units available for later
+moves.
 Engagement and the drain wait share the gate's deadline. A live participant that drains slowly
 costs the unit latency. If the connection breaks, a replacement stream can carry outstanding drain
 questions with their original coordination identities within the preparation deadline.
@@ -1973,11 +1978,11 @@ The phase records are the primary signal:
 | `warn` | `repeated termination signal received; abandoning graceful shutdown` |
 
 An interrupted stopping-node drain logs at `info` with the stopping node's `node_id` and the
-original `report`: `stopping-node drain interrupted: <observation>; remaining work can be retried
-at the observed leader`. The typed observation names an unconfirmed lease and its term, a move to
-a known leader, or a move with no leader known yet. A lease refusal says the same leader may still
-lead. The stopping node waits 25 ms and observes the leader again, which may be that same node;
-the diagnostic does not promise a retry after the stopping node's shutdown timeout.
+original `report`. The message is `stopping-node drain interrupted: <observation>; remaining
+work can be retried at the observed leader`. If the observation says the leader could not confirm
+its lease in a given term, the same node may still lead. When the observation reports a move, it
+names the new leader if known. While time remains in the shutdown budget, the stopping node waits
+25 ms and reads the current leader again before retrying the remaining drain.
 
 Other drain decisions and failures are logged beside them: `preserving operator cordon across graceful
 shutdown`, `moving this node's units to other nodes within the shutdown timeout`, `timed out reaching

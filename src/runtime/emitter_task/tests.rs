@@ -193,6 +193,38 @@ fn an_emitter_names_the_entity_its_lookup_failed_for_and_what_failed_it() {
     );
 }
 
+/// An emitter whose client names a TLS file the node cannot read shows that file with the reason,
+/// unless its connector describes the failure in its own words.
+#[test]
+fn an_emitter_names_the_tls_file_its_client_cannot_read_unless_its_connector_describes_it() {
+    let directory = tempfile::tempdir().assured("a temporary directory can be created");
+    let missing = directory.path().join("missing.pem");
+    let unread = || {
+        nervix_connector::read_tls_file(&missing, "TLS CA certificate")
+            .expect_err("nothing was written to the fixture's path")
+            .change_context(nervix_connector::EmitterOpenError::InvalidConfiguration {
+                connector: "HTTP",
+            })
+    };
+
+    let bare = unread().change_context(EmitterRuntimeError::InitializeConnector);
+    assert_eq!(
+        emitter_error_message(&bare),
+        format!(
+            "failed to read TLS CA certificate '{}': No such file or directory (os error 2)",
+            missing.display()
+        )
+    );
+
+    let described = unread()
+        .attach_printable("the connector's own description")
+        .change_context(EmitterRuntimeError::InitializeConnector);
+    assert_eq!(
+        emitter_error_message(&described),
+        "the connector's own description"
+    );
+}
+
 #[test]
 fn emitter_error_classification_is_explicit_for_every_context() {
     for retryable in [
