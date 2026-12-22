@@ -560,13 +560,133 @@ Feature: The records a correlator holds survive a crash of their only server, an
       """
     And HTTP receiver "shop" has captured exactly 4 requests
 
-    # Under two partitions both tenants lie in partition 1, so their first payment moves them there.
     Examples:
-      | cluster_size | replica_count | operation          | change                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-      | 1            | 0             | a graceful STOP    | STOP; START;                                                                                                                                                                                                                                                                                                                                                                                                                            |
-      | 3            | 1             | a graceful STOP    | STOP; START;                                                                                                                                                                                                                                                                                                                                                                                                                            |
-      | 3            | 1             | a move             | RELOCATE CORRELATOR settle_orders ONTO NODE node-2 IGNORE PREFERENCES; RELOCATE CORRELATOR remind_orders ONTO NODE node-2 IGNORE PREFERENCES;                                                                                                                                                                                                                                                                                           |
-      | 1            | 0             | a second partition | ALTER PARAMETRIZER by_tenant SET PARTITIONS 2;                                                                                                                                                                                                                                                                                                                                                                                          |
-      | 3            | 1             | a second partition | ALTER PARAMETRIZER by_tenant SET PARTITIONS 2;                                                                                                                                                                                                                                                                                                                                                                                          |
-      | 1            | 0             | a replacement      | BEGIN; DROP CORRELATOR remind_orders; CREATE CORRELATOR remind_orders LEFT FROM open_orders RIGHT FROM payments CORRELATE BY SCHEMA order_key LEFT INHERIT order_id RIGHT INHERIT order_id MATCH EARLIEST MAX TIME 40s ON CORRELATION TIMEOUT SEND TO unpaid_orders, DROP PARAMETRIZED BY by_tenant TO paid_orders SET tenant = left.tenant, order_id = left.order_id, item = left.item, amount = right.amount FLUSH IMMEDIATE; COMMIT; |
-      | 3            | 1             | a replacement      | BEGIN; DROP CORRELATOR remind_orders; CREATE CORRELATOR remind_orders LEFT FROM open_orders RIGHT FROM payments CORRELATE BY SCHEMA order_key LEFT INHERIT order_id RIGHT INHERIT order_id MATCH EARLIEST MAX TIME 40s ON CORRELATION TIMEOUT SEND TO unpaid_orders, DROP PARAMETRIZED BY by_tenant TO paid_orders SET tenant = left.tenant, order_id = left.order_id, item = left.item, amount = right.amount FLUSH IMMEDIATE; COMMIT; |
+      | cluster_size | replica_count | operation       | change                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+      | 1            | 0             | a graceful STOP | STOP; START;                                                                                                                                                                                                                                                                                                                                                                                                                            |
+      | 3            | 1             | a graceful STOP | STOP; START;                                                                                                                                                                                                                                                                                                                                                                                                                            |
+      | 3            | 1             | a move          | RELOCATE CORRELATOR settle_orders ONTO NODE node-2 IGNORE PREFERENCES; RELOCATE CORRELATOR remind_orders ONTO NODE node-2 IGNORE PREFERENCES;                                                                                                                                                                                                                                                                                           |
+      | 1            | 0             | a replacement   | BEGIN; DROP CORRELATOR remind_orders; CREATE CORRELATOR remind_orders LEFT FROM open_orders RIGHT FROM payments CORRELATE BY SCHEMA order_key LEFT INHERIT order_id RIGHT INHERIT order_id MATCH EARLIEST MAX TIME 40s ON CORRELATION TIMEOUT SEND TO unpaid_orders, DROP PARAMETRIZED BY by_tenant TO paid_orders SET tenant = left.tenant, order_id = left.order_id, item = left.item, amount = right.amount FLUSH IMMEDIATE; COMMIT; |
+      | 3            | 1             | a replacement   | BEGIN; DROP CORRELATOR remind_orders; CREATE CORRELATOR remind_orders LEFT FROM open_orders RIGHT FROM payments CORRELATE BY SCHEMA order_key LEFT INHERIT order_id RIGHT INHERIT order_id MATCH EARLIEST MAX TIME 40s ON CORRELATION TIMEOUT SEND TO unpaid_orders, DROP PARAMETRIZED BY by_tenant TO paid_orders SET tenant = left.tenant, order_id = left.order_id, item = left.item, amount = right.amount FLUSH IMMEDIATE; COMMIT; |
+
+  # A new partition count waits until no correlator holds an order, so both orders reach their
+  # timeout before the count changes. Under two partitions both tenants lie in partition 1, so their
+  # next order moves their branches there, each with its copy. A copy that still named the first
+  # order would report it a second time.
+  Scenario Outline: An order that was reported before its branch moved to another partition is reported only once on <cluster_size> nodes
+    Given HTTP receiver "shop" is running
+    And runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA placed_order (tenant STRING, order_id STRING, item STRING);
+      CREATE SCHEMA received_payment (tenant STRING, order_id STRING, amount I64);
+      CREATE SCHEMA paid_order (tenant STRING, order_id STRING, item STRING, amount I64);
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE SCHEMA order_key (order_id STRING);
+      CREATE JAQ JSON CODEC placed_orders_codec TO SCHEMA placed_order
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE JAQ JSON CODEC received_payments_codec TO SCHEMA received_payment
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE WIRE JSON SCHEMA placed_order_wire MODE STRICT (tenant string, order_id string, item string);
+      CREATE WIRE JSON CODEC placed_order_codec FROM WIRE SCHEMA placed_order_wire TO SCHEMA placed_order;
+      CREATE WIRE JSON SCHEMA paid_order_wire MODE STRICT (tenant string, order_id string, item string, amount integer);
+      CREATE WIRE JSON CODEC paid_order_codec FROM WIRE SCHEMA paid_order_wire TO SCHEMA paid_order;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY open_orders SCHEMA placed_order PARAMETRIZED BY by_tenant;
+      CREATE RELAY payments SCHEMA received_payment PARAMETRIZED BY by_tenant;
+      CREATE RELAY paid_orders SCHEMA paid_order PARAMETRIZED BY by_tenant;
+      CREATE RELAY unpaid_orders SCHEMA placed_order PARAMETRIZED BY by_tenant;
+      CREATE VHOST shop_host correlator-repartition-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT open_orders_endpoint ON shop_host PATH '/open-orders';
+      CREATE HTTP ENDPOINT payments_endpoint ON shop_host PATH '/payments';
+      CREATE HTTP ENDPOINT INGESTOR open_orders_ingestor FROM open_orders_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING placed_orders_codec
+        TO open_orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE HTTP ENDPOINT INGESTOR payments_ingestor FROM payments_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING received_payments_codec
+        TO payments INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE CORRELATOR remind_orders
+        LEFT FROM open_orders
+        RIGHT FROM payments
+        CORRELATE BY SCHEMA order_key LEFT INHERIT order_id RIGHT INHERIT order_id
+        MATCH EARLIEST
+        MAX TIME 5s
+        ON CORRELATION TIMEOUT SEND TO unpaid_orders, DROP
+        PARAMETRIZED BY by_tenant
+        TO paid_orders
+          SET tenant = left.tenant, order_id = left.order_id, item = left.item, amount = right.amount
+          FLUSH IMMEDIATE;
+      CREATE HTTP CLIENT shop_api CONFIG {
+        'endpoint' = '{{http_receiver.shop}}', 'timeout_ms' = 60000
+      };
+      CREATE HTTP REQUEST EMITTER paid_orders_output FROM paid_orders
+        TO shop_api METHOD 'POST' PATH '/paid'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING paid_order_codec
+        INHERIT ALL FLUSH IMMEDIATE;
+      CREATE HTTP REQUEST EMITTER unpaid_orders_output FROM unpaid_orders
+        TO shop_api METHOD 'POST' PATH '/unpaid'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING placed_order_codec
+        INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    And http payload is posted to node "node-1" with host "correlator-repartition-{{test_id}}.example.com" path "/open-orders"
+      """
+      [{"tenant":"acme","order_id":"o-1","item":"chair"},{"tenant":"beta","order_id":"o-1","item":"table"}]
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 2;
+      """
+    And http payload is posted to node "node-1" with host "correlator-repartition-{{test_id}}.example.com" path "/open-orders"
+      """
+      [{"tenant":"beta","order_id":"o-2","item":"vase"},{"tenant":"acme","order_id":"o-2","item":"lamp"}]
+      """
+    Then within "90s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
+    And within "120s" HTTP receiver "shop" receives at least 4 requests
+    # An order that a copy brought back would be reported as soon as its branch starts, because its
+    # time has passed.
+    When physical time passes for "2s"
+    Then HTTP receiver "shop" captured one request that is
+      """
+      POST /unpaid
+
+      {"tenant":"acme","order_id":"o-1","item":"chair"}
+      """
+    And HTTP receiver "shop" captured one request that is
+      """
+      POST /unpaid
+
+      {"tenant":"beta","order_id":"o-1","item":"table"}
+      """
+    And HTTP receiver "shop" captured one request that is
+      """
+      POST /unpaid
+
+      {"tenant":"acme","order_id":"o-2","item":"lamp"}
+      """
+    And HTTP receiver "shop" captured one request that is
+      """
+      POST /unpaid
+
+      {"tenant":"beta","order_id":"o-2","item":"vase"}
+      """
+    And HTTP receiver "shop" has captured exactly 4 requests
+
+    Examples:
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 1             |
