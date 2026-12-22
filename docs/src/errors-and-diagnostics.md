@@ -2929,6 +2929,18 @@ several records names none of them, so the emitter divides the request into one 
 record, and only a record the receiver refuses alone is rejected; a `413` for several records is
 instead a misconfiguration whose reason names the emitter's `BATCH MAX SIZE`.
 
+Every OTEL failure keeps the typed cause it came from beneath the connector's context. A
+configuration the emitter cannot open with keeps the contract's `ClientConfigError` or
+`HttpClientConfigError` beneath `EmitterOpenError::InvalidConfiguration`, and the URL parser's or
+Tonic's error, or the value error of a `RESOURCE` attribute, beneath an `OtelClientConfigError` that
+names what it refuses. An export that ended without an answer keeps Reqwest's error without its
+request URL, Tonic's status, Prost's decode error or the gzip I/O error beneath `OtelExportError`,
+and an answered status that ends the write is an `OtlpAnswerError` holding that status. The emitter
+describes each failure by its rendered report, which `DESCRIBE EMITTER` shows, such as
+`OTEL HTTP export returned non-retryable status 401 Unauthorized`. A gRPC export without an answer
+is described by its status's code and message instead, because Tonic renders a status's source in
+its debug form.
+
 The Sentry emitter classifies an answer that did not take its envelope once, where its status still
 has its type, against the [outcomes](connector-contract.md#failure-and-observation) the event entity
 declares. A `400`, `413` or `422` rejects its event with the status as its code, a
