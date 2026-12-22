@@ -2366,7 +2366,7 @@ async fn accepted_work_branch_input_keeps_acknowledgements_alive_during_wait() {
     for branch in branches {
         let branch = branch.assured("the retained branch is valid");
         assert_eq!(branch.message_count(), 3);
-        for acks in branch.acks {
+        for acks in &branch.acks {
             acks.ack_success();
         }
     }

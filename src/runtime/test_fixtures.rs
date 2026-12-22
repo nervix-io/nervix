@@ -42,6 +42,7 @@ use nervix_wasm::{
 };
 
 use super::{
+    branch_work::DecidingView,
     wasm_output::{WasmMaterializedOutput, WasmOutputError, WasmOutputValidator},
     wasm_processor::wasm_envelope_from_relay_batch,
     *,

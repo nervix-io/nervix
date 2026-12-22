@@ -961,7 +961,7 @@ mod tests {
 
     use super::{
         RecordMetadataColumns, RelayMessage, RelayRecordBatch, RelayRecordBatchError,
-        RelayRecordBatchOperation, RelayRecordBatchSidecar,
+        RelayRecordBatchOperation, RelayRecordBatchSidecar, RowAcks,
         build_stream_record_batch_preserving_acks,
     };
     use crate::{
@@ -1304,12 +1304,8 @@ mod tests {
     fn taking_messages_moves_only_their_acknowledgements_and_leaves_a_refused_batch_whole() {
         let schema = test_schema();
         let mut batch = test_batch(&schema, &[10, 20, 30]);
-        let mut completions = Vec::new();
-        for acks in &mut batch.acks {
-            let (root, completion) = AckSet::root();
-            *acks = root;
-            completions.push(completion);
-        }
+        let (roots, completions): (Vec<_>, Vec<_>) = (0..3).map(|_| AckSet::root()).unzip();
+        batch.acks = roots.into();
 
         let messages = batch
             .take_messages(&[1])
@@ -1436,7 +1432,7 @@ mod tests {
         let schema = test_schema();
 
         let mut missing_acks = test_batch(&schema, &[10]);
-        missing_acks.acks.clear();
+        missing_acks.acks = RowAcks::default();
         let ack_failure = missing_acks
             .try_into_messages()
             .expect_err("message materialization requires one ACK set per row");

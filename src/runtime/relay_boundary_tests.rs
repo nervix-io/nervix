@@ -705,7 +705,7 @@ async fn concrete_relay_reuses_branch_collapse_for_runtime_consumers() {
         .expect("first fan-in should receive")
         .expect("first fan-in should stay open");
     assert_eq!(received.message_count(), 1);
-    for ack in received.acks {
+    for ack in &received.acks {
         ack.ack_success();
     }
     let received = timeout(Duration::from_secs(1), second_fan_in.recv())
@@ -713,7 +713,7 @@ async fn concrete_relay_reuses_branch_collapse_for_runtime_consumers() {
         .expect("second fan-in should receive")
         .expect("second fan-in should stay open");
     assert_eq!(received.message_count(), 1);
-    for ack in received.acks {
+    for ack in &received.acks {
         ack.ack_success();
     }
     acks.ack_success();

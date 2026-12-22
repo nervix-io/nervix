@@ -1,7 +1,7 @@
 //! What a processor branch task spends on each batch it handles, measured through its production
-//! owner: a junction, which passes every batch on, a reorderer, which holds what it takes for a
-//! millisecond and then releases it in order, and a correlator, whose right batches match every
-//! row its left batches left waiting.
+//! owner: a junction, which passes every batch on, the same junction with every batch counted in its
+//! branch, a reorderer, which holds what it takes for a millisecond and then releases it in order,
+//! and a correlator, whose right batches match every row its left batches left waiting.
 
 use std::{num::NonZeroUsize, time::Duration};
 
@@ -36,6 +36,10 @@ fn processor_branch_benches(criterion: &mut Criterion) {
         .expect("benchmark runtime must build");
     for (case, label) in [
         (ProcessorBranchBenchmarkCase::Junction, "junction"),
+        (
+            ProcessorBranchBenchmarkCase::CountedJunction,
+            "counted_junction",
+        ),
         (ProcessorBranchBenchmarkCase::Reorderer, "reorderer"),
         (ProcessorBranchBenchmarkCase::Correlator, "correlator"),
     ] {

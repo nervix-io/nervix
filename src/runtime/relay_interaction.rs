@@ -40,7 +40,7 @@ use error_stack::Report;
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use indexmap::IndexMap;
 use meticulous::OptionExt as _;
-use nervix_models::{DiscardedWorkKind, RelayName, Unit};
+use nervix_models::{AckMode, DiscardedWorkKind, RelayName, Unit};
 use nervix_primitives::sync::{Arc, CancellationToken, mpsc, watch};
 use thiserror::Error;
 

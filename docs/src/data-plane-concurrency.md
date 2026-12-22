@@ -2153,7 +2153,9 @@ decision of the partition the key left changes nothing.
 Under it a holder updates a constant number of fields and reads the domain's clock at most once. It
 takes no other lock and never waits, so the critical section bounds every wait for it. Two tasks
 meet at it only when they move messages of the same branch on the same node. The lock orders the
-count's updates and makes no lock-free claim, so no Loom model applies.
+count's updates and makes no lock-free claim, so no Loom model applies. `just bench-processor-branches`
+measures what the count adds to a batch: its `counted_junction` cases hand a branch task the batches
+of its `junction` cases, each counted from before the hand-over until its reader has answered.
 
 **The owner's rounds.** At each expiry scan the owner reads its clock and chooses the branches that
 took no input for their `TTL`. It asks every node that runs a part of the domain's graph, and every

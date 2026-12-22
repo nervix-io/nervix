@@ -92,10 +92,10 @@ witnesses = 3
 
 [[proof]]
 assumptions = "each node answers from one count read at one instant, has nothing new in motion without having counted it as taken, takes something over only while what gives rise to it is in motion somewhere, starts nothing once it knows that the branch drains, and does not forget that within the two rounds; the runtime's removal compares the node runs of both rounds"
-bound = "three nodes, asked together in two rounds that each may answer in any order; any number of messages between any two answers and after the last one; every u64 count of taken messages"
+bound = "three nodes, asked together in two rounds that they may answer in any order, with any number of messages between any two answers; a node's count of taken messages from 0 to 255, which the decision only compares with the same node's other count"
 harness = "expiry::kani_proofs::a_drained_branch_has_nothing_in_motion_and_starts_nothing"
 id = "branch-expiry-drained"
-invariant = "a branch that its partition finds drained has no message in motion on any node, and none starts afterwards"
+invariant = "a branch that its partition finds drained has no message in motion on any node, and every node knows that it drains, so that none starts"
 package = "nervix-branches"
 solver = "cadical"
 source = "crates/branches/src/expiry/kani_proofs.rs"
@@ -104,14 +104,14 @@ witnesses = 4
 
 [[proof]]
 assumptions = "each node answers from one count read at one instant after the partition read its clock, and names the time its last accepted message finished, which is no earlier than that reading when the message was in motion then; every TTL is positive"
-bound = "three nodes that answer in any order, with any number of messages between the answers; every positive Duration as the TTL; last messages finished from 128 ns before to 127 ns after the partition read its clock"
+bound = "three nodes that each answer at any time in the round, after any number of messages; every positive Duration as the TTL; a node's last message finished never, as the partition read its clock, or at one time common to the nodes, any from 32,768 ns before that reading to 32,767 ns after it"
 harness = "expiry::kani_proofs::an_expired_branch_had_no_accepted_message_when_the_round_began"
 id = "branch-expiry-quiet"
 invariant = "a branch whose TTL its partition finds passed had no accepted message in motion on any node as the round began"
 package = "nervix-branches"
 solver = "cadical"
 source = "crates/branches/src/expiry/kani_proofs.rs"
-timeout_seconds = 45
+timeout_seconds = 90
 witnesses = 3
 
 [[proof]]

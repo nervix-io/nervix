@@ -12,7 +12,7 @@ use std::num::NonZeroUsize;
 use arch_into::ArchInto as _;
 use meticulous::ResultExt as _;
 use nervix_models::{
-    CreateSchema, FieldName, ModelName, ParseAsType, RelayName, SchemaName, Timestamp,
+    AckMode, CreateSchema, FieldName, ModelName, ParseAsType, RelayName, SchemaName, Timestamp,
 };
 use nervix_primitives::unmodeled::sync::OnceLock;
 
@@ -20,9 +20,9 @@ use super::*;
 use crate::{
     runtime::{
         BranchKey, DomainClockAccessError, DomainClockLifecycle, NodeQuiesceCounters,
-        RelayBroadcast, RelayRecordBatch, RelayRuntimeFanIn, RuntimeInputCollectPolicy, domain,
-        force_flush::DomainForceFlush, test_domain_clock, test_domain_clock_authority,
-        unpaced_domain_state,
+        RelayBroadcast, RelayRecordBatch, RelayRuntimeFanIn, RuntimeInputCollectPolicy,
+        branch_work::WorkOrigin, domain, force_flush::DomainForceFlush, test_domain_clock,
+        test_domain_clock_authority, test_fixtures::counted_branch, unpaced_domain_state,
     },
     runtime_ack::{AckOutcome, AckSet},
     runtime_schema::{CompiledSchema, RuntimeValue, compile_schema, test_runtime_row},
@@ -538,6 +538,55 @@ async fn collection_deadline_releases_every_row_for_its_branch() {
         panic!("collection timer must release input")
     };
     assert_eq!(batch.message_count(), 2);
+}
+
+/// An emitter and a reingestor read a branch from outside it. The branch waits for the answer of an
+/// attached one, however long that collects its input. A detached one never answers, so its input
+/// is in motion in the branch only until it has it.
+#[nervix_primitives::test]
+async fn a_batch_leaves_its_branch_once_a_detached_reader_outside_it_has_it() {
+    for (mode, counted) in [(AckMode::Attached, true), (AckMode::Detached, false)] {
+        nervix_primitives::task::consume_budget().await;
+        let policy = RuntimeInputCollectPolicy {
+            interval: std::time::Duration::from_secs(60),
+            max_batch_size: None,
+        };
+        let (input, broadcast) = source("events", 1, Some(policy));
+        let (_shutdown_tx, shutdown_rx) = nervix_primitives::sync::watch::channel(false);
+        let mut interaction: RelayInteraction =
+            RelayInteraction::new(vec![input.outside_branches(mode)], shutdown_rx, None, None)
+                .expect("interaction must build");
+        let acme = counted_branch("acme");
+        let mut acks = AckSet::empty();
+        acks.hold(
+            acme.start(WorkOrigin::Accepted)
+                .expect("a living branch takes input"),
+        );
+        broadcast
+            .broadcast(batch_with(1, branch("acme"), acks))
+            .await
+            .expect("batch must queue");
+        assert!(
+            acme.read().accepted,
+            "a batch that no reader has taken yet is in motion"
+        );
+
+        let mut ready = interaction.inputs.pending_snapshot();
+        let ReadyInput::Batch(source, batch, _work) =
+            interaction.inputs.try_recv_snapshot(&mut ready)
+        else {
+            panic!("the queued batch must be ready")
+        };
+        assert!(
+            interaction
+                .inputs
+                .accept(source, batch)
+                .expect("the batch must enter its collection")
+                .is_none(),
+            "the batch waits for the end of its collection"
+        );
+        assert_eq!(acme.read().accepted, counted, "in an {mode:?} reader");
+    }
 }
 
 #[nervix_primitives::test]

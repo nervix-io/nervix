@@ -105,7 +105,7 @@ The registered families cover the decisions listed below.
 | Float conversions | `nervix-vm` | `conversion-float-whole-` for `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `u64` and `i64`, and `conversion-float-narrowing` | Full width: every `F64` bit pattern, against each integer type's range and against `F32` | [Conversions](./filter-map-functions.md#conversions) |
 | Parametrizer branch shares | `nervix-models` | `branch-shares-limit`, `branch-shares-partition`, `branch-shares-unit`, `branch-shares-groups` | Full width: every positive `u64` total, positive `u16` count for direct and inherited layouts, and `u32` partition index | [The Branch Maximum](./relay.md#the-branch-maximum) |
 | Branch lifetimes of published state | `nervix-branches` | `branch-lifetime-own`, `branch-lifetime-order`, `branch-lifetime-creation` | Full width: every pair of `Option<u64>` incarnations, the branch's and the published state's | [The lifetimes of a branch key](./data-plane-concurrency.md#the-lifetimes-of-a-branch-key) |
-| Idle and draining branches | `nervix-branches` | `branch-expiry-quiet`, `branch-expiry-drained` | Three nodes that answer in any order, with any number of messages between any two answers: every `u64` count of taken messages, every positive `Duration` as the `TTL`, and last messages finished from 128 ns before to 127 ns after the round began | [What a branch has in motion](./data-plane-concurrency.md#what-a-branch-has-in-motion) |
+| Idle and draining branches | `nervix-branches` | `branch-expiry-quiet`, `branch-expiry-drained` | Three nodes that answer in any order, with any number of messages between any two answers: counts of taken messages up to 255, which the rule only compares, every positive `Duration` as the `TTL`, and last messages finished never, as the round began, or at any one time from 32,768 ns before that to 32,767 ns after it | [What a branch has in motion](./data-plane-concurrency.md#what-a-branch-has-in-motion) |
 
 Each family's decision meets all four criteria. The relay decides whether a batch fits, and a
 one-byte error keeps a batch waiting when it fits or admits one that does not. Its packed budget
@@ -148,8 +148,8 @@ nodes answer one after another while messages move between them, so a rule that 
 or overlooks a message that was finished since, removes a branch with a message still in it. The
 proofs run the production decisions over every answer three nodes can give while they start, pass on
 and finish any number of messages between their answers. The expired branch had no accepted message in
-motion as the round began, and the drained one has nothing in motion after its second round and
-starts nothing later.
+motion as the round began. The drained one has nothing in motion after its second round, and every
+node knows that it drains, so nothing starts in it later.
 
 ### Where Another Method Owns The Claim
 
@@ -282,10 +282,12 @@ remainder boundary.
 
 Every proof names its solver, CaDiCaL for all current proofs, and its budget in `timeout_seconds`.
 The budget is 45 seconds unless measurement shows a proof needs more: the bounded writer's two step
-proofs have 90 seconds after the accepting step timed out at 45. The runner also bounds each
-verifier invocation, compilation included, at 600 seconds. A timeout leaves the claim unverified
-and fails the run. A proof that does not finish is split by its natural partition, by unit, by
-membership or by step as the families above are, and never shrunk below the claim it registers.
+proofs have 90 seconds after the accepting step timed out at 45, and so has the proof about an idle
+branch, which took 39 seconds on a busy host because the times in it pass through a timestamp's
+calendar arithmetic. The runner also bounds each verifier invocation, compilation included, at 600
+seconds. A timeout leaves the claim unverified and fails the run. A proof that does not finish is
+split by its natural partition, by unit, by membership or by step as the families above are, and
+never shrunk below the claim it registers.
 
 ## Negative Qualification
 
@@ -307,6 +309,7 @@ ClickUp task. The mutation is never committed. The families were qualified this 
 | Float conversions | The whole-number check removed, the integer range limit made inclusive, the `F32` underflow check removed and the overflow check widened to the infinities, each alone | The largest subnormal converted to `U8` as 0; 256 converted to `U8` and 2^63 to `I64`, each saturated; -6.44e-232 narrowed to zero; `inf` refused although it keeps its value |
 | Parametrizer branch shares | The remainder boundary made inclusive, then the minimum share removed in a separate run | An extra share and an overflow at the boundary, and a partition with no share after removing the minimum |
 | Branch lifetimes of published state | The arm that makes state naming no lifetime unparametrized work's own removed; a later lifetime required to be more than one ahead; a created branch leaving a later lifetime's state; a removed branch leaving its own state; each alone | Unparametrized work withdrawing its own state; the next lifetime's state withdrawn instead of left, at incarnations 15852670688344145918 and one above; a created branch leaving incarnation 14411518807585587193's state; a removed branch leaving its own |
+| Idle and draining branches | A node's counts of taken messages not compared; the first round of answers ignored; a node that has not heard of the drain passed over; the time at which a node finished its last message ignored; accepted messages in motion ignored; only the first such time read; a finish after the clock reading taken for a `TTL` that has passed; each alone | A branch removed while a message travelled from one node to another and back between their answers, once with every node idle in the first round and once with all of them busy in it; a message started right after the answer of the node that had not heard; a branch expired although a node finished its last message 31 nanoseconds after the clock reading, although every node had one in motion, although the second of two finishes fell on the reading itself, and 8,192 nanoseconds before the finish under a `TTL` of one nanosecond |
 
 The runner itself is qualified the same way: an impossible witness, a harness missing from the
 inventory and an unwinding bound too small for the registered depth each fail the run. The proofs

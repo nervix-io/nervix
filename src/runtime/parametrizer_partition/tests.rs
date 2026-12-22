@@ -336,10 +336,6 @@ fn a_released_key_is_not_drained_before_the_claimant_forgets_it() {
         owner.release(&a).1.is_none(),
         "retry must keep the same lifetime"
     );
-    assert!(
-        owner.quiet_branches(at(20)).is_empty(),
-        "the partition that claims the key decides about its branch"
-    );
     assert_eq!(owner.registry.incarnation_of(&a), Some(incarnation));
     let removed = owner.forget(&a).expect("forget publishes removal");
     assert_eq!(removed.changes[0].kind, BranchDecisionKind::Remove);

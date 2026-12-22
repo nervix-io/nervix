@@ -191,6 +191,29 @@ impl OpenWindowFixture {
         }
     }
 
+    /// Have the window close once its oldest row is `width` old, instead of by count.
+    fn close_by_time(&mut self, width: Duration) {
+        let window = self
+            .template
+            .processors
+            .get_mut(&self.processor)
+            .expect("the template declares the fixture's processor");
+        let RelayProcessorOperationTemplate::WindowProcessor {
+            width_messages,
+            step_messages,
+            width_duration,
+            step_duration,
+            ..
+        } = &mut window.operation
+        else {
+            panic!("the fixture's processor is a window");
+        };
+        *width_messages = None;
+        *step_messages = None;
+        *width_duration = Some(width);
+        *step_duration = Some(width);
+    }
+
     /// A runtime over a fresh state database whose admitted work goes through `executor`, with
     /// the fixture's domain installed and its processor's state identity published.
     fn runtime(&self, executor: Executor, directory: &tempfile::TempDir) -> (Runtime, DomainName) {
@@ -2058,6 +2081,68 @@ async fn the_rows_that_go_with_a_removed_branch_are_counted() {
             branch.key
         );
     }
+}
+
+/// A draining branch starts no result of its own, so a window it has open stays open at its time.
+/// The branch lives again when its partition gets another owner, and the window closes then without
+/// waiting for input.
+#[nervix_primitives::test]
+async fn a_window_closes_by_time_once_its_draining_branch_lives_again() {
+    let mut fixture = OpenWindowFixture::new();
+    fixture.close_by_time(Duration::from_millis(1));
+    let directory = tempfile::tempdir().expect("the state directory opens");
+    let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
+    attach_loopback_cluster(&runtime, &named::<ClusterNodeName>("node-1")).await;
+    let partition = parametrize(&mut fixture, &runtime, &domain);
+    let _output = fixture.start_output(&runtime, &domain);
+    let key = string_branch_key("tenant", "acme");
+    let acme = key.clone().expect("the fixture's branch has a key");
+    let incarnation = partition.place(&acme, Timestamp::from_unix_nanos(10)).await;
+    let branch = OpenBranch {
+        key,
+        incarnation,
+        latency: 10,
+    };
+    fixture
+        .store_checkpoints(&runtime, &domain, 5, std::slice::from_ref(&branch))
+        .await;
+    partition.publish(2, [(acme.clone(), incarnation, BranchDecisionKind::Drain)]);
+    let work = runtime
+        .branch_work(&domain, &named("by_tenant"), &acme, incarnation)
+        .expect("the node counts the branch its partition holds");
+    let task = fixture
+        .build_branch(
+            &runtime,
+            &domain,
+            &branch.key,
+            ProcessorBranchLifetime::Restored,
+            incarnation,
+        )
+        .await;
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        work.read().taken,
+        0,
+        "the window's time passed long ago, and the draining branch made nothing of its row"
+    );
+
+    partition.replace(3, [(acme, incarnation)]);
+    timeout(WAIT, async {
+        while work.read().taken == 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the window closes once its branch lives again");
+    fixture
+        .end_branch(
+            &runtime,
+            &domain,
+            &branch.key,
+            &task,
+            ProcessorBranchStopMode::Evict,
+        )
+        .await;
 }
 
 /// A processor whose restore is waiting refuses to checkpoint or reset its unrestored branches

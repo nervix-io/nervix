@@ -1566,7 +1566,7 @@ mod tests {
             .await
             .expect("the relay delivers the generated batch")
             .expect("the attached consumer stays open");
-        let [accepted, refused] = delivered.acks.as_slice() else {
+        let [accepted, refused] = &*delivered.acks else {
             panic!("the consumer must receive one acknowledgement for each generated row");
         };
         assert_eq!(

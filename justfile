@@ -4459,9 +4459,10 @@ coverage-emitter-flush output="target/emitter-flush.lcov": build-web-console
 bench-relay-interaction *args: build-web-console
     cargo bench --package nervix-server --bench relay_interaction --features benchmarks -- {{ args }}
 
-# Measure what a processor branch task spends on each batch it handles, through a junction, a
-# reorderer that releases what it holds every millisecond, and a correlator whose right batches
-# match its left ones, at 1, 16 and 256 rows. Extra arguments are forwarded to Criterion.
+# Measure what a processor branch task spends on each batch it handles, through a junction, the same
+# junction with every batch counted in its branch, a reorderer that releases what it holds every
+# millisecond, and a correlator whose right batches match its left ones, at 1, 16 and 256 rows. Extra
+# arguments are forwarded to Criterion.
 bench-processor-branches *args: build-web-console
     cargo bench --package nervix-server --bench processor_branches --features benchmarks -- {{ args }}
 

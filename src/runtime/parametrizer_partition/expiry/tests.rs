@@ -234,6 +234,20 @@ fn a_key_that_moved_while_the_nodes_answered_is_left_to_its_new_partition() {
 }
 
 #[test]
+fn a_released_branch_is_left_to_the_partition_that_claims_it() {
+    let mut owner = owner_of(4);
+    let acme = tenant("acme");
+    owner.place(acme.clone(), second(1));
+    assert_eq!(
+        owner.quiet_branches(second(20)),
+        [named(&owner, &acme)],
+        "its TTL has passed long ago"
+    );
+    owner.release(&acme);
+    assert_eq!(owner.quiet_branches(second(20)), []);
+}
+
+#[test]
 fn a_draining_branch_waits_for_a_node_that_missed_the_decision_or_took_something() {
     let mut owner = owner_of(4);
     let acme = tenant("acme");

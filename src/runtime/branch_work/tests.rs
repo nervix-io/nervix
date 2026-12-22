@@ -1,3 +1,4 @@
+use meticulous::ResultExt as _;
 use nervix_models::DomainName;
 
 use super::*;

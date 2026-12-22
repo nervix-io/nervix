@@ -14,9 +14,9 @@
 
 use super::*;
 use crate::runtime::{
+    branch_work::WorkOrigin,
     emitter_ordering_group::EvaluatedOrderingGroups,
     emitter_retry::EmitterGiveUp,
-    branch_work::WorkOrigin,
     row_acks::RowAcks,
     test_fixtures::{
         counted_branch, emitter_context, input_batch, input_batch_with, input_schema, named,
@@ -328,7 +328,7 @@ fn publish_batch_rejects_misaligned_groups_and_row_updates() {
         }
     );
 
-    delivered.batch.acks.clear();
+    delivered.batch.acks = RowAcks::default();
     let error = delivered
         .mark_delivered(0, DeliveredAcknowledgements::Host)
         .expect_err("delivery requires the row's acknowledgement set");

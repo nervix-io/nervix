@@ -39,11 +39,13 @@ use nervix_primitives::sync::{
 use nervix_recovery::Discarded as _;
 
 use super::{
-    DomainRoutingSnapshot, NodeQuiesceCounters, NodeQuiesceWorkGuard, PreparedProcessorBranch,
-    ProcessorBranchLifetime, ProcessorBranchTask, ProcessorRuntimeContext, RelayBoundaryFanout,
-    RelayBoundaryServices, RelayOwnerTask, RelayPartitioning, RelayRecordBatch, RelayRuntimeFanIn,
-    RetainedStateOpening, Runtime, RuntimeEnvironment, RuntimeSettings, ScheduledStateAssignment,
-    ScheduledStateIdentity, TaskStopWait, planning,
+    BranchKey, DomainRoutingSnapshot, NodeQuiesceCounters, NodeQuiesceWorkGuard,
+    PreparedProcessorBranch, ProcessorBranchLifetime, ProcessorBranchTask, ProcessorRuntimeContext,
+    RelayBoundaryFanout, RelayBoundaryServices, RelayOwnerTask, RelayPartitioning,
+    RelayRecordBatch, RelayRuntimeFanIn, RetainedStateOpening, Runtime, RuntimeEnvironment,
+    RuntimeSettings, ScheduledStateAssignment, ScheduledStateIdentity, TaskStopWait,
+    branch_work::{BranchWork, DecidingView, WorkOrigin},
+    planning,
     processor_branch_task::{
         ProcessorBranchInput, ProcessorBranchStopMode, stop_processor_branch_task,
     },
@@ -51,7 +53,7 @@ use super::{
 use crate::{
     registry::{PlannedModel, parametrized_node_specs_from_models},
     runtime_ack::{AckRootTracker, AckSet},
-    runtime_schema::{CompiledSchema, RuntimeRecordBatch, compile_schema},
+    runtime_schema::{CompiledSchema, RuntimeRecordBatch, RuntimeValue, compile_schema},
 };
 
 fn name<T: std::str::FromStr>(text: &str) -> T
@@ -451,7 +453,7 @@ impl ProcessorBranchFixture {
             None,
             batch,
             super::RecordMetadataColumns::from_ingestion_nanos(vec![0; rows]),
-            (0..rows).map(|_| acks()).collect(),
+            (0..rows).map(|_| acks()).collect::<Vec<_>>(),
         )
         .assured("fixture batches carry one acknowledgement per row")
     }
@@ -530,6 +532,10 @@ impl ProcessorBranchFixture {
 pub enum ProcessorBranchBenchmarkCase {
     /// A junction passes every batch on: the branch task's own cost per batch.
     Junction,
+    /// The same junction with every batch counted in its branch, as a branch that a parametrizer
+    /// partition decides about counts its input: from before the task is handed the batch until the
+    /// output relay's reader has answered for it.
+    CountedJunction,
     /// A reorderer holds every batch for a millisecond and then releases what it holds in order.
     Reorderer,
     /// A correlator holds a batch of left rows, and the next batch, of right rows, matches every
@@ -542,12 +548,15 @@ pub struct ProcessorBranchBenchmark {
     fixture: ProcessorBranchFixture,
     batches: Vec<(usize, RelayRecordBatch)>,
     next: usize,
+    /// The branch that counts the batches, when the measured case counts them.
+    branch: Option<BranchWork>,
 }
 
 impl ProcessorBranchBenchmark {
     pub async fn new(case: ProcessorBranchBenchmarkCase, rows: NonZeroUsize) -> Self {
         let processor = match case {
-            ProcessorBranchBenchmarkCase::Junction => FixtureProcessor::Junction,
+            ProcessorBranchBenchmarkCase::Junction
+            | ProcessorBranchBenchmarkCase::CountedJunction => FixtureProcessor::Junction,
             ProcessorBranchBenchmarkCase::Reorderer => FixtureProcessor::Reorderer {
                 max_time: "1ms",
                 flush: FixtureFlush::Immediate,
@@ -563,10 +572,23 @@ impl ProcessorBranchBenchmark {
         if case == ProcessorBranchBenchmarkCase::Correlator {
             batches.push((1, fixture.batch(0, rows, descending, AckSet::empty)));
         }
+        let branch = (case == ProcessorBranchBenchmarkCase::CountedJunction).then(|| {
+            let key = BranchKey::from_fields([(
+                name("tenant"),
+                RuntimeValue::String("measured".to_owned()),
+            )])
+            .assured("a tenant key has one field");
+            let clock = fixture
+                .runtime
+                .domain_clock_lifecycle(&fixture.domain)
+                .assured("the fixture's domain was synchronized");
+            BranchWork::new(key, 1, DecidingView(1), clock)
+        });
         Self {
             fixture,
             batches,
             next: 0,
+            branch,
         }
     }
 
@@ -576,7 +598,14 @@ impl ProcessorBranchBenchmark {
             nervix_primitives::task::consume_budget().await;
             let (input, batch) = &self.batches[self.next];
             self.next = (self.next + 1) % self.batches.len();
-            self.fixture.hand(*input, batch.clone()).await;
+            let mut batch = batch.clone();
+            if let Some(branch) = &self.branch {
+                let hold = branch
+                    .start(WorkOrigin::Accepted)
+                    .assured("nothing decides that the measured branch ends");
+                batch.acks.count_in(hold);
+            }
+            self.fixture.hand(*input, batch).await;
         }
         self.fixture.settled().await;
     }
@@ -643,7 +672,7 @@ impl ReadyCopyBenchmark {
             None,
             batch,
             super::RecordMetadataColumns::from_ingestion_nanos(vec![0; rows]),
-            (0..rows).map(|_| AckSet::empty()).collect(),
+            (0..rows).map(|_| AckSet::empty()).collect::<Vec<_>>(),
         )
         .assured("benchmark batches carry one acknowledgement per row");
         let order = Arc::new(super::ReordererOrdering::new(
