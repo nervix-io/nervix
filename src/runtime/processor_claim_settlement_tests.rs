@@ -1289,17 +1289,44 @@ async fn a_unit_keeps_the_branch_of_a_waiting_claim_that_its_table_does_not_name
     report_catalog(&processor, &[&beta]).await;
     let held = unit.install_while_its_save_waits(&processor, &beta).await;
     processor
-        .until_it_runs(&[(Some(zeta), 4), (Some(beta.clone()), 4)])
+        .until_it_runs(&[(Some(zeta.clone()), 4), (Some(beta.clone()), 4)])
         .await;
 
-    // The branch the unit restored ends, which shows that the unit compared all of them.
+    // The branch the unit restored ends, which shows that the unit compared all of them. The last
+    // save of its window waits for the same room as the claim's save, and every checkpoint of the
+    // unit waits for that end, so only a read tells which branches still run.
     partition.replace(2, []);
-    processor.until_it_runs(&[(Some(beta), 4)]).await;
+    let running = timeout(WAIT, async {
+        loop {
+            let running = processor
+                .inspected_branches(StateInspectionBranchSelection::All)
+                .await
+                .expect("a unit that restored its branches names those it runs");
+            if !running.contains(&Some(zeta.clone())) {
+                return running;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the unit ends the branch its partition's table no longer names");
+    assert_eq!(
+        running,
+        [Some(beta)],
+        "the branch whose claim still waits goes on"
+    );
     assert!(
         completion.wait_for_progress().now_or_never().is_none(),
         "the key's input still waits for the lifecycle that names it"
     );
-    drop_unit(processor).await;
+
+    // No owner of the partition runs here to answer for the key once its claim settles, so the
+    // unit ends where it stands, before its save finds room.
+    processor.task.abort();
+    let ended = timeout(WAIT, processor.task)
+        .await
+        .expect("the aborted task ends");
+    assert!(ended.is_err(), "the unit had no time to end itself");
     held.release();
 }
 
