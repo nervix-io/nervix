@@ -820,6 +820,13 @@
           "run": ["inferencer-errors", "--nodes", "3"]
         },
         {
+          "id": "state-defaults",
+          "shard": 1,
+          "budget_minutes": 8,
+          "note": "the chaos reproduction of Conversions 04; budget estimated before the first CI measurement",
+          "run": ["state-defaults", "--nodes", "3"]
+        },
+        {
           "id": "returning-branch",
           "shard": 13,
           "budget_minutes": 15,

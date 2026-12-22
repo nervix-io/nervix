@@ -6121,6 +6121,11 @@ test-chaos-observed-handoff:
 test-chaos-paused-endpoint:
     exec bash scripts/chaos/tests/paused-endpoint-self-test.sh
 
+# Run the state-defaults option checks, its expected results and its strict verdict without the other
+# external harness checks.
+test-chaos-state-defaults:
+    exec bash scripts/chaos/tests/state-defaults-self-test.sh
+
 # Retain shell coverage of the lifetimes verifier controls.
 coverage-chaos-lifetimes-verifiers:
     #!/usr/bin/env bash

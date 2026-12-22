@@ -1,0 +1,113 @@
+BEGIN;
+
+CREATE SCHEMA chaos_defaults_reading (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  content STRING
+);
+
+CREATE SCHEMA chaos_defaults_profile (
+  label STRING,
+  level U8 OPTIONAL,
+  ratio F32 OPTIONAL,
+  unread I64 OPTIONAL
+);
+
+CREATE SCHEMA chaos_defaults_enriched_reading (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  content STRING,
+  label STRING,
+  level U8 OPTIONAL,
+  ratio F32 OPTIONAL,
+  unread I64
+);
+
+CREATE WIRE JSON SCHEMA chaos_defaults_reading_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  content STRING
+);
+
+CREATE WIRE JSON SCHEMA chaos_defaults_enriched_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  content STRING,
+  label STRING,
+  level INTEGER OPTIONAL,
+  ratio NUMBER OPTIONAL,
+  unread INTEGER
+);
+
+CREATE WIRE JSON CODEC chaos_defaults_reading_json
+  FROM WIRE SCHEMA chaos_defaults_reading_wire
+  TO SCHEMA chaos_defaults_reading;
+
+CREATE WIRE JSON CODEC chaos_defaults_enriched_json
+  FROM WIRE SCHEMA chaos_defaults_enriched_wire
+  TO SCHEMA chaos_defaults_enriched_reading;
+
+CREATE SCHEMA chaos_defaults_branch_key (
+  branch_name STRING
+);
+
+CREATE PARAMETRIZER chaos_defaults_branch SCHEMA chaos_defaults_branch_key TTL 1h MAX BRANCHES 32 EVICT LRU;
+
+CREATE RELAY chaos_defaults_readings SCHEMA chaos_defaults_reading PARAMETRIZED BY chaos_defaults_branch CAPACITY 16;
+CREATE RELAY chaos_defaults_profiles SCHEMA chaos_defaults_profile PARAMETRIZED BY chaos_defaults_branch CAPACITY 1 WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+CREATE RELAY chaos_defaults_enriched SCHEMA chaos_defaults_enriched_reading PARAMETRIZED BY chaos_defaults_branch CAPACITY 16;
+
+CREATE KAFKA CLIENT chaos_defaults_source
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092'
+  };
+
+CREATE KAFKA CLIENT chaos_defaults_destination
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092',
+    'enable.idempotence' = 'true'
+  };
+
+CREATE KAFKA TOPIC INGESTOR chaos_defaults_acked
+  FROM chaos_defaults_source TOPIC 'chaos_defaults_acked_input' OFFSET BY CONSUMER GROUP 'chaos_defaults_acked' START AT EARLIEST MODE ACK PARALLEL MAX 16 BATCH TIMEOUT 100ms ACK TIMEOUT 5m RETRY POLICY BACKOFF 200ms MAX 5s ON QUIESCE SUSPEND
+  DECODE USING chaos_defaults_reading_json
+  TO chaos_defaults_readings
+    INHERIT ALL
+    PARAMETRIZED BY chaos_defaults_branch SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC INGESTOR chaos_defaults_unacked
+  FROM chaos_defaults_source TOPIC 'chaos_defaults_unacked_input' OFFSET BY CONSUMER GROUP 'chaos_defaults_unacked' START AT EARLIEST MODE NO ACK ON QUIESCE SUSPEND
+  DECODE USING chaos_defaults_reading_json
+  TO chaos_defaults_readings
+    INHERIT ALL
+    PARAMETRIZED BY chaos_defaults_branch SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE JUNCTION chaos_defaults_enrich
+  FROM chaos_defaults_readings
+  ATTACHED
+  PARAMETRIZED BY chaos_defaults_branch
+  USING MATERIALIZED STATE chaos_defaults_profiles DEFAULT { label = 'none', level = 5, ratio = -0.5, unread = TRY_PARSE('not a number') }
+  TO chaos_defaults_enriched
+    INHERIT ALL
+    SET label = relay_state.chaos_defaults_profiles.label,
+        level = relay_state.chaos_defaults_profiles.level,
+        ratio = relay_state.chaos_defaults_profiles.ratio,
+        unread = coalesce(relay_state.chaos_defaults_profiles.unread, -1)
+    FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC EMITTER chaos_defaults_output
+  FROM chaos_defaults_enriched
+  ATTACHED
+  TO chaos_defaults_destination TOPIC 'chaos_defaults_output'
+    MODE ACK PARALLEL MAX 16 ACK TIMEOUT 5m RETRY POLICY BACKOFF 200ms MAX 5s
+    ENCODE USING chaos_defaults_enriched_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+COMMIT;
