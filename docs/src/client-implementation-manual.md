@@ -1380,7 +1380,7 @@ beside the probes and the representation properties.
 
 | Rules | Executable evidence |
 | --- | --- |
-| F-1 to F-7 | `the_checked_in_corpus_is_what_the_encoder_writes_and_reads`, the frame and transfer tests of `nervix-client-wire` such as `a_union_discriminant_without_its_member_is_refused`, `parts_must_belong_to_the_transfer_and_arrive_in_order`, and `corrupting_a_row_batch_never_panics`; the scenario `A <runtime> client reads every frame of the conformance corpus the Rust encoder wrote` for Go, Node.js, and Bun |
+| F-1 to F-7 | `the_checked_in_corpus_is_what_the_encoder_writes_and_reads`, the frame and transfer tests of `nervix-client-wire` such as `a_union_discriminant_without_its_member_is_refused`, `parts_must_belong_to_the_transfer_and_arrive_in_order`, and `corrupting_a_row_batch_never_panics`; the scenario `A <runtime> client reads every frame of the conformance corpus the Rust encoder wrote` for Go, Node.js, and Bun, whose report holds every part of the corpus's streamed `DESCRIBE` exchanges under its request identity, before that request's terminal outcome |
 | F-8, D-6 | `a_frame_the_contract_does_not_describe_ends_the_exchange` and `a_session_ending_frame_closes_the_waiters_of_its_exchange` and `a_foreign_command_reply_interrupts_every_waiter_and_leaves_its_own_reference_uncertain` and `a_command_answered_by_a_reply_of_another_kind_interrupts_every_waiter_and_leaves_its_own_reference_uncertain` in `nervix-client-core`; `A native session is told its node is shutting down before its call ends` in `session_protocol.feature` |
 | F-3, F-4, F-7, F-8, D-6, E-3 (console) | `an_unreadable_reply_preserves_the_whole_command_and_issue_order`, `an_unreadable_split_reply_preserves_the_whole_command_and_issue_order`, `an_unreadable_joined_reply_keeps_its_command`, `an_unreadable_visual_create_keeps_waiting_for_its_own_outcome` and `an_unreadable_split_visual_create_keeps_waiting_for_its_own_outcome` in `nervix-web-console`; `An unreadable REPL reply interrupts the session and recovers its command once` and `An unreadable visual Create reply interrupts the session and recovers its command once` in `unreadable_replies.feature`, each for decoder refusal and split-transfer failure on one and three nodes |
 | T-1 to T-6 | `Authentication, framing and protocol failures end a native session with their status` and `The console WebSocket closes a connection that sends something other than a session frame` in `session_protocol.feature`; `Repeated refused credentials are paced for <username> on <cluster_size> nodes` in `client_traffic.feature`; `non_frame_messages_end_the_connection_with_a_close_code` |
@@ -1697,6 +1697,12 @@ During a repartition, `DESCRIBE PARAMETRIZER` follows this exchange. Each progre
 one owner's units or a consecutive piece of that owner's answer. Use the unit's entity and
 partition together as its identity. Totals arrive after all the progress records. The terminal
 message contains the entire report in entity and partition order.
+
+The conformance corpus holds such exchanges for a deduplicator, an inferencer and a parametrizer
+during a repartition: every kind of part, with the refusals each carries, under one request
+identity and followed by the one terminal outcome. Its report prints each part with that identity,
+so a reader that drops a part, files one under another request, or takes one for the answer does
+not reproduce it.
 
 A `SHOW WASM PROCESSOR ... STATE` read sends `WasmStateRecord` replies before the terminal
 command outcome. Clients MUST keep the request open through those records and apply them in order.

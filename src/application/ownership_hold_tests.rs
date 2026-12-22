@@ -41,7 +41,7 @@ use super::super::{
     test_fixtures::{TestService, build_test_service, named, test_execution_reference},
 };
 use crate::{
-    registry::{RecordCarriers, Registry},
+    registry::{EntityGateEngagementOrder, RecordCarriers, Registry},
     runtime::EntityGateLease,
 };
 
@@ -518,6 +518,7 @@ async fn a_dropped_coordinator_settles_its_proposed_move_before_it_releases_the_
                     &std::collections::BTreeSet::from([local]),
                 ),
                 carriers: &RecordCarriers::default(),
+                engagement_order: &EntityGateEngagementOrder::default(),
             },
             Instant::now() + SERVICE_STEP,
             None,
@@ -579,6 +580,7 @@ async fn a_gate_whose_move_may_be_recorded_is_released_only_once_that_is_settled
                     &std::collections::BTreeSet::from([local]),
                 ),
                 carriers: &RecordCarriers::default(),
+                engagement_order: &EntityGateEngagementOrder::default(),
             },
             Instant::now() + SERVICE_STEP,
             None,
