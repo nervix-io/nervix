@@ -126,7 +126,6 @@ const FREE_FORM_FILLERS: &[(&str, &str)] = &[
     ("ref:expression_target", "nx_out = 1"),
     ("ref:expression_udf", "nx_udf()"),
     ("rate_limit_measure", "payload.bytes"),
-    ("reorder_by", "input.nx_field"),
     ("routing_key_expression", "input.nx_field"),
     ("set_assignments", "nx_out = 1"),
     ("string_expression", "'nx_value'"),

@@ -424,6 +424,20 @@ path = "src/runtime_drain_count.rs"
 weakened = "self.word.fetch_or(0, Ordering::AcqRel);"
 
 [[invariant]]
+claim = "Work a unit counts before it looks at its freeze either shows in the reading a drain makes after it published that freeze, or its unit finds the freeze published: the drain updates the same work-count word between publishing and reading, so one of the two updates acquires the other."
+id = "runtime.entity-drain.own-work"
+package = "nervix-server"
+test = "runtime_drain_count::loom_models::loom_counted_work_shows_in_a_drains_reading_or_sees_what_the_drain_published"
+
+[[qualification]]
+failure = "a drain missed the work of a unit that missed what the drain had published"
+id = "runtime.entity-drain.relaxed-synchronization"
+invariant = "runtime.entity-drain.own-work"
+original = "self.word.fetch_add(0, Ordering::AcqRel);"
+path = "src/runtime_drain_count.rs"
+weakened = "self.word.fetch_add(0, Ordering::Relaxed);"
+
+[[invariant]]
 claim = "A message a force flush resumed is admitted work to a drain observation that sees the flush complete: the participant resumes the message before it completes its obligation, the observation reads the obligations before the node's work, and acquiring the completion makes the resumed message visible."
 id = "runtime.local-drain.flush-completion"
 package = "nervix-server"

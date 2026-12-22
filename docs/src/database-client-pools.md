@@ -171,7 +171,7 @@ nor `timeout_ms` bounds it. A completed INSERT therefore does not establish that
 available for another borrower. Once Nervix grants a new borrower a place, the driver may still
 be testing a returned connection. The borrower's `pool_acquire_timeout_ms` bounds that checkout.
 The interrupted-query close path keeps the separate five-second
-driver bound declared in the [connector contract](connector-contract.md#emitter-boundary).
+driver bound declared in the [connector contract](connector-contract.md#database-emitters).
 
 MySQL uses `pool_acquire_timeout_ms`, 30 seconds by default, for each checkout after a place is
 granted, including connection establishment and authentication. Its optional `timeout_ms` also bounds each checkout, initial

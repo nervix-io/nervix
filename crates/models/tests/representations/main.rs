@@ -9,7 +9,9 @@
 //!   each declared type is carried as.
 //!   Each form has a round-trip property over its valid domain and, where its input can be
 //!   malformed, a separate property over arbitrary input.
-//! - **Depends on.** The vocabulary and the generators of `nervix-arbitrary`.
+//! - **Depends on.** The vocabulary and the generators of `nervix-arbitrary`, and for the Arrow
+//!   property the vocabulary's `arrow` feature. That property is built only with the feature, as
+//!   its Bolero registration declares; the other properties build and run without it.
 //! - **Must not know.** The language, persistence owners above the vocabulary, or runtime state.
 
 #![cfg_attr(

@@ -79,7 +79,7 @@ values, including each inferencer's state declaration, with its state schema, `I
 values and `SAVE` outputs, and the `INPUTS` bindings that read a state field, each
 inferencer's required working memory, each WASM processor's required `MAX TABLE ELEMENTS`, and
 each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action.
-The `NERVIX JSON BODY` registry signature and `raft_d5436ba9d8304815_`
+The `NERVIX JSONREAD3` registry signature and `raft_065eaad2fc86cfac_`
 consensus namespace identify the current Model layout before decoding. The HTTP entity generator
 writes ordered `ON RESPONSE` arms, with and without a body condition, a code program and the clauses
 that read a body, and the required `ANY` action. The expression generator
@@ -117,7 +117,7 @@ clauses and properties. `ALTER WINDOW PROCESSOR`, `ALTER CORRELATOR`, `ALTER INF
 `ALTER WASM PROCESSOR` generators draw the changes of the node's own error arms and of a route's.
 The
 Model/archive, consensus and canonical Plexus properties preserve the complete operations in order,
-and the `raft_d5436ba9d8304815_` consensus namespace identifies the
+and the `raft_065eaad2fc86cfac_` consensus namespace identifies the
 stored transaction statement layout before decoding.
 
 The complete cluster-parameter record uses each declaration's validated inline storage. Its
@@ -125,7 +125,7 @@ The complete cluster-parameter record uses each declaration's validated inline s
 entity-label limits retain their full 64-bit range. The direct parameter property compares complete
 archive and JSON round trips; consensus state and log properties recover every field through their
 production storage codecs. The
-`raft_d5436ba9d8304815_` namespace and `ClusterState` encoding 107
+`raft_065eaad2fc86cfac_` namespace and `ClusterState` encoding 108
 identify the current layout, which includes each domain's Models apart from the record of each of its
 units, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the
 publication revision and effective targets of

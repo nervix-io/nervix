@@ -46,21 +46,34 @@ test_runner := build_parallelism + " runner"
 help:
     just --list
 
-# Build the pinned Kani driver with the configured compiler wrapper intact.
-install-kani:
+# Build the pinned Kani driver with the configured compiler wrapper intact. The sizing owner sizes
+# each Cargo invocation from the machine right before it starts, the verifier's own build included.
+install-kani: (run-with-jobs "install-kani-targets" "")
+
+[private]
+install-kani-targets:
     bash tools/kani/install.sh
 
 # Validate proof registrations without running the solver.
 validate-kani:
     {{ validation_step }} validate-kani -- python3 scripts/kani_runner.py validate
 
-# Verify the selected proof and retain typed evidence and the raw log under target/.
-test-kani filter="":
+# Verify the selected proof and retain typed evidence and the raw log under target/. The sizing
+# owner sizes each Cargo invocation from the machine right before it starts, including the builds
+# the verifier starts for each proof. The proofs run one at a time.
+test-kani filter="": (run-with-jobs "test-kani-targets" "" filter)
+
+[private]
+test-kani-targets filter="":
     python3 scripts/kani_runner.py test {{ quote(filter) }}
 
 # Verify every registered proof after the proof packages' unit tests, and also keep the run's
-# record at the given path, as the `kani` CI job does.
-test-kani-inventory record:
+# record at the given path, as the `kani` CI job does. The sizing owner sizes each Cargo invocation
+# from the machine right before it starts, and grants the unit tests their threads.
+test-kani-inventory record: (run-with-jobs "test-kani-inventory-targets" "" record)
+
+[private]
+test-kani-inventory-targets record:
     python3 scripts/kani_runner.py test --owner-tests --record {{ quote(record) }}
 
 # Judge a run record: every registered proof discovered and verified on the given revision of a
@@ -6088,6 +6101,17 @@ test-chaos-window-terminal:
 # verdict without the other external harness checks.
 test-chaos-returning-branch:
     exec bash scripts/chaos/tests/returning-branch-self-test.sh
+
+# Run the relocated-chain option checks, its burst generator, its expected results, the readings it
+# names as lost and its strict verdict without the other external harness checks.
+test-chaos-relocated-chain:
+    exec bash scripts/chaos/tests/relocated-chain-self-test.sh
+
+# Run the credential-renewal option checks, its in-place file replacement, its certificate probe
+# against local TLS 1.3 servers that ask for a client certificate, and its verdict over passing,
+# symptomatic and unjudgeable evidence, without the other external harness checks or Docker.
+test-chaos-credential-renewal:
+    exec bash scripts/chaos/tests/credential-renewal-self-test.sh
 
 # Run the observed-handoff option checks, its record generator and its verdict without the other
 # external harness checks.

@@ -520,6 +520,64 @@ fn dedup_users_fixture() -> (Arc<CompiledSchema>, Arc<BranchTemplate>) {
     (schema, template)
 }
 
+/// A branch the unit builds for a key's first batch follows the unit's held-row ordering, as a
+/// restored branch does, so a change that ends the key its rows were admitted under reaches it.
+#[nervix_primitives::test]
+async fn a_branch_built_for_a_first_batch_follows_its_units_held_row_ordering() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    install_unpaced_test_domain(&runtime, &domain);
+    publish_state_identity(
+        &runtime,
+        &domain,
+        ModelKind::Deduplicator,
+        named::<ModelName>("dedup_users"),
+    );
+    let (schema, template) = dedup_users_fixture();
+    let mut instances = ProcessorBranches::new();
+    let domain_clock = runtime
+        .bind_domain_clock(&domain)
+        .expect("the fixture installs a running unpaced clock");
+    let (unit, held_rows) = watch::channel(HeldRowOrdering::Continues);
+    let batch = RelayRecordBatch::from_messages(
+        schema,
+        vec![RelayMessage {
+            key: string_branch_key("tenant", "acme"),
+            record: test_runtime_row([("user_id".to_string(), RuntimeValue::I64(42))]),
+            acks: AckSet::empty(),
+        }],
+    )
+    .expect("branch batch should build");
+
+    dispatch_processor_node_input(
+        ProcessorNodeDispatchContext {
+            runtime_handle: &runtime,
+            domain: &domain,
+            template: &template,
+            domain_clock: &domain_clock,
+            held_rows: &held_rows,
+        },
+        &mut instances,
+        named("orders"),
+        batch,
+        NodeQuiesceWorkGuard::begin(runtime.node_quiesce_counters(
+            &domain,
+            NodeRef::new(ModelKind::Deduplicator, named::<ModelName>("dedup_users")),
+        )),
+    )
+    .await;
+
+    assert_eq!(
+        instances.states().len(),
+        1,
+        "the first batch built its branch"
+    );
+    assert!(
+        unit.receiver_count() > 1,
+        "the new branch watches the unit's own publication of its held-row ordering"
+    );
+}
+
 #[nervix_primitives::test]
 async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
     let runtime = Runtime::default();
@@ -560,6 +618,7 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
             domain: &domain,
             template: &template,
             domain_clock: &domain_clock,
+            held_rows: &continuing_held_rows(),
         },
         &mut instances,
         named("orders"),
@@ -577,6 +636,7 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
             domain: &domain,
             template: &template,
             domain_clock: &domain_clock,
+            held_rows: &continuing_held_rows(),
         },
         &mut instances,
         named("orders"),
@@ -597,6 +657,7 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
             domain: &domain,
             template: &template,
             domain_clock: &domain_clock,
+            held_rows: &continuing_held_rows(),
         },
         &mut instances,
         named("orders"),
@@ -664,6 +725,7 @@ async fn an_unparametrized_processor_offers_its_lifecycle_as_its_branch_appears(
             domain: &domain,
             template: &template,
             domain_clock: &domain_clock,
+            held_rows: &continuing_held_rows(),
         },
         &mut instances,
         named("orders"),
@@ -748,6 +810,7 @@ async fn processor_dispatch_hands_dequeued_work_into_branch_mailbox() {
             domain_clock: &runtime
                 .bind_domain_clock(&domain)
                 .expect("the fixture installs a running unpaced clock"),
+            held_rows: &continuing_held_rows(),
         },
         &mut instances,
         input_relay.clone(),
@@ -826,6 +889,7 @@ async fn accepted_processor_input_records_branch_activity_at_its_own_domain_time
             domain: &domain,
             template: &template,
             domain_clock: &domain_clock,
+            held_rows: &continuing_held_rows(),
         },
         &mut instances,
         input_relay.clone(),
@@ -999,9 +1063,19 @@ async fn junction_branch_holding(
     domain: &DomainName,
     buffered: usize,
 ) -> (BranchRuntime, RelayOwnerTask) {
+    let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(2));
+    junction_branch_into(runtime, domain, fanout, buffered).await
+}
+
+/// The branch [`junction_branch_holding`] builds, publishing through `fanout`.
+async fn junction_branch_into(
+    runtime: &Runtime,
+    domain: &DomainName,
+    fanout: RelayBoundaryFanout,
+    buffered: usize,
+) -> (BranchRuntime, RelayOwnerTask) {
     let processor = named::<ModelName>("route_orders");
     let output = named::<RelayName>("routed_orders");
-    let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(2));
     let services = Arc::new(RelayBoundaryServices::new(
         fanout,
         1,
@@ -1072,6 +1146,123 @@ async fn junction_branch_holding(
             .expect("an hour-long cadence arms its route deadline");
     }
     (branch, owner)
+}
+
+/// A planned move freezes a unit once it holds nothing, and keeps it frozen while later steps of the
+/// same move drain. A frozen branch that still holds output owes a force flush until it thaws, since
+/// it publishes nothing while its state may be captured. One that holds nothing answers each force
+/// flush at once, so the domain can start the next one, which a later step can need.
+#[nervix_primitives::test]
+async fn a_frozen_branch_answers_a_force_flush_at_once_only_once_it_holds_nothing() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    install_unpaced_test_domain(&runtime, &domain);
+    let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(2));
+    let mut downstream =
+        RelayRuntimeFanIn::new(fanout.runtime_consumer_receiver_for_mode(AckMode::Attached));
+    let (branch, owner) = junction_branch_into(&runtime, &domain, fanout, 1).await;
+    let processor = named::<ModelName>("route_orders");
+    let junction = NodeRef::new(ModelKind::Junction, &processor);
+    let counters = runtime.node_quiesce_counters(&domain, junction.clone());
+    let freeze = runtime
+        .inner
+        .frozen_ownership_handoff_entities
+        .entry(DomainNodeUnitRef::single(junction.in_domain(&domain)))
+        .or_default()
+        .clone();
+    let gate = nervix_models::CoordinationIdentity::new(named("coordinator"), 1, 1);
+    freeze.insert(gate.clone());
+    let (_input_sender, input) = mpsc::channel(1);
+    let (commands, command_rx) = mpsc::channel(1);
+    let (snapshot_shutdown, _) = watch::channel(false);
+    let task = nervix_primitives::task::spawn(run_processor_branch_task(
+        ProcessorRuntimeContext::new(runtime.clone(), domain.clone()),
+        ProcessorBranchRunIdentity {
+            processor: processor.clone(),
+            incarnation: 1,
+        },
+        branch,
+        input,
+        command_rx,
+        counters.clone(),
+        ProcessorSnapshotTask {
+            shutdown_tx: snapshot_shutdown,
+            task: None,
+            requests: None,
+        },
+    ));
+    // An inspection is answered from the branch's loop, which has taken part in force flushes and
+    // seen its freeze by then.
+    let inspect = async |commands: &mpsc::Sender<ProcessorBranchCommand>| {
+        let (response, answer) = oneshot::channel();
+        commands
+            .send(ProcessorBranchCommand::Inspect { response })
+            .await
+            .assured("the running branch takes commands");
+        answer
+            .await
+            .assured("the running branch answers an inspection");
+    };
+    inspect(&commands).await;
+
+    runtime.force_flush_domain(&domain);
+    assert_eq!(counters.force_flush_obligations(), 1);
+    assert!(
+        timeout(Duration::from_millis(50), downstream.recv())
+            .await
+            .is_err(),
+        "a frozen branch publishes nothing"
+    );
+    assert_eq!(
+        counters.force_flush_obligations(),
+        1,
+        "a frozen branch that holds output owes the flush"
+    );
+
+    freeze.remove(&gate);
+    let published = timeout(Duration::from_secs(1), downstream.recv())
+        .await
+        .expect("the thawed branch flushes the output it held")
+        .expect("the relay owner keeps the output relay open");
+    assert_eq!(published.message_count(), 1);
+    timeout(Duration::from_secs(1), async {
+        while counters.force_flush_obligations() != 0 {
+            nervix_primitives::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the thawed branch answers the flush it owed");
+
+    freeze.insert(gate.clone());
+    inspect(&commands).await;
+    runtime.force_flush_domain(&domain);
+    assert_eq!(counters.force_flush_obligations(), 1);
+    timeout(Duration::from_secs(1), async {
+        while counters.force_flush_obligations() != 0 {
+            nervix_primitives::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("a frozen branch that holds nothing answers the flush at once");
+    assert!(freeze.is_frozen(), "answering leaves the branch frozen");
+
+    freeze.remove(&gate);
+    commands
+        .send(ProcessorBranchCommand::Stop(
+            ProcessorBranchStopMode::Detach,
+        ))
+        .await
+        .assured("the running branch takes commands");
+    timeout(Duration::from_secs(2), task)
+        .await
+        .expect("a detached branch task stops")
+        .expect("the branch task does not panic");
+    owner
+        .stop(TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
+        })
+        .await
+        .expect("the fixture relay owner stops");
 }
 
 /// Runs `branch` until a detach stop ends it, as a domain's teardown ends each branch.

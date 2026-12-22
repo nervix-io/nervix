@@ -2,9 +2,10 @@
 //! `ON LOST IN FLIGHT` clause did with the messages it had written.
 //!
 //! Layer: test harness.
-//! - **Owns.** A stallable endpoint in front of the scenario's Syslog listener that cuts the
-//!   connection carrying a client's byte past an armed count, and the per-branch counts of the
-//!   records two subscriptions delivered, matched against the branch whose transfer broke.
+//! - **Owns.** A stallable endpoint in front of the scenario's Syslog listener, arming an endpoint to
+//!   cut the connection carrying a client's byte past a count with or without its dependency's side,
+//!   and the per-branch counts of the records two subscriptions delivered, matched against the
+//!   branch whose transfer broke.
 //! - **Depends on.** The scenario world, its session's subscriptions and the stallable TCP proxy.
 //! - **Must not know.** The collector's framing, the emitter host's settlement or which branch a
 //!   node publishes first.
@@ -15,6 +16,7 @@
 )]
 
 use super::*;
+use crate::common::stallable_tcp_proxy::DependencySide;
 
 /// How long nothing more may arrive once every expected record did, before the counts are judged:
 /// a record that arrives twice must never arrive, so this window proves the absence of extras.
@@ -64,11 +66,31 @@ fn given_the_stallable_endpoint_cuts_its_connection_after_forwarding(
     name: String,
     bytes: usize,
 ) {
+    arm_cut(world, &name, bytes, DependencySide::Ends);
+}
+
+/// Arm the same cut for the client alone: the dependency's side stays open until the scenario
+/// ends, as a client that vanishes leaves it. A dependency may abandon what it read but did not
+/// handle yet when its connection ends, so a scenario that expects the forwarded messages there
+/// arms the cut this way.
+#[given(
+    expr = "the stallable endpoint {string} cuts its client off after forwarding {int} bytes and \
+            leaves its dependency connected"
+)]
+fn given_the_stallable_endpoint_cuts_its_client_off_after_forwarding(
+    world: &mut ScenarioWorld,
+    name: String,
+    bytes: usize,
+) {
+    arm_cut(world, &name, bytes, DependencySide::StaysOpen);
+}
+
+fn arm_cut(world: &ScenarioWorld, name: &str, bytes: usize, dependency: DependencySide) {
     world
         .stallable_tcp_proxies
-        .get(&name)
+        .get(name)
         .unwrap_or_else(|| panic!("stallable endpoint '{name}' is not configured"))
-        .cut_after(bytes);
+        .cut_after(bytes, dependency);
 }
 
 #[then(expr = "the stallable endpoint {string} eventually cuts a connection")]

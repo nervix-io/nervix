@@ -296,12 +296,14 @@ fn admitted_sections(
             section: ProcessorStateSection::Header,
             complete_fields: header.clone(),
             payload: header,
+            key: Vec::new(),
             sensitive_keys: Vec::new(),
         },
         SectionLayout {
             section: ProcessorStateSection::State,
             complete_fields: state.clone(),
             payload: state,
+            key: Vec::new(),
             sensitive_keys: Vec::new(),
         },
     ];

@@ -102,6 +102,11 @@ pub enum FrontendErrorKind {
     #[error("the state scope is available only in state table conditions")]
     StateScopeOutsideStateTable,
     #[error(
+        "the {} scope is available only in state table conditions",
+        nervix_models::ORDERING_KEY_SCOPE
+    )]
+    OrderingKeyScopeOutsideStateTable,
+    #[error(
         "{found:?} is unavailable in a state table condition. Use {}",
         if *parametrized {
             "partition, branch, or state"
@@ -702,7 +707,8 @@ pub fn lower_parametrization(
                 | FieldScope::PartialOutput
                 | FieldScope::Node
                 | FieldScope::Error
-                | FieldScope::State => Err(FrontendError::report(
+                | FieldScope::State
+                | FieldScope::OrderingKey => Err(FrontendError::report(
                     span,
                     FrontendErrorKind::ScopeUnavailableDuringParametrization {
                         found: reference.scope.clone(),
@@ -1600,6 +1606,10 @@ pub(crate) fn lower_result(
                     FieldScope::State => {
                         ("state".to_string(), reference.field.as_str().to_string())
                     }
+                    FieldScope::OrderingKey => (
+                        nervix_models::ORDERING_KEY_SCOPE.to_string(),
+                        reference.field.as_str().to_string(),
+                    ),
                     other => {
                         return Err(FrontendError::report(
                             span,
@@ -1650,6 +1660,12 @@ pub(crate) fn lower_result(
                     return Err(FrontendError::report(
                         span,
                         FrontendErrorKind::StateScopeOutsideStateTable,
+                    ));
+                }
+                FieldScope::OrderingKey => {
+                    return Err(FrontendError::report(
+                        span,
+                        FrontendErrorKind::OrderingKeyScopeOutsideStateTable,
                     ));
                 }
             };

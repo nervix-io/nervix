@@ -27,7 +27,7 @@ RECORD = "NERVIX_PARALLELISM_RECORD"
 JOBS = {
     "check.yaml": (
         "diagnostic-evidence", "deloxide", "scenarios-build", "client-conformance", "extra-tests",
-        "shuttle", "loom", "loom-qualification", "turmoil",
+        "shuttle", "loom", "loom-qualification", "turmoil", "kani",
     ),
     "bolero.yaml": ("bolero-random", "bolero-fuzz"),
     "docker-build.yaml": ("build-arch", "build-diagnostic", "benchmark"),
@@ -176,6 +176,12 @@ class RecipeTests(unittest.TestCase):
             (("test-licensing-production-smoke", "--name", "one node"),
              ["test-licensing-production-smoke-targets", "--name", "one node"]),
             (("test-loom-qualification", "1/2"), ["test-loom-qualification-targets", "1/2"]),
+            # The Kani recipes: the pinned verifier's build, then the proofs, whose builds the
+            # verifier starts through the `cargo` on PATH, the owner's shim in its run.
+            (("install-kani",), ["install-kani-targets"]),
+            (("test-kani",), ["test-kani-targets", ""]),
+            (("test-kani", "relay"), ["test-kani-targets", "relay"]),
+            (("test-kani-inventory", "target/kani/run.json"), ["test-kani-inventory-targets", "target/kani/run.json"]),
             (("sized", "build-web-console"), ["build-web-console"]),
             (("sized", "test-primitives-compile", ""), ["test-primitives-compile", ""]),
         ):

@@ -20,15 +20,16 @@ use ahash::HashSet;
 use meticulous::OptionExt as _;
 use nervix_models::{
     BranchCoverage, ClusterNodeName, DomainSchedule, EntityGateTargets, ImpactGateBoundary,
-    ImpactNodeCoverage, Model, ModelKind, NodeRef, NodeUnitRef, RelayName, ScheduledDomain,
-    ScheduledNode,
+    ImpactNodeCoverage, Model, ModelKind, NodeRef, NodeUnitRef, PlacedNode, RelayName,
+    ScheduledDomain, ScheduledNode, Unit,
 };
 
 use super::{
-    entity_hold_order::{EntityHoldOrder, MovedIngestorTurn},
+    entity_hold_order::{EntityHoldOrder, HeldRows, MovedIngestorTurn},
     graph::is_schedulable_model,
     record_carriers::RecordCarriers,
     swap_stop_order::RecordFlow,
+    unit_placement::units_exchange_rows,
     validation::parametrization::model_parametrization,
 };
 
@@ -126,16 +127,10 @@ impl EntityGatePlan {
         // nothing yet, so it has nothing to drain and nothing to hand over: it stays out of the
         // hold and starts once the change is in place.
         affected.retain(|unit| current.node(&unit.node).is_some());
-        let affected_entities = affected
-            .iter()
-            .map(|member| member.node.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        let relays =
-            ownership_handoff_relays_for_schedule(&current.schedule, affected_entities.as_slice());
+        let moved = affected.into_iter().collect::<Vec<_>>();
+        let relays = ownership_handoff_relays(current, &moved);
         Self {
-            targets: EntityGateTargets::Units(affected.into_iter().collect()),
+            targets: EntityGateTargets::Units(moved),
             relays,
         }
     }
@@ -158,14 +153,28 @@ impl EntityGatePlan {
         let Some(running) = running else {
             return EntityHoldOrder::default();
         };
+        // The cluster nodes that hold what the hold waits for, of those the domain runs on now. A node
+        // that only takes a unit over has no row to hand on.
+        let holders = ownership_handoff_gate_participants(
+            running,
+            running,
+            &self.affected_entities(),
+            &self.relays,
+        );
+        let rows = if holders.len() > 1 {
+            HeldRows::AcrossClusterNodes
+        } else {
+            HeldRows::OnOneClusterNode
+        };
         match &self.targets {
             EntityGateTargets::Entities(affected) => {
-                EntityHoldOrder::plan(&running.schedule, affected, &self.relays)
+                EntityHoldOrder::plan(&running.schedule, affected, &self.relays, rows)
             }
             EntityGateTargets::Units(moved) => EntityHoldOrder::plan_move(
                 &running.schedule,
                 moved,
                 &self.relays,
+                rows,
                 moved_ingestor_turn(running, moved),
             ),
         }
@@ -196,10 +205,12 @@ impl EntityGatePlan {
 
 /// When a planned move of `moved` drains its ingestors, in the domain that runs `running`.
 ///
-/// Each participant freezes the units it runs of a move once its own part has drained, and a frozen
-/// node takes no more rows in. A participant whose moved node can hold records of a moved ingestor
-/// could therefore freeze that node while such a record is still on its way to it. One participant
-/// that runs all of them reads them as one part, which drains only once the records are finished.
+/// A frozen node takes no more rows in. Where a moved node on another cluster node than a moved
+/// ingestor can hold the ingestor's records, every moved ingestor drains first, until everything it
+/// read is finished, so no such node freezes before them. Each later phase also has every
+/// participant hand on what it holds before any of them freezes, since the rows of such a move pass
+/// between cluster nodes. One participant that runs all of them reads them as one part, which
+/// drains only once the records are finished.
 fn moved_ingestor_turn(running: &ScheduledDomain, moved: &[NodeUnitRef]) -> MovedIngestorTurn {
     let mut ingestors = BTreeSet::new();
     for unit in moved {
@@ -297,22 +308,216 @@ pub(crate) fn entity_pause_relays_for_schedule(
     relays
 }
 
-/// The relays a planned move of the nodes `affected_entities` names holds: every relay those nodes
-/// take their work from, and every moved relay, except a relay only moved nodes write into,
-/// whichever way they write it. They stop writing once they have drained, and what they still hold,
-/// a record their own error arm sends included, has to reach that relay first. A relay nothing
-/// writes into is held, since nothing waits for it.
-pub(crate) fn ownership_handoff_relays_for_schedule(
-    schedule: &DomainSchedule,
-    affected_entities: &[NodeRef],
+/// The relays a planned move of the units `moved` names holds in the domain that runs `current`:
+/// every relay those units take their work from, and every relay the move moves, except one that can
+/// stay open.
+///
+/// A relay can stay open when only moved units write into it, whichever way they write it, and its
+/// rows never leave one cluster node. What its writers still hold, a record their own error arm
+/// sends included, then reaches the moved units that read it inside that node, whose drain counts
+/// every step of the way. No node's drain sees a row that is on its way from another node, so a
+/// relay whose rows pass between two closes once the moved units that write into it have drained.
+///
+/// A node the move leaves in place can read such a relay too, and carry its rows on into one the
+/// move holds. Once that one is closed the node takes nothing more in, and the relay it reads can
+/// hand nothing on to its moved reader either. So the move holds that relay as well, and empties it
+/// before it closes the one further down.
+pub(crate) fn ownership_handoff_relays(
+    current: &ScheduledDomain,
+    moved: &[NodeUnitRef],
 ) -> Vec<RelayName> {
-    let mut relays = entity_pause_relays_for_schedule(schedule, affected_entities);
-    let producers = relay_producers(schedule, affected_entities);
-    relays.retain(|relay| match producers.get(relay) {
-        Some(RelayProducers::OnlyAffected) => false,
-        Some(RelayProducers::External) | None => true,
-    });
-    relays
+    let mut nodes = moved
+        .iter()
+        .map(|unit| unit.node.clone())
+        .collect::<Vec<_>>();
+    nodes.sort();
+    nodes.dedup();
+    let planned = PlannedMove::new(current, moved);
+    let relays = entity_pause_relays_for_schedule(&current.schedule, &nodes);
+    let mut held = Vec::new();
+    for relay in &relays {
+        if !planned.leaves_open(relay) {
+            held.push(relay.clone());
+        }
+    }
+    let flow = RecordFlow::of(&current.schedule);
+    loop {
+        let carried = flow.relays_carried_into(&held, |node, relay| planned.stays(node, relay));
+        let closed = held.iter().collect::<BTreeSet<_>>();
+        let mut widened = Vec::new();
+        for relay in &relays {
+            if closed.contains(relay) || carried.contains(relay) {
+                widened.push(relay.clone());
+            }
+        }
+        if widened.len() == held.len() {
+            return held;
+        }
+        held = widened;
+    }
+}
+
+/// The units one planned move moves, in the domain that runs them, with the graph nodes on both
+/// sides of every relay of that domain.
+struct PlannedMove<'a> {
+    current: &'a ScheduledDomain,
+    moved: BTreeSet<&'a NodeUnitRef>,
+    neighbors: BTreeMap<&'a RelayName, RelayNeighbors<'a>>,
+}
+
+#[derive(Default)]
+struct RelayNeighbors<'a> {
+    writers: Vec<PlacedNode<'a>>,
+    readers: Vec<PlacedNode<'a>>,
+    /// Whether the move takes a generator that samples the relay. It goes on producing for as long
+    /// as the relay is open.
+    sampled_by_moved: bool,
+}
+
+impl<'a> PlannedMove<'a> {
+    fn new(current: &'a ScheduledDomain, moved: &'a [NodeUnitRef]) -> Self {
+        let mut planned = Self {
+            current,
+            moved: moved.iter().collect(),
+            neighbors: BTreeMap::new(),
+        };
+        for node in current.nodes() {
+            let access = node.node.config.relay_access();
+            for relay in access.sampled() {
+                if planned.moves_any_unit(&node) {
+                    planned.neighbors(relay).sampled_by_moved = true;
+                }
+            }
+            let written = access.writes.iter().map(|write| write.relay);
+            for relay in written.collect::<BTreeSet<_>>() {
+                planned.neighbors(relay).writers.push(node);
+            }
+            for relay in access.record_inputs {
+                planned.neighbors(relay).readers.push(node);
+            }
+        }
+        planned
+    }
+
+    fn neighbors(&mut self, relay: &'a RelayName) -> &mut RelayNeighbors<'a> {
+        self.neighbors.entry(relay).or_default()
+    }
+
+    /// Whether `relay` can stay open, as [`ownership_handoff_relays`] says. Each unit of the relay
+    /// decides on its own, since a partition exchanges rows with the same partition alone.
+    fn leaves_open(&self, relay: &RelayName) -> bool {
+        let identity = NodeRef::new(ModelKind::Relay, relay);
+        let (Some(placed), Some(neighbors)) =
+            (self.current.node(&identity), self.neighbors.get(relay))
+        else {
+            return false;
+        };
+        if neighbors.sampled_by_moved {
+            return false;
+        }
+        for unit in placed.placement.units.keys() {
+            if !self.leaves_unit_open(&placed, neighbors, *unit) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether only moved units write into `unit` of `relay`, on the one cluster node that runs it
+    /// and every moved unit that reads it. A unit the move neither moves nor reads decides nothing,
+    /// and one nothing writes into is held, since nothing waits for it.
+    fn leaves_unit_open(
+        &self,
+        relay: &PlacedNode<'a>,
+        neighbors: &RelayNeighbors<'a>,
+        unit: Unit,
+    ) -> bool {
+        if !self.concerns(relay, neighbors, unit) {
+            return true;
+        }
+        let mut hosts = BTreeSet::new();
+        hosts.extend(relay.unit_execution_node(unit));
+        for reader in &neighbors.readers {
+            for read_by in self.moved_units_reading(reader, unit) {
+                hosts.extend(reader.unit_execution_node(read_by));
+            }
+        }
+        let mut written = false;
+        for writer in &neighbors.writers {
+            for written_by in writer.placement.units.keys() {
+                if !units_exchange_rows(writer, *written_by, unit) {
+                    continue;
+                }
+                if !self.moves(&writer.identity(), *written_by) {
+                    return false;
+                }
+                written = true;
+                hosts.extend(writer.unit_execution_node(*written_by));
+            }
+        }
+        written && hosts.len() <= 1
+    }
+
+    /// Whether the move moves `unit` of `relay` or a unit that reads it.
+    fn concerns(&self, relay: &PlacedNode<'a>, neighbors: &RelayNeighbors<'a>, unit: Unit) -> bool {
+        if self.moves(&relay.identity(), unit) {
+            return true;
+        }
+        for reader in &neighbors.readers {
+            if !self.moved_units_reading(reader, unit).is_empty() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The moved units of `reader` that read `unit` of a relay `reader` reads.
+    fn moved_units_reading(&self, reader: &PlacedNode<'a>, unit: Unit) -> Vec<Unit> {
+        let identity = reader.identity();
+        let mut reading = Vec::new();
+        for read_by in reader.placement.units.keys() {
+            if self.moves(&identity, *read_by) && units_exchange_rows(reader, *read_by, unit) {
+                reading.push(*read_by);
+            }
+        }
+        reading
+    }
+
+    /// Whether a unit of `node` that the move leaves in place takes rows from a unit of `relay` the
+    /// move concerns.
+    fn stays(&self, node: &NodeRef, relay: &RelayName) -> bool {
+        let identity = NodeRef::new(ModelKind::Relay, relay);
+        let (Some(reader), Some(placed), Some(neighbors)) = (
+            self.current.node(node),
+            self.current.node(&identity),
+            self.neighbors.get(relay),
+        ) else {
+            return false;
+        };
+        for read_from in placed.placement.units.keys() {
+            if !self.concerns(&placed, neighbors, *read_from) {
+                continue;
+            }
+            for unit in reader.placement.units.keys() {
+                if !self.moves(node, *unit) && units_exchange_rows(&reader, *unit, *read_from) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn moves(&self, node: &NodeRef, unit: Unit) -> bool {
+        self.moved.contains(&NodeUnitRef::new(node.clone(), unit))
+    }
+
+    fn moves_any_unit(&self, node: &PlacedNode<'_>) -> bool {
+        let identity = node.identity();
+        node.placement
+            .units
+            .keys()
+            .any(|unit| self.moves(&identity, *unit))
+    }
 }
 
 /// The nodes an ownership-handoff gate holds: every node on which the base or the target schedule
@@ -433,9 +638,12 @@ mod tests {
         IngestorEntity, IngestorInput, ModelName, NodeSchedule, PlacementGroup, SchemaFingerprint,
     };
 
-    use super::*;
+    use super::{
+        super::entity_hold_order::{EntityHoldDrain, EntityHoldPhase},
+        *,
+    };
     use crate::registry::test_fixtures::{
-        example_graph_models, ingestor, ingestor_statement, junction, named, relay,
+        example_graph_models, ingestor, ingestor_statement, junction, named, relay, single_units,
     };
 
     fn placed_on(model: Model, nodes: &[&str]) -> NodeSchedule {
@@ -500,7 +708,7 @@ mod tests {
             ModelKind::Junction,
             named::<ModelName>("moved"),
         )];
-        let relays = ownership_handoff_relays_for_schedule(&base.schedule, &moved);
+        let relays = ownership_handoff_relays(&base, &single_units(&moved));
         assert_eq!(relays, [named::<RelayName>("input")]);
 
         let participants = ownership_handoff_gate_participants(&base, &target, &moved, &relays);
@@ -524,7 +732,7 @@ mod tests {
             ModelKind::Junction,
             named::<ModelName>("moved"),
         )];
-        let relays = ownership_handoff_relays_for_schedule(&base.schedule, &moved);
+        let relays = ownership_handoff_relays(&base, &single_units(&moved));
         assert_eq!(relays, [named::<RelayName>("input")]);
 
         let participants = ownership_handoff_gate_participants(&base, &target, &moved, &relays);
@@ -896,7 +1104,8 @@ mod tests {
 
     /// The created node joins the placement group of the unit its creation moves. It runs nothing
     /// yet, so the move holds the group's running members alone, closes everything at once and
-    /// asks the nodes that run them.
+    /// asks the nodes that run them. Those are two cluster nodes, so each hands on what it holds
+    /// before any of them settles.
     #[test]
     fn a_move_holds_nothing_of_a_node_the_running_graph_lacks() {
         for created in [
@@ -926,7 +1135,7 @@ mod tests {
             );
             assert_eq!(
                 gate.hold_order(Some(&base)),
-                EntityHoldOrder::default(),
+                EntityHoldOrder::of_phases(Vec::new(), EntityHoldDrain::EmptiedOnceHandedOn),
                 "{kind}: no running node has to drain before a relay closes"
             );
             let participants = ownership_handoff_gate_participants(
@@ -968,6 +1177,203 @@ mod tests {
                 write.way
             );
         }
+    }
+
+    /// The moved `changed` still holds rows for `aside`, and the moved `reader` freezes on the node
+    /// it runs on. The rows pass between two nodes when one of `changed`, `aside` and `reader` runs
+    /// apart from the others, so the move holds `aside` too and drains `changed` before it closes.
+    #[test]
+    fn a_move_holds_a_relay_between_moved_nodes_whose_rows_pass_between_cluster_nodes() {
+        for write in WRITES_INTO_ASIDE {
+            for apart in ["changed", "aside", "reader"] {
+                let case = format!("{}, {apart} apart", write.way);
+                let changed = NodeRef::new(write.kind, named::<ModelName>("changed"));
+                let moved = [
+                    changed.clone(),
+                    NodeRef::new(ModelKind::Junction, named::<ModelName>("reader")),
+                ];
+                let mut read_by_changed = vec![named::<RelayName>("input")];
+                read_by_changed.extend(
+                    write
+                        .also_reads
+                        .iter()
+                        .map(|relay| named::<RelayName>(relay)),
+                );
+                let mut held = vec![named::<RelayName>("aside")];
+                held.extend(read_by_changed.iter().cloned());
+
+                let (base, target, gate) =
+                    move_onto_node_4(&case, &write.named("changed", "input"), &[apart], &moved);
+
+                assert_eq!(gate.relays(), held, "{case}");
+                assert_eq!(
+                    gate.hold_order(Some(&base)),
+                    EntityHoldOrder::of_phases(
+                        vec![EntityHoldPhase::new(
+                            read_by_changed,
+                            EntityGateTargets::Units(single_units(&[changed])),
+                            EntityHoldDrain::EmptiedOnceHandedOn,
+                        )],
+                        EntityHoldDrain::EmptiedOnceHandedOn,
+                    ),
+                    "{case}: what `changed` holds reaches `aside` before the move closes it"
+                );
+                let participants = ownership_handoff_gate_participants(
+                    &base,
+                    &target,
+                    &gate.affected_entities(),
+                    gate.relays(),
+                );
+                assert_eq!(
+                    participants,
+                    BTreeSet::from(["node-1", "node-2", "node-4"].map(named::<ClusterNodeName>)),
+                    "{case}: node-2 runs `{apart}`, so it hands on what it has for `reader`"
+                );
+            }
+        }
+    }
+
+    /// The moved generator samples a relay that only the moved `feeder` writes into, all on one
+    /// cluster node. A generator makes new records for as long as that relay is open, so the move
+    /// closes it, once `feeder` has drained.
+    #[test]
+    fn a_move_holds_the_relay_a_moved_generator_samples_though_only_moved_nodes_write_into_it() {
+        let (domain, models) = example_graph_models(
+            "sampled",
+            "
+            CREATE UNPACED DOMAIN sampled;
+            CREATE SCHEMA rec ( k STRING, v I64 );
+            CREATE RELAY input SCHEMA rec UNPARAMETRIZED;
+            CREATE RELAY sampled SCHEMA rec UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY \
+             TIMESTAMP;
+            CREATE RELAY result SCHEMA rec UNPARAMETRIZED;
+            CREATE JUNCTION feeder FROM input UNPARAMETRIZED
+              TO sampled INHERIT ALL FLUSH IMMEDIATE;
+            CREATE GENERATOR synth USING MATERIALIZED STATE sampled EACH 1s UNPARAMETRIZED
+              TO result SET k = relay_state.sampled.k, v = relay_state.sampled.v FLUSH IMMEDIATE;
+            ",
+        );
+        let nodes = models
+            .into_iter()
+            .map(|model| placed_on(model, &["node-1"]));
+        let base = ScheduledDomain::new(domain, nodes, Vec::new());
+        let feeder = NodeRef::new(ModelKind::Junction, named::<ModelName>("feeder"));
+        let synth = NodeRef::new(ModelKind::Generator, named::<ModelName>("synth"));
+
+        let gate = EntityGatePlan::for_ownership_handoff(
+            Some(&base),
+            Some(&base),
+            single_units(&[feeder.clone(), synth]),
+        );
+
+        assert_eq!(gate.relays(), ["input", "sampled"].map(named::<RelayName>));
+        assert_eq!(
+            gate.hold_order(Some(&base)),
+            EntityHoldOrder::of_phases(
+                vec![EntityHoldPhase::new(
+                    vec![named("input")],
+                    EntityGateTargets::Units(single_units(&[feeder])),
+                    EntityHoldDrain::Emptied,
+                )],
+                EntityHoldDrain::Emptied,
+            ),
+            "one cluster node runs everything the move holds"
+        );
+    }
+
+    /// A chain whose graph nodes run as partitions 0 and 1 each. `changed` and `reader` read and
+    /// write `aside` partition by partition, so only the partitions a move moves decide whether its
+    /// rows pass between cluster nodes.
+    const PARTITIONED_CHAIN: &str = "
+        CREATE UNPACED DOMAIN partitions;
+        CREATE SCHEMA rec ( k STRING, v I64 );
+        CREATE SCHEMA rec_key ( k STRING );
+        CREATE PARAMETRIZER by_key SCHEMA rec_key TTL 5m PARTITIONS 2 MAX BRANCHES 16 EVICT LRU;
+        CREATE RELAY input SCHEMA rec PARAMETRIZED BY by_key;
+        CREATE RELAY aside SCHEMA rec PARAMETRIZED BY by_key;
+        CREATE RELAY result SCHEMA rec PARAMETRIZED BY by_key;
+        CREATE JUNCTION changed FROM input PARAMETRIZED BY by_key
+          TO aside INHERIT ALL FLUSH IMMEDIATE;
+        CREATE JUNCTION reader FROM aside PARAMETRIZED BY by_key
+          TO result INHERIT ALL FLUSH IMMEDIATE;
+    ";
+
+    /// The relays a move of `moved` holds in `PARTITIONED_CHAIN`. Every partition 0 runs on node-1
+    /// and every partition 1 on node-2, but the units `elsewhere` names run on node-3.
+    fn held_by_moving_partitions(
+        case: &str,
+        elsewhere: &[(&str, u32)],
+        moved: &[(&str, u32)],
+    ) -> Vec<RelayName> {
+        let partition = |name: &str, index: u32| {
+            NodeUnitRef::new(
+                NodeRef::new(
+                    if matches!(name, "changed" | "reader") {
+                        ModelKind::Junction
+                    } else {
+                        ModelKind::Relay
+                    },
+                    named::<ModelName>(name),
+                ),
+                nervix_models::Unit::partition(index),
+            )
+        };
+        let (domain, models) = example_graph_models(case, PARTITIONED_CHAIN);
+        let mut scheduled = Vec::new();
+        for model in models {
+            let divided = matches!(model.kind(), ModelKind::Junction | ModelKind::Relay);
+            let mut node = NodeSchedule::new(model, SchemaFingerprint::from_digest([1; 32]));
+            if divided {
+                node = node.with_units(&[0, 1].map(nervix_models::Unit::partition));
+            }
+            scheduled.push(node);
+        }
+        let mut base = ScheduledDomain::new(domain, scheduled, Vec::new());
+        for name in ["input", "aside", "result", "changed", "reader"] {
+            for (index, home) in [(0, "node-1"), (1, "node-2")] {
+                let node: ClusterNodeName = if elsewhere.contains(&(name, index)) {
+                    named("node-3")
+                } else {
+                    named(home)
+                };
+                let placed = base.placement.unit_mut(&partition(name, index));
+                let placed = placed.assured("the chain schedules both partitions of every node");
+                placed.primary_node = Some(node.clone());
+                placed.assigned_nodes = vec![node];
+            }
+        }
+        let units = moved.iter().map(|(name, index)| partition(name, *index));
+        EntityGatePlan::for_ownership_handoff(Some(&base), Some(&base), units)
+            .relays()
+            .to_vec()
+    }
+
+    #[test]
+    fn a_move_of_partitions_follows_the_rows_of_those_partitions_alone() {
+        let input: RelayName = named("input");
+        let both = [named::<RelayName>("aside"), input.clone()];
+        let zero = [("changed", 0), ("reader", 0)];
+
+        assert_eq!(
+            held_by_moving_partitions("one node runs partition 0", &[], &zero),
+            std::slice::from_ref(&input),
+            "partition 1 runs on another node and exchanges no row with partition 0"
+        );
+        assert_eq!(
+            held_by_moving_partitions("the reader apart", &[("reader", 0)], &zero),
+            both,
+            "the rows of partition 0 pass from node-1 to node-3"
+        );
+        assert_eq!(
+            held_by_moving_partitions(
+                "a reader without its writer",
+                &[],
+                &[("changed", 0), ("reader", 0), ("reader", 1)],
+            ),
+            both,
+            "partition 1 of `changed` stays and goes on writing to the moved partition 1 of \
+             `reader`"
+        );
     }
 
     #[test]
@@ -1023,10 +1429,11 @@ mod tests {
         );
     }
 
-    /// The whole hold freezes each moved unit once the cluster node that runs it holds nothing of
-    /// the move, so a moved node on another cluster node than the ingestor could freeze while one of
-    /// the ingestor's records is still on its way to it. The ingestor drains first then. One cluster
-    /// node that runs both drains them as one part.
+    /// Where a moved node on another cluster node than a moved ingestor can hold the ingestor's
+    /// records, the ingestor drains first, until everything it read is finished, so that node never
+    /// freezes while one of the records is still on its way to it. One cluster node that runs both
+    /// drains them as one part, and a moved node that takes none of the records gives the ingestor no
+    /// such phase.
     #[test]
     fn a_moved_ingestor_drains_before_a_moved_node_elsewhere_that_can_hold_its_records_freezes() {
         struct Case {
@@ -1095,14 +1502,25 @@ mod tests {
             );
 
             let order = gate.hold_order(Some(&base));
+            let waits_for_its_records = order.phases().iter().any(|phase| {
+                phase.drain() == EntityHoldDrain::Acknowledged
+                    && phase.targets().entities().contains(&source)
+            });
             if !drains_first {
-                assert_eq!(order, EntityHoldOrder::default(), "{case}");
+                // Where its rows reach a relay the move holds, the ingestor still goes first, but
+                // only to hand on what it read.
+                assert!(!waits_for_its_records, "{case}: {order:?}");
                 continue;
             }
             let [phase] = order.phases() else {
                 panic!("{case}: {order:?} drains the ingestor in no phase of its own");
             };
             assert!(phase.relays().is_empty(), "{case}: no relay closes early");
+            assert_eq!(
+                phase.drain(),
+                EntityHoldDrain::Acknowledged,
+                "{case}: the phase lasts until everything the ingestor read is finished"
+            );
             assert_eq!(
                 phase.targets(),
                 &EntityGateTargets::Units(vec![NodeUnitRef::new(

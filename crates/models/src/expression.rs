@@ -571,13 +571,18 @@ pub enum FieldScope {
     Branch,
     Left,
     Right,
-    RelayState { relay: RelayName },
+    RelayState {
+        relay: RelayName,
+    },
     Metadata,
     Payload,
     PartialOutput,
     Error,
     Node,
     State,
+    /// The ordering key of a row a reorderer holds, as a `WHERE` on its `pending` state table reads
+    /// it: `ordering_key.<field>` names a field of the reorderer's key schema.
+    OrderingKey,
 }
 
 #[derive(
