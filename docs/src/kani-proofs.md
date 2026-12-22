@@ -101,6 +101,7 @@ The registered families cover the decisions listed below.
 | Bounded writes | `nervix-bounded-write` | `bounded-write-accept`, `bounded-write-refuse`, `bounded-write-outcome`, `bounded-write-sticky-example` | Bounded sequences: up to three writes of zero to four arbitrary bytes under limits of one to twelve bytes, with every encoder result | [Value Models](./wire-schema-binding.md#value-models) |
 | Replica checkpoint progress | `nervix-checkpoint-replication` | `replica-progress-report`, `replica-progress-holding`, `replica-progress-awaiting` | Bounded sequences of up to four reports over three replica identities, every membership, full-width `u64` revisions | [Checkpoint replication](./data-plane-concurrency.md#checkpoint-replication) |
 | Whole-unit durations | `nervix-duration-interchange` | `duration-write-` and `duration-read-` for `nanoseconds`, `microseconds`, `milliseconds` and `seconds` | Full width: every `i64` nanosecond count written under every rounding rule, every `i128` whole count read | [Encoding Rules](./wire-schema-binding.md#encoding-rules) |
+| Decimal digits | `nervix-decimal` | `decimal-digits-bound` | Full width: every 256-bit unscaled integer under every precision from 1 to 76 and every scale up to it | [Decimals](./schemas-and-codecs.md#decimals) |
 | Float conversions | `nervix-vm` | `conversion-float-whole-` for `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `u64` and `i64`, and `conversion-float-narrowing` | Full width: every `F64` bit pattern, against each integer type's range and against `F32` | [Conversions](./filter-map-functions.md#conversions) |
 | Parametrizer branch shares | `nervix-models` | `branch-shares-limit`, `branch-shares-partition`, `branch-shares-unit`, `branch-shares-groups` | Full width: every positive `u64` total, positive `u16` count for direct and inherited layouts, and `u32` partition index | [The Branch Maximum](./relay.md#the-branch-maximum) |
 | Branch lifetimes of published state | `nervix-branches` | `branch-lifetime-own`, `branch-lifetime-order`, `branch-lifetime-creation` | Full width: every pair of `Option<u64>` incarnations, the branch's and the published state's | [The lifetimes of a branch key](./data-plane-concurrency.md#the-lifetimes-of-a-branch-key) |
@@ -117,11 +118,18 @@ wrote. A float conversion decides whether a float is a whole number an integer t
 whether an `F64` has a closest `F32` inside the `F32` range; a wrong answer turns `2.9` into `2` or
 a value too large for `F32` into an infinity, which changes a value without the rule `CAST` states.
 Its proofs check each integer type separately against an integer read from the float's bits alone,
-which shares no floating-point operation with the decision. The branch share rule decides how many
-live branches each partition may hold. Its proofs check the remainder boundary, the shares of
-scheduled units, and the groups shown by `DESCRIBE PARAMETRIZER`. The groups cover all partitions in
-order and add up to the effective maximum, including one branch per partition when the resolved
-count exceeds the declared total.
+which shares no floating-point operation with the decision. The decimal digits check decides whether
+a value from outside, a client's column, a peer's stream or a restored archive, holds no more digits
+than its type, since Arrow carries any 256-bit integer in a decimal column; admitting one more digit
+lets a `DECIMAL<p, s>` hold a number its type does not. Its proof checks every unscaled integer
+against bounds it computes by multiplication, not the tables the check reads. The comparison of
+decimals of other digits and their change of scale decide which rows a route selects, change no
+value at a boundary and confuse no key, since keys of one type compare exact unscaled integers; their
+Bolero properties hold them to an independent big-integer reference at the edges of every width. The
+branch share rule decides how many live branches each partition may hold. Its proofs check the
+remainder boundary, the shares of scheduled units, and the groups shown by `DESCRIBE PARAMETRIZER`.
+The groups cover all partitions in order and add up to the effective maximum, including one branch
+per partition when the resolved count exceeds the declared total.
 The limit proof checks the declared inputs and the effective limit, and checks native division at
 the single-partition boundary and at the largest total and count. The partition and group proofs
 check the production operations for every quotient and remainder that native unsigned division
