@@ -1354,6 +1354,11 @@ pub trait EmitterLifecycle: Send {
     /// keeps nothing of the dropped rows and never commits them later. A commit that already
     /// published part of what was staged keeps that part published. An emitter that writes each
     /// batch as it arrives stages nothing and hands nothing back.
+    ///
+    /// Until it returns the acknowledgements, the emitter keeps them and their row count available
+    /// to [`EmitterLifecycle::release_staged_as_done`]. If a stop deadline interrupts abandonment
+    /// and the emitter keeps running, the host resumes abandonment before the emitter stages or
+    /// commits more rows. The emitter's cleanup can be retried even if it already removed files.
     async fn abandon_staged(&mut self) -> Option<EmitterRecordAcknowledgements> {
         None
     }

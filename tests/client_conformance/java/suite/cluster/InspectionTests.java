@@ -6,6 +6,7 @@ import io.nervix.client.Nervix;
 import io.nervix.client.suite.support.Cluster;
 import java.util.HashMap;
 import java.util.List;
+import java.util.regex.Pattern;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
@@ -32,6 +33,45 @@ public final class InspectionTests {
                 assertNull(outcome.nodeInspection());
             }
         }
+    }
+
+    @Test
+    void stateMemoryIsTheStateLineOfTheNodeThatHoldsIt() throws Exception {
+        var cluster = new Cluster();
+        String relay = cluster.unique("remembered"), ingestor = cluster.unique("remember_in");
+        try (var session = cluster.connect()) {
+            completed(session, "CREATE RELAY " + relay + " SCHEMA suite_row UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;");
+            completed(session, "CREATE CLIENT PRODUCER INGESTOR " + ingestor + " FROM SCHEMA suite_row "
+                + "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
+                + "TIMESTAMP NOW TO " + relay + " INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;");
+            try (var writing = cluster.producer(session, ingestor); var schema = writing.schema();
+                    var batch = build(schema, 72); var cancel = deadline()) {
+                long submission = writing.submit(batch, cancel);
+                try (var result = writing.rejoin(submission, cancel)) {
+                    assertEquals(Nervix.SubmissionResult.COMPLETED, result.info().result());
+                }
+            }
+            // The relay keeps its last row as state, on whichever node owns it.
+            waitUntil(() -> stateMemory(session).stream().anyMatch(bytes -> bytes > 0), "no node held state memory");
+        }
+    }
+
+    /**
+     * The bytes in the {@code State} line of every node that reports its held memory, in node order. The same
+     * reply shows the figures in the server's own text, and both must agree.
+     */
+    private static List<Long> stateMemory(Nervix.Session session) {
+        try (var cancel = deadline(); var outcome = session.command("SHOW NODES;", cancel);
+                var nodes = outcome.nodeInspection()) {
+            assertNotNull(nodes);
+            var typed = numbers("\\{\"holder\":\"State\",\"bytes\":(\\d+)}", nodes.json());
+            assertEquals(numbers(" state=(\\d+)", outcome.message()), typed);
+            return typed;
+        }
+    }
+
+    private static List<Long> numbers(String pattern, String text) {
+        return Pattern.compile(pattern).matcher(text).results().map(found -> Long.parseLong(found.group(1))).toList();
     }
 
     @Test
@@ -139,6 +179,54 @@ public final class InspectionTests {
             assertArrayEquals(expected, actual);
             assertEquals("id", schema.fields(Nervix.Part.ROWS).getFirst().name()); schema.close();
             // ANCHOR_END: inspection
+        } finally { session.close(); }
+    }
+
+    @Test
+    void heldRowsNameTheColumnsOfTheirOrderingKey() throws Exception {
+        var cluster = new Cluster();
+        String held = cluster.unique("held"), ordered = cluster.unique("ordered"), key = cluster.unique("held_key");
+        String reorderer = cluster.unique("holding"), ingestor = cluster.unique("held_in");
+        var session = cluster.connect();
+        try {
+            completed(session, "CREATE RELAY " + held + " SCHEMA suite_row UNPARAMETRIZED;");
+            completed(session, "CREATE RELAY " + ordered + " SCHEMA suite_row UNPARAMETRIZED;");
+            completed(session, "CREATE SCHEMA " + key + " (amount I64, id U32);");
+            completed(session, "CREATE REORDERER " + reorderer + " FROM " + held + " DETACHED "
+                + "BY SCHEMA " + key + " INHERIT id SET amount = -input.amount MAX TIME 1h UNPARAMETRIZED "
+                + "TO " + ordered + " INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;");
+            completed(session, "CREATE CLIENT PRODUCER INGESTOR " + ingestor + " FROM SCHEMA suite_row "
+                + "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
+                + "TIMESTAMP NOW TO " + held + " INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;");
+            // The key negates the row's amount, so the held row's key reads -5 beside its own 5.
+            try (var writing = cluster.producer(session, ingestor); var schema = writing.schema();
+                    var batch = build(schema, 73, 5); var cancel = deadline()) {
+                long submission = writing.submit(batch, cancel);
+                try (var result = writing.rejoin(submission, cancel)) {
+                    assertEquals(Nervix.SubmissionResult.COMPLETED, result.info().result());
+                }
+            }
+            // ANCHOR: ordering_key
+            String read = "SHOW REORDERER " + reorderer + " STATE pending WHERE ordering_key.amount < 0 FORMAT JSON;";
+            waitUntil(() -> {
+                try (var cancel = deadline(); var outcome = session.command(read, cancel);
+                        var inspection = outcome.stateInspection(); var table = inspection.table()) {
+                    return table.rows() == 1;
+                } catch (Exception failure) {
+                    throw new IllegalStateException(failure);
+                }
+            }, "the reorderer did not hold the row");
+            try (var cancel = deadline(); var outcome = session.command(read, cancel);
+                    var inspection = outcome.stateInspection(); var table = inspection.table()) {
+                var columns = table.columns();
+                // The key's fields keep their declared names, in the key schema's order, beside
+                // the held row's own amount and id.
+                assertEquals(List.of("ordering_key.amount", "ordering_key.id"), columns.stream()
+                    .filter(column -> column.scope() == Nervix.InspectionColumnScope.ORDERING_KEY)
+                    .map(Nervix.InspectionColumn::displayName).toList());
+                assertTrue(columns.stream().anyMatch(column -> column.displayName().equals("state.amount")));
+            }
+            // ANCHOR_END: ordering_key
         } finally { session.close(); }
     }
 }

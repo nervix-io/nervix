@@ -156,10 +156,16 @@ fn a_client_tls_file_that_cannot_be_read_stops_the_emitter_naming_its_client() {
         let refusal = client
             .client_config(&config, &Default::default())
             .expect_err("an unreadable CA file cannot configure a client");
-        assert!(matches!(
+        // The refusal names the connector as the vocabulary spells it, as every connector does.
+        let iceberg = nervix_models::ConnectorKind::Iceberg.keyword();
+        assert_eq!(
             refusal.current_context(),
-            EmitterOpenError::InvalidConfiguration { connector: ICEBERG }
-        ));
+            &EmitterOpenError::InvalidConfiguration { connector: iceberg }
+        );
+        assert_eq!(
+            refusal.current_context().to_string(),
+            format!("invalid {iceberg} emitter configuration")
+        );
         assert_eq!(
             refusal.downcast_ref::<IcebergClientTlsError>(),
             Some(&client)
@@ -741,7 +747,9 @@ async fn an_emitter_on_a_node_without_its_resolver_fails_to_open_and_names_the_r
     // The failure is the node's, not the configuration's, so the host opens the emitter again.
     assert_eq!(
         *error.current_context(),
-        EmitterOpenError::Initialize { connector: ICEBERG }
+        EmitterOpenError::Initialize {
+            connector: IcebergTableEmitter::connector_name()
+        }
     );
     assert_eq!(
         error
@@ -805,7 +813,9 @@ async fn a_catalog_build_failure_keeps_its_typed_cause_and_leaves_the_table_unve
         .expect_err("the driver requires a catalog URI");
     assert_eq!(
         *report.current_context(),
-        EmitterLifecycleError::Resume { connector: ICEBERG }
+        EmitterLifecycleError::Resume {
+            connector: IcebergTableEmitter::connector_name()
+        }
     );
     assert!(matches!(
         report.downcast_ref::<IcebergEmitterError>(),
@@ -827,7 +837,9 @@ fn a_staging_directory_failure_keeps_the_filesystem_error() {
         .expect_err("the staging root is a file");
     assert_eq!(
         report.current_context(),
-        &EmitterOpenError::Initialize { connector: ICEBERG }
+        &EmitterOpenError::Initialize {
+            connector: IcebergTableEmitter::connector_name()
+        }
     );
     let failure = report
         .downcast_ref::<IcebergEmitterError>()
@@ -1195,7 +1207,9 @@ fn iceberg_staged_schema_rejects_a_column_mapped_twice() {
 
     assert_eq!(
         *error.current_context(),
-        EmitterOpenError::InvalidConfiguration { connector: ICEBERG }
+        EmitterOpenError::InvalidConfiguration {
+            connector: IcebergTableEmitter::connector_name()
+        }
     );
 }
 
@@ -1501,7 +1515,9 @@ fn iceberg_nested_container_shapes_keep_values_offsets_and_nulls() {
         .expect_err("an unplanned staged type must fail publication");
     assert_eq!(
         *error.current_context(),
-        EmitterWriteError::Publish { connector: ICEBERG }
+        EmitterWriteError::Publish {
+            connector: IcebergTableEmitter::connector_name()
+        }
     );
 }
 

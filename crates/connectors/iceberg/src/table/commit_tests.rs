@@ -742,7 +742,9 @@ async fn a_table_that_declares_an_encryption_key_refuses_the_commit_and_keeps_it
 
     assert_eq!(
         refused.current_context(),
-        &EmitterWriteError::Commit { connector: ICEBERG }
+        &EmitterWriteError::Commit {
+            connector: IcebergTableEmitter::connector_name()
+        }
     );
     assert_eq!(
         description(&refused),
@@ -819,7 +821,9 @@ async fn a_missing_table_answer_requires_verification_before_retrying_the_staged
         .expect_err("the catalog answers that the destination is missing");
     assert_eq!(
         failure.current_context(),
-        &EmitterWriteError::Misconfigured { connector: ICEBERG }
+        &EmitterWriteError::Misconfigured {
+            connector: IcebergTableEmitter::connector_name()
+        }
     );
     assert_eq!(
         failure.downcast_ref::<MissingExternalEntity>(),
@@ -890,7 +894,9 @@ async fn verification_after_table_replacement_writes_new_files_from_the_staged_r
         .expect_err("the first append fails after writing its data file");
     assert_eq!(
         failure.current_context(),
-        &EmitterWriteError::Misconfigured { connector: ICEBERG }
+        &EmitterWriteError::Misconfigured {
+            connector: IcebergTableEmitter::connector_name()
+        }
     );
     let preparation = connector
         .commit_state
@@ -950,7 +956,9 @@ async fn rows_staged_after_a_refused_append_are_written_before_they_are_acknowle
         .assured("the fixture catalog refuses the first append");
     assert_eq!(
         refused.current_context(),
-        &EmitterWriteError::Commit { connector: ICEBERG }
+        &EmitterWriteError::Commit {
+            connector: IcebergTableEmitter::connector_name()
+        }
     );
     assert_eq!(
         committed_user_ids(catalog.as_ref()).await,
@@ -1042,7 +1050,9 @@ async fn a_commit_that_began_seals_its_staging_file_and_later_rows_start_another
         .assured("the fixture catalog refuses the first append");
     assert_eq!(
         refused.current_context(),
-        &EmitterWriteError::Commit { connector: ICEBERG }
+        &EmitterWriteError::Commit {
+            connector: IcebergTableEmitter::connector_name()
+        }
     );
 
     // The refused commit covers the file it began with, so what the host stages before it retries
@@ -1389,4 +1399,93 @@ async fn only_the_first_staging_file_removal_waits_at_the_harness_hold() {
         "the next commit removed its own staging file; the one the ended commit left stays until \
          the staging directory goes with the emitter"
     );
+}
+
+/// An emitter drop can interrupt the staging-file cleanup once giving up has begun. The drop
+/// still counts every staged row and resolves each retained acknowledgement as done.
+#[cfg(not(feature = "shuttle"))]
+#[nervix_primitives::test]
+async fn dropping_during_abandonment_acknowledges_and_counts_every_staged_row() {
+    let catalog: StdArc<dyn Catalog> = StdArc::new(memory_catalog().await);
+    let mut connector = fixture_emitter(StdArc::clone(&catalog), Executor::default()).await;
+    let acknowledgements = StdArc::new(RecordedAcknowledgements::default());
+    stage_carriers(&mut connector, &[&[1, 2], &[3]], &acknowledgements).await;
+    assert_eq!(staging_files(&connector), 1);
+
+    let mut connector = interrupt_abandonment(connector).await;
+
+    assert_eq!(connector.release_staged_as_done(), 3);
+    assert_eq!(connector.release_staged_as_done(), 0);
+    drop(connector);
+    assert_eq!(acknowledgements.acknowledged(), 2);
+    assert_eq!(acknowledgements.rejected(), 0);
+    assert!(committed_user_ids(catalog.as_ref()).await.is_empty());
+}
+
+/// A file removal may finish after its caller stops waiting. The next give-up can finish cleanup,
+/// hand back the original acknowledgements and let the emitter stage and commit a fresh file.
+#[cfg(not(feature = "shuttle"))]
+#[nervix_primitives::test]
+async fn interrupted_abandonment_resumes_after_a_staging_file_is_removed() {
+    let catalog: StdArc<dyn Catalog> = StdArc::new(memory_catalog().await);
+    let mut connector = fixture_emitter(StdArc::clone(&catalog), Executor::default()).await;
+    let given_up = StdArc::new(RecordedAcknowledgements::default());
+    stage_carriers(&mut connector, &[&[1, 2], &[3]], &given_up).await;
+    let path = connector
+        .staging_files
+        .values()
+        .next()
+        .assured("the staged carriers share a file")
+        .path
+        .clone();
+    let mut connector = interrupt_abandonment(connector).await;
+    tokio::fs::remove_file(path)
+        .await
+        .assured("the file removal finishes after the wait was interrupted");
+
+    assert_eq!(connector.staged_messages(), 3);
+    connector
+        .abandon_staged()
+        .await
+        .assured("the resumed cleanup hands the original acknowledgements back")
+        .reject("gave up after 0s of retries".to_string());
+    assert_eq!(given_up.rejected(), 2);
+    assert_eq!(given_up.acknowledged(), 0);
+    assert_eq!(connector.staged_messages(), 0);
+    assert_eq!(staging_files(&connector), 0);
+
+    let delivered = StdArc::new(RecordedAcknowledgements::default());
+    stage(&mut connector, &[4], &delivered).await;
+    let report = connector
+        .commit()
+        .await
+        .assured("the emitter can commit after resumed cleanup")
+        .assured("the new staged row is committed");
+    assert_eq!(report.messages, 1);
+    assert_eq!(delivered.acknowledged(), 1);
+    assert_eq!(committed_user_ids(catalog.as_ref()).await, vec![4]);
+}
+
+#[cfg(not(feature = "shuttle"))]
+async fn interrupt_abandonment(mut connector: IcebergTableEmitter) -> IcebergTableEmitter {
+    nervix_primitives::task::spawn(async move {
+        {
+            let mut abandon = std::pin::pin!(connector.abandon_staged());
+            std::future::poll_fn(|context| {
+                // Spend this poll's cooperative budget to suspend cleanup without depending on
+                // how quickly the filesystem answers. 300 polls exceed a native task's budget.
+                let exhausted = (0..300).any(|_| {
+                    let mut unit = std::pin::pin!(nervix_primitives::task::consume_budget());
+                    unit.as_mut().poll(context).is_pending()
+                });
+                assert!(exhausted);
+                assert!(abandon.as_mut().poll(context).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+        }
+        connector
+    })
+    .await
+    .assured("the emitter is still owned after cleanup was interrupted")
 }

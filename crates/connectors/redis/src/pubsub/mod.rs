@@ -83,10 +83,10 @@ pub use ingestor::{
 };
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
-    ClientPlaces, ConfiguredDeadline, EmitterFinish, EmitterFinishResult, EmitterHost,
-    EmitterLifecycle, EmitterOpenError, EmitterRecord, EmitterRecordId, EmitterStartResult,
-    EmitterWriteError, HostTrustReading, PerRecordOutcome, PooledClient, PooledClientHost,
-    PooledClientLease, RecordEmitter, optional_client_config_value,
+    ClientConfigError, ClientPlaces, ConfiguredDeadline, EmitterFinish, EmitterFinishResult,
+    EmitterHost, EmitterLifecycle, EmitterOpenError, EmitterRecord, EmitterRecordId,
+    EmitterStartResult, EmitterWriteError, HostTrustReading, PerRecordOutcome, PooledClient,
+    PooledClientHost, PooledClientLease, RecordEmitter, optional_client_config_value,
 };
 use nervix_dns::{DnsResolver, LookupShare};
 use nervix_models::{
@@ -569,12 +569,16 @@ impl RedisPoolLifetimes {
 }
 
 impl RedisCommandPoolError {
-    /// Attach the deepest cause for the emitter to show, as an ingestor of the same client does.
+    /// Attach what an ingestor of the same client shows of `error`, for the emitter to show: a TLS
+    /// file the node could not read with the reason, and the deepest cause of any other failure.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(reason = "the cause is formatted through its context's Display contract")
     )]
     fn described(error: Report<Self>) -> Report<Self> {
+        if let Some(unreadable) = ClientConfigError::unreadable_tls_file(&error) {
+            return error.attach_printable(unreadable);
+        }
         let mut deepest = None;
         for frame in error.frames() {
             if let FrameKind::Context(context) = frame.kind() {
@@ -1728,8 +1732,10 @@ mod tests {
         assert!(shown(&error).starts_with(&prefix), "{error:?}");
     }
 
+    /// The pooled client shows its emitters what an ingestor of the same client shows: the file and
+    /// why the node could not read it.
     #[nervix_primitives::test]
-    async fn a_tls_file_that_cannot_be_read_fails_the_open_and_names_the_file() {
+    async fn a_tls_file_that_cannot_be_read_fails_the_open_and_names_the_file_and_the_reason() {
         let fixture = Fixture::start().await;
         let directory = tempfile::tempdir().assured("a temporary directory can be created");
         let missing = directory.path().join("missing.pem");
@@ -1749,8 +1755,12 @@ mod tests {
             error.downcast_ref::<TlsClientConfigError>(),
             Some(TlsClientConfigError::ReadCaCertificate { path }) if *path == missing
         ));
-        assert!(
-            shown(&error).contains(&missing.display().to_string()),
+        assert_eq!(
+            shown(&error),
+            format!(
+                "failed to read TLS CA certificate '{}': No such file or directory (os error 2)",
+                missing.display()
+            ),
             "{error:?}"
         );
     }

@@ -270,8 +270,9 @@ connection error.
 
 Attachments are not contexts, and the rendered chain does not show them. A printable attachment
 carries the description a connector or a task gives its own failure, and one reader uses it: an
-emitter shows the first printable attachment of a failure as its transient error, and only without
-one the outermost context. A typed attachment carries a value for one consumer, as an emitter attaches
+emitter shows the first printable attachment of a failure as its transient error. Without one it
+shows a cause its host names itself, such as a TLS file the node cannot read, and otherwise the
+outermost context. A typed attachment carries a value for one consumer, as an emitter attaches
 the retry delay its receiver stated for the emitter host to read. Neither replaces a context: a
 caller decides from contexts and typed fields.
 
@@ -468,6 +469,11 @@ its emitter attached, which for the HTTP emitter is the description of the whole
 consensus proposal's message is its context followed by the storage or Raft error beneath it. A
 node and the benchmark command return their report from `main`, so the process that exits with it
 prints the report's debug form: every context, with its attachments.
+
+The most specific cause of a TLS file the node cannot read is the operating system's reason, which
+names no file. An ingestor's status therefore shows the file and then that reason, such as
+`failed to read TLS CA certificate '/etc/nervix/ca.pem': No such file or directory (os error 2)`.
+So does the status of an emitter that attached no description of its own.
 
 ```mermaid
 sequenceDiagram
@@ -955,6 +961,19 @@ export. The export timeout encloses DNS and TCP after resolver installation; a m
 configuration still fails startup, in the startup preflight, as `PreflightError::Resolver` beneath
 `AppError::Preflight`. Telemetry failures have no connector retry or ACK disposition.
 
+### Node File Reloads
+
+A [node file reload](./node-file-reload.md) decides nothing about a file: each input's owner reports
+its own failure. The interconnect credentials report an `InterconnectCredentialsError` that names a
+file they could not read by its kind, credentials that do not form the node's, or a refusal as the
+transport published them, above the transport's own error. A listener certificate reports a
+`TlsMaterialError`, the resolver files a `DnsConfigurationError`, and the storage keys a
+`StorageKeyReloadError` above their source's `ReloadRefusal`. The reload keeps every report whole and
+renders them once, at its reporting boundary, the attempt's outcome line, as the input's name and
+`{report:#}`, so one line names every failed input with its typed causes. A refusal is not retried
+and changes nothing a node uses; only the storage keys record their own refusal in their
+observations.
+
 ### Connectors
 
 A connector reports through the contract's own contexts and keeps its integration's error beneath
@@ -1280,7 +1299,8 @@ The pool puts failures shared with the ingestor beneath `RedisCommandPoolError::
 opens the client and `RedisCommandPoolError::Connection` when it dials. Both entities keep
 `RedisClientError::MissingConfig { key: "addr" }` for a missing address. The node wraps a pool open
 failure with the client it could not open (`SharedClientError::Open`) and attaches its deepest cause,
-so `DESCRIBE EMITTER` shows the reason `DESCRIBE INGESTOR` shows for the same client. A checkout waits
+or, for a TLS file it cannot read, the file followed by that cause. `DESCRIBE EMITTER` therefore shows
+the reason `DESCRIBE INGESTOR` shows for the same client. A checkout waits
 within its own deadline while `bb8` opens connections in the background. A timeout reports the
 authentication or permission refusal Redis last gave if the pool has no established connection. Other
 timeouts keep
@@ -1675,10 +1695,14 @@ without displaying the file's contents. The ingestor reports it as
 the same way before it commits it, as `OfflineClientConfigError::InvalidKey`, whose public message
 names only the key.
 
-OTEL keeps a row conversion failure in the invalid-record channel and names its mapped key as the
-affected field. A lower OTEL value type or range error stays in the internal report until the
-rejection is constructed. Database emitter insert reports keep transport driver or pool causes while the
-connector inspects the current typed error for definite row rejection. Postgres SQLSTATE, MySQL
+OTEL refuses a row it cannot convert with an `OtelRecordError`: the rule the row broke, typed with
+the key it was mapped to and what the rule requires, such as the type or the number of hexadecimal
+digits. When OTLP cannot carry the value itself, the value's own type or range error stays beneath.
+No sentence is built while the row is converted. It is rendered once, when the invalid-record
+rejection is constructed, and the mapped key is the affected field.
+
+Database emitter insert reports keep transport driver or pool causes while the connector inspects
+the current typed error for definite row rejection. Postgres SQLSTATE, MySQL
 SQLSTATE and code, and ClickHouse named rejection remain the same external classifications.
 Database response text that could quote a bound value is discarded after extracting that safe
 classification; diagnostics do not quote the row payload.
@@ -2916,6 +2940,18 @@ several records names none of them, so the emitter divides the request into one 
 record, and only a record the receiver refuses alone is rejected; a `413` for several records is
 instead a misconfiguration whose reason names the emitter's `BATCH MAX SIZE`.
 
+Every OTEL failure keeps the typed cause it came from beneath the connector's context. A
+configuration the emitter cannot open with keeps the contract's `ClientConfigError` or
+`HttpClientConfigError` beneath `EmitterOpenError::InvalidConfiguration`, and the URL parser's or
+Tonic's error, or the value error of a `RESOURCE` attribute, beneath an `OtelClientConfigError` that
+names what it refuses. An export that ended without an answer keeps Reqwest's error without its
+request URL, Tonic's status, Prost's decode error or the gzip I/O error beneath `OtelExportError`,
+and an answered status that ends the write is an `OtlpAnswerError` holding that status. The emitter
+describes each failure by its rendered report, which `DESCRIBE EMITTER` shows, such as
+`OTEL HTTP export returned non-retryable status 401 Unauthorized`. A gRPC export without an answer
+is described by its status's code and message instead, because Tonic renders a status's source in
+its debug form.
+
 The Sentry emitter classifies an answer that did not take its envelope once, where its status still
 has its type, against the [outcomes](connector-contract.md#failure-and-observation) the event entity
 declares. A `400`, `413` or `422` rejects its event with the status as its code, a
@@ -2934,11 +2970,25 @@ Sentry and OTEL HTTP therefore retain that owner's CA-file or client-identity cl
 instead of rebuilding the TLS failure from text. Native-root loading remains the TLS owner's
 diagnostic; its bundled roots still permit client construction when the native store is empty.
 
+That TLS owner and the connectors that build their TLS themselves read the files a client names
+through the connector contract's `read_tls_file`. A file the node cannot read is
+`ClientConfigError::ReadTlsFile`, which names the file and what the client uses it for, above the
+filesystem's `io::Error`. A caller tells a missing file from one the node may not read by that
+error's kind, and nothing copies the error into text beside it.
+`ClientConfigError::unreadable_tls_file` is what an operator is shown for such a file: the file, then
+the reason. The ingestor host and the emitter host read it for the status they show, and a pooled
+Redis client attaches it. Neither frame quotes what a file holds.
+
 An HTTP polling request whose response exceeds `MAX BODY SIZE` fails that poll with a typed
-`ResponseTooLarge` cause. DNS, connection, TLS, response-body and timeout failures retain their
-typed transport causes with the request URL removed. A non-`2xx` answer, a redirect the client
-does not follow included, reports its numeric status without target, `Location` or header values.
-The ingestor host reports the failed poll and may poll again on its next cadence.
+`ResponseTooLarge` cause where no `ON RESPONSE` arm tests the body; where one does, the poll raises
+a `limit` error on the ingestor's own error arms instead. DNS, connection, TLS, response-body and
+timeout failures retain their typed transport causes with the request URL removed. An answer the
+ingestor's arms call `RETRY` or `MISCONFIGURED`, a redirect the client does not follow included,
+fails the poll and reports its numeric status, with any code an arm takes from the body, without
+target, `Location` or header values. An answer they refuse raises a `refused` or
+`destination_limit` error with the operation `poll` on the ingestor's own error arms, as
+[HTTP Poll Responses](ingestors.md#http-poll-responses) describes. The ingestor host reports a
+failed poll and may poll again on its next cadence.
 
 An HTTP emitter's request head is checked when its statement is: `CREATE` and `ALTER` refuse a
 method, a path or a declared header no request can carry, naming the emitter and never quoting a
@@ -2950,19 +3000,25 @@ record with the `encode` operation when a flush releases it. An admitted request
 source record and the materialized state its batch was admitted with until it completes, so every
 rejection of it gives the handler the same input, state and attempted codec record.
 
-An HTTP endpoint's complete final `2xx` headers deliver the record. Other `3xx`/`4xx` statuses,
-except `401`, `403`, `407`, `408`, `425` and `429` and a redirect the client follows, reject only
-their record with class `refused` and operation `publish`; `101` has the same outcome. The rejection message includes the numeric
-status but no destination, headers or body. The exception statuses and `5xx` keep the
-request pending. `403` reports the permission refusal as a misconfiguration. `401` and `407`
-report transient authentication failures with their status. DNS, connection, TLS, timeout, malformed or oversized response
-headers, invalid final framing, loss before complete final headers, and a declared proxy that
-cannot be reached or refuses its tunnel are infrastructure failures as well. The connector reports
-them without a request URL or sensitive response value. The emitter
-host owns their retry schedule and keeps the prepared request and ACK lease while they are pending.
-A valid `Retry-After` on a transient status can only lengthen that schedule, and only up to the
-retry policy's `MAX`: it never turns a delivered or rejected record into a retry, and an invalid one
-is ignored rather than reported.
+An HTTP emitter judges every complete final head by its statement's `ON RESPONSE` arms and holds no
+status table of its own, as
+[HTTP Emitter Architecture](http-emitter-architecture.md#outcomes-retry-and-acknowledgements)
+describes. An answer the arms call `OK` delivers the record. One they call `REFUSED` or
+`REFUSED AS DESTINATION LIMIT`, a redirect the client does not follow included, rejects only its
+record with class `refused` or `destination_limit` and operation `publish`, and a body an arm tests
+that is above `MAX RESPONSE SIZE` or not one value of `RESPONSE FORMAT` rejects it with class
+`limit` or `codec`. The rejection message includes the numeric status but no destination, headers
+or body, and `error.external_code` carries the code an arm took from the body, or else the status.
+An answer the arms call `RETRY` or `MISCONFIGURED` keeps the request pending and reports its status
+with any such code, as a transient failure or as a misconfiguration. DNS, connection, TLS, timeout,
+malformed or oversized response headers, invalid final framing, loss before complete final headers,
+a body an arm tests that breaks off or outlasts its deadlines, and a declared proxy that cannot be
+reached or refuses its tunnel are infrastructure failures as well. The connector reports them
+without a request URL or sensitive response value. The emitter host owns their retry schedule and
+keeps the prepared request and ACK lease while they are pending. A valid `Retry-After` on an answer
+the arms call `RETRY` can only lengthen that schedule, and only up to the retry policy's `MAX`: it
+never turns a delivered or rejected record into a retry, an answer the arms call `MISCONFIGURED`
+ignores it, and an invalid one is ignored rather than reported.
 
 A batch container that cannot be produced keeps its `BatchContainerError` report in the packing
 outcome until the emitter builds the message error of each member. That message error is a fixed
@@ -3572,23 +3628,22 @@ These refusals contain no branch field values.
 
 A domain clock attachment answers with its own typed disposition rather than a command disposition.
 An attach is `Attached` with the observed clock, `AlreadyAttached` when the session already follows
-that domain's clock, `DomainNotFound` when the committed domains the serving node installed hold no
-such domain, or `Failed`; a detach is `Detached`, `NotAttached` when the session does not follow
-that clock, or `Failed`. Every disposition but `Failed` names its domain. `Failed` carries only its
-message, and the server answers it only while the session holds a transaction. A node that is still
-starting answers an attach only once it has installed the committed domains, so `DomainNotFound`
-never reflects a restart. While the session holds a transaction, both fail with the session-local
-refusal that other session-scoped statements receive. The server ends an attachment with a frame
-whose typed reason is `DomainRemoved`, and the Rust client reports a lost session as an interruption
-of each clock it follows before it attaches again. An attach the new session refuses is not an error
-of any call: the Rust client reports it as a typed restoration failure carrying the refusal's
-message and the wait before it tries again, and reports a refused subscription reopening the same
-way. An attach the new session leaves unanswered past the request timeout ends that session instead,
-and the next session attaches the clock again; one it answers `DomainNotFound` ends the attachment
-as the server would. In the shared C binding both clock and subscription restoration failures
-expose their message as borrowed UTF-8 bytes and the next retry wait as unsigned nanoseconds;
-the wrong event kind returns `NX_ERROR_TYPE`. Each disposition's message is display text for a
-client that prints it; a client decides from the variant. The Rust client's `execute` turns any
+that domain's clock, or `DomainNotFound` when the serving node's installed committed domains
+lack it. An attach attempted inside a transaction answers `Refused(InTransaction)`. A detach
+answers `Detached`, `NotAttached`, or `Failed` with the transaction diagnostic. A starting
+node waits for committed domains before it answers an attach.
+
+The server ends an attachment with the typed reason `DomainRemoved`. A reconnect that receives
+`DomainNotFound` ends it the same way. A temporary refusal during restoration produces an event
+with a typed cause, display message and the condition for the next attempt. An unanswered attach
+that reaches the request timeout ends the exchange. A new session can then restore desired
+attachments. See [Restoration And Bounded Consumers](./client-session-protocol.md#restoration-and-bounded-consumers).
+The C and C++ binding exposes restoration causes and wait kinds for both clocks and subscriptions,
+with the message as borrowed UTF-8 bytes. The retry duration is available as unsigned nanoseconds
+for a timed wait. Reading a restoration field on a different event kind, or a duration on an
+event-driven wait, returns `NX_ERROR_TYPE`.
+
+The Rust client's `execute` turns any
 disposition but `Attached` or `Detached` into a `Failed` command outcome carrying that message,
 and its clock helper reports a stopped or uninstalled clock, or a projection outside the timestamp
 range, as a typed
@@ -3632,6 +3687,13 @@ unanswered subscription reopening therefore ends that session, with its normal i
 recovery behavior; it does not report `RestorationFailed` on that ended session. A waiting event
 reader that knows no server for recovery returns `ClientError::SessionClosed`. Clock readers follow
 the same exchange ending even when another restoration's retry delay is still pending.
+
+A graceful node stop ends a session with `SessionEnding(ServerShuttingDown)` before transport
+close. A successful close confirms the end of the exchange. A client learns the outcome of an
+unanswered command by recovering its original execution reference. Separately, a stopping node
+whose drain is interrupted records the leader observation and its original report. An
+unconfirmed lease means the same leader may still lead. See [Shutdown And
+Recovery](./shutdown.md#observability) for the drain log and the conditions for retrying.
 
 Every call of the Rust client returns an `error_stack::Report<ClientError>`. Its current context is
 the failure a caller acts on, and the frames beneath keep the cause: a call's transport status, the

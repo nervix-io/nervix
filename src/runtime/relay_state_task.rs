@@ -464,8 +464,10 @@ impl Runtime {
         } else {
             None
         };
-        let quiesce_counters =
-            self.node_quiesce_counters(&domain, NodeRef::new(ModelKind::Relay, &relay));
+        let quiesce_counters = self.unit_quiesce_counters(
+            &domain,
+            NodeUnitRef::new(NodeRef::new(ModelKind::Relay, &relay), unit),
+        );
         let force_flush = self.force_flush_participant(&domain, quiesce_counters.clone());
         let task = nervix_primitives::task::spawn(async move {
             let interaction_input = RelayInteractionInput::immediate(relay.clone(), receiver);

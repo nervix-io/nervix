@@ -28,7 +28,9 @@ use meticulous::OptionExt as _;
 use nervix_connector::{ClientResourceMounts, PartitionInspectorHost};
 use nervix_connector_kafka::TopicPartitionInspector;
 use nervix_connector_pulsar::PulsarTopicPartitionInspector;
-use nervix_consensus::{DomainPlanningInputs, LeaderTenure, RaftTopologyWatcher};
+use nervix_consensus::{
+    ConsensusConflict, ConsensusError, DomainPlanningInputs, LeaderTenure, RaftTopologyWatcher,
+};
 use nervix_interconnect::EntityGatePurpose;
 use nervix_models::{
     ClusterSchedule, DomainName, ExternalPartitionSet, IngestorName, ParametrizerName,
@@ -113,6 +115,12 @@ enum ObservationError {
     KafkaCoordinates,
     #[error("partition topology could not be published for domain '{domain}'")]
     Publication { domain: DomainName },
+}
+
+enum ObservationPublication {
+    Unchanged,
+    Published,
+    WaitingForTransaction,
 }
 
 fn watcher_specs(
@@ -277,6 +285,7 @@ impl SessionServiceImpl {
                     purpose,
                     participants: EntityGateParticipants::EveryAvailableNode,
                     carriers: &plan.record_carriers(Some(existing)),
+                    engagement_order: &plan.engagement_order(Some(existing)),
                 },
                 &plan.hold_order(Some(existing)),
                 deadline,
@@ -305,14 +314,21 @@ impl SessionServiceImpl {
         inputs: &DomainPlanningInputs,
         planning: &DomainSchedulePlanningSnapshot,
         mut next: ScheduledDomain,
-    ) -> Result<bool, Report<ObservationError>> {
+    ) -> Result<ObservationPublication, Report<ObservationError>> {
         let existing = inputs
             .scheduled()
             .verified("the observer captured an active schedule");
         if &next == existing {
-            return Ok(false);
+            return Ok(ObservationPublication::Unchanged);
         }
         let domain = next.domain().clone();
+        if self
+            .inner
+            .consensus
+            .partition_topology_commit_pending(&domain)
+        {
+            return Ok(ObservationPublication::WaitingForTransaction);
+        }
         let context = || ObservationError::Publication {
             domain: domain.clone(),
         };
@@ -333,18 +349,31 @@ impl SessionServiceImpl {
                 .await
                 .change_context_lazy(context)?;
             if self.inner.consensus.current_leader_tenure().as_ref() != Some(&tenure) {
-                return Ok(false);
+                return Ok(ObservationPublication::Unchanged);
             }
-            self.inner
+            let written = self
+                .inner
                 .consensus
                 .update_partition_topology(tenure, change)
-                .await
-                .change_context_lazy(context)?;
-            Ok(true)
+                .await;
+            match written {
+                Ok(()) => Ok(ObservationPublication::Published),
+                Err(error)
+                    if matches!(
+                        error.current_context(),
+                        ConsensusError::Conflict(
+                            ConsensusConflict::PartitionTopologyCommitPending { .. }
+                        )
+                    ) =>
+                {
+                    Ok(ObservationPublication::WaitingForTransaction)
+                }
+                Err(error) => Err(error.change_context(context())),
+            }
         }
         .await;
         match committed {
-            Ok(true) => {}
+            Ok(ObservationPublication::Published) => {}
             result => {
                 if let Some(handoff) = handoff.take() {
                     let commit = match &result {
@@ -353,6 +382,11 @@ impl SessionServiceImpl {
                     };
                     self.abort_planned_ownership_handoff(handoff, None, commit)
                         .await;
+                }
+                if matches!(&result, Ok(ObservationPublication::WaitingForTransaction))
+                    && let Some(gate) = gate
+                {
+                    self.release_cluster_entity_gates(gate).await;
                 }
                 return result;
             }
@@ -371,7 +405,7 @@ impl SessionServiceImpl {
         if let Some(gate) = gate {
             self.release_cluster_entity_gates(gate).await;
         }
-        Ok(true)
+        Ok(ObservationPublication::Published)
     }
 }
 
@@ -512,27 +546,40 @@ impl WatcherSpec {
                 let next = prepared
                     .schedule
                     .verified("a supplied active graph produces a schedule");
-                if !service
+                let publication = service
                     .publish_observed_partition_update(tenure, &inputs, &planning, next)
-                    .await?
-                {
-                    return Ok(());
+                    .await?;
+                if matches!(publication, ObservationPublication::Published) {
+                    for (name, error) in &decision.errors {
+                        service.broadcast_error(format!(
+                            "ingestor '{name}' partition observation failure in domain \
+                             '{domain}': {error}"
+                        ));
+                    }
                 }
-                for (name, error) in &decision.errors {
-                    service.broadcast_error(format!(
-                        "ingestor '{name}' partition observation failure in domain '{domain}': \
-                         {error}"
-                    ));
-                }
-                Ok::<(), Report<ObservationError>>(())
+                Ok::<_, Report<ObservationError>>(publication)
             };
             let result = nervix_primitives::select! {
                 _ = cancel.cancelled() => return,
                 _ = service.inner.drain_support_shutdown.cancelled() => return,
                 result = publish => result,
             };
-            if let Err(error) = result {
-                service.broadcast_error(format!("{error:#}"));
+            match result {
+                Ok(ObservationPublication::WaitingForTransaction) => {
+                    let ready = nervix_primitives::select! {
+                        _ = cancel.cancelled() => return,
+                        _ = service.inner.drain_support_shutdown.cancelled() => return,
+                        ready = service.inner.consensus.wait_for_partition_topology_turn(domain) => ready,
+                    };
+                    if !ready {
+                        return;
+                    }
+                    // The old observation was planned from the schedule that the transaction may
+                    // have changed. Read the sources again against the current schedule.
+                    continue;
+                }
+                Ok(ObservationPublication::Unchanged | ObservationPublication::Published) => {}
+                Err(error) => service.broadcast_error(format!("{error:#}")),
             }
             nervix_primitives::select! {
                 _ = cancel.cancelled() => break,

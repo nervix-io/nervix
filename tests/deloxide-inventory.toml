@@ -5724,6 +5724,15 @@ workloads = [
 ]
 
 [[owner]]
+path = "src/runtime/ingestor_quiesce_endpoint.rs"
+workloads = [
+  "scenario.endpoint-pause-websocket",
+  "stress.endpoint-pause-websocket",
+  "scenario.endpoint-metadata-buffer",
+  "stress.endpoint-metadata-buffer",
+]
+
+[[owner]]
 path = "src/runtime/materialized_state.rs"
 workloads = [
   "scenario.runtime-settings-materialized-capacity",
@@ -7749,6 +7758,11 @@ workloads = []
 [[owner]]
 gap = "No diagnostic workload leases a scripted pool. The wait log its leases publish through is covered by the fake connector's host tests and the pooled-client tests of the shared client registry; no Deloxide claim covers its lock."
 path = "crates/connector-fake/src/pooled_client.rs"
+workloads = []
+
+[[owner]]
+gap = "The WebSocket signaling unit tests instantiate this fake host. It takes its frame log lock once per append or snapshot. The diagnostic scenarios drive the server endpoint or the outbound WebSocket client through their production signaling services."
+path = "crates/connector-fake/src/websocket_signaling.rs"
 workloads = []
 
 [[workload]]

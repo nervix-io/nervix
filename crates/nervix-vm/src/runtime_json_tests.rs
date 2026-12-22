@@ -117,10 +117,11 @@ fn json_defects(batch: &TypedBatch, row: usize) -> Vec<JsonDefect> {
 #[test]
 fn every_extraction_from_one_document_column_shares_one_scan() {
     let compiled = compile(
-        "SET count = JSON_VALUE(input.doc, '$.count' AS I64), label = JSON_VALUE(input.doc, \
-         '$.label' AS STRING), count_read = NOT is_null(TRY_JSON_VALUE(input.doc, '$.count' AS \
-         I64)), labelled = JSON_EXISTS(input.doc, '$.label'), tags = JSON_VALUE(input.doc, \
-         '$.tags' AS VEC<I64>) WHERE JSON_EXISTS(input.doc, '$.keep')",
+        "SET count = JSON_VALUE::<I64>(input.doc, '$.count'), label = \
+         JSON_VALUE::<STRING>(input.doc, '$.label'), count_read = NOT \
+         is_null(TRY_JSON_VALUE::<I64>(input.doc, '$.count')), labelled = JSON_EXISTS(input.doc, \
+         '$.label'), tags = JSON_VALUE::<VEC<I64>>(input.doc, '$.tags') WHERE \
+         JSON_EXISTS(input.doc, '$.keep')",
         &document_schema(),
         vec![
             Field::new("count", DataType::Int64, true),
@@ -199,9 +200,9 @@ fn every_extraction_from_one_document_column_shares_one_scan() {
 #[test]
 fn each_extraction_reports_its_failure_against_its_own_assignment() {
     let compiled = compile(
-        "SET first = JSON_VALUE(input.doc, '$.a' AS I64), second = JSON_VALUE(input.doc, '$.b' AS \
-         I64), repeated = JSON_VALUE(input.doc, '$.a' AS I64) + JSON_VALUE(input.doc, '$.a' AS \
-         I64)",
+        "SET first = JSON_VALUE::<I64>(input.doc, '$.a'), second = JSON_VALUE::<I64>(input.doc, \
+         '$.b'), repeated = JSON_VALUE::<I64>(input.doc, '$.a') + JSON_VALUE::<I64>(input.doc, \
+         '$.a')",
         &document_schema(),
         vec![
             Field::new("first", DataType::Int64, true),
@@ -248,8 +249,8 @@ fn each_extraction_reports_its_failure_against_its_own_assignment() {
 #[test]
 fn an_arm_parses_only_the_documents_of_the_rows_it_selects() {
     let compiled = compile(
-        "SET number = CASE WHEN input.kind = 'json' THEN JSON_VALUE(input.doc, '$.n' AS I64) ELSE \
-         -1 END, outside = TRY_JSON_VALUE(input.doc, '$.n' AS I64)",
+        "SET number = CASE WHEN input.kind = 'json' THEN JSON_VALUE::<I64>(input.doc, '$.n') ELSE \
+         -1 END, outside = TRY_JSON_VALUE::<I64>(input.doc, '$.n')",
         &document_schema(),
         vec![
             Field::new("number", DataType::Int64, true),
@@ -299,7 +300,7 @@ fn an_arm_parses_only_the_documents_of_the_rows_it_selects() {
 #[test]
 fn a_document_every_row_shares_is_read_once_for_all_of_them() {
     let compiled = compile(
-        "SET shared = JSON_VALUE('{\"n\":3}', '$.n' AS I64), broken = CASE WHEN input.kind = 'x' \
+        "SET shared = JSON_VALUE::<I64>('{\"n\":3}', '$.n'), broken = CASE WHEN input.kind = 'x' \
          THEN JSON_EXISTS('{', '$') ELSE FALSE END",
         &document_schema(),
         vec![
@@ -343,7 +344,7 @@ fn an_extraction_keeps_the_type_nullability_and_sensitivity_contract() {
     };
 
     let required = rejected(
-        "SET amount = JSON_VALUE(input.doc, '$.a' AS I64)",
+        "SET amount = JSON_VALUE::<I64>(input.doc, '$.a')",
         vec![Field::new("amount", DataType::Int64, false)],
     );
     assert_eq!(required.current_context().code(), "null_for_required_field");
@@ -354,13 +355,13 @@ fn an_extraction_keeps_the_type_nullability_and_sensitivity_contract() {
     );
 
     let mistyped = rejected(
-        "SET amount = JSON_VALUE(input.doc, '$.a' AS I64)",
+        "SET amount = JSON_VALUE::<I64>(input.doc, '$.a')",
         vec![Field::new("amount", DataType::Utf8, true)],
     );
     assert_eq!(mistyped.current_context().code(), "type_mismatch");
 
     let not_text = rejected(
-        "SET amount = JSON_VALUE(input.number, '$.a' AS I64)",
+        "SET amount = JSON_VALUE::<I64>(input.number, '$.a')",
         vec![Field::new("amount", DataType::Int64, true)],
     );
     assert_eq!(not_text.current_context().code(), "type_mismatch");
@@ -369,7 +370,7 @@ fn an_extraction_keeps_the_type_nullability_and_sensitivity_contract() {
         "JSON_VALUE document must be STRING, found Int64"
     );
 
-    let unreadable = parse_program("SET amount = JSON_VALUE(input.doc, '$.a' AS DATETIME)")
+    let unreadable = parse_program("SET amount = JSON_VALUE::<DATETIME>(input.doc, '$.a')")
         .expect_err("no JSON value is a DATETIME");
     assert!(
         unreadable.contains("JSON_VALUE cannot read DATETIME"),
@@ -391,9 +392,9 @@ fn an_extraction_keeps_the_type_nullability_and_sensitivity_contract() {
             CompileOptions::default(),
         )
     };
-    let leak = compile_sensitive("SET amount = TRY_JSON_VALUE(input.secret, '$.a' AS I64)")
+    let leak = compile_sensitive("SET amount = TRY_JSON_VALUE::<I64>(input.secret, '$.a')")
         .expect_err("a value read from a sensitive document stays sensitive");
     assert_eq!(leak.current_context().code(), "sensitive_leak");
-    compile_sensitive("SET amount = leak_sensitive(JSON_VALUE(input.secret, '$.a' AS I64))")
+    compile_sensitive("SET amount = leak_sensitive(JSON_VALUE::<I64>(input.secret, '$.a'))")
         .expect("an explicit leak removes the sensitivity");
 }

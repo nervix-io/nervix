@@ -50,7 +50,7 @@ use nervix_connector::{
     IngestMessageMetadata, IngestMetadataRow, IngestMetadataValues, IngestRowHeaders,
     IngestorBatch, IngestorBatchRequest, IngestorConnector, IngestorError, IngestorHost,
     IngestorMessage, IngestorReadCancellation, IngestorReadHold, IngestorResult, IngestorResume,
-    RetainedIngestHeaders, RustlsClientConfigProvider,
+    RetainedIngestHeaders, RustlsClientConfigProvider, WebsocketDataFrame, WebsocketSignalingHost,
 };
 use nervix_dns::{DnsResolver, LookupShare, OperationBudget};
 use nervix_models::{
@@ -73,10 +73,7 @@ use tokio_tungstenite::{
     },
 };
 
-use crate::{
-    CompiledSignalingProtocol, SignalingDataEmitter, WebsocketDataFrame, WebsocketSignalingError,
-    WebsocketSignalingSession,
-};
+use crate::{CompiledSignalingProtocol, WebsocketSignalingError, WebsocketSignalingSession};
 
 const WEBSOCKETS: ConnectorKind = ConnectorKind::Websockets;
 
@@ -734,12 +731,13 @@ impl IngestorConnector for WebsocketsConnectionIngestor {
         let headers = WebsocketConnection::capture_headers(response.headers());
         if let Some(protocol) = self.signaling_protocol.as_ref() {
             let mut pending = self.pending.for_handshake();
-            let sink = pending.sink(headers.clone());
+            let delivery = pending.delivery(headers.clone());
+            let host = WebsocketSignalingHost::new(&delivery);
             let session = WebsocketSignalingSession::sending_at_most(
                 protocol.clone(),
                 self.largest_signaling_message,
             );
-            let handshake = pending.complete(session.run(&mut relay, &sink)).await;
+            let handshake = pending.complete(session.run(&mut relay, &host)).await;
             match handshake {
                 Ok(completed) => self.pending = completed,
                 Err(mut failure) => {

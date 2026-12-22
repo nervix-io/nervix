@@ -58,10 +58,10 @@ use nervix_checkpoint_replication::{
 use nervix_dns::DnsResolver;
 use nervix_execution::{ChargedBytes, Executor};
 use nervix_interconnect::{
-    EntityGatePurpose, Envelope, InterconnectRequest, RelayAdmission, RelayAdmissionDecision,
-    RelayAdmissionStatus, RelayCancellationGuard, RelayDelivery, RelayMessagePosition,
-    RelayMessageSpan, RelayPayload, RelayPayloadKind, RelayPayloadRoute, Transport,
-    WasmStateResetTarget,
+    EntityDrainStep, EntityGatePurpose, Envelope, InterconnectRequest, RelayAdmission,
+    RelayAdmissionDecision, RelayAdmissionStatus, RelayCancellationGuard, RelayDelivery,
+    RelayMessagePosition, RelayMessageSpan, RelayPayload, RelayPayloadKind, RelayPayloadRoute,
+    Transport, WasmStateResetTarget,
 };
 use nervix_models::{
     AckMode, BranchKeyFingerprint, ClientConfigEntry, ClientName, ClientProducerEndReason,
@@ -541,7 +541,7 @@ pub(crate) use endpoint_route_table::EndpointResolution;
 use endpoint_route_table::{EndpointBinding, EndpointIntakeRoute, EndpointIntakeRoutes};
 use entity_gate::{
     BranchQuiesceGauges, DomainActivityGuard, EntityGateOperation, EntityGateTasks,
-    NodeQuiesceCounters, NodeQuiesceWorkGuard, OutputBufferQuiesceGauge,
+    NodeQuiesceCounters, NodeQuiesceInputs, NodeQuiesceWorkGuard, OutputBufferQuiesceGauge,
     OwnershipHandoffFreezeState, OwnershipHandoffFreezeWatch, TaskStopOutcome, TaskStopWait,
 };
 pub(crate) use entrypoint_routes::EntrypointBindingError;
@@ -640,15 +640,15 @@ use planning::{
     materialize_ingestor_route_template, parse_branch_flush_policy, parse_input_collect_policy,
 };
 use processor_branch_restore::{PendingProcessorBranchRestore, ProcessorBranchRestoreAttempt};
+pub(in crate::runtime) use processor_branch_task::{
+    HeldRowOrdering, ProcessorRuntimeContext, spawn_processor_node_runtime,
+    spawn_processor_node_runtime_with_handoffs,
+};
 use processor_branch_task::{
     PreparedProcessorBranch, ProcessorBranchCommand, ProcessorBranchHandoff,
     ProcessorBranchLifetime, ProcessorBranchTask, ProcessorBranchTaskError,
     ProcessorCheckpointPurpose, ProcessorNodeCommand, ProcessorSnapshotRequest, ProcessorUnitRead,
     SpawnedSnapshotTask,
-};
-pub(in crate::runtime) use processor_branch_task::{
-    ProcessorRuntimeContext, spawn_processor_node_runtime,
-    spawn_processor_node_runtime_with_handoffs,
 };
 use processor_output::{
     PendingProcessorOutputBatch, PendingProcessorOutputMessageError, ProcessorMaterializedState,
@@ -712,7 +712,7 @@ use relay_transit::{
 };
 use remote_ack_owner::RemoteDispatchRegistry;
 use remote_dispatch::{RemoteAckStorage, RemoteDispatcher, SharedRemoteAckTiming};
-use reorderer::{ReordererFlushContext, RowKey, flush_branch_reorderer_output, row_key};
+use reorderer::{ReordererFlushContext, RowKey, flush_branch_reorderer_output};
 use schedule_apply::ScheduleApplication;
 use scheduled_node::{
     EmitterTaskBuildDeps, EmitterTaskDeps, ExecutionBuildDeps, PlacedNodeState, PlacementTasks,
@@ -744,19 +744,20 @@ use test_fixtures::{
     TWO_ITEM_TEST_CHANNEL_CAPACITY, TestIngestHeaders, TestWindow, accepted_large_value_batch,
     accepted_work_after_cpu_room, accepted_zero_charge_work_after_cpu_room,
     assert_no_runtime_events, attach_loopback_cluster, batch_value, bind_ingestor_route_for_test,
-    branch_key, branch_lifecycle_snapshot, construction, domain, execute_filter_map_for_test,
-    expression, ingest_metadata_for_test, install_test_domain_execution,
-    install_test_domain_revision, install_unpaced_test_domain, junction_branch_template, key_label,
-    named, nonzero_capacity, offloaded_route_program, offloaded_vm_settings, paced_domain_state,
-    parametrized_by, parametrizer_model, planned_entrypoints_for_test, processor_parametrized_by,
-    publish_state_identity, publish_test_relay_routing, quiesce_test_batch, row_value,
-    runtime_with_dns, scheduled_model, scheduled_unit_without_reads, single_unit_base,
-    single_unit_target, string_branch_key, test_domain_clock, test_domain_clock_authority,
-    test_execution_revision, test_ingestor_quiesce_control, test_inherited_key_plan,
-    test_key_declaration, test_key_plan, test_named_parametrization, test_optional_schema,
-    test_parametrization, test_relay_boundary_services, test_schema, test_topology_revision,
-    u32_branch_key, unpaced_domain_state, unparametrized_subscription_definition,
-    validate_wasm_test_output_groups, validate_wasm_test_outputs, vm_input_from_test_rows,
+    branch_key, branch_lifecycle_snapshot, construction, continuing_held_rows, domain,
+    execute_filter_map_for_test, expression, ingest_metadata_for_test,
+    install_test_domain_execution, install_test_domain_revision, install_unpaced_test_domain,
+    junction_branch_template, key_label, named, nonzero_capacity, offloaded_route_program,
+    offloaded_vm_settings, paced_domain_state, parametrized_by, parametrizer_model,
+    planned_entrypoints_for_test, processor_parametrized_by, publish_state_identity,
+    publish_test_relay_routing, quiesce_test_batch, row_value, runtime_with_dns, scheduled_model,
+    scheduled_unit_without_reads, single_unit_base, single_unit_target, string_branch_key,
+    test_domain_clock, test_domain_clock_authority, test_event_relays, test_execution_revision,
+    test_ingestor_quiesce_control, test_inherited_key_plan, test_junction, test_key_declaration,
+    test_key_plan, test_named_parametrization, test_optional_schema, test_parametrization,
+    test_relay_boundary_services, test_schema, test_topology_revision, u32_branch_key,
+    unpaced_domain_state, unparametrized_subscription_definition, validate_wasm_test_output_groups,
+    validate_wasm_test_outputs, vm_input_from_schema_rows, vm_input_from_test_rows,
     wait_for_persisted_runtime_state_lsm, wasm_generated_pool, wasm_guest_column,
     wasm_guest_stream, wasm_input_acks, wasm_input_for_records, wasm_input_for_values,
     wasm_test_generated_output, wasm_test_output, window_aggregate, window_outputs, window_plan,

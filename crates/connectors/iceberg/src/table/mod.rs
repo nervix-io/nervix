@@ -69,7 +69,12 @@ mod staging_removal_hold;
 mod storage;
 mod table_projection;
 
-use std::{collections::BTreeMap, ops::Range, path::PathBuf, time::Duration};
+use std::{
+    collections::BTreeMap,
+    ops::Range,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use ::iceberg::{
     Catalog, CatalogBuilder, Error as IcebergError, ErrorKind as IcebergErrorKind,
@@ -131,8 +136,6 @@ use table_projection::{IcebergColumnError, IcebergTableProjection};
 use tempfile::TempDir;
 use tracing::{debug, trace, warn};
 use url::Url;
-
-const ICEBERG: &str = "iceberg";
 
 /// The test harness's hold on the removal of an applied commit's staging files has a stable slot in
 /// the plan and the emitter. Ordinary builds keep only this zero-sized marker, which holds nothing;
@@ -537,7 +540,9 @@ impl IcebergLoadCharge {
             ),
         };
         refusal
-            .change_context(EmitterWriteError::Commit { connector: ICEBERG })
+            .change_context(EmitterWriteError::Commit {
+                connector: IcebergTableEmitter::connector_name(),
+            })
             .attach_printable(description)
     }
 }
@@ -626,7 +631,9 @@ impl IcebergClientTlsError {
         RustlsClientConfigProvider::new(config, tls_policy)
             .build_with_default_roots()
             .change_context(self)
-            .change_context(EmitterOpenError::InvalidConfiguration { connector: ICEBERG })
+            .change_context(EmitterOpenError::InvalidConfiguration {
+                connector: IcebergTableEmitter::connector_name(),
+            })
     }
 }
 
@@ -661,6 +668,12 @@ impl IcebergTableEmitter {
     pub const KIND: nervix_models::EmitterEntityKind =
         nervix_models::EmitterEntityKind::Iceberg(nervix_models::IcebergEmitterEntity::Table);
 
+    /// The one name every failure of this emitter carries, as the vocabulary displays the
+    /// connector of its entity.
+    fn connector_name() -> &'static str {
+        Self::KIND.connector().keyword()
+    }
+
     async fn prepare(
         config: IcebergTableEmitterConfig,
         host: EmitterHost,
@@ -681,18 +694,23 @@ impl IcebergTableEmitter {
         } = config;
         // A node without its resolver cannot open the emitter at all, so that is reported before
         // anything its configuration says.
-        let dns = host
-            .dns()
-            .change_context(EmitterOpenError::Initialize { connector: ICEBERG })?;
+        let dns = host.dns().change_context(EmitterOpenError::Initialize {
+            connector: Self::connector_name(),
+        })?;
         let tls_policy = host.tls_policy();
         let staged_schema = Self::staged_arrow_schema(&mapped_schema)?;
         let staging_dir = Self::create_staging_dir(host.staging_directory())?;
         let executor = host.executor();
         let storage_root = Self::validate_blob_location(backend, "table", &location)?;
-        let storage_deadline = ConfiguredDeadline::timeout(&storage_config)
-            .change_context(EmitterOpenError::InvalidConfiguration { connector: ICEBERG })?;
+        let storage_deadline = ConfiguredDeadline::timeout(&storage_config).change_context(
+            EmitterOpenError::InvalidConfiguration {
+                connector: Self::connector_name(),
+            },
+        )?;
         let properties = IcebergCatalogProperties::pair(backend, &storage_config, &catalog_config)
-            .change_context(EmitterOpenError::InvalidConfiguration { connector: ICEBERG })?
+            .change_context(EmitterOpenError::InvalidConfiguration {
+                connector: Self::connector_name(),
+            })?
             .iter()
             .map(|(key, value)| (key.to_owned(), value.to_owned()))
             .collect();
@@ -705,7 +723,9 @@ impl IcebergTableEmitter {
                 .map_err(|report| {
                     IcebergEmitterError::host_report(
                         report,
-                        EmitterOpenError::Initialize { connector: ICEBERG },
+                        EmitterOpenError::Initialize {
+                            connector: Self::connector_name(),
+                        },
                     )
                 })?;
         let prepared = IcebergConnectionPreparation {
@@ -757,7 +777,7 @@ impl IcebergTableEmitter {
         for field in mapped_schema.fields() {
             if !seen.insert(field.name().clone()) {
                 return Err(Report::new(EmitterOpenError::InvalidConfiguration {
-                    connector: ICEBERG,
+                    connector: Self::connector_name(),
                 })
                 .attach_printable(format!("duplicate mapped column: {}", field.name())));
             }
@@ -830,7 +850,9 @@ impl IcebergTableEmitter {
             let report = Report::new(error).change_context(context);
             IcebergEmitterError::host_report(
                 report,
-                EmitterOpenError::Initialize { connector: ICEBERG },
+                EmitterOpenError::Initialize {
+                    connector: Self::connector_name(),
+                },
             )
         };
         std::fs::create_dir_all(&root).map_err(staging_failure)?;
@@ -843,8 +865,10 @@ impl IcebergTableEmitter {
         location: &str,
     ) -> EmitterStartResult<Url> {
         let invalid = |reason: String| {
-            Report::new(EmitterOpenError::InvalidConfiguration { connector: ICEBERG })
-                .attach_printable(reason)
+            Report::new(EmitterOpenError::InvalidConfiguration {
+                connector: Self::connector_name(),
+            })
+            .attach_printable(reason)
         };
         let url = Url::parse(location)
             .map_err(|error| invalid(format!("{label} location '{location}': {error}")))?;
@@ -895,12 +919,12 @@ impl IcebergTableEmitter {
         if !selects_every_row {
             for row in rows.selected_rows {
                 let Some(selected) = selected.get_mut(*row) else {
-                    return Err(
-                        Report::new(EmitterWriteError::Publish { connector: ICEBERG })
-                            .attach_printable(format!(
-                                "Iceberg selected row {row} outside {row_count} mapped rows"
-                            )),
-                    );
+                    return Err(Report::new(EmitterWriteError::Publish {
+                        connector: Self::connector_name(),
+                    })
+                    .attach_printable(format!(
+                        "Iceberg selected row {row} outside {row_count} mapped rows"
+                    )));
                 };
                 *selected = true;
             }
@@ -909,21 +933,24 @@ impl IcebergTableEmitter {
         let mut columns = Vec::with_capacity(self.staged_schema.fields().len());
         for (index, field) in self.staged_schema.fields().iter().enumerate() {
             let Some(column) = rows.batch.columns().get(index) else {
-                return Err(
-                    Report::new(EmitterWriteError::Publish { connector: ICEBERG })
-                        .attach_printable(format!(
-                            "Iceberg mapped batch has {} columns for {} staged columns",
-                            rows.batch.num_columns(),
-                            self.staged_schema.fields().len()
-                        )),
-                );
+                return Err(Report::new(EmitterWriteError::Publish {
+                    connector: Self::connector_name(),
+                })
+                .attach_printable(format!(
+                    "Iceberg mapped batch has {} columns for {} staged columns",
+                    rows.batch.num_columns(),
+                    self.staged_schema.fields().len()
+                )));
             };
             let column = Self::staged_column(column, field.data_type())?;
             columns.push(if selects_every_row {
                 column
             } else {
-                filter_arrow_array(column.as_ref(), &predicate)
-                    .change_context(EmitterWriteError::Publish { connector: ICEBERG })?
+                filter_arrow_array(column.as_ref(), &predicate).change_context(
+                    EmitterWriteError::Publish {
+                        connector: Self::connector_name(),
+                    },
+                )?
             });
         }
         if columns.is_empty() {
@@ -932,10 +959,15 @@ impl IcebergTableEmitter {
                 columns,
                 &RecordBatchOptions::new().with_row_count(Some(rows.selected_rows.len())),
             )
-            .change_context(EmitterWriteError::Publish { connector: ICEBERG });
+            .change_context(EmitterWriteError::Publish {
+                connector: Self::connector_name(),
+            });
         }
-        RecordBatch::try_new(self.staged_schema.clone(), columns)
-            .change_context(EmitterWriteError::Publish { connector: ICEBERG })
+        RecordBatch::try_new(self.staged_schema.clone(), columns).change_context(
+            EmitterWriteError::Publish {
+                connector: Self::connector_name(),
+            },
+        )
     }
 
     /// One mapped column in the exact type its staged file carries.
@@ -944,12 +976,13 @@ impl IcebergTableEmitter {
             return Ok(column.clone());
         }
         let invalid_type = || {
-            Report::new(EmitterWriteError::Publish { connector: ICEBERG }).attach_printable(
-                format!(
-                    "Iceberg column arrived as {} instead of staged type {data_type}",
-                    column.data_type()
-                ),
-            )
+            Report::new(EmitterWriteError::Publish {
+                connector: Self::connector_name(),
+            })
+            .attach_printable(format!(
+                "Iceberg column arrived as {} instead of staged type {data_type}",
+                column.data_type()
+            ))
         };
         match (column.data_type(), data_type) {
             (
@@ -980,7 +1013,9 @@ impl IcebergTableEmitter {
                         values,
                         list.nulls().cloned(),
                     )
-                    .change_context(EmitterWriteError::Publish { connector: ICEBERG })?,
+                    .change_context(EmitterWriteError::Publish {
+                        connector: Self::connector_name(),
+                    })?,
                 ))
             }
             (DataType::LargeList(_), DataType::LargeList(field)) => {
@@ -996,7 +1031,9 @@ impl IcebergTableEmitter {
                         values,
                         list.nulls().cloned(),
                     )
-                    .change_context(EmitterWriteError::Publish { connector: ICEBERG })?,
+                    .change_context(EmitterWriteError::Publish {
+                        connector: Self::connector_name(),
+                    })?,
                 ))
             }
             (DataType::FixedSizeList(_, _), DataType::FixedSizeList(field, size)) => {
@@ -1012,7 +1049,9 @@ impl IcebergTableEmitter {
                         values,
                         list.nulls().cloned(),
                     )
-                    .change_context(EmitterWriteError::Publish { connector: ICEBERG })?,
+                    .change_context(EmitterWriteError::Publish {
+                        connector: Self::connector_name(),
+                    })?,
                 ))
             }
             (DataType::Struct(_), DataType::Struct(fields)) => {
@@ -1027,7 +1066,9 @@ impl IcebergTableEmitter {
                     .collect::<EmitterWriteResult<Vec<_>>>()?;
                 Ok(StdArc::new(
                     StructArray::try_new(fields.clone(), columns, row.nulls().cloned())
-                        .change_context(EmitterWriteError::Publish { connector: ICEBERG })?,
+                        .change_context(EmitterWriteError::Publish {
+                            connector: Self::connector_name(),
+                        })?,
                 ))
             }
             (DataType::Map(_, _), DataType::Map(field, ordered)) => {
@@ -1049,7 +1090,9 @@ impl IcebergTableEmitter {
                         map.nulls().cloned(),
                         *ordered,
                     )
-                    .change_context(EmitterWriteError::Publish { connector: ICEBERG })?,
+                    .change_context(EmitterWriteError::Publish {
+                        connector: Self::connector_name(),
+                    })?,
                 ))
             }
             _ => Err(invalid_type()),
@@ -1096,17 +1139,23 @@ impl IcebergTableEmitter {
         let reservation = executor
             .reserve_admission(MemoryClass::Bulk)
             .await
-            .change_context(EmitterWriteError::Publish { connector: ICEBERG })?;
+            .change_context(EmitterWriteError::Publish {
+                connector: Self::connector_name(),
+            })?;
         let target = target.clone();
         executor
             .run_blocking(reservation, move |_charge, cancellation: &Cancellation| {
                 target
                     .append(&schema, &batches, || cancellation.check())
                     .change_context(IcebergEmitterError::StageBatches)
-                    .change_context(EmitterWriteError::Publish { connector: ICEBERG })
+                    .change_context(EmitterWriteError::Publish {
+                        connector: Self::connector_name(),
+                    })
             })
             .await
-            .change_context(EmitterWriteError::Publish { connector: ICEBERG })?
+            .change_context(EmitterWriteError::Publish {
+                connector: Self::connector_name(),
+            })?
     }
 
     /// Read the contiguous staged batches each of `spans` names back on the runtime's shared
@@ -1151,11 +1200,15 @@ impl IcebergTableEmitter {
                     cancellation
                         .check()
                         .change_context(IcebergEmitterError::ReadStagedBatches)
-                        .change_context(EmitterWriteError::Commit { connector: ICEBERG })?;
+                        .change_context(EmitterWriteError::Commit {
+                            connector: Self::connector_name(),
+                        })?;
                     let read = span
                         .read(schema.as_ref())
                         .change_context(IcebergEmitterError::ReadStagedBatches)
-                        .change_context(EmitterWriteError::Commit { connector: ICEBERG })?;
+                        .change_context(EmitterWriteError::Commit {
+                            connector: Self::connector_name(),
+                        })?;
                     batches.extend(read);
                 }
                 Ok(IcebergLoadedGroup {
@@ -1164,7 +1217,9 @@ impl IcebergTableEmitter {
                 })
             })
             .await
-            .change_context(EmitterWriteError::Commit { connector: ICEBERG })?
+            .change_context(EmitterWriteError::Commit {
+                connector: Self::connector_name(),
+            })?
     }
 
     /// The spans `group`'s staged batches take in `files`, one for each run of them a staging file
@@ -1255,7 +1310,9 @@ impl EmitterLifecycle for IcebergTableEmitter {
                     let report = Report::new(error).change_context(context);
                     return Err(IcebergEmitterError::host_report(
                         report,
-                        EmitterLifecycleError::Resume { connector: ICEBERG },
+                        EmitterLifecycleError::Resume {
+                            connector: Self::connector_name(),
+                        },
                     ));
                 }
             };
@@ -1326,16 +1383,23 @@ impl EmitterLifecycle for IcebergTableEmitter {
         if self.staged_batches.is_empty() {
             return None;
         }
-        let abandoned = std::mem::take(&mut self.staged_batches);
+        self.commit_state.preparation = None;
+        self.appending_to = None;
+        // A drop can interrupt these waits. Keep the batches and their counts in the emitter
+        // until it can hand their acknowledgements back without another wait.
+        while let Some(file) = self.staging_files.first_entry() {
+            nervix_primitives::task::consume_budget().await;
+            Self::remove_staging_file(&file.get().path).await;
+            file.remove();
+        }
+        let mut acknowledgements = Vec::with_capacity(self.staged_batches.len());
+        for batch in &self.staged_batches {
+            nervix_primitives::task::consume_budget().await;
+            acknowledgements.extend(batch.acknowledgements.clone());
+        }
+        self.staged_batches = Vec::new();
         self.staged_rows = 0;
         self.staged_bytes = 0;
-        self.commit_state.preparation = None;
-        let mut acknowledgements = Vec::with_capacity(abandoned.len());
-        for batch in abandoned {
-            nervix_primitives::task::consume_budget().await;
-            acknowledgements.extend(batch.acknowledgements);
-            self.release_staged_batch(batch.file).await;
-        }
         Some(EmitterRecordAcknowledgements::new(
             RetainedAcknowledgements(acknowledgements),
         ))
@@ -1450,7 +1514,9 @@ impl IcebergTableEmitter {
             .executor
             .reserve_admission(MemoryClass::Bulk)
             .await
-            .change_context(EmitterWriteError::Publish { connector: ICEBERG })?;
+            .change_context(EmitterWriteError::Publish {
+                connector: Self::connector_name(),
+            })?;
         self.executor
             .run(
                 CpuForm::Behind(CpuSemaphore::DataPath),
@@ -1459,16 +1525,23 @@ impl IcebergTableEmitter {
                     RowRequestLimits::from(policy).try_divide(projected.num_rows(), |members| {
                         cancellation
                             .check()
-                            .change_context(EmitterWriteError::Publish { connector: ICEBERG })?;
+                            .change_context(EmitterWriteError::Publish {
+                                connector: Self::connector_name(),
+                            })?;
                         let candidate = projected.slice(members.start, members.len());
-                        let size = measured_file_size(&candidate)
-                            .change_context(EmitterWriteError::Publish { connector: ICEBERG })?;
+                        let size = measured_file_size(&candidate).change_context(
+                            EmitterWriteError::Publish {
+                                connector: Self::connector_name(),
+                            },
+                        )?;
                         Ok(MeasuredRequest { size, request: () })
                     })
                 },
             )
             .await
-            .change_context(EmitterWriteError::Publish { connector: ICEBERG })?
+            .change_context(EmitterWriteError::Publish {
+                connector: Self::connector_name(),
+            })?
     }
 
     /// Stages a carrier's accepted rows, as one batch or as BATCH-sized segments, by appending them
@@ -1746,9 +1819,16 @@ impl IcebergTableEmitter {
         if self.appending_to == Some(sequence) {
             self.appending_to = None;
         }
-        if let Err(error) = tokio::fs::remove_file(&file.path).await {
+        Self::remove_staging_file(&file.path).await;
+    }
+
+    /// Removes a staging file, including when an interrupted cleanup already removed it.
+    async fn remove_staging_file(path: &Path) {
+        if let Err(error) = tokio::fs::remove_file(path).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
             debug!(
-                path = %file.path.display(),
+                path = %path.display(),
                 error = %error,
                 "failed to remove an Iceberg staging file no staged batch holds"
             );
@@ -1765,16 +1845,17 @@ impl IcebergTableEmitterClient {
             .metadata(table.metadata_ref())
             .identifier(table.identifier().clone())
             .readonly(table.readonly())
-            .runtime(
-                ::iceberg::Runtime::try_current()
-                    .change_context(EmitterWriteError::Commit { connector: ICEBERG })?,
-            );
+            .runtime(::iceberg::Runtime::try_current().change_context(
+                EmitterWriteError::Commit {
+                    connector: IcebergTableEmitter::connector_name(),
+                },
+            )?);
         if let Some(location) = table.metadata_location() {
             builder = builder.metadata_location(location);
         }
-        self.table = builder
-            .build()
-            .change_context(EmitterWriteError::Commit { connector: ICEBERG })?;
+        self.table = builder.build().change_context(EmitterWriteError::Commit {
+            connector: IcebergTableEmitter::connector_name(),
+        })?;
         Ok(())
     }
 
@@ -1872,7 +1953,9 @@ impl IcebergTableEmitterClient {
         let refusal = IcebergEncryptedTable;
         let description = refusal.to_string();
         Err(Report::new(refusal)
-            .change_context(EmitterWriteError::Commit { connector: ICEBERG })
+            .change_context(EmitterWriteError::Commit {
+                connector: IcebergTableEmitter::connector_name(),
+            })
             .attach_printable(description))
     }
 
