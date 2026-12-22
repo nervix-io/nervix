@@ -991,7 +991,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   ZeroMQ PULL ingestor reads none of these keys; a RabbitMQ client's deadline also covers the AMQP
   handshake and opening the entity's channel, and its `timeout_ms` bounds the round trip that ends
   a `NO ACK` write. A NATS client's `timeout_ms` bounds a Core NATS write through socket flush
-  and the full release of a JetStream pull during suspension or close. A Syslog emitter's client
+  and the full release of a JetStream pull during suspension or close. Set it only on a client that
+  `NATS SUBJECT` emitters or `NATS STREAM` ingestors use, because `NATS SUBJECT` ingestors and
+  `NATS STREAM` emitters refuse a client that sets it. A Syslog emitter's client
   bounds each frame write by `timeout_ms`. A TLS Syslog listener's client bounds each accepted
   handshake by `connect_timeout_ms`, 30 seconds without it. A TCP or TLS listener's client may close
   idle connections with `idle_timeout_ms`. An `HTTP` client needs `idle_timeout_ms`, written in its
