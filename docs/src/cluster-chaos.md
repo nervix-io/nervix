@@ -235,6 +235,7 @@ reference to one repository digest before shards start. A run builds and install
 | `fixtures/correlator-comparison.plexus`, `fixtures/generate-correlator-comparison.jq` | The [correlator-comparison](#correlator-comparison) domain's graph and its burst records: orders on two interleaved branches from a source that acknowledges and one without acknowledgements, and one payment for each order with a payment of zero units ahead of every fifth order's |
 | `fixtures/window-terminal.plexus`, `fixtures/generate-window-terminal.jq` | The [window-terminal](#window-terminal) domain's graph and its burst readings: two interleaved branches per source, an acknowledged and an unacknowledged one, five bursts that leave one uncounted reading in every window between two of them, and a zero-sum first window on each acknowledged branch |
 | `fixtures/returning-branch.plexus`, `fixtures/generate-returning-branch.jq` | The [returning-branch](#returning-branch) domain's graph and its records: a window under a parametrizer that holds two branches, and the readings and the touch of three keys, each record naming its step, its key's lifetime and its sequence |
+| `fixtures/relocated-chain.plexus`, `fixtures/generate-relocated-chain.jq` | The [relocated-chain](#relocated-chain) domain's graph and its burst readings: a collecting junction that feeds a window from an acknowledged and an unacknowledged source, a second window with an unacknowledged source of its own, and six interleaved branches per source |
 | `fixtures/observed-handoff.plexus`, `fixtures/generate-observed-handoff.jq` | The [observed-handoff](#observed-handoff) domain's graph and its burst records: a Kafka reader with one instance for each of its topic's 32 partitions, and one record for every partition in each burst |
 | `fixtures/wasm/processors/branch-counter.wat` | The stateful scenario's prebuilt WASM guest, in WebAssembly text |
 | `fixtures/restore-state.plexus` | The restore scenarios' padded guest: a Kafka ingestor with domain-owned offsets and a detached, parametrized WASM processor |
@@ -465,7 +466,7 @@ take.
 | `--max-backlog N`, `--min-throughput-pct N` | `degraded-links` | 1 to 1,000, default 200; 1 to 100, default 50 |
 | `--max-recovery-backlog N`, `--max-memory-bytes N`, `--max-pending N` | `degraded-links`, `mixed-instability` | 0 to `--max-backlog`, default 20; at least 1 MiB, default 1 GiB; at least 1, default 128 |
 | `--seed N`, `--duration D`, `--policy POLICY`, `--coverage LIST`, `--plan FILE` | `mixed-instability` | See [Mixed Instability](#mixed-instability) |
-| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `inferencer-errors`, `window-result`, `window-terminal`, `returning-branch` and `observed-handoff` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
+| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `inferencer-errors`, `window-result`, `window-terminal`, `returning-branch`, `relocated-chain` and `observed-handoff` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
 
 The focused checks run parts of the runner on their own:
 
@@ -500,6 +501,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-correlator-comparison` | The option rules of [correlator-comparison](#correlator-comparison), its fixture generator and the split of its orders between their two sources, the [expected pairs](#expected-pairs) of its sides, earliest first among twin orders, the strict verdict of pairs with the correlator's reports as expected error events, and its verdict over the reported comparison failures: every failure reported once, none, more than failed, and evidence that cannot be judged |
 | `just test-chaos-window-terminal` | The option rules of [window-terminal](#window-terminal), its burst generator, the results it expects from accepted readings, three at a time per branch with an incomplete window left out, and its verdict on an exact ledger, a result produced twice, a result whose total differs from its readings and negative outcomes before the restart |
 | `just test-chaos-returning-branch` | The option rules of [returning-branch](#returning-branch), its record generator, the results it expects from accepted records, three readings at a time per lifetime of each branch with the touch and the windows of an ended lifetime left out, and its verdict on an exact ledger, a lost returning reading, a result produced twice and a result whose total differs from its readings |
+| `just test-chaos-relocated-chain` | The option rules of [relocated-chain](#relocated-chain), its burst generator, the results it expects from accepted readings, three at a time per branch with an incomplete window left out, and its verdict on exact ledgers, readings either window passed over, a last result that is missing, a result produced twice, a window without results, negative outcomes and a refused move |
 | `just test-chaos-observed-handoff` | The option rules of [observed-handoff](#observed-handoff), its record generator, the transaction it makes, the changes that count as exercised, and its verdict on an exact ledger, a stalled reader whose change was reported as failed, a record delivered twice, a committed change reported as failed although its records arrived, and a change refused before its commit |
 | `just verify-chaos-clock ARGS` | The clock verifier over retained observer transcripts |
 | `just coverage-chaos-*` | The same controls under kcov, keeping their shell coverage under `target/chaos-*-coverage/` |
@@ -1009,6 +1011,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `correlator-comparison` | 1 or 3 | None; a correlator holds 60 orders while 72 payments arrive, 12 of which cannot be compared with any order | 1 s, and one burst load per source | 1,000, 1,800 s |
 | `window-terminal` | 3 | `RELOCATE`, `DRAIN NODE`, a graceful restart and a quiesced backup and restore of an attached window, and results that fail downstream | 1 s, and five burst loads per source | 180, 1,800 s |
 | `returning-branch` | 1 or 3 | SIGKILL of every node after a branch returned and its window saved a reading, while each processor's list of branches still names the key's former branch | 1 s, raised to 1 h and lowered again, and five burst steps of one source | 180, 1,200 s |
+| `relocated-chain` | 3 | Four rounds of `RELOCATE` while readings cross a slow link on their way to a window: a collecting junction together with the window it feeds, from two nodes, and a window alone | 1 s, and burst loads of one acknowledged and two unacknowledged sources | 180, 1,800 s |
 | `observed-handoff` | 3 | None; 25 ms on every link between two nodes while one transaction moves a Kafka reader's 32 instances and makes the leader observe their topic again, three times | 1 s, and a burst of one record per partition before and after every change | 180, 1,200 s |
 
 A fixture runs out when the load has produced its last record, so its size bounds how long faults
@@ -3779,6 +3782,65 @@ last step.
 `just test-chaos-returning-branch` checks the option rules, the record generator, the expected
 results and the verdict without Docker.
 
+### Relocated Chain
+
+`just chaos run relocated-chain --nodes 3 --image IMAGE` reproduces the defect [Keep every row when
+one RELOCATE moves two graph nodes that feed each other](https://app.clickup.com/t/1k5v1m78y2z)
+repairs: a planned move that copies a window's rows while other readings are still on their way to
+the window. The window's former owner takes the late readings in and confirms them to their source,
+and the moved window never counts them. With more readings on their way than the halted window has
+room for, the move waits for them until its deadline and is refused.
+
+The domain `chaos_chain` installs `fixtures/relocated-chain.plexus`. An acknowledged and an
+unacknowledged Kafka source each feed six branches of one relay. The junction `chain_collect` reads
+that relay, collects for ten minutes and feeds the window `chain_window` through the relay
+`chain_collected`. The window `direct_window` reads the relay of an unacknowledged source of its
+own, again with six branches. Both windows take three readings per branch, and each result lists
+the readings it counted.
+
+The cluster's leader is the destination of every move, and it runs the result relays and emitters.
+The sources, their relays and the junction run on one of the other nodes, and the windows on the
+last one. The link from the first to the last carries the `delay` profile of [Link
+Degradation](#link-degradation) through every round, so a reading arrives 180 ms after it was sent.
+The run proves the delay with a ping before and after it installs the fault. The leader reaches both
+nodes at full speed, so a move is under way while readings still cross that link. Over that link a
+relay hands on about one small batch every one to three seconds, also while no move is under way,
+so a move that waits until the window's relay has handed on everything it holds can take about a
+minute. The run therefore sets `ENTITY_GATE_DEADLINE` to two minutes for its cluster: the link's pace
+alone refuses no move, while a window that takes none of those batches in still holds its move up
+past the deadline.
+
+Each of four rounds starts there, with `chain_collected` beside the junction in the first and third
+round and beside the window in the others. A round then takes five steps:
+
+1. A burst of four readings per branch from every source. What the junction receives rests there,
+   and the junction's acknowledged source waits for its confirmation.
+2. A burst of 400 readings per branch from the junction's unacknowledged source.
+3. One `RELOCATE` takes the junction and `chain_window` onto the leader while that burst still
+   arrives, which makes the junction send on everything it holds.
+4. 200 readings per branch arrive at `direct_window`'s source one after another, faster than the slow
+   link passes their small batches on. The next step waits until the window's relay holds as many of
+   them as it can.
+5. A second `RELOCATE` takes `direct_window` onto the leader alone.
+
+After the last round the link heals. A move of the junction alone then releases what it still holds,
+and both windows come to rest.
+
+The verdict is strict. `relocated-chain-expected.jq` derives each branch's results from the accepted
+readings, three at a time in sequence order, and `verify-ledger.sh` requires exactly those results
+from each window, every field included. `relocated-chain-lost.jq` names the readings a window passed
+over: no result counted them, although one counted a later reading of the same branch. No node
+restarts, so the negative-outcome counters compare across the whole scenario. A refused move is a
+symptom of its own. Its round goes on without it, and a round that cannot start because of one is
+the last. The verdict
+(`verify-relocated-chain.jq`) names `chain-readings-lost` and `direct-readings-lost` with their
+readings, `moves-refused` with the refused steps, `chain-results`, `direct-results`,
+`negative-acknowledgements` and `emitter-failures`. `relocated-chain/` holds the nodes each part ran
+on, the evidence of the slow link, the accepted readings, the expected and observed results, each
+`RELOCATE` answer, the settlement observations and the counter evidence. `just
+test-chaos-relocated-chain` checks the option rules, the burst generator, the expected results, the
+lost readings and the verdict without Docker.
+
 ### Observed Handoff
 
 ```bash
@@ -3836,11 +3898,13 @@ the verdict without Docker.
 ### Burst Loads
 
 `burst-load.sh` produces a backlog: every line of a fixture as one Kafka message, with one kcat
-call, so the payloads wait in the broker together and the ingestor reads them at once. A line is
-one record, or a JSON array of records that the ingestor's codec unfolds. The topic's end offset
-must advance by exactly the fixture's lines, and a producer that failed fails the burst. Each burst
-appends its record to `traffic/<load>-bursts.ndjson`: the payloads and records it held, the end
-offsets before and after it, the producer's exit status and its times. The load's first burst
+call, so the payloads wait in the broker together and the ingestor reads them at once. A burst can
+also arrive one payload after another, with a kcat call for each, when a scenario needs a steady
+flow of small batches. A line is one record, or a JSON array of records that the ingestor's codec
+unfolds. The topic's end offset must advance by exactly the fixture's lines, and a producer that
+failed fails the burst. Each burst appends its record to `traffic/<load>-bursts.ndjson`: how its
+payloads arrived, the payloads and records it held, the end offsets before and after it, the
+producer's exit status and its times. The load's first burst
 declares it in `manifest.json` under `loads` with `shape: "burst"`, beside the paced loads, which
 declare `shape: "paced"`. A burst has no interval, so it has no pacing verdict.
 
@@ -4349,7 +4413,7 @@ shards:
 | Shard | Entries, with budgets in minutes |
 | ---: | --- |
 | 1 | `mixed-seed-42` (seed 42, `preserve-quorum`, 30 minutes) 60; `baseline-1` 3; `baseline-3` 4; `cluster-restart-1` 6; `cluster-restart-3` 7 |
-| 2 | `mixed-seed-45` (seed 45, `temporary-quorum-loss`) 60; `leader-crash-1` 6; `leader-crash-3` 7; `follower-crash` 5; `observed-handoff` 12 |
+| 2 | `mixed-seed-45` (seed 45, `temporary-quorum-loss`) 60; `relocated-chain` 15; `leader-crash-1` 6; `leader-crash-3` 7; `follower-crash` 5; `observed-handoff` 12 |
 | 3 | `mixed-seed-136` (seed 136, `temporary-quorum-loss`) 60; `ingestor-owner-crash` 6; `ingestor-instances-owner-crash` 7; `emitter-owner-crash` 5; `stale-follower` 4; `former-owner-restart` 10 |
 | 4 | `mixed-rotating-preserve` 60; `rolling-restart-1` 5; `rolling-restart-3` 7; `backup-1` 4; `backup-3` 4 |
 | 5 | `mixed-rotating-temporary` 60; `mixed-burst-loss-leader-peer` 15; `pause-resume` 14 |
@@ -4392,6 +4456,12 @@ A few soak entries need explanation:
   image of the base revision took under ten, more than five of them the wait for sources that never
   settle there, so the budget holds either image. The first runs on the CI worker against the image
   of the fix measure it again.
+- **`relocated-chain`.** The chaos reproduction of [Keep every row when one RELOCATE moves two graph
+  nodes that feed each other](https://app.clickup.com/t/1k5v1m78y2z), so a planned move that leaves
+  rows behind cannot return unnoticed. It joins the lightest shard with 15 minutes. On a developer
+  worker, runs against an image that still has the defect took under eleven minutes without the
+  verifier self-check, which a suite runs once for every entry. About two of them went to moves that
+  wait for their 30-second limit there. The first runs on the CI worker measure it again.
 - **The repartition entries.** The [repartition](#repartition) runs join smoke shard 4 and soak
   shards 12, 13 and 15 to 18 with about two and a half times their duration.
   `repartition-holder-crash` first took 7 minutes 58 seconds on the CI worker, so it has 20
