@@ -10,14 +10,12 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::fs;
-
 use nervix_models::ParseAsType;
 
 use super::*;
 use crate::registry::{
-    storage::Registry,
-    test_fixtures::{example_graph_models, named, temp_db_path},
+    test_fixtures::{example_graph_models, named},
+    view::Registry,
 };
 
 #[test]
@@ -66,8 +64,7 @@ fn generator_rejects_binary_materialized_source_fields() {
           FLUSH IMMEDIATE;
         "#,
     );
-    let path = temp_db_path();
-    let registry = Registry::open(&path).assured("the test database path can hold a registry");
+    let registry = Registry::new();
     let Err(error) = registry.apply_batch(&domain, models) else {
         panic!("generator source snapshots cannot contain BYTES");
     };
@@ -76,7 +73,6 @@ fn generator_rejects_binary_materialized_source_fields() {
         RegistryError::GeneratorSourceFieldContainsBytes { field, .. }
             if field.as_str() == "payload"
     ));
-    fs::remove_dir_all(path).assured("the test database path is disposable");
 }
 
 #[test]
@@ -93,8 +89,7 @@ fn materialized_dependency_rejects_binary_snapshot_fields() {
           TO projected_events INHERIT ALL FLUSH IMMEDIATE;
         "#,
     );
-    let path = temp_db_path();
-    let registry = Registry::open(&path).assured("the test database path can hold a registry");
+    let registry = Registry::new();
     let Err(error) = registry.apply_batch(&domain, models) else {
         panic!("materialized dependencies cannot contain BYTES");
     };
@@ -103,7 +98,6 @@ fn materialized_dependency_rejects_binary_snapshot_fields() {
         RegistryError::MaterializedFieldContainsBytes { field, .. }
             if field.as_str() == "payload"
     ));
-    fs::remove_dir_all(path).assured("the test database path is disposable");
 }
 
 #[test]
@@ -119,8 +113,7 @@ fn window_rejects_binary_aggregate_arguments() {
           TO window_events SET payload = FIRST(input.payload);
         "#,
     );
-    let path = temp_db_path();
-    let registry = Registry::open(&path).assured("the test database path can hold a registry");
+    let registry = Registry::new();
     let Err(error) = registry.apply_batch(&domain, models) else {
         panic!("window snapshots cannot retain BYTES aggregate arguments");
     };
@@ -129,5 +122,4 @@ fn window_rejects_binary_aggregate_arguments() {
         RegistryError::WindowArgumentContainsBytes { route, .. }
             if route.as_str() == "window_events"
     ));
-    fs::remove_dir_all(path).assured("the test database path is disposable");
 }

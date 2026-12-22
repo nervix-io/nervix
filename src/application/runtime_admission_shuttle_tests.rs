@@ -22,7 +22,7 @@
 
 use std::time::Duration;
 
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_model_harness::shuttle::{check_pct, check_random};
 use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName};
 use nervix_primitives::{
@@ -34,7 +34,10 @@ use nervix_primitives::{
 };
 use shuttle::future::block_on;
 
-use super::RuntimeAdmission;
+use super::{
+    RuntimeAdmission,
+    tests::{admitted_state, revision_its_models_name},
+};
 
 const MODEL_TASKS_JOIN: &str =
     "Shuttle fails the whole execution when a model task panics, so no join observes one";
@@ -100,7 +103,12 @@ fn callers_that_go_away_racing_the_runtime_stop() {
             ClusterNodeName::parse("node-1").assured("the model node name is a valid literal"),
             ClusterNodeIncarnation::new(1),
         );
-        let admission = Arc::new(RuntimeAdmission::new(identity, Duration::from_millis(500)));
+        let admission = Arc::new(RuntimeAdmission::new(
+            identity,
+            Duration::from_millis(500),
+            Arc::new(crate::registry::Registry::new()),
+            crate::ConfiguredFaultInjection::default(),
+        ));
         let drain_support = CancellationToken::new();
         let installations = Arc::new(Installations::default());
         let gives_up = CancellationToken::new();
@@ -157,6 +165,100 @@ fn shuttle_an_installation_whose_caller_goes_away_ends_before_the_next_turn_and_
     );
     check_pct(
         callers_that_go_away_racing_the_runtime_stop,
+        PCT_ITERATIONS,
+        PCT_DEPTH,
+    );
+}
+
+/// Two installers of different revisions race a reader that waits for the first view.
+fn installers_of_two_revisions_racing_a_reader() {
+    block_on(async {
+        let identity = ClusterNodeIdentity::new(
+            ClusterNodeName::parse("node-1").assured("the model node name is a valid literal"),
+            ClusterNodeIncarnation::new(1),
+        );
+        let admission = Arc::new(RuntimeAdmission::new(
+            identity,
+            Duration::from_millis(500),
+            Arc::new(crate::registry::Registry::new()),
+            crate::ConfiguredFaultInjection::default(),
+        ));
+        let parameters = nervix_models::ClusterParameterRecord {
+            revision: std::num::NonZeroU64::MIN,
+            values: nervix_models::ClusterParameterValues::default(),
+        };
+
+        let reader = task::spawn({
+            let admission = admission.clone();
+            async move {
+                let first = admission.admitted_registry_view().await;
+                let mut seen = first.revision().runtime();
+                assert_eq!(
+                    revision_its_models_name(&first),
+                    seen,
+                    "a published view mixes the Models of two revisions"
+                );
+                for _ in 0..3 {
+                    task::yield_now().await;
+                    let view = admission
+                        .registry_view()
+                        .assured("a published view is never withdrawn");
+                    let revision = view.revision().runtime();
+                    assert!(
+                        revision >= seen,
+                        "the view of revision {revision} replaced the view of revision {seen}"
+                    );
+                    assert_eq!(
+                        revision_its_models_name(&view),
+                        revision,
+                        "a published view mixes the Models of two revisions"
+                    );
+                    seen = revision;
+                }
+            }
+        });
+        let older = task::spawn({
+            let admission = admission.clone();
+            async move {
+                admission
+                    .install_registry_view(&admitted_state(2), &parameters)
+                    .await
+                    .assured("the model revision builds");
+            }
+        });
+        let newer = task::spawn({
+            let admission = admission.clone();
+            async move {
+                admission
+                    .install_registry_view(&admitted_state(3), &parameters)
+                    .await
+                    .assured("the model revision builds");
+            }
+        });
+
+        older.await.assured(MODEL_TASKS_JOIN);
+        newer.await.assured(MODEL_TASKS_JOIN);
+        reader.await.assured(MODEL_TASKS_JOIN);
+        let published = admission
+            .registry_view()
+            .assured("both installers ran, so a view is published");
+        assert_eq!(
+            published.revision().runtime(),
+            3,
+            "the view of the older revision replaced the newer one"
+        );
+        assert_eq!(revision_its_models_name(&published), 3);
+    });
+}
+
+#[test]
+fn shuttle_registry_views_installed_concurrently_never_go_back_and_a_waiting_reader_sees_one() {
+    check_random(
+        installers_of_two_revisions_racing_a_reader,
+        RANDOM_ITERATIONS,
+    );
+    check_pct(
+        installers_of_two_revisions_racing_a_reader,
         PCT_ITERATIONS,
         PCT_DEPTH,
     );
