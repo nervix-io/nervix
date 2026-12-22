@@ -713,6 +713,7 @@ use relay_transit::{
 use remote_ack_owner::RemoteDispatchRegistry;
 use remote_dispatch::{RemoteAckStorage, RemoteDispatcher, SharedRemoteAckTiming};
 use reorderer::{ReordererFlushContext, RowKey, flush_branch_reorderer_output};
+pub(crate) use schedule_apply::CommittedRuntimeFacts;
 use schedule_apply::ScheduleApplication;
 use scheduled_node::{
     EmitterTaskBuildDeps, EmitterTaskDeps, ExecutionBuildDeps, PlacedNodeState, PlacementTasks,
