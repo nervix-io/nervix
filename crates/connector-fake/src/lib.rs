@@ -22,6 +22,7 @@ mod ingestor_entity;
 mod ingestor_host;
 mod pooled_client;
 mod provisioned_entity;
+mod websocket_signaling;
 
 pub use emitter::*;
 pub use emitter_host::*;
@@ -30,6 +31,7 @@ pub use ingestor_entity::*;
 pub use ingestor_host::*;
 pub use pooled_client::*;
 pub use provisioned_entity::*;
+pub use websocket_signaling::FakeWebsocketSignalingHost;
 
 #[cfg(all(test, not(any(feature = "shuttle", feature = "loom"))))]
 mod tests;
