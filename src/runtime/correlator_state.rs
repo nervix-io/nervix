@@ -26,7 +26,7 @@ use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use nervix_branches::{BranchLifetime, PublishedLifetime, StateOpening, StateRemoval};
 use nervix_execution::{CooperativeUnits, Executor, HeldBytes, HeldLine, MemoryClass, Reservation};
-use nervix_models::{BranchKey, CheckpointRevision, CorrelatorSide};
+use nervix_models::{CheckpointRevision, CorrelatorSide};
 use nervix_primitives::sync::Arc;
 
 pub(in crate::runtime) use self::layout::{CorrelatorStateLayout, ObservedRelay};
@@ -35,9 +35,10 @@ use self::{
     tables::OpenedSection,
 };
 use super::{
-    CorrelatorBranchState, CorrelatorPendingMessage, HeldCorrelatorRecord, HeldRowsSnapshot,
-    NewRowRoots, PersistedRuntimeStateEntry, RelayMessage, RuntimePersistenceError,
-    RuntimeStateOperationError, RuntimeStatePlacement, RuntimeStateResult, RuntimeStateStore,
+    BranchKey, CorrelatorBranchState, CorrelatorPendingMessage, HeldCorrelatorRecord,
+    HeldRowsSnapshot, NewRowRoots, PersistedRuntimeStateEntry, RelayMessage,
+    RuntimePersistenceError, RuntimeStateOperationError, RuntimeStatePlacement, RuntimeStateResult,
+    RuntimeStateStore,
     materialized_snapshot::{ContainerOpening, RestoredMaterializedSnapshot, RestoredRows},
     published_generation::{Generation, PublishedGenerations},
     replicated_branch_state::{BranchSnapshotCodec, ReplicatedBranchState},

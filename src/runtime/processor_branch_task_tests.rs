@@ -215,6 +215,7 @@ async fn a_branch_task_ends_with_the_handle_its_processor_task_holds() {
         delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
         task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
         continued_window: false,
+        confirmation: None,
     };
 
     drop(entry);
@@ -264,6 +265,7 @@ async fn waiting_branch_task_for_test(
             delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
             continued_window: false,
+            confirmation: None,
         },
         has_ended,
     )
@@ -799,6 +801,7 @@ async fn processor_dispatch_hands_dequeued_work_into_branch_mailbox() {
             delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
             continued_window: false,
+            confirmation: None,
         }),
     );
 
@@ -873,6 +876,7 @@ async fn accepted_processor_input_records_branch_activity_at_its_own_domain_time
             delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
             continued_window: false,
+            confirmation: None,
         }),
     );
     let domain_clock = runtime
@@ -1028,6 +1032,7 @@ async fn detached_branch_publishes_buffered_route_output_before_it_stops() {
             ProcessorBranchRunIdentity {
                 processor: processor.clone(),
                 incarnation: 1,
+                listed: ListedBranch::known(),
             },
             branch,
             input,
@@ -1180,6 +1185,7 @@ async fn a_frozen_branch_answers_a_force_flush_at_once_only_once_it_holds_nothin
         ProcessorBranchRunIdentity {
             processor: processor.clone(),
             incarnation: 1,
+            listed: ListedBranch::known(),
         },
         branch,
         input,
@@ -1284,6 +1290,7 @@ async fn detach_branch(runtime: &Runtime, domain: &DomainName, branch: BranchRun
             ProcessorBranchRunIdentity {
                 processor: processor.clone(),
                 incarnation: 1,
+                listed: ListedBranch::known(),
             },
             branch,
             input,

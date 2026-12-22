@@ -14,7 +14,6 @@
 
 pub(in crate::runtime) mod layout;
 
-use arch_into::ArchInto as _;
 use arrow_schema::Schema as ArrowSchema;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;

@@ -733,7 +733,7 @@ async fn attempt_once(
     template: &BranchTemplate,
     instances: &mut ProcessorBranches,
     last_persisted_lru_lsm: &mut u64,
-) -> error_stack::Result<WindowRecoveries, ProcessorBranchTaskError> {
+) -> error_stack::Result<ListComparison, ProcessorBranchTaskError> {
     let mut attempt = restore.begin(context, template);
     while let AttemptProgress::Waiting = attempt.run_until_waiting().await {
         attempt.until_no_longer_waiting().await;

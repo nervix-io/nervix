@@ -15,7 +15,6 @@
 )]
 
 use nervix_primitives::sync::blocking::OnceLock;
-use nervix_recovery::Discarded as _;
 
 use super::*;
 use crate::{

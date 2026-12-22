@@ -24,12 +24,13 @@ use nervix_execution::{
     BudgetedBuffer, ChargedBytes, CooperativeUnits, Executor, HeldBytes, HeldLine, MemoryClass,
     Reservation,
 };
-use nervix_models::{BranchKey, CorrelatorSide};
+use nervix_models::CorrelatorSide;
 use nervix_primitives::sync::StdArc;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 use super::{CorrelatorSnapshotError, SavedIssue, SavedPart, WaitingRecords, tables::SavedTables};
 use crate::runtime::{
+    BranchKey,
     materialized_snapshot::{
         MaterializedGeneration, MaterializedGenerationRecord, SealedContainerPieces,
         decode_aligned_rkyv,
