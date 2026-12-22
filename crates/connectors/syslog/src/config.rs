@@ -21,29 +21,53 @@
     )
 )]
 
-use error_stack::{Report, ResultExt as _};
+use std::path::{Path, PathBuf};
+
+use error_stack::ResultExt as _;
 use nervix_connector::{RustlsClientConfigProvider, TlsFile};
-use nervix_models::{ClientConfigEntry, SyslogListenerTls};
+use nervix_models::{ClientConfigEntry, ConnectorKind, SyslogListenerTls};
 use nervix_primitives::sync::StdArc;
-use rustls::{RootCertStore, ServerConfig, server::WebPkiClientVerifier};
+use rustls::{
+    RootCertStore, ServerConfig,
+    server::{WebPkiClientVerifier, danger::ClientCertVerifier},
+};
 use thiserror::Error;
+
+/// The connector a failure here names, as the vocabulary displays it.
+const SYSLOG: ConnectorKind = ConnectorKind::Syslog;
 
 #[derive(Debug, Error)]
 pub enum SyslogConfigError {
-    #[error("invalid Syslog TLS algorithms")]
+    #[error("invalid {connector} TLS algorithms", connector = SYSLOG)]
     Algorithms,
     /// The client breaks what its declaration or its side demands, which the frames beneath name.
-    #[error("invalid Syslog client configuration")]
+    #[error("invalid {connector} client configuration", connector = SYSLOG)]
     Client,
     /// A deadline key's value breaks the deadline rule, which the frames beneath name with the key.
-    #[error("invalid Syslog client deadline")]
+    #[error("invalid {connector} client deadline", connector = SYSLOG)]
     InvalidDeadline,
     /// The listener cannot use the TLS file its client names under `key`, which the frames beneath
     /// name with the reason.
-    #[error("invalid Syslog client config key '{key}'")]
+    #[error("invalid {connector} client config key '{key}'", connector = SYSLOG)]
     TlsFile { key: &'static str },
-    #[error("invalid Syslog TLS configuration: {reason}")]
-    TlsMaterial { reason: String },
+    /// rustls takes no authority from the file a listener's client names under `key`. The error of
+    /// rustls beneath names no file, so this names it.
+    #[error("invalid {connector} client config key '{key}' '{path}'", connector = SYSLOG)]
+    ClientAuthority { key: &'static str, path: PathBuf },
+    /// The certificate and the private key a listener's client names make no server identity, as
+    /// when the key belongs to another certificate.
+    #[error("invalid {connector} TLS server identity", connector = SYSLOG)]
+    ServerIdentity,
+    /// The host a TLS collector's client sends to is no name a certificate can carry.
+    #[error(
+        "invalid {connector} client config key 'addr' TLS server name '{name}'",
+        connector = SYSLOG
+    )]
+    ServerName { name: String },
+    /// The TLS files a collector's client names make no TLS client, as the shared provider's error
+    /// beneath says.
+    #[error("invalid {connector} TLS configuration", connector = SYSLOG)]
+    TlsMaterial,
 }
 
 /// The rustls configuration of a collector's client: its `tls_ca_file` trust root and optional
@@ -52,15 +76,9 @@ pub(crate) fn tls_client_config(
     entries: &[ClientConfigEntry],
     tls_policy: &nervix_connector::OutwardTlsPolicy,
 ) -> error_stack::Result<StdArc<rustls::ClientConfig>, SyslogConfigError> {
-    let mapping_input =
-        RustlsClientConfigProvider::new(entries, tls_policy).build_with_default_roots();
-    match mapping_input {
-        Ok(mapped_value) => Ok(mapped_value),
-        Err(error) => Err({
-            let reason = error.to_string();
-            error.change_context(SyslogConfigError::TlsMaterial { reason })
-        }),
-    }
+    RustlsClientConfigProvider::new(entries, tls_policy)
+        .build_with_default_roots()
+        .change_context(SyslogConfigError::TlsMaterial)
 }
 
 /// The rustls configuration of a TLS listener: its server identity, and the client verifier its
@@ -71,9 +89,9 @@ pub(crate) fn tls_server_config(
 ) -> error_stack::Result<StdArc<ServerConfig>, SyslogConfigError> {
     nervix_crypto::tls::install_default_provider();
     let unusable = |key| SyslogConfigError::TlsFile { key };
-    let cert_file = TlsFile::read(tls.cert_file.clone(), "Syslog TLS server certificate")
+    let cert_file = TlsFile::read(tls.cert_file.clone(), "TLS server certificate")
         .change_context(unusable("tls_cert_file"))?;
-    let key_file = TlsFile::read(tls.key_file.clone(), "Syslog TLS server private key")
+    let key_file = TlsFile::read(tls.key_file.clone(), "TLS server private key")
         .change_context(unusable("tls_key_file"))?;
     let certs = cert_file
         .required_certificates()
@@ -84,59 +102,37 @@ pub(crate) fn tls_server_config(
     let builder = ServerConfig::builder_with_provider(policy.provider())
         .with_safe_default_protocol_versions()
         .change_context(SyslogConfigError::Algorithms)?;
-    let config = {
-        let mapping_input = if let Some(ca_file) = tls.client_ca_file.as_ref() {
-            let authority = TlsFile::read(ca_file.clone(), "Syslog TLS client CA certificate")
-                .change_context(unusable("tls_client_ca_file"))?;
-            let authority_certs = authority
-                .required_certificates()
-                .change_context(unusable("tls_client_ca_file"))?;
-            let mut roots = RootCertStore::empty();
-            for cert in authority_certs {
-                {
-                    let mapping_input = roots.add(cert);
-                    match mapping_input {
-                        Ok(mapped_value) => Ok(mapped_value),
-                        Err(error) => Err({
-                            let reason = format!(
-                                "invalid Syslog client config key 'tls_client_ca_file' '{}': \
-                                 {error}",
-                                ca_file.display()
-                            );
-                            Report::new(error)
-                                .change_context(SyslogConfigError::TlsMaterial { reason })
-                        }),
-                    }
-                }?;
-            }
-            let verifier = {
-                let mapping_input = WebPkiClientVerifier::builder(StdArc::new(roots)).build();
-                match mapping_input {
-                    Ok(mapped_value) => Ok(mapped_value),
-                    Err(error) => Err({
-                        let reason = format!(
-                            "invalid Syslog client config key 'tls_client_ca_file' '{}': {error}",
-                            ca_file.display()
-                        );
-                        Report::new(error).change_context(SyslogConfigError::TlsMaterial { reason })
-                    }),
-                }
-            }?;
-            builder
-                .with_client_cert_verifier(verifier)
-                .with_single_cert(certs, key)
-        } else {
-            builder.with_no_client_auth().with_single_cert(certs, key)
-        };
-        match mapping_input {
-            Ok(mapped_value) => Ok(mapped_value),
-            Err(error) => Err({
-                let reason = format!("invalid Syslog TLS server identity: {error}");
-                Report::new(error).change_context(SyslogConfigError::TlsMaterial { reason })
-            }),
-        }
-    }?;
+    let builder = match tls.client_ca_file.as_ref() {
+        Some(ca_file) => builder.with_client_cert_verifier(client_verifier(ca_file)?),
+        None => builder.with_no_client_auth(),
+    };
+    let config = builder
+        .with_single_cert(certs, key)
+        .change_context(SyslogConfigError::ServerIdentity)?;
     Ok(StdArc::new(policy.server_config(config)))
+}
+
+/// The verifier that takes a client whose certificate chains to an authority in `ca_file`, the file
+/// a listener's client names under `tls_client_ca_file`.
+fn client_verifier(
+    ca_file: &Path,
+) -> error_stack::Result<StdArc<dyn ClientCertVerifier>, SyslogConfigError> {
+    const KEY: &str = "tls_client_ca_file";
+    let unusable = || SyslogConfigError::TlsFile { key: KEY };
+    let refused = || SyslogConfigError::ClientAuthority {
+        key: KEY,
+        path: ca_file.to_path_buf(),
+    };
+    let file = TlsFile::read(ca_file.to_path_buf(), "TLS client CA certificate")
+        .change_context_lazy(unusable)?;
+    let authorities = file.required_certificates().change_context_lazy(unusable)?;
+    let mut roots = RootCertStore::empty();
+    for authority in authorities {
+        roots.add(authority).change_context_lazy(refused)?;
+    }
+    WebPkiClientVerifier::builder(StdArc::new(roots))
+        .build()
+        .change_context_lazy(refused)
 }
 
 #[cfg(test)]
@@ -145,8 +141,6 @@ pub(crate) fn tls_server_config(
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use std::path::PathBuf;
-
     use nervix_connector_fake::DamagedKeyFile;
 
     use super::*;
@@ -162,7 +156,7 @@ mod tests {
             .expect_err("a missing collector CA file must fail");
         assert!(matches!(
             error.current_context(),
-            SyslogConfigError::TlsMaterial { .. }
+            SyslogConfigError::TlsMaterial
         ));
         assert!(error.contains::<nervix_connector::ClientConfigError>());
 
@@ -203,6 +197,99 @@ mod tests {
             }
         ));
         assert!(error.contains::<nervix_connector::ClientConfigError>());
+    }
+
+    /// The collector's failure names its own step alone. What the shared provider says beneath it,
+    /// the file and the reason, is not repeated.
+    #[test]
+    fn a_collector_names_its_step_once_above_the_shared_providers_failure() {
+        let entries = [ClientConfigEntry {
+            key: "tls_ca_file".to_string(),
+            value: "/definitely/missing/nervix-syslog-tls.pem".to_string(),
+        }];
+        let provided = RustlsClientConfigProvider::new(&entries, &Default::default())
+            .build_with_default_roots()
+            .expect_err("a missing trust root fails the shared provider");
+
+        let error = tls_client_config(&entries, &Default::default())
+            .expect_err("a missing trust root fails the collector");
+
+        assert!(error.contains::<nervix_connector::TlsClientConfigError>());
+        assert_eq!(
+            format!("{error:#}"),
+            format!("invalid SYSLOG TLS configuration: {provided:#}")
+        );
+    }
+
+    /// A PEM certificate that is no certificate passes the PEM parser and fails in rustls, whose
+    /// error names no file.
+    #[test]
+    fn a_client_authority_rustls_refuses_is_named_with_its_file() {
+        let identity = IdentityFiles::write();
+        let authority = identity.root.path().join("no-certificate.der.pem");
+        std::fs::write(
+            &authority,
+            b"-----BEGIN CERTIFICATE-----\nAQ==\n-----END CERTIFICATE-----\n",
+        )
+        .expect("the Syslog authority fixture should be writable");
+
+        let error = tls_server_config(
+            &SyslogListenerTls {
+                cert_file: identity.certificate.clone(),
+                key_file: identity.key.clone(),
+                client_ca_file: Some(authority.clone()),
+            },
+            &Default::default(),
+        )
+        .expect_err("an authority that is no certificate must fail the listener");
+
+        assert!(
+            matches!(
+                error.current_context(),
+                SyslogConfigError::ClientAuthority { key: "tls_client_ca_file", path }
+                    if *path == authority
+            ),
+            "{error:?}"
+        );
+        let refusal = error
+            .downcast_ref::<rustls::Error>()
+            .expect("the refusal of rustls stays beneath");
+        assert_eq!(
+            format!("{error:#}"),
+            format!(
+                "invalid SYSLOG client config key 'tls_client_ca_file' '{}': {refusal}",
+                authority.display()
+            )
+        );
+    }
+
+    /// A certificate beside the key of another one parses, and rustls refuses the pair.
+    #[test]
+    fn a_certificate_with_another_ones_key_is_no_server_identity() {
+        let identity = IdentityFiles::write();
+        let other = IdentityFiles::write();
+
+        let error = tls_server_config(
+            &SyslogListenerTls {
+                cert_file: identity.certificate.clone(),
+                key_file: other.key.clone(),
+                client_ca_file: None,
+            },
+            &Default::default(),
+        )
+        .expect_err("a key of another certificate must fail the listener");
+
+        assert!(
+            matches!(error.current_context(), SyslogConfigError::ServerIdentity),
+            "{error:?}"
+        );
+        let refusal = error
+            .downcast_ref::<rustls::Error>()
+            .expect("the refusal of rustls stays beneath");
+        assert_eq!(
+            format!("{error:#}"),
+            format!("invalid SYSLOG TLS server identity: {refusal}")
+        );
     }
 
     /// A self-signed identity written as the PEM files a listener's client names, which also
@@ -281,7 +368,7 @@ mod tests {
             for (key, label, listener) in [
                 (
                     "tls_key_file",
-                    "Syslog TLS server private key",
+                    "TLS server private key",
                     SyslogListenerTls {
                         key_file: file.clone(),
                         ..listener.clone()
@@ -289,7 +376,7 @@ mod tests {
                 ),
                 (
                     "tls_cert_file",
-                    "Syslog TLS server certificate",
+                    "TLS server certificate",
                     SyslogListenerTls {
                         cert_file: file.clone(),
                         ..listener.clone()
@@ -297,7 +384,7 @@ mod tests {
                 ),
                 (
                     "tls_client_ca_file",
-                    "Syslog TLS client CA certificate",
+                    "TLS client CA certificate",
                     SyslogListenerTls {
                         client_ca_file: Some(file.clone()),
                         ..listener.clone()
@@ -362,8 +449,8 @@ mod tests {
                     ..listener.clone()
                 },
                 format!(
-                    "invalid Syslog client config key 'tls_cert_file': Syslog TLS server \
-                     certificate '{}' holds no PEM certificate",
+                    "invalid SYSLOG client config key 'tls_cert_file': TLS server certificate \
+                     '{}' holds no PEM certificate",
                     empty.display()
                 ),
             ),
@@ -373,8 +460,8 @@ mod tests {
                     ..listener.clone()
                 },
                 format!(
-                    "invalid Syslog client config key 'tls_key_file': Syslog TLS server private \
-                     key '{}' holds no PEM private key",
+                    "invalid SYSLOG client config key 'tls_key_file': TLS server private key '{}' \
+                     holds no PEM private key",
                     identity.certificate.display()
                 ),
             ),
@@ -384,7 +471,7 @@ mod tests {
                     ..listener
                 },
                 format!(
-                    "invalid Syslog client config key 'tls_client_ca_file': Syslog TLS client CA \
+                    "invalid SYSLOG client config key 'tls_client_ca_file': TLS client CA \
                      certificate '{}' holds no PEM certificate",
                     empty.display()
                 ),
