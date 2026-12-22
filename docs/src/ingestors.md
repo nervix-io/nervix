@@ -100,8 +100,9 @@ At runtime, the ingestor:
 - decodes inbound payloads into runtime records; a JAQ-backed codec may
   [unfold](schemas-and-codecs.md#unfolding-payloads) one payload into zero or more records
 - collects decoded records into a bounded ingest group that closes once it holds 1,024 or
-  more messages, or earlier when the ingestor goes quiet for 5 ms. With a `JAQ JSON` or `JAQ CBOR`
-  codec, a payload whose records fill the group closes it at once, and the rest of the payload goes
+  more messages, or earlier when the ingestor goes quiet for 5 ms, is quiesced, or waits to try a
+  failed transport again. With a `JAQ JSON` or `JAQ CBOR` codec, a payload whose records fill the
+  group closes it at once, and the rest of the payload goes
   on into the next group; only one value's records always stay together, so a value that unfolds
   past the remaining room closes its group above 1,024. With every other codec the records of one
   payload always join one group together, so a payload that unfolds past the remaining room closes
@@ -633,9 +634,9 @@ already answered or its ingestor has moved past it, so when its codec's `ON INGE
 transformation finds every data-path permit held, or no room in the relay class, the payload waits
 for them. It stays ahead of work that asks later and keeps its place at the front of the buffer. A
 new quiesce or a shutdown before its first messages enter their group ends the wait and leaves the
-payload there. From then on the payload has left the buffer and finishes as work in motion. A
-payload its codec refuses leaves the buffer as a decode rejection, after the messages before the
-failure. See
+payload there. From then on the payload has left the buffer and finishes as work in motion, which a
+graceful stop, a shutdown drain and an ownership handoff wait for. A payload its codec refuses
+leaves the buffer as a decode rejection, after the messages before the failure. See
 [When The Codec Refuses A Payload](#when-the-codec-refuses-a-payload).
 
 Memory pressure never adds buffered bytes. During memory-pressure quiesce, a `BUFFER` push ingestor
@@ -838,8 +839,10 @@ While a payload waits, its ingestor keeps its transport within the transport's o
 
 A wait never delays a stop or a new quiesce beyond their own limits. A graceful stop, a shutdown
 drain and an ownership handoff wait for a payload that waits for a permit, as for any other work in
-motion, because the payload counts as work its ingestor admitted. When the ingestor stops while
-the payload waits, the rest of it is not delivered and its positions stay unconfirmed, so a
+motion, because the payload counts as work its ingestor admitted. In `MODE NO ACK` they also wait
+until the records decoded from it have left the ingestor for their routes, because its transport
+presents none of them again. When the ingestor stops while the payload waits, the rest of it is not
+delivered and its positions stay unconfirmed, so a
 transport that keeps positions presents it again: a Kafka offset is not committed, and a Pulsar or
 RabbitMQ acknowledgement is not sent. A transport that keeps no positions loses it with the rest of
 the ingestor's in-flight input; see [Shutdown And Recovery](shutdown.md#connector-contracts). A new
@@ -975,10 +978,10 @@ The expression type surface matches the full Nervix internal schema type set:
 
 - `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`
 - `F32`, `F64`
-- `BOOL`, `STRING`, `BYTES`, `DATETIME`, `DURATION`
+- `BOOL`, `STRING`, `BYTES`, `DATETIME`, `DURATION`, `DECIMAL<p, s>`
 - `ARRAY<...>` and `VEC<...>`
 
-`DATETIME` is the internal logical timestamp type. JSON or AVRO `string` and CBOR `text` wire values require `ENCODE <field> AS RFC3339` on the codec before they can decode into the named `DATETIME` field. `DURATION` is a signed length of time, which a codec reads as ISO 8601 text or as a number of a unit its `ENCODE` rule names; see [Durations](schemas-and-codecs.md#durations).
+`DATETIME` is the internal logical timestamp type. JSON or AVRO `string` and CBOR `text` wire values require `ENCODE <field> AS RFC3339` on the codec before they can decode into the named `DATETIME` field. `DURATION` is a signed length of time, which a codec reads as ISO 8601 text or as a number of a unit its `ENCODE` rule names; see [Durations](schemas-and-codecs.md#durations). `DECIMAL<p, s>` is an exact decimal number, which no codec carries: it enters through a [client ingestor](#client-ingestors), as an Arrow decimal column; see [Decimals](schemas-and-codecs.md#decimals).
 
 ### Payload Facts
 
@@ -1121,6 +1124,13 @@ Transport-specific schemes and keys:
 - `SYSLOG`: select `'protocol' = 'tls'`. An ingestor requires `tls_cert_file` and
   `tls_key_file`; optional `tls_client_ca_file` enables required client-certificate verification.
 
+A damaged TLS file keeps the ingestor from starting or from connecting. The answer of the statement
+that starts it, or `DESCRIBE INGESTOR`, then names the file and what is wrong with it, such as
+`TLS private key '/etc/nervix/client-key.pem' has a PEM section without an end` for a key that lost
+its line breaks. Kafka's driver names its property instead, such as `ssl.key.location`. No answer,
+status or log line shows what such a file holds. [TLS Files](./errors-and-diagnostics.md#tls-files)
+lists the kinds of damage.
+
 `HTTP REQUEST` and `PROMETHEUS QUERY` ingestors resolve endpoint names through the node's
 configured DNS resolver.
 A client `timeout_ms` covers name resolution, connection establishment, TLS, and the response.
@@ -1168,7 +1178,9 @@ connection: name resolution, the address attempts, TLS and the protocol's own ha
 `idle_timeout_ms` bounds how long a connection may carry nothing while its connector waits to read
 from it. Each value is a positive whole number of milliseconds.
 
-`HTTP` and `PROMETHEUS` clients read `timeout_ms`. `RABBITMQ`, `REDIS` and `WEBSOCKETS` clients read
+`HTTP` and `PROMETHEUS` clients read `timeout_ms`. A `NATS STREAM` ingestor bounds the release of
+its pull by it, and a `NATS SUBJECT` ingestor refuses a client that sets it; see
+[NATS time limits](#nats-time-limits). `RABBITMQ`, `REDIS` and `WEBSOCKETS` clients read
 `connect_timeout_ms`, and allow 30 seconds when it is left out. A `WEBSOCKETS` client also reads
 `idle_timeout_ms`: where it is left out, three `ping_interval_ms` intervals bound the silence, or 30
 seconds without configured pings; see [`WEBSOCKETS CONNECTION`](#websockets-connection). An `HTTP`
@@ -2767,8 +2779,9 @@ An `amqps` connection trusts the platform roots and the PEM certificates in `tls
 verifies the broker certificate against the host `addr` names, whichever of its addresses was
 dialled. A client names `tls_cert_file` and `tls_key_file` together or not at all. With them, the
 connection presents that PEM certificate chain and its unencrypted PEM private key, PKCS #8,
-PKCS #1 or SEC1, to a broker that asks for a client certificate. A file that cannot be read, or that
-holds no PEM certificate or no private key, fails the connection as a configuration error. A broker
+PKCS #1 or SEC1, to a broker that asks for a client certificate. A file that cannot be read, that is
+damaged, or that holds no PEM certificate or no private key, fails the connection as a configuration
+error that [names the file](#tls-client-configuration). A broker
 that requires a client certificate and receives none, or one it does not accept, ends the TLS
 session with an alert: `DESCRIBE INGESTOR` shows that the broker refused the TLS session, naming the
 alert, as the transient error, and the instance tries again on its
@@ -3302,6 +3315,28 @@ exceeds the cap, the driver closes the connection before reading the whole frame
 stops and reports the required and configured sizes as a client error. To resume, correct the
 server's traffic or the client configuration and restart the ingestor. A JetStream delivery that
 fits this connection cap but exceeds `max_pull_bytes` still follows the STREAM delivery rule below.
+
+<a id="nats-time-limits"></a>
+
+A `NATS CLIENT` can also set `timeout_ms`, a time limit that two of the four NATS entities use. It
+bounds the release of a `NATS STREAM` ingestor's pull, described below, and each write of a
+[`NATS SUBJECT` emitter](emitters.md#nats). No wait of a `NATS SUBJECT` ingestor or a `NATS STREAM`
+emitter ends at it, so those two refuse a client that sets it rather than ignore the limit. For
+example, a `NATS SUBJECT` emitter can write through this client:
+
+```plexus
+CREATE NATS CLIENT orders_writer CONFIG {
+  'addr' = 'nats://nats.example.net:4222', 'max_message_size' = 1048576, 'timeout_ms' = 2000
+};
+```
+
+Creating a `NATS SUBJECT` ingestor that reads through `orders_writer` fails with
+`NATS SUBJECT ingestor does not read client config key 'timeout_ms' in CONFIG`. `ALTER` is refused
+in the same way when it moves such an entity to a client that sets the key, and when it adds the key
+to a client such an entity already uses. Give the ingestor a client of its own without the key. A
+second client opens no additional connection, because every NATS ingestor instance and emitter
+connects by itself. `ALTER CLIENT` cannot remove a key, so to take a limit away from an entity, move
+the entity to another client with `SET CLIENT`.
 
 Both ingestors preserve header order, including repeated names separated by other headers.
 For headers `Trace=one`, `Route=blue`, `Trace=two` in that order, `read_header('Trace')`

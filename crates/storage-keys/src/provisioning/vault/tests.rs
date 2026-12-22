@@ -824,6 +824,50 @@ async fn a_vault_key_trusts_only_the_pem_certificates_its_ca_file_holds() {
     );
 }
 
+/// A CA file that lost its line breaks, or that is another file such as the private key, is refused by
+/// the kind of its damage, and no rendering of the refusal shows what the file holds.
+#[nervix_primitives::test]
+async fn a_damaged_ca_file_is_refused_by_its_damage_and_never_shown() {
+    const HELD: &str = "MadeUpKeyNobodyMayRead";
+    let held_numbers = format!("{:?}", HELD.as_bytes());
+    let held_numbers = held_numbers.trim_matches(['[', ']']);
+    let directory = tempfile::tempdir().assured("a temporary directory");
+    let ca_file = directory.path().join("ca.pem");
+    let outward = Outward::new(DnsConfiguration::system());
+    for (contents, damage) in [
+        (
+            format!("-----BEGIN PRIVATE KEY-----{HELD}-----END PRIVATE KEY-----"),
+            "the file has a PEM section without an end",
+        ),
+        (
+            format!("-----BEGIN PRIVATE KEY-----{HELD}-----END PRIVATE KEY----"),
+            "the file has a PEM section with a malformed start",
+        ),
+        (HELD.to_string(), "the file holds no PEM certificate"),
+    ] {
+        std::fs::write(&ca_file, contents).assured("writable");
+        let prepared = VaultAuthority::prepare(
+            name("v"),
+            name("k"),
+            &declaration(ca_file.clone()),
+            &outward,
+        )
+        .await;
+        let Err(report) = prepared else {
+            panic!("a CA file that {damage} must fail the setup");
+        };
+        let chain = format!("{report:#}");
+        assert!(
+            chain.ends_with(damage),
+            "{chain} does not end with {damage}"
+        );
+        for shown in [chain, format!("{report}"), format!("{report:?}")] {
+            assert!(!shown.contains(HELD), "{shown}");
+            assert!(!shown.contains(held_numbers), "{shown}");
+        }
+    }
+}
+
 #[test]
 fn every_transit_refusal_has_the_class_the_authority_contract_reports() {
     let status = StatusCode::BAD_REQUEST;

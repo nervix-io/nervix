@@ -73,12 +73,13 @@ const DEFAULT_TRACE_FILTER: &str =
      openraft::replication=error,openraft::engine::handler::replication_handler=error";
 
 /// What the node's log records: what its trace filter selects, except a dependency event that
-/// carries a record's payload, which no filter can select.
+/// carries a record's payload or what a TLS file holds, which no filter can select.
 ///
 /// The trace filter is the operator's `RUST_LOG`, or the default when it is unset or does not
-/// parse. The payload rule is a filter of its own beneath it, not a directive added to it: a
-/// field-qualified directive outranks a plain one for the same target, and a span-scoped directive
-/// enables everything inside its span, but neither reaches an event the layer beneath refused.
+/// parse. Each rule about such events is a filter of its own beneath it, not a directive added to
+/// it: a field-qualified directive outranks a plain one for the same target, and a span-scoped
+/// directive enables everything inside its span, but neither reaches an event a layer beneath
+/// refused.
 ///
 /// Lapin logs every message a broker returns at `warn`, with the whole message, its body and
 /// properties included, inside its `io_loop` span. A RabbitMQ emitter that publishes mandatory
@@ -106,21 +107,21 @@ impl LogFilter {
         format!("{DEFAULT_TRACE_FILTER},{TEST_TRACE_FILTER}")
     }
 
-    /// The registry the process records through, which its writers are layered on: the payload rule
-    /// as the layer beneath and the filter above it. The filter answers first, so the subscriber's
+    /// The registry the process records through, which its writers are layered on: the two rules as
+    /// the layers beneath and the filter above them. The filter answers first, so the subscriber's
     /// level hint is the filter's, a callsite the filter refuses is never asked about again, and the
-    /// rule is asked only about what the filter selects.
+    /// rules are asked only about what the filter selects.
     ///
-    /// Composing the two with `Layer::and_then` would not keep that. A layer composed over the
-    /// registry takes its inner layer for the registry itself, so the composition would report the
+    /// Composing them with `Layer::and_then` would not keep that. A layer composed over the
+    /// registry takes its inner layer for the registry itself, so the composition would report a
     /// rule's absent level hint, which raises the subscriber's maximum level to `trace`, and would
-    /// evaluate both filters on every event of a callsite the filter refuses.
+    /// evaluate every filter on every event of a callsite the filter refuses.
     fn into_subscriber(
         self,
     ) -> impl Subscriber + for<'span> LookupSpan<'span> + Send + Sync + 'static {
         tracing_subscriber::registry()
             .with(filter_fn(Self::admits))
-            .with(MqttPayloadRule)
+            .with(WithheldTextRule)
             .with(self.configured)
     }
 
@@ -132,64 +133,146 @@ impl LogFilter {
     }
 }
 
-/// The pinned MQTT driver's retained-publish refusal embeds the whole request in its message.
-/// Its target also owns ordinary connection warnings, so this rule visits only that message's
-/// fixed prefix and stops formatting before reaching the request.
-struct MqttPayloadRule;
+/// The events in which one pinned driver repeats what the log must never hold: a record's payload,
+/// or what a TLS file holds.
+///
+/// The module that logs them also logs what an operator needs, so no level and no target tells them
+/// apart. How the text of one field starts does.
+struct WithheldText {
+    field: &'static str,
+    /// How the field starts, up to the part the log must never hold.
+    starts: &'static [&'static str],
+}
 
-impl<S: Subscriber> Layer<S> for MqttPayloadRule {
-    fn event_enabled(&self, event: &Event<'_>, _: LayerContext<'_, S>) -> bool {
-        let metadata = event.metadata();
-        if metadata.target() != "rumqttc::eventloop" || *metadata.level() > Level::INFO {
-            return true;
+impl WithheldText {
+    /// The MQTT driver's refusal of a retained publish, whose message goes on with the whole
+    /// request.
+    const MQTT_RETAINED_PUBLISH: Self = Self {
+        field: "message",
+        starts: &[
+            "rejecting retained publish because the broker does not support retained messages:",
+        ],
+    };
+
+    /// The NATS driver's failed connection attempt. The driver reads the client's TLS files and the
+    /// host's trust store itself, and goes on with the PEM parser's error, which repeats what the
+    /// damaged file holds. The connector reports the file and its damage.
+    const NATS_TLS_FILES: Self = Self {
+        field: "error",
+        starts: &[
+            "TLS error: could not load private key: ",
+            "TLS error: could not load certificates: ",
+            "TLS error: could not load platform certs: ",
+        ],
+    };
+
+    /// The Postgres driver's failed attempt to keep its pool at the declared minimum. The driver
+    /// reads the client's TLS files for every connection, and goes on with the PEM parser's error
+    /// as well: as a configuration error for the private key and as a TLS error for the certificate.
+    /// The next checkout that needs a connection reports the file and its damage.
+    const POSTGRES_TLS_FILES: Self = Self {
+        field: "error",
+        starts: &[
+            "error with configuration: missing section end marker: ",
+            "error with configuration: illegal section start: ",
+            "error with configuration: base64 decode error: ",
+            "error occurred while attempting to establish a TLS connection: missing section end \
+             marker: ",
+            "error occurred while attempting to establish a TLS connection: illegal section \
+             start: ",
+            "error occurred while attempting to establish a TLS connection: base64 decode error: ",
+            "error occurred while attempting to establish a TLS connection: Invalid certificate ",
+        ],
+    };
+
+    /// What the log withholds of the events `target` names, which is the module that logs them.
+    fn of(target: &str) -> Option<&'static Self> {
+        match target {
+            "rumqttc::eventloop" => Some(&Self::MQTT_RETAINED_PUBLISH),
+            "async_nats::connector" => Some(&Self::NATS_TLS_FILES),
+            "sqlx_core::pool::inner" => Some(&Self::POSTGRES_TLS_FILES),
+            _ => None,
         }
-        let mut prefix = MqttWarningPrefix::Matching(
-            b"rejecting retained publish because the broker does not support retained messages:",
-        );
-        event.record(&mut prefix);
-        !prefix.matched()
+    }
+
+    /// Whether `event` is one of these events.
+    fn covers(&self, event: &Event<'_>) -> bool {
+        for start in self.starts {
+            let mut text = FieldStart {
+                field: self.field,
+                comparison: StartComparison::Matching(start.as_bytes()),
+            };
+            event.record(&mut text);
+            if text.comparison.matched() {
+                return true;
+            }
+        }
+        false
     }
 }
 
-/// A bounded comparison, with no allocation or retained event data. Matching either ends at the
-/// fixed prefix or at its first differing byte; no request value is rendered to decide it.
-enum MqttWarningPrefix {
-    Matching(&'static [u8]),
-    Matched,
-    Different,
+/// Keeps the events of [`WithheldText`] out of the log. It visits only the field that tells them
+/// apart, and stops formatting it before the part the log must never hold.
+struct WithheldTextRule;
+
+impl<S: Subscriber> Layer<S> for WithheldTextRule {
+    fn event_enabled(&self, event: &Event<'_>, _: LayerContext<'_, S>) -> bool {
+        match WithheldText::of(event.metadata().target()) {
+            Some(withheld) => !withheld.covers(event),
+            None => true,
+        }
+    }
 }
 
-impl MqttWarningPrefix {
-    fn matched(&self) -> bool {
-        matches!(self, Self::Matched)
-    }
+/// How the text of one field of an event compares with an expected start.
+struct FieldStart {
+    field: &'static str,
+    comparison: StartComparison,
+}
 
-    fn record_message(&mut self, field: &Field, arguments: std::fmt::Arguments<'_>) {
-        if field.name() == "message" {
-            std::fmt::write(self, arguments).discarded(
-                "the bounded prefix writer ends formatting as soon as its comparison is decided",
+impl FieldStart {
+    fn record_text(&mut self, field: &Field, text: std::fmt::Arguments<'_>) {
+        if field.name() == self.field {
+            std::fmt::write(&mut self.comparison, text).discarded(
+                "the bounded writer ends formatting as soon as its comparison is decided",
             );
         }
     }
 }
 
-impl Visit for MqttWarningPrefix {
+impl Visit for FieldStart {
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        self.record_message(field, format_args!("{value:?}"));
+        self.record_text(field, format_args!("{value:?}"));
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
-        self.record_message(field, format_args!("{value}"));
+        self.record_text(field, format_args!("{value}"));
     }
 }
 
-impl std::fmt::Write for MqttWarningPrefix {
+/// A bounded comparison, with no allocation or retained event data. Matching ends either at the
+/// last expected byte or at the first byte that differs, so nothing after the start is rendered to
+/// decide it.
+enum StartComparison {
+    /// What is still expected.
+    Matching(&'static [u8]),
+    Matched,
+    Different,
+}
+
+impl StartComparison {
+    fn matched(&self) -> bool {
+        matches!(self, Self::Matched)
+    }
+}
+
+impl std::fmt::Write for StartComparison {
     #[cfg_attr(
         nervix_lint,
         nervix::error_boundary(
             outcome,
-            reason = "fmt::Error stops the foreign formatter after the fixed prefix comparison is \
-                      decided"
+            reason = "fmt::Error stops the foreign formatter after the comparison with the fixed \
+                      start is decided"
         )
     )]
     fn write_str(&mut self, value: &str) -> std::fmt::Result {
