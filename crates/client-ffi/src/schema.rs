@@ -27,8 +27,10 @@ pub unsafe extern "C" fn nx_schema_field_count(
     part: i32,
     count: *mut usize,
 ) -> *mut Failure {
-    // SAFETY: the header requires a live schema and a writable `count`.
-    abi::outcome(unsafe { write_field_count(schema, part, count) })
+    abi::guarded(None, || {
+        // SAFETY: the header requires a live schema and a writable `count`.
+        abi::outcome(unsafe { write_field_count(schema, part, count) })
+    })
 }
 
 /// # Safety
@@ -62,11 +64,13 @@ pub unsafe extern "C" fn nx_schema_field(
     nullable: *mut bool,
     sensitive: *mut bool,
 ) -> *mut Failure {
-    // SAFETY: the header requires a live schema and writable out-parameters.
-    abi::outcome(unsafe {
-        write_field(
-            schema, part, index, name, name_len, field_type, nullable, sensitive,
-        )
+    abi::guarded(None, || {
+        // SAFETY: the header requires a live schema and writable out-parameters.
+        abi::outcome(unsafe {
+            write_field(
+                schema, part, index, name, name_len, field_type, nullable, sensitive,
+            )
+        })
     })
 }
 
@@ -110,8 +114,10 @@ pub unsafe extern "C" fn nx_schema_field_levels(
     index: usize,
     levels: *mut usize,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_field_levels(schema, part, index, levels) })
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_field_levels(schema, part, index, levels) })
+    })
 }
 
 /// # Safety
@@ -144,8 +150,10 @@ pub unsafe extern "C" fn nx_schema_field_level(
     field_type: *mut FieldType,
     length: *mut u32,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_field_level(schema, part, index, level, field_type, length) })
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_field_level(schema, part, index, level, field_type, length) })
+    })
 }
 
 /// # Safety
@@ -180,14 +188,16 @@ pub unsafe extern "C" fn nx_schema_parametrizer(
     name: *mut *const u8,
     name_len: *mut usize,
 ) -> bool {
-    // SAFETY: the header requires a live schema.
-    let schema = unsafe { abi::accessor(schema) };
-    let Some(parametrizer) = schema.parametrizer() else {
-        return false;
-    };
-    // SAFETY: the header requires writable out-parameters.
-    unsafe { abi::write_bytes(name, name_len, parametrizer.as_bytes()) };
-    true
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires a live schema.
+        let schema = unsafe { abi::accessor(schema) };
+        let Some(parametrizer) = schema.parametrizer() else {
+            return false;
+        };
+        // SAFETY: the header requires writable out-parameters.
+        unsafe { abi::write_bytes(name, name_len, parametrizer.as_bytes()) };
+        true
+    })
 }
 
 /// # Safety
@@ -195,6 +205,8 @@ pub unsafe extern "C" fn nx_schema_parametrizer(
 /// A non-null `schema` is a schema this library returned that has not been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_schema_free(schema: *mut Schema) {
-    // SAFETY: the header requires an unreleased schema or null.
-    unsafe { abi::release(schema) };
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires an unreleased schema or null.
+        unsafe { abi::release(schema) };
+    })
 }

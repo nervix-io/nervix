@@ -21,7 +21,7 @@
 mod properties;
 mod settings;
 
-use std::{cell::RefCell, fmt, panic::AssertUnwindSafe, time::Duration};
+use std::{cell::RefCell, fmt, time::Duration};
 
 use ahash::{HashMap, HashMapExt};
 use arch_into::ArchInto as _;
@@ -1223,33 +1223,15 @@ impl CompiledUdf {
             Ok(())
         })?;
         let started = Instant::now();
-        let call = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            self.entry.call(Val(UdfArgs(argument_arrays))).0.0.0
-        }));
+        // A panic in the call, in a native function the UDF reaches or in the Roto runtime, is a
+        // defect of the node and ends its process; a UDF's own failures arrive through the call
+        // state as side errors and a fatal bridge failure.
+        let output = self.entry.call(Val(UdfArgs(argument_arrays))).0.0.0;
         let state = CALL_STATE.with(|state| {
             state.borrow_mut().take().verified(
                 "the caller installs the call state before entering the guest and takes it here",
             )
         });
-        let output = {
-            let mapping_input = call;
-            match mapping_input {
-                Ok(mapped_value) => Ok(mapped_value),
-                Err(panic) => Err({
-                    let message = if let Some(message) = panic.downcast_ref::<&str>() {
-                        format!("Roto execution trapped: {message}")
-                    } else if let Some(message) = panic.downcast_ref::<String>() {
-                        format!("Roto execution trapped: {message}")
-                    } else {
-                        "Roto execution trapped".to_string()
-                    };
-                    Report::new(RuntimeError::InjectedFunctionFailed {
-                        function: self.program.name.to_string(),
-                        message,
-                    })
-                }),
-            }
-        }?;
         if started.elapsed() > self.watchdog {
             return Err(Report::new(RuntimeError::InjectedFunctionFailed {
                 function: self.program.name.to_string(),

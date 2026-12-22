@@ -307,11 +307,6 @@ impl CompiledSchema {
             Err(error) => {
                 let failure = match error.current_context() {
                     ExecutionError::PoolClosed { .. } => ClientBatchError::Busy,
-                    // Arrow decoding panics only on input it failed to reject, so the batch is
-                    // what is wrong, and retrying it would panic again.
-                    ExecutionError::JobPanicked { .. } => ClientBatchError::Malformed {
-                        reason: "the stream could not be decoded".to_string(),
-                    },
                 };
                 Err(error.change_context(failure))
             }

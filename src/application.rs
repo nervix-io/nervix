@@ -191,6 +191,11 @@ mod member_runs;
 mod membership_reconciliation;
 mod model_mutation;
 mod model_validation;
+#[cfg(all(
+    feature = "testing",
+    not(any(feature = "shuttle", feature = "turmoil"))
+))]
+mod native_panic_testing;
 mod node_detection;
 mod node_identity;
 mod node_initialization;
@@ -1030,6 +1035,21 @@ impl Application {
                     biased;
                     _ = test_shutdown.cancelled() => {},
                     _ = fatal_shutdown_testing::report_immediate_failure() => {},
+                }
+            }));
+        }
+        #[cfg(all(
+            feature = "testing",
+            not(any(feature = "shuttle", feature = "turmoil"))
+        ))]
+        {
+            let test_shutdown = shutdown.clone();
+            let executor = runtime.executor().clone();
+            background_tasks.push(nervix_primitives::task::spawn(async move {
+                nervix_primitives::select! {
+                    biased;
+                    _ = test_shutdown.cancelled() => {},
+                    () = native_panic_testing::panic_running_owners(executor) => {},
                 }
             }));
         }
@@ -2388,10 +2408,12 @@ impl Application {
 
         let leader_maintenance_service = service.clone();
         let leader_maintenance_shutdown = shutdown.clone();
+        let leader_maintenance_stop = shutdown_coordinator.clone();
         background_tasks.push(nervix_primitives::task::spawn(async move {
             maintenance::run_leader_maintenance(
                 leader_maintenance_service,
                 leader_maintenance_shutdown,
+                leader_maintenance_stop,
                 leadership_sync_retry,
             )
             .await;
@@ -2809,6 +2831,11 @@ impl Application {
         // this node after its restart, continues each command as it continues any in progress.
         service.inner.service_tasks.wait_stopped().await;
         shutdown_coordinator.begin_save(listeners.outcome);
+        #[cfg(all(
+            feature = "testing",
+            not(any(feature = "shuttle", feature = "turmoil"))
+        ))]
+        native_panic_testing::panic_in_phase_if_asked("save");
 
         // The save has no limit of its own: it waits only for work in motion, which ends on its
         // own. The shutdown timeout bounds only the moves that follow it.
@@ -2834,6 +2861,11 @@ impl Application {
             not(any(feature = "shuttle", feature = "turmoil"))
         ))]
         fatal_shutdown_testing::hold_phase("teardown").await;
+        #[cfg(all(
+            feature = "testing",
+            not(any(feature = "shuttle", feature = "turmoil"))
+        ))]
+        native_panic_testing::panic_in_phase_if_asked("teardown");
         // A teardown still running past the shutdown timeout names the step it stays on. The task
         // ends with the teardown.
         let teardown_report = nervix_primitives::task::spawn(

@@ -313,7 +313,7 @@ public final class Nervix {
         static CompletionKind of(int code) { return decode(values(), code); }
     }
     public enum FailureKind implements Coded {
-        INVALID_ARGUMENT(1), CONNECT(2), TRANSPORT(3), UNCERTAIN(4), REJECTED(5), DEADLINE(6), CANCELLED(7), OVERFLOW(8), PROTOCOL(9), TYPE(10), CLOSED(11), INTERRUPTED(12), REOPEN_REQUIRED(13);
+        INVALID_ARGUMENT(1), CONNECT(2), TRANSPORT(3), UNCERTAIN(4), REJECTED(5), DEADLINE(6), CANCELLED(7), OVERFLOW(8), PROTOCOL(9), TYPE(10), CLOSED(11), INTERRUPTED(12), REOPEN_REQUIRED(13), FATAL(14);
         private final int code;
         FailureKind(int code) { this.code = code; }
         public int code() { return code; }
@@ -410,6 +410,18 @@ public final class Nervix {
         private static final long serialVersionUID = 1L;
         ReopenRequiredException(String message, String reference, int refusal) {
             super(FailureKind.REOPEN_REQUIRED, message, reference, refusal);
+        }
+    }
+    /**
+     * A defect in the Nervix client, never an outcome of the call. It poisoned the session the
+     * call was made on, so every later call on that session, and on what was opened on it, throws
+     * it too; other sessions keep working. The client never ends the JVM, but the application
+     * should stop once it is thrown.
+     */
+    public static final class FatalException extends ClientException {
+        private static final long serialVersionUID = 1L;
+        FatalException(String message, String reference, int refusal) {
+            super(FailureKind.FATAL, message, reference, refusal);
         }
     }
 

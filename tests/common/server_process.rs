@@ -176,6 +176,9 @@ pub(crate) enum ServerProcessOption {
     ShutdownTimeout(Duration),
     /// Arm both service-ending controls at separate paths in each child process's private directory.
     FatalShutdownTriggers,
+    /// Arm the native panic controls: each child process watches its private directory for the
+    /// owner a scenario asks to panic.
+    NativePanicTriggers,
     /// The first bootstrap's `--transaction-idle-timeout` seed.
     TransactionIdleTimeout(Duration),
     /// The first bootstrap's `--transaction-tombstone-retention` seed.
@@ -315,6 +318,9 @@ impl ServerProcessOption {
                         "NERVIX_TEST_FATAL_IMMEDIATE_TRIGGER",
                         root.join("fail-test-generator"),
                     );
+            }
+            Self::NativePanicTriggers => {
+                command.env("NERVIX_TEST_PANIC_TRIGGERS", root);
             }
             Self::TransactionIdleTimeout(timeout) => {
                 command
@@ -1313,6 +1319,28 @@ impl ServerProcess {
             }
         };
         std::fs::write(self.root.path().join(file), b"")
+    }
+
+    /// Asks the process to make one of its owners panic: `detached task`, `executor job`,
+    /// `blocking job` or `main thread`.
+    pub(crate) fn trigger_native_panic(&self, owner: &str) -> io::Result<()> {
+        let file = match owner {
+            "detached task" => "detached-task",
+            "executor job" => "executor-job",
+            "blocking job" => "blocking-job",
+            "main thread" => "main-thread",
+            _ => {
+                return Err(io::Error::other(format!(
+                    "unknown native panic test owner {owner:?}"
+                )));
+            }
+        };
+        std::fs::write(self.root.path().join(file), b"")
+    }
+
+    /// The process's exit status if it has exited, without waiting for it.
+    pub(crate) fn exit_status_now(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.observe_exit()
     }
 
     pub(crate) async fn wait_for_exit(&mut self) -> io::Result<ExitStatus> {

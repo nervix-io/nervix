@@ -1529,10 +1529,11 @@ async fn idle_wait_joins_a_blocking_job_abandoned_by_its_async_caller() -> TestR
     nervix_primitives::time::timeout(Duration::from_secs(10), pause.entered()).await?;
 
     append.abort();
-    let Err(cancelled) = append.await else {
-        panic!("the abandoned append future must be cancelled");
-    };
-    assert!(cancelled.is_cancelled());
+    assert_eq!(
+        append.await.err(),
+        Some(nervix_primitives::task::Cancelled),
+        "the abandoned append future must be cancelled"
+    );
 
     let store = harness.store.clone();
     let idle = nervix_primitives::task::spawn(async move { store.wait_for_idle().await });

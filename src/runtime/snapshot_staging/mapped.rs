@@ -370,11 +370,10 @@ mod tests {
             .assured("the admitted inspector starts within the test bound")
             .assured("the inspector starts");
         inspection.abort();
-        assert!(
-            inspection
-                .await
-                .expect_err("the awaiting task was cancelled")
-                .is_cancelled()
+        assert_eq!(
+            inspection.await.err(),
+            Some(nervix_primitives::task::Cancelled),
+            "the awaiting task was cancelled"
         );
         nervix_primitives::time::timeout(Duration::from_secs(30), done)
             .await

@@ -641,7 +641,9 @@ pub(super) enum RelayTaskKind {
 
 #[derive(Debug, Error)]
 pub(super) enum RelayTaskStopError {
-    #[error("{task} task failed")]
+    /// The task was cancelled before it ended. Its panic is never a stop's outcome: it ends the
+    /// process.
+    #[error("{task} task was cancelled before it ended")]
     Join { task: RelayTaskKind },
     #[error(
         "{task} task was still finishing the work it holds when the limit of its stop passed, and \

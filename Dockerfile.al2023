@@ -89,34 +89,34 @@ ENV AARCH64_SYSROOT=/usr/aarch64-amazon-linux/sys-root
 # by its full path. The full GnuPG replaces the image's minimal one, which has no agent to import
 # keys with. Go, beside CMake and Perl, builds AWS-LC's FIPS module from aws-lc-fips-sys's source.
 RUN dnf --releasever=latest install -y --setopt=install_weak_deps=False --allowerasing \
-    autoconf \
-    automake \
-    ca-certificates \
-    cmake \
-    cpio \
-    dnf-plugins-core \
-    findutils \
-    fio \
-    gcc14 \
-    gcc14-c++ \
-    git \
-    glibc-devel \
-    glibc-static \
-    gnupg2 \
-    golang \
-    gzip \
-    libaio-devel \
-    libtool \
-    make \
-    openssl-devel \
-    perl \
-    pkgconf-pkg-config \
-    protobuf-compiler \
-    python3.13 \
-    tar \
-    util-linux \
-    which \
-    zstd \
+        autoconf \
+        automake \
+        ca-certificates \
+        cmake \
+        cpio \
+        dnf-plugins-core \
+        findutils \
+        fio \
+        gcc14 \
+        gcc14-c++ \
+        git \
+        glibc-devel \
+        glibc-static \
+        gnupg2 \
+        golang \
+        gzip \
+        libaio-devel \
+        libtool \
+        make \
+        openssl-devel \
+        perl \
+        pkgconf-pkg-config \
+        protobuf-compiler \
+        python3.13 \
+        tar \
+        util-linux \
+        which \
+        zstd \
     && dnf clean all \
     && ln -s /usr/bin/gcc14-gcc /usr/local/bin/cc \
     && ln -s /usr/bin/gcc14-gcc /usr/local/bin/gcc \
@@ -132,8 +132,8 @@ COPY --chmod=0755 scripts/build_parallelism.py /usr/local/bin/build-parallelism
 # The runner diagnostics' sysbench, which Amazon Linux 2023 does not package: its release, checked
 # against its pinned checksum, built with the GCC above.
 RUN curl -L --proto '=https' --tlsv1.2 -sSf --retry 5 \
-    "https://github.com/akopytov/sysbench/archive/refs/tags/${SYSBENCH_VERSION}.tar.gz" \
-    -o /tmp/sysbench.tar.gz \
+        "https://github.com/akopytov/sysbench/archive/refs/tags/${SYSBENCH_VERSION}.tar.gz" \
+        -o /tmp/sysbench.tar.gz \
     && echo "${SYSBENCH_SHA256}  /tmp/sysbench.tar.gz" | sha256sum --check - \
     && mkdir -p /tmp/sysbench \
     && tar -xzf /tmp/sysbench.tar.gz -C /tmp/sysbench --strip-components=1 \
@@ -174,8 +174,8 @@ RUN mkdir -p "${AARCH64_SYSROOT}/usr/lib" "${AARCH64_SYSROOT}/usr/lib64" /tmp/aa
     && dnf clean all
 
 RUN curl -L --proto '=https' --tlsv1.2 -sSf \
-    "https://github.com/google/flatbuffers/archive/refs/tags/v${FLATBUFFERS_VERSION}.tar.gz" \
-    -o /tmp/flatbuffers.tar.gz \
+        "https://github.com/google/flatbuffers/archive/refs/tags/v${FLATBUFFERS_VERSION}.tar.gz" \
+        -o /tmp/flatbuffers.tar.gz \
     && echo "${FLATBUFFERS_SHA256}  /tmp/flatbuffers.tar.gz" | sha256sum --check - \
     && mkdir -p /tmp/flatbuffers-src /tmp/flatbuffers-build \
     && tar -xzf /tmp/flatbuffers.tar.gz -C /tmp/flatbuffers-src --strip-components=1 \
@@ -211,42 +211,42 @@ RUN case "${BUILDARCH}" in \
         arm64) llvm_platform=ARM64; llvm_sha256="${LLVM_SHA256_ARM64}" ;; \
         *) echo "no pinned LLVM archive for build architecture ${BUILDARCH}" >&2; exit 1 ;; \
     esac \
-    && if [ "${LLVM_RELEASE%%.*}" != "${LLVM_VERSION}" ]; then \
-        echo "LLVM ${LLVM_RELEASE} is not a release of LLVM ${LLVM_VERSION}" >&2; exit 1; \
-    fi \
-    && llvm_archive="LLVM-${LLVM_RELEASE}-Linux-${llvm_platform}" \
-    && llvm_url="https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_RELEASE}/${llvm_archive}.tar.zst" \
-    && curl -L --proto '=https' --tlsv1.2 -sSf --retry 5 "${llvm_url}" -o /tmp/llvm.tar.zst \
-    && curl -L --proto '=https' --tlsv1.2 -sSf --retry 5 "${llvm_url}.sig" -o /tmp/llvm.tar.zst.sig \
-    && echo "${llvm_sha256}  /tmp/llvm.tar.zst" | sha256sum --check - \
-    && export GNUPGHOME="$(mktemp -d)" \
-    && gpg --batch --quiet --import /tmp/llvm-release-keys.asc \
-    && gpg --batch --status-fd 1 --verify /tmp/llvm.tar.zst.sig /tmp/llvm.tar.zst \
+        && if [ "${LLVM_RELEASE%%.*}" != "${LLVM_VERSION}" ]; then \
+            echo "LLVM ${LLVM_RELEASE} is not a release of LLVM ${LLVM_VERSION}" >&2; exit 1; \
+        fi \
+        && llvm_archive="LLVM-${LLVM_RELEASE}-Linux-${llvm_platform}" \
+        && llvm_url="https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_RELEASE}/${llvm_archive}.tar.zst" \
+        && curl -L --proto '=https' --tlsv1.2 -sSf --retry 5 "${llvm_url}" -o /tmp/llvm.tar.zst \
+        && curl -L --proto '=https' --tlsv1.2 -sSf --retry 5 "${llvm_url}.sig" -o /tmp/llvm.tar.zst.sig \
+        && echo "${llvm_sha256}  /tmp/llvm.tar.zst" | sha256sum --check - \
+        && export GNUPGHOME="$(mktemp -d)" \
+        && gpg --batch --quiet --import /tmp/llvm-release-keys.asc \
+        && gpg --batch --status-fd 1 --verify /tmp/llvm.tar.zst.sig /tmp/llvm.tar.zst \
         | grep -q "^\[GNUPG:\] VALIDSIG ${LLVM_SIGNING_KEY} " \
-    && llvm_prefix="/usr/lib/llvm-${LLVM_VERSION}" \
-    && mkdir -p "${llvm_prefix}" \
-    && zstd -d --long=30 -c /tmp/llvm.tar.zst \
-    | tar -x -C "${llvm_prefix}" --strip-components=1 --wildcards \
-        "${llvm_archive}/bin/clang" \
-        "${llvm_archive}/bin/clang++" \
-        "${llvm_archive}/bin/clang-${LLVM_VERSION}" \
-        "${llvm_archive}/bin/ld.lld" \
-        "${llvm_archive}/bin/lld" \
-        "${llvm_archive}/bin/llvm-ar" \
-        "${llvm_archive}/bin/llvm-nm" \
-        "${llvm_archive}/bin/llvm-ranlib" \
-        "${llvm_archive}/bin/llvm-readelf" \
-        "${llvm_archive}/bin/llvm-readobj" \
-        "${llvm_archive}/lib/clang/${LLVM_VERSION}/include" \
-        "${llvm_archive}/lib/libclang.so*" \
-    && ln -s "${llvm_prefix}/bin/clang-${LLVM_VERSION}" "/usr/local/bin/clang-${LLVM_VERSION}" \
-    && ln -s "${llvm_prefix}/bin/clang++" "/usr/local/bin/clang++-${LLVM_VERSION}" \
-    && ln -s "${llvm_prefix}/bin/llvm-ar" "/usr/local/bin/llvm-ar-${LLVM_VERSION}" \
-    && ln -s "${llvm_prefix}/bin/llvm-nm" "/usr/local/bin/llvm-nm-${LLVM_VERSION}" \
-    && ln -s "${llvm_prefix}/bin/llvm-readelf" "/usr/local/bin/llvm-readelf-${LLVM_VERSION}" \
-    && ln -s "${llvm_prefix}/bin/ld.lld" /usr/local/bin/aarch64-unknown-linux-gnu-ld \
-    && clang-${LLVM_VERSION} --version | grep -q "^clang version ${LLVM_RELEASE} " \
-    && rm -rf "${GNUPGHOME}" /tmp/llvm.tar.zst /tmp/llvm.tar.zst.sig /tmp/llvm-release-keys.asc
+        && llvm_prefix="/usr/lib/llvm-${LLVM_VERSION}" \
+        && mkdir -p "${llvm_prefix}" \
+        && zstd -d --long=30 -c /tmp/llvm.tar.zst \
+        | tar -x -C "${llvm_prefix}" --strip-components=1 --wildcards \
+            "${llvm_archive}/bin/clang" \
+            "${llvm_archive}/bin/clang++" \
+            "${llvm_archive}/bin/clang-${LLVM_VERSION}" \
+            "${llvm_archive}/bin/ld.lld" \
+            "${llvm_archive}/bin/lld" \
+            "${llvm_archive}/bin/llvm-ar" \
+            "${llvm_archive}/bin/llvm-nm" \
+            "${llvm_archive}/bin/llvm-ranlib" \
+            "${llvm_archive}/bin/llvm-readelf" \
+            "${llvm_archive}/bin/llvm-readobj" \
+            "${llvm_archive}/lib/clang/${LLVM_VERSION}/include" \
+            "${llvm_archive}/lib/libclang.so*" \
+        && ln -s "${llvm_prefix}/bin/clang-${LLVM_VERSION}" "/usr/local/bin/clang-${LLVM_VERSION}" \
+        && ln -s "${llvm_prefix}/bin/clang++" "/usr/local/bin/clang++-${LLVM_VERSION}" \
+        && ln -s "${llvm_prefix}/bin/llvm-ar" "/usr/local/bin/llvm-ar-${LLVM_VERSION}" \
+        && ln -s "${llvm_prefix}/bin/llvm-nm" "/usr/local/bin/llvm-nm-${LLVM_VERSION}" \
+        && ln -s "${llvm_prefix}/bin/llvm-readelf" "/usr/local/bin/llvm-readelf-${LLVM_VERSION}" \
+        && ln -s "${llvm_prefix}/bin/ld.lld" /usr/local/bin/aarch64-unknown-linux-gnu-ld \
+        && clang-${LLVM_VERSION} --version | grep -q "^clang version ${LLVM_RELEASE} " \
+        && rm -rf "${GNUPGHOME}" /tmp/llvm.tar.zst /tmp/llvm.tar.zst.sig /tmp/llvm-release-keys.asc
 
 # kache and trunk come from the release archive of their pinned version, checked against its pinned
 # checksum. Each builds its release with fat LTO in one codegen unit, which takes minutes to
@@ -258,30 +258,30 @@ RUN case "${BUILDARCH}" in \
         arm64) tool_arch=aarch64; kache_sha256="${KACHE_SHA256_ARM64}"; trunk_sha256="${TRUNK_SHA256_ARM64}" ;; \
         *) echo "no pinned kache or trunk archive for build architecture ${BUILDARCH}" >&2; exit 1 ;; \
     esac \
-    && curl -L --proto '=https' --tlsv1.2 -sSf --retry 5 \
-        "https://github.com/kunobi-ninja/kache/releases/download/v${KACHE_VERSION}/kache-${tool_arch}-unknown-linux-musl.tar.gz" \
-        -o /tmp/kache.tar.gz \
-    && echo "${kache_sha256}  /tmp/kache.tar.gz" | sha256sum --check - \
-    && curl -L --proto '=https' --tlsv1.2 -sSf --retry 5 \
-        "https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}/trunk-${tool_arch}-unknown-linux-musl.tar.gz" \
-        -o /tmp/trunk.tar.gz \
-    && echo "${trunk_sha256}  /tmp/trunk.tar.gz" | sha256sum --check - \
-    && mkdir -p /tmp/release-tools \
-    && tar -xzf /tmp/kache.tar.gz -C /tmp/release-tools kache kache-engine \
-    && tar -xzf /tmp/trunk.tar.gz -C /tmp/release-tools trunk \
-    && install -m 0755 /tmp/release-tools/kache /tmp/release-tools/kache-engine /tmp/release-tools/trunk /usr/local/bin/ \
-    && test "$(kache --version)" = "kache ${KACHE_VERSION}" \
-    && test "$(kache-engine --version)" = "kache ${KACHE_VERSION}" \
-    && test "$(trunk --version)" = "trunk ${TRUNK_VERSION}" \
-    && rm -rf /tmp/kache.tar.gz /tmp/trunk.tar.gz /tmp/release-tools
+        && curl -L --proto '=https' --tlsv1.2 -sSf --retry 5 \
+            "https://github.com/kunobi-ninja/kache/releases/download/v${KACHE_VERSION}/kache-${tool_arch}-unknown-linux-musl.tar.gz" \
+            -o /tmp/kache.tar.gz \
+        && echo "${kache_sha256}  /tmp/kache.tar.gz" | sha256sum --check - \
+        && curl -L --proto '=https' --tlsv1.2 -sSf --retry 5 \
+            "https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}/trunk-${tool_arch}-unknown-linux-musl.tar.gz" \
+            -o /tmp/trunk.tar.gz \
+        && echo "${trunk_sha256}  /tmp/trunk.tar.gz" | sha256sum --check - \
+        && mkdir -p /tmp/release-tools \
+        && tar -xzf /tmp/kache.tar.gz -C /tmp/release-tools kache kache-engine \
+        && tar -xzf /tmp/trunk.tar.gz -C /tmp/release-tools trunk \
+        && install -m 0755 /tmp/release-tools/kache /tmp/release-tools/kache-engine /tmp/release-tools/trunk /usr/local/bin/ \
+        && test "$(kache --version)" = "kache ${KACHE_VERSION}" \
+        && test "$(kache-engine --version)" = "kache ${KACHE_VERSION}" \
+        && test "$(trunk --version)" = "trunk ${TRUNK_VERSION}" \
+        && rm -rf /tmp/kache.tar.gz /tmp/trunk.tar.gz /tmp/release-tools
 
 # cargo-auditable and cargo-sonic compile in seconds, at their pinned version against the lockfile
 # each crate published, so a later compatible release of one of their dependencies can neither
 # change nor break them. The build below mounts its own registry cache, so the sources fetched here
 # are not kept in the layer.
 RUN build-parallelism cargo release-tools -- install --locked \
-    "cargo-auditable@${CARGO_AUDITABLE_VERSION}" \
-    "cargo-sonic@${CARGO_SONIC_VERSION}" \
+        "cargo-auditable@${CARGO_AUDITABLE_VERSION}" \
+        "cargo-sonic@${CARGO_SONIC_VERSION}" \
     && rm -rf "${CARGO_HOME}/registry" "${CARGO_HOME}/git"
 
 WORKDIR /app
@@ -335,127 +335,127 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/app/target,sharing=locked \
     --mount=type=cache,target=/root/.cache/kache,sharing=locked \
     if [ -z "${KACHE_S3_BUCKET}${KACHE_S3_REGION}${KACHE_S3_ENDPOINT}${KACHE_S3_ACCESS_KEY}${KACHE_S3_SECRET_KEY}" ]; then \
-      unset KACHE_S3_BUCKET KACHE_S3_REGION KACHE_S3_ENDPOINT KACHE_S3_ACCESS_KEY KACHE_S3_SECRET_KEY; \
+        unset KACHE_S3_BUCKET KACHE_S3_REGION KACHE_S3_ENDPOINT KACHE_S3_ACCESS_KEY KACHE_S3_SECRET_KEY; \
     fi \
-    && export KACHE_CONFIG=/tmp/kache.toml \
-    && python3 scripts/kache_remote.py configure "${KACHE_CONFIG}" \
-    && export KACHE_DAEMON_IDLE_TIMEOUT=0 \
-    && export KACHE_MANIFEST_KEY="docker-${TARGETARCH}${NERVIX_DIAGNOSTIC_SELECTION:+-${NERVIX_DIAGNOSTIC_SELECTION}}${NERVIX_LOCAL_BUILD:+-local-${NERVIX_LOCAL_BUILD}}${NERVIX_CRYPTO_MODULE:+-${NERVIX_CRYPTO_MODULE}}" \
-    && export KACHE_NAMESPACE="${KACHE_MANIFEST_KEY}" \
-    && kache daemon start \
-    && trap 'build_status=$?; python3 scripts/publish_kache_report.py /tmp/kache-report || true; kache stats || true; kache daemon stop >/dev/null 2>&1 || true; exit "${build_status}"' EXIT \
-    && case "${TARGETARCH}" in \
-    amd64) export RUST_TARGET=x86_64-unknown-linux-gnu ;; \
-    arm64) export RUST_TARGET=aarch64-unknown-linux-gnu ;; \
-    *) echo "unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
-    esac \
-    && case "${TARGETARCH}" in \
-    amd64) \
-      export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang-${LLVM_VERSION}; \
-      export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-Dwarnings -C link-arg=--target=x86_64-unknown-linux-gnu -C link-arg=-fuse-ld=lld"; \
-      export CC_x86_64_unknown_linux_gnu=clang-${LLVM_VERSION}; \
-      export CXX_x86_64_unknown_linux_gnu=clang++-${LLVM_VERSION}; \
-      export AR_x86_64_unknown_linux_gnu=llvm-ar-${LLVM_VERSION}; \
-      export CFLAGS_x86_64_unknown_linux_gnu="--target=x86_64-unknown-linux-gnu"; \
-      export CARGO_SONIC_LOADER_RUSTFLAGS="-C link-arg=--target=x86_64-unknown-linux-gnu -C link-arg=-fuse-ld=lld";; \
-    arm64) \
-      export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=clang-${LLVM_VERSION}; \
-      export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-Dwarnings -C link-arg=--target=aarch64-unknown-linux-gnu -C link-arg=--sysroot=${AARCH64_SYSROOT} -C link-arg=--gcc-toolchain=${AARCH64_SYSROOT}/usr -C link-arg=--gcc-triple=aarch64-amazon-linux -C link-arg=-fuse-ld=lld"; \
-      export CC_aarch64_unknown_linux_gnu=clang-${LLVM_VERSION}; \
-      export CXX_aarch64_unknown_linux_gnu=clang++-${LLVM_VERSION}; \
-      export AR_aarch64_unknown_linux_gnu=llvm-ar-${LLVM_VERSION}; \
-      export CFLAGS_aarch64_unknown_linux_gnu="--target=aarch64-unknown-linux-gnu --sysroot=${AARCH64_SYSROOT} --gcc-toolchain=${AARCH64_SYSROOT}/usr --gcc-triple=aarch64-amazon-linux"; \
-      export CXXFLAGS_aarch64_unknown_linux_gnu="--target=aarch64-unknown-linux-gnu --sysroot=${AARCH64_SYSROOT} --gcc-toolchain=${AARCH64_SYSROOT}/usr --gcc-triple=aarch64-amazon-linux"; \
-      export BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_gnu="--target=aarch64-unknown-linux-gnu --sysroot=${AARCH64_SYSROOT} --gcc-toolchain=${AARCH64_SYSROOT}/usr --gcc-triple=aarch64-amazon-linux"; \
-      export CARGO_SONIC_LOADER_RUSTFLAGS="-C link-arg=--target=aarch64-unknown-linux-gnu -C link-arg=--sysroot=${AARCH64_SYSROOT} -C link-arg=--gcc-toolchain=${AARCH64_SYSROOT}/usr -C link-arg=--gcc-triple=aarch64-amazon-linux -C link-arg=-fuse-ld=lld";; \
-    esac \
-    && export LIBCLANG_PATH="$(dirname "$(find /usr -type f \
-      \( -name 'libclang.so' -o -name 'libclang.so.*' -o -name 'libclang-*.so' -o -name 'libclang-*.so.*' \) \
-      | head -n1)")" \
-    && if [ -z "${LIBCLANG_PATH}" ] || [ "${LIBCLANG_PATH}" = "." ]; then \
-      echo "failed to locate libclang shared library under /usr" >&2; \
-      find /usr -type f | grep -E 'clang|llvm' || true; \
-      exit 1; \
-    fi \
-    && echo "building on ${BUILDPLATFORM} for ${TARGETPLATFORM} (${RUST_TARGET})" \
-    && echo "using LIBCLANG_PATH=${LIBCLANG_PATH}" \
-    && echo "using cargo-sonic target CPUs: ${SONIC_TARGET_CPUS}" \
-    && find /app/Cargo.toml /app/Cargo.lock /app/benches /app/src /app/crates /app/examples /app/tests \
-      -type f -exec touch -c {} + \
-    && python3 -m scripts.runner_diagnostics --label "${KACHE_MANIFEST_KEY}" --output /tmp/runner-diagnostics --storage-path /app/target \
-    && rustup target add "${RUST_TARGET}" wasm32-unknown-unknown \
-    && wasm_bindgen_bin="$(build-parallelism run --target-dir /app/target --recipe-jobs '' -- python3 scripts/wasm_bindgen.py install)" \
-    && cd crates/web-console \
-    && PATH="${wasm_bindgen_bin}:${PATH}" RUSTFLAGS="-D warnings" build-parallelism run --target-dir /app/target --recipe-jobs '' -- trunk build --release --offline \
-    && cd /app \
-    && case "${NERVIX_LOCAL_BUILD}" in \
-    "") \
-      case "${NERVIX_DIAGNOSTIC_SELECTION}" in \
-      "") \
-        case "${NERVIX_CRYPTO_MODULE}" in \
-        "") release_features=; release_artifacts=/artifacts/release ;; \
-        fips) \
-          release_features=fips; release_artifacts=/artifacts/fips \
-          && export AWS_LC_FIPS_SYS_USE_SYSTEM=0 ;; \
-        *) echo "unknown NERVIX_CRYPTO_MODULE=${NERVIX_CRYPTO_MODULE}" >&2; exit 1 ;; \
+        && export KACHE_CONFIG=/tmp/kache.toml \
+        && python3 scripts/kache_remote.py configure "${KACHE_CONFIG}" \
+        && export KACHE_DAEMON_IDLE_TIMEOUT=0 \
+        && export KACHE_MANIFEST_KEY="docker-${TARGETARCH}${NERVIX_DIAGNOSTIC_SELECTION:+-${NERVIX_DIAGNOSTIC_SELECTION}}${NERVIX_LOCAL_BUILD:+-local-${NERVIX_LOCAL_BUILD}}${NERVIX_CRYPTO_MODULE:+-${NERVIX_CRYPTO_MODULE}}" \
+        && export KACHE_NAMESPACE="${KACHE_MANIFEST_KEY}" \
+        && kache daemon start \
+        && trap 'build_status=$?; python3 scripts/publish_kache_report.py /tmp/kache-report || true; kache stats || true; kache daemon stop >/dev/null 2>&1 || true; exit "${build_status}"' EXIT \
+        && case "${TARGETARCH}" in \
+            amd64) export RUST_TARGET=x86_64-unknown-linux-gnu ;; \
+            arm64) export RUST_TARGET=aarch64-unknown-linux-gnu ;; \
+            *) echo "unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
         esac \
-        && sonic_payloads="$(( $(printf '%s\n' "${SONIC_TARGET_CPUS}" | tr ',' '\n' | grep -c .) + 1 ))" \
-        && build-parallelism run --target-dir /app/target --recipe-jobs '' -- \
-          cargo-sonic sonic --target-cpus="${SONIC_TARGET_CPUS}" --parallelism="${sonic_payloads}" --loader bundle --auditable build --release --target "${RUST_TARGET}" --package nervix-server --bin nervix-server ${release_features:+--features ${release_features}} \
-        && build-parallelism cargo nervix-cli -- auditable build --release --target "${RUST_TARGET}" --package nervix-cli ${release_features:+--features ${release_features}} \
-        && build-parallelism cargo nervix-plexus-format -- auditable build --release --target "${RUST_TARGET}" --package nervix-plexus-format \
-        && mkdir -p "${release_artifacts}" \
-        && cp "/app/target/sonic/${RUST_TARGET}/release/nervix-server" "${release_artifacts}/nervix-server" \
-        && cp -R "/app/target/sonic/${RUST_TARGET}/release/nervix-server.bundle" "${release_artifacts}/nervix-server.bundle" \
-        && cp "/app/target/${RUST_TARGET}/release/nervix-cli" "${release_artifacts}/nervix-cli" \
-        && cp "/app/target/${RUST_TARGET}/release/nervix-plexus-format" "${release_artifacts}/nervix-plexus-format" \
-        && if [ "${NERVIX_CRYPTO_MODULE}" = fips ]; then \
-          python3 -m scripts.fips_module inspect --build fips --require-module \
-            --nm "llvm-nm-${LLVM_VERSION}" --readelf "llvm-readelf-${LLVM_VERSION}" \
-            "${release_artifacts}/nervix-server.bundle" "${release_artifacts}/nervix-cli" \
-          && python3 -m scripts.fips_module inspect --build fips \
-            --nm "llvm-nm-${LLVM_VERSION}" --readelf "llvm-readelf-${LLVM_VERSION}" \
-            "${release_artifacts}/nervix-server" "${release_artifacts}/nervix-plexus-format" \
-          && python3 -m scripts.fips_module build-record --target-dir /app/target \
-            --output "${release_artifacts}/fips-build.toml"; \
-        fi;; \
-      deloxide | deloxide-order | deloxide-stress) \
-        build-parallelism cargo nervix-server -- auditable build --release --target "${RUST_TARGET}" --package nervix-server --bin nervix-server --features "${NERVIX_DIAGNOSTIC_SELECTION}" \
-        && build-parallelism cargo nervix-cli -- auditable build --release --target "${RUST_TARGET}" --package nervix-cli \
-        && build-parallelism cargo nervix-plexus-format -- auditable build --release --target "${RUST_TARGET}" --package nervix-plexus-format \
-        && build-parallelism cargo nervix-deadlock-report -- auditable build --release --target "${RUST_TARGET}" --package nervix-deadlock --features report-tool --bin nervix-deadlock-report \
-        && mkdir -p /artifacts/diagnostic \
-        && cp "/app/target/${RUST_TARGET}/release/nervix-server" /artifacts/diagnostic/nervix-server \
-        && cp "/app/target/${RUST_TARGET}/release/nervix-cli" /artifacts/diagnostic/nervix-cli \
-        && cp "/app/target/${RUST_TARGET}/release/nervix-plexus-format" /artifacts/diagnostic/nervix-plexus-format \
-        && cp "/app/target/${RUST_TARGET}/release/nervix-deadlock-report" /artifacts/diagnostic/nervix-deadlock-report;; \
-      *) echo "unknown NERVIX_DIAGNOSTIC_SELECTION=${NERVIX_DIAGNOSTIC_SELECTION}" >&2; exit 1 ;; \
-      esac;; \
-    debug | release) \
-      unset CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_CODEGEN_UNITS \
-      && profile_flag= \
-      && if [ "${NERVIX_LOCAL_BUILD}" = release ]; then profile_flag=--release; fi \
-      && CARGO_TARGET_DIR=/app/target/local build-parallelism cargo local-server-and-cli -- build ${profile_flag} --target "${RUST_TARGET}" \
-        --package nervix-server --bin nervix-server --package nervix-cli --bin nervix-cli \
-      && mkdir -p /artifacts/local \
-      && cp "/app/target/local/${RUST_TARGET}/${NERVIX_LOCAL_BUILD}/nervix-server" /artifacts/local/nervix-server \
-      && cp "/app/target/local/${RUST_TARGET}/${NERVIX_LOCAL_BUILD}/nervix-cli" /artifacts/local/nervix-cli;; \
-    deloxide | deloxide-order | deloxide-stress) \
-      unset CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_CODEGEN_UNITS \
-      && CARGO_TARGET_DIR=/app/target/local/deloxide build-parallelism cargo local-diagnostic-server -- build --release --target "${RUST_TARGET}" \
-        --package nervix-server --bin nervix-server --features "${NERVIX_LOCAL_BUILD}" \
-      && CARGO_TARGET_DIR=/app/target/local build-parallelism cargo local-cli -- build --release --target "${RUST_TARGET}" \
-        --package nervix-cli --bin nervix-cli \
-      && CARGO_TARGET_DIR=/app/target/local build-parallelism cargo local-deadlock-report -- build --release --target "${RUST_TARGET}" \
-        --package nervix-deadlock --features report-tool --bin nervix-deadlock-report \
-      && mkdir -p /artifacts/local \
-      && cp "/app/target/local/deloxide/${RUST_TARGET}/release/nervix-server" /artifacts/local/nervix-server \
-      && cp "/app/target/local/${RUST_TARGET}/release/nervix-cli" /artifacts/local/nervix-cli \
-      && cp "/app/target/local/${RUST_TARGET}/release/nervix-deadlock-report" /artifacts/local/nervix-deadlock-report;; \
-    chaos-client) ;; \
-    *) echo "unknown NERVIX_LOCAL_BUILD=${NERVIX_LOCAL_BUILD}" >&2; exit 1 ;; \
-    esac \
-    && python3 scripts/kache_remote.py publish --job-status success /tmp/kache-report
+        && case "${TARGETARCH}" in \
+            amd64) \
+                export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang-${LLVM_VERSION}; \
+                export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-Dwarnings -C link-arg=--target=x86_64-unknown-linux-gnu -C link-arg=-fuse-ld=lld"; \
+                export CC_x86_64_unknown_linux_gnu=clang-${LLVM_VERSION}; \
+                export CXX_x86_64_unknown_linux_gnu=clang++-${LLVM_VERSION}; \
+                export AR_x86_64_unknown_linux_gnu=llvm-ar-${LLVM_VERSION}; \
+                export CFLAGS_x86_64_unknown_linux_gnu="--target=x86_64-unknown-linux-gnu"; \
+                export CARGO_SONIC_LOADER_RUSTFLAGS="-C link-arg=--target=x86_64-unknown-linux-gnu -C link-arg=-fuse-ld=lld" ;; \
+            arm64) \
+                export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=clang-${LLVM_VERSION}; \
+                export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-Dwarnings -C link-arg=--target=aarch64-unknown-linux-gnu -C link-arg=--sysroot=${AARCH64_SYSROOT} -C link-arg=--gcc-toolchain=${AARCH64_SYSROOT}/usr -C link-arg=--gcc-triple=aarch64-amazon-linux -C link-arg=-fuse-ld=lld"; \
+                export CC_aarch64_unknown_linux_gnu=clang-${LLVM_VERSION}; \
+                export CXX_aarch64_unknown_linux_gnu=clang++-${LLVM_VERSION}; \
+                export AR_aarch64_unknown_linux_gnu=llvm-ar-${LLVM_VERSION}; \
+                export CFLAGS_aarch64_unknown_linux_gnu="--target=aarch64-unknown-linux-gnu --sysroot=${AARCH64_SYSROOT} --gcc-toolchain=${AARCH64_SYSROOT}/usr --gcc-triple=aarch64-amazon-linux"; \
+                export CXXFLAGS_aarch64_unknown_linux_gnu="--target=aarch64-unknown-linux-gnu --sysroot=${AARCH64_SYSROOT} --gcc-toolchain=${AARCH64_SYSROOT}/usr --gcc-triple=aarch64-amazon-linux"; \
+                export BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_gnu="--target=aarch64-unknown-linux-gnu --sysroot=${AARCH64_SYSROOT} --gcc-toolchain=${AARCH64_SYSROOT}/usr --gcc-triple=aarch64-amazon-linux"; \
+                export CARGO_SONIC_LOADER_RUSTFLAGS="-C link-arg=--target=aarch64-unknown-linux-gnu -C link-arg=--sysroot=${AARCH64_SYSROOT} -C link-arg=--gcc-toolchain=${AARCH64_SYSROOT}/usr -C link-arg=--gcc-triple=aarch64-amazon-linux -C link-arg=-fuse-ld=lld" ;; \
+        esac \
+        && export LIBCLANG_PATH="$(dirname "$(find /usr -type f \
+            \( -name 'libclang.so' -o -name 'libclang.so.*' -o -name 'libclang-*.so' -o -name 'libclang-*.so.*' \) \
+            | head -n1)")" \
+        && if [ -z "${LIBCLANG_PATH}" ] || [ "${LIBCLANG_PATH}" = "." ]; then \
+            echo "failed to locate libclang shared library under /usr" >&2; \
+            find /usr -type f | grep -E 'clang|llvm' || true; \
+            exit 1; \
+        fi \
+        && echo "building on ${BUILDPLATFORM} for ${TARGETPLATFORM} (${RUST_TARGET})" \
+        && echo "using LIBCLANG_PATH=${LIBCLANG_PATH}" \
+        && echo "using cargo-sonic target CPUs: ${SONIC_TARGET_CPUS}" \
+        && find /app/Cargo.toml /app/Cargo.lock /app/benches /app/src /app/crates /app/examples /app/tests \
+            -type f -exec touch -c {} + \
+        && python3 -m scripts.runner_diagnostics --label "${KACHE_MANIFEST_KEY}" --output /tmp/runner-diagnostics --storage-path /app/target \
+        && rustup target add "${RUST_TARGET}" wasm32-unknown-unknown \
+        && wasm_bindgen_bin="$(build-parallelism run --target-dir /app/target --recipe-jobs '' -- python3 scripts/wasm_bindgen.py install)" \
+        && cd crates/web-console \
+        && PATH="${wasm_bindgen_bin}:${PATH}" RUSTFLAGS="-D warnings" build-parallelism run --target-dir /app/target --recipe-jobs '' -- trunk build --release --offline \
+        && cd /app \
+        && case "${NERVIX_LOCAL_BUILD}" in \
+            "") \
+                case "${NERVIX_DIAGNOSTIC_SELECTION}" in \
+                    "") \
+                        case "${NERVIX_CRYPTO_MODULE}" in \
+                            "") release_features=; release_artifacts=/artifacts/release ;; \
+                            fips) \
+                                release_features=fips; release_artifacts=/artifacts/fips \
+                                    && export AWS_LC_FIPS_SYS_USE_SYSTEM=0 ;; \
+                            *) echo "unknown NERVIX_CRYPTO_MODULE=${NERVIX_CRYPTO_MODULE}" >&2; exit 1 ;; \
+                        esac \
+                            && sonic_payloads="$(($(printf '%s\n' "${SONIC_TARGET_CPUS}" | tr ',' '\n' | grep -c .) + 1))" \
+                            && build-parallelism run --target-dir /app/target --recipe-jobs '' -- \
+                                cargo-sonic sonic --target-cpus="${SONIC_TARGET_CPUS}" --parallelism="${sonic_payloads}" --loader bundle --auditable build --release --target "${RUST_TARGET}" --package nervix-server --bin nervix-server ${release_features:+--features ${release_features}} \
+                            && build-parallelism cargo nervix-cli -- auditable build --release --target "${RUST_TARGET}" --package nervix-cli ${release_features:+--features ${release_features}} \
+                            && build-parallelism cargo nervix-plexus-format -- auditable build --release --target "${RUST_TARGET}" --package nervix-plexus-format \
+                            && mkdir -p "${release_artifacts}" \
+                            && cp "/app/target/sonic/${RUST_TARGET}/release/nervix-server" "${release_artifacts}/nervix-server" \
+                            && cp -R "/app/target/sonic/${RUST_TARGET}/release/nervix-server.bundle" "${release_artifacts}/nervix-server.bundle" \
+                            && cp "/app/target/${RUST_TARGET}/release/nervix-cli" "${release_artifacts}/nervix-cli" \
+                            && cp "/app/target/${RUST_TARGET}/release/nervix-plexus-format" "${release_artifacts}/nervix-plexus-format" \
+                            && if [ "${NERVIX_CRYPTO_MODULE}" = fips ]; then \
+                                python3 -m scripts.fips_module inspect --build fips --require-module \
+                                        --nm "llvm-nm-${LLVM_VERSION}" --readelf "llvm-readelf-${LLVM_VERSION}" \
+                                        "${release_artifacts}/nervix-server.bundle" "${release_artifacts}/nervix-cli" \
+                                    && python3 -m scripts.fips_module inspect --build fips \
+                                        --nm "llvm-nm-${LLVM_VERSION}" --readelf "llvm-readelf-${LLVM_VERSION}" \
+                                        "${release_artifacts}/nervix-server" "${release_artifacts}/nervix-plexus-format" \
+                                    && python3 -m scripts.fips_module build-record --target-dir /app/target \
+                                        --output "${release_artifacts}/fips-build.toml"; \
+                            fi ;; \
+                    deloxide | deloxide-order | deloxide-stress) \
+                        build-parallelism cargo nervix-server -- auditable build --release --target "${RUST_TARGET}" --package nervix-server --bin nervix-server --features "${NERVIX_DIAGNOSTIC_SELECTION}" \
+                            && build-parallelism cargo nervix-cli -- auditable build --release --target "${RUST_TARGET}" --package nervix-cli \
+                            && build-parallelism cargo nervix-plexus-format -- auditable build --release --target "${RUST_TARGET}" --package nervix-plexus-format \
+                            && build-parallelism cargo nervix-deadlock-report -- auditable build --release --target "${RUST_TARGET}" --package nervix-deadlock --features report-tool --bin nervix-deadlock-report \
+                            && mkdir -p /artifacts/diagnostic \
+                            && cp "/app/target/${RUST_TARGET}/release/nervix-server" /artifacts/diagnostic/nervix-server \
+                            && cp "/app/target/${RUST_TARGET}/release/nervix-cli" /artifacts/diagnostic/nervix-cli \
+                            && cp "/app/target/${RUST_TARGET}/release/nervix-plexus-format" /artifacts/diagnostic/nervix-plexus-format \
+                            && cp "/app/target/${RUST_TARGET}/release/nervix-deadlock-report" /artifacts/diagnostic/nervix-deadlock-report ;; \
+                    *) echo "unknown NERVIX_DIAGNOSTIC_SELECTION=${NERVIX_DIAGNOSTIC_SELECTION}" >&2; exit 1 ;; \
+                esac ;; \
+            debug | release) \
+                unset CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_CODEGEN_UNITS \
+                    && profile_flag= \
+                    && if [ "${NERVIX_LOCAL_BUILD}" = release ]; then profile_flag=--release; fi \
+                    && CARGO_TARGET_DIR=/app/target/local build-parallelism cargo local-server-and-cli -- build ${profile_flag} --target "${RUST_TARGET}" \
+                        --package nervix-server --bin nervix-server --package nervix-cli --bin nervix-cli \
+                    && mkdir -p /artifacts/local \
+                    && cp "/app/target/local/${RUST_TARGET}/${NERVIX_LOCAL_BUILD}/nervix-server" /artifacts/local/nervix-server \
+                    && cp "/app/target/local/${RUST_TARGET}/${NERVIX_LOCAL_BUILD}/nervix-cli" /artifacts/local/nervix-cli ;; \
+            deloxide | deloxide-order | deloxide-stress) \
+                unset CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_CODEGEN_UNITS \
+                    && CARGO_TARGET_DIR=/app/target/local/deloxide build-parallelism cargo local-diagnostic-server -- build --release --target "${RUST_TARGET}" \
+                        --package nervix-server --bin nervix-server --features "${NERVIX_LOCAL_BUILD}" \
+                    && CARGO_TARGET_DIR=/app/target/local build-parallelism cargo local-cli -- build --release --target "${RUST_TARGET}" \
+                        --package nervix-cli --bin nervix-cli \
+                    && CARGO_TARGET_DIR=/app/target/local build-parallelism cargo local-deadlock-report -- build --release --target "${RUST_TARGET}" \
+                        --package nervix-deadlock --features report-tool --bin nervix-deadlock-report \
+                    && mkdir -p /artifacts/local \
+                    && cp "/app/target/local/deloxide/${RUST_TARGET}/release/nervix-server" /artifacts/local/nervix-server \
+                    && cp "/app/target/local/${RUST_TARGET}/release/nervix-cli" /artifacts/local/nervix-cli \
+                    && cp "/app/target/local/${RUST_TARGET}/release/nervix-deadlock-report" /artifacts/local/nervix-deadlock-report ;; \
+            chaos-client) ;; \
+            *) echo "unknown NERVIX_LOCAL_BUILD=${NERVIX_LOCAL_BUILD}" >&2; exit 1 ;; \
+        esac \
+        && python3 scripts/kache_remote.py publish --job-status success /tmp/kache-report
 
 FROM builder AS chaos-client-build
 
@@ -473,9 +473,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/root/.cache/kache,sharing=locked \
     test "${TARGETARCH}" = amd64 \
     && case "${NERVIX_LOCAL_BUILD}" in \
-    "") wheel_profile=--release; export KACHE_MANIFEST_KEY=docker-amd64 ;; \
-    chaos-client) wheel_profile=; export CARGO_TARGET_DIR=/app/target/local KACHE_MANIFEST_KEY=docker-amd64-local-chaos-client ;; \
-    *) echo "no chaos client wheel for NERVIX_LOCAL_BUILD=${NERVIX_LOCAL_BUILD}" >&2; exit 1 ;; \
+        "") wheel_profile=--release; export KACHE_MANIFEST_KEY=docker-amd64 ;; \
+        chaos-client) wheel_profile=; export CARGO_TARGET_DIR=/app/target/local KACHE_MANIFEST_KEY=docker-amd64-local-chaos-client ;; \
+        *) echo "no chaos client wheel for NERVIX_LOCAL_BUILD=${NERVIX_LOCAL_BUILD}" >&2; exit 1 ;; \
     esac \
     && export KACHE_CONFIG=/tmp/kache.toml KACHE_NAMESPACE="${KACHE_MANIFEST_KEY}" \
     && kache daemon start \
@@ -523,9 +523,9 @@ WORKDIR /tmp
 
 # The minimal image has curl; the download script also unpacks with tar and gzip.
 RUN microdnf --releasever=latest install -y --setopt=install_weak_deps=0 \
-    ca-certificates \
-    gzip \
-    tar \
+        ca-certificates \
+        gzip \
+        tar \
     && microdnf clean all
 
 COPY scripts/download_onnxruntime.sh /usr/local/bin/download-onnxruntime
@@ -538,14 +538,14 @@ RUN --mount=type=bind,source=scripts/vendor/onnxruntime,target=/usr/local/bin/ve
         arm64) ort_platform=linux-aarch64 ;; \
         *) echo "unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
     esac \
-    && dylib_path="$(bash /usr/local/bin/download-onnxruntime \
-        --flavor cpu \
-        --platform "${ort_platform}")" \
-    && mkdir -p /onnxruntime \
-    && library_dir="$(dirname "${dylib_path}")" \
-    && cp -a "${library_dir}/libonnxruntime.so"* /onnxruntime/ \
-    && cp -a "${library_dir}/libonnxruntime_providers_shared.so" /onnxruntime/ \
-    && rm -rf /tmp/.nervix-deps
+        && dylib_path="$(bash /usr/local/bin/download-onnxruntime \
+            --flavor cpu \
+            --platform "${ort_platform}")" \
+        && mkdir -p /onnxruntime \
+        && library_dir="$(dirname "${dylib_path}")" \
+        && cp -a "${library_dir}/libonnxruntime.so"* /onnxruntime/ \
+        && cp -a "${library_dir}/libonnxruntime_providers_shared.so" /onnxruntime/ \
+        && rm -rf /tmp/.nervix-deps
 
 FROM onnxruntime-base AS onnxruntime-cuda
 
@@ -553,15 +553,15 @@ RUN case "${TARGETARCH}" in \
         amd64) ;; \
         *) echo "CUDA images require TARGETARCH=amd64" >&2; exit 1 ;; \
     esac \
-    && dylib_path="$(bash /usr/local/bin/download-onnxruntime \
-        --flavor gpu_cuda13 \
-        --platform linux-x64)" \
-    && mkdir -p /onnxruntime \
-    && library_dir="$(dirname "${dylib_path}")" \
-    && cp -a "${library_dir}/libonnxruntime.so"* /onnxruntime/ \
-    && cp -a "${library_dir}/libonnxruntime_providers_shared.so" /onnxruntime/ \
-    && cp -a "${library_dir}/libonnxruntime_providers_cuda.so" /onnxruntime/ \
-    && rm -rf /tmp/.nervix-deps
+        && dylib_path="$(bash /usr/local/bin/download-onnxruntime \
+            --flavor gpu_cuda13 \
+            --platform linux-x64)" \
+        && mkdir -p /onnxruntime \
+        && library_dir="$(dirname "${dylib_path}")" \
+        && cp -a "${library_dir}/libonnxruntime.so"* /onnxruntime/ \
+        && cp -a "${library_dir}/libonnxruntime_providers_shared.so" /onnxruntime/ \
+        && cp -a "${library_dir}/libonnxruntime_providers_cuda.so" /onnxruntime/ \
+        && rm -rf /tmp/.nervix-deps
 
 FROM ${AL2023_MINIMAL_IMAGE} AS al2023-base
 
@@ -577,36 +577,36 @@ RUN case "${TARGETARCH}" in \
         amd64) ;; \
         *) echo "CUDA images require TARGETARCH=amd64" >&2; exit 1 ;; \
     esac \
-    && . /etc/os-release \
-    && if [ "${ID}/${VERSION_ID}" != "amzn/2023" ]; then \
-        echo "CUDA images require Amazon Linux 2023" >&2; exit 1; \
-    fi \
-    && curl -L --proto '=https' --tlsv1.2 -sSf \
-        https://developer.download.nvidia.com/compute/cuda/repos/amzn2023/x86_64/D42D0685.pub \
-        -o /etc/pki/rpm-gpg/RPM-GPG-KEY-NVIDIA-CUDA \
-    && echo "27e46a2d43e125859fb8a62c3b75bf798aeb95fa6f7d9bf790c1167ed9a0b39c  /etc/pki/rpm-gpg/RPM-GPG-KEY-NVIDIA-CUDA" | sha256sum --check - \
-    && rpmkeys --import /etc/pki/rpm-gpg/RPM-GPG-KEY-NVIDIA-CUDA \
-    && printf '%s\n' \
-        '[cuda-amzn2023-x86_64]' \
-        'name=cuda-amzn2023-x86_64' \
-        'baseurl=https://developer.download.nvidia.com/compute/cuda/repos/amzn2023/x86_64' \
-        'enabled=1' \
-        'gpgcheck=1' \
-        'gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-NVIDIA-CUDA' \
-        >/etc/yum.repos.d/cuda-amzn2023.repo \
-    && microdnf --releasever=latest install -y --setopt=install_weak_deps=0 \
-        cuda-cudart-13-2-13.2.86-1 \
-        cuda-nvrtc-13-2-13.2.86-1 \
-        cuda-toolkit-13-2-config-common-13.2.86-1 \
-        cuda-toolkit-13-config-common-13.2.86-1 \
-        cuda-toolkit-config-common-13.2.86-1 \
-        libcublas-13-2-13.4.1.3-1 \
-        libcudnn9-cuda-13-9.25.1.1-1 \
-        libcurand-13-2-10.4.2.66-1 \
-        libnvjitlink-13-2-13.2.86-1 \
-    && sed -i 's/^enabled=1$/enabled=0/' /etc/yum.repos.d/cuda-amzn2023.repo \
-    && microdnf clean all \
-    && ldconfig
+        && . /etc/os-release \
+        && if [ "${ID}/${VERSION_ID}" != "amzn/2023" ]; then \
+            echo "CUDA images require Amazon Linux 2023" >&2; exit 1; \
+        fi \
+        && curl -L --proto '=https' --tlsv1.2 -sSf \
+            https://developer.download.nvidia.com/compute/cuda/repos/amzn2023/x86_64/D42D0685.pub \
+            -o /etc/pki/rpm-gpg/RPM-GPG-KEY-NVIDIA-CUDA \
+        && echo "27e46a2d43e125859fb8a62c3b75bf798aeb95fa6f7d9bf790c1167ed9a0b39c  /etc/pki/rpm-gpg/RPM-GPG-KEY-NVIDIA-CUDA" | sha256sum --check - \
+        && rpmkeys --import /etc/pki/rpm-gpg/RPM-GPG-KEY-NVIDIA-CUDA \
+        && printf '%s\n' \
+            '[cuda-amzn2023-x86_64]' \
+            'name=cuda-amzn2023-x86_64' \
+            'baseurl=https://developer.download.nvidia.com/compute/cuda/repos/amzn2023/x86_64' \
+            'enabled=1' \
+            'gpgcheck=1' \
+            'gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-NVIDIA-CUDA' \
+            > /etc/yum.repos.d/cuda-amzn2023.repo \
+        && microdnf --releasever=latest install -y --setopt=install_weak_deps=0 \
+            cuda-cudart-13-2-13.2.86-1 \
+            cuda-nvrtc-13-2-13.2.86-1 \
+            cuda-toolkit-13-2-config-common-13.2.86-1 \
+            cuda-toolkit-13-config-common-13.2.86-1 \
+            cuda-toolkit-config-common-13.2.86-1 \
+            libcublas-13-2-13.4.1.3-1 \
+            libcudnn9-cuda-13-9.25.1.1-1 \
+            libcurand-13-2-10.4.2.66-1 \
+            libnvjitlink-13-2-13.2.86-1 \
+        && sed -i 's/^enabled=1$/enabled=0/' /etc/yum.repos.d/cuda-amzn2023.repo \
+        && microdnf clean all \
+        && ldconfig
 
 ENV CUDA_VERSION=13.2.2
 ENV PATH=/usr/local/nvidia/bin:/usr/local/cuda/bin:$PATH
@@ -626,7 +626,7 @@ RUN microdnf --releasever=latest upgrade -y \
         shadow-utils \
         zlib \
     && microdnf clean all \
-    && echo /usr/local/lib >/etc/ld.so.conf.d/usr-local-lib.conf
+    && echo /usr/local/lib > /etc/ld.so.conf.d/usr-local-lib.conf
 RUN groupadd --system --gid 10001 nervix \
     && useradd --system --uid 10001 --gid nervix --home-dir /var/lib/nervix --shell /usr/sbin/nologin nervix \
     && mkdir -p /var/lib/nervix \
@@ -647,7 +647,7 @@ RUN microdnf --releasever=latest upgrade -y \
         shadow-utils \
         zlib \
     && microdnf clean all \
-    && echo /usr/local/lib >/etc/ld.so.conf.d/usr-local-lib.conf
+    && echo /usr/local/lib > /etc/ld.so.conf.d/usr-local-lib.conf
 RUN groupadd --system --gid 10001 nervix \
     && useradd --system --uid 10001 --gid nervix --home-dir /var/lib/nervix --shell /usr/sbin/nologin nervix \
     && mkdir -p /var/lib/nervix \

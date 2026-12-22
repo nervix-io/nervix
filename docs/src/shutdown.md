@@ -192,6 +192,30 @@ Peers recover work using the usual liveness, placement and durable state rules. 
 local output records the cause. A forced ending leaves the last trustworthy durable state for
 recovery and may interrupt work in flight.
 
+### Panics And Broken Invariants
+
+A panic in a node's own code ends its process at once, wherever the panic starts: on the main
+thread, in a task, in a job on a semaphore or the blocking threads, or during an ordinary stop.
+Nothing is saved, moved or torn down after it, because the code that panicked may have left shared
+or saved state half changed. The process writes one record to standard error and exits with status
+`1`:
+
+```text
+fatal failure requires immediate process exit: cause=native panic thread=<name> location=<file>:<line>:<column> message=<"fixed text" | withheld> status=1
+```
+
+A panic in an ordinary stop therefore ends it with status `1`, not `0`. A blocked log consumer
+cannot hold the process open: a watchdog exits 25 milliseconds after the panic whether or not the
+record was written. [Panics End The Process](./errors-and-diagnostics.md#panics-end-the-process)
+describes the record and where else a panic may be observed.
+
+The leader's resumed work takes the same immediate exit when it finds a broken invariant expressed
+as a typed impossibility, such as a resumed commit whose recorded progress contradicts its stored
+plan. Before it exits, the node logs the work, such as the command or transaction it resumed, and
+its record names the kind of work: `cause=broken invariant in <work>`. The next leader resumes the
+same work. If the defect is deterministic, that leader ends the same way, and the control plane
+stays down until a release that fixes the defect is running.
+
 ## Exit Status
 
 | Ending | Status |
@@ -200,6 +224,7 @@ recovery and may interrupt work in flight.
 | Graceful shutdown finished, but units that could have moved did not move within the shutdown timeout, or their move failed: a cluster disruption | `1` |
 | A public listener, cluster shutdown, or storage release reported an error | `1` |
 | A controlled fatal shutdown completed, reached its deadline or required immediate exit | `1` |
+| A native panic, or a broken invariant in the leader's resumed work | `1` |
 | The native cryptographic generator aborted inside the provider | Terminated by signal, no exit status |
 | Termination signal handlers could not be registered at startup | `1` |
 | The [startup preflight](./node-settings.md#the-startup-preflight) refused the node before it bound a listener or opened a store | `1` |

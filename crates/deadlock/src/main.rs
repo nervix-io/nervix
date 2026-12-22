@@ -119,6 +119,11 @@ impl Action {
 }
 
 fn main() {
+    // A panic anywhere in the report tool ends it with one record before anything unwinds.
+    if let Err(error) = nervix_primitives::panic_endpoint::install() {
+        eprintln!("cannot install the process's panic endpoint: {error}");
+        std::process::exit(nervix_deadlock::DIAGNOSTIC_FAILURE_EXIT_STATUS);
+    }
     let status = match Arguments::parse().command.execute() {
         Ok(status) => status,
         Err(error) => {

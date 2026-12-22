@@ -11,7 +11,7 @@ use crate::abi;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nx_fields_new() -> *mut Fields {
-    abi::into_handle(Fields::default())
+    abi::guarded_value(None, || abi::into_handle(Fields::default()))
 }
 
 /// # Safety
@@ -28,11 +28,13 @@ pub unsafe extern "C" fn nx_fields_add(
     nullable: bool,
     sensitive: bool,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe {
-        write_added(
-            fields, name, name_len, field_type, length, nullable, sensitive,
-        )
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe {
+            write_added(
+                fields, name, name_len, field_type, length, nullable, sensitive,
+            )
+        })
     })
 }
 
@@ -73,8 +75,10 @@ pub unsafe extern "C" fn nx_fields_element(
     field_type: i32,
     length: u32,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_element(fields, field_type, length) })
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_element(fields, field_type, length) })
+    })
 }
 
 /// # Safety
@@ -91,6 +95,8 @@ unsafe fn write_element(fields: *mut Fields, field_type: i32, length: u32) -> Re
 /// A non-null `fields` is a field list this library returned that has not been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_fields_free(fields: *mut Fields) {
-    // SAFETY: the header requires an unreleased field list or null.
-    unsafe { abi::release(fields) };
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires an unreleased field list or null.
+        unsafe { abi::release(fields) };
+    })
 }

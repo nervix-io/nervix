@@ -883,7 +883,6 @@ async fn execute_program_for_work(
         Err(error) => {
             let failure = match error.current_context() {
                 ExecutionError::PoolClosed { .. } => RuntimeError::ExecutionNotAdmitted,
-                ExecutionError::JobPanicked { .. } => RuntimeError::ExecutionPanicked,
             };
             Err(error.change_context(failure))
         }

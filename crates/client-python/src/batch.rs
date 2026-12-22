@@ -163,20 +163,20 @@ fn list<'py>(
 #[pymethods]
 impl Batch {
     #[getter]
-    fn row_count(&self) -> usize {
-        self.batch.row_count()
+    fn row_count(&self) -> PyResult<usize> {
+        crate::errors::guarded_value(None, || self.batch.row_count())
     }
 
     #[getter]
-    fn schema(&self) -> Schema {
-        Schema::new(self.batch.schema().clone())
+    fn schema(&self) -> PyResult<Schema> {
+        crate::errors::guarded_value(None, || Schema::new(self.batch.schema().clone()))
     }
 
     /// The batch's canonical Arrow IPC stream, borrowed without a copy. The view keeps the batch
     /// alive. A batch a builder finished writes its stream the first time it is read.
     #[getter]
     fn ipc<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyMemoryView>> {
-        PyMemoryView::from(slf.as_any())
+        crate::errors::guarded(None, || PyMemoryView::from(slf.as_any()))
     }
 
     unsafe fn __getbuffer__(
@@ -184,68 +184,78 @@ impl Batch {
         view: *mut ffi::Py_buffer,
         flags: c_int,
     ) -> PyResult<()> {
-        let py = slf.py();
-        let stream = match slf.get().batch.ipc() {
-            Ok(stream) => stream,
-            Err(failure) => return Err(errors::raise(py, failure)),
-        };
-        // SAFETY: Python passes a view to fill; the stream is kept by the batch `slf` holds, which
-        // the view keeps alive until it is released.
-        unsafe { values::export_bytes(slf.as_any(), stream, view, flags) }
+        crate::errors::guarded(None, || {
+            let py = slf.py();
+            let stream = match slf.get().batch.ipc() {
+                Ok(stream) => stream,
+                Err(failure) => return Err(errors::raise(py, failure)),
+            };
+            // SAFETY: Python passes a view to fill; the stream is kept by the batch `slf` holds, which
+            // the view keeps alive until it is released.
+            unsafe { values::export_bytes(slf.as_any(), stream, view, flags) }
+        })
     }
 
     /// The rows of column `index` as Python values: an `int`, `float`, `bool`, `str` or `bytes`
     /// for a scalar, the nanoseconds since the Unix epoch for a `DATETIME`, the signed nanoseconds
     /// of a `DURATION`, a `list` for a list, and `None` for a null.
     fn column<'py>(&self, py: Python<'py>, index: usize) -> PyResult<Bound<'py, PyList>> {
-        let field = match self.batch.schema().field(host::Part::Rows, index) {
-            Ok(field) => field,
-            Err(failure) => return Err(errors::raise(py, failure)),
-        };
-        let array = self.batch.record_batch().column(index);
-        let mut values = Vec::with_capacity(array.len());
-        for row in 0..array.len() {
-            values.push(arrow_value(py, array.as_ref(), row, &field.ty)?);
-        }
-        PyList::new(py, values)
+        crate::errors::guarded(None, || {
+            let field = match self.batch.schema().field(host::Part::Rows, index) {
+                Ok(field) => field,
+                Err(failure) => return Err(errors::raise(py, failure)),
+            };
+            let array = self.batch.record_batch().column(index);
+            let mut values = Vec::with_capacity(array.len());
+            for row in 0..array.len() {
+                values.push(arrow_value(py, array.as_ref(), row, &field.ty)?);
+            }
+            PyList::new(py, values)
+        })
     }
 
     /// How many cells `level` of `column` holds.
     fn cells(&self, py: Python<'_>, column: usize, level: usize) -> PyResult<usize> {
-        self.batch
-            .cells(column, level)
-            .map_err(|failure| errors::raise(py, failure))
+        crate::errors::guarded(None, || {
+            self.batch
+                .cells(column, level)
+                .map_err(|failure| errors::raise(py, failure))
+        })
     }
 
     /// The state of every row of `column`.
     fn states(&self, py: Python<'_>, column: usize) -> PyResult<Vec<CellState>> {
-        let rows = self.batch.row_count();
-        let mut states = vec![0_u8; rows];
-        if let Err(failure) = self.batch.states(column, &mut states) {
-            return Err(errors::raise(py, failure));
-        }
-        let mut read = Vec::with_capacity(rows);
-        for state in states {
-            match host::CellState::from_host(state) {
-                Ok(state) => read.push(CellState::from(state)),
-                Err(failure) => return Err(errors::raise(py, failure)),
+        crate::errors::guarded(None, || {
+            let rows = self.batch.row_count();
+            let mut states = vec![0_u8; rows];
+            if let Err(failure) = self.batch.states(column, &mut states) {
+                return Err(errors::raise(py, failure));
             }
-        }
-        Ok(read)
+            let mut read = Vec::with_capacity(rows);
+            for state in states {
+                match host::CellState::from_host(state) {
+                    Ok(state) => read.push(CellState::from(state)),
+                    Err(failure) => return Err(errors::raise(py, failure)),
+                }
+            }
+            Ok(read)
+        })
     }
 
     /// The offsets, starting at zero, of the lists `level` of `column` holds into the level below
     /// it: one per list and a final end.
     fn offsets(&self, py: Python<'_>, column: usize, level: usize) -> PyResult<Vec<u64>> {
-        let cells = self.cells(py, column, level)?;
-        let Some(ends) = cells.checked_add(1) else {
-            return Err(errors::invalid_argument(py, "level", "overflows"));
-        };
-        let mut offsets = vec![0_u64; ends];
-        match self.batch.offsets(column, level, &mut offsets) {
-            Ok(()) => Ok(offsets),
-            Err(failure) => Err(errors::raise(py, failure)),
-        }
+        crate::errors::guarded(None, || {
+            let cells = self.cells(py, column, level)?;
+            let Some(ends) = cells.checked_add(1) else {
+                return Err(errors::invalid_argument(py, "level", "overflows"));
+            };
+            let mut offsets = vec![0_u64; ends];
+            match self.batch.offsets(column, level, &mut offsets) {
+                Ok(()) => Ok(offsets),
+                Err(failure) => Err(errors::raise(py, failure)),
+            }
+        })
     }
 
     /// The fixed-width values of `level` of `column`, in native byte order.
@@ -255,14 +265,16 @@ impl Batch {
         column: usize,
         level: usize,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let len = match self.batch.fixed_len(column, level) {
-            Ok(len) => len,
-            Err(failure) => return Err(errors::raise(py, failure)),
-        };
-        PyBytes::new_with(py, len, |buffer| {
-            self.batch
-                .fixed(column, level, buffer)
-                .map_err(|failure| errors::raise(py, failure))
+        crate::errors::guarded(None, || {
+            let len = match self.batch.fixed_len(column, level) {
+                Ok(len) => len,
+                Err(failure) => return Err(errors::raise(py, failure)),
+            };
+            PyBytes::new_with(py, len, |buffer| {
+                self.batch
+                    .fixed(column, level, buffer)
+                    .map_err(|failure| errors::raise(py, failure))
+            })
         })
     }
 
@@ -274,26 +286,28 @@ impl Batch {
         column: usize,
         level: usize,
     ) -> PyResult<(Vec<u64>, Bound<'py, PyBytes>)> {
-        let len = match self.batch.varlen_len(column, level) {
-            Ok(len) => len,
-            Err(failure) => return Err(errors::raise(py, failure)),
-        };
-        let cells = self.cells(py, column, level)?;
-        let Some(ends) = cells.checked_add(1) else {
-            return Err(errors::invalid_argument(py, "level", "overflows"));
-        };
-        let mut offsets = vec![0_u64; ends];
-        let data = PyBytes::new_with(py, len, |buffer| {
-            self.batch
-                .varlen(column, level, &mut offsets, buffer)
-                .map_err(|failure| errors::raise(py, failure))
-        })?;
-        Ok((offsets, data))
+        crate::errors::guarded(None, || {
+            let len = match self.batch.varlen_len(column, level) {
+                Ok(len) => len,
+                Err(failure) => return Err(errors::raise(py, failure)),
+            };
+            let cells = self.cells(py, column, level)?;
+            let Some(ends) = cells.checked_add(1) else {
+                return Err(errors::invalid_argument(py, "level", "overflows"));
+            };
+            let mut offsets = vec![0_u64; ends];
+            let data = PyBytes::new_with(py, len, |buffer| {
+                self.batch
+                    .varlen(column, level, &mut offsets, buffer)
+                    .map_err(|failure| errors::raise(py, failure))
+            })?;
+            Ok((offsets, data))
+        })
     }
 
     /// The batch's schema, exported through the Arrow PyCapsule interface.
     fn __arrow_c_schema__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyCapsule>> {
-        arrow::schema_capsule(py, &self.batch)
+        crate::errors::guarded(None, || arrow::schema_capsule(py, &self.batch))
     }
 
     /// The batch as one Arrow struct array of its rows, exported through the Arrow PyCapsule
@@ -304,8 +318,10 @@ impl Batch {
         py: Python<'py>,
         requested_schema: Option<Bound<'py, PyAny>>,
     ) -> PyResult<(Bound<'py, PyCapsule>, Bound<'py, PyCapsule>)> {
-        drop(requested_schema);
-        arrow::array_capsules(py, &self.batch)
+        crate::errors::guarded(None, || {
+            drop(requested_schema);
+            arrow::array_capsules(py, &self.batch)
+        })
     }
 
     /// The batch as a stream of one Arrow record batch, exported through the Arrow PyCapsule
@@ -316,8 +332,10 @@ impl Batch {
         py: Python<'py>,
         requested_schema: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyCapsule>> {
-        drop(requested_schema);
-        arrow::stream_capsule(py, &self.batch)
+        crate::errors::guarded(None, || {
+            drop(requested_schema);
+            arrow::stream_capsule(py, &self.batch)
+        })
     }
 
     /// A batch of `schema`'s rows from Arrow data that exports itself through the Arrow PyCapsule
@@ -329,8 +347,10 @@ impl Batch {
         schema: PyRef<'_, Schema>,
         data: &Bound<'_, PyAny>,
     ) -> PyResult<Self> {
-        let batch = arrow::import(py, data, schema.host().clone())?;
-        Ok(Self::new(Arc::new(batch)))
+        crate::errors::guarded(None, || {
+            let batch = arrow::import(py, data, schema.host().clone())?;
+            Ok(Self::new(Arc::new(batch)))
+        })
     }
 }
 
@@ -345,18 +365,20 @@ pub(crate) struct BatchBuilder {
 impl BatchBuilder {
     /// Starts a batch of `rows` rows of `schema`'s fields.
     #[new]
-    fn new(schema: PyRef<'_, Schema>, rows: usize) -> Self {
-        Self {
+    fn new(schema: PyRef<'_, Schema>, rows: usize) -> PyResult<Self> {
+        crate::errors::guarded_value(None, || Self {
             builder: host::BatchBuilder::new(schema.host().clone(), rows),
-        }
+        })
     }
 
     /// Sets whether each row of `column` holds a value: `True` for a value, `False` for a null,
     /// which only an optional field takes. Unset, every row holds one.
     fn states(&mut self, py: Python<'_>, column: usize, present: Vec<bool>) -> PyResult<()> {
-        self.builder
-            .presence(column, &present)
-            .map_err(|failure| errors::raise(py, failure))
+        crate::errors::guarded(None, || {
+            self.builder
+                .presence(column, &present)
+                .map_err(|failure| errors::raise(py, failure))
+        })
     }
 
     /// Sets the offsets of the variable-length lists `level` of `column` holds into the level
@@ -368,9 +390,11 @@ impl BatchBuilder {
         level: usize,
         offsets: Vec<u64>,
     ) -> PyResult<()> {
-        self.builder
-            .offsets(column, level, &offsets)
-            .map_err(|failure| errors::raise(py, failure))
+        crate::errors::guarded(None, || {
+            self.builder
+                .offsets(column, level, &offsets)
+                .map_err(|failure| errors::raise(py, failure))
+        })
     }
 
     /// Sets the fixed-width values of the innermost `level` of `column`, in native byte order. A
@@ -382,10 +406,12 @@ impl BatchBuilder {
         level: usize,
         values: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let values = values::host_bytes(values)?;
-        self.builder
-            .fixed(column, level, &values)
-            .map_err(|failure| errors::raise(py, failure))
+        crate::errors::guarded(None, || {
+            let values = values::host_bytes(values)?;
+            self.builder
+                .fixed(column, level, &values)
+                .map_err(|failure| errors::raise(py, failure))
+        })
     }
 
     /// Sets the string or bytes values of the innermost `level` of `column`: one offset per value
@@ -398,19 +424,21 @@ impl BatchBuilder {
         offsets: Vec<u64>,
         data: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let data = values::host_bytes(data)?;
-        self.builder
-            .varlen(column, level, &offsets, &data)
-            .map_err(|failure| errors::raise(py, failure))
+        crate::errors::guarded(None, || {
+            let data = values::host_bytes(data)?;
+            self.builder
+                .varlen(column, level, &offsets, &data)
+                .map_err(|failure| errors::raise(py, failure))
+        })
     }
 
     /// Finishes the batch from every column set, leaving the builder empty for another batch of
     /// the same rows.
     fn finish(&mut self, py: Python<'_>) -> PyResult<Batch> {
-        match self.builder.finish() {
+        crate::errors::guarded(None, || match self.builder.finish() {
             Ok(batch) => Ok(Batch::new(Arc::new(batch))),
             Err(failure) => Err(errors::raise(py, failure)),
-        }
+        })
     }
 }
 

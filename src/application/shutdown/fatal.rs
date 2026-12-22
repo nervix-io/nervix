@@ -53,6 +53,10 @@ pub(in crate::application) enum FatalCause {
     },
     #[error("node property detection did not finish")]
     NodePropertyDetection,
+    /// The leader's resumed work found that Nervix broke one of its own invariants, expressed as a
+    /// typed impossibility rather than a panic. The work is logged in full before the exit.
+    #[error("broken invariant in {0}")]
+    BrokenInvariant(crate::application::maintenance::LeaderWorkKind),
     #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
     #[error("secure random generation failed")]
     SecureRandomness,

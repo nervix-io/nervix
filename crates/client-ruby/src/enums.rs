@@ -110,6 +110,7 @@ InvalidArgument = 1 as "INVALID_ARGUMENT",
         Closed = 11 as "CLOSED",
         Interrupted = 12 as "INTERRUPTED",
         ReopenRequired = 13 as "REOPEN_REQUIRED",
+        Fatal = 14 as "FATAL",
 } }
 
 host_enum! { Disposition from Disposition {

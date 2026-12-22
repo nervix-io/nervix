@@ -683,9 +683,8 @@ impl SyslogStreamListener {
                         Some(Ok(Err(error))) => {
                             debug!(error = ?error, "closed malformed or failed syslog connection");
                         }
-                        Some(Err(error)) if !error.is_cancelled() => {
-                            debug!(error = %error, "syslog connection task failed");
-                        }
+                        // A connection task's panic re-raises in this join, where no panic
+                        // endpoint ended the process first; a cancellation is the stop's.
                         Some(Ok(Ok(()))) | Some(Err(_)) | None => {}
                     }
                 }

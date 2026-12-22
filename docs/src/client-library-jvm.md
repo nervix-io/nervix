@@ -466,6 +466,11 @@ the complete reported cause; do not parse it to choose recovery.
 | `EventOverflowException`, `ProtocolException` | Handle the overflow or invalid server data without inventing missing values. |
 | `ClosedException` | Obtain a live handle before calling it. |
 | `ConsumerInterruptedException`, `ReopenRequiredException` | Restore the desired attachment or explicitly open one with the current contract. |
+| `FatalException` | A defect in the Nervix client poisoned the session: every call on it, and on what was opened on it, throws `FatalException`. Close what you hold, and stop the application. |
+
+A fatal exception is never expected. The library never ends the JVM for one: another session keeps
+working, and the application can clean up before it stops ([Fatal Client
+Errors](./client-host-bindings.md#fatal-client-errors)).
 
 ## Threads, Cancellation And Deadlines
 

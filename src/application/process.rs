@@ -42,6 +42,10 @@ pub fn run_server_process() -> Result<(), Report<AppError>> {
     // thread exists yet; every thread of the process, the termination-signal thread first, starts
     // below.
     unsafe { OnnxRuntimeTelemetry::disable_before_any_thread() };
+    // From here on a panic on any thread ends the process with one record, before anything
+    // unwinds: the endpoint's watchdog is the first thread this process starts.
+    #[cfg(not(feature = "loom"))]
+    nervix_primitives::panic_endpoint::install().change_context(AppError::InstallPanicEndpoint)?;
     // Reading the module starts no thread and needs no runtime, signal, setting or node option.
     if Args::requests_crypto_module(std::env::args_os()) {
         return report_crypto_module();
@@ -145,9 +149,17 @@ pub fn run_server_process() -> Result<(), Report<AppError>> {
             "the fatal shutdown timeout was resolved"
         );
         termination_signals.supervise(application.shutdown.clone())?;
-        application
-            .run_with_tracing(Some(&tracing_guard), Some(protected_blocking.clone()))
-            .await
+        let running =
+            application.run_with_tracing(Some(&tracing_guard), Some(protected_blocking.clone()));
+        #[cfg(feature = "testing")]
+        let running = async {
+            nervix_primitives::select! {
+                biased;
+                ran = running => ran,
+                never = super::native_panic_testing::panic_main_thread_when_asked() => match never {},
+            }
+        };
+        running.await
     });
     if shutdown.fatal_report().is_some() {
         ServerProcess.exit(libc::EXIT_FAILURE);

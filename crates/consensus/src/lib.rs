@@ -88,7 +88,7 @@ use rkyv::{
 use serde::{Deserialize, Serialize};
 use sorted_vec::SortedSet;
 use thiserror::Error;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 mod announcements;
 #[cfg(test)]
@@ -4005,18 +4005,16 @@ impl Consensus {
         );
         let metrics_task = self.inner.metrics_task.lock().take();
         let retention_task = self.inner.retention_task.lock().take();
-        for (name, handle) in [("metrics", metrics_task), ("retention", retention_task)] {
+        for handle in [metrics_task, retention_task] {
             let Some(handle) = handle else {
                 continue;
             };
             handle.abort();
-            // The abort makes a cancellation the expected outcome and it says nothing new. A panic
-            // is the opposite: the task died on its own and this join is the last place that fact
-            // exists.
-            if let Err(error) = handle.await
-                && !error.is_cancelled()
-            {
-                error!(%error, "consensus {name} task panicked before shutdown could join it");
+            // The abort makes a cancellation the expected outcome and it says nothing new. The
+            // task's panic would have ended the process, and its join re-raises one where nothing
+            // did.
+            match handle.await {
+                Ok(()) | Err(nervix_primitives::task::Cancelled) => {}
             }
         }
     }

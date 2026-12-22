@@ -977,11 +977,10 @@ async fn receiver_finishes_engagement_after_the_coordinator_request_is_cancelled
     }
 
     request.abort();
-    assert!(
-        request
-            .await
-            .expect_err("the simulated coordinator request should be cancelled")
-            .is_cancelled()
+    assert_eq!(
+        request.await.err(),
+        Some(nervix_primitives::task::Cancelled),
+        "the simulated coordinator request should be cancelled"
     );
     drop(dispatch);
 

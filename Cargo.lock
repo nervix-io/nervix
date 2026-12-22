@@ -8032,6 +8032,7 @@ version = "0.1.0-dev"
 dependencies = [
  "arch-into",
  "error-stack",
+ "futures-util",
  "meticulous",
  "nervix-model-harness",
  "nervix-models",
@@ -8321,6 +8322,7 @@ dependencies = [
  "error-stack",
  "futures-channel",
  "futures-util",
+ "libc",
  "loom",
  "meticulous",
  "nervix-primitives-macros",

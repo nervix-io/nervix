@@ -14,6 +14,11 @@ mod families;
 mod findings;
 #[cfg(all(feature = "native", not(feature = "loom")))]
 mod notification;
+#[cfg(all(
+    feature = "native",
+    not(any(feature = "loom", feature = "shuttle", feature = "turmoil"))
+))]
+mod panic_endpoint;
 #[cfg(all(feature = "native", feature = "shuttle", not(feature = "loom")))]
 mod shuttle_races;
 #[cfg(all(feature = "native", feature = "turmoil"))]
@@ -454,6 +459,14 @@ mod ordinary {
     #[crate::test]
     async fn an_abort_on_drop_handle_keeps_its_contract() {
         super::tasks::abort_on_drop_handles_end_their_tasks().await;
+    }
+
+    /// A task's panic re-raises in the task that joins it, on the multi-threaded runtime a node
+    /// runs.
+    #[cfg(feature = "native")]
+    #[crate::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_joined_panic_re_raises_in_the_awaiting_task() {
+        super::tasks::a_joined_panic_re_raises_in_the_awaiting_task().await;
     }
 
     /// Tokio keeps a cooperative budget, so the control shows the pass spends it before the

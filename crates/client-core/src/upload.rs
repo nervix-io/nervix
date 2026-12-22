@@ -38,6 +38,7 @@ use crate::{
     connection::GrpcConnector,
     error::{ClientError, RequestKind},
     outcome::{CommandOutcome, ResourceUploadOutcome, Routing},
+    poison::Poison,
 };
 
 /// Archive bytes one upload frame carries.
@@ -159,7 +160,11 @@ impl Client {
                         "Bounds the wait by the operation's deadline",
                         nervix_primitives::time::timeout(
                             self.inner.connector.request_timeout(),
-                            stream.send(&self.inner.connector, on_progress.clone()),
+                            stream.send(
+                                &self.inner.connector,
+                                &self.inner.events.emitters.poison,
+                                on_progress.clone(),
+                            ),
                         )
                     )
                     .await;
@@ -520,6 +525,7 @@ impl UploadAttempt {
     async fn send(
         self,
         connector: &GrpcConnector,
+        poison: &Poison,
         on_progress: impl Fn(u64) + Send + Sync + 'static,
     ) -> Result<Response<VerifiedFrame<UploadReplyFrame>>, UploadSendFailure> {
         let Self {
@@ -539,7 +545,7 @@ impl UploadAttempt {
         let mut request = Request::new(ReceiverStream::new(outbound));
         connector.authorize(&mut request);
         let start = start.encode(&limits).map_err(UploadSendFailure::Encode)?;
-        nervix_primitives::task::spawn(async move {
+        poison.spawn("a resource upload's feeder", async move {
             if frames.send(start).await.is_err() {
                 // The call ended before it took the start frame, and its status says why.
                 return;

@@ -1155,6 +1155,12 @@ examples, including explicit C cleanup and C++ custom-deleter ownership:
   `NX_ERROR_OVERFLOW` from `nx_session_next_notice` as a gap: the client dropped the notices it
   held, and the next call returns the ones that arrived after it. [C and C++ Client
   Library](./client-library-c.md#read-server-notices) shows the calls.
+- **B-18.** A host MUST treat `NX_ERROR_FATAL` as a defect in the client, never as an outcome of the
+  call: the session the call was made on is poisoned, and every later call on it, and on what was
+  opened on it, that can fail returns `NX_ERROR_FATAL` too. A function that returns a plain value
+  returns 0, false, NULL or a fixed kind after such a defect, so a host MUST NOT read that value as
+  data once a call on the session has returned `NX_ERROR_FATAL`. It SHOULD release what it holds
+  and stop the process; the library itself never ends the process and never unwinds into it.
 
 The binding never raises SIGPIPE. A write to a connection whose peer has gone fails with the
 transport error that the waiting call reports or that the client recovers from, so a host MAY keep
@@ -1188,6 +1194,9 @@ B-16 apply through its classes and enum constants. Ruby owns object lifetimes:
 - **R-5.** `Producer#close` and `Consumer#close` wait for the server-side close under their token
   and deadline. The gem MUST NOT implement another retry, routing or acknowledgement policy,
   and library workers MUST NOT call Ruby.
+- **R-6.** Treat `FatalError` as a defect in the client, never as an outcome of the call: the session
+  the call was made on is poisoned, and every later call on it, and on what was opened on it,
+  raises `FatalError`. Release what you hold and stop the process; the gem never ends it.
 
 The `Session.connect`, `Session#open_ingestor` and `Session#subscribe_emitter` block forms return
 the block's value and close on return or exception. Endpoint block cleanup uses the open's token
@@ -1227,6 +1236,10 @@ classes and enums. The C retain/release and borrowed-pointer rules become these 
   only for `RESTORATION_FAILED`.
 - **J-5.** Use endpoint `end(Cancel)` to wait for server closure and `close()` to release ownership. The
   library implements no Java retry, correlation, acknowledgement or restoration state machine.
+- **J-6.** Treat `FatalException` as a defect in the client, never as an outcome of the call: the
+  session the call was made on is poisoned, and every later call on it, and on what was opened on
+  it, throws `FatalException`. Close what you hold and stop the application; the library never
+  ends the JVM.
 
 The [JVM Client Library](client-library-jvm.md) shows these rules with examples from the library's
 JUnit suite.
@@ -1267,6 +1280,10 @@ it. A CPython host follows these rules instead:
   element. The package refuses anything else with `InvalidArgumentError` before it sends a batch. A
   rows event's Arrow export marks every sensitive field nullable and reads a withheld value as a
   null; a host MUST read `states` to tell a withheld value from a null.
+- **N-6.** A host MUST treat `FatalError` as a defect in the client, never as an outcome of the call:
+  the session the call was made on is poisoned, and every later call on it, and on what was opened
+  on it, raises `FatalError`. It SHOULD release what it holds and stop the program; the package
+  never ends the interpreter.
 
 The [Python Client Library](client-library-python.md) shows these rules with examples from the
 package's pytest suite.
@@ -1376,7 +1393,9 @@ AddressSanitizer and UndefinedBehaviorSanitizer. `tests/client-suites-inventory.
 every suite test, `just validate-client-suites` holds each suite to its binding's whole public
 surface, and every host guide includes its suite's checked source. [Host Suites And
 Guides](client-host-bindings.md#host-suites-and-guides) states their tiers and what they prove
-beside the probes and the representation properties.
+beside the probes and the representation properties. A suite cannot make the client panic, so
+B-18, N-6, J-6 and R-6 rest on each binding's own tests, which inject a panic at its boundary, and
+each suite holds only the fatal kind and its exception class.
 
 | Rules | Executable evidence |
 | --- | --- |
@@ -1417,6 +1436,7 @@ beside the probes and the representation properties.
 | B-11 | `a_clock_attached_after_start_is_read_before_its_first_tick`, `every_state_reports_only_the_fields_and_projections_it_carries`, `a_refused_attach_leaves_the_session_following_what_it_followed`, `an_attach_cancelled_after_it_was_sent_is_resolved_by_executing_it_again`, `several_domains_are_read_apart_until_a_detach_or_an_end_withdraws_one`, `an_interrupted_attachment_reads_its_last_clock_without_a_tick_until_it_is_restored`, and `a_domain_clock_outlives_references_released_on_another_thread_and_its_session` in `nervix-client-ffi`; the clock cases of `client_conformance.feature` for the C ABI in process, C, C++, Java, and Ruby; the C11 and C++17 application suites' named `test_b*` cases for these rules, with both programs' public header references checked by Clang |
 | B-12 to B-16 | `A <runtime> client publishes typed batches through a client ingestor and acknowledges their output through a client emitter` in `client_conformance.feature` for the C ABI in process, C, C++, Java, and Ruby; `a_producer_reports_its_description_and_takes_every_outcome_class`, `a_refused_open_names_its_refusal_and_a_host_argument_is_checked_first`, `a_consumer_reads_and_settles_a_delivery_and_a_lost_confirmation_is_uncertain`, `a_reconnect_interrupts_a_consumer_expires_its_deliveries_and_restores_only_open_handles`, `every_kind_of_column_reads_back_from_the_batch_and_from_its_stream`, `a_builder_refuses_what_a_column_cannot_hold`, and `bolero_host_columns_round_trip_through_builder_and_stream` in `nervix-client-ffi`; the C11 and C++17 application suites' named `test_b*` cases for these rules, with both programs' public header references checked by Clang |
 | B-17 | `a_runtime_notice_reads_its_level_kind_text_and_the_error_it_reports`, `a_notice_that_reports_no_classified_error_writes_none`, `a_retained_notice_outlives_a_reference_released_on_another_thread` and `a_session_reads_notices_in_order_past_a_gap_and_from_the_next_session` in `nervix-client-ffi`; the C11 and C++17 application suites' `test_boundary_notice_reads_refuse_a_missing_session_or_result` and `test_b17_runtime_notices_report_the_class_and_node_of_a_junction_error`, and the C++17 suite's `test_cpp_owned_notices_are_routed_by_kind_and_read_on_another_thread`, through the `@client_suite_c` and `@client_suite_cpp` one-/three-node outlines of `client_suites.feature` |
+| B-18, N-6, J-6, R-6 (Ruby gem) | `a_panic_in_a_call_returns_the_fatal_failure_or_a_neutral_value` in `nervix-client-ffi`; `a_panic_in_a_call_poisons_its_session_and_raises_fatal_error` and `every_failure_kind_raises_its_exception` in `nervix-client-python`; `a_panic_in_a_native_call_becomes_the_fatal_failure` and `every_failure_kind_keeps_its_classification_and_message` in `nervix-client-jvm`; the embedded Ruby boundary test of `nervix-client-ruby`, whose blocking work and method panic raise `FatalError`; `a_panic_in_a_session_task_fails_its_waiting_and_later_calls_with_the_fatal_failure` in `nervix-client-core`; the fatal kind and exception class in each suite's vocabulary tests |
 | N-1 to N-5 | The three outlines of `client_conformance.feature` for CPython over the Python package, on one and three nodes, whose probe also checks a retained frame view, a wait cancelled from another thread and Arrow data pyarrow builds and reads; the package's pytest suite, `tests/client_conformance/python/suite`, whose boundary tier `just test-client-python-api` runs and whose cluster tier is `A <runtime> client's suite passes its cluster tests over <transport> on <cluster_size> nodes` in `client_suites.feature`, with `with` blocks, collection-driven lifetimes, threads, typed exceptions and Arrow exchange with pyarrow and polars; `a_wait_releases_the_gil_and_another_python_thread_cancels_it`, `every_failure_kind_raises_its_exception`, `a_frame_view_keeps_its_event_alive`, `an_ended_restoration_and_a_refused_one_say_why`, `a_producer_outlives_its_session`, `a_with_block_releases_its_object_and_a_view_outlives_the_release` and `a_pycapsule_round_trip_keeps_every_column_kind_at_its_bounds` in `nervix-client-python`; `bolero_host_columns_round_trip_through_the_arrow_c_data_interface` and `bolero_typed_field_descriptions_round_trip` in `nervix-client-host` |
 | J-1 to J-5 | The inventoried JUnit 5 suite in `tests/client_conformance/java/suite` and the [JVM guide](client-library-jvm.md), with the `@client_suite_java` one-/three-node outlines; Java 21's three conformance probe outlines; `BoundaryTests` checks columns, Cleaner release and cancellation from another Java thread; `nervix-client-jvm` embeds the JVM to check every host failure kind, restoration messages/waits, and registered complete JNI field/column properties. The Java row probe checks native Cleaner release and derived-buffer retention after its session closes. |
 | R-1 to R-5 (Ruby gem) | The inventoried minitest suite in `tests/client_conformance/ruby/suite` and the [Ruby guide](client-library-ruby.md), with the `@client_suite_ruby` TLS/plaintext one-/three-node outlines; `just test-client-ruby-api` checks the prepared gem without a cluster. The suite covers retained String/IO::Buffer data and slices, collection, GVL release and cancellation, native metadata, typed failures and endpoint recovery. The existing embedded Ruby tests retain the sibling-token interrupt, field-snapshot and native representation evidence; the Ruby conformance probe remains independent. |

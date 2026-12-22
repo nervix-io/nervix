@@ -990,11 +990,6 @@ async fn decode_body_within(
         Err(error) => {
             let failure = match error.current_context() {
                 ExecutionError::PoolClosed { .. } => ArrowBodyError::Execution,
-                // Arrow's reader panics only on a stream it failed to reject, so the body is
-                // what is wrong, and decoding it again would panic again.
-                ExecutionError::JobPanicked { .. } => ArrowBodyError::Decode {
-                    reason: "the stream could not be decoded".to_string(),
-                },
             };
             Err(error.change_context(failure))
         }

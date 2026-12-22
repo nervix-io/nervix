@@ -442,7 +442,7 @@ impl EntityGateTasks {
         &self,
         task: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> JoinHandle<()> {
-        self.tracker.spawn(task)
+        nervix_primitives::task::spawn(self.tracker.track_future(task))
     }
 
     /// Whether the runtime has stopped, after which this node engages no new gate.
