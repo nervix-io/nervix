@@ -2873,6 +2873,11 @@ The key's next input claims it again, and the holder's copy replaces the one the
 stored, so the effect of any input that had run would be lost with it. A crash after then restores
 the key here with everything its branch stored.
 
+The unit ends the branches its partition's table does not name, but not the branch of a claim that
+still waits. A node can miss a publication of that table, and ending the branch would lose the state
+the claim has just brought. The key's first input reads a table that does not name the key again
+from the partition's owner before it runs, and the unit then compares the branch as well.
+
 That holds for a claimant whose server crashes and starts again on the same node. It does not cover
 three other failures:
 
@@ -2909,9 +2914,12 @@ save back, as it does the snapshots.
 
 The end of the unit gives up a save that still waits for its place and waits for one that writes.
 The unit then stores its lifecycle itself and runs the input of the claims it had installed with the
-rest of its work in motion, before its branches stop or are handed over. The input of a claim still
-in flight is refused, since the key's state lies in its holder. When the lifecycle cannot be stored,
-the input of the installed claims is refused as well: a stop does not wait for a failing store.
+rest of its work in motion, before its branches stop or are handed over. It asks its partition's
+owner nothing, because a domain's teardown takes the execution, which names the owner, out of the
+node before the units end. It goes by its node's table instead, and refuses the input of a claim
+whose branch that table does not name. The input of a claim still in flight is refused too, since
+the key's state lies in its holder. When the lifecycle cannot be stored, the input of the installed
+claims is refused as well: a stop does not wait for a failing store.
 
 A unit that ended after that save, and before the holder was told to forget the key, still owes the
 forget. A unit of a direct parametrizer that restores a key the previous count placed in another
@@ -2939,10 +2947,11 @@ server stopped. The unit leaves such a key out as it restores, and the next life
 longer names it. The external producer of an inherited parametrizer places its keys, so a unit of
 one restores every key its lifecycle names.
 
-Only a unit whose server starts again after the next count change began can thus bring an outdated
-copy back beside a holder of the key. The partition takes over the lifetimes of the keys its count
-gives it soon after its own start, so when the node learns the table only after that, the unit
-cannot tell the outdated copy from one it claimed.
+Only a unit that starts again after the next count change began can thus bring an outdated copy back
+beside a holder of the key, be it on its restarted server or on the node of a promoted replica. The
+partition takes over the lifetimes of the keys its count gives it soon after its own start, so when
+the node learns the table only after that, the unit cannot tell the outdated copy from one it
+claimed.
 
 `shuttle_a_claimed_keys_input_and_forget_follow_a_stored_lifecycle_that_names_it` races two claims
 with the saves they wait for over the production moves. Two scenarios kill every node before the

@@ -408,6 +408,17 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                             return None;
                         }
                     }
+                    // While a claim waits for its stored lifecycle, none of its key's input ran
+                    // yet, and ending its branch would lose the state it brought. A table that
+                    // does not name the key can have missed a publication: the key's first input
+                    // reads it again from the partition's owner, and the unit then compares the
+                    // branch once more.
+                    if current != Some(entry.incarnation)
+                        && let Some(moves) = moves.as_ref()
+                        && moves.holds_input_of(&key)
+                    {
+                        return None;
+                    }
                     (current != Some(entry.incarnation)).then_some(key)
                 });
                 let lost_windows = begin_owner_removals(
@@ -1439,7 +1450,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
     if let Some(moves) = moves.as_mut() {
         // The branch of an installed claim runs here, and only the stored lifecycle its input
         // waits for is missing. The unit's end stores one, so that input is delivered with the
-        // rest of the unit's work in motion.
+        // rest of the unit's work in motion, unless this node's table no longer names the branch.
         if moves.awaits_stored_lifecycle(&instances) {
             let stored = nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
@@ -1450,7 +1461,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 Ok(()) => {
                     for input in moves.settle_installed(&runtime_handle, &domain, &instances) {
                         nervix_primitives::task::consume_budget().await;
-                        let held = dispatch_processor_node_input(
+                        let undelivered = deliver_processor_node_input_at_unit_end(
                             ProcessorNodeDispatchContext {
                                 runtime_handle: &runtime_handle,
                                 domain: &domain,
@@ -1459,12 +1470,10 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                                 held_rows: &restore_context.held_rows,
                             },
                             &mut instances,
-                            input.relay,
-                            input.batch,
-                            input.work,
+                            input,
                         )
                         .await;
-                        if let Some(input) = held {
+                        if let Some(input) = undelivered {
                             refuse_unsettled_input(input);
                         }
                     }

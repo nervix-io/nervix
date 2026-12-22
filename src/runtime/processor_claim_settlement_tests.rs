@@ -478,13 +478,13 @@ impl RepartitionedUnit {
         })
         .await
         .expect("the save of the lifecycle that names the claimed key waits for its room");
-        assert_eq!(
-            processor
-                .inspected_branches(StateInspectionBranchSelection::All)
-                .await
-                .expect("a unit whose claim waits for a stored lifecycle names its branches"),
-            vec![Some(key.clone())],
-            "the claim installed its key's branch"
+        let branches = processor
+            .inspected_branches(StateInspectionBranchSelection::All)
+            .await
+            .expect("a unit whose claim waits for a stored lifecycle names its branches");
+        assert!(
+            branches.contains(&Some(key.clone())),
+            "the claim installed its key's branch, found {branches:?}"
         );
         held
     }
@@ -508,6 +508,24 @@ async fn report(processor: &RunningProcessor, progress: ClaimProgress) {
         .send(ProcessorNodeCommand::PartitionClaim(progress))
         .await
         .expect("the unit takes the report");
+}
+
+/// Drops the unit, which ends at once and releases every input it holds as done.
+async fn drop_unit(processor: RunningProcessor) {
+    let (response, released) = oneshot::channel::<DiscardedWorkCounts>();
+    processor
+        .commands
+        .send(ProcessorNodeCommand::Discard { response })
+        .await
+        .expect("the processor takes its drop");
+    timeout(WAIT, released)
+        .await
+        .expect("a drop waits for nothing its claims wait for")
+        .expect("the processor keeps its response");
+    timeout(WAIT, processor.task)
+        .await
+        .expect("the processor task stops")
+        .expect("the processor task joins");
 }
 
 /// The claims of a unit whose loop the test runs itself, one step at a time.
@@ -649,6 +667,24 @@ impl<'unit> DrivenClaims<'unit> {
         .expect("the claim goes on")
     }
 
+    /// Takes what the unit's claim tasks reported so far, none of which may settle a claim or ask
+    /// a holder to forget a key. A task that waits for nothing reports within the pause.
+    async fn assert_unsettled(&mut self) {
+        sleep(Duration::from_millis(50)).await;
+        while let Some(Some(report)) = self.reports.recv().now_or_never() {
+            assert!(
+                !matches!(
+                    report,
+                    ProcessorNodeCommand::PartitionClaim(
+                        ClaimProgress::Recorded { .. } | ClaimProgress::Forgotten { .. }
+                    )
+                ),
+                "a claim settles, and its holder is asked, only once a stored lifecycle names its \
+                 key"
+            );
+        }
+    }
+
     /// Waits until a stored lifecycle names `expected`, and settles its claim. Returns the rows it
     /// parked, in the order they run.
     async fn settle(&mut self, expected: &BranchKey) -> Vec<i64> {
@@ -714,6 +750,7 @@ async fn an_installed_claim_settles_only_once_a_stored_lifecycle_names_its_key()
             claimed: 0,
         })
     );
+    claims.assert_unsettled().await;
     assert_eq!(unit.stored(), None);
 
     claims.store_owed();
@@ -1233,6 +1270,38 @@ async fn a_unit_takes_its_other_keys_input_while_an_installed_claim_waits_for_it
     processor.stop().await;
 }
 
+/// A node can miss that a partition took a key over, because the partition's owner publishes its
+/// decisions only to the nodes it sees running. The unit compares its branches with its node's
+/// table each time the table changes, and leaves out the branch of a claim that still waits for its
+/// lifecycle: ended now, the branch would take the state its claim brought with it.
+#[nervix_primitives::test]
+async fn a_unit_keeps_the_branch_of_a_waiting_claim_that_its_table_does_not_name() {
+    let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let zeta = tenant("zeta");
+    unit.store_crashed_unit(&zeta).await;
+    let partition = unit.follow_partition();
+    partition.replace(1, [(zeta.clone(), 4)]);
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = unit.start(&input).await;
+    let beta = tenant("beta");
+    let mut completion = unit.send(&input, &beta, 20).await;
+    report_catalog(&processor, &[&beta]).await;
+    let held = unit.install_while_its_save_waits(&processor, &beta).await;
+    processor
+        .until_it_runs(&[(Some(zeta), 4), (Some(beta.clone()), 4)])
+        .await;
+
+    // The branch the unit restored ends, which shows that the unit compared all of them.
+    partition.replace(2, []);
+    processor.until_it_runs(&[(Some(beta), 4)]).await;
+    assert!(
+        completion.wait_for_progress().now_or_never().is_none(),
+        "the key's input still waits for the lifecycle that names it"
+    );
+    drop_unit(processor).await;
+    held.release();
+}
+
 /// The save beside the loop charges the bulk class for all it holds. A lifecycle that needs more
 /// than the whole class can never be admitted there, so the unit stores it with its own snapshot,
 /// which takes no charge, at once and not at its next interval.
@@ -1328,16 +1397,55 @@ async fn a_units_own_snapshot_settles_a_claim_whose_save_finds_no_memory() {
     processor.stop().await;
 }
 
+/// A unit that ends asks its partition's owner nothing, so it settles the installed claims whose
+/// branches its node's table names. A claim whose branch the table does not name, or names in
+/// another lifetime, stays with its holder, and the input it parked is left to be refused.
+#[nervix_primitives::test]
+async fn a_unit_that_ends_settles_only_the_claims_whose_branches_its_table_names() {
+    let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let [kept, removed, replaced] = ["beta", "zeta", "upsilon"].map(tenant);
+    let partition = unit.follow_partition();
+    partition.replace(1, [(kept.clone(), 4), (replaced.clone(), 9)]);
+    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let keys = [&kept, &removed, &replaced];
+    for key in keys {
+        assert!(claims.admit(key, 20).is_none());
+    }
+    claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&keys))));
+    for key in keys {
+        claims.install(key, 4).await;
+    }
+    assert!(claims.moves.awaits_stored_lifecycle(&claims.instances));
+
+    let settled = claims
+        .moves
+        .settle_installed(&unit.runtime, &unit.domain, &claims.instances);
+    let settled = settled
+        .into_iter()
+        .map(|input| input.batch.key)
+        .collect::<Vec<_>>();
+    assert_eq!(settled, vec![Some(kept)]);
+    let mut refused = BTreeSet::new();
+    for input in claims.moves.drain_parked() {
+        refused.extend(input.batch.key.map(|key| key.as_str().to_string()));
+    }
+    assert_eq!(Some(refused), named_branches(&[&removed, &replaced]));
+}
+
 /// A unit that stops while an installed claim waits for its lifecycle stores that lifecycle itself
 /// and runs the key's input, which its node took in and holds the state for. Only the input of a
-/// claim still in flight, whose state lies in its holder, is refused.
+/// claim still in flight, whose state lies in its holder, is refused. The unit waits for no one: a
+/// domain's teardown takes the execution, which names the partition's owner, out of the node before
+/// the domain's units end.
 #[nervix_primitives::test]
 async fn a_unit_that_stops_runs_the_input_of_a_claim_that_waits_for_its_lifecycle() {
-    let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
-    let processor = unit.start(&input).await;
+    let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
     let beta = tenant("beta");
     let zeta = tenant("zeta");
+    let partition = unit.follow_partition();
+    partition.replace(1, [(beta.clone(), 4)]);
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = unit.start(&input).await;
     let installed = unit.send(&input, &beta, 20).await;
     let in_flight = unit.send(&input, &zeta, 30).await;
     processor
@@ -1351,6 +1459,11 @@ async fn a_unit_that_stops_runs_the_input_of_a_claim_that_waits_for_its_lifecycl
     .await;
     let held = unit.install_while_its_save_waits(&processor, &beta).await;
 
+    let execution = unit.runtime.inner.executions.remove(&unit.domain);
+    assert!(
+        execution.is_some(),
+        "the node ran the domain until its teardown"
+    );
     processor.shutdown.send_replace(true);
     assert!(
         matches!(ack_outcome(in_flight).await, AckOutcome::NoAck(_)),
@@ -1370,10 +1483,12 @@ async fn a_unit_that_stops_runs_the_input_of_a_claim_that_waits_for_its_lifecycl
 /// input before it hands the branch over, so its successor goes on with that input's effect.
 #[nervix_primitives::test]
 async fn a_unit_that_is_handed_over_runs_the_input_of_a_claim_that_waits_for_its_lifecycle() {
-    let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let beta = tenant("beta");
+    let partition = unit.follow_partition();
+    partition.replace(1, [(beta.clone(), 4)]);
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let processor = unit.start(&input).await;
-    let beta = tenant("beta");
     let completion = unit.send(&input, &beta, 20).await;
     processor
         .checkpoint()
@@ -1405,7 +1520,9 @@ async fn a_unit_that_is_handed_over_runs_the_input_of_a_claim_that_waits_for_its
         .expect("the processor task joins");
     assert_eq!(unit.stored(), named_branches(&[&beta]));
 
-    // The successor of the unit goes on from what it was handed.
+    // The successor of the unit goes on from what it was handed. It follows no partition, since no
+    // owner answers for the input it dispatches on the test's node.
+    unit.fixture.template.parametrizer = None;
     let output = unit.fixture.start_output(&unit.runtime, &unit.domain);
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let successor = unit.fixture.spawn(
@@ -1448,21 +1565,8 @@ async fn a_dropped_unit_releases_the_input_of_a_claim_that_waits_for_its_lifecyc
     .await;
     let held = unit.install_while_its_save_waits(&processor, &beta).await;
 
-    let (response, released) = oneshot::channel::<DiscardedWorkCounts>();
-    processor
-        .commands
-        .send(ProcessorNodeCommand::Discard { response })
-        .await
-        .expect("the processor takes its drop");
-    timeout(WAIT, released)
-        .await
-        .expect("a drop waits for nothing its claims wait for")
-        .expect("the processor keeps its response");
+    drop_unit(processor).await;
     assert_eq!(ack_outcome(completion).await, AckOutcome::Ack);
-    timeout(WAIT, processor.task)
-        .await
-        .expect("the processor task stops")
-        .expect("the processor task joins");
     // A save that still waited would take its place as soon as there is room.
     held.release();
     assert_eq!(

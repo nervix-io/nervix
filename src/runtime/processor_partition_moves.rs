@@ -917,9 +917,37 @@ impl ProcessorPartitionMoves {
             .claims_any(|key| self.has_installed(instances, key))
     }
 
-    /// Settles every claim that installed its key's branch, for a unit that ends once its stored
+    /// Whether `branch`, which the unit's registry holds, was installed by a claim that still waits
+    /// for a stored lifecycle. None of the key's input ran in it yet.
+    pub(super) fn holds_input_of(&self, branch: &Option<BranchKey>) -> bool {
+        let Some(key) = branch else {
+            return false;
+        };
+        self.claimant.claim_holder(key).is_some() && !self.holdings.needs_confirmation(branch)
+    }
+
+    /// Whether this node's table of the unit's partition names the lifetime in which the branch of
+    /// `key` runs here.
+    fn table_names(
+        &self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        instances: &ProcessorBranches,
+        key: &BranchKey,
+    ) -> bool {
+        match runtime.transition_branch_incarnation(domain, &self.transition, key) {
+            Ok(Some(named)) => instances.incarnation_of(&Some(key.clone())) == Some(named),
+            Ok(None) | Err(_) => false,
+        }
+    }
+
+    /// Settles the claims that installed their keys' branches, for a unit that ends once its stored
     /// lifecycle names them, and returns the input they parked, in the order each key's input must
-    /// be dispatched. The claims still in flight end unsettled, and their input stays parked.
+    /// be delivered.
+    ///
+    /// The unit asks its partition's owner nothing as it ends, so it settles only the claims whose
+    /// branches this node's table names. The others end as the claims still in flight do: their
+    /// input stays parked, and their holders keep their keys.
     pub(super) fn settle_installed(
         &mut self,
         runtime: &Runtime,
@@ -928,7 +956,9 @@ impl ProcessorPartitionMoves {
     ) -> Vec<ProcessorBranchInput> {
         let mut released = Vec::new();
         while let Some(CatalogedKey { key, holder }) = self.claimant.end_claim() {
-            if self.has_installed(instances, &key) {
+            if self.has_installed(instances, &key)
+                && self.table_names(runtime, domain, instances, &key)
+            {
                 released.extend(self.settle_claim(runtime, domain, key, holder));
             }
         }
