@@ -406,6 +406,8 @@ checks = [
   "runtime::ingestors::connector::shuttle_tests::shuttle_request_ingestor_observes_engagement_during_dispatch",
   "runtime::ingestors::endpoint::shuttle_tests::shuttle_a_stop_counts_a_replayed_request_until_its_row_is_in_the_graph",
   "runtime::ingestors::endpoint::shuttle_tests::shuttle_a_stop_counts_a_request_let_in_before_it_until_its_row_is_in_the_graph",
+  "runtime::ingestors::endpoint::shuttle_tests::shuttle_an_enforced_stop_answers_a_replayed_request_and_lets_none_of_it_in_afterwards",
+  "runtime::ingestors::endpoint::shuttle_tests::shuttle_an_enforced_stop_answers_a_request_in_hand_and_lets_none_of_it_in_afterwards",
   "runtime::kafka_offset_state::tests::shuttle_checks::shuttle_a_committed_offset_proceeds_while_the_assignment_barrier_is_held",
   "runtime::kafka_offset_state::unit_originator::tests::shuttle_checks::shuttle_a_kept_unit_commits_through_every_rebind_of_its_offsets",
   "runtime::kafka_offset_state::unit_originator::tests::shuttle_checks::shuttle_a_stopped_unit_never_replaces_what_its_successor_committed",
