@@ -100,6 +100,9 @@ const _: () = assert!(
 /// many scenarios at once.
 const EXIT_TIMEOUT: Duration = Duration::from_secs(120);
 const LOG_TIMEOUT: Duration = Duration::from_secs(60);
+/// The file, in a process's private directory, whose presence when the process starts holds its
+/// first registry view build.
+const REGISTRY_VIEW_BUILD_HOLD_TRIGGER: &str = "hold-registry-view-build";
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const LOG_TAIL_LINES: usize = 80;
 const HELD_UPLOAD_IDENTITY: &str = "held-upload";
@@ -180,6 +183,9 @@ pub(crate) enum ServerProcessOption {
     ShutdownTimeout(Duration),
     /// Arm both service-ending controls at separate paths in each child process's private directory.
     FatalShutdownTriggers,
+    /// Arm, in each child process's private directory, the trigger whose file holds the first
+    /// registry view build of the next start between two domains.
+    RegistryViewBuildHold,
     /// The first bootstrap's `--transaction-idle-timeout` seed.
     TransactionIdleTimeout(Duration),
     /// The first bootstrap's `--transaction-tombstone-retention` seed.
@@ -327,6 +333,12 @@ impl ServerProcessOption {
                         "NERVIX_TEST_FATAL_IMMEDIATE_TRIGGER",
                         root.join("fail-test-generator"),
                     );
+            }
+            Self::RegistryViewBuildHold => {
+                command.env(
+                    "NERVIX_TEST_REGISTRY_VIEW_BUILD_HOLD",
+                    root.join(REGISTRY_VIEW_BUILD_HOLD_TRIGGER),
+                );
             }
             Self::TransactionIdleTimeout(timeout) => {
                 command
@@ -1622,6 +1634,13 @@ impl ServerProcess {
         };
         let pid = i32::try_from(pid).map_err(io::Error::other)?;
         kill(Pid::from_raw(pid), signal).map_err(io::Error::other)
+    }
+
+    /// Holds the first registry view build of this process's next start between two domains, once
+    /// the process was started with [`ServerProcessOption::RegistryViewBuildHold`]. The started
+    /// process uses the trigger up, so the start after it builds its view unheld.
+    pub(crate) fn hold_next_registry_view_build(&self) -> io::Result<()> {
+        std::fs::write(self.root.path().join(REGISTRY_VIEW_BUILD_HOLD_TRIGGER), b"")
     }
 
     pub(crate) fn trigger_fatal_service_exit(&self, service: &str) -> io::Result<()> {

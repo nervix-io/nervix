@@ -65,7 +65,7 @@ async fn a_unit_move_writes_its_record_and_metadata_amid_unrelated_units() -> Te
     assert_eq!(applied.response, ConsensusResponse::Applied);
     assert_eq!(succeeding.schedule.scheduled(&domain), Some(after));
     succeeding.last_applied_log_id = Some(Harness::log_id(2));
-    succeeding.record_runtime_revision(2, &applied);
+    succeeding.record_runtime_revision(2, &applied, false);
     let working_set = harness.store.inner.admit(StorageCharge::Commands).await?;
     let mut batch = DurableBatch::new(&working_set.reservation)?;
     succeeding.write_changes(&preceding, &mut batch, &harness.store.inner.sm)?;

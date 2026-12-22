@@ -74,6 +74,7 @@ fn stored_runtime(executor: Executor, directory: &tempfile::TempDir) -> Runtime 
 /// leaves the copy as the placement's stored checkpoint and records its revision.
 fn received(runtime: &Runtime, payload: Vec<u8>) -> RuntimeStatePlacement {
     let placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: crate::runtime::domain("default"),
         state: RuntimeState::MaterializedRelay {
             schema: unchanged_schema_fingerprint(),
@@ -93,6 +94,7 @@ fn received(runtime: &Runtime, payload: Vec<u8>) -> RuntimeStatePlacement {
     runtime.inner.passive_runtime_state_snapshots.insert(
         placement.clone(),
         CheckpointMetadata {
+            lineage: nervix_models::CheckpointLineage::new(0),
             lsm: 7,
             length: u64::try_from(payload.len()).assured("a test payload length fits u64"),
             digest: *blake3::hash(&payload).as_bytes(),

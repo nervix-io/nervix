@@ -1684,7 +1684,7 @@ refuse the type and carry it in a later change, as the codecs, WASM guests and U
    alike, with positive, negative and completion-context tests and a clean `just
    plexus-completion-walk`.
 3. **Stored shapes and the interconnect.** A new `ParseAsType` or `Literal` variant changes the
-   registry's Model archive header, the consensus keyspace namespace (its [stored-shape
+   consensus keyspace namespace (its [stored-shape
    marker](./consensus-storage-and-replication.md#keyspace-names-and-the-stored-shape-marker)), the
    consensus `ClusterState` metadata encoding and the interconnect's `WIRE_CONTRACT` fingerprint in
    the same change. Every other archived enum the type reaches either changes its own marker, as

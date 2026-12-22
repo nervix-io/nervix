@@ -8,11 +8,10 @@
 //! Fixtures the registry's unit tests share.
 //!
 //! A fixture lives here only when tests in more than one registry module build the
-//! same value: the Models a batch is assembled from, the schemas they reference, and
-//! the temporary store a test opens. A fixture used by one module belongs in that
-//! module's own test module instead.
+//! same value: the Models a batch is assembled from and the schemas they reference. A
+//! fixture used by one module belongs in that module's own test module instead.
 
-use std::{fs, num::NonZeroU64, path::PathBuf};
+use std::num::NonZeroU64;
 
 use nervix_models::{
     AckMode, Assignment, AssignmentTarget, AssignmentTargetScope, ClientConfigEntry, ClientName,
@@ -36,21 +35,11 @@ use nervix_models::{
 };
 use nonzero_ext::nonzero;
 
-use crate::registry::{
-    DomainActivationPlan, EntrypointPlanError, EntrypointPlans, storage::Registry,
-};
+use crate::registry::{DomainActivationPlan, EntrypointPlanError, EntrypointPlans, view::Registry};
 
 /// Duration text `humantime` panicked on instead of refusing: spans that add up to the last second
 /// a duration holds, and fractions of exactly one more second.
 pub(in crate::registry) const TOO_LONG_DURATION_TEXT: &str = "18446744073709551615s 1000000000ns";
-
-pub(in crate::registry) fn temp_db_path() -> PathBuf {
-    tempfile::Builder::new()
-        .prefix("nervix-server-registry-test-")
-        .tempdir()
-        .expect("temporary registry directory should be created")
-        .keep()
-}
 
 pub(in crate::registry) fn sample_transport_model(name: &str) -> Model {
     Model::ClientKafka(CreateClientKafka {
@@ -1142,11 +1131,8 @@ pub(in crate::registry) fn pinned_test_model(
 
 pub(in crate::registry) fn assert_example_graph_validates(name: &str, source: &str) {
     let (domain, models) = example_graph_models(name, source);
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     registry
         .apply_batch(&domain, models)
         .unwrap_or_else(|error| panic!("{name} example graph should validate: {error:?}"));
-
-    let _ = fs::remove_dir_all(path);
 }

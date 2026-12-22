@@ -5318,34 +5318,6 @@ workloads = [
 ]
 
 [[owner]]
-path = "src/registry/storage.rs"
-workloads = [
-  "scenario.inherited-kafka-readers",
-  "stress.inherited-kafka-readers",
-  "scenario.inherited-pulsar-readers",
-  "stress.inherited-pulsar-readers",
-  "scenario.inherited-growth",
-  "stress.inherited-growth",
-  "scenario.inherited-regroup",
-  "stress.inherited-regroup",
-  "scenario.inherited-shared-readers",
-  "stress.inherited-shared-readers",
-  "scenario.inherited-count-agreement",
-  "stress.inherited-count-agreement",
-  "scenario.inherited-topology-restore",
-  "stress.inherited-topology-restore",
-
-  "parameters.request-header-cap",
-  "parameters.live",
-  "parameters.restart",
-  "parameters.return",
-  "scenario.diagnostic-nodes",
-  "scenario.diagnostic-server-processes",
-  "stress.diagnostic-nodes",
-  "stress.diagnostic-server-processes",
-]
-
-[[owner]]
 path = "src/runtime/branch_aggregated_state.rs"
 workloads = [
   "scenario.ingestor-instance-01",

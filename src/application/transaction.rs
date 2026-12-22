@@ -254,8 +254,6 @@ pub(in crate::application) enum TransactionCommitError {
     MissingProgress { id: String },
     #[error("transaction '{id}' has invalid recorded commit progress")]
     InvalidProgress { id: String },
-    #[error("failed to synchronize registry before resuming transaction '{id}'")]
-    SynchronizeRegistry { id: String },
     #[error("failed to recover transaction '{id}' domain quiescence")]
     RecoverQuiescence { id: String },
     #[error("transaction '{id}' planning inputs changed: {reason}")]
@@ -1880,10 +1878,6 @@ impl SessionServiceImpl {
     ) -> Result<ReplicatedTransaction, Report<TransactionCommitError>> {
         // Each commit phase has its own state machine. Poll them indirectly so this recovery loop
         // does not embed every phase's future state in its own debug poll frame.
-        self.inner
-            .registry
-            .synchronize_cluster_schedule(&Box::pin(self.inner.consensus.current_schedule()).await)
-            .change_context(TransactionCommitError::SynchronizeRegistry { id: id.to_string() })?;
         loop {
             nervix_primitives::task::consume_budget().await;
             let leader_id = Box::pin(self.inner.consensus.current_leader()).await;
@@ -1954,10 +1948,9 @@ impl SessionServiceImpl {
             )
             .await;
             let expected_schedule = current_inputs.scheduled().cloned();
-            let current_models = self
-                .inner
-                .registry
-                .transaction_planning_models(&transaction.domain);
+            // The step is restored against the Models the same committed inputs hold, which every
+            // earlier step of this commit already changed.
+            let current_models = current_inputs.committed_models();
             let planned_step = match Registry::restore_transaction_commit_step(
                 &transaction.domain,
                 current_models,

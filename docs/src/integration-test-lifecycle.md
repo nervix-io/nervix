@@ -2192,6 +2192,12 @@ The harness keeps these boundaries explicit.
   the exited process again, so a stale observation of the killed process cannot end the wait, and
   a `RELOCATE` onto the relaunched voter that follows finds it live. While a voter is killed or
   frozen, the fixture asks only the running ones which node leads.
+  A cluster started with registry view build holds can restart a killed voter with the first
+  registry view build of that start held. The fixture writes a trigger file into the member's
+  private directory, the process arms the hold from it at startup and removes the file, and the
+  step waits until the process logs that its build stopped after one domain of the admitted
+  revision, before it published a view. A `SIGKILL` then ends the process in the middle of the
+  build, and its next start builds unheld.
   The held-installation restart fixture also stops every in-process node first. It then holds the
   first runtime installation one named node begins, before that node's process-start catch-up, so
   the restarted cluster answers opens that reach the node before it has installed any committed
