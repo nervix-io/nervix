@@ -305,8 +305,11 @@ while [[ "$#" -gt 0 ]]; do
                 record_count=180
                 overall_timeout=1800
             elif [[ "${scenario}" == returning-branch || "${scenario}" == observed-handoff \
-                || "${scenario}" == paused-endpoint || "${scenario}" == stopped-requests ]]; then
+                || "${scenario}" == paused-endpoint ]]; then
                 record_count=180
+                overall_timeout=1200
+            elif [[ "${scenario}" == stopped-requests ]]; then
+                record_count=1000
                 overall_timeout=1200
             elif [[ "${scenario}" == capability-roll || "${scenario}" == parameter-return \
                 || "${scenario}" == parameter-live || "${scenario}" == prerequisite-refusal \
