@@ -2127,7 +2127,7 @@ function nodeInspectionLines(value: wire.NodeInspection): string[] {
       lines.push(`NODE_HELD_MEMORY total=${member(report.total())}`);
       for (let position = 0; position < report.linesLength(); position += 1) {
         const line = member(report.lines(position));
-        lines.push(`NODE_HELD_LINE holder=${member(line.holder())} bytes=${member(line.bytes())}`);
+        lines.push(`NODE_HELD_LINE holder=${wire.NodeHeldMemoryHolder[member(line.holder())]} bytes=${member(line.bytes())}`);
       }
     } else if (row.heldMemoryType() === wire.NodeHeldMemory.NodeHeldMemoryUnavailable) {
       const unavailable = member(row.heldMemory(new wire.NodeHeldMemoryUnavailable()) as wire.NodeHeldMemoryUnavailable | null);
