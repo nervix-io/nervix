@@ -607,14 +607,29 @@ impl Compiler {
         }
     }
 
-    /// Refuses a window aggregate with a DECIMAL in any argument, a list element included: no
-    /// aggregate takes one yet. `first_type` is the first argument's type, already inferred.
-    fn refuse_decimal_window_arguments(
+    /// The type of a window aggregate call's first argument, which each aggregate's own typing
+    /// reads, once the call passes the checks every aggregate shares: the arity its function
+    /// expects, and no DECIMAL in any argument, a list element included, since no aggregate takes
+    /// one yet.
+    fn window_aggregate_first_argument_type(
         &self,
         function: WindowAggregateFunction,
         args: &[SpannedExpr],
-        first_type: &DataType,
-    ) -> error_stack::Result<(), CompileError> {
+        span: Span,
+    ) -> error_stack::Result<DataType, CompileError> {
+        if args.len() != function.expected_arity() {
+            return Err(Report::new(CompileError {
+                code: CompileErrorCode::InvalidFunctionArity,
+                message: format!(
+                    "function '{}' expects exactly {} argument(s), found {}",
+                    function.plexus_name(),
+                    function.expected_arity(),
+                    args.len()
+                ),
+                span,
+            }));
+        }
+        let first_type = self.infer_expr_type(&args[0])?;
         for (index, argument) in args.iter().enumerate() {
             let argument_type = if index == 0 {
                 first_type.clone()
@@ -632,7 +647,7 @@ impl Compiler {
                 }));
             }
         }
-        Ok(())
+        Ok(first_type)
     }
 
     fn injected_window_aggregate_call_type(
@@ -642,20 +657,7 @@ impl Compiler {
         span: Span,
     ) -> error_stack::Result<DataType, CompileError> {
         let function = invocation.function;
-        if args.len() != function.expected_arity() {
-            return Err(Report::new(CompileError {
-                code: CompileErrorCode::InvalidFunctionArity,
-                message: format!(
-                    "function '{}' expects exactly {} argument(s), found {}",
-                    function.plexus_name(),
-                    function.expected_arity(),
-                    args.len()
-                ),
-                span,
-            }));
-        }
-        let first_type = self.infer_expr_type(&args[0])?;
-        self.refuse_decimal_window_arguments(function, args, &first_type)?;
+        let first_type = self.window_aggregate_first_argument_type(function, args, span)?;
         match function {
             WindowAggregateFunction::CollectArray => {
                 let Some(width) = self.window_message_width else {

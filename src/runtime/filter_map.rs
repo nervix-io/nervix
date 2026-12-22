@@ -1558,6 +1558,13 @@ pub(super) fn append_filter_map_duration(
 
 /// Appends a decimal to a decimal column of `data_type`, refusing a value of other digits, which
 /// is no value of the column's type.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "external Arrow builders own their generic data access effects, and `unscaled` \
+                  only reads the value's unscaled integer"
+    )
+)]
 fn append_filter_map_decimal<B>(
     builder: &mut dyn ArrayBuilder,
     data_type: &ArrowDataType,

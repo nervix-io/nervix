@@ -41,6 +41,10 @@ pub(crate) fn field_beyond_decimal_digits(batch: &RecordBatch) -> Option<String>
 
 /// Whether every decimal value `array` holds, at any list depth, fits its type's precision. An
 /// array of another type holds no decimal value and fits.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(reason = "external Arrow arrays own their generic data access effects")
+)]
 fn values_fit(array: &dyn Array) -> bool {
     match array.data_type() {
         ArrowDataType::Decimal128(precision, _) => array
