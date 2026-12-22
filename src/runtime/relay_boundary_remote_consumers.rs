@@ -34,30 +34,131 @@ impl RelayBoundaryServices {
                      dispatch gate"
         )
     )]
+    /// Takes `batch`'s delivery channels and delivers it to its remote consumers, as an owner's
+    /// hand-on and the delivery it leaves to its caller do together.
+    #[cfg(test)]
     pub(super) async fn dispatch_remote_runtime_consumers(
         &self,
         domain: &DomainName,
         unit: Unit,
         batch: &RelayRecordBatch,
     ) -> RelayDispatchResult {
-        let remote_runtime_consumers = self.remote_runtime_consumers.load_full();
-        if remote_runtime_consumers.is_empty() {
+        let Some(channels) = self.take_remote_delivery_channels(unit, batch).await else {
             return Ok(());
-        }
-        let direct_hold;
-        let first_message = if let Some(hold) = &batch.relay_hold {
-            hold.first()
-        } else {
-            let Some(hold) = RelayHeldMessages::admit_local(
-                self.fanout.held_messages(),
-                batch.message_count(),
-                batch.held_bytes(),
-            ) else {
-                return Ok(());
-            };
-            direct_hold = hold;
-            direct_hold.first()
         };
+        self.deliver_through_channels(domain, unit, batch, channels)
+            .await
+    }
+
+    /// Takes the delivery channel of each remote consumer destination of `batch`'s unit, in the
+    /// order the destinations are listed, so a later batch of the same branch reaches each of them
+    /// after this one. `None` when the batch goes to no remote consumer.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the retained channel serializes sequence and publication changes",
+            key = "delivery channel incarnation and sequence",
+            bound = "one admitted delivery is serialized against channel replacement and its \
+                     dispatch gate"
+        )
+    )]
+    pub(super) async fn take_remote_delivery_channels(
+        &self,
+        unit: Unit,
+        batch: &RelayRecordBatch,
+    ) -> Option<RemoteDeliveryChannels> {
+        let consumers = self.remote_runtime_consumers.load_full();
+        if consumers.is_empty() {
+            return None;
+        }
+        let (direct_hold, first_message) = match &batch.relay_hold {
+            Some(hold) => (None, hold.first()),
+            None => {
+                let hold = RelayHeldMessages::admit_local(
+                    self.fanout.held_messages(),
+                    batch.message_count(),
+                    batch.held_bytes(),
+                )?;
+                let first = hold.first();
+                (Some(hold), first)
+            }
+        };
+        // A consumer's node reports the batch's records alive to their sources once it has admitted
+        // them, and not before, so this node reports them alive while the batch waits for a
+        // channel an earlier delivery of its branch still holds, as while its delivery waits.
+        let TakenChannels { taken, ended } = self
+            .remote_ack_timing
+            .keep_alive_while_pending(batch, self.take_channels(&consumers, unit, batch))
+            .await;
+        Some(RemoteDeliveryChannels {
+            consumers,
+            _direct_hold: direct_hold,
+            first_message,
+            taken,
+            ended,
+        })
+    }
+
+    /// Takes the delivery channel of each destination of `consumers` that runs a consumer of
+    /// `unit`, in the order they are listed, until one has ended.
+    async fn take_channels(
+        &self,
+        consumers: &[RemoteRuntimeConsumer],
+        unit: Unit,
+        batch: &RelayRecordBatch,
+    ) -> TakenChannels {
+        let mut taken = Vec::new();
+        // Without a dispatcher the delivery refuses or skips the batch without taking a channel.
+        if self.remote_dispatcher.is_none() {
+            return TakenChannels {
+                taken,
+                ended: false,
+            };
+        }
+        for (consumer, destination) in consumers.iter().enumerate() {
+            let Some(mode) = destination.mode_for(unit) else {
+                continue;
+            };
+            nervix_primitives::task::consume_budget().await;
+            let slot = self.outbound_slot(
+                &destination.node_id,
+                &destination.relay,
+                RelayPayloadKind::Routed,
+                &batch.key,
+                unit,
+            );
+            let Some(gate) = slot.lock_for_delivery_owned().await else {
+                return TakenChannels { taken, ended: true };
+            };
+            taken.push(TakenDeliveryChannel {
+                consumer,
+                mode,
+                slot,
+                _gate: gate,
+            });
+        }
+        TakenChannels {
+            taken,
+            ended: false,
+        }
+    }
+
+    /// Delivers `batch` to the remote consumers whose channels `channels` holds, in order.
+    pub(super) async fn deliver_through_channels(
+        &self,
+        domain: &DomainName,
+        unit: Unit,
+        batch: &RelayRecordBatch,
+        channels: RemoteDeliveryChannels,
+    ) -> RelayDispatchResult {
+        let RemoteDeliveryChannels {
+            consumers,
+            _direct_hold,
+            first_message,
+            taken,
+            ended,
+        } = channels;
         // A consumer's node reports the batch's records alive to their sources once it has admitted
         // them, and not before, so this node reports them alive while their deliveries wait.
         self.remote_ack_timing
@@ -68,7 +169,9 @@ impl RelayBoundaryServices {
                     unit,
                     batch,
                     first_message,
-                    &remote_runtime_consumers,
+                    &consumers,
+                    taken,
+                    ended,
                 ),
             )
             .await
@@ -81,6 +184,8 @@ impl RelayBoundaryServices {
         batch: &RelayRecordBatch,
         first_message: RelayMessagePosition,
         remote_runtime_consumers: &[RemoteRuntimeConsumer],
+        taken: Vec<TakenDeliveryChannel>,
+        ended: bool,
     ) -> RelayDispatchResult {
         let Some(dispatcher) = &self.remote_dispatcher else {
             if remote_runtime_consumers
@@ -95,26 +200,22 @@ impl RelayBoundaryServices {
         // obligations differ, so the body is encoded once for the whole fanout and each
         // destination carries a handle to that one allocation.
         //
-        // The encode happens inside the first destination's outbound slot rather than ahead of
-        // the loop. A destination's slot is what orders the batches published to it, and an
-        // encode is long enough that hoisting it out lets a later batch finish serializing first
-        // and reach the slot ahead of an earlier one, delivering the relay out of order.
+        // The encode happens once the destinations' delivery channels are taken rather than ahead
+        // of the hand-on. A destination's channel is what orders the batches published to it, and
+        // an encode is long enough that hoisting it out lets a later batch finish serializing
+        // first and reach the channel ahead of an earlier one, delivering the relay out of order.
         let mut encoded_body: Option<(ChargedBytes, u64)> = None;
-        for consumer in remote_runtime_consumers.iter() {
-            let Some(mode) = consumer.mode_for(unit) else {
-                continue;
-            };
+        for channel in taken {
             nervix_primitives::task::consume_budget().await;
-            let outbound_slot = self.outbound_slot(
-                &consumer.node_id,
-                &consumer.relay,
-                RelayPayloadKind::Routed,
-                &batch.key,
-                unit,
-            );
-            let Some(_slot) = outbound_slot.lock_for_delivery().await else {
-                return RelayRejection::refuse(batch, RelayRefusal::ChannelLifetimeEnded);
-            };
+            let TakenDeliveryChannel {
+                consumer,
+                mode,
+                slot: outbound_slot,
+                _gate,
+            } = channel;
+            let consumer = remote_runtime_consumers
+                .get(consumer)
+                .verified("a taken channel names a destination of the listed consumers");
             let remote_batch = match mode {
                 AckMode::Attached => batch.attached(),
                 AckMode::Detached => batch.detached(),
@@ -247,7 +348,11 @@ impl RelayBoundaryServices {
                 (AckMode::Detached, Ok(())) => {}
             }
         }
-
+        // A destination's channel ended before the hand-on could take it: the batch goes to the
+        // destinations before it and is then refused, as it was when the loop met that channel.
+        if ended {
+            return RelayRejection::refuse(batch, RelayRefusal::ChannelLifetimeEnded);
+        }
         Ok(())
     }
 
@@ -411,4 +516,31 @@ impl RelayBoundaryServices {
         }
         removed
     }
+}
+
+/// The delivery channels a batch's hand-on took, in the order of the remote consumer destinations
+/// of its unit, with what its delivery to them needs.
+pub(super) struct RemoteDeliveryChannels {
+    consumers: StdArc<Vec<RemoteRuntimeConsumer>>,
+    /// The batch's own hold of its messages, when it brought none from the relay.
+    _direct_hold: Option<Arc<RelayMessageHold>>,
+    first_message: RelayMessagePosition,
+    taken: Vec<TakenDeliveryChannel>,
+    /// A destination's channel ended before the hand-on could take it.
+    ended: bool,
+}
+
+/// One destination's delivery channel, held until the batch's delivery there ends.
+struct TakenDeliveryChannel {
+    /// The destination's position among the consumers the hand-on read.
+    consumer: usize,
+    mode: AckMode,
+    slot: StdArc<RelayOutboundSlot>,
+    _gate: nervix_primitives::sync::OwnedMutexGuard<()>,
+}
+
+/// The channels a hand-on took, and whether a destination's channel ended before it could take it.
+struct TakenChannels {
+    taken: Vec<TakenDeliveryChannel>,
+    ended: bool,
 }

@@ -22,6 +22,7 @@
 )]
 
 use error_stack::ResultExt as _;
+use futures_util::future::Either;
 use nervix_interconnect::{RelayGrantRefusal, RelaySendProgress, RetryEnd, TransportError};
 
 use super::{
@@ -349,12 +350,73 @@ impl RemoteAckWatch {
 async fn wait_remote_ack_progress(
     mut watch: RemoteAckWatch,
     timing: &nervix_models::RemoteAckTiming,
-) -> (RemoteAckWatch, Option<AckProgress>) {
+) -> RemoteAckWatchStep {
     let progress = nervix_primitives::select! {
         _ = nervix_primitives::declare_timer!(silence, "Receiver's per-row acknowledgement progress report", sleep(timing.remote_ack_alive_interval)) => None,
         progress = watch.completion.wait_for_progress() => Some(progress),
     };
-    (watch, progress)
+    RemoteAckWatchStep::Looked { watch, progress }
+}
+
+/// What one future of a receiver's acknowledgement watcher came to: a look at a watch's root, or
+/// the delivery of a report it sent.
+enum RemoteAckWatchStep {
+    Looked {
+        watch: RemoteAckWatch,
+        progress: Option<AckProgress>,
+    },
+    Sent {
+        watch: RemoteAckWatch,
+        terminal: bool,
+    },
+}
+
+/// Sends `outcome`, the report of `watch`, to the watch's registrar until it takes it or the
+/// registrar's node leaves, and reports whether it was the watch's last.
+async fn send_remote_ack_report(
+    domain: &DomainName,
+    dispatcher: &RemoteDispatcher,
+    fault_injection: &ConfiguredFaultInjection,
+    watch: RemoteAckWatch,
+    outcome: RemoteAckOutcome,
+) -> RemoteAckWatchStep {
+    let ack = &watch.registration;
+    let terminal = !outcome.is_progress();
+    trace!(domain = domain.as_str(), ack_id = ack.ack_id, target_node = %ack.registrar,
+        terminal, "sending remote ack progress");
+    let fail_first = terminal
+        && fault_injection
+            .fails_remote_acknowledgement_send(dispatcher.local_node_id(), ack.registrar.node_id());
+    #[cfg(feature = "testing")]
+    if terminal
+        && let Some(broken) = fault_injection.take_link_break(
+            ack.registrar.node_id(),
+            crate::fault_injection::LinkBreakRequest::RecordAcknowledgement,
+        )
+    {
+        dispatcher
+            .interconnect
+            .break_link_on_next_acknowledgement_for_test(ack.registrar.node_id().clone(), broken);
+    }
+    if let Err(error) = dispatcher
+        .dispatch_until_delivered(
+            ack.registrar.node_id(),
+            Envelope::Ack(ack.resolution(outcome)),
+            fail_first,
+        )
+        .await
+    {
+        if let RemoteDispatchError::TargetLeft { .. } = error.current_context() {
+            debug!(domain = domain.as_str(), ack_id = ack.ack_id,
+                target_node = %ack.registrar,
+                "stopped returning remote ack progress to a node that left the cluster");
+        } else {
+            warn!(domain = domain.as_str(), ack_id = ack.ack_id,
+                target_node = %ack.registrar, error = %format_args!("{error:#}"),
+                "failed to return remote ack progress");
+        }
+    }
+    RemoteAckWatchStep::Sent { watch, terminal }
 }
 
 fn remote_ack_progress(completion: &AckCompletion) -> RemoteAckOutcome {
@@ -2342,11 +2404,25 @@ impl Runtime {
             // Each watch returns its share of the charge as it ends, so a held delivery finds room
             // as soon as rows are reported rather than when the whole batch is.
             let mut charge = charge;
-            let mut pending = FuturesUnordered::new();
+            // A report goes out while the watcher keeps taking the next one: the rows a window
+            // takes in together report together, and each waits only for its own delivery.
+            let mut steps = FuturesUnordered::new();
             for watch in watches {
-                pending.push(wait_remote_ack_progress(watch, &timing));
+                steps.push(Either::Left(wait_remote_ack_progress(watch, &timing)));
             }
-            while let Some((mut watch, progress)) = pending.next().await {
+            while let Some(step) = steps.next().await {
+                nervix_primitives::task::consume_budget().await;
+                let (mut watch, progress) = match step {
+                    RemoteAckWatchStep::Looked { watch, progress } => (watch, progress),
+                    RemoteAckWatchStep::Sent { watch, terminal } => {
+                        if terminal {
+                            charge = charge.release_watch();
+                        } else {
+                            steps.push(Either::Left(wait_remote_ack_progress(watch, &timing)));
+                        }
+                        continue;
+                    }
+                };
                 let registrar = watch.registration.registrar.node_id();
                 let live = fault_injection
                     .registrar_live_view_override(dispatcher.local_node_id(), registrar)
@@ -2365,52 +2441,13 @@ impl Runtime {
                         continue;
                     }
                 };
-                let ack = &watch.registration;
-                let terminal = !outcome.is_progress();
-                trace!(domain = domain.as_str(), ack_id = ack.ack_id, target_node = %ack.registrar,
-                    terminal, "sending remote ack progress");
-                let fail_first = terminal
-                    && fault_injection.fails_remote_acknowledgement_send(
-                        dispatcher.local_node_id(),
-                        ack.registrar.node_id(),
-                    );
-                #[cfg(feature = "testing")]
-                if terminal
-                    && let Some(broken) = fault_injection.take_link_break(
-                        ack.registrar.node_id(),
-                        crate::fault_injection::LinkBreakRequest::RecordAcknowledgement,
-                    )
-                {
-                    dispatcher
-                        .interconnect
-                        .break_link_on_next_acknowledgement_for_test(
-                            ack.registrar.node_id().clone(),
-                            broken,
-                        );
-                }
-                if let Err(error) = dispatcher
-                    .dispatch_until_delivered(
-                        ack.registrar.node_id(),
-                        Envelope::Ack(ack.resolution(outcome)),
-                        fail_first,
-                    )
-                    .await
-                {
-                    if let RemoteDispatchError::TargetLeft { .. } = error.current_context() {
-                        debug!(domain = domain.as_str(), ack_id = ack.ack_id,
-                            target_node = %ack.registrar,
-                            "stopped returning remote ack progress to a node that left the cluster");
-                    } else {
-                        warn!(domain = domain.as_str(), ack_id = ack.ack_id,
-                            target_node = %ack.registrar, error = %format_args!("{error:#}"),
-                            "failed to return remote ack progress");
-                    }
-                }
-                if terminal {
-                    charge = charge.release_watch();
-                } else {
-                    pending.push(wait_remote_ack_progress(watch, &timing));
-                }
+                steps.push(Either::Right(send_remote_ack_report(
+                    &domain,
+                    &dispatcher,
+                    &fault_injection,
+                    watch,
+                    outcome,
+                )));
             }
         };
         self.spawn_remote_ack_watcher_task(watcher);

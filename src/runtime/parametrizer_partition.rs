@@ -732,6 +732,16 @@ impl ParametrizerPartition {
     }
 }
 
+/// A live branch as a node's view of its partition holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct LiveBranch {
+    /// The branch's incarnation, which an activity report for its input names.
+    pub(super) incarnation: u64,
+    /// Whether the partition's owner runs on another node, which an activity report then crosses
+    /// the interconnect to reach.
+    pub(super) owner_elsewhere: bool,
+}
+
 /// A node's one view of a partition, and its owner state only when the schedule places the
 /// partition here. Tokio's mutex admits place requests in their arrival order.
 pub(super) struct ParametrizerPartitionService {
@@ -1089,17 +1099,42 @@ impl Runtime {
         parametrizer: &ParametrizerName,
         key: &BranchKey,
     ) -> error_stack::Result<Option<u64>, BranchOwnershipError> {
+        let live = self.live_branch(domain, parametrizer, key)?;
+        Ok(live.map(|branch| branch.incarnation))
+    }
+
+    /// The live branch of `key` in the node's one table view, as
+    /// [`Self::entrypoint_branch_incarnation`] reads it, together with whether the partition's
+    /// owner runs on another node, so the branch's activity reports cross the interconnect. One
+    /// lookup of the partition answers both.
+    pub(super) fn live_branch(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        key: &BranchKey,
+    ) -> error_stack::Result<Option<LiveBranch>, BranchOwnershipError> {
         let subject = self.branch_partition_subject(domain, parametrizer, key)?;
         let service = self.branch_partition_service(&subject)?;
-        let owner = self.branch_partition_owner(&subject)?;
+        let owner = &service.scheduled_owner;
         let view = service.view.load();
-        if view.owner.as_ref() != Some(&owner) {
+        if view.owner.as_ref() != Some(owner) {
             return Err(Report::new(BranchOwnershipError::Unavailable));
         }
-        Ok(match view.entry(key) {
-            Some(entry) if !entry.draining => Some(entry.incarnation),
-            _ => None,
-        })
+        let Some(entry) = view.entry(key) else {
+            return Ok(None);
+        };
+        if entry.draining {
+            return Ok(None);
+        }
+        let dispatcher = self.inner.remote_dispatcher.load();
+        let owner_elsewhere = match dispatcher.as_deref() {
+            Some(dispatcher) => dispatcher.local_node_id() != owner,
+            None => false,
+        };
+        Ok(Some(LiveBranch {
+            incarnation: entry.incarnation,
+            owner_elsewhere,
+        }))
     }
 
     /// The incarnation this node's one table view holds for `key`, draining or not: a follower

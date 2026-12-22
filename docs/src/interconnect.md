@@ -647,7 +647,9 @@ identity observation and backup source metadata use their separate public projec
 The current fingerprint includes the conditional orphaned model-pause recovery command, its exact
 mutation lease, typed recovery reply and typed mutation-fence and restore-installation conflicts.
 It also covers the node record announcement: the `consensus.announce_node_record` request and the
-Raft command that commit a node's capacity claim, detected properties and tags as one record.
+Raft command that commit a node's capacity claim, detected properties and tags as one record, and
+the relay acknowledgement stream: its path, the encoded resolutions it carries and the receipts that
+confirm them.
 That claim carries the size of the volume holding the node's database directory and the open-file
 limit of each of the node's databases, and a parameter conflict can carry the typed refusal of a
 resource quota above an admitted node's volume or of a node-unavailability timeout that an admitted
@@ -843,13 +845,18 @@ The management connection reserves its 64 outbound stream slots as follows:
 
 | Use | Reserved slots |
 | --- | ---: |
-| Shared management operations | 32 |
+| Shared management operations | 34 |
 | Discovery | 4 |
 | Application liveness | 8 |
 | Progress reports and relay status | 8 |
 | Runtime and relay admission | 4 |
 | Relay cancellation | 4 |
-| Relay terminal outcomes | 4 |
+| Relay acknowledgement stream | 2 |
+
+The relay acknowledgement stream's two slots are the one stream a node keeps open to its peer for
+the acknowledgements it owes it, and that stream's replacement while a broken one closes, as [The
+Acknowledgement Stream](#the-acknowledgement-stream) describes. No count of acknowledgements is
+reserved: they share that one stream.
 
 The Commands connection keeps its 32 shared slots and reserves one more for branch-table pages.
 When many entry routes place branches at once, all shared slots may hold placements waiting for
@@ -1487,7 +1494,8 @@ A delivery proceeds as follows:
    of its grant's reservation, the decode room it did not need, before the runtime takes the batch
    in.
 8. When the concrete runtime branch accepts the batch, the receiver sends a terminal admission
-   outcome over the reserved management capacity. The sender can then release the channel for the
+   outcome on its acknowledgement stream to the sender, as [The Acknowledgement
+   Stream](#the-acknowledgement-stream) describes. The sender can then release the channel for the
    next batch, whose grant can reach the receiver before the delivery of that outcome returns there
    and takes the channel's next position all the same, as
    [Ordering, Retry, And Reconciliation](#ordering-retry-and-reconciliation) describes. A batch that
@@ -1563,9 +1571,10 @@ alone repeats across restarts of a node, and the run is what keeps the registrat
 runs apart.
 
 The receiver returns every progress event and terminal outcome to the node the registration names,
-carrying the whole registration back with it. At the sending node, a progress event and a terminal
-outcome each wait for a place in the application's incoming queue rather than being refused; a
-progress event's sender ends the wait by resetting its stream. The sending node resolves an entry
+carrying the whole registration back with it, on its acknowledgement stream to that node. At the
+sending node, a progress event and a terminal outcome each wait for a place in the application's
+incoming queue rather than being refused, and the stream that carries them reads nothing further
+meanwhile. The sending node resolves an entry
 only when the registration names its current run. A receiver can still be resolving what an earlier
 run registered after that run ended: a record acknowledgement whose downstream work completes after
 the sending node restarted is the common case. Such an outcome is rejected and logged at `debug`. It
@@ -1578,6 +1587,37 @@ A receiver issues a grant only when the admission registration names the authent
 node. Admission bookkeeping on both ends is keyed by the peer and the whole registration, so a
 terminal outcome addressed to an earlier run neither completes nor retires the admission a later
 run registered under the same number.
+
+### The Acknowledgement Stream
+
+A node returns everything it owes another node for that node's deliveries on one ordered stream:
+each delivery's admission outcome, and the progress reports and terminal outcome of every record
+acknowledgement. The stream is a long-lived duplex stream on the management connection, separate
+from every relay body. The node opens it the first time it owes the other node an acknowledgement,
+and keeps it while the other node's target lives. Each acknowledgement is one frame, the encoded
+resolution, charged to the management class until the other node confirms it.
+
+The node that receives the stream applies its frames in order. It hands each to its application's
+incoming queue, and for a terminal admission outcome retires the delivery's outbound admission, as
+[Acknowledgement Registrations](#acknowledgement-registrations) describes. After each frame it
+confirms how many frames of the stream it has applied so far. The sender of an acknowledgement waits
+for that confirmation, so a caller learns, as before, that its acknowledgement was taken. A frame
+waiting for confirmation holds nothing back: a node writes every acknowledgement it owes as soon as
+it is owed, so the rows of a batch that a window takes in together are reported together.
+
+No count of requests holds an acknowledgement back, and acknowledgements never travel behind a relay
+body. While the receiving node's queue has no place for the next one, it stops reading the stream,
+and the stream's flow control holds the other node back. That is the only backpressure the stream
+applies.
+
+A stream that breaks is opened again as every send towards another node is sent again, as [Sending
+A Request Again](#sending-a-request-again) describes: at once when a connection came since, and
+otherwise after the retry back-off while the link stays. The node then sends every acknowledgement
+the other node has not confirmed again, in order, before any new one. A frame sent again can reach
+the other node twice. Applying it twice changes nothing: a resolution of an entry that is no longer
+held is rejected and logged at `debug`, and an admission already retired stays retired. Membership no
+longer listing the other node, or this node's transport stopping, ends the delivery of what is still
+owed, and each waiting sender learns that its acknowledgement was not delivered, with the reason.
 
 ### Record Acknowledgements Follow The Receiver Run
 
@@ -2103,7 +2143,11 @@ limit; the other half covers the enclosing reply and its accounting. The owner s
 without taking its placement lock, so it can answer while waiting for the node to finish.
 
 Activity reports distinguish entry-point input, processor input, generator input and a
-generator's own output; the last does not refresh TTL. The protocol also carries drain decisions,
+generator's own output; the last does not refresh TTL. A processor unit sends the report of a batch
+for a branch it already runs as it hands the batch to that branch, without waiting for the answer,
+so the reports of several branches travel at once, and the branch runs the batch once the owner
+recorded it ([Activity reports of processor
+input](data-plane-concurrency.md#activity-reports-of-processor-input)). The protocol also carries drain decisions,
 the count of work a follower still owns for a draining branch, requests that take only an already
 drained place, and withdrawal of a request whose entry point stopped. These shapes allow the
 draining and waiting rules to use the same request path when those rules are enabled. The
@@ -3144,7 +3188,8 @@ For each domain and installed remote node, the authority owns one delivery loop 
 request in flight and one latest pending report. A newer logical frontier replaces the pending report
 while the loop waits for capacity or a response, so a fast clock or slow peer cannot create an
 unbounded tick queue. The node-wide progress quota bounds attempts across every domain and peer.
-Liveness, relay admission, cancellation, and terminal outcomes retain their independent capacity.
+Liveness, relay admission, cancellation and the relay acknowledgement stream retain their
+independent capacity.
 
 The receiver opens delivery with `domain_clock_attach`, a management request in the same progress
 subquota. Like a progress request, it waits for its answer for as long as its authority and the

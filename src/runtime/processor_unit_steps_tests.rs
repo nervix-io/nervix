@@ -68,7 +68,7 @@ struct HeldBranch {
 }
 
 fn held_branch() -> HeldBranch {
-    let (input, mut input_rx) = mpsc::channel::<ProcessorBranchInput>(4);
+    let (input, mut input_rx) = mpsc::channel::<BranchTaskInput>(4);
     let (commands, mut command_rx) = mpsc::channel(1);
     let (took_tx, took) = mpsc::channel(4);
     let (stopping, told_to_stop) = oneshot::channel();
@@ -98,7 +98,10 @@ fn held_branch() -> HeldBranch {
                     let Some(input) = input else {
                         return;
                     };
-                    let ProcessorBranchInput { batch, work, .. } = input;
+                    let BranchTaskInput {
+                        input: ProcessorBranchInput { batch, work, .. },
+                        ..
+                    } = input;
                     drop(work);
                     took_tx
                         .send(batch)

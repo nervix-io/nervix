@@ -377,8 +377,9 @@ connection until its own deadline, and its bytes are charged to its traffic clas
 size becomes known. The [stream slot layout](interconnect.md#traffic-and-resource-isolation) is
 fixed per connection, so a node's request capacity grows with every peer it has, without a
 derivation. An append stream keeps its slot for its whole lifetime, and the replication connection
-reserves a second slot for its replacement. Health checks, cancellations and terminal outcomes have
-slots of their own, so ordinary traffic cannot take their streams. No node-wide count refuses a
+reserves a second slot for its replacement; the relay acknowledgement stream does the same on the
+management connection. Health checks, cancellations and the acknowledgement stream have slots of
+their own, so ordinary traffic cannot take their streams. No node-wide count refuses a
 request: a slow peer holds back only the requests sent to it.
 
 The transport has no request or progress timeout. A typed request, a stream and a relay delivery

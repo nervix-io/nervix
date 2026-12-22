@@ -30,7 +30,8 @@ use rkyv::{rancor::Error as RkyvError, util::AlignedVec};
 use strum::{EnumCount as _, IntoEnumIterator as _};
 
 use super::{
-    ConnectionAccepted, ConnectionAnswer, ConnectionHello, Decoded, RelayAdmissionRequest,
+    AcknowledgementReceipt, ConnectionAccepted, ConnectionAnswer, ConnectionHello, Decoded,
+    RelayAdmissionRequest,
     RelayAdmissionResponse, RelayGrantDisposition, RelayGrantRequest, RelayGrantResponse,
     RelayMetadata, decode_aligned, decode_rkyv_within, encode_rkyv, validation_depth,
 };
@@ -339,6 +340,7 @@ struct WireCase {
     disposition: RelayGrantDisposition,
     status: RelayAdmissionStatus,
     resolution: RemoteAckResolution,
+    receipt: AcknowledgementReceipt,
     hello: ConnectionHello,
     answer: ConnectionAnswer,
 }
@@ -450,6 +452,9 @@ impl WireCase {
             _ => RemoteAckOutcome::NoAck(reason),
         };
         let resolution = registration(arbitrary).resolution(outcome);
+        let receipt = AcknowledgementReceipt {
+            applied: arbitrary.entropy().any_u64(),
+        };
         let hello = ConnectionHello {
             class,
             slot,
@@ -477,6 +482,7 @@ impl WireCase {
             disposition,
             status,
             resolution,
+            receipt,
             hello,
             answer,
         }
@@ -690,6 +696,10 @@ fn bolero_relay_messages_reach_the_receiver_whole() {
                     case.resolution
                 );
                 assert_eq!(
+                    management_round_trip(&executor, management_limit, case.receipt).await,
+                    case.receipt
+                );
+                assert_eq!(
                     management_round_trip(&executor, management_limit, case.hello.clone()).await,
                     case.hello
                 );
@@ -737,17 +747,19 @@ enum ReadAs {
     AdmissionRequest,
     AdmissionResponse,
     Resolution,
+    Receipt,
     Hello,
     Answer,
 }
 
 impl ReadAs {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::GrantRequest,
         Self::GrantResponse,
         Self::AdmissionRequest,
         Self::AdmissionResponse,
         Self::Resolution,
+        Self::Receipt,
         Self::Hello,
         Self::Answer,
     ];
@@ -1074,6 +1086,9 @@ fn bolero_damaged_relay_messages_fail_typed_or_decode_to_a_message() {
                         )
                         .await
                     }
+                    ReadAs::Receipt => {
+                        encode_rkyv(&executor, MemoryClass::Relay, limit, case.receipt).await
+                    }
                     ReadAs::Hello => {
                         encode_rkyv(&executor, MemoryClass::Relay, limit, case.hello.clone()).await
                     }
@@ -1134,6 +1149,16 @@ fn bolero_damaged_relay_messages_fail_typed_or_decode_to_a_message() {
                             |decoded, again| {
                                 assert_eq!(again.registration, decoded.registration);
                                 assert_eq!(again.outcome, decoded.outcome);
+                            },
+                        )
+                        .await;
+                    }
+                    ReadAs::Receipt => {
+                        check_damaged::<AcknowledgementReceipt>(
+                            &executor,
+                            damaged,
+                            |decoded, again| {
+                                assert_eq!(again, decoded);
                             },
                         )
                         .await;

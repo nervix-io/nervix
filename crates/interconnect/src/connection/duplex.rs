@@ -270,19 +270,19 @@ impl FrameReader {
 }
 
 /// Writes whole frames into one direction of a duplex stream.
-struct FrameWriter {
-    stream: SendStream<Bytes>,
+pub(super) struct FrameWriter {
+    pub(super) stream: SendStream<Bytes>,
     send_progress: DuplexSendProgress,
 }
 
 /// The two directions of a duplex stream the peer has accepted.
-struct OpenedDuplexStream {
-    writer: FrameWriter,
-    body: RecvStream,
+pub(super) struct OpenedDuplexStream {
+    pub(super) writer: FrameWriter,
+    pub(super) body: RecvStream,
 }
 
 impl FrameWriter {
-    fn new(stream: SendStream<Bytes>) -> Self {
+    pub(super) fn new(stream: SendStream<Bytes>) -> Self {
         Self {
             stream,
             send_progress: DuplexSendProgress::new(),
@@ -293,7 +293,7 @@ impl FrameWriter {
     /// crosses in exactly one when this writer holds its only handle, so a small frame costs both
     /// nodes one DATA frame rather than two. Any other frame sends its prefix in a DATA frame of its
     /// own and its bytes, uncopied, in DATA frames of at most one body chunk.
-    async fn send_frame(
+    pub(super) async fn send_frame(
         &mut self,
         payload: ChargedBytes,
         end_stream: bool,
@@ -395,7 +395,7 @@ impl FrameWriter {
     }
 
     /// Half-close this direction. The peer sees the frame sequence end here.
-    fn finish(&mut self) -> Result<(), Report<TransportError>> {
+    pub(super) fn finish(&mut self) -> Result<(), Report<TransportError>> {
         self.stream
             .send_data(Bytes::new(), true)
             .map_err(TransportError::from)?;
@@ -708,7 +708,7 @@ impl<T> DuplexResponses<T> {
 impl ClientConnection {
     /// Open one ordered bidirectional frame stream. Both directions stay open until their owner
     /// half-closes them, so an idle stream is a live stream, not a stalled request.
-    async fn open_duplex_raw(
+    pub(super) async fn open_duplex_raw(
         &self,
         state: &TransportState,
         path: &str,

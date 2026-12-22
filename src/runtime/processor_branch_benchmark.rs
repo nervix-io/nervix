@@ -45,7 +45,8 @@ use super::{
     RetainedStateOpening, Runtime, RuntimeEnvironment, RuntimeSettings, ScheduledStateAssignment,
     ScheduledStateIdentity, TaskStopWait, planning,
     processor_branch_task::{
-        ProcessorBranchInput, ProcessorBranchStopMode, stop_processor_branch_task,
+        BranchTaskInput, ProcessorBranchInput, ProcessorBranchStopMode,
+        stop_processor_branch_task,
     },
 };
 use crate::{
@@ -436,10 +437,13 @@ impl ProcessorBranchFixture {
     pub(in crate::runtime) async fn hand(&self, input: usize, batch: RelayRecordBatch) {
         self.task
             .input
-            .send(ProcessorBranchInput {
-                relay: self.inputs[input].clone(),
-                batch,
-                work: NodeQuiesceWorkGuard::begin(self.counters.clone()),
+            .send(BranchTaskInput {
+                input: ProcessorBranchInput {
+                    relay: self.inputs[input].clone(),
+                    batch,
+                    work: NodeQuiesceWorkGuard::begin(self.counters.clone()),
+                },
+                report: None,
             })
             .await
             .assured("the fixture branch takes input until it is stopped");

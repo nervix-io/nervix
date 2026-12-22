@@ -159,6 +159,7 @@ impl RetryEnd {
     fn after_transport(error: &TransportError) -> Option<Self> {
         match error {
             TransportError::ShuttingDown => Some(Self::TransportStopped),
+            TransportError::Undeliverable { end, .. } => Some(*end),
             TransportError::DeadlinePassed { .. } => Some(Self::DeadlinePassed),
             TransportError::PeerProcessChanged { .. } => Some(Self::RunEnded),
             transient if transient.is_transient() => None,

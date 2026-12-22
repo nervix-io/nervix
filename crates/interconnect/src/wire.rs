@@ -60,8 +60,8 @@ const INITIAL_MESSAGE_CHARGE: u64 = 4 * 1024;
     )
 )]
 pub const WIRE_CONTRACT: WireContractFingerprint = WireContractFingerprint::from_digest([
-    0x86, 0x95, 0x74, 0x1c, 0x6b, 0x7b, 0x48, 0x63, 0x04, 0x66, 0x5e, 0x9d, 0xed, 0x7a, 0xa8, 0x87,
-    0x12, 0xfb, 0xa8, 0xc1, 0xc2, 0x52, 0x38, 0x2a, 0xcc, 0xdc, 0xc0, 0x4c, 0x9f, 0xae, 0x78, 0xee,
+    0xec, 0x15, 0x6b, 0x83, 0x84, 0x9b, 0x4a, 0xe9, 0x51, 0x50, 0x98, 0xc5, 0x18, 0xb4, 0xa3, 0xe3,
+    0x47, 0x80, 0x44, 0x36, 0x96, 0xe4, 0x4d, 0xba, 0x02, 0x62, 0xec, 0x20, 0x64, 0xbb, 0xc7, 0x40,
 ]);
 
 /// The first message of every connection: who dials, for which pool, and everything the dialing
@@ -95,6 +95,14 @@ pub(crate) struct ConnectionAccepted {
     pub(crate) process_epoch: u64,
     pub(crate) node_id: ClusterNodeName,
     pub(crate) prerequisites: NodePrerequisites,
+}
+
+/// What a node sends back on a peer's acknowledgement stream: how many of the stream's frames it
+/// has applied, in the order they were sent.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct AcknowledgementReceipt {
+    /// The frames of the stream applied so far, counted from its first.
+    pub(crate) applied: u64,
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]

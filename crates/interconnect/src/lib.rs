@@ -1372,9 +1372,9 @@ impl Transport {
             .break_link_on_next_request_for_test(node, M::NAME, broken);
     }
 
-    /// Arm one test transport to close the connection the next record acknowledgement to `node`
-    /// leases, before it is sent, as a link that breaks while the acknowledgement is on its way.
-    /// `broken` is cancelled once that connection has closed.
+    /// Arm one test transport to close the connection under its acknowledgement stream to `node`
+    /// before the next acknowledgement is written to it, as a link that breaks while the
+    /// acknowledgement is on its way. `broken` is cancelled once that connection has closed.
     #[cfg(feature = "testing")]
     pub fn break_link_on_next_acknowledgement_for_test(
         &self,
@@ -1728,6 +1728,13 @@ pub enum TransportError {
     BulkReceiveWindowRefused { peer: ClusterNodeName },
     #[error("transport is shutting down")]
     ShuttingDown,
+    /// What this node sent was never taken: `end` ended its delivery first, as the member leaving
+    /// ends the delivery of an acknowledgement still owed to it.
+    #[error("what was sent to node '{peer}' was not delivered: {end}")]
+    Undeliverable {
+        peer: ClusterNodeName,
+        end: retry::RetryEnd,
+    },
     #[error("connection to {0} is closed")]
     Closed(NodeEndpoint),
     #[error("peer handshake is invalid: {0}")]
@@ -1881,6 +1888,7 @@ impl TransportError {
             | Self::InvalidConnectionSlot { .. }
             | Self::InvalidHandshake(_)
             | Self::ShuttingDown
+            | Self::Undeliverable { .. }
             | Self::RefusedByPeer { .. }
             | Self::IncompatiblePeer { .. } => false,
         }

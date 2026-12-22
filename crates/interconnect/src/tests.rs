@@ -708,6 +708,8 @@ async fn rejected_tls_replacement_keeps_the_previous_identity_usable() {
     transport_b.shutdown(crate::test_teardown_ceiling()).await;
 }
 
+#[cfg(feature = "testing")]
+mod acknowledgement_stream;
 mod coordination;
 mod one_way_control;
 mod peer_retry;

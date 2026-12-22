@@ -84,7 +84,7 @@ struct ManagementStreamSlotQuotas {
     progress: StdArc<Semaphore>,
     admission: StdArc<Semaphore>,
     cancellation: StdArc<Semaphore>,
-    terminal: StdArc<Semaphore>,
+    acknowledgements: StdArc<Semaphore>,
 }
 
 struct CommandsStreamSlotQuotas {
@@ -185,15 +185,17 @@ const MANAGEMENT_ADMISSION_STREAMS: usize = 4;
     )
 )]
 pub(crate) const MANAGEMENT_CANCELLATION_STREAMS: usize = 4;
+/// A node keeps one acknowledgement stream open to each peer, and opens its replacement while the
+/// connection still closes a stream that broke.
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
         fixed,
-        reason = "the interconnect chapter reserves 4 of a management connection's stream slots \
-                  for relay terminal outcomes"
+        reason = "one acknowledgement stream per peer, and its replacement while the previous \
+                  generation closes"
     )
 )]
-const MANAGEMENT_TERMINAL_STREAMS: usize = 4;
+const MANAGEMENT_ACKNOWLEDGEMENT_STREAMS: usize = 2;
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
@@ -207,7 +209,7 @@ const MANAGEMENT_RESERVED_STREAMS: usize = MANAGEMENT_DISCOVERY_STREAMS
     + MANAGEMENT_PROGRESS_STREAMS
     + MANAGEMENT_ADMISSION_STREAMS
     + MANAGEMENT_CANCELLATION_STREAMS
-    + MANAGEMENT_TERMINAL_STREAMS;
+    + MANAGEMENT_ACKNOWLEDGEMENT_STREAMS;
 const _: () = assert!(
     MANAGEMENT_RESERVED_STREAMS < MANAGEMENT_TOTAL_STREAMS,
     "reserved management stream quotas must leave shared capacity",
@@ -216,7 +218,7 @@ const _: () = assert!(
     nervix_lint,
     nervix::constant(
         fixed,
-        reason = "the interconnect chapter shares the 32 management stream slots the reserved \
+        reason = "the interconnect chapter shares the 34 management stream slots the reserved \
                   subquotas leave"
     )
 )]
@@ -232,7 +234,7 @@ const _: () = assert!(
         && MANAGEMENT_PROGRESS_STREAMS > 0
         && MANAGEMENT_ADMISSION_STREAMS > 0
         && MANAGEMENT_CANCELLATION_STREAMS > 0
-        && MANAGEMENT_TERMINAL_STREAMS > 0,
+        && MANAGEMENT_ACKNOWLEDGEMENT_STREAMS > 0,
     "every reserved management stream class must have capacity",
 );
 #[cfg_attr(
@@ -441,7 +443,7 @@ impl StreamSlotPartition {
                 progress: StdArc::new(Semaphore::new(MANAGEMENT_PROGRESS_STREAMS)),
                 admission: StdArc::new(Semaphore::new(MANAGEMENT_ADMISSION_STREAMS)),
                 cancellation: StdArc::new(Semaphore::new(MANAGEMENT_CANCELLATION_STREAMS)),
-                terminal: StdArc::new(Semaphore::new(MANAGEMENT_TERMINAL_STREAMS)),
+                acknowledgements: StdArc::new(Semaphore::new(MANAGEMENT_ACKNOWLEDGEMENT_STREAMS)),
             });
         }
         if class == PoolClass::Commands {
@@ -551,7 +553,7 @@ impl ManagementStreamSlotQuotas {
             &self.progress,
             &self.admission,
             &self.cancellation,
-            &self.terminal,
+            &self.acknowledgements,
         ])
     }
 
@@ -563,7 +565,7 @@ impl ManagementStreamSlotQuotas {
             RequestSubquota::Progress => Some(&self.progress),
             RequestSubquota::Admission => Some(&self.admission),
             RequestSubquota::Cancellation => Some(&self.cancellation),
-            RequestSubquota::Terminal => Some(&self.terminal),
+            RequestSubquota::Acknowledgements => Some(&self.acknowledgements),
             RequestSubquota::Append
             | RequestSubquota::Resource
             | RequestSubquota::Snapshot
@@ -582,7 +584,10 @@ impl ManagementStreamSlotQuotas {
                 RequestSubquota::Cancellation,
                 MANAGEMENT_CANCELLATION_STREAMS,
             ),
-            (RequestSubquota::Terminal, MANAGEMENT_TERMINAL_STREAMS),
+            (
+                RequestSubquota::Acknowledgements,
+                MANAGEMENT_ACKNOWLEDGEMENT_STREAMS,
+            ),
         ];
         let mut drained = Vec::with_capacity(quotas.len());
         for (subquota, capacity) in quotas {
@@ -612,7 +617,7 @@ impl ReplicationStreamSlotQuotas {
             | RequestSubquota::Progress
             | RequestSubquota::Admission
             | RequestSubquota::Cancellation
-            | RequestSubquota::Terminal
+            | RequestSubquota::Acknowledgements
             | RequestSubquota::BranchTable => None,
         }
     }
@@ -650,7 +655,7 @@ impl BulkStreamSlotQuotas {
             | RequestSubquota::Progress
             | RequestSubquota::Admission
             | RequestSubquota::Cancellation
-            | RequestSubquota::Terminal
+            | RequestSubquota::Acknowledgements
             | RequestSubquota::BranchTable => None,
         }
     }
@@ -916,7 +921,11 @@ mod negotiation_tests {
         let drain = quotas.drain();
         tokio::pin!(drain);
         assert!(futures_util::poll!(&mut drain).is_pending());
-        assert!(quotas.try_lease(RequestSubquota::Terminal).is_none());
+        assert!(
+            quotas
+                .try_lease(RequestSubquota::Acknowledgements)
+                .is_none()
+        );
         drop((first, second, liveness, cancellation));
         assert!(futures_util::poll!(&mut drain).is_ready());
         assert!(quotas.try_lease(RequestSubquota::Shared).is_none());

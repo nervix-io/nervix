@@ -21,11 +21,14 @@
     )
 )]
 
-use nervix_primitives::time::uuid_v7;
+use nervix_primitives::{
+    task::{JoinError, JoinSet},
+    time::uuid_v7,
+};
 
 use super::{
     relay_channel::{RelayAudience, RelayConsumerSelection, RelayPublication, RelayTryBroadcast},
-    relay_held_messages::RelayHeldMessages,
+    relay_held_messages::{RelayHeldMessages, RelayMessageHold},
     *,
 };
 
@@ -41,6 +44,7 @@ pub(super) use owner_routes::RelayOwnerRoutes;
 
 #[path = "relay_boundary_remote_consumers.rs"]
 mod remote_consumers;
+use remote_consumers::RemoteDeliveryChannels;
 #[path = "relay_boundary_routed.rs"]
 mod routed;
 pub(super) use routed::{
@@ -59,6 +63,110 @@ mod shuttle_tests;
 struct OwnerHandOnPermits {
     _unit: Option<OwnedRelayDispatchPermit>,
     _relay: OwnedRelayDispatchPermit,
+}
+
+/// What handing a batch on to this node's audiences left to do.
+pub(super) enum OwnerHandOn {
+    /// The batch was handed on, or refused, here, and nothing of it is on its way.
+    Done(RelayDispatchResult),
+    /// The batch still goes to the remote consumers whose delivery channels the hand-on took.
+    Remote(RemoteHandOn),
+}
+
+/// A batch's delivery to the remote consumers of its unit, once its hand-on took the delivery
+/// channel of each destination. It keeps the batch's hand-on permits until those consumers
+/// admitted the batch, so a fence that waits for the relay's hand-on waits for this delivery.
+pub(super) struct RemoteHandOn {
+    domain: DomainName,
+    unit: Unit,
+    _permits: OwnerHandOnPermits,
+    channels: RemoteDeliveryChannels,
+}
+
+/// What handing a batch of the owner buffer on left to do.
+pub(super) enum RelayOwnerHandOn {
+    /// Nothing of the batch is on its way any more.
+    Done(RelayDispatchResult),
+    /// The batch still goes to remote consumers.
+    Remote(RelayOwnerRemoteHandOn),
+}
+
+/// A batch of the owner buffer, of a branch the partition holds or of unparametrized work, on its
+/// way to remote consumers.
+pub(super) struct RelayOwnerRemoteHandOn {
+    remote: RemoteHandOn,
+}
+
+impl RelayOwnerRemoteHandOn {
+    /// Delivers `batch` to its remote consumers and finishes its fan-out.
+    pub(super) async fn deliver(
+        self,
+        runtime: &Runtime,
+        services: &RelayBoundaryServices,
+        batch: &RelayRecordBatch,
+    ) -> RelayDispatchResult {
+        let domain = self.remote.domain.clone();
+        let result = self.remote.deliver(services, batch).await;
+        runtime.finish_owner_batch(&domain, services, batch, false);
+        result
+    }
+}
+
+/// One delivery of the owner's to remote consumers, on a task of its own.
+struct RelayOwnerDelivery;
+
+impl RelayOwnerDelivery {
+    /// Delivers `batch` and keeps `completion`, the owner's count of the batch, until it ends, so
+    /// a drain sees the batch while it is on its way.
+    async fn run(
+        remote: RelayOwnerRemoteHandOn,
+        runtime: Runtime,
+        services: Arc<RelayBoundaryServices>,
+        batch: RelayRecordBatch,
+        completion: RelayOwnerBatchCompletion,
+    ) {
+        remote
+            .deliver(&runtime, &services, &batch)
+            .await
+            .discarded(
+                "the batch is acknowledged inside the fanout, and the owner task has no second \
+                 consumer for a rejected copy",
+            );
+        drop(completion);
+    }
+
+    /// Takes the end of one delivery: a delivery that panicked panics its owner, as it did when
+    /// the owner ran it itself.
+    fn finished(delivered: Result<(), JoinError>) {
+        let Err(error) = delivered else {
+            return;
+        };
+        if error.is_panic() {
+            std::panic::resume_unwind(error.into_panic());
+        }
+    }
+}
+
+impl RemoteHandOn {
+    /// Delivers `batch`, the batch whose channels this hand-on took, and then answers the owner's
+    /// share of it, as the owner's fan-out does once every audience has the batch.
+    pub(super) async fn deliver(
+        self,
+        services: &RelayBoundaryServices,
+        batch: &RelayRecordBatch,
+    ) -> RelayDispatchResult {
+        let Self {
+            domain,
+            unit,
+            _permits,
+            channels,
+        } = self;
+        let result = services
+            .deliver_through_channels(&domain, unit, batch, channels)
+            .await;
+        batch.ack_success();
+        result
+    }
 }
 
 /// How one attempt to admit a batch to an owner buffer under the relay's gates ended.
@@ -179,7 +287,9 @@ pub(super) struct RelayOutboundChannel {
     )
 )]
 pub(super) struct RelayOutboundSlot {
-    pub(super) gate: Mutex<()>,
+    /// Lets one delivery of the channel through at a time. Shared, so a delivery that goes on on a
+    /// task of its own owns its turn: Tokio's owned guard needs the standard `Arc`.
+    pub(super) gate: StdArc<Mutex<()>>,
     sequence: nervix_primitives::sync::blocking::Mutex<RelayOutboundSequence>,
     cancellation: CancellationToken,
     /// Cancelled when a forced swap withdraws this ingress or routed consumer slot's route from
@@ -247,7 +357,7 @@ impl RelayOutboundSlot {
         withdrawn: CancellationToken,
     ) -> Self {
         Self {
-            gate: Mutex::new(()),
+            gate: StdArc::new(Mutex::new(())),
             sequence: nervix_primitives::sync::blocking::Mutex::new(
                 RelayOutboundSequence::opened_at(Instant::now()),
             ),
@@ -273,6 +383,30 @@ impl RelayOutboundSlot {
             biased;
             _ = self.cancellation.cancelled() => None,
             guard = self.gate.lock() => {
+                if self.cancellation.is_cancelled() { None } else { Some(guard) }
+            }
+        }
+    }
+
+    /// Takes the channel's turn as [`Self::lock_for_delivery`] does, for a delivery that goes on
+    /// on a task of its own once the caller has taken it: the guard owns its share of the gate.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "one retained channel serializes an admitted delivery until completion or \
+                      retirement",
+            key = "delivery channel lifetime",
+            bound = "one gate holder; queued delivery is cancelled when that exact lifetime ends"
+        )
+    )]
+    pub(super) async fn lock_for_delivery_owned(
+        &self,
+    ) -> Option<nervix_primitives::sync::OwnedMutexGuard<()>> {
+        nervix_primitives::select! {
+            biased;
+            _ = self.cancellation.cancelled() => None,
+            guard = StdArc::clone(&self.gate).lock_owned() => {
                 if self.cancellation.is_cancelled() { None } else { Some(guard) }
             }
         }
@@ -2086,6 +2220,9 @@ impl RelayBoundaryServices {
     /// delivery. A stopping owner cannot wait for a swap that waits for the owner to stop, so it
     /// fails the batch's acknowledgements and its source delivers it again; carrying what a
     /// stopping owner holds is the work of a relay that saves its content through a stop.
+    /// Hands `batch` on to every audience and waits until its remote consumers admitted it: the
+    /// whole fan-out of one batch, which the owner's own loop splits at the remote delivery.
+    #[cfg(test)]
     pub(super) async fn fanout_owner_batch(
         &self,
         domain: &DomainName,
@@ -2095,18 +2232,40 @@ impl RelayBoundaryServices {
         fault_injection: &ConfiguredFaultInjection,
         owner_stop: &watch::Receiver<bool>,
     ) -> RelayDispatchResult {
+        let hand_on = self
+            .hand_owner_batch_on(domain, relay, unit, batch, fault_injection, owner_stop)
+            .await;
+        match hand_on {
+            OwnerHandOn::Done(result) => result,
+            OwnerHandOn::Remote(remote) => remote.deliver(self, batch).await,
+        }
+    }
+
+    /// Hands `batch` on to this node's subscriptions and runtime consumers, and takes the delivery
+    /// channel of each remote consumer destination of its unit, in the order the destinations are
+    /// listed. A later batch of the same branch therefore reaches each destination after this one,
+    /// whenever the delivery to the remote consumers runs.
+    pub(super) async fn hand_owner_batch_on(
+        &self,
+        domain: &DomainName,
+        relay: &RelayName,
+        unit: Unit,
+        batch: &RelayRecordBatch,
+        fault_injection: &ConfiguredFaultInjection,
+        owner_stop: &watch::Receiver<bool>,
+    ) -> OwnerHandOn {
         fault_injection
             .pause_owner_relay_fanout_if_armed(domain)
             .await;
         fault_injection
             .pause_owner_relay_partition_fanout_if_armed(domain, relay, unit)
             .await;
-        let _permits = match self.acquire_owner_hand_on(unit, owner_stop).await {
+        let permits = match self.acquire_owner_hand_on(unit, owner_stop).await {
             Ok(permits) => permits,
             Err(refusal) => {
                 let refused = RelayRejection::refuse(batch, refusal.refusal());
                 batch.ack_success();
-                return refused;
+                return OwnerHandOn::Done(refused);
             }
         };
         self.fanout_local_subscriptions(batch).await;
@@ -2117,13 +2276,18 @@ impl RelayBoundaryServices {
             .await
         {
             batch.ack_success();
-            return Err(failed);
+            return OwnerHandOn::Done(Err(failed));
         }
-        let result = self
-            .dispatch_remote_runtime_consumers(domain, unit, batch)
-            .await;
-        batch.ack_success();
-        result
+        let Some(channels) = self.take_remote_delivery_channels(unit, batch).await else {
+            batch.ack_success();
+            return OwnerHandOn::Done(Ok(()));
+        };
+        OwnerHandOn::Remote(RemoteHandOn {
+            domain: domain.clone(),
+            unit,
+            _permits: permits,
+            channels,
+        })
     }
 
     /// Hands a batch another node's relay owner routed here to the runtime consumers this node runs
@@ -2416,11 +2580,31 @@ impl Runtime {
         branches: &mut RelayOwnerBranchState,
         batch: &RelayRecordBatch,
     ) -> RelayDispatchResult {
+        let hand_on = self
+            .hand_relay_owner_batch_on(domain, relay, unit, services, branches, batch)
+            .await;
+        match hand_on {
+            RelayOwnerHandOn::Done(result) => result,
+            RelayOwnerHandOn::Remote(remote) => remote.deliver(self, services, batch).await,
+        }
+    }
+
+    /// Hands one batch of the owner buffer on, as [`Self::fanout_relay_owner_batch`] does, up to
+    /// its delivery to remote consumers, which it leaves to the caller once it took their channels.
+    pub(super) async fn hand_relay_owner_batch_on(
+        &self,
+        domain: &DomainName,
+        relay: &RelayName,
+        unit: Unit,
+        services: &RelayBoundaryServices,
+        branches: &mut RelayOwnerBranchState,
+        batch: &RelayRecordBatch,
+    ) -> RelayOwnerHandOn {
         // A drop removed the relay with every consumer of it, so what its owner still holds is
         // released as done rather than handed on.
         if services.is_dropped() {
             batch.ack_success();
-            return Ok(());
+            return RelayOwnerHandOn::Done(Ok(()));
         }
         let branch = match batch.key.as_ref() {
             Some(key) => self.follow_relay_owner_branch(domain, relay, unit, branches, key),
@@ -2440,8 +2624,9 @@ impl Runtime {
             batch.domain_timestamp(),
         );
         services.observe_owner_buffer_length(unit, &metrics);
-        let result = services
-            .fanout_owner_batch(
+        let removed = matches!(branch, RelayOwnerBatchBranch::Removed);
+        let hand_on = services
+            .hand_owner_batch_on(
                 domain,
                 relay,
                 unit,
@@ -2450,15 +2635,39 @@ impl Runtime {
                 &branches.owner_stop,
             )
             .await;
+        match hand_on {
+            OwnerHandOn::Done(result) => {
+                self.finish_owner_batch(domain, services, batch, removed);
+                RelayOwnerHandOn::Done(result)
+            }
+            // A batch of a branch the partition has removed goes alone, as every batch once did:
+            // its end retires the branch's channels here, which a later batch of the branch
+            // waiting on them would otherwise find ended.
+            OwnerHandOn::Remote(remote) if removed => {
+                let result = remote.deliver(services, batch).await;
+                self.finish_owner_batch(domain, services, batch, removed);
+                RelayOwnerHandOn::Done(result)
+            }
+            OwnerHandOn::Remote(remote) => RelayOwnerHandOn::Remote(RelayOwnerRemoteHandOn { remote }),
+        }
+    }
+
+    /// What follows a batch's whole fan-out: the test hook that observes its end and, for a batch
+    /// of a branch the partition removed, the end of the channels its delivery bound here, which
+    /// wait for no removal this owner has already seen.
+    fn finish_owner_batch(
+        &self,
+        domain: &DomainName,
+        services: &RelayBoundaryServices,
+        batch: &RelayRecordBatch,
+        removed: bool,
+    ) {
         self.inner
             .fault_injection
             .mark_owner_relay_fanout_complete(domain);
-        // The channels this delivery bound here belong to a branch the partition has removed, so
-        // they end with the delivery rather than wait for a removal this owner has already seen.
-        if matches!(branch, RelayOwnerBatchBranch::Removed) {
+        if removed {
             services.remove_branch_slots(&batch.key);
         }
-        result
     }
 
     /// The part of `key`'s branch in this relay owner: the part it holds, or, on the branch's
@@ -2633,8 +2842,21 @@ impl Runtime {
                 parametrizer,
                 owner_stop: shutdown_rx.clone(),
             };
+            // The deliveries to remote consumers still on their way, each on a task of its own, so
+            // the owner takes the next batch while earlier ones wait for their consumers. Each
+            // holds its batch's delivery channels, so a branch keeps one delivery in order on each
+            // channel. Dropping the set with the owner task ends them with it.
+            let mut deliveries = JoinSet::new();
+            // Following a change of the partition can retire a removed branch's channels, which a
+            // delivery on its way must not find ended. The owner follows it once its deliveries
+            // ended, as it did when it delivered one batch at a time, and takes no batch meanwhile.
+            let mut partition_changed = false;
             loop {
                 nervix_primitives::task::consume_budget().await;
+                if partition_changed && deliveries.is_empty() {
+                    branches.follow_partition(&runtime, &domain, unit, &services);
+                    partition_changed = false;
+                }
                 nervix_primitives::select! {
                     biased;
                     changed = shutdown_rx.changed() => {
@@ -2648,16 +2870,19 @@ impl Runtime {
                         followed_parametrizer.as_ref(),
                         unit,
                         &mut partition_changes,
-                    ) => {
-                        branches.follow_partition(&runtime, &domain, unit, &services);
+                    ), if !partition_changed => {
+                        partition_changed = true;
                     }
-                    batch = receiver.recv_held() => {
+                    Some(delivered) = deliveries.join_next() => {
+                        RelayOwnerDelivery::finished(delivered);
+                    }
+                    batch = receiver.recv_held(), if !partition_changed => {
                         let Some(batch) = batch else {
                             break;
                         };
-                        let _completion = services.begin_owner_batch_completion(unit);
-                        runtime
-                            .fanout_relay_owner_batch(
+                        let completion = services.begin_owner_batch_completion(unit);
+                        let hand_on = runtime
+                            .hand_relay_owner_batch_on(
                                 &domain,
                                 &relay,
                                 unit,
@@ -2665,11 +2890,22 @@ impl Runtime {
                                 &mut branches,
                                 &batch,
                             )
-                            .await
-                            .discarded(
+                            .await;
+                        match hand_on {
+                            RelayOwnerHandOn::Done(result) => result.discarded(
                                 "the batch is acknowledged inside the fanout, and the owner task \
                                  has no second consumer for a rejected copy",
-                            );
+                            ),
+                            RelayOwnerHandOn::Remote(remote) => {
+                                deliveries.spawn(RelayOwnerDelivery::run(
+                                    remote,
+                                    runtime.clone(),
+                                    services.clone(),
+                                    batch,
+                                    completion,
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -2709,6 +2945,12 @@ impl Runtime {
                         "the batch is acknowledged inside the fanout, and the owner task has no \
                          second consumer for a rejected copy",
                     );
+            }
+            // The buffer and the unit's metrics end only once every delivery still on its way has
+            // reached its consumers.
+            while let Some(delivered) = deliveries.join_next().await {
+                nervix_primitives::task::consume_budget().await;
+                RelayOwnerDelivery::finished(delivered);
             }
             services.observe_owner_buffer_length(unit, &branches.global_metrics);
             services.deactivate_owner_buffer(unit, &owner_buffer);
@@ -2855,6 +3097,9 @@ mod tests;
 #[cfg(test)]
 #[path = "relay_boundary_keepalive_tests.rs"]
 mod keepalive_tests;
+#[cfg(test)]
+#[path = "relay_boundary_hand_on_tests.rs"]
+mod hand_on_tests;
 
 #[cfg(test)]
 #[path = "relay_task_stop_tests.rs"]

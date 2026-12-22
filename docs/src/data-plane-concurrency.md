@@ -1091,10 +1091,13 @@ A WASM reset's rebuilds, its abort's restore of the branches it stopped and its 
 the fresh branches build branches whose guest their branch task instantiates later, so they wait for
 nothing in the loop and run there.
 
-Data work still waits in the loop in one place: a batch handed to a branch whose input is full waits
-for room as backpressure, and the loop answers nothing meanwhile. [Primitives: Keep a processor unit
-answering its commands while a batch waits for room in a full branch](https://app.clickup.com/t/86bd8azzr)
-removes it once every branch reads its own relay channel.
+Data work still waits in the loop in two places, and the loop answers nothing meanwhile. A batch
+handed to a branch whose input is full waits for room as backpressure: [Primitives: Keep a processor
+unit answering its commands while a batch waits for room in a full branch](https://app.clickup.com/t/86bd8azzr)
+removes that wait once every branch reads its own relay channel. A batch of a parametrized
+processor waits for its branch's activity report when the loop builds or replaces the branch, or
+when the parametrizer partition's owner runs on this node, as [Activity reports of processor
+input](#activity-reports-of-processor-input) describes.
 
 A processor branch's task answers its commands beside the event it runs: a batch, a tick, a retry of
 messages parked on materialized state, a force flush, or a checkpoint's own work. It takes its
@@ -1181,6 +1184,29 @@ The supervisor holds one checkpoint request at a time. It marks the request's pl
 of admissions, counts the hand-overs admitted before it, and answers once each of them has left:
 its dispatch completed, or the branch it was queued for expired or was evicted. The count is the
 supervisor's own; no other task reads it.
+
+### Activity reports of processor input
+
+A batch of a parametrized processor runs only once the parametrizer partition's owner has recorded
+the batch's activity against its branch's incarnation, which keeps the branch from expiring or being
+evicted while its input runs. An owner that removed or replaced the branch refuses the report, and
+the batch is refused rather than run, so its source sends it again.
+
+When the owner runs on another node, the unit's loop sends the report of a batch for a branch it
+already runs as it hands the batch over, on a task of its own, and waits for nothing. The branch's
+task holds the batch until the owner answers and takes no further input meanwhile, so its batches
+run in the order the loop handed them over. Its ticks, flushes, retries and commands go on as they
+did while the loop held the batch for its report. The batches of several branches thus wait for
+their owner at once, and a slow link to the owner costs each branch one round trip per batch, rather
+than costing the whole unit one round trip for every batch of any branch.
+
+A batch whose branch the loop builds or replaces waits for the owner's answer in the loop, so the
+loop builds a branch only for an incarnation the owner still holds. So does every batch whose owner
+runs on this node, whose report is answered without the interconnect. A stopping branch runs the
+batch it holds once the owner recorded it, and a drop releases that batch as done and ends its
+report. The owner tests in `processor_branch_task_tests::owed_activity_reports` hold a report while
+the branch answers its commands and keeps its next batch waiting, refuse a batch whose branch the
+owner replaced, stop a branch that holds a batch and drop one.
 
 ## Mutable Execution State
 
@@ -2862,6 +2888,17 @@ An owner buffer admits a batch before its fan-out begins. Fan-out therefore take
 before it reads any local or remote runtime-consumer route and holds the permit until fan-out has
 attached the consumer ACK shares and resolved the owner's share. A schedule swap cannot replace the
 routes while that permit is live.
+
+An owner's delivery to remote consumers does not hold up its next batch. Once a batch reached this
+node's subscriptions and runtime consumers, the owner takes the delivery channel of each remote
+consumer destination of the batch's branch, in the order the destinations are listed, and hands the
+delivery to a task of its own. That task keeps the batch's dispatch permits, its owner-batch
+completion and those channels until the consumers admitted the batch, and then resolves the owner's
+share, so a fence or a drain sees the batch until then. The owner goes on to its next batch. One of
+the same branch waits for the channel, so each branch's batches reach each node in the order the
+buffer held them, while batches of different branches cross at the same time. The owner task keeps
+no collection of branches for this: its deliveries are a set of tasks its end waits for before it
+releases its buffer, and that ends with it when it is aborted.
 
 Every engagement of a dispatch gate states what it holds back
 (`RelayDispatchGateHold`). Producers wait at any engaged gate. The hand-on of what the relay already

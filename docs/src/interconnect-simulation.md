@@ -717,6 +717,14 @@ receiver's retention contract in [Ordering, Retry, And
 Reconciliation](./interconnect.md#ordering-retry-and-reconciliation). They say nothing about a
 receiver restart, which the next group covers.
 
+`unconfirmed_acknowledgements_go_again_in_order_on_the_next_stream` (seed 117) sends six
+acknowledgements on the [acknowledgement stream](./interconnect.md#the-acknowledgement-stream) and
+drops every packet the receiver sends back once it took two, so no receipt arrives, then repairs
+the link. The sender opens its next stream and sends every unconfirmed acknowledgement again, in
+order: the receiver takes each at least once and the first arrival of each in the order it was
+sent, and every send completes once its acknowledgement is confirmed. The case claims nothing about
+how long the broken connection takes to retire, which the pings decide.
+
 ### Receiver Restart
 
 The restart cases lose the reply at one of two milestones, after the Arrow body entered the
