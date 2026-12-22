@@ -22,7 +22,6 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use meticulous::ResultExt as _;
 use nervix_connector::{NoIngestHeaders, NoIngestMetadata};
 use nervix_model_harness::{
     InvariantId,
