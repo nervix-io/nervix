@@ -216,6 +216,18 @@ impl Runtime {
         *self.inner.local_intake.borrow() == LocalIntake::Closed
     }
 
+    /// Whether nothing more of what `ingestor`, a unit running here, reads enters its graph. A unit
+    /// whose quiesce control is not installed yet still admits.
+    pub(in crate::runtime) fn ingestor_has_stopped_admitting(
+        &self,
+        ingestor: &DomainNodeUnitRef,
+    ) -> bool {
+        match self.inner.ingestor_quiescence.get(ingestor) {
+            Some(control) => control.has_stopped_admitting(),
+            None => false,
+        }
+    }
+
     pub(crate) fn local_domain_drain_status(&self, domain: &DomainName) -> LocalDomainDrainStatus {
         let sources = RuntimeDomainDrainSources {
             runtime: self,
@@ -261,12 +273,7 @@ impl LocalDomainDrainSources for RuntimeDomainDrainSources<'_> {
             if &ingestor.key().entity.domain != self.domain {
                 continue;
             }
-            let stopped_admitting = match self.runtime.inner.ingestor_quiescence.get(ingestor.key())
-            {
-                Some(control) => control.is_quiesced(),
-                None => false,
-            };
-            if !stopped_admitting {
+            if !self.runtime.ingestor_has_stopped_admitting(ingestor.key()) {
                 LocalDomainDrainStatus::tally(&mut admitting, 1);
             }
         }

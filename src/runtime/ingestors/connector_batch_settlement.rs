@@ -4,8 +4,9 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** Counting a batch's raw payloads as read and held, taking the batch in under the
-//!   ingestor's acknowledgement mode, waiting for its acknowledgement trees, and confirming or
-//!   rejecting its positions, with what a failed settlement leaves pending for the loop.
+//!   ingestor's acknowledgement mode, which ends the read that returned it, waiting for its
+//!   acknowledgement trees, and confirming or rejecting its positions, with what a failed
+//!   settlement leaves pending for the loop.
 //! - **Depends on.** The connector ingestor contract's batch, positions and settlement calls, and
 //!   the ingestor host's intake, acknowledgement and transport-settlement reporting.
 //! - **Must not know.** A connector driver, the loop's reads, cadence and readiness, or the graph
@@ -46,10 +47,10 @@ where
     if let (IngestorSettlement::Individual, IngestorAckPolicy::Parallel { timeout, .. }) =
         (C::SETTLEMENT, policy.acknowledgement)
     {
-        return IndividualBatch::intake(host, messages, timeout, connector.hold_maintenance())
-            .await
-            .settle(connector, host, settlement)
-            .await;
+        let batch =
+            IndividualBatch::intake(host, messages, timeout, connector.hold_maintenance()).await;
+        host.end_read();
+        return batch.settle(connector, host, settlement).await;
     }
     let positions = messages
         .iter()
@@ -67,6 +68,7 @@ where
             let intake = host
                 .intake_unacknowledged(intake_messages, connector.hold_maintenance())
                 .await;
+            host.end_read();
             if let Err(error) = intake {
                 if error.current_context().stopped() {
                     host.record_unconfirmed_stop(positions.len());
@@ -82,6 +84,7 @@ where
             let intake = host
                 .intake_acknowledged(intake_messages, connector.hold_maintenance())
                 .await;
+            host.end_read();
             let acknowledgement = match intake {
                 Ok(acknowledgement) => acknowledgement,
                 Err(error) => {

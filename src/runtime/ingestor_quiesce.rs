@@ -31,6 +31,7 @@ use super::{
     endpoint_pause::{EndpointPauseId, EndpointPauseReply, EndpointPauseWait},
     *,
 };
+use crate::runtime_drain_count::DrainCount;
 
 #[path = "ingestor_quiesce_buffer.rs"]
 mod retention;
@@ -583,6 +584,10 @@ pub(in crate::runtime) use arriving::ArrivingQuiesceIntake;
 mod endpoint_decision;
 pub(super) use endpoint_decision::EndpointPauseIntake;
 
+#[path = "ingestor_quiesce_reads.rs"]
+mod reads;
+pub(in crate::runtime) use reads::IngestorLoopRead;
+
 #[derive(Debug)]
 #[cfg_attr(
     nervix_lint,
@@ -599,6 +604,9 @@ pub(in crate::runtime) struct IngestorQuiesceControl {
     /// through `rcu`, deriving the replacement from the publication it replaces, so concurrent
     /// changes never overwrite one another.
     published: ArcSwap<IngestorQuiescePublication>,
+    /// The reads the ingestor's loops have underway. Each loop counts its read before it looks at
+    /// the published decision, and whoever publishes one looks at the count afterwards.
+    reads: DrainCount,
     /// Intake reaches the retained payloads only under a buffering decision, and replay only while
     /// `buffered_records` counts some.
     buffer: nervix_primitives::sync::blocking::Mutex<IngestorQuiesceBuffer>,
@@ -674,6 +682,7 @@ impl IngestorQuiesceControl {
         }
         Self {
             published: ArcSwap::from_pointee(publication),
+            reads: DrainCount::default(),
             buffer: nervix_primitives::sync::blocking::Mutex::new(buffer),
             changed: Notify::new(),
             buffered_records: AtomicUsize::new(0),

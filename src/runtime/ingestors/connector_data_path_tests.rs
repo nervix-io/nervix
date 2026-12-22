@@ -78,6 +78,9 @@ pub(super) struct UnfoldingDomain {
     delivered: RelaySubscriptionReceiver<RelayRecordBatch>,
     /// The parametrized entrypoints the hosts this fixture made feed.
     entrypoints: Vec<Arc<IngestorRouteRuntime>>,
+    /// The `RATE LIMIT` clauses of the units the next hosts run, in place of the fixture's own
+    /// ingestor's, which declares none.
+    pub(super) rate_limit: Option<Arc<BoundRateLimit>>,
 }
 
 impl UnfoldingDomain {
@@ -119,6 +122,7 @@ impl UnfoldingDomain {
             ingestor,
             delivered,
             entrypoints: Vec::new(),
+            rate_limit: None,
         }
     }
 
@@ -228,7 +232,7 @@ impl UnfoldingDomain {
             ),
             intake,
             retry: super::tests::cadence_of(HELD_TRANSPORT_POLICY),
-            rate_limit,
+            rate_limit: self.rate_limit.clone().or(rate_limit),
             connector_host,
         };
         RuntimeIngestorHost::new(spec, codec)
@@ -846,8 +850,8 @@ async fn rows_taken_in_before_a_transport_failure_do_not_wait_for_the_retry() {
 
 /// Session control of a transport the host keeps serviced while a payload waits. Each service the
 /// host starts publishes its deadline, then services until the host stops polling it.
-struct RecordingHold {
-    services: watch::Sender<Vec<Option<Instant>>>,
+pub(super) struct RecordingHold {
+    pub(super) services: watch::Sender<Vec<Option<Instant>>>,
 }
 
 #[async_trait]

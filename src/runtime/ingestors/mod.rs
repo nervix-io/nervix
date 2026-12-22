@@ -36,6 +36,8 @@ mod connector_host;
 mod domain_offsets;
 pub(in crate::runtime) mod endpoint;
 pub(in crate::runtime) mod http;
+#[cfg(all(test, feature = "shuttle"))]
+mod intake_drain_shuttle_tests;
 pub(in crate::runtime) mod kafka;
 pub(in crate::runtime) mod mqtt;
 pub(in crate::runtime) mod nats;
