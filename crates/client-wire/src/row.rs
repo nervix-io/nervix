@@ -11,7 +11,8 @@ use error_stack::Report;
 use flatbuffers::{ForwardsUOffset, Vector, WIPOffset};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    DurationValue, FieldName, ParametrizerName, ParseAsType, SchemaField, Timestamp,
+    DecimalBytesRefusal, DecimalType, DecimalValue, DecimalWidth, DurationValue, FieldName,
+    ParametrizerName, ParseAsType, SchemaField, Timestamp, i256,
 };
 use thiserror::Error;
 
@@ -251,6 +252,16 @@ fn encode_field_type<'fbb>(
         ParseAsType::Bytes => ScalarType::Bytes.encode(encoder),
         ParseAsType::Datetime => ScalarType::Datetime.encode(encoder),
         ParseAsType::Duration => ScalarType::Duration.encode(encoder),
+        ParseAsType::Decimal(decimal) => {
+            let decimal = wire::DecimalFieldType::create(
+                encoder.fbb(),
+                &wire::DecimalFieldTypeArgs {
+                    precision: decimal.precision(),
+                    scale: decimal.scale(),
+                },
+            );
+            EncodedUnion::new(wire::FieldTypeShape::DecimalFieldType, decimal)
+        }
         ParseAsType::Array { element, len } => {
             let element = encode_field_type(encoder, element, element_depth)?;
             let list = wire::FixedListFieldType::create(
@@ -336,6 +347,18 @@ fn decode_field_type(
         return Ok(ParseAsType::Vec {
             element: Box::new(element),
         });
+    }
+    if let Some(decimal) = field_type.shape_as_decimal_field_type() {
+        let digits = DecimalType::new(u64::from(decimal.precision()), u64::from(decimal.scale()));
+        return match digits {
+            Ok(decimal) => Ok(ParseAsType::Decimal(decimal)),
+            Err(refusal) => Err(Report::new(refusal).change_context(
+                WireDecodeError::InvalidValue {
+                    field: "DecimalFieldType",
+                    kind: "DECIMAL precision and scale",
+                },
+            )),
+        };
     }
     Err(decoder.unknown_union("FieldType.shape", field_type.shape_type().0))
 }
@@ -521,6 +544,25 @@ impl<'e, 'fbb> CellWriter<'e, 'fbb> {
             },
         );
         self.push_cell(wire::CellValue::DurationCell, cell);
+        Ok(())
+    }
+
+    /// A `DECIMAL` value as its unscaled integer, in the width its own digits decide. The field the
+    /// cell fills gives its reader the digits, so a value of other digits than its field's breaks
+    /// the batch's conformance to its schema.
+    pub fn push_decimal(&mut self, value: DecimalValue) -> Result<(), Report<WireEncodeError>> {
+        let unscaled = value.to_le_bytes();
+        self.admit(unscaled.as_slice().len())?;
+        let unscaled = self
+            .encoder
+            .bytes("DecimalCell.unscaled", unscaled.as_slice())?;
+        let cell = wire::DecimalCell::create(
+            self.encoder.fbb(),
+            &wire::DecimalCellArgs {
+                unscaled: Some(unscaled),
+            },
+        );
+        self.push_cell(wire::CellValue::DecimalCell, cell);
         Ok(())
     }
 
@@ -737,6 +779,15 @@ impl<'a> CellsView<'a> {
                 wire::CellValue::BytesCell => {
                     let _verified_value = checked_variant(cell.value_as_bytes_cell()).value();
                 }
+                wire::CellValue::DecimalCell => {
+                    let unscaled = checked_variant(cell.value_as_decimal_cell()).unscaled();
+                    if DecimalCellView::width_of(unscaled.bytes()).is_none() {
+                        return Err(Report::new(WireDecodeError::InvalidValue {
+                            field: "DecimalCell.unscaled",
+                            kind: "16- or 32-byte unscaled decimal",
+                        }));
+                    }
+                }
                 wire::CellValue::ListCell => {
                     let elements = checked_variant(cell.value_as_list_cell()).elements();
                     Self::check(decoder, "ListCell.elements", elements)?;
@@ -825,7 +876,63 @@ pub enum CellView<'a> {
     Bytes(&'a [u8]),
     Datetime(Timestamp),
     Duration(DurationValue),
+    Decimal(DecimalCellView<'a>),
     List(CellsView<'a>),
+}
+
+/// The unscaled integer a `DECIMAL` cell holds: 16 or 32 little-endian two's complement bytes, the
+/// value times ten to its field's scale. The field's type gives the digits, so the value is read
+/// under it; a batch held to its schema has every decimal cell's width and digits checked against
+/// its field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecimalCellView<'a> {
+    unscaled: &'a [u8],
+}
+
+impl<'a> DecimalCellView<'a> {
+    /// The width of an unscaled integer of `bytes`, or `None` for a length no decimal has.
+    fn width_of(bytes: &[u8]) -> Option<DecimalWidth> {
+        if bytes.len() == DecimalWidth::Bits128.bytes() {
+            return Some(DecimalWidth::Bits128);
+        }
+        if bytes.len() == DecimalWidth::Bits256.bytes() {
+            return Some(DecimalWidth::Bits256);
+        }
+        None
+    }
+
+    /// The unscaled integer's little-endian bytes, 16 or 32 of them.
+    pub fn unscaled_bytes(&self) -> &'a [u8] {
+        self.unscaled
+    }
+
+    /// The unscaled integer, which the field's scale turns into the value.
+    pub fn unscaled(&self) -> i256 {
+        match self.width() {
+            DecimalWidth::Bits128 => {
+                let bytes = <[u8; 16]>::try_from(self.unscaled)
+                    .assured("a 128-bit unscaled decimal holds 16 bytes");
+                i256::from_i128(i128::from_le_bytes(bytes))
+            }
+            DecimalWidth::Bits256 => {
+                let bytes = <[u8; 32]>::try_from(self.unscaled)
+                    .assured("a 256-bit unscaled decimal holds 32 bytes");
+                i256::from_le_bytes(bytes)
+            }
+        }
+    }
+
+    /// The width of the unscaled integer.
+    pub fn width(&self) -> DecimalWidth {
+        Self::width_of(self.unscaled)
+            .assured("batch checking admits only a 16- or 32-byte unscaled decimal")
+    }
+
+    /// The value under `ty`, the type of the field the cell fills, or why the cell holds no value
+    /// of it: a width other than the type's or more digits than its precision.
+    pub fn value(&self, ty: DecimalType) -> Result<DecimalValue, Report<DecimalBytesRefusal>> {
+        DecimalValue::from_le_bytes(self.unscaled, ty.digits()).map_err(Report::new)
+    }
 }
 
 impl<'a> CellView<'a> {
@@ -878,6 +985,11 @@ impl<'a> CellView<'a> {
             wire::CellValue::DurationCell => Self::Duration(DurationValue::from_nanoseconds(
                 checked_variant(cell.value_as_duration_cell()).nanoseconds(),
             )),
+            wire::CellValue::DecimalCell => Self::Decimal(DecimalCellView {
+                unscaled: checked_variant(cell.value_as_decimal_cell())
+                    .unscaled()
+                    .bytes(),
+            }),
             // Batch checking admits only declared discriminants, and every other one is matched
             // above, so this arm reads a list cell.
             _ => Self::List(CellsView {
@@ -906,6 +1018,7 @@ impl<'a> CellView<'a> {
             Self::Bytes(_) => "BYTES",
             Self::Datetime(_) => "DATETIME",
             Self::Duration(_) => "DURATION",
+            Self::Decimal(_) => "DECIMAL",
             Self::List(_) => "LIST",
         }
     }
@@ -965,6 +1078,18 @@ impl<'a> CellView<'a> {
             | (ParseAsType::Bytes, Self::Bytes(_))
             | (ParseAsType::Datetime, Self::Datetime(_))
             | (ParseAsType::Duration, Self::Duration(_)) => return Ok(()),
+            (ParseAsType::Decimal(decimal), Self::Decimal(cell)) => {
+                return match cell.value(*decimal) {
+                    Ok(_) => Ok(()),
+                    Err(refusal) => Err(refusal.change_context(
+                        RowConformanceError::DecimalOutsideField {
+                            location,
+                            field: field.clone(),
+                            expected: *decimal,
+                        },
+                    )),
+                };
+            }
             (ParseAsType::Array { element, len }, Self::List(elements)) => {
                 let expected = usize::try_from(len.get())
                     .assured("a u32 length fits usize on every target this crate builds for");
@@ -1016,6 +1141,7 @@ impl PartialEq for CellView<'_> {
             (Self::Bytes(left), Self::Bytes(right)) => left == right,
             (Self::Datetime(left), Self::Datetime(right)) => left == right,
             (Self::Duration(left), Self::Duration(right)) => left == right,
+            (Self::Decimal(left), Self::Decimal(right)) => left == right,
             (Self::List(left), Self::List(right)) => left == right,
             _ => false,
         }
@@ -1077,6 +1203,13 @@ pub enum RowConformanceError {
     SensitiveFieldNotRedacted {
         location: RowLocation,
         field: FieldName,
+    },
+    /// A decimal cell of another width than its field's, or with more digits than its precision.
+    #[error("{location} field `{field}` holds a DECIMAL cell that is not a value of {expected}")]
+    DecimalOutsideField {
+        location: RowLocation,
+        field: FieldName,
+        expected: DecimalType,
     },
     #[error(
         "{location} field `{field}` holds {actual} list elements for a fixed length of {expected}"

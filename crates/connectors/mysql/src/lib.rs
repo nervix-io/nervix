@@ -2,9 +2,10 @@
 //!
 //! Layer: engines and infrastructure.
 //! - **Owns.** Network-free MySQL client validation, driver-pool configuration and minimum
-//!   maintenance work, and the table emitter's SQL, parameter binding and per-record outcomes.
-//! - **Depends on.** Connector plans and host services, vocabulary values, Arrow arrays and
-//!   the MySQL driver stack.
+//!   maintenance work, what is wrong with the TLS files the driver refused, and the table emitter's
+//!   SQL, parameter binding and per-record outcomes.
+//! - **Depends on.** Connector plans and host services, vocabulary values, the node's bounded
+//!   executor, Arrow arrays and the MySQL driver stack.
 //! - **Must not know.** Graph routing, registry state, placement, the host's pool registry or
 //!   other connector engines.
 

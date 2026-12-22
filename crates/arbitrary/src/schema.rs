@@ -5,8 +5,9 @@ use std::{collections::BTreeSet, num::NonZeroU32, str::FromStr as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     AvroType, CborType, CreateAvroWireSchema, CreateCborWireSchema, CreateJsonWireSchema,
-    CreateSchema, CreateUdf, CreateWireSchema, FieldName, JsonType, ParseAsType, SchemaField,
-    UdfArgument, UdfLanguage, UdfReturn, WireSchemaField, WireSchemaStrictness,
+    CreateSchema, CreateUdf, CreateWireSchema, DecimalType, FieldName, JsonType, ParseAsType,
+    ScalarKind, SchemaField, UdfArgument, UdfLanguage, UdfReturn, WireSchemaField,
+    WireSchemaStrictness,
 };
 
 use crate::{Arbitrary, text::GeneratedName};
@@ -14,13 +15,26 @@ use crate::{Arbitrary, text::GeneratedName};
 /// The most fields a generated schema or argument list declares.
 const FIELDS: usize = 5;
 
-/// One field of every declared type: each scalar, a list of it, and a fixed-length array of such
-/// lists at the shortest and the longest length, with the optional and sensitive flags cycling
-/// through their four combinations. A property that must carry every type on every run sends this
-/// list, so that no type is left to its random cases.
+/// One field of every declared type: each scalar, a decimal of each width among them, a list of
+/// it, and a fixed-length array of such lists at the shortest and the longest length, with the
+/// optional and sensitive flags cycling through their four combinations. A property that must carry
+/// every type on every run sends this list, so that no type is left to its random cases.
 pub fn fields_of_every_type() -> Vec<SchemaField> {
     let mut fields = Vec::new();
-    for scalar in ParseAsType::scalar_variants() {
+    let mut scalars = Vec::new();
+    for kind in ScalarKind::ALL {
+        match kind.parameterless() {
+            Some(ty) => scalars.push(ty),
+            None => {
+                for (precision, scale) in [(10, 2), (76, 6)] {
+                    let decimal = DecimalType::new(precision, scale)
+                        .assured("both listed decimals are within the bounds");
+                    scalars.push(ParseAsType::Decimal(decimal));
+                }
+            }
+        }
+    }
+    for scalar in &scalars {
         let list = ParseAsType::Vec {
             element: Box::new(scalar.clone()),
         };

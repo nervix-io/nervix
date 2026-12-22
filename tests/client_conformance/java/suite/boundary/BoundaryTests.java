@@ -3,6 +3,8 @@ package io.nervix.client;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.net.ServerSocket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -49,6 +51,71 @@ public final class BoundaryTests {
                     require(schema.fields(Nervix.Part.ROWS).get(0).type() == Nervix.FieldType.U64,
                         "field descriptions");
                 }
+            }
+        }
+    }
+
+    /** The unscaled words of {@code value} under {@code digits}, in native byte order, as a batch builder takes them. */
+    static byte[] words(BigDecimal value, Nervix.Digits digits) {
+        byte[] bigEndian = value.setScale(digits.scale(), RoundingMode.UNNECESSARY).unscaledValue().toByteArray();
+        byte[] words = new byte[digits.width()];
+        boolean little = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
+        for (int index = 0; index < words.length; index++) {
+            int source = bigEndian.length - 1 - index;
+            byte cell = source >= 0 ? bigEndian[source] : (byte) (bigEndian[0] < 0 ? -1 : 0);
+            words[little ? index : words.length - 1 - index] = cell;
+        }
+        return words;
+    }
+
+    @Test
+    void decimalsAreWrittenAsUnscaledWordsAndReadAsExactBigDecimals() {
+        // ANCHOR: decimal_columns
+        try (var fields = new Nervix.Fields()) {
+            // DECIMAL<10, 2> holds ten digits, two of them after the point, and VEC<DECIMAL<40, 4>>
+            // a list of 256-bit decimals.
+            fields.addDecimal("price", 10, 2, false, false);
+            fields.add("fees", Nervix.FieldType.LIST, 0, false, false).elementDecimal(40, 4);
+            try (var schema = fields.schema(); var builder = new Nervix.BatchBuilder(schema, 2)) {
+                var price = schema.fields(Nervix.Part.ROWS).get(0).levels().get(0).digits();
+                var fee = schema.fields(Nervix.Part.ROWS).get(1).levels().get(1).digits();
+                var prices = ByteBuffer.allocate(2 * price.width())
+                    .put(words(new BigDecimal("19.90"), price)).put(words(new BigDecimal("-0.05"), price)).array();
+                builder.fixed(0, 0, prices);
+                builder.offsets(1, 0, new long[] {0, 1, 1});
+                builder.fixed(1, 1, words(new BigDecimal("0.0001"), fee));
+                try (var batch = builder.finish()) {
+                    require(Arrays.equals(new BigDecimal[] {new BigDecimal("19.90"), new BigDecimal("-0.05")},
+                        batch.decimals(0, 0)), "decimals read back exactly, every digit of their scale kept");
+                    require(Arrays.equals(new BigDecimal[] {new BigDecimal("0.0001")}, batch.decimals(1, 1)),
+                        "a list's decimals read back exactly");
+                }
+            }
+        }
+        // ANCHOR_END: decimal_columns
+        try (var fields = new Nervix.Fields()) {
+            fields.addDecimal("price", 10, 2, false, false);
+            try (var schema = fields.schema(); var builder = new Nervix.BatchBuilder(schema, 1)) {
+                // Eleven digits do not fit DECIMAL<10, 2>, so the batch is refused before it is sent.
+                builder.fixed(0, 0, words(new BigDecimal("100000000.00"), new Nervix.Digits(11, 2)));
+                try {
+                    builder.finish().close();
+                    throw new AssertionError("a decimal with more digits than its field was accepted");
+                } catch (Nervix.InvalidArgumentException refused) {
+                    require(refused.getMessage().contains("more digits than DECIMAL<10, 2>"), refused.getMessage());
+                }
+            }
+            try {
+                fields.addDecimal("wide", 77, 2, false, false);
+                throw new AssertionError("77 digits were accepted");
+            } catch (Nervix.InvalidArgumentException refused) {
+                require(refused.getMessage().contains("precision 77 is outside 1 to 76"), refused.getMessage());
+            }
+            try {
+                fields.add("bare", Nervix.FieldType.DECIMAL, 0, false, false);
+                throw new AssertionError("a DECIMAL without digits was accepted");
+            } catch (Nervix.InvalidArgumentException refused) {
+                require(!refused.getMessage().isBlank(), "the refusal says why");
             }
         }
     }
