@@ -61,7 +61,7 @@ action; a diagnostic node whose deadlock diagnostics cannot start refuses to sta
 that arrives while the node is still starting is held rather than lost: it takes effect once startup
 completes.
 
-SIGHUP never stops a node. It asks the node to [reload its files](node-settings.md#reloading-node-files)
+SIGHUP never stops a node. It asks the node to [reload its files](node-file-reload.md)
 and logs `file reload signal received; reloading the node's files`. The signal thread only hands the
 request to the node's reload owner, so a reload whose file read never returns holds up neither a
 termination signal nor the forced exit a repeated one asks for. Once the node's stop was requested,

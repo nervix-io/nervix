@@ -49,8 +49,8 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
 use nervix_connector::{
-    BackoffHint, ConfiguredDeadline, EmitterFinish, EmitterFinishResult, EmitterHost,
-    EmitterOpenError, EmitterRecordPosition, EmitterRowRequest, EmitterStartResult,
+    BackoffHint, ClientConfigError, ConfiguredDeadline, EmitterFinish, EmitterFinishResult,
+    EmitterHost, EmitterOpenError, EmitterRecordPosition, EmitterRowRequest, EmitterStartResult,
     EmitterWriteError, EmitterWriteResult, HeldLine, Http2Windows, HttpClientConfig,
     MappedEmitterCarrier, MappedEmitterRows, MeasuredRequest, PreparedRowRequest,
     RejectedEmitterMember, RowRequest, RowRequestLimits, RowRequestOutcome, RowRequestPreparation,
@@ -96,8 +96,6 @@ mod transport;
 
 use request_memory::RequestMemory;
 use transport::TransportBody;
-
-const OTEL: &str = "otel";
 
 const MEASURED_REQUEST: &str = "OTEL export request";
 
@@ -518,21 +516,58 @@ enum OtelValueError {
 
 type OtelValueResult<T> = error_stack::Result<T, OtelValueError>;
 
-/// A configuration this emitter cannot start with.
-fn invalid_configuration(reason: impl std::fmt::Display) -> Report<EmitterOpenError> {
-    Report::new(EmitterOpenError::InvalidConfiguration { connector: OTEL })
-        .attach_printable(reason.to_string())
+/// Why an OTEL client's settings cannot open an emitter. A cause a library reported stays beneath
+/// the variant that names what it refuses.
+#[derive(Debug, Error)]
+enum OtelClientConfigError {
+    /// The `endpoint` is no address the transport can dial: the URL parser's or Tonic's error is
+    /// beneath.
+    #[error("invalid OTEL endpoint")]
+    Endpoint,
+    #[error("OTEL endpoint must use http or https, found '{scheme}'")]
+    EndpointScheme { scheme: String },
+    #[error("OTEL endpoint must include a host")]
+    EndpointHost,
+    #[error("invalid OTEL protocol '{protocol}'; expected 'grpc' or 'http/protobuf'")]
+    Protocol { protocol: String },
+    #[error("invalid OTEL compression '{compression}'; expected 'gzip'")]
+    Compression { compression: String },
+    /// Tonic refused the TLS configuration built from the client's files: its error is beneath.
+    #[error("invalid OTEL TLS configuration")]
+    Tls,
+    #[error("OTEL TLS files require an https endpoint")]
+    TlsWithoutHttps,
+    /// A `RESOURCE` attribute holds a value OTLP cannot carry: the value's error is beneath.
+    #[error("invalid OTEL RESOURCE attribute '{key}'")]
+    ResourceAttribute { key: String },
 }
 
-/// A failed export the host retries on its declared backoff.
-#[cfg_attr(
-    nervix_lint,
-    nervix::dispatch(
-        reason = "the caller supplies typed name and error conversions at the OTEL boundary"
-    )
-)]
-fn publish_failure(reason: impl std::fmt::Display) -> Report<EmitterWriteError> {
-    Report::new(EmitterWriteError::Publish { connector: OTEL }).attach_printable(reason.to_string())
+impl OtelClientConfigError {
+    /// The emitter's refusal to open with the settings this names.
+    fn refusal(self) -> Report<EmitterOpenError> {
+        OtlpEncoder::invalid_configuration(Report::new(self))
+    }
+}
+
+impl OtlpEncoder {
+    /// The one name every failure of an OTEL emitter carries, as the vocabulary displays the
+    /// connector its logs, metrics and traces entities share.
+    fn connector_name() -> &'static str {
+        ConnectorKind::Otel.keyword()
+    }
+
+    /// A configuration the emitter cannot open with. `cause` stays beneath the refusal, and its
+    /// rendering is the description the host shows for the emitter.
+    fn invalid_configuration<C: error_stack::Context>(
+        cause: Report<C>,
+    ) -> Report<EmitterOpenError> {
+        let description = format!("{cause:#}");
+        cause
+            .change_context(EmitterOpenError::InvalidConfiguration {
+                connector: Self::connector_name(),
+            })
+            .attach_printable(description)
+    }
 }
 
 /// Interprets the receiver's `Retry-After` using UTC at the point the answer arrives.
@@ -540,75 +575,48 @@ fn http_retry_after(headers: &HeaderMap) -> Option<BackoffHint> {
     BackoffHint::retry_after(headers, nervix_connector::physical_time::actual_utc_now())
 }
 
-/// A failed export the host retries, carrying the back-off hint the receiver stated with it, if
-/// any.
-fn publish_failure_after(
-    reason: impl std::fmt::Display,
-    hint: Option<BackoffHint>,
-) -> Report<EmitterWriteError> {
-    let failure = publish_failure(reason);
-    match hint {
-        Some(hint) => failure.attach(hint),
-        None => failure,
-    }
-}
-
-/// A refused export that no retry would change, such as a receiver that rejects this endpoint.
-#[cfg_attr(
-    nervix_lint,
-    nervix::dispatch(
-        reason = "the caller supplies typed name and error conversions at the OTEL boundary"
-    )
-)]
-fn misconfigured(reason: impl std::fmt::Display) -> Report<EmitterWriteError> {
-    Report::new(EmitterWriteError::Misconfigured { connector: OTEL })
-        .attach_printable(reason.to_string())
-}
-
 impl OtelClientSettings {
     fn parse(config: &[ClientConfigEntry]) -> EmitterStartResult<Self> {
         let schema = nervix_models::CreateClientOtel::<u64>::DECLARATION.config;
-        schema
-            .validate_rendered(config)
-            .change_context(EmitterOpenError::InvalidConfiguration { connector: OTEL })?;
+        schema.validate_rendered(config).change_context(
+            EmitterOpenError::InvalidConfiguration {
+                connector: OtlpEncoder::connector_name(),
+            },
+        )?;
 
         let endpoint = client_config_value(config, "endpoint", ConnectorKind::Otel)
-            .map_err(invalid_configuration)?;
+            .map_err(OtlpEncoder::invalid_configuration)?;
         let endpoint = url::Url::parse(&endpoint)
-            .map_err(|error| invalid_configuration(format!("invalid OTEL endpoint: {error}")))?;
+            .change_context(OtelClientConfigError::Endpoint)
+            .map_err(OtlpEncoder::invalid_configuration)?;
         if endpoint.scheme() != "http" && endpoint.scheme() != "https" {
-            return Err(invalid_configuration(format!(
-                "OTEL endpoint must use http or https, found '{}'",
-                endpoint.scheme()
-            )));
+            let scheme = endpoint.scheme().to_string();
+            return Err(OtelClientConfigError::EndpointScheme { scheme }.refusal());
         }
         if endpoint.host_str().is_none() {
-            return Err(invalid_configuration("OTEL endpoint must include a host"));
+            return Err(OtelClientConfigError::EndpointHost.refusal());
         }
 
         let protocol = client_config_value(config, "protocol", ConnectorKind::Otel)
-            .map_err(invalid_configuration)?;
+            .map_err(OtlpEncoder::invalid_configuration)?;
         let protocol = match protocol.as_str() {
             "grpc" => OtelProtocol::Grpc,
             "http/protobuf" => OtelProtocol::HttpProtobuf,
-            _ => {
-                return Err(invalid_configuration(format!(
-                    "invalid OTEL protocol '{protocol}'; expected 'grpc' or 'http/protobuf'"
-                )));
-            }
+            _ => return Err(OtelClientConfigError::Protocol { protocol }.refusal()),
         };
 
         let compression = match optional_client_config_value(config, "compression") {
             None => OtelCompression::None,
             Some("gzip") => OtelCompression::Gzip,
             Some(compression) => {
-                return Err(invalid_configuration(format!(
-                    "invalid OTEL compression '{compression}'; expected 'gzip'"
-                )));
+                let compression = compression.to_string();
+                return Err(OtelClientConfigError::Compression { compression }.refusal());
             }
         };
         let timeout = ConfiguredDeadline::timeout(config)
-            .change_context(EmitterOpenError::InvalidConfiguration { connector: OTEL })?
+            .change_context(EmitterOpenError::InvalidConfiguration {
+                connector: OtlpEncoder::connector_name(),
+            })?
             .verified("the OTEL schema above requires a positive timeout_ms")
             .bound();
         let headers = match optional_client_config_value(config, "headers") {
@@ -626,8 +634,11 @@ impl OtelClientSettings {
     }
 
     fn parse_headers(raw: &str) -> EmitterStartResult<Vec<HeaderPair>> {
-        let headers = PercentEncodedHeaders::parse(raw)
-            .change_context(EmitterOpenError::InvalidConfiguration { connector: OTEL })?;
+        let headers = PercentEncodedHeaders::parse(raw).change_context(
+            EmitterOpenError::InvalidConfiguration {
+                connector: OtlpEncoder::connector_name(),
+            },
+        )?;
         Ok(headers.into_pairs())
     }
 }
@@ -652,9 +663,9 @@ impl OtlpEncoder {
         } = config;
         // A node without its resolver cannot open the emitter at all, so that is reported before
         // anything its configuration says.
-        let dns = host
-            .dns()
-            .change_context(EmitterOpenError::Initialize { connector: OTEL })?;
+        let dns = host.dns().change_context(EmitterOpenError::Initialize {
+            connector: Self::connector_name(),
+        })?;
         let tls_policy = host.tls_policy();
         let client = OtelClient {
             transport: Self::transport_from_config(&config, &dns, &tls_policy)?,
@@ -671,7 +682,10 @@ impl OtlpEncoder {
             let value = attribute
                 .value
                 .any_value()
-                .map_err(|error| invalid_configuration(format!("{error:?}")))?;
+                .change_context_lazy(|| OtelClientConfigError::ResourceAttribute {
+                    key: attribute.key.clone(),
+                })
+                .map_err(Self::invalid_configuration)?;
             if let Some(value) = value {
                 attribute_values.push(KeyValue {
                     key: attribute.key,
@@ -714,12 +728,11 @@ impl OtlpEncoder {
         let settings = OtelClientSettings::parse(config)?;
         match settings.protocol {
             OtelProtocol::Grpc => {
-                let mut endpoint =
-                    Endpoint::from_shared(settings.endpoint.to_string()).map_err(|error| {
-                        invalid_configuration(format!("invalid OTEL endpoint: {error}"))
-                    })?;
-                let windows = Http2Windows::read(config, ConnectorKind::Otel.keyword())
-                    .map_err(|error| invalid_configuration(format!("{error:?}")))?;
+                let mut endpoint = Endpoint::from_shared(settings.endpoint.to_string())
+                    .change_context(OtelClientConfigError::Endpoint)
+                    .map_err(Self::invalid_configuration)?;
+                let windows = Http2Windows::read(config, Self::connector_name())
+                    .map_err(Self::invalid_configuration)?;
                 endpoint = endpoint
                     .timeout(settings.timeout)
                     .connect_timeout(settings.timeout)
@@ -736,32 +749,30 @@ impl OtlpEncoder {
                         .domain_name(host.to_string());
                     if let Some(ca_file) = tls.ca_file.as_ref() {
                         let ca = read_tls_file(ca_file, "OTEL TLS CA certificate")
-                            .map_err(invalid_configuration)?;
+                            .map_err(Self::invalid_configuration)?;
                         tls_config = tls_config.ca_certificate(Certificate::from_pem(ca));
                     }
                     match (&tls.cert_file, &tls.key_file) {
                         (Some(cert_file), Some(key_file)) => {
                             let cert = read_tls_file(cert_file, "OTEL TLS certificate")
-                                .map_err(invalid_configuration)?;
+                                .map_err(Self::invalid_configuration)?;
                             let key = read_tls_file(key_file, "OTEL TLS private key")
-                                .map_err(invalid_configuration)?;
+                                .map_err(Self::invalid_configuration)?;
                             tls_config = tls_config.identity(Identity::from_pem(cert, key));
                         }
                         (None, None) => {}
                         _ => {
-                            return Err(invalid_configuration(
-                                "OTEL TLS client authentication requires both 'tls_cert_file' and \
-                                 'tls_key_file'",
-                            ));
+                            return Err(Self::invalid_configuration(Report::new(
+                                ClientConfigError::IncompleteTlsIdentity,
+                            )));
                         }
                     }
-                    endpoint = endpoint.tls_config(tls_config).map_err(|error| {
-                        invalid_configuration(format!("invalid OTEL TLS configuration: {error}"))
-                    })?;
+                    endpoint = endpoint
+                        .tls_config(tls_config)
+                        .change_context(OtelClientConfigError::Tls)
+                        .map_err(Self::invalid_configuration)?;
                 } else if !tls.is_empty() {
-                    return Err(invalid_configuration(
-                        "OTEL TLS files require an https endpoint",
-                    ));
+                    return Err(OtelClientConfigError::TlsWithoutHttps.refusal());
                 }
                 // Tonic keeps the configured URI for authority and TLS. Its custom connector
                 // still wraps DNS, TCP and TLS in the endpoint's connection deadline.
@@ -781,10 +792,9 @@ impl OtlpEncoder {
                 })
             }
             OtelProtocol::HttpProtobuf => {
-                let client =
-                    HttpClientConfig::new(config, ConnectorKind::Otel.keyword(), dns, tls_policy)
-                        .build()
-                        .map_err(invalid_configuration)?;
+                let client = HttpClientConfig::new(config, Self::connector_name(), dns, tls_policy)
+                    .build()
+                    .map_err(Self::invalid_configuration)?;
                 let headers = Self::http_headers(&settings.headers)?;
                 Ok(OtelTransport::HttpProtobuf {
                     client,
@@ -799,10 +809,16 @@ impl OtlpEncoder {
     fn grpc_metadata(headers: &[HeaderPair]) -> EmitterStartResult<MetadataMap> {
         let mut metadata = MetadataMap::new();
         for pair in headers {
-            let key = MetadataKey::<Ascii>::from_bytes(pair.name().as_bytes())
-                .change_context(EmitterOpenError::InvalidConfiguration { connector: OTEL })?;
-            let value = MetadataValue::<Ascii>::from_str(pair.value())
-                .change_context(EmitterOpenError::InvalidConfiguration { connector: OTEL })?;
+            let key = MetadataKey::<Ascii>::from_bytes(pair.name().as_bytes()).change_context(
+                EmitterOpenError::InvalidConfiguration {
+                    connector: Self::connector_name(),
+                },
+            )?;
+            let value = MetadataValue::<Ascii>::from_str(pair.value()).change_context(
+                EmitterOpenError::InvalidConfiguration {
+                    connector: Self::connector_name(),
+                },
+            )?;
             metadata.insert(key, value);
         }
         Ok(metadata)
@@ -811,10 +827,16 @@ impl OtlpEncoder {
     fn http_headers(headers: &[HeaderPair]) -> EmitterStartResult<HeaderMap> {
         let mut parsed = HeaderMap::new();
         for pair in headers {
-            let name = HeaderName::from_bytes(pair.name().as_bytes())
-                .change_context(EmitterOpenError::InvalidConfiguration { connector: OTEL })?;
-            let value = HeaderValue::from_str(pair.value())
-                .change_context(EmitterOpenError::InvalidConfiguration { connector: OTEL })?;
+            let name = HeaderName::from_bytes(pair.name().as_bytes()).change_context(
+                EmitterOpenError::InvalidConfiguration {
+                    connector: Self::connector_name(),
+                },
+            )?;
+            let value = HeaderValue::from_str(pair.value()).change_context(
+                EmitterOpenError::InvalidConfiguration {
+                    connector: Self::connector_name(),
+                },
+            )?;
             parsed.insert(name, value);
         }
         Ok(parsed)
@@ -939,7 +961,9 @@ impl OtlpEncoder {
                 Err(error) => Err({
                     let reason = error.current_context().reason.clone();
                     error
-                        .change_context(EmitterWriteError::Publish { connector: OTEL })
+                        .change_context(EmitterWriteError::Publish {
+                            connector: Self::connector_name(),
+                        })
                         .attach_printable(reason)
                 }),
             }
@@ -2234,6 +2258,13 @@ mod prepared_request_tests;
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
+mod failure_report_tests;
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
 mod tests {
     use nervix_connector::BackoffHintSource;
     use nervix_dns::{DnsConfiguration, NameServers};
@@ -2245,7 +2276,7 @@ mod tests {
 
     use super::{grpc_response::CollectorStatus, *};
 
-    fn config(entries: &[(&str, &str)]) -> Vec<ClientConfigEntry> {
+    pub(super) fn config(entries: &[(&str, &str)]) -> Vec<ClientConfigEntry> {
         entries
             .iter()
             .map(|(key, value)| ClientConfigEntry {
@@ -2488,8 +2519,26 @@ mod tests {
         };
         assert_eq!(
             error.current_context(),
-            &EmitterWriteError::Publish { connector: OTEL },
+            &EmitterWriteError::Publish {
+                connector: ConnectorKind::Otel.keyword()
+            },
             "an unreachable receiver is a failure the host retries"
+        );
+        // The status tonic reported stays beneath the failure, typed, and the description the host
+        // shows names it by its code and message.
+        assert!(
+            matches!(
+                error.downcast_ref::<transport::OtelExportError>(),
+                Some(transport::OtelExportError::GrpcUnanswered)
+            ),
+            "{error:?}"
+        );
+        assert!(error.contains::<GrpcStatus>(), "{error:?}");
+        let description =
+            failure_report_tests::description(&error).assured("an export failure describes itself");
+        assert!(
+            description.starts_with("OTEL gRPC export ended without an answer from the receiver: "),
+            "{description}"
         );
         Ok(())
     }

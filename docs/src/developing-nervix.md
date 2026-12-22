@@ -312,7 +312,7 @@ or a certificate identity that disagrees with their protocol identity are reject
 resource transfer, and relay traffic use independent connection pools on this listener; bounded
 rkyv is the internal control encoding, while relay batches remain Arrow IPC.
 The server reads all three interconnect PEM files again only when SIGHUP asks it to [reload its
-files](node-settings.md#reloading-node-files). It applies a changed bundle only when the complete
+files](node-file-reload.md). It applies a changed bundle only when the complete
 replacement passes certificate, identity, and lifetime validation and every other file the reload
 reads passes too; an incomplete or invalid update leaves the active bundle in service until a later
 SIGHUP reads a corrected one.
