@@ -388,7 +388,7 @@ cat >"${tmp_dir}/registry-node.log" <<'EOF'
 2026-10-05T16:06:29.198981Z  INFO nervix_server::application::runtime_admission: runtime execution admitted after linearizable consensus catch-up committed_log_index=203
 2026-10-05T16:06:29.241000Z  INFO nervix_server::application::runtime_admission: published the registry view of an admitted revision revision=203 parameters_revision=1 domains=2 rebuilt=2 reused=0
 EOF
-admitted_ms="$(date -d 2026-10-05T16:06:29.198981Z +%s%3N)"
+admitted_ms="$(utc_epoch_ms 2026-10-05T16:06:29.198981Z)"
 parameter_wait='error: the node is waiting for a live cluster parameter publication'
 registry_read() {
     jq -nc --arg label "$1" --arg phase "$2" --argjson started_ms "$3" --argjson ended_ms "$4" \
