@@ -338,7 +338,7 @@ Feature: TLS files a client names and a node cannot use
         ON QUIESCE SUSPEND DECODE USING syslog_codec
         TO syslog_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
-    And these Plexus commands fail with "Syslog TLS server private key '{{identity}}/one-line.key' has a PEM section without an end"
+    And these Plexus commands fail with "invalid SYSLOG client config key 'tls_key_file': TLS server private key '{{identity}}/one-line.key' has a PEM section without an end"
       """
       START;
       """
@@ -348,6 +348,49 @@ Feature: TLS files a client names and a node cannot use
       | cluster_size |
       | 1            |
       | 3            |
+
+  # Every file here parses, so the TLS library is what refuses them: a certificate beside the key of
+  # another one, and an authority that is no certificate.
+  Scenario Outline: START says once why a Syslog listener cannot serve with the TLS files it read
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And node "node-1" has TLS resource directory "identity" for hosts "localhost"
+    And node "node-1" has TLS resource directory "other" for hosts "localhost"
+    And resource directory "identity" additionally contains
+      """
+      {"no-certificate.crt": "-----BEGIN CERTIFICATE-----\nAQ==\n-----END CERTIFICATE-----\n"}
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA syslog_message (message STRING);
+      CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_message;
+      CREATE RELAY syslog_events SCHEMA syslog_message UNPARAMETRIZED;
+      CREATE SYSLOG CLIENT syslog_main
+        CONFIG {
+          'protocol' = 'tls', 'addr' = '{{syslog_ingest_addr}}',
+          'tls_cert_file' = '{{identity}}/tls.crt', 'tls_key_file' = '{{<key_from>}}/tls.key'
+        } INGESTOR { 'max_connections' = '64', 'tls_client_ca_file' = '{{identity}}/<authority>' };
+      CREATE SYSLOG LISTENER INGESTOR syslog_in
+        FROM syslog_main MODE NO ACK
+        ON QUIESCE SUSPEND DECODE USING syslog_codec
+        TO syslog_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      """
+    And these Plexus commands fail with "<refused>: <reason>"
+      """
+      START;
+      """
+    Then the last command error message contains "<reason>" exactly once
+
+    Examples:
+      | cluster_size | key_from | authority          | refused                                                                                 | reason                                  |
+      | 1            | other    | ca.crt             | invalid SYSLOG TLS server identity                                                      | keys may not be consistent: KeyMismatch |
+      | 3            | other    | ca.crt             | invalid SYSLOG TLS server identity                                                      | keys may not be consistent: KeyMismatch |
+      | 1            | identity | no-certificate.crt | invalid SYSLOG client config key 'tls_client_ca_file' '{{identity}}/no-certificate.crt' | invalid peer certificate: BadEncoding   |
+      | 3            | identity | no-certificate.crt | invalid SYSLOG client config key 'tls_client_ca_file' '{{identity}}/no-certificate.crt' | invalid peer certificate: BadEncoding   |
 
   # The node is one process with one log, so a single server process shows what an operator's filter
   # lets into it. The NATS driver reads the files itself and logs every failed attempt to connect at
