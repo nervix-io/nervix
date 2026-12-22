@@ -48,6 +48,28 @@ fn endpoint(endpoint_type: EndpointType) -> RoutedEndpoint {
     RoutedEndpoint { kind }
 }
 
+/// The request or frame of a `client` that `route` lets through its one seat.
+fn borrowed(
+    route: &EndpointIntakeRoute<usize>,
+    client: EndpointType,
+) -> Option<EndpointHandoff<usize>> {
+    match route.seats()[0].borrow_for_handoff(client) {
+        SeatAdmission::Through(handoff) => Some(handoff),
+        SeatAdmission::Reseated | SeatAdmission::Ended => None,
+    }
+}
+
+/// The intakes the clients of `route` go through now.
+fn intakes(route: &EndpointIntakeRoute<usize>) -> Vec<usize> {
+    let mut intakes = Vec::new();
+    for seat in route.seats() {
+        if let SeatAdmission::Through(lease) = seat.lease(route.endpoint_type()) {
+            intakes.push(*lease.intake());
+        }
+    }
+    intakes
+}
+
 fn publication_keeps_every_route_of_a_domain_in_one_revision() {
     let routes = Arc::new(EndpointIntakeRoutes::<usize>::default());
     routes.replace_domain(
@@ -100,7 +122,7 @@ fn unbind_fences_retained_requests_and_preserves_a_concurrent_replacement() {
         &domain(),
         vec![(keys[0].clone(), endpoint(EndpointType::Websockets))],
     );
-    let preceding = routes.bind(identity(), 1, &keys);
+    let preceding = routes.bind(identity(), 1, EndpointReplies::Unanswered, &keys);
     let retained = routes
         .resolve("edge.example.com", "/events")
         .into_route()
@@ -110,15 +132,21 @@ fn unbind_fences_retained_requests_and_preserves_a_concurrent_replacement() {
     let ending = thread::spawn(move || ending_routes.unbind(&preceding, &ending_keys));
     let replacement_routes = routes.clone();
     let replacement_keys = keys.clone();
-    let replacing =
-        thread::spawn(move || replacement_routes.bind(identity(), 2, &replacement_keys));
+    let replacing = thread::spawn(move || {
+        replacement_routes.bind(
+            identity(),
+            2,
+            EndpointReplies::Unanswered,
+            &replacement_keys,
+        )
+    });
     let observing = thread::spawn(move || {
-        // A request admitted before unbind may finish with the intake it borrowed. Its route
-        // keeps that allocation alive; later admission always reads the source lifetime again.
-        let admitted = retained.bindings()[0].borrow_for_handoff();
+        // A frame admitted before unbind may finish with the intake it borrowed. Its lease keeps
+        // that allocation alive; later admission always reads the seat again.
+        let admitted = borrowed(&retained, EndpointType::Websockets);
         thread::yield_now();
-        if let Some((intake, _handoff)) = admitted {
-            assert_eq!(intake.as_deref(), Some(&1));
+        if let Some(handoff) = admitted {
+            assert_eq!(handoff.lease.intake(), &1);
         }
         retained
     });
@@ -126,21 +154,16 @@ fn unbind_fences_retained_requests_and_preserves_a_concurrent_replacement() {
     let replacement = replacing.join().assured(JOINS);
     let retained = observing.join().assured(JOINS);
     assert!(
-        retained.bindings()[0].intake().is_none(),
+        intakes(&retained).is_empty(),
         "completed unbind ends intake through the preceding table"
     );
-    assert_eq!(replacement.intake().as_deref(), Some(&2));
+    assert!(replacement.admits());
     let current = routes
         .resolve("edge.example.com", "/events")
         .into_route()
         .assured("the configured route remains installed");
-    let live: Vec<_> = current
-        .bindings()
-        .iter()
-        .filter_map(|binding| binding.intake().as_deref().copied())
-        .collect();
     assert_eq!(
-        live,
+        intakes(&current),
         vec![2],
         "unbind removes only the source lifetime it ended"
     );
@@ -154,7 +177,7 @@ fn graceful_unbind_waits_for_the_handoff_of_its_own_intake() {
             &domain(),
             vec![(keys[0].clone(), endpoint(EndpointType::Http))],
         );
-        let intake = routes.bind(identity(), 1, &keys);
+        let source = routes.bind(identity(), 1, EndpointReplies::Unanswered, &keys);
         let retained = routes
             .resolve("edge.example.com", "/events")
             .into_route()
@@ -162,8 +185,7 @@ fn graceful_unbind_waits_for_the_handoff_of_its_own_intake() {
         let (admitted, is_admitted) = oneshot::channel();
         let (finish, can_finish) = oneshot::channel();
         let request = spawn(async move {
-            let (intake, handoff) = retained.bindings()[0]
-                .borrow_for_handoff()
+            let handoff = borrowed(&retained, EndpointType::Http)
                 .assured("the source admits this request before it closes");
             admitted
                 .send(())
@@ -171,27 +193,31 @@ fn graceful_unbind_waits_for_the_handoff_of_its_own_intake() {
             can_finish
                 .await
                 .assured("the observer lets the handoff finish");
-            assert_eq!(intake.as_deref(), Some(&1));
+            assert_eq!(handoff.lease.intake(), &1);
             drop(handoff);
+            retained
         });
         is_admitted
             .await
             .assured("the request already borrows the intake");
-        routes.unbind(&intake, &keys);
-        let mut drained = std::pin::pin!(intake.wait_for_handoffs());
+        routes.unbind(&source, &keys);
+        let mut drained = std::pin::pin!(source.wait_for_handoffs());
         assert!(
             futures_util::poll!(drained.as_mut()).is_pending(),
             "the retiring source's routes are still needed by its admitted request"
         );
-        assert!(intake.borrow_for_handoff().is_none());
 
-        let replacement = routes.bind(identity(), 2, &keys);
-        let (_replacement_intake, _replacement_handoff) = replacement
-            .borrow_for_handoff()
+        routes.bind(identity(), 2, EndpointReplies::Unanswered, &keys);
+        let current = routes
+            .resolve("edge.example.com", "/events")
+            .into_route()
+            .assured("the replacement takes the route");
+        let _replacement_handoff = borrowed(&current, EndpointType::Http)
             .assured("the replacement admits its own request");
         finish.send(()).assured("the retiring request can finish");
         drained.await;
-        request.await.assured(JOINS);
+        let retained = request.await.assured(JOINS);
+        assert!(borrowed(&retained, EndpointType::Http).is_none());
     });
 }
 
@@ -213,13 +239,13 @@ fn domain_teardown_ends_intake_even_when_a_request_retains_the_table() {
         vec![(keys[0].clone(), endpoint(EndpointType::Http))],
     );
     routes.mark_installed();
-    routes.bind(identity(), 1, &keys);
+    routes.bind(identity(), 1, EndpointReplies::Unanswered, &keys);
     let ending_routes = routes.clone();
     let ending = thread::spawn(move || ending_routes.withdraw_domain(&domain()));
     let retained = routes.resolve("edge.example.com", "/events");
     ending.join().assured(JOINS);
     if let EndpointResolution::Routed(retained) = retained {
-        assert!(retained.bindings()[0].intake().is_none());
+        assert!(borrowed(&retained, EndpointType::Http).is_none());
     }
     assert!(matches!(
         routes.resolve("edge.example.com", "/events"),
@@ -240,7 +266,7 @@ fn a_stopping_domains_withdrawal_keeps_the_intake_a_retained_request_borrowed() 
         vec![(keys[0].clone(), endpoint(EndpointType::Http))],
     );
     routes.mark_installed();
-    let source = routes.bind(identity(), 1, &keys);
+    let source = routes.bind(identity(), 1, EndpointReplies::Unanswered, &keys);
     let withdrawing_routes = routes.clone();
     let withdrawing = thread::spawn(move || withdrawing_routes.withdraw_stopping_domain(&domain()));
     // A request resolves the route before or after the stop withdraws it. One that resolved it
@@ -249,8 +275,8 @@ fn a_stopping_domains_withdrawal_keeps_the_intake_a_retained_request_borrowed() 
     withdrawing.join().assured(JOINS);
     if let EndpointResolution::Routed(retained) = retained {
         assert_eq!(
-            retained.bindings()[0].intake().as_deref(),
-            Some(&1),
+            intakes(&retained),
+            vec![1],
             "a withdrawal never ends the intake a request borrowed"
         );
     }
@@ -261,7 +287,7 @@ fn a_stopping_domains_withdrawal_keeps_the_intake_a_retained_request_borrowed() 
         ),
         "a request that arrives after the withdrawal finds no route"
     );
-    assert_eq!(source.intake().as_deref(), Some(&1));
+    assert!(source.admits());
 }
 
 #[test]
@@ -277,8 +303,8 @@ fn a_source_that_ends_while_its_stop_is_called_off_is_never_published_again() {
         vec![(keys[0].clone(), endpoint(EndpointType::Http))],
     );
     routes.mark_installed();
-    let ending_source = routes.bind(identity(), 1, &keys);
-    let staying_source = routes.bind(identity(), 2, &keys);
+    let ending_source = routes.bind(identity(), 1, EndpointReplies::Unanswered, &keys);
+    let staying_source = routes.bind(identity(), 2, EndpointReplies::Unanswered, &keys);
     routes.withdraw_stopping_domain(&domain());
     let ending_routes = routes.clone();
     let ending_keys = keys.clone();
@@ -292,12 +318,12 @@ fn a_source_that_ends_while_its_stop_is_called_off_is_never_published_again() {
         .into_route()
         .assured("the called-off stop published the route again");
     assert_eq!(
-        current.bindings().len(),
+        current.seats().len(),
         1,
         "a source that ended while the stop was called off is never published again"
     );
-    assert_eq!(current.bindings()[0].intake().as_deref(), Some(&2));
-    assert_eq!(staying_source.intake().as_deref(), Some(&2));
+    assert_eq!(intakes(&current), vec![2]);
+    assert!(staying_source.admits());
 }
 
 #[test]
@@ -305,18 +331,15 @@ fn shuttle_endpoint_a_source_that_ends_while_its_stop_is_called_off_is_never_pub
     check_interleavings(a_source_that_ends_while_its_stop_is_called_off_is_never_published_again);
 }
 
-/// Invariant: a request that holds a source's route while the source hands over to a stand-in
-/// is admitted through one of them. Through the source, it is counted as the source's handoff,
-/// so the source's stop waits for it; otherwise it reaches the stand-in.
-fn a_request_racing_a_hand_over_reaches_the_source_or_its_stand_in() {
-    shuttle::future::block_on(async {
+/// Invariant: whoever holds a source's route while the source hands over to a stand-in is admitted
+/// through one of them. Through the source, it is counted as the source's handoff, so the source's
+/// stop waits for it; otherwise it reaches the stand-in.
+fn a_client_racing_a_hand_over_reaches_the_source_or_its_stand_in(client: EndpointType) {
+    shuttle::future::block_on(async move {
         let routes = Arc::new(EndpointIntakeRoutes::default());
         let keys = [key("/events")];
-        routes.replace_domain(
-            &domain(),
-            vec![(keys[0].clone(), endpoint(EndpointType::Http))],
-        );
-        let source = routes.bind(identity(), 1, &keys);
+        routes.replace_domain(&domain(), vec![(keys[0].clone(), endpoint(client))]);
+        let source = routes.bind(identity(), 1, EndpointReplies::Unanswered, &keys);
         let retained = routes
             .resolve("edge.example.com", "/events")
             .into_route()
@@ -326,32 +349,140 @@ fn a_request_racing_a_hand_over_reaches_the_source_or_its_stand_in() {
         let handing = thread::spawn(move || {
             handing_routes.hand_over(&handing_source, 2, &keys);
         });
-        let (lease, handoff) = retained.bindings()[0]
-            .borrow_for_handoff()
-            .assured("a request holding the source reaches the source or its stand-in");
-        let admitted_by = *lease.as_deref().assured("a borrowed lease has an intake");
+        let handoff = borrowed(&retained, client)
+            .assured("whoever holds the source's route reaches the source or its stand-in");
+        let admitted_by = *handoff.lease.intake();
         handing.join().assured(JOINS);
         if admitted_by == 1 {
             let mut drained = std::pin::pin!(source.wait_for_handoffs());
             assert!(
                 futures_util::poll!(drained.as_mut()).is_pending(),
-                "the stopping source waits for the request it admitted"
+                "the stopping source waits for the client it admitted"
             );
             drop(handoff);
             drained.await;
         } else {
-            assert_eq!(admitted_by, 2, "the request reaches the stand-in");
+            assert_eq!(admitted_by, 2, "the client reaches the stand-in");
         }
         let current = routes
             .resolve("edge.example.com", "/events")
             .into_route()
             .assured("the stand-in keeps the route");
-        assert_eq!(current.bindings().len(), 1);
-        assert_eq!(current.bindings()[0].intake().as_deref(), Some(&2));
+        assert_eq!(intakes(&current), vec![2]);
     });
 }
 
 #[test]
 fn shuttle_endpoint_a_request_racing_a_hand_over_reaches_the_source_or_its_stand_in() {
-    check_interleavings(a_request_racing_a_hand_over_reaches_the_source_or_its_stand_in);
+    check_interleavings(|| {
+        a_client_racing_a_hand_over_reaches_the_source_or_its_stand_in(EndpointType::Http);
+    });
+}
+
+#[test]
+fn shuttle_endpoint_a_frame_racing_a_hand_over_reaches_the_source_or_its_stand_in() {
+    check_interleavings(|| {
+        a_client_racing_a_hand_over_reaches_the_source_or_its_stand_in(EndpointType::Websockets);
+    });
+}
+
+/// Invariant: a connection that holds its route while a statement replaces its ingestor's source is
+/// never turned away. Each frame goes through the source, then the stand-in, then the next source,
+/// and never back to one the ingestor left: a frame can reach the stand-in only until the next
+/// source has the seat.
+fn a_connection_follows_its_ingestor_through_a_racing_rebuild() {
+    let routes = Arc::new(EndpointIntakeRoutes::default());
+    let keys = [key("/events")];
+    let definitions = || vec![(key("/events"), endpoint(EndpointType::Websockets))];
+    routes.replace_domain(&domain(), definitions());
+    let source = routes.bind(identity(), 1, EndpointReplies::Unanswered, &keys);
+    let opened = routes
+        .resolve("edge.example.com", "/events")
+        .into_route()
+        .assured("the connection opened on the initial route");
+    let rebuilding_routes = routes.clone();
+    let rebuilding = thread::spawn(move || {
+        rebuilding_routes.hand_over(&source, 2, &keys);
+        rebuilding_routes.replace_domain(&domain(), definitions());
+        rebuilding_routes.bind(identity(), 3, EndpointReplies::Unanswered, &keys)
+    });
+    let mut reached = 1;
+    for _ in 0..3 {
+        let handoff = borrowed(&opened, EndpointType::Websockets)
+            .assured("a frame of an open connection reaches its ingestor throughout the rebuild");
+        let intake = *handoff.lease.intake();
+        assert!(
+            reached <= intake,
+            "a connection never goes back to an intake its ingestor left"
+        );
+        reached = intake;
+        drop(handoff);
+        thread::yield_now();
+    }
+    let next = rebuilding.join().assured(JOINS);
+    assert!(next.admits());
+    assert_eq!(
+        intakes(&opened),
+        vec![3],
+        "the connection goes on with the ingestor's next source"
+    );
+}
+
+#[test]
+fn shuttle_endpoint_a_connection_follows_its_ingestor_through_a_racing_rebuild() {
+    check_interleavings(a_connection_follows_its_ingestor_through_a_racing_rebuild);
+}
+
+/// Invariant: a connection is told that its ingestor went on at another seat only once a client that
+/// connects again finds the ingestor there, so no reconnect is answered by a route without it.
+fn a_reseated_connection_reaches_its_ingestor_when_it_opens_again() {
+    let routes = Arc::new(EndpointIntakeRoutes::default());
+    let keys = [key("/events")];
+    routes.replace_domain(
+        &domain(),
+        vec![(keys[0].clone(), endpoint(EndpointType::Websockets))],
+    );
+    let source = routes.bind(identity(), 1, EndpointReplies::Unanswered, &keys);
+    let opened = routes
+        .resolve("edge.example.com", "/events")
+        .into_route()
+        .assured("the connection opened on the initial route");
+    let altering_routes = routes.clone();
+    let altering = thread::spawn(move || {
+        altering_routes.hand_over(&source, 2, &keys);
+        altering_routes.bind(identity(), 3, EndpointReplies::Acknowledged, &keys)
+    });
+    for _ in 0..3 {
+        match opened.seats()[0].borrow_for_handoff(EndpointType::Websockets) {
+            SeatAdmission::Through(handoff) => {
+                assert!(
+                    *handoff.lease.intake() < 3,
+                    "no frame of the connection reaches a source that replies otherwise"
+                );
+            }
+            SeatAdmission::Reseated => {
+                let reopened = routes
+                    .resolve("edge.example.com", "/events")
+                    .into_route()
+                    .assured("the endpoint keeps its route");
+                assert_eq!(
+                    intakes(&reopened),
+                    vec![3],
+                    "a client told to connect again reaches the ingestor's next source"
+                );
+            }
+            SeatAdmission::Ended => panic!("the ingestor goes on at the route"),
+        }
+        thread::yield_now();
+    }
+    assert!(altering.join().assured(JOINS).admits());
+    assert!(matches!(
+        opened.seats()[0].borrow_for_handoff(EndpointType::Websockets),
+        SeatAdmission::Reseated
+    ));
+}
+
+#[test]
+fn shuttle_endpoint_a_reseated_connection_reaches_its_ingestor_when_it_opens_again() {
+    check_interleavings(a_reseated_connection_reaches_its_ingestor_when_it_opens_again);
 }

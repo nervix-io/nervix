@@ -529,8 +529,9 @@ The shared mode vocabulary is:
 - `DROP` keeps the ingestor connection and protocol maintenance active but discards and counts every
   payload received during the quiesce.
 - `REJECT RETRY AFTER <duration>` is available only to `HTTP ENDPOINT` and `WEBSOCKETS ENDPOINT`.
-  HTTP requests and new WebSocket upgrades receive 503; HTTP includes `Retry-After`, rounded up to
-  whole seconds. Established WebSockets close with code 1013 (Try Again Later).
+  HTTP requests and new WebSocket upgrades receive 503 with `Retry-After`, rounded up to whole
+  seconds. An established WebSocket closes with code 1013 (Try Again Later) when it sends its next
+  payload; one that sends nothing meanwhile stays open.
 - `BUFFER MAX SIZE <bytes> RESPOND IMMEDIATE` retains what fits and sends HTTP 202 as soon as the
   body is buffered. An unacknowledged WebSocket buffers each frame that fits and sends no
   per-frame reply.
@@ -542,7 +543,9 @@ The shared mode vocabulary is:
   serving ingestor keeps its buffered bodies in arrival order ahead of new live input. A `STOP`, a
   `DROP INGESTOR` or the node's shutdown discards the pause buffer with its session and refuses the
   requests still waiting to enter the graph. A rebuild that stops the ingestor while the pause
-  holds keeps the buffer for the ingestor's next run.
+  holds keeps the buffer for the ingestor's next run, and the ingestor's WebSocket connections stay
+  open for it. See
+  [While A Statement Restarts The Ingestor](#while-a-statement-restarts-the-ingestor).
 
 A read already in progress when an ingestor quiesces ends without losing what it took from
 the transport: under `SUSPEND` those payloads still dispatch before the ingestor suspends, and under
@@ -4430,24 +4433,12 @@ and after signaling. JSON and YAML use text; CBOR and protobuf use binary. RAW c
 JSON text. A protobuf outbound message must represent both string fields; startup validates every
 fixed outcome before binding intake. The protocol's control frames retain their declared meaning.
 
-A WebSocket retains its selected route and signaling protocol throughout the connection. Stopping
-or replacing its ingestor ends that exact intake, including signaling data intake. An interrupted
-acknowledgement wait returns HTTP 503 or the equivalent WebSocket outcome frame. A request admitted
-before the ending may still finish. The next payload on a retained ended route closes with 1013.
-Open a new connection for a replacement ingestor.
+A WebSocket retains its selected route and signaling protocol throughout the connection. A payload
+that no ingestor of the route takes closes the connection with 1013 (Try Again Later), during
+signaling too. That payload was not taken, so the client opens a new connection and sends it again.
+An interrupted acknowledgement wait returns HTTP 503 or the equivalent WebSocket outcome frame. A
+request admitted before its ingestor ended may still finish.
 
-A statement that pauses a domain can rebuild the domain's execution, which stops the domain's
-ingestors on every node; an endpoint ingestor runs again only once the domain does. The endpoint
-keeps its route meanwhile, and the ingestor's quiesce, which stays engaged across the stop, answers
-in the ingestor's place as its `ON QUIESCE` mode declares: `BUFFER` keeps the request, answering 202
-at once under `RESPOND IMMEDIATE`, and `REJECT` answers 503 with `Retry-After`. The same holds for a
-request whose route was resolved while the stopped ingestor still ran, such as one still uploading
-its body when the ingestor stopped, and for each frame of a WebSocket connection opened before the
-stop. The ingestor's next run delivers what `BUFFER` kept. If the pause ends before that run
-starts, an HTTP request waits in the buffer for it and is answered once it is delivered, a new
-WebSocket upgrade is answered 503, and an established connection closes with 1013 on its next frame,
-so its client reaches the next run on a new connection. An ingestor whose input the statement
-replaces ends its quiesce instead, which refuses with 503 what it would have kept.
 Stopping a domain withdraws only its routes and intakes; other domains on the same host and path
 continue receiving requests. A withdrawn route returns HTTP 404.
 
@@ -4485,6 +4476,40 @@ The referenced resource bundle must contain:
 - `tls.crt`
 - `tls.key`
 - `ca.crt`
+
+#### While A Statement Restarts The Ingestor
+
+Some statements stop an endpoint's ingestor on every node and start it again. A statement that
+pauses a domain can rebuild the domain's execution, such as a `CREATE` that moves graph nodes to
+other servers or `ALTER PARAMETRIZER … SET MAX BRANCHES`, and the ingestor then runs again only once
+the domain does. An `ALTER` of the ingestor itself replaces it the same way. The endpoint keeps its
+route meanwhile, its WebSocket connections stay open, and the ingestor's `ON QUIESCE` mode decides
+what becomes of whatever arrives:
+
+- During the pause, `BUFFER` keeps each request and each WebSocket frame, answering a request with
+  202 at once under `RESPOND IMMEDIATE`. `REJECT` answers 503 with `Retry-After`, and a frame closes
+  its connection with 1013.
+- Between the end of the pause and the start of the ingestor's next run, `BUFFER` keeps what arrives
+  until that run delivers it, and answers it then, whatever its `RESPOND`. A new WebSocket client is
+  let in. `REJECT` goes on refusing with `Retry-After`. This time is usually well under a second.
+- The next run delivers what `BUFFER` kept first, in the order it arrived, and then takes whatever
+  arrives later. A WebSocket client therefore sees its connection go on: each frame it sent before,
+  during and after the statement is delivered once, in order.
+
+The same holds for a request whose route was resolved while the stopped ingestor still ran, such as
+one still uploading its body when the ingestor stopped. An ingestor whose input the statement
+replaces ends its quiesce instead, which refuses with 503 what it would have kept.
+
+A connection goes on only while what it opened under stays the same. It closes with 1013 at its next
+payload when:
+
+- the domain stopped, or the ingestor was dropped and no other ingestor of the endpoint takes the
+  payload;
+- the endpoint has another address or another signaling protocol;
+- the ingestor reads another endpoint, or changed between `MODE ACK` and `MODE NO ACK`.
+
+The client's new connection then finds the ingestor as it is now. An ingestor that is created later
+for the same endpoint reads only the connections opened after it started.
 
 ### `WEBSOCKETS CONNECTION`
 
@@ -4859,6 +4884,10 @@ signaling steps succeed, then delivers the retained messages in order before rea
 frames. A failed or cancelled handshake discards that attempt's queue. Without `ACCEPT DATA`,
 unmatched frames are discarded throughout signaling and ordinary payload reads begin after the
 handshake succeeds.
+
+A `WEBSOCKETS ENDPOINT` hands each accepted payload to its ingestors as it arrives, during signaling
+as after it. A payload that no ingestor takes closes the connection with 1013 without finishing the
+handshake.
 
 ### Sequencing And Captured State
 

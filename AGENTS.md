@@ -187,15 +187,21 @@ ownership. State the target contract and name any contradiction and the layer it
   projections of that one value, and clients and bindings read the typed value, never its rendering.
 - Branch runtime ownership and its relation to scheduling are defined in
   [A branch owns its runtime](#a-branch-owns-its-runtime).
-- Server endpoint definitions and bound intakes form one immutable host-and-path publication. A
-  request resolves it once, and a WebSocket connection keeps its selected route and signaling
-  protocol. An ingestor's close or drop ends its exact intake lifetime before the binding is withdrawn,
-  so retained routes reject further intake and cannot attach to a replacement ingestor; a request
-  admitted before that ending may finish through the intake it borrowed. A copy that ends inside its
-  ingestor's quiesce instead leaves a stand-in on its routes that admits only into that quiesce,
-  which outlives the copy: a request reaching the stand-in, or still holding the ended intake, follows
-  the ingestor's `ON QUIESCE` mode, and what the mode keeps reaches the next copy only through the
-  quiesce. A pause holds new intake through the quiesce alone, never through the domain's clock.
+- Server endpoint definitions and their ingestors' seats form one immutable host-and-path
+  publication. A request resolves it once, and a WebSocket connection keeps its route, the seats on
+  it and its signaling protocol. The copies of one ingestor take its seat in turn, so a connection
+  goes on with the next copy. A copy that ends inside its ingestor's quiesce leaves a stand-in in
+  the seat that admits only into that quiesce, which outlives the copy: a request or frame reaching
+  the stand-in, or still holding the ended intake, follows the ingestor's `ON QUIESCE` mode, and
+  what the mode keeps reaches the next copy only through the quiesce, oldest first. A connection
+  goes on only while what it opened under stays unchanged: the address, the signaling protocol and
+  whether its frames are answered. After any other change the ingestor has another seat, published
+  before the connection closes with 1013 at its next frame. An ingestor that ends outside a quiesce,
+  or whose quiesce a stop or a drop discards, ends its seats before they are withdrawn, so retained
+  routes reject further intake and never reach a replacement ingestor; a request admitted before
+  that ending may finish through the intake it borrowed. A frame no ingestor takes closes its
+  connection, during signaling too. A pause holds new intake through the quiesce alone, never
+  through the domain's clock.
 - Every server-side runtime entity that binds a configured listening port runs on every live node,
   with a listener independent of leadership and placement that stays present across every cluster
   event: leader changes, node joins, node restarts and recovery.

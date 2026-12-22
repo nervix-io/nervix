@@ -129,11 +129,12 @@ impl EndpointIntake {
             ModelKind::Ingestor,
             context.ingestor.clone(),
         );
+        let replies = intake.request.replies();
         let binding =
             self.runtime
                 .inner
                 .endpoint_intake_routes
-                .bind(identity, intake, &self.routes);
+                .bind(identity, intake, replies, &self.routes);
         self.bound = Some(binding.clone());
         binding
     }
@@ -182,7 +183,7 @@ impl EndpointIntakeStartPlan {
         if let EndpointRequestPlan::Ack { retry_after, .. } = &mode
             && route.kind.endpoint_type() == EndpointType::Websockets
         {
-            let Some(protocol) = route.kind.signaling_protocol() else {
+            let Some(installed) = route.kind.signaling_protocol() else {
                 return Err(ingestor.connector_start_failure(
                     IngestorConnectorStartError::EndpointAcknowledgementProtocolMissing {
                         endpoint,
@@ -194,7 +195,8 @@ impl EndpointIntakeStartPlan {
                     outcome,
                     retry_after: *retry_after,
                 };
-                protocol
+                installed
+                    .compiled()
                     .encode_acknowledgement(reply.value())
                     .change_context_lazy(|| {
                         IngestorConnectorStartError::EndpointAcknowledgementEncoding {
@@ -258,10 +260,11 @@ pub(super) mod tests {
     use nervix_models::{
         ClusterNodeName, ClusterSchedule, CodecJaqFormat, CodecJaqTransformations, CodecName,
         CodecWireFormat, CreateCodec, CreateEndpoint, CreateJsonWireSchema, CreateRelay,
-        CreateSchema, CreateVhost, DomainConfig, DomainPace, DomainState, DomainStatus,
-        EndpointIngestMode, EndpointName, HttpEndpointIngestor, JsonType, ParseAsType,
-        ProcessorOutputs, RelayName, RelayParametrization, RouteParametrization, SchemaField,
-        SchemaName, VhostName, WireSchemaField, WireSchemaName,
+        CreateSchema, CreateSignalingProtocol, CreateVhost, DomainConfig, DomainPace, DomainState,
+        DomainStatus, EndpointIngestMode, EndpointName, HttpEndpointIngestor, JsonType,
+        ParseAsType, ProcessorOutputs, RelayName, RelayParametrization, RouteParametrization,
+        SchemaField, SchemaName, SignalingProtocolName, SignalingProtocolOnConnect,
+        SignalingWireFormat, VhostName, WireSchemaField, WireSchemaName,
     };
     use nervix_primitives::sync::atomic::{AtomicUsize, Ordering};
     use nonzero_ext::nonzero;
@@ -272,8 +275,20 @@ pub(super) mod tests {
         runtime::{
             endpoint::{EndpointAdmission, EndpointDispatchOutcome},
             endpoint_acknowledgement::{EndpointAdmissionRefusal, EndpointInputRefusal},
+            endpoint_route_table::{EndpointIntakeLease, SeatAdmission},
         },
     };
+
+    /// The intake a request goes through at the first ingestor's seat on `route`, or `None` once
+    /// that ingestor takes none there.
+    fn bound_intake(
+        route: &ResolvedEndpointRoute,
+    ) -> Option<EndpointIntakeLease<EndpointIngestBinding>> {
+        match route.seats()[0].lease(route.endpoint_type()) {
+            SeatAdmission::Through(lease) => Some(lease),
+            SeatAdmission::Reseated | SeatAdmission::Ended => None,
+        }
+    }
 
     /// The request children the fixture's node registered for its endpoint ingestor `ingestor`.
     fn endpoint_requests(
@@ -322,14 +337,14 @@ pub(super) mod tests {
     }
 
     /// The JSON codec of the fixture's `event_wire` wire schema.
-    fn event_wire_format() -> CodecWireFormat {
+    pub(super) fn event_wire_format() -> CodecWireFormat {
         CodecWireFormat::Json {
             wire_schema: named::<WireSchemaName>("event_wire"),
         }
     }
 
     /// The quiesce that refuses requests while an ingestor is quiesced, naming a one-second retry.
-    fn reject_quiesce() -> IngestQuiesceMode {
+    pub(super) fn reject_quiesce() -> IngestQuiesceMode {
         IngestQuiesceMode::Reject {
             retry_after: "1s".to_string(),
         }
@@ -345,10 +360,10 @@ pub(super) mod tests {
     }
 
     /// One endpoint ingestor a fixture starts: its name, its mode and its quiesce.
-    struct EndpointIngestorFixture<'a> {
-        name: &'a IngestorName,
-        mode: EndpointIngestMode,
-        quiesce: IngestQuiesceMode,
+    pub(super) struct EndpointIngestorFixture<'a> {
+        pub(super) name: &'a IngestorName,
+        pub(super) mode: EndpointIngestMode,
+        pub(super) quiesce: IngestQuiesceMode,
     }
 
     /// Starts, on `runtime`, a running domain whose one endpoint ingestor reads `/events` on
@@ -362,6 +377,7 @@ pub(super) mod tests {
         start_endpoint_ingestors(
             runtime,
             domain,
+            EndpointType::Http,
             &[EndpointIngestorFixture {
                 name: ingestor,
                 mode: EndpointIngestMode::NoAck,
@@ -376,7 +392,7 @@ pub(super) mod tests {
     }
 
     /// The fixture's unpaced domain `domain` in `status`, as the committed state carries it.
-    fn fixture_domain(
+    pub(super) fn fixture_domain(
         domain: &DomainName,
         status: DomainStatus,
     ) -> BTreeMap<DomainName, DomainState> {
@@ -399,13 +415,13 @@ pub(super) mod tests {
 
     /// Pauses the fixture's running domain as applying a statement's pause does: the domain's
     /// clock publishes the pause, and then every ingestor's quiesce engages.
-    fn pause_fixture_domain(runtime: &Runtime, domain: &DomainName) {
+    pub(super) fn pause_fixture_domain(runtime: &Runtime, domain: &DomainName) {
         runtime.sync_domains(&fixture_domain(domain, DomainStatus::Paused));
         runtime.engage_domain_ingestor_quiesce(domain);
     }
 
     /// The relay rows the fixture's `events` relay delivers to a new subscription of `runtime`.
-    async fn subscribe_to_fixture_events(
+    pub(super) async fn subscribe_to_fixture_events(
         runtime: &Runtime,
         domain: &DomainName,
     ) -> RelaySubscriptionReceiver<RelayRecordBatch> {
@@ -430,7 +446,7 @@ pub(super) mod tests {
 
     /// The `user_id`s of the next `count` rows `delivered` receives, in the order it receives
     /// them, each batch within ten seconds. A batch can carry several of them.
-    async fn next_user_ids(
+    pub(super) async fn next_user_ids(
         delivered: &mut RelaySubscriptionReceiver<RelayRecordBatch>,
         count: usize,
         what: &str,
@@ -456,21 +472,37 @@ pub(super) mod tests {
     }
 
     /// Starts, on `runtime`, a running domain whose endpoint ingestors `ingestors` all read `/events`
-    /// on `edge.example.com` through one codec of `wire_format`, in the order given.
-    async fn start_endpoint_ingestors(
+    /// on `edge.example.com`, an endpoint of `endpoint_type`, through one codec of `wire_format`, in
+    /// the order given.
+    pub(super) async fn start_endpoint_ingestors(
         runtime: Runtime,
         domain: &DomainName,
+        endpoint_type: EndpointType,
         ingestors: &[EndpointIngestorFixture<'_>],
         wire_format: CodecWireFormat,
     ) -> Runtime {
         runtime.sync_domains(&fixture_domain(domain, DomainStatus::Running));
+        apply_endpoint_ingestors(&runtime, domain, endpoint_type, ingestors, wire_format).await;
+        runtime
+    }
 
+    /// Applies to `runtime` the schedule in which the fixture's domain declares exactly
+    /// `ingestors`, as [`start_endpoint_ingestors`] describes them. An ingestor the domain runs and
+    /// the schedule leaves out is dropped.
+    pub(super) async fn apply_endpoint_ingestors(
+        runtime: &Runtime,
+        domain: &DomainName,
+        endpoint_type: EndpointType,
+        ingestors: &[EndpointIngestorFixture<'_>],
+        wire_format: CodecWireFormat,
+    ) {
         let schema = named::<SchemaName>("event");
         let wire_schema = named::<WireSchemaName>("event_wire");
         let codec = named::<CodecName>("event_json");
         let relay = named::<RelayName>("events");
         let vhost = named::<VhostName>("edge");
         let endpoint = named::<EndpointName>("event_ingress");
+        let handshake = named::<SignalingProtocolName>("handshake");
         let mut models = vec![
             scheduled_model(Model::Schema(CreateSchema {
                 labels: Default::default(),
@@ -518,10 +550,45 @@ pub(super) mod tests {
                 name: endpoint.clone(),
                 on_vhost: vhost,
                 path: "/events".to_string(),
-                kind: nervix_models::EndpointKind::Http,
+                kind: match endpoint_type {
+                    EndpointType::Http => nervix_models::EndpointKind::Http,
+                    EndpointType::Websockets => nervix_models::EndpointKind::Websockets {
+                        signaling_protocol: Some(handshake.clone()),
+                    },
+                },
             })),
         ];
+        if let EndpointType::Websockets = endpoint_type {
+            // An acknowledged ingestor answers a frame in the endpoint's signaling format.
+            models.push(scheduled_model(Model::SignalingProtocol(
+                CreateSignalingProtocol {
+                    labels: Default::default(),
+                    name: handshake,
+                    format: SignalingWireFormat::Json,
+                    on_connect: SignalingProtocolOnConnect {
+                        accept_data: true,
+                        steps: Vec::new(),
+                        fail_matchers: Vec::new(),
+                        timeout: "1s".to_string(),
+                    },
+                },
+            )));
+        }
         for fixture in ingestors {
+            let source = match endpoint_type {
+                EndpointType::Http => IngestorEntity::from(HttpEndpointIngestor {
+                    endpoint: endpoint.clone(),
+                    mode: fixture.mode.clone(),
+                    quiesce: fixture.quiesce.clone(),
+                }),
+                EndpointType::Websockets => {
+                    IngestorEntity::from(nervix_models::WebsocketsEndpointIngestor {
+                        endpoint: endpoint.clone(),
+                        mode: fixture.mode.clone(),
+                        quiesce: fixture.quiesce.clone(),
+                    })
+                }
+            };
             models.push(scheduled_model(Model::Ingestor(CreateIngestor {
                 labels: Default::default(),
                 name: fixture.name.clone(),
@@ -530,11 +597,7 @@ pub(super) mod tests {
                     .with_parametrization(RouteParametrization::Unparametrized),
                 input: nervix_models::IngestorInput::Transport(
                     nervix_models::TransportIngestorInput {
-                        source: IngestorEntity::from(HttpEndpointIngestor {
-                            endpoint: endpoint.clone(),
-                            mode: fixture.mode.clone(),
-                            quiesce: fixture.quiesce.clone(),
-                        }),
+                        source,
                         codec: codec.clone(),
                     },
                 ),
@@ -554,7 +617,6 @@ pub(super) mod tests {
             )
             .await
             .expect("the endpoint ingestors' schedule applies");
-        runtime
     }
 
     #[nervix_primitives::test]
@@ -578,10 +640,9 @@ pub(super) mod tests {
             .resolve_endpoint("edge.example.com", "/events")
             .into_route()
             .assured("the fixture installs its endpoint route");
-        let routes = route.bindings()[0]
-            .intake()
-            .as_deref()
+        let routes = bound_intake(&route)
             .assured("the fixture starts its endpoint ingestor")
+            .intake()
             .graph
             .as_ref()
             .assured("the fixture's running ingestor has its graph")
@@ -812,9 +873,9 @@ pub(super) mod tests {
         // The routes are bound before the start returns, so a request that arrives right after it
         // is admitted, and the ingestor counts as ready at once.
         let bound = route
-            .bindings()
+            .seats()
             .iter()
-            .map(|binding| binding.identity().clone())
+            .map(|seat| seat.identity().clone())
             .collect::<Vec<_>>();
         assert_eq!(bound, vec![runtime_key]);
         let describe = runtime
@@ -851,8 +912,8 @@ pub(super) mod tests {
             .resolve_endpoint("edge.example.com", "/events")
             .into_route()
             .assured("ingestor stop retains the configured endpoint");
-        assert!(current.bindings().is_empty());
-        assert!(route.bindings()[0].intake().is_none());
+        assert!(current.seats().is_empty());
+        assert!(bound_intake(&route).is_none());
         assert_eq!(
             route.refusal(),
             Some(EndpointDispatchOutcome::NoAck(EndpointAdmission {
@@ -958,7 +1019,7 @@ pub(super) mod tests {
             })
         };
         nervix_primitives::time::timeout(Duration::from_secs(10), async {
-            while route.bindings()[0].intake().is_some() {
+            while bound_intake(&route).is_some() {
                 nervix_primitives::task::yield_now().await;
             }
         })
@@ -1119,6 +1180,72 @@ pub(super) mod tests {
             vec![1, 2],
             "the next copy delivers each kept request"
         );
+        runtime.shutdown().await;
+    }
+
+    /// A request can wait for its ingestor's pause to end, with no limit of its own, before it is
+    /// answered. A statement that drops the ingestor inside the pause leaves it nothing to wait
+    /// for, so it is refused at once.
+    #[nervix_primitives::test]
+    async fn a_request_waiting_out_a_pause_is_refused_once_its_ingestor_is_dropped() {
+        let domain = domain("default");
+        let ingestor = named::<IngestorName>("event_ingestor");
+        let runtime = Runtime::default();
+        attach_loopback_cluster(
+            &runtime,
+            &ClusterNodeName::parse("node-1").expect("valid node name"),
+        )
+        .await;
+        let runtime = start_endpoint_ingestors(
+            runtime,
+            &domain,
+            EndpointType::Http,
+            &[EndpointIngestorFixture {
+                name: &ingestor,
+                mode: EndpointIngestMode::NoAck,
+                quiesce: IngestQuiesceMode::EndpointBuffer {
+                    max_size: "1MiB".to_string(),
+                    response: nervix_models::EndpointPauseResponse::AfterResume,
+                },
+            }],
+            event_wire_format(),
+        )
+        .await;
+        let route = runtime
+            .resolve_endpoint("edge.example.com", "/events")
+            .into_route()
+            .expect("the endpoint is installed");
+
+        pause_fixture_domain(&runtime, &domain);
+        {
+            let cancellation = CancellationToken::new();
+            let mut waiting = std::pin::pin!(route.dispatch(
+                &runtime,
+                br#"{"user_id":1}"#,
+                IngestMetadataRow::headers(
+                    &NoIngestHeaders,
+                    &nervix_connector::NoIngestMetadata(0),
+                ),
+                &cancellation,
+            ));
+            assert_eq!(
+                futures_util::poll!(waiting.as_mut()),
+                std::task::Poll::Pending,
+                "the request waits for the pause to end"
+            );
+            apply_endpoint_ingestors(
+                &runtime,
+                &domain,
+                EndpointType::Http,
+                &[],
+                event_wire_format(),
+            )
+            .await;
+            let refused = nervix_primitives::time::timeout(Duration::from_secs(10), waiting)
+                .await
+                .expect("the request's wait ends with its ingestor");
+            assert!(!refused.is_accepted());
+        }
         runtime.shutdown().await;
     }
 
@@ -1311,6 +1438,7 @@ pub(super) mod tests {
         let runtime = start_endpoint_ingestors(
             Runtime::default(),
             &domain,
+            EndpointType::Http,
             &[
                 EndpointIngestorFixture {
                     name: &held,
@@ -1330,7 +1458,7 @@ pub(super) mod tests {
             .resolve_endpoint("edge.example.com", "/events")
             .into_route()
             .assured("the fixture installs its endpoint route");
-        assert_eq!(route.bindings().len(), 2);
+        assert_eq!(route.seats().len(), 2);
         let held_requests = endpoint_requests(&runtime, &domain, &held);
         let open_requests = endpoint_requests(&runtime, &domain, &open);
         let held_quiesce = runtime
@@ -1422,6 +1550,7 @@ pub(super) mod tests {
         let runtime = start_endpoint_ingestors(
             Runtime::with_executor(executor.clone()),
             &domain,
+            EndpointType::Http,
             &[EndpointIngestorFixture {
                 name: &ingestor,
                 mode: EndpointIngestMode::Ack {
@@ -1439,11 +1568,8 @@ pub(super) mod tests {
             .assured("the fixture installs its endpoint route");
         let requests = endpoint_requests(&runtime, &domain, &ingestor);
         {
-            let lease = route.bindings()[0].intake();
-            let binding = lease
-                .as_deref()
-                .assured("the fixture starts its endpoint ingestor");
-            let EndpointRequestPolicy::Ack(window) = &binding.request else {
+            let lease = bound_intake(&route).assured("the fixture starts its endpoint ingestor");
+            let EndpointRequestPolicy::Ack(window) = &lease.intake().request else {
                 panic!("the fixture's ingestor answers each request once acknowledged");
             };
             let _slot = window
@@ -1737,3 +1863,7 @@ pub(super) mod tests {
         runtime.shutdown().await;
     }
 }
+
+#[cfg(test)]
+#[path = "endpoint_websocket_tests.rs"]
+mod websocket_tests;

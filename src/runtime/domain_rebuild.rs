@@ -126,10 +126,10 @@ impl Runtime {
                     let signaling_protocol = match signaling_protocol {
                         None => None,
                         Some(name) => {
-                            let compiled = signaling_protocols.compiled(name).assured(
+                            let installed = signaling_protocols.installed(name).assured(
                                 "the domain plan resolved each endpoint signaling protocol",
                             );
-                            Some(compiled.clone())
+                            Some(installed.clone())
                         }
                     };
                     nervix_models::EndpointKind::Websockets { signaling_protocol }

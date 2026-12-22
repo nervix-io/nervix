@@ -35,6 +35,16 @@ pub(in crate::runtime) enum EndpointPauseIntake<'a> {
     },
 }
 
+impl IngestorQuiesceHandling {
+    /// Whether this handling keeps a new endpoint request, or the retry delay its refusal names.
+    fn endpoint_availability(self) -> Result<(), Option<Duration>> {
+        if let Self::EndpointBuffer { .. } = self {
+            return Ok(());
+        }
+        Err(self.retry_after())
+    }
+}
+
 impl IngestorQuiesceControl {
     /// Decides admission for a complete request. The live path only reads the pause publication
     /// and the retained count. Retention rechecks its decision under the queue lock so a request
@@ -72,17 +82,14 @@ impl IngestorQuiesceControl {
     /// Decides a complete request that reached this ingestor through the stand-in a copy of it left
     /// when the copy stopped while this quiesce was engaged. Nothing is let in live, since no copy
     /// runs behind a stand-in. While the quiesce holds, the mode decides as it does for any request.
-    /// Once it has ended, a request that `carries_over` to the ingestor's next copy, as an HTTP
-    /// request does, waits in the pause buffer until that copy delivers it, under the declared
-    /// `BUFFER` bound or the declared refusal; anything else is refused as an ended intake refuses
-    /// it, so a WebSocket connection reaches the next copy anew.
+    /// Once it has ended, a request waits in the pause buffer until the ingestor's next copy
+    /// delivers it, under the declared `BUFFER` bound, or is refused as the mode declares.
     pub(in crate::runtime) fn hold_endpoint(
         &self,
         payload: &[u8],
         metadata: IngestMetadataRow<'_>,
         observed_at: Timestamp,
         deadline: Option<nervix_primitives::time::Instant>,
-        carries_over: bool,
     ) -> EndpointPauseIntake<'_> {
         match self.decision() {
             IngestorQuiesceDecision::Quiesced { handling, .. }
@@ -92,13 +99,6 @@ impl IngestorQuiesceControl {
                 return EndpointPauseIntake::Refused {
                     cause: EndpointAdmissionRefusal::Suspended,
                     retry_after: handling.retry_after(),
-                };
-            }
-            IngestorQuiesceDecision::Open if !carries_over => {
-                self.record_rejected(1);
-                return EndpointPauseIntake::Refused {
-                    cause: EndpointAdmissionRefusal::IntakeEnded,
-                    retry_after: None,
                 };
             }
             _ => {}
@@ -223,13 +223,25 @@ impl IngestorQuiesceControl {
     /// Whether this ingestor's quiesce lets a new endpoint request in now, or the retry delay its
     /// refusal names. Nothing is counted, so a request answered elsewhere is not counted twice.
     pub(in crate::runtime) fn endpoint_availability(&self) -> Result<(), Option<Duration>> {
-        let IngestorQuiesceDecision::Quiesced { handling, .. } = self.decision() else {
-            return Ok(());
-        };
-        if let IngestorQuiesceHandling::EndpointBuffer { .. } = handling {
-            return Ok(());
+        match self.decision() {
+            IngestorQuiesceDecision::Open => Ok(()),
+            IngestorQuiesceDecision::Quiesced { handling, .. } => handling.endpoint_availability(),
         }
-        Err(handling.retry_after())
+    }
+
+    /// Whether the stand-in of this ingestor's stopped copy can keep a new endpoint request for the
+    /// next copy now, or the retry delay its refusal names. The declared mode answers for as long as
+    /// no copy runs, so also between the end of the quiesce and the start of the next copy. Nothing
+    /// is counted, as [`Self::endpoint_availability`] counts nothing.
+    pub(in crate::runtime) fn stand_in_availability(&self) -> Result<(), Option<Duration>> {
+        let published = self.published.load();
+        let handling = match published.decision {
+            IngestorQuiesceDecision::Open => {
+                IngestorQuiesceHandling::declared_by(&published.modes.active)
+            }
+            IngestorQuiesceDecision::Quiesced { handling, .. } => handling,
+        };
+        handling.endpoint_availability()
     }
 
     /// Admits a new endpoint request as [`Self::endpoint_availability`] decides, counting a

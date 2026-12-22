@@ -1,9 +1,11 @@
-//! Interleavings of resume and a client's departure from the endpoint pause buffer.
+//! Interleavings of the endpoint pause buffer with resume, a client's departure and the next copy of
+//! its ingestor.
 //!
 //! Layer: test harness.
-//! - **Owns.** Evidence that expiry and disconnect cannot replay an unadmitted request.
-//! - **Depends on.** The production pause buffer, response owner and Shuttle runner.
-//! - **Must not know.** Listener sockets or elapsed wall time.
+//! - **Owns.** Evidence that expiry and disconnect cannot replay an unadmitted request, and that a
+//!   connection's frames cross a statement that replaces its ingestor's copy once and in order.
+//! - **Depends on.** The production pause buffer, response owner, route table and Shuttle runner.
+//! - **Must not know.** Listener sockets, graphs or elapsed wall time.
 
 #![cfg_attr(
     nervix_lint,
@@ -17,15 +19,25 @@ use meticulous::OptionExt as _;
 use nervix_connector::{IngestMetadataRow, NoIngestHeaders, NoIngestMetadata};
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_models::{
-    DomainName, EndpointPauseResponse, HttpIngestorEntity, IngestQuiesceMode, IngestorEntityKind,
-    IngestorName, Timestamp, Unit,
+    DomainName, DomainNodeRef, EndpointPauseResponse, EndpointType, HttpIngestorEntity,
+    IngestQuiesceMode, IngestorEntityKind, IngestorName, ModelKind, Timestamp, Unit,
 };
-use nervix_primitives::task::spawn;
+use nervix_primitives::{
+    sync::blocking::Mutex,
+    task::{spawn, yield_now},
+};
 
 use super::*;
 use crate::{
     metrics::RuntimeMetrics,
-    runtime::ingestor_quiesce::{EndpointPauseIntake, IngestorQuiesceCause},
+    runtime::{
+        HttpRouteKey, RoutedEndpoint,
+        endpoint_acknowledgement::EndpointReplies,
+        endpoint_route_table::{
+            EndpointHandoff, EndpointIntakeRoute, EndpointIntakeRoutes, SeatAdmission,
+        },
+        ingestor_quiesce::{EndpointPauseIntake, IngestorQuiesceCause},
+    },
 };
 
 #[derive(Clone, Copy)]
@@ -34,7 +46,8 @@ enum ClientEnding {
     Disconnect,
 }
 
-fn pause_control() -> Arc<IngestorQuiesceControl> {
+/// The open quiesce of an ingestor that buffers a pause's requests and replies as `response` says.
+fn buffering_control(response: EndpointPauseResponse) -> Arc<IngestorQuiesceControl> {
     let metrics = RuntimeMetrics::default();
     let labels = metrics.register_ingestor_quiesce(
         &DomainName::parse("endpoint_check").assured("a valid domain"),
@@ -43,16 +56,20 @@ fn pause_control() -> Arc<IngestorQuiesceControl> {
         None,
         IngestorEntityKind::Http(HttpIngestorEntity::Endpoint),
     );
-    let control = IngestorQuiesceControl::new(
+    Arc::new(IngestorQuiesceControl::new(
         IngestQuiesceMode::EndpointBuffer {
             max_size: "1KiB".to_owned(),
-            response: EndpointPauseResponse::AfterResume,
+            response,
         },
         metrics,
         labels,
-    );
+    ))
+}
+
+fn pause_control() -> Arc<IngestorQuiesceControl> {
+    let control = buffering_control(EndpointPauseResponse::AfterResume);
     control.engage(IngestorQuiesceCause::EntityHold);
-    Arc::new(control)
+    control
 }
 
 fn ending_races_resume(ending: ClientEnding) {
@@ -264,8 +281,8 @@ fn admitted_request_races_a_pause() {
     });
 }
 
-/// Invariant: an HTTP request that a stand-in keeps once the quiesce has ended reaches the
-/// ingestor's next copy wherever the request lands in that copy's replay loop. The copy registers
+/// Invariant: a request that a stand-in keeps once the quiesce has ended reaches the ingestor's next
+/// copy wherever the request lands in that copy's replay loop. The copy registers
 /// for the retention's notification before it looks at the buffer again, so the request never
 /// waits for a later change; a missed notification would leave the replay parked with no runnable
 /// task, which Shuttle reports as a deadlock.
@@ -276,22 +293,7 @@ fn shuttle_endpoint_a_request_a_stand_in_keeps_wakes_the_next_copys_replay() {
 
 fn a_request_a_stand_in_keeps_wakes_the_next_copys_replay() {
     shuttle::future::block_on(async {
-        let metrics = RuntimeMetrics::default();
-        let labels = metrics.register_ingestor_quiesce(
-            &DomainName::parse("endpoint_check").assured("a valid domain"),
-            &IngestorName::parse("incoming").assured("a valid ingestor"),
-            Unit::SINGLE,
-            None,
-            IngestorEntityKind::Http(HttpIngestorEntity::Endpoint),
-        );
-        let control = Arc::new(IngestorQuiesceControl::new(
-            IngestQuiesceMode::EndpointBuffer {
-                max_size: "1KiB".to_owned(),
-                response: EndpointPauseResponse::Immediate,
-            },
-            metrics,
-            labels,
-        ));
+        let control = buffering_control(EndpointPauseResponse::Immediate);
         let replay_control = control.clone();
         let replay = spawn(async move {
             let mut observation = replay_control.observation();
@@ -306,14 +308,192 @@ fn a_request_a_stand_in_keeps_wakes_the_next_copys_replay() {
         });
         let metadata = IngestMetadataRow::headers(&NoIngestHeaders, &NoIngestMetadata(4));
         let EndpointPauseIntake::Waiting(_waiting) =
-            control.hold_endpoint(b"kept", metadata, Timestamp::from_unix_nanos(1), None, true)
+            control.hold_endpoint(b"kept", metadata, Timestamp::from_unix_nanos(1), None)
         else {
-            panic!("a stand-in keeps an HTTP request for the next copy once the quiesce has ended");
+            panic!("a stand-in keeps a request for the next copy once the quiesce has ended");
         };
         assert_eq!(
             replay.await.assured("the replay task terminates"),
             b"kept".to_vec(),
             "the next copy delivers the request the stand-in kept"
         );
+    });
+}
+
+/// What takes the frames of the connection below at its ingestor's seat.
+enum ConnectionIntake {
+    /// A running copy of the ingestor.
+    Copy,
+    /// The stand-in a stopped copy left.
+    StandIn,
+}
+
+/// The frames the connection sends, one after the other.
+const FRAMES: [&[u8]; 3] = [b"first", b"second", b"third"];
+
+/// The frames the ingestor's copies handed to the graph, in that order.
+type DeliveredFrames = Arc<Mutex<Vec<Vec<u8>>>>;
+
+/// Sends one frame of an open connection, as its endpoint does: through whoever has the ingestor's
+/// seat when the frame arrives, and holding the next frame until this one is let in, kept or
+/// answered.
+async fn send_frame(
+    opened: &EndpointIntakeRoute<ConnectionIntake>,
+    control: &IngestorQuiesceControl,
+    delivered: &DeliveredFrames,
+    frame: &[u8],
+) {
+    let SeatAdmission::Through(EndpointHandoff { lease, token }) =
+        opened.seats()[0].borrow_for_handoff(EndpointType::Websockets)
+    else {
+        panic!("a statement that replaces the ingestor's copy turns no frame away");
+    };
+    let metadata = IngestMetadataRow::headers(&NoIngestHeaders, &NoIngestMetadata(frame.len()));
+    let arrived = Timestamp::from_unix_nanos(1);
+    let intake = match lease.intake() {
+        ConnectionIntake::Copy => control.pause_endpoint(frame, metadata, arrived, None),
+        ConnectionIntake::StandIn => control.hold_endpoint(frame, metadata, arrived, None),
+    };
+    match intake {
+        EndpointPauseIntake::Live => {
+            // The copy decodes the frame before it hands the records over, and its stop waits.
+            yield_now().await;
+            delivered.lock().push(frame.to_vec());
+            drop(token);
+        }
+        EndpointPauseIntake::Buffered => {}
+        EndpointPauseIntake::Waiting(wait) => {
+            drop(token);
+            let outcome = wait
+                .finish_until(&CancellationToken::new(), pending())
+                .await;
+            assert_eq!(outcome, EndpointRequestOutcome::Completed);
+        }
+        EndpointPauseIntake::Refused { cause, .. } => {
+            panic!("the pause buffer has room for every frame, but refused one: {cause:?}")
+        }
+    }
+}
+
+/// Delivers what the quiesce kept, oldest first, as a copy of the ingestor does while it runs, until
+/// the connection sent its last frame and nothing is left.
+async fn replay_kept_frames(
+    control: &IngestorQuiesceControl,
+    delivered: &DeliveredFrames,
+    sent: &CancellationToken,
+) {
+    let mut observation = control.observation();
+    loop {
+        let all_sent = sent.is_cancelled();
+        if let Some(retained) = control.take_buffered() {
+            let frame = retained.payload().payload().to_vec();
+            yield_now().await;
+            delivered.lock().push(frame);
+            let Some(reply) = retained.reply() else {
+                retained.finish();
+                continue;
+            };
+            assert!(reply.admit(), "the connection waits for its frame's reply");
+            let mut delivery = retained.into_endpoint(control);
+            delivery
+                .reply
+                .take()
+                .assured("the admitted frame owns the reply")
+                .answer(EndpointPauseOutcome::Finished(
+                    EndpointRequestOutcome::Completed,
+                ));
+            continue;
+        }
+        if all_sent {
+            return;
+        }
+        nervix_primitives::select! {
+            () = control.wait_for_change_or_delivery(&mut observation) => {}
+            () = sent.cancelled() => {}
+        }
+    }
+}
+
+/// Invariant: a statement that stops the copy of a connection's ingestor inside a pause, ends the
+/// pause and then starts the next copy turns no frame of the connection away, and the ingestor
+/// delivers each once, in the order the connection sent them. That holds wherever a frame lands: let
+/// in live by either copy, kept by the pause, or kept by the stand-in once the pause has ended.
+fn a_connections_frames_cross_a_rebuild_once_and_in_order(response: EndpointPauseResponse) {
+    shuttle::future::block_on(async move {
+        let domain = DomainName::parse("endpoint_check").assured("a valid domain");
+        let ingestor = IngestorName::parse("incoming").assured("a valid ingestor");
+        let identity = DomainNodeRef::node_in(domain.clone(), ModelKind::Ingestor, ingestor);
+        let key = HttpRouteKey {
+            host: "edge.example.com".to_owned(),
+            path: "/events".to_owned(),
+        };
+        let definitions = vec![(
+            key.clone(),
+            RoutedEndpoint {
+                kind: nervix_models::EndpointKind::Websockets {
+                    signaling_protocol: None,
+                },
+            },
+        )];
+        let replies = match response {
+            EndpointPauseResponse::Immediate => EndpointReplies::Unanswered,
+            EndpointPauseResponse::AfterResume => EndpointReplies::Acknowledged,
+        };
+        let control = buffering_control(response);
+        let routes = Arc::new(EndpointIntakeRoutes::default());
+        routes.replace_domain(&domain, definitions.clone());
+        let keys = [key];
+        let stopping = routes.bind(identity.clone(), ConnectionIntake::Copy, replies, &keys);
+        let opened = routes
+            .resolve(&keys[0].host, &keys[0].path)
+            .into_route()
+            .assured("the connection opened on the published route");
+        let delivered: DeliveredFrames = Arc::new(Mutex::new(Vec::new()));
+        let sent = CancellationToken::new();
+
+        let statement = {
+            let control = control.clone();
+            let delivered = delivered.clone();
+            let sent = sent.clone();
+            spawn(async move {
+                control.engage(IngestorQuiesceCause::DomainPause);
+                routes.hand_over(&stopping, ConnectionIntake::StandIn, &keys);
+                stopping.wait_for_handoffs().await;
+                routes.replace_domain(&domain, definitions);
+                control.release(IngestorQuiesceCause::DomainPause);
+                routes.bind(identity, ConnectionIntake::Copy, replies, &keys);
+                replay_kept_frames(&control, &delivered, &sent).await;
+            })
+        };
+        let connection = {
+            let control = control.clone();
+            let delivered = delivered.clone();
+            spawn(async move {
+                for frame in FRAMES {
+                    send_frame(&opened, &control, &delivered, frame).await;
+                }
+                sent.cancel();
+            })
+        };
+        connection.await.assured("the connection terminates");
+        statement.await.assured("the statement terminates");
+        assert_eq!(*delivered.lock(), FRAMES);
+        assert_eq!(control.counters().buffered_records, 0);
+        assert_eq!(control.counters().dropped_total, 0);
+        assert_eq!(control.counters().rejected_total, 0);
+    });
+}
+
+#[test]
+fn shuttle_endpoint_an_unacknowledged_connections_frames_cross_a_rebuild_once_and_in_order() {
+    check_interleavings(|| {
+        a_connections_frames_cross_a_rebuild_once_and_in_order(EndpointPauseResponse::Immediate);
+    });
+}
+
+#[test]
+fn shuttle_endpoint_an_acknowledged_connections_frames_cross_a_rebuild_once_and_in_order() {
+    check_interleavings(|| {
+        a_connections_frames_cross_a_rebuild_once_and_in_order(EndpointPauseResponse::AfterResume);
     });
 }

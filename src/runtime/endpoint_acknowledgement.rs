@@ -33,6 +33,16 @@ pub(super) enum EndpointRequestPolicy {
     Ack(EndpointRequestWindow),
 }
 
+/// Whether an endpoint ingestor replies to the frames it takes. A client learns it when it
+/// connects, so a connection goes on only with copies of an ingestor that reply alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EndpointReplies {
+    /// `MODE ACK` replies to every frame with its outcome.
+    Acknowledged,
+    /// `MODE NO ACK` replies to none.
+    Unanswered,
+}
+
 /// An acknowledged ingestor's response window. A copy of it shares the window's capacity.
 #[derive(Clone)]
 pub(super) struct EndpointRequestWindow {
@@ -74,6 +84,14 @@ impl EndpointRequestPolicy {
             }),
         }
     }
+
+    pub(super) fn replies(&self) -> EndpointReplies {
+        match self {
+            Self::NoAck => EndpointReplies::Unanswered,
+            Self::Ack(_) => EndpointReplies::Acknowledged,
+        }
+    }
+
     pub(super) fn has_capacity(&self) -> bool {
         match self {
             Self::NoAck => true,

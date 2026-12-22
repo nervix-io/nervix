@@ -13,14 +13,17 @@
 use std::future::pending;
 
 use nervix_model_harness::shuttle::check_interleavings;
-use nervix_models::{DomainName, DomainNodeRef, IngestorName, ModelKind};
+use nervix_models::{DomainName, DomainNodeRef, EndpointType, IngestorName, ModelKind};
 use nervix_primitives::{
     sync::{Arc, oneshot},
     task::spawn,
 };
 
 use super::*;
-use crate::runtime::{HttpRouteKey, RoutedEndpoint, endpoint_route_table::EndpointIntakeRoutes};
+use crate::runtime::{
+    HttpRouteKey, RoutedEndpoint,
+    endpoint_route_table::{EndpointIntakeRoutes, SeatAdmission},
+};
 
 const JOIN: &str = "a panicking check task fails its Shuttle execution";
 
@@ -127,7 +130,12 @@ fn ending_a_retained_intake_resolves_its_held_response_and_preserves_replacement
                 },
             )],
         );
-        let binding = routes.bind(identity.clone(), (), std::slice::from_ref(&key));
+        let binding = routes.bind(
+            identity.clone(),
+            (),
+            EndpointReplies::Acknowledged,
+            std::slice::from_ref(&key),
+        );
         let retained = routes
             .resolve(&key.host, &key.path)
             .into_route()
@@ -136,8 +144,12 @@ fn ending_a_retained_intake_resolves_its_held_response_and_preserves_replacement
         let held_window = window.clone();
         let (started, is_started) = oneshot::channel();
         let response = spawn(async move {
+            let SeatAdmission::Through(lease) = retained.seats()[0].lease(EndpointType::Http)
+            else {
+                panic!("the bound source takes the request");
+            };
             held_window
-                .run_until(retained.bindings()[0].interrupted(), pending(), async {
+                .run_until(lease.interrupted(), pending(), async {
                     started.send(()).assured("the observer waits for admission");
                     pending::<EndpointRequestOutcome>().await
                 })
@@ -146,7 +158,12 @@ fn ending_a_retained_intake_resolves_its_held_response_and_preserves_replacement
         is_started
             .await
             .assured("the response is held by the exact source lifetime");
-        let replacement = routes.bind(identity, (), std::slice::from_ref(&key));
+        let replacement = routes.bind(
+            identity,
+            (),
+            EndpointReplies::Acknowledged,
+            std::slice::from_ref(&key),
+        );
         binding.interrupt();
         routes.unbind(&binding, std::slice::from_ref(&key));
         assert_eq!(
@@ -154,12 +171,12 @@ fn ending_a_retained_intake_resolves_its_held_response_and_preserves_replacement
             EndpointRequestOutcome::Interrupted
         );
         assert_eq!(window.available_slots(), 1);
-        assert!(replacement.intake().is_some());
+        assert!(replacement.admits());
         let current = routes
             .resolve(&key.host, &key.path)
             .into_route()
             .assured("the replacement remains bound");
-        assert_eq!(current.bindings().len(), 1);
+        assert_eq!(current.seats().len(), 1);
     });
 }
 

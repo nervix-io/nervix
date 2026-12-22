@@ -1047,7 +1047,9 @@ impl IngestorQuiesceControl {
         }
     }
 
-    pub(super) fn terminate(&self) {
+    /// Ends this quiesce for good: drops what it still retains and refuses each request that waits
+    /// there, or arrives later. Returns how many payloads it dropped.
+    pub(super) fn terminate(&self) -> usize {
         let dropped = {
             let mut buffer = self.buffer.lock();
             let dropped = buffer.retained_records();
@@ -1058,6 +1060,7 @@ impl IngestorQuiesceControl {
         };
         self.sync_buffered_metrics();
         self.record_dropped(dropped.arch_into());
+        dropped
     }
 }
 

@@ -792,12 +792,12 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/__fuzz__/runtime__endpoint_route_table__tests__bolero_endpoint_sequences_preserve_visible_routes_and_intake_lifetimes/corpus"
-domain_version = 4
+domain_version = 5
 features = []
 id = "endpoint-route-table"
-invariant = "Bind, unbind, a source's hand-over to a stand-in, the ending of an ingestor's stand-ins, replace, teardown, a stopping domain's withdrawal and its calling off, and installation publish exactly the configured routes with their live sources and stand-ins in creation order, keep a stand-in on a route its domain still publishes until the next source of its identity binds, preserve other domains, keep a withdrawn source's intake until it ends, let retained routes admit an ended source lifetime only through the stand-in it handed over to, and report a missing route as final only in an installed table."
+invariant = "Bind, unbind, a source's hand-over to a stand-in, the ending of an ingestor's stand-ins, replace, teardown, a stopping domain's withdrawal and its calling off, and installation publish exactly the configured routes with the seats of their live sources and stand-ins in creation order, preserve other domains, keep a withdrawn source's intake until it ends, and report a missing route as final only in an installed table. A stand-in keeps its seat on a route its domain still publishes until the next source of its ingestor binds, and shares a route with no other seat of that ingestor. A retained route admits a request through whoever has the ingestor's seat, and a connection only through an intake that replies to frames as the one it opened with, behind the definition it opened with."
 manifest = "Cargo.toml"
-max_input_bytes = 64
+max_input_bytes = 128
 package = "nervix-server"
 random_iterations = 256
 source = "src/runtime/endpoint_route_table_tests.rs"

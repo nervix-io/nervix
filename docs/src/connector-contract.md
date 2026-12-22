@@ -5683,17 +5683,21 @@ scheduled, so a capped hint reads shorter there.
 - **Server endpoint intake.** `HTTP ENDPOINT` and `WEBSOCKETS ENDPOINT` ingestors share one
   server-owned intake; each head names the protocol its endpoint serves, and the registry refuses an
   endpoint of another `TYPE` before activation. The endpoint ingestor binds one prepared intake
-  lifetime to all of its configured routes before reporting readiness. Domain definitions and bound lifetimes share one
-  immutable publication. HTTP resolves it once per request; a WebSocket retains its route and
-  signaling protocol for the connection, including data accepted during signaling. Close or drop
-  ends that exact lifetime before withdrawing it, so a retained route cannot attach to a replacement
-  ingestor. A request already holding an intake may finish. Configured routes without a live intake
-  reject with HTTP 503, and after signaling an established WebSocket closes with 1013 on its next
-  refused payload. A lifetime that ends inside its ingestor's quiesce, as the rebuild of a paused
-  domain ends it, leaves a stand-in that admits only into that quiesce: a request on the route, or
-  one still holding the ended intake, follows `ON QUIESCE`, and the ingestor's next lifetime delivers
-  what the quiesce kept. Once the quiesce has ended, an HTTP request the stand-in takes waits there
-  for that next lifetime, and an established WebSocket closes with 1013 on its next payload.
+  lifetime to its seat on each of its configured routes before reporting readiness. Domain
+  definitions and seats share one immutable publication. HTTP resolves it once per request; a
+  WebSocket retains its route, the seats on it and its signaling protocol for the connection,
+  including data accepted during signaling. The lifetimes of one ingestor take its seat in turn, so
+  a connection goes on with the next one. A lifetime that ends inside its ingestor's quiesce, as the
+  rebuild of a paused domain ends it, leaves a stand-in in its seat that admits only into that
+  quiesce: a request on the route, a connection's next frame, or whatever still holds the ended
+  intake follows `ON QUIESCE`, and the ingestor's next lifetime delivers what the quiesce kept. Once
+  the quiesce has ended, what the stand-in takes waits there for that next lifetime. An ending
+  outside a quiesce ends the seat before withdrawing it, so a retained route cannot attach to a
+  replacement ingestor. A request already holding an intake may finish. Configured routes without a
+  live intake reject with HTTP 503, and an established WebSocket closes with 1013 on its next
+  refused payload, during signaling too. An ingestor whose next lifetime replies to frames
+  otherwise, or whose route changed its signaling protocol, takes another seat, and the connections
+  of the first close the same way.
   Domain teardown removes only that domain's definitions and ends its bound lifetimes, preserving
   other domains publishing the same host and path. The host continues to own quiesce, buffering,
   decoding, routing, flush cadence, and error reporting.
@@ -5707,9 +5711,10 @@ scheduled, so a capped hint reads shorter there.
   `MODE ACK MAX <n> ACK TIMEOUT <duration>` gives each node's intake an explicit 1–65,535-response
   window. Immediate permit admission holds one response through the payload's existing ACK root;
   codec or local route refusal yields HTTP 400, successful graph completion 200, and downstream
-  NACK, timeout, full capacity or intake ending 503 with the declared `RETRY AFTER`. ACK requires
-  reject-only quiesce. Intake stop observes the quiesce owner's publication; exact ingestor ending
-  cancels the lifetime before publishing absence. A resumable quiesce preserves admitted work.
+  NACK, timeout, full capacity or intake ending 503 with the declared `RETRY AFTER`. ACK requires a
+  quiesce that rejects or that buffers and responds after resume. Intake stop observes the quiesce
+  owner's publication; exact ingestor ending cancels the lifetime before vacating its seat. A
+  resumable quiesce preserves admitted work.
   The host projects only the existing client outcome class and cause into the public object;
   diagnostics retain their ordinary error owner. WebSocket ACK requires an explicit signaling
   protocol whose outbound encoder can represent every fixed outcome. Its optional data-emitter reply

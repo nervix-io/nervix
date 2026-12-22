@@ -451,14 +451,14 @@ behalf of the stop. An endpoint refuses new requests outright, without offering 
 During a pause an endpoint can keep a request waiting for resume. A stop ends the wait and
 discards the body if it is still in the pause buffer.
 
-Endpoint ingestor close and terminal table clearing end each exact intake lifetime before withdrawing
-its binding. HTTP requests and WebSocket sessions that retained a route then see absent intake on
-later admission; a replacement ingestor does not reopen that retained lifetime. Only an ingestor
-whose quiesce is engaged when it closes leaves a stand-in that admits into that quiesce, and a
-node's termination engages the quiesce of every ingestor with its shutdown cause, which refuses
-whatever the mode, so the stand-in refuses too. A request already
-holding an intake lease may finish within the listeners' grace period. Endpoint definitions and
-intake leases are volatile publications and are reconstructed from the installed revision on startup.
+Endpoint ingestor close and terminal table clearing end each ingestor's seats before withdrawing
+them. HTTP requests and WebSocket sessions that retained a route then find no intake on later
+admission, and no replacement ingestor takes a seat that ended. Only an ingestor whose quiesce is
+engaged when it closes leaves a stand-in that admits into that quiesce, and a node's termination
+engages the quiesce of every ingestor with its shutdown cause, which refuses whatever the mode, so
+the stand-in refuses too. A request already holding an intake lease may finish within the listeners'
+grace period. Endpoint definitions and intake leases are volatile publications and are reconstructed
+from the installed revision on startup.
 
 The HTTP and HTTPS listeners stop accepting connections and ask their existing connections to
 finish active responses. The admission token also wakes held endpoint ACK waits, before the save

@@ -590,13 +590,9 @@ impl Runtime {
             nervix_primitives::task::consume_budget().await;
             let key =
                 DomainNodeUnitRef::new(DomainNodeRef::new(domain.clone(), entity.clone()), unit);
-            // What the unit retained without admitting it ends with it.
-            if let Some((_, control)) = self.inner.ingestor_quiescence.remove(&key) {
-                released.add(
-                    DiscardedWorkKind::RetainedPayloads,
-                    control.counters().buffered_records.arch_into(),
-                );
-            }
+            // The quiesce leaves the registry first, so the end of the pause gives nothing back
+            // that the unit retained.
+            let quiesce = self.inner.ingestor_quiescence.remove(&key);
             // What the unit already admitted travels on: its routes finish with no limit of their
             // own.
             if let Err(error) = self
@@ -609,6 +605,14 @@ impl Runtime {
                     unit = ?unit,
                     error = %format_args!("{error:#}"),
                     "a dropped ingestor unit did not stop"
+                );
+            }
+            // What the unit retained without admitting it ends with it, and each sender that still
+            // waits there for its answer is refused.
+            if let Some((_, control)) = quiesce {
+                released.add(
+                    DiscardedWorkKind::RetainedPayloads,
+                    control.terminate().arch_into(),
                 );
             }
         }

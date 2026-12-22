@@ -1293,6 +1293,9 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       """
       ingestor 'incoming' discarded retained payloads (2), state removed
       """
+    # The senders of the discarded payloads learn it from the drop, not from their ACK TIMEOUT.
+    And endpoint request "waiting" answers HTTP 503
+    And endpoint request "also_waiting" answers HTTP 503
 
     Examples:
       | cluster_size |

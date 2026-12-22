@@ -884,18 +884,20 @@ The concurrent map inventory records their lifecycle registration, observation a
 ### Server endpoint intake
 
 `EndpointIntakeRoutes` owns one immutable host-and-path table containing each domain's configured
-endpoint definitions and the ingestor lifetimes bound to them. Domain install or teardown, a stopping
-domain's withdrawal and its calling off, and ingestor bind or unbind derive a replacement from the
-current publication with `ArcSwap::rcu`. Concurrent
-writers retry against the latest complete table, preserving unrelated domains and ingestors. A
-passive installation publishes no endpoint definitions. The listening socket remains present on
-every node independently of this table.
+endpoint definitions and the seats their ingestors have on them. Domain install or teardown, a
+stopping domain's withdrawal and its calling off, and an ingestor's bind, hand-over or unbind each
+derive a replacement from the current publication and store it. One such change spans the table and
+the seats it lists, so changes take turns on a thread-blocking lock and each starts from the
+previous one's complete result, preserving unrelated domains and ingestors. The lock is a leaf: a
+change waits for nothing and takes no other Nervix lock while it has its turn. Requests and
+connections never take it. A passive installation publishes no endpoint definitions. The listening
+socket remains present on every node independently of this table.
 
 Endpoint definitions carry `EndpointKind` through activation and route publication. Its WebSockets
 variant carries the optional prepared signaling protocol, and request classification derives from
 that same kind. A retained route therefore retains its selected kind and signaling allocation
-alongside the intakes whose exact lifetimes it borrows. The existing route-table and acknowledgement
-Shuttle checks construct these typed definitions and exercise their publication and intake owners.
+alongside the seats of the ingestors it reaches. The route-table and acknowledgement Shuttle checks
+construct these typed definitions and exercise their publication and intake owners.
 
 The table also records whether a revision installed it since the node started or the runtime last
 cleared it. A revision application marks it installed once every domain of the revision has
@@ -915,32 +917,53 @@ can service the same socket while a pause holds the frame. The route-table, ackn
 pause Shuttle checks exercise the downstream owners. The endpoint scenarios exercise the socket
 handoff and responses.
 
-Each ingestor lifetime publishes its optional intake through `ArcSwapOption`. It also owns a
-`TaskTracker` for request handoffs. A request borrows the published intake, registers a token, and
-then checks that admission to that tracker is open. The count and closed bit share one atomic
-state. Unbind closes admission permanently before publishing absence and withdrawing the exact
-ingestor allocation. A retained route refuses later requests, including after a replacement with
-the same identity starts. Configuration withdrawal removes the route, while ingestor withdrawal
-retains the endpoint definition so it can report unavailable intake.
+An ingestor has one seat on each route it reads. A seat is an allocation of its own, shared by every
+table that lists the route, and it publishes through `ArcSwap` who has it: a source of the ingestor,
+the stand-in such a source leaves, or nobody. The ingestor's sources take the seat in turn. A
+request or a connection that resolved the route holds the seat, so it reaches whichever source has
+it when its body or its next frame is complete.
 
-A source that stops while its ingestor's quiesce is engaged, as the rebuild of a paused domain
-stops it, hands over instead of unbinding. It first names a stand-in as its lifetime's successor,
-then closes and empties its own lifetime as unbind does, and one publication puts the stand-in in
-its place on every route it was bound to. The stand-in is a lifetime of the same identity whose
-intake holds the ingestor's quiesce control, request policy and counters, never its graph: what it
-admits the quiesce decides, retaining it in the pause buffer or refusing it as the mode declares,
-and nothing it admits is dispatched live. A request that finds the stopped lifetime closed or empty
-borrows from its successor instead, so a request that resolved its route while the source ran and
-completed its body after the stop is decided the same way. Once the quiesce has ended, an HTTP
-request the stand-in takes waits in the pause buffer for the ingestor's next source, while a
-WebSocket upgrade or frame is refused, so its connection reaches the next source anew. Such a
-request can arrive after the next source's replay loop found the buffer empty, so that loop
-registers for the buffer's retention notification before it looks at the buffer again and never
-misses one. That next
-source replaces every stand-in of its identity when it binds, without ending them, and its replay
-delivers what the quiesce kept, including what a request still holding a stand-in left there.
+Each source's intake lifetime owns a `TaskTracker` for request handoffs. A request reads the seat,
+registers a token with the intake it finds there, and then checks that admission to that tracker is
+open. The count and closed bit share one atomic state, so a close either counts the handoff or
+refuses it. A source gives its seats up before it closes. Whoever a closed source refuses therefore
+reads the seat again and finds what followed, and one that finds the same closed source there was
+cut by an enforced stop, which leaves nothing to follow. Unbind vacates the source's seats, closes
+its admission permanently and withdraws the seats. A retained route refuses later requests,
+including after a replacement with the same identity starts. Configuration withdrawal removes the
+route, while ingestor withdrawal retains the endpoint definition so it can report unavailable
+intake.
+
+A source that stops while its ingestor's quiesce is engaged, as the rebuild of a paused domain stops
+it, hands over instead of unbinding: a stand-in takes its seats, and then the source closes. The
+stand-in is a lifetime of the same identity whose intake holds the ingestor's quiesce control,
+request policy and counters, never its graph: what it admits the quiesce decides, retaining it in
+the pause buffer or refusing it as the mode declares, and nothing it admits is dispatched live. A
+request that resolved its route while the source ran and completed its body after the stop is
+decided the same way. Once the quiesce has ended, a request or a WebSocket frame the stand-in takes
+waits in the pause buffer for the ingestor's next source, and `REJECT RETRY AFTER` goes on refusing
+it with the declared delay. Such a request can arrive after the next source's replay loop found the
+buffer empty, so that loop registers for the buffer's retention notification before it looks at the
+buffer again and never misses one. That next source takes the stand-in's seat when it binds, without
+ending the stand-in, and its replay delivers what the quiesce kept, including what a request still
+holding the stand-in left there.
+
+A connection goes on with the source that takes its seat. Its frames stay in order: it hands one
+frame over at a time, the quiesce keeps frames oldest first and counts one that is out for delivery
+as kept, and a source takes a frame live only while the quiesce keeps none.
+
+A connection stays only with the terms it opened under. Where the ingestor's next source replies to
+frames otherwise than the one before it, or the domain's next execution publishes another definition
+for the route, such as another signaling protocol, the ingestor gets another seat on that route. The
+table that lists the new seat is published first, and only then does the first seat send its
+connections there. A frame that reaches the first seat is then refused for the whole route, so no
+other ingestor of the route takes a frame whose sender will send it again, and its connection closes
+with 1013. A client that connects again at once finds the new seat. On a route the ingestor's next
+source does not read, the stand-in gives its seat up. In both cases a request that is already on its
+way through the first seat still reaches the quiesce, whose payloads the next source replays.
+
 Removing the ingestor's quiesce control, which discards what it kept, ends and withdraws its
-stand-ins. A paused domain's rebuild keeps the domain's routes published from the stop of its
+stand-ins' seats. A paused domain's rebuild keeps the domain's routes published from the stop of its
 execution to the installation of the next one, whose publication replaces the domain's definitions
 and keeps each stand-in on a route the domain still publishes; a rebuild that ends without
 installing withdraws them as a stop does.
@@ -954,14 +977,14 @@ remaining handoffs. A planned retry follows the same upstream-first order as the
 The route publication and handoff tracker are volatile data-plane state.
 
 A stopping domain withdraws its routes once its intake holds. The table moves the domain's
-definitions and the bindings of its ingestors aside without ending their lifetimes: a request that
-resolved the route before keeps the intake it borrowed, so work it admitted finishes, while a later
-request finds no route and is answered 404. The stop's teardown ends the withdrawn lifetimes with
-the domain. A stop that is called off publishes the definitions again with every lifetime that has
-not ended, and a source bound meanwhile waits with them. Each route keeps its bindings in the order
-the table created them, a sequence a relaxed counter assigns for uniqueness alone. A binding
-published again returns to its place. An interrupted handoff makes the shared HTTP result
-uncertain. Otherwise the first failure stays the earliest acknowledged binding's.
+definitions and the seats of its ingestors aside without ending them: a request that resolved the
+route before keeps the intake it borrowed, so work it admitted finishes, while a later request finds
+no route and is answered 404. The stop's teardown ends the withdrawn seats with the domain. A stop
+that is called off publishes the definitions again with every seat that has not ended, and a source
+bound meanwhile waits with them. Each route keeps its seats in the order the table created them, so
+a seat published again returns to its place and an ingestor keeps its place through its next
+sources. An interrupted handoff makes the shared HTTP result uncertain. Otherwise the first failure
+stays that of the earliest acknowledged ingestor's seat.
 
 A request dispatches all bindings of its resolved endpoint concurrently before waiting for their
 combined result. One binding's downstream ACK cannot gate delivery to another binding. The
@@ -984,24 +1007,31 @@ events, assert exact capacity and independent completion order, race ACK against
 resolve a retained lifetime while preserving its replacement. Semaphore, cancellation-token and
 network waits are asynchronous and untracked by Deloxide. The tagged one-/three-node endpoint
 scenarios join the active, order and stressed lifecycle selections and reach the existing quiesce,
-entity-gate and root-lifecycle blocking owners; the restore selection retains its existing scope.
+entity-gate and root-lifecycle blocking owners and the lock the route table's changes take turns on;
+the restore selection retains its existing scope.
 The bounded outcome-body property checks the public projection separately.
 
 Unit regressions and the registered Bolero operation sequence, which includes a source's hand-over
-to a stand-in and the ending of an ingestor's stand-ins, exercise the production owner and retained
-lifetimes. Shuttle races whole-domain publication with resolution, unbind with admitted requests and
-replacement, a hand-over with a request that holds the stopping source, domain teardown with
-retained routes, a stopping domain's withdrawal with a retained request, and a called-off stop's
-restoration with an unbind. Two further Shuttle checks race a request the quiesce let in live with
-a pause that publishes itself in the domain's clock before the quiesce engages, so that the request
-takes its ingestion time wherever the pause lands, and a request a stand-in keeps after the quiesce
-ended with the next source's replay loop, which it always wakes. These checks treat publication
-operations as opaque scheduling points. Both publications reuse the primitive boundary's existing
-implementation: no new memory-ordering protocol is introduced, and Loom does not model their
-internals. Listener ownership and network primitives retain their existing contracts; Turmoil is
-outside this owner's scope. Public scenarios cover one and three nodes, and the external chaos
-`endpoints` workload qualifies this owner against immutable images in the smoke and soak suites. The
-inventory ledger records the routing measurement and verification evidence.
+to a stand-in, the ending of an ingestor's stand-ins, and sources and definitions whose terms differ
+from the ones before them, exercise the production owner, its seats and retained lifetimes. Shuttle
+races whole-domain publication with resolution, unbind with admitted requests and replacement, a
+hand-over with a request and with a frame that hold the stopping source's seat, a rebuild with a
+connection that follows its ingestor through it, a source on other terms with a connection that
+closes and opens again, domain teardown with retained routes, a stopping domain's withdrawal with a
+retained request, and a called-off stop's restoration with an unbind. Four further Shuttle checks
+drive the table together with the quiesce. One races a request the quiesce let in live with a pause
+that publishes itself in the domain's clock before the quiesce engages, so that the request takes
+its ingestion time wherever the pause lands. One races a request a stand-in keeps after the quiesce
+ended with the next source's replay loop, which it always wakes. Two race a connection's frames,
+with and without replies, with the end of the quiesce, the next source's bind and its replay, and
+find each frame delivered once and in order. These checks treat publication operations as opaque
+scheduling points. The order the owner relies on, a seat's next occupant published before the
+previous one's closed bit, lies inside the publication and task-tracker implementations: no new
+memory-ordering protocol is introduced, and Loom does not model their internals. Listener ownership
+and network primitives retain their existing contracts; Turmoil is outside this owner's scope.
+Public scenarios cover one and three nodes, and the external chaos `endpoints` workload qualifies
+this owner against immutable images in the smoke and soak suites. The inventory ledger records the
+routing measurement and verification evidence.
 
 ## Emitter Construction Observations
 

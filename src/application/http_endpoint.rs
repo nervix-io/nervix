@@ -289,7 +289,6 @@ impl EndpointWebsocketConnection {
             runtime: &runtime,
             connection: &self,
             shutdown: &shutdown,
-            watch_pause: self.route.holds_frames_in_a_pause(),
             held_frames: runtime
                 .executor()
                 .held_memory()
@@ -346,10 +345,7 @@ impl EndpointWebsocketConnection {
                     break;
                 }
             };
-            match intake
-                .respond(frame, &mut websocket, EndpointFramePhase::Established)
-                .await
-            {
+            match intake.respond(frame, &mut websocket).await {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(error) => {
@@ -371,7 +367,6 @@ struct EndpointWebsocketIntake<'a> {
     runtime: &'a Runtime,
     connection: &'a EndpointWebsocketConnection,
     shutdown: &'a CancellationToken,
-    watch_pause: bool,
     /// The node's line for ingest, resolved when the connection was upgraded: each frame counts in
     /// it as a payload the endpoint holds before decoding.
     held_frames: nervix_execution::HeldLine,
@@ -386,10 +381,7 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send>
         frame: WebsocketDataFrame,
         websocket: &mut WebsocketSessionSocket<'_, S>,
     ) -> error_stack::Result<(), WebsocketSignalingError> {
-        if self
-            .respond(frame, websocket, EndpointFramePhase::Signaling)
-            .await?
-        {
+        if self.respond(frame, websocket).await? {
             return Ok(());
         }
         Err(error_stack::Report::new(WebsocketSignalingError::Ended))
@@ -402,19 +394,16 @@ enum EndpointFrameOutcome {
     FrameAlreadyWaiting,
 }
 
-enum EndpointFramePhase {
-    Signaling,
-    Established,
-}
-
 impl EndpointWebsocketIntake<'_> {
+    /// Delivers one data frame and answers it, and returns whether the connection goes on. A frame
+    /// no ingestor takes closes it, also while the connection still signals: without a per-frame
+    /// answer, closing is the only way its client learns to send the frame again.
     async fn respond<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         &self,
         frame: WebsocketDataFrame,
         websocket: &mut WebsocketSessionSocket<'_, S>,
-        phase: EndpointFramePhase,
     ) -> error_stack::Result<bool, WebsocketSignalingError> {
-        let answer = self.dispatch_and_reply(&frame, websocket, phase);
+        let answer = self.dispatch_and_reply(&frame, websocket);
         Self::await_frame_answer(&frame, &self.held_frames, answer).await
     }
 
@@ -433,12 +422,11 @@ impl EndpointWebsocketIntake<'_> {
         &self,
         frame: &WebsocketDataFrame,
         websocket: &mut WebsocketSessionSocket<'_, S>,
-        phase: EndpointFramePhase,
     ) -> error_stack::Result<bool, WebsocketSignalingError> {
         let received_at = websocket
             .take_deferred_arrival()
             .unwrap_or_else(Instant::now);
-        let outcome = if self.watch_pause {
+        let outcome = if self.connection.route.holds_frames_in_a_pause() {
             self.dispatch_until_reply_or_close(frame, received_at, websocket)
                 .await?
         } else {
@@ -454,10 +442,9 @@ impl EndpointWebsocketIntake<'_> {
             EndpointFrameOutcome::Dispatched(outcome) if outcome.pause_buffer_full() => {
                 Some(Self::retry_close())
             }
-            EndpointFrameOutcome::Dispatched(outcome) => self.reply(outcome).or_else(|| {
-                (matches!(phase, EndpointFramePhase::Established) && !outcome.is_accepted())
-                    .then(Self::retry_close)
-            }),
+            EndpointFrameOutcome::Dispatched(outcome) => self
+                .reply(outcome)
+                .or_else(|| (!outcome.is_accepted()).then(Self::retry_close)),
         };
         let Some(reply) = reply else {
             return Ok(true);

@@ -40,12 +40,36 @@ pub(super) struct DomainSignalingProtocols {
 }
 
 /// One protocol a domain's execution compiled, beside the plan it was compiled from.
-#[derive(Clone)]
-struct InstalledSignalingProtocol {
+///
+/// Two are equal when their plans are. Every execution compiles its protocols anew, so a protocol no
+/// statement changed is still the one an open connection signaled with.
+#[derive(Debug, Clone)]
+pub(super) struct InstalledSignalingProtocol {
     /// Shared with the revision that planned it and the start plans that carry it.
     planned: Arc<PlannedSignalingProtocol>,
     /// Shared with the endpoints and ingestors that open with it.
     compiled: Arc<CompiledSignalingProtocol>,
+}
+
+impl PartialEq for InstalledSignalingProtocol {
+    fn eq(&self, other: &Self) -> bool {
+        self.planned == other.planned
+    }
+}
+
+impl Eq for InstalledSignalingProtocol {}
+
+impl InstalledSignalingProtocol {
+    pub(super) fn new(
+        planned: Arc<PlannedSignalingProtocol>,
+        compiled: Arc<CompiledSignalingProtocol>,
+    ) -> Self {
+        Self { planned, compiled }
+    }
+
+    pub(super) fn compiled(&self) -> &Arc<CompiledSignalingProtocol> {
+        &self.compiled
+    }
 }
 
 impl DomainSignalingProtocols {
@@ -57,17 +81,16 @@ impl DomainSignalingProtocols {
     ) {
         self.installed.insert(
             planned.name.clone(),
-            InstalledSignalingProtocol { planned, compiled },
+            InstalledSignalingProtocol::new(planned, compiled),
         );
     }
 
     /// The protocol the execution compiled under `name`.
-    pub(super) fn compiled(
+    pub(super) fn installed(
         &self,
         name: &SignalingProtocolName,
-    ) -> Option<&Arc<CompiledSignalingProtocol>> {
-        let installed = self.installed.get(name)?;
-        Some(&installed.compiled)
+    ) -> Option<&InstalledSignalingProtocol> {
+        self.installed.get(name)
     }
 
     /// The protocol the execution compiled from exactly this plan. A protocol declared again under

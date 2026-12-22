@@ -393,8 +393,10 @@ impl Runtime {
             nervix_primitives::task::consume_budget().await;
             Self::await_shutdown_task(task, source_wait, domain, Some(ingestor), "ingestor").await;
         }
-        if route_stop == RouteStop::Finish
-            && let Some(intake) = endpoint_intake
+        // The intake holds the routes' senders, so either end of it releases them here, before the
+        // routes stop.
+        if let Some(intake) = endpoint_intake
+            && route_stop == RouteStop::Finish
         {
             // A request can still be using the intake the source just unpublished. Keep
             // its routes alive until that handoff ends, under the operation's existing limit.

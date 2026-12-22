@@ -109,11 +109,11 @@ fn a_replacement_can_still_hold_replies_under_the_pauses_original_policy() {
 }
 
 /// A request that reaches an ingestor through the stand-in of a copy that stopped inside the
-/// quiesce is never let in live. While the quiesce holds, its `BUFFER` keeps the request; once the
-/// quiesce has ended, an HTTP request still waits in the buffer for the ingestor's next copy, while a
-/// WebSocket frame is refused so that its connection reaches that copy anew.
+/// quiesce is never let in live. While the quiesce holds, its `BUFFER` keeps the request and answers
+/// as `RESPOND` declares. Once the quiesce has ended, the request still waits in the buffer for the
+/// ingestor's next copy, and so does a connection that opens meanwhile.
 #[test]
-fn a_stand_in_keeps_http_requests_for_the_next_copy_and_refuses_frames_once_the_quiesce_ends() {
+fn a_stand_in_keeps_requests_for_the_next_copy_once_the_quiesce_ends() {
     let runtime = Runtime::default();
     let control = test_ingestor_quiesce_control(
         &runtime,
@@ -129,41 +129,29 @@ fn a_stand_in_keeps_http_requests_for_the_next_copy_and_refuses_frames_once_the_
         &nervix_connector::NoIngestMetadata(4),
     );
     control.engage(IngestorQuiesceCause::DomainPause);
+    assert_eq!(control.stand_in_availability(), Ok(()));
     assert!(matches!(
-        control.hold_endpoint(
-            b"kept",
-            metadata,
-            Timestamp::from_unix_nanos(1),
-            None,
-            false
-        ),
+        control.hold_endpoint(b"kept", metadata, Timestamp::from_unix_nanos(1), None),
         EndpointPauseIntake::Buffered
     ));
 
     control.release(IngestorQuiesceCause::DomainPause);
-    let replayed = control
-        .take_buffered()
-        .assured("the next copy replays what the quiesce kept");
-    assert_eq!(replayed.finish().payload(), b"kept");
+    assert_eq!(control.stand_in_availability(), Ok(()));
     let EndpointPauseIntake::Waiting(_waiting) =
-        control.hold_endpoint(b"held", metadata, Timestamp::from_unix_nanos(2), None, true)
+        control.hold_endpoint(b"held", metadata, Timestamp::from_unix_nanos(2), None)
     else {
-        panic!("an HTTP request the stand-in takes after the quiesce waits for the next copy");
+        panic!("a request the stand-in takes after the quiesce waits for the next copy");
     };
-    assert_eq!(control.counters().buffered_records, 1);
-    assert!(matches!(
-        control.hold_endpoint(
-            b"frame",
-            metadata,
-            Timestamp::from_unix_nanos(3),
-            None,
-            false
-        ),
-        EndpointPauseIntake::Refused {
-            cause: EndpointAdmissionRefusal::IntakeEnded,
-            retry_after: None,
-        }
-    ));
+    assert_eq!(control.counters().buffered_records, 2);
+    for (kept, reply) in [(b"kept", false), (b"held", true)] {
+        let replayed = control
+            .take_buffered()
+            .assured("the next copy replays what the ingestor kept, oldest first");
+        assert_eq!(replayed.payload().payload(), kept);
+        assert_eq!(replayed.reply().is_some(), reply);
+        replayed.finish();
+    }
+    assert_eq!(control.counters().rejected_total, 0);
 }
 
 /// A stand-in whose ingestor's quiesce was removed refuses what it would have kept.
@@ -186,7 +174,7 @@ fn a_stand_in_of_a_terminated_quiesce_refuses_requests() {
     control.engage(IngestorQuiesceCause::DomainPause);
     control.terminate();
     assert!(matches!(
-        control.hold_endpoint(b"late", metadata, Timestamp::from_unix_nanos(1), None, true),
+        control.hold_endpoint(b"late", metadata, Timestamp::from_unix_nanos(1), None),
         EndpointPauseIntake::Refused {
             cause: EndpointAdmissionRefusal::IntakeEnded,
             retry_after: None,
@@ -194,9 +182,10 @@ fn a_stand_in_of_a_terminated_quiesce_refuses_requests() {
     ));
 }
 
-/// A stand-in of an ingestor that declares `REJECT RETRY AFTER` refuses a request with the
-/// declared delay, while the quiesce holds and once it has ended alike, so its sender retries and
-/// reaches the ingestor's next copy.
+/// A stand-in of an ingestor that declares `REJECT RETRY AFTER` refuses a request, or a connection
+/// that opens, with the declared delay, while the quiesce holds and once it has ended alike, so its
+/// sender retries and reaches the ingestor's next copy. A running copy refuses only while the
+/// quiesce holds.
 #[test]
 fn a_stand_in_of_a_rejecting_ingestor_refuses_with_the_declared_delay() {
     let runtime = Runtime::default();
@@ -214,8 +203,10 @@ fn a_stand_in_of_a_rejecting_ingestor_refuses_with_the_declared_delay() {
     );
     let declared = Some(std::time::Duration::from_secs(3));
     control.engage(IngestorQuiesceCause::DomainPause);
+    assert_eq!(control.endpoint_availability(), Err(declared));
+    assert_eq!(control.stand_in_availability(), Err(declared));
     assert!(matches!(
-        control.hold_endpoint(b"held", metadata, Timestamp::from_unix_nanos(1), None, true),
+        control.hold_endpoint(b"held", metadata, Timestamp::from_unix_nanos(1), None),
         EndpointPauseIntake::Refused {
             cause: EndpointAdmissionRefusal::Suspended,
             retry_after,
@@ -223,8 +214,10 @@ fn a_stand_in_of_a_rejecting_ingestor_refuses_with_the_declared_delay() {
     ));
 
     control.release(IngestorQuiesceCause::DomainPause);
+    assert_eq!(control.endpoint_availability(), Ok(()));
+    assert_eq!(control.stand_in_availability(), Err(declared));
     assert!(matches!(
-        control.hold_endpoint(b"late", metadata, Timestamp::from_unix_nanos(2), None, true),
+        control.hold_endpoint(b"late", metadata, Timestamp::from_unix_nanos(2), None),
         EndpointPauseIntake::Refused {
             cause: EndpointAdmissionRefusal::Suspended,
             retry_after,
