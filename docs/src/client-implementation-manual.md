@@ -185,10 +185,12 @@ archive; see [Restore Streams](#restore-streams).
 
 ## Transports And Authentication
 
-- **T-1.** A native client MUST open a session as the bidirectional gRPC stream
-  `/nervix.session.Session/Exchange` over HTTP/2, and an upload as the client stream
-  `/nervix.session.Session/UploadResource`. Each message MUST be one raw frame, not a protocol
-  buffer, and uncompressed. It SHOULD set its gRPC message size limits to the frame limit.
+- **T-1.** A native client MUST use HTTP/2 and the `nervix.session.Session` service. `Exchange`
+  is bidirectional, `UploadResource` and `RestoreBackup` are client streams, and
+  `DownloadBackup` is a server stream. Each gRPC message MUST carry exactly one uncompressed
+  FlatBuffers frame of the root for that method. The client SHOULD set its gRPC message size
+  limits to the frame limit. [Native gRPC](./client-session-protocol.md#native-grpc) lists the
+  method paths, frame roots and server certificate configuration.
 - **T-2.** A server address MUST be an `http` or `https` origin whose path is `/` and that has no
   query, fragment, or user information, as an advertised `grpc_uri` is. A client that started over
   `https` MUST NOT follow a redirect or a seed to `http`.
@@ -237,9 +239,9 @@ archive; see [Restore Streams](#restore-streams).
   transport liveness; they do not establish an application request deadline. A close caused by
   those bounds remains a transport failure under the existing recovery rules.
 - **T-9.** A client MUST treat an upload, restore or download call that ends with `UNAVAILABLE`
-  before its reply or its last frame as a call that failed in transport. A node that stops ends
-  every such call it has not answered that way, and the call's outcome is then uncertain as U-5,
-  W-5 and A-6 describe.
+  before its reply or its last frame as a transport failure. On shutdown, a node uses that status
+  even when an upload or restore had already been admitted. Recover uploads under U-5, restores
+  under W-5, and downloads under A-6.
 
 ## Requests, Replies, And Cancellation
 
@@ -492,8 +494,13 @@ reset. A genuine reset failure arrives as `RequestFailed` and follows the failur
   commands under their original references. It MUST have sent every clock attach and subscription
   of the new session before it sends the transaction attach, because a session that holds a
   transaction refuses both.
-- **D-6.** A client MUST treat `SessionEnding`, the end of the transport, and a protocol violation
-  alike: every request in flight ends without a reply, and every command among them is uncertain.
+- **D-6.** A client MUST end the exchange on `SessionEnding`, transport loss, or a protocol
+  violation. Each outstanding request without a terminal reply loses that exchange. A durable
+  command that may have been admitted is uncertain and is recovered under its original reference.
+  In particular, `SessionEnding(ServerShuttingDown)` followed by gRPC status `OK` or a normal
+  WebSocket close confirms the session ended. A command's own terminal reply establishes its
+  outcome. [Graceful stop](./client-session-protocol.md#node-stop-and-restart-as-a-client-observes-them)
+  describes both the final frame and the transport-loss case for a client that cannot read it.
 
 ## Transactions
 
@@ -1068,10 +1075,12 @@ examples, including explicit C cleanup and C++ custom-deleter ownership:
   uses any frame or value borrowed from that event, and MUST release every reference exactly once.
   It MAY release a reference on any thread.
 - **B-4.** A host MUST read every string as a pointer and a length. Strings are never terminated and
-  may contain NUL. It MUST build an `nx_connect_options` handle for each connection policy, and
-  MAY release it after `nx_session_connect` returns because the binding copies its values. The
-  host MUST keep the handle unmodified while that call runs. The client validates its URL and
-  deadline bounds, and a session begun over HTTPS MUST NOT fall back to an HTTP seed or redirect.
+  may contain NUL. The host sets additional seeds, certificate trust, TLS requirements and timing
+  through `nx_connect_options`. It MUST keep the handle unmodified while `nx_session_connect`
+  runs and MAY release it when the call returns because the binding copies its values.
+  `NX_TLS_REQUIRED` requires an HTTPS address. A session begun over HTTPS retains that
+  requirement for seeds, redirects and reconnects. See [Connect](./client-library-c.md#connect)
+  for connection options and their bounds.
 - **B-5.** A host MUST NOT call the binding from a thread that is driving a Tokio runtime.
 - **B-6.** A host SHOULD read a batch one column at a time with the column accessors. For a string
   or bytes column it first passes a null data buffer to learn the size it needs.
@@ -1383,7 +1392,7 @@ beside the probes and the representation properties.
 | Rules | Executable evidence |
 | --- | --- |
 | F-1 to F-7 | `the_checked_in_corpus_is_what_the_encoder_writes_and_reads`, the frame and transfer tests of `nervix-client-wire` such as `a_union_discriminant_without_its_member_is_refused`, `parts_must_belong_to_the_transfer_and_arrive_in_order`, and `corrupting_a_row_batch_never_panics`; the scenario `A <runtime> client reads every frame of the conformance corpus the Rust encoder wrote` for Go, Node.js, and Bun, whose report holds every part of the corpus's streamed `DESCRIBE` exchanges under its request identity, before that request's terminal outcome |
-| F-8, D-6 | `a_frame_the_contract_does_not_describe_ends_the_exchange` and `a_session_ending_frame_closes_the_waiters_of_its_exchange` and `a_foreign_command_reply_interrupts_every_waiter_and_leaves_its_own_reference_uncertain` and `a_command_answered_by_a_reply_of_another_kind_interrupts_every_waiter_and_leaves_its_own_reference_uncertain` in `nervix-client-core`; `A native session is told its node is shutting down before its call ends` in `session_protocol.feature` |
+| F-8, D-6 | `a_frame_the_contract_does_not_describe_ends_the_exchange` and `a_session_ending_frame_closes_the_waiters_of_its_exchange` and `a_foreign_command_reply_interrupts_every_waiter_and_leaves_its_own_reference_uncertain` and `a_command_answered_by_a_reply_of_another_kind_interrupts_every_waiter_and_leaves_its_own_reference_uncertain` in `nervix-client-core`; `A native session is told its node is shutting down before its call ends` and `A native session whose admitted command still runs is told its node is shutting down before its call ends` in `session_protocol.feature` |
 | F-3, F-4, F-7, F-8, D-6, E-3 (console) | `an_unreadable_reply_preserves_the_whole_command_and_issue_order`, `an_unreadable_split_reply_preserves_the_whole_command_and_issue_order`, `an_unreadable_joined_reply_keeps_its_command`, `an_unreadable_visual_create_keeps_waiting_for_its_own_outcome` and `an_unreadable_split_visual_create_keeps_waiting_for_its_own_outcome` in `nervix-web-console`; `An unreadable REPL reply interrupts the session and recovers its command once` and `An unreadable visual Create reply interrupts the session and recovers its command once` in `unreadable_replies.feature`, each for decoder refusal and split-transfer failure on one and three nodes |
 | T-1 to T-6 | `Authentication, framing and protocol failures end a native session with their status` and `The console WebSocket closes a connection that sends something other than a session frame` in `session_protocol.feature`; `Repeated refused credentials are paced for <username> on <cluster_size> nodes` in `client_traffic.feature`; `non_frame_messages_end_the_connection_with_a_close_code` |
 | T-3a | Every scenario of `backup_restore.feature` in the web console suite; `a_console_download_answers_its_request_and_closes_normally`, `a_console_restore_is_answered_once_its_declared_bytes_arrived`, `a_console_restore_whose_client_leaves_early_is_not_answered`, `a_second_request_on_a_console_download_breaks_the_call`, `a_console_download_stops_at_its_client_close_while_frames_remain`, and the shutdown cases in `nervix-server`; `each_console_websocket_refuses_the_frames_of_another_call` in `nervix-client-wire` |
