@@ -55,7 +55,7 @@ impl PacedIngestorLoopServices for RuntimeIngestorHost {
     ) -> IngestorIntakeResult<PollIntake> {
         let cut = self.cut.clone();
         let intake = RuntimeIngestorHost::intake_poll(self, poll, intake_batch);
-        unless_cut(cut, intake).await
+        unless_cut(cut, std::pin::pin!(intake)).await
     }
 
     fn should_skip_poll(&self) -> bool {

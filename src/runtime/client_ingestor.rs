@@ -1890,7 +1890,7 @@ impl ClientIntake {
         };
         let payloads = [metadata];
         let costing = allowance.costs(run, &payloads, Some(rows));
-        let Some(costs) = until_stopped(shutdown, costing).await else {
+        let Some(costs) = until_stopped(shutdown, std::pin::pin!(costing)).await else {
             return BatchAllowance::Refused(self.stopped_refusal());
         };
         let cost = match costs {
@@ -2009,7 +2009,12 @@ impl ClientIntake {
                 acks: AckSet::empty(),
             },
         );
-        if self.cut.run_until_cancelled(handling).await.is_none() {
+        if self
+            .cut
+            .run_until_cancelled(std::pin::pin!(handling))
+            .await
+            .is_none()
+        {
             debug!(
                 domain = self.request.context.domain.as_str(),
                 ingestor = self.request.context.ingestor.as_str(),
@@ -2104,7 +2109,7 @@ impl ClientIntake {
         let decoding = self
             .schema
             .decode_client_batch(self.runtime.executor(), job.body, limits);
-        let Some(decoded) = until_stopped(stop, decoding).await else {
+        let Some(decoded) = until_stopped(stop, std::pin::pin!(decoding)).await else {
             return AdmissionResult::Refused {
                 refusal: self.stopped_refusal(),
                 detail: None,
@@ -2147,7 +2152,7 @@ impl ClientIntake {
             ingested_at: actual_utc_now(),
         };
         let dispatch = self.request.dispatch_client_batch(&self.runtime, batch);
-        let Some(dispatched) = self.cut.run_until_cancelled(dispatch).await else {
+        let Some(dispatched) = self.cut.run_until_cancelled(std::pin::pin!(dispatch)).await else {
             // The root goes with the batch, as an interrupted request's does: what is left of its
             // outcome is that nobody knows it.
             return AdmissionResult::Interrupted;
