@@ -193,3 +193,43 @@ fn a_stand_in_of_a_terminated_quiesce_refuses_requests() {
         }
     ));
 }
+
+/// A stand-in of an ingestor that declares `REJECT RETRY AFTER` refuses a request with the
+/// declared delay, while the quiesce holds and once it has ended alike, so its sender retries and
+/// reaches the ingestor's next copy.
+#[test]
+fn a_stand_in_of_a_rejecting_ingestor_refuses_with_the_declared_delay() {
+    let runtime = Runtime::default();
+    let control = test_ingestor_quiesce_control(
+        &runtime,
+        &domain("default"),
+        &named("paused_ingestor"),
+        IngestQuiesceMode::Reject {
+            retry_after: "3s".to_string(),
+        },
+    );
+    let metadata = IngestMetadataRow::headers(
+        &nervix_connector::NoIngestHeaders,
+        &nervix_connector::NoIngestMetadata(4),
+    );
+    let declared = Some(std::time::Duration::from_secs(3));
+    control.engage(IngestorQuiesceCause::DomainPause);
+    assert!(matches!(
+        control.hold_endpoint(b"held", metadata, Timestamp::from_unix_nanos(1), None, true),
+        EndpointPauseIntake::Refused {
+            cause: EndpointAdmissionRefusal::Suspended,
+            retry_after,
+        } if retry_after == declared
+    ));
+
+    control.release(IngestorQuiesceCause::DomainPause);
+    assert!(matches!(
+        control.hold_endpoint(b"late", metadata, Timestamp::from_unix_nanos(2), None, true),
+        EndpointPauseIntake::Refused {
+            cause: EndpointAdmissionRefusal::Suspended,
+            retry_after,
+        } if retry_after == declared
+    ));
+    assert_eq!(control.counters().rejected_total, 2);
+    assert_eq!(control.counters().buffered_records, 0);
+}

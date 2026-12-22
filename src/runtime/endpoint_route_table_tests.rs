@@ -846,3 +846,40 @@ fn a_hand_over_after_the_next_source_bound_leaves_the_route_to_it() {
     assert_eq!(lease.as_deref(), Some(&3));
     routes.unbind(&next, &keys);
 }
+
+/// A source of a domain whose stop withdrew its routes hands over to a stand-in that waits among
+/// the withdrawn routes, and a called-off stop publishes the stand-in with them. An installation
+/// that no longer publishes the stand-in's route ends it.
+#[test]
+fn a_stand_in_waits_with_withdrawn_routes_and_ends_with_its_route() {
+    let routes = EndpointIntakeRoutes::default();
+    let owner = domain(0);
+    let keys = [key(0, 0)];
+    routes.replace_domain(
+        &owner,
+        vec![(keys[0].clone(), endpoint(EndpointType::Http))],
+    );
+    let source = routes.bind(identity(&owner), 1, &keys);
+    routes.withdraw_stopping_domain(&owner);
+
+    let stand_in = routes.hand_over(&source, 2, &keys);
+    assert!(
+        routes
+            .resolve("host0.example.com", "/path0")
+            .into_route()
+            .is_none(),
+        "the stopping domain's route stays withdrawn"
+    );
+    routes.restore_withdrawn_domain(&owner);
+    let restored = routes
+        .resolve("host0.example.com", "/path0")
+        .into_route()
+        .assured("the called-off stop publishes the route again");
+    assert_eq!(intakes(&restored), vec![2]);
+
+    routes.replace_domain(&owner, vec![(key(1, 0), endpoint(EndpointType::Http))]);
+    assert!(
+        stand_in.intake().is_none(),
+        "a stand-in whose route the domain no longer publishes ends"
+    );
+}
