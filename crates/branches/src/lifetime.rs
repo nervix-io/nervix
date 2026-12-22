@@ -68,6 +68,11 @@ impl BranchLifetime {
         Self { incarnation }
     }
 
+    /// The number of this lifetime, or `None` for no lifetime.
+    pub const fn incarnation(self) -> Option<u64> {
+        self.incarnation
+    }
+
     /// How state that the lifetime `published` published stands to a branch of this lifetime.
     pub const fn sees(self, published: Self) -> PublishedLifetime {
         match (self.incarnation, published.incarnation) {

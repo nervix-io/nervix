@@ -318,7 +318,7 @@ impl PublishedPage {
             }
         };
         Ok(ProcessorStatePage {
-            partition_catalog: nervix_models::StateInspectionKeyCatalog::Unrequested,
+            partition_moves: None,
             fingerprint: self.digest.finish(),
             generation: self.generation,
             counts: StateInspectionCounts {

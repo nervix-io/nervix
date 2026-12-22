@@ -2700,6 +2700,24 @@ fn checkpoint_branch_lru_snapshot<V>(
     Ok(snapshot)
 }
 
+/// The branch lifecycle an entity snapshots: its revision and the branches it names.
+pub(super) trait BranchLifecycle {
+    fn version(&self) -> u64;
+
+    /// Every branch the entity holds, least recently active first.
+    fn snapshot_entries(&self) -> Vec<BranchSnapshotEntry<Option<BranchKey>>>;
+}
+
+impl<V> BranchLifecycle for BranchRegistry<Option<BranchKey>, V> {
+    fn version(&self) -> u64 {
+        self.version()
+    }
+
+    fn snapshot_entries(&self) -> Vec<BranchSnapshotEntry<Option<BranchKey>>> {
+        self.snapshot_entries()
+    }
+}
+
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -2708,11 +2726,11 @@ fn checkpoint_branch_lru_snapshot<V>(
                   explicit lifetime boundary"
     )
 )]
-pub(super) fn persist_branch_lru_snapshot<V>(
+pub(super) fn persist_branch_lru_snapshot(
     runtime: &Runtime,
     domain: &DomainName,
     template: &BranchTemplate,
-    instances: &BranchRegistry<Option<BranchKey>, V>,
+    instances: &impl BranchLifecycle,
     last_persisted_lsm: &mut u64,
 ) -> error_stack::Result<(), BranchLruSnapshotError> {
     let lsm = instances.version();
@@ -2739,11 +2757,11 @@ pub(super) fn persist_branch_lru_snapshot<V>(
         reason = "an outgoing processor keeps the lifecycle for rollback and for its successor"
     )
 )]
-pub(super) fn handoff_branch_lru_snapshot<V>(
+pub(super) fn handoff_branch_lru_snapshot(
     runtime: &Runtime,
     previous: RuntimeStatePlacement,
     replacement: RuntimeStatePlacement,
-    live_branches: Option<&BranchRegistry<Option<BranchKey>, V>>,
+    live_branches: Option<&impl BranchLifecycle>,
 ) -> error_stack::Result<(), BranchLruSnapshotError> {
     let Some(instances) = live_branches else {
         return runtime
@@ -2764,8 +2782,8 @@ pub(super) fn handoff_branch_lru_snapshot<V>(
         .change_context(BranchLruSnapshotError::Persist { lsm })
 }
 
-fn branch_lru_snapshot<V>(
-    instances: &BranchRegistry<Option<BranchKey>, V>,
+fn branch_lru_snapshot(
+    instances: &impl BranchLifecycle,
 ) -> error_stack::Result<PersistedRuntimeStateEntry, BranchLruSnapshotError> {
     Ok(PersistedRuntimeStateEntry {
         lineage: nervix_models::CheckpointLineage::new(0),
@@ -2784,11 +2802,11 @@ fn branch_lru_snapshot<V>(
                   one branch lifetime begins"
     )
 )]
-pub(super) fn publish_branch_lru_snapshot<V>(
+pub(super) fn publish_branch_lru_snapshot(
     runtime: &Runtime,
     domain: &DomainName,
     template: &BranchTemplate,
-    instances: &BranchRegistry<Option<BranchKey>, V>,
+    instances: &impl BranchLifecycle,
 ) -> error_stack::Result<(), BranchLruSnapshotError> {
     let placement = branch_lru_placement(runtime, domain, template)
         .change_context(BranchLruSnapshotError::Unplaced)?;

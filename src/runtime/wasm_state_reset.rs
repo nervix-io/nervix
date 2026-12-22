@@ -23,7 +23,7 @@
 
 use error_stack::{Report, ResultExt as _};
 
-use super::*;
+use super::{wasm_guest_save::GuestSave, *};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum WasmStateResetRuntimeError {
@@ -141,8 +141,9 @@ impl PreparedWasmStateReset {
 
 impl BranchTemplate {
     /// Instantiate a selected branch without a saved state and capture the state its fresh guest
-    /// reports. The returned bytes stay in memory until a new generation has been published; this
-    /// method never writes them under the generation it is replacing.
+    /// reports, sealed as a save of the branch's `lifetime`, which a reset keeps. The returned
+    /// save stays in memory until a new generation has been published; this method never writes
+    /// it under the generation it is replacing.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -156,6 +157,7 @@ impl BranchTemplate {
         runtime: &Runtime,
         domain: &DomainName,
         key: Option<BranchKey>,
+        lifetime: nervix_branches::BranchLifetime,
     ) -> error_stack::Result<Vec<u8>, WasmStateResetRuntimeError> {
         let processor = self.owner.node.identifier.clone();
         let fresh = || WasmStateResetRuntimeError::FreshInitialization {
@@ -236,6 +238,7 @@ impl BranchTemplate {
         let module = WasmBranchModule {
             processor: processor.clone(),
             branch: key,
+            lifetime,
             resource: ResourceId::new(domain.clone(), resource.clone(), *resource_version),
             file: file.clone(),
         };
@@ -251,11 +254,16 @@ impl BranchTemplate {
             )
             .await
             .change_context_lazy(fresh)?;
-        live.guest
-            .save_state_in_context(nervix_wasm::WasmExecutionContext::new(execution_now))
+        let guest = live
+            .guest
+            .save_state_with_spare_capacity(
+                nervix_wasm::WasmExecutionContext::new(execution_now),
+                GuestSave::SEAL_CAPACITY,
+            )
             .await
             .map_err(|error| live.module.guest_failure(error, None))
-            .change_context_lazy(fresh)
+            .change_context_lazy(fresh)?;
+        GuestSave::seal(guest, lifetime).change_context_lazy(fresh)
     }
 }
 
@@ -458,7 +466,7 @@ impl Runtime {
         processor: &ModelName,
         unit: Unit,
         key: Option<BranchKey>,
-        bytes: Vec<u8>,
+        stored: Vec<u8>,
     ) -> error_stack::Result<(), WasmStateResetRuntimeError> {
         let failed = || WasmStateResetRuntimeError::InitialCheckpoint {
             processor: processor.clone(),
@@ -479,7 +487,7 @@ impl Runtime {
         let boundary = self
             .wasm_checkpoint_boundary(&state)
             .change_context_lazy(failed)?;
-        let captured = state.capture(bytes, boundary);
+        let captured = state.capture_sealed(stored, boundary);
         let durable = self
             .persist_wasm_checkpoint(&state, captured)
             .await

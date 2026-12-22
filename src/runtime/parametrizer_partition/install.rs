@@ -78,6 +78,9 @@ impl Runtime {
             .collect::<Vec<_>>();
         for key in stale {
             if let Some((_, service)) = self.inner.parametrizer_partitions.remove(&key) {
+                // Its followers end with this schedule; waking them lets each notice that its
+                // partition unit no longer runs here.
+                service.supersede();
                 self.inner
                     .previous_parametrizer_partitions
                     .insert((key, service.subject.epoch), service);
@@ -162,6 +165,29 @@ impl Runtime {
             self.observe_owned_branch_created(&subject.domain, &subject.parametrizer, &entry.key);
         }
         Ok(owner)
+    }
+
+    /// Install a partition unit's service on this node in place of `replaced`, then wake the
+    /// replaced service's followers so that each finds the newer one, whose view holds the same
+    /// parts.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a committed schedule installs or replaces each partition unit's service once"
+        )
+    )]
+    pub(super) fn install_partition_service(
+        &self,
+        service: &Arc<ParametrizerPartitionService>,
+        replaced: Option<&ParametrizerPartitionService>,
+    ) {
+        self.inner
+            .parametrizer_partitions
+            .insert(partition_key(&service.subject), service.clone());
+        if let Some(replaced) = replaced {
+            replaced.supersede();
+        }
     }
 
     #[cfg_attr(
@@ -313,10 +339,9 @@ impl Runtime {
                     scheduled_owner,
                     partitioning,
                     self.next_branch_place_request(),
+                    existing.as_deref(),
                 );
-                self.inner
-                    .parametrizer_partitions
-                    .insert(service_key, service.clone());
+                self.install_partition_service(&service, existing.as_deref());
                 if node.unit_executes_on(unit, local_node_id) {
                     self.start_parametrizer_partition_maintenance(&service);
                 }

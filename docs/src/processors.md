@@ -66,9 +66,17 @@ nodes](data-plane-concurrency.md#pass-through-and-terminal-nodes) lists which ea
 Without `COLLECT FOR`, each relay batch is executed immediately and Nervix creates no additional
 input buffer. With it, the duration starts when data enters an empty input collector. The node
 executes the accumulated batch when that timer expires or the optional maximum size is reached.
-Collection is independent for each source relay and branch, and occurs before
-source-specific `WHERE`, node-wide `FILTER WHERE`, and node-specific execution. The duration is a
-domain-logical wait that begins only when an empty collector receives data.
+Collection occurs before source-specific `WHERE`, node-wide `FILTER WHERE`, and node-specific
+execution. The duration is a domain-logical wait that begins only when an empty collector receives
+data.
+
+A processor that preserves the parametrization collects each source relay separately in each
+branch, because every branch holds its own part of the processor. A reingestor is an edge of the
+branch's subgraph and keeps nothing per branch: it collects all branches of a source relay together,
+under one timer and one size boundary, and each branch's rows enter execution as a batch of their
+own when the collection releases. The maximum size therefore bounds what the reingestor holds for
+the whole relay, and a relay with many active branches releases smaller, more frequent batches than
+one with few.
 
 This clause is available on junctions, deduplicators, reorderers, window processors, inferencers,
 WASM processors, and reingestors. Correlators configure it independently after each complete
@@ -79,7 +87,7 @@ Each accepted input batch receives one domain execution snapshot. Source predica
 filter, construction, keys, aggregate expressions, route predicates, message-error construction,
 and any Roto or WASM call made for that execution all see that same instant. A batch released from
 `COLLECT FOR` starts a new execution with a fresh snapshot; the collection deadline itself remains
-bound to the source relay, branch, domain, and `START` generation.
+bound to the source relay, domain and `START` generation, and in a processor to the branch.
 
 Parametrization-preserving processors declare one node-wide contract:
 
@@ -114,7 +122,10 @@ owned unit per partition. A branch key selects the same partition index througho
 Each unit has its own supervisor, branch handles, collection and output buffers, retained state,
 and state replicas. The scheduled parametrizer partition owns the branch registry and makes the
 TTL and `MAX BRANCHES` decisions for its partition. A processor follows its published table and
-removes its local branch part when that owner removes or replaces the branch. Each partition's
+creates its local branch part as soon as that owner creates the branch, before any row of the branch
+arrives, and removes it when that owner removes or replaces the branch. A processor that a branch's
+rows never reach, because an earlier filter drops them, still lists that branch, empty, in its
+`STATE` and its `DESCRIBE` counts. Each partition's
 share of `MAX BRANCHES` bounds its live branches, and the shares add up to the parametrizer's total
 (see [The Branch Maximum](relay.md#the-branch-maximum)).
 

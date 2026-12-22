@@ -388,8 +388,7 @@ Capture then runs as one storage job:
    comes from this snapshot, however late it is read.
 4. A branch lifecycle is read only when a WASM, deduplicator, window or inferencer branch of its entity needs a
    typed key, one lifecycle at a time, and only the needed keys are kept. A branch its lifecycle no
-   longer holds was evicted and contributes nothing, even when its checkpoint remains for local
-   reappearance.
+   longer holds was evicted and contributes nothing.
 5. A running or paused domain contributes the deduplicator keyspaces, windows and inference tensors its branch tasks
    published, each superseding its stored checkpoint, and the fresh materialized relay generations
    it captures under each relay's assignment barrier. A stopped domain contributes stored

@@ -717,9 +717,11 @@ async fn guest_checkpoints_and_replica_installs_return_once_synchronized() {
         placement.clone(),
         None,
         Default::default(),
-    );
+    )
+    .expect("a branch without a save opens");
     let captured = guest.capture(
         vec![1, 2, 3],
+        nervix_branches::BranchLifetime::new(Some(1)),
         super::super::WasmCheckpointBoundary::LocalStorage,
     );
 
@@ -732,7 +734,12 @@ async fn guest_checkpoints_and_replica_installs_return_once_synchronized() {
         .latest_snapshot(&placement)
         .expect("guest state should load")
         .expect("the checkpointed guest state is stored");
-    assert_eq!((stored.lsm, stored.payload), (1, vec![1, 2, 3]));
+    let sealed = crate::runtime::wasm_guest_save::GuestSave::new(
+        nervix_branches::BranchLifetime::new(Some(1)),
+        vec![1, 2, 3],
+    )
+    .encode();
+    assert_eq!((stored.lsm, stored.payload), (1, sealed));
 
     let older = PersistedRuntimeStateEntry {
         lineage: nervix_models::CheckpointLineage::new(0),

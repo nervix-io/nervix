@@ -90,11 +90,15 @@ impl Definition {
             | "nervix_server::runtime::generator::GeneratorRouteBranchTaskState"
             | "nervix_server::runtime::materialized_state::MaterializedBranchRecord"
             | "nervix_server::runtime::processor_branch_task::ProcessorBranchTask"
+            | "nervix_server::runtime::parametrizer_partition::parts::BranchParts"
+            | "nervix_server::runtime::parametrizer_partition::parts::NodePart"
+            | "nervix_server::runtime::processor_partition_moves::ProcessorBranchPart"
             | "nervix_server::runtime::processor_partition_moves::ProcessorBranchSlot"
             | "nervix_server::runtime::reingestor::ReingestorBranchOutputBuffer"
             | "nervix_server::runtime::relay_boundary::ConcreteRelayRuntime"
             | "nervix_server::runtime::relay_channels::RelayBranchChannels"
-            | "nervix_lint_fixtures::BranchTask" => Some(BranchRole::Part),
+            | "nervix_lint_fixtures::BranchTask"
+            | "nervix_lint_fixtures::branch_ownership::NodePart" => Some(BranchRole::Part),
             _ => None,
         };
         let wrapper = matches!(
@@ -197,8 +201,8 @@ impl BranchRules {
         if payload::field(&owner, field.ident.name.as_str()) {
             return definition_path(cx.tcx, container.did()) == "alloc::vec::Vec";
         }
-        // These owners are already one branch. They index its own parts by relay or
-        // route, with no branch identity in the collection's key.
+        // These owners are already one branch. They index its own parts by relay, route or
+        // graph node, with no branch identity in the collection's key.
         match (owner.as_str(), field.ident.name.as_str()) {
             ("nervix_server::runtime::branch_runtime::BranchRuntime", "relays") => {
                 matches!(
@@ -215,6 +219,26 @@ impl BranchRules {
                     && matches!(arguments.type_at(0).kind(), ty::Adt(part, _)
                         if definition_path(cx.tcx, part.did()) ==
                             "nervix_server::runtime::generator::GeneratorRouteBranchTaskState")
+            }
+            (
+                "nervix_server::runtime::parametrizer_partition::parts::HeldParts"
+                | "nervix_lint_fixtures::branch_ownership::HeldParts",
+                "by_node",
+            ) => {
+                matches!(
+                    self.definition(cx, container.did()).collection,
+                    Some(Collection::Keyed)
+                ) && matches!(arguments.type_at(0).kind(), ty::Adt(key, _)
+                if matches!(
+                    definition_path(cx.tcx, key.did()).as_str(),
+                    "nervix_models::node_ref::NodeRef"
+                        | "nervix_lint_fixtures::branch_ownership::GraphNode"
+                )) && matches!(arguments.type_at(1).kind(), ty::Adt(part, _)
+                if matches!(
+                    definition_path(cx.tcx, part.did()).as_str(),
+                    "nervix_server::runtime::parametrizer_partition::parts::NodePart"
+                        | "nervix_lint_fixtures::branch_ownership::NodePart"
+                ))
             }
             _ => false,
         }

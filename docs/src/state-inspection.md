@@ -31,7 +31,7 @@ guest-state facts.
 
 | Layer | Owner | What it owns |
 | --- | --- | --- |
-| Vocabulary | State inspection models | Complete counts for `DESCRIBE` and paged reads, flat state-table column scopes (`Partition`, `Branch`, `State`, `OrderingKey`), the read origin and its `live` or `stored` stage, the typed refusal reasons (including `unknown_table`, `unknown_column`, `invalid_condition` with optional detail), the section/table identities of every processor kind, a resolved selector that keeps only a branch fingerprint, continuation positions, the partition census catalog and the three inspection capabilities' setting definitions. |
+| Vocabulary | State inspection models | Complete counts for `DESCRIBE` and paged reads, flat state-table column scopes (`Partition`, `Branch`, `State`, `OrderingKey`), the read origin and its `live` or `stored` stage, the typed refusal reasons (including `unknown_table`, `unknown_column`, `invalid_condition` with optional detail), the section/table identities of every processor kind, a resolved selector that keeps only a branch fingerprint, continuation positions and the three inspection capabilities' setting definitions. |
 | Language | Plexus | The `SHOW ... STATE` heads and the clauses they share: required `<table>`, optional `WHERE <condition>`, `LIMIT` with its `AFTER` continuation and `FORMAT` for the six flat state-table kinds (`ShowRelayMaterializedState`, `ShowProcessorState`), and the `FOR` selector for `ShowWasmProcessorState`. |
 | Engines and infrastructure | The VM frontend and runtime | Lowering `WHERE <condition>` under the state-table scope policy (`partition: U32`, `branch.<field>`, `state.<column>`, `ordering_key.<field>`) with Rust-style numeric literal type inference, compiling once before planning, and applying the predicate over projected Arrow batches behind `CpuSemaphore::DataPath`. |
 | Engines and infrastructure | The client wire | The `StateInspection` FlatBuffers tables (`StateInspectionPage`, `StateTablePage`, and `StateInspectionRefused` with optional detail), the Row sections written straight from Arrow columns by the shared Row encoder, and the text and JSON projections of the same value. |
@@ -40,7 +40,7 @@ guest-state facts.
 | Engines and infrastructure | Consensus | The cluster's continuation secret: 256 random bits replicated to every node, installed when the cluster is first formed and replaced by `ROTATE CONTINUATION SECRET`. |
 | Engines and infrastructure | The WASM host and the guest protocol | Rendering a guest's description of its committed checkpoint on a scratch instance, and the `StateDescription` payload the guest returns. |
 | Data plane | The owners of the state | Answering a bounded read: the materialized relay state, the deduplicator, window and inferencer generations a branch publishes, the reorderer and correlator branch tasks, and the WASM processor's committed guest-state facts. |
-| Control plane | The inspection coordinator | Planning a read against one committed schedule, routing each execution unit to its owner, the census during a partition transition, fencing continuations, assembling the page and the `DESCRIBE` counts of stateful processors. The licensing policy answers `DESCRIBE LICENSE` the same way. |
+| Control plane | The inspection coordinator | Planning a read against one committed schedule, routing each execution unit to its owner, the move stamps during a partition transition, fencing continuations, assembling the page and the `DESCRIBE` counts of stateful processors. The licensing policy answers `DESCRIBE LICENSE` the same way. |
 | Edges | The session service and the clients | Encoding the whole reply under the session's limits, the Rust client and the host bindings that keep the typed envelope, the CLI's standalone JSON mode, and the web console, which shows the text projection. |
 
 ## The Statement Family
@@ -219,16 +219,16 @@ above. The resident fields are present only for kinds that report this measureme
 ### Partition transitions
 
 While a partitioned entity's partition count changes, a branch can be held by its old partition and
-claimed by its new one. A materialized relay, deduplicator, window or inferencer read first takes a
-census: it asks each captured owner for a count-only answer with its complete catalog of selected
-branch fingerprints, and chooses for each branch the one partition that serves it, the current
-partition when that partition has installed the branch and its holder otherwise. It then asks each
-owner for pages that exclude the copies chosen elsewhere. Each page names its catalog again, and a
-catalog that changed since the census refuses the read as `not_ready`, as do two holders with no
-installed claimant, so a read during a transition never returns a missing or duplicated branch.
-Reads outside a transition carry no catalog. [Data-Plane
-Concurrency](./data-plane-concurrency.md#processor-state-inspection-requests) owns the census and
-its exclusion rules.
+claimed by its new one. During a materialized relay, deduplicator, window or inferencer read, each
+unit answers for the branches it holds and has not released to the partition that claims them. A
+read that may include a branch whose hand-over is still in progress, every branch for a read of all
+of them and that branch for a direct lookup, is refused as `not_ready` until the old partition has
+handed it over and forgotten it, which is brief. Each unit also reports a stamp of the moves it took
+part in: the read first asks every unit for its stamp, then reads the pages, and a page whose stamp
+changed since refuses the read as `not_ready`, so a read during a transition never returns a missing
+or duplicated branch. Reads outside a transition carry no stamp. [Data-Plane
+Concurrency](./data-plane-concurrency.md#processor-state-inspection-requests) owns the stamps and the
+rules each unit answers by.
 
 ### Stopped domains
 
@@ -336,7 +336,7 @@ complete chain where the refusal is constructed, and no refusal names a branch f
 | `invalid_limit` | `LIMIT` exceeds the serving node's row bound or the session's collection bound | Ask for fewer rows |
 | `stale_continuation` | The continuation does not open for this read (it was changed, shortened, sealed for another read or under a secret replaced since) or any of its fences changed, or a change committed between planning the read and the owner's answer | Start a new read |
 | `owner_unavailable` | A unit has no running owner, as a stopped domain's reorderer or correlator has none, its owner or branch is stopping, or the owner's page could not be opened before the read's deadline or before liveness ended the owner | Read again once the unit runs |
-| `not_ready` | The owner cannot answer yet: a unit still restores its branches, a partition census raced a branch's installation or removal, the entity's schema or parametrization is not resolved, or the owner admits no more work; or the page needs a continuation before the new cluster's leader committed its continuation secret | Read again |
+| `not_ready` | The owner cannot answer yet: a unit still restores its branches, a branch the read may include is being handed to another partition, a branch moved between two units' pages, the entity's schema or parametrization is not resolved, or the owner admits no more work; or the page needs a continuation before the new cluster's leader committed its continuation secret | Read again |
 | `deadline` | The whole read passed `state-inspection-read-timeout`, or a receiver found no memory for a page before it; a summary in `DESCRIBE`, which has no time limit, never reports it | Read again, or with a smaller `LIMIT` |
 | `reply_too_large` | A page, or a single row, could never fit the owner's or receiver's memory class or the snapshot section bound, the message projecting the page exceeds the session's string bound, or the complete reply exceeds the session's reply bound | Ask for fewer rows; a single oversized row cannot be read |
 | `unknown_table` | The statement named a table that the inspected kind does not offer | Choose one of the offered table names listed in the refusal detail |
@@ -367,12 +367,9 @@ checkpoint its store keeps, and a page of its unit opens every such window to co
 metadata and columns are required too, so a share without room for the next one runs the page again
 within a larger share.
 
-What a read keeps from one page to the next, an inferencer's layout and the census of a [partition
-transition](#partition-transitions), is charged to state-read memory, the class it takes first, and
-it keeps no bulk memory. A read that keeps a census admits it together with one share of that class
-for the pages its own node serves, while it holds nothing. A page the share has no room for, or a
-census its class has no room for, ends the attempt: the read gives everything back, waits for what
-the attempt needed, and reads again within the read's deadline.
+What a read keeps from one page to the next, an inferencer's layout, is charged to state-read
+memory, the class it takes first, and it keeps no bulk memory. Each page waits for its own shares
+while the read holds nothing else, within the read's deadline.
 
 A receiving coordinator admits a page's memory one step ahead of what spends it: the descriptor's
 length first, then everything the bodies take, before it reads a body. Processor pages charge for

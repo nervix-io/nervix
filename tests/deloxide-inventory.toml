@@ -144,38 +144,9 @@ target = "lib"
 bound_seconds = 120
 evidence = true
 features = ["testing"]
-id = "emitter-branch-retirement"
-kind = "libtest-each"
-marker = "runtime::emitter_buffer::tests::retiring_one_source_branch_settles_only_its_unresolved_host_rows"
-package = "nervix-server"
-selections = [
-  "deloxide",
-  "deloxide-order",
-  "deloxide-stress",
-  "deloxide-stress-restore",
-]
-target = "lib"
-
-[[workload]]
-coverage = "Production buffer retirement settles real ACK roots through the tracked completion-sender mutex, preserves connector-staged ownership and counts delivered rows once. The exclusively owned branch collections, async timer and parked-wait orchestration are outside detector evidence."
-id = "owner.emitter-branch-retirement"
-invariant = "Retiring a source branch NoACKs only its unresolved host rows and leaves independent source/key rows and connector-owned acknowledgements intact."
-invocation = "emitter-branch-retirement"
-selections = [
-  "deloxide",
-  "deloxide-order",
-  "deloxide-stress",
-  "deloxide-stress-restore",
-]
-test = "runtime::emitter_buffer::tests::retiring_one_source_branch_settles_only_its_unresolved_host_rows"
-
-[[invocation]]
-bound_seconds = 120
-evidence = true
-features = ["testing"]
 id = "shared-pool-maintenance"
 kind = "libtest-each"
-marker = "runtime::shared_clients::tests::shared_pool_maintenance_ends_with_its_last_lease"
+marker = "runtime::shared_clients::tests::diagnostic_shared_pool_maintenance_ends_with_its_last_lease"
 package = "nervix-server"
 selections = [
   "deloxide",
@@ -196,7 +167,7 @@ selections = [
   "deloxide-stress",
   "deloxide-stress-restore",
 ]
-test = "runtime::shared_clients::tests::shared_pool_maintenance_ends_with_its_last_lease"
+test = "runtime::shared_clients::tests::diagnostic_shared_pool_maintenance_ends_with_its_last_lease"
 
 [[workload]]
 coverage = "The engine's selected blocking shard locks, concurrent key leases, exact rollback, global eviction, TTL removal and fresh keyed-store restoration; governor internals and atomic memory ordering are outside detector evidence."
@@ -5408,6 +5379,22 @@ workloads = [
 ]
 
 [[owner]]
+gap = "These workloads reach each branch's tracked parts lock as processor and generator units build, visit, take and end their parts, and as removed lifetimes are unlinked newest first. Two units of the same branch racing a part's creation against an earlier lifetime's unlink is not forced by these public scenarios. The partition view's publication and the units' async channels are outside Deloxide."
+path = "src/runtime/parametrizer_partition/parts.rs"
+workloads = [
+  "scenario.processor-partitions-deduplicator",
+  "stress.processor-partitions-deduplicator",
+  "scenario.processor-partitions-generator",
+  "stress.processor-partitions-generator",
+  "scenario.processor-partitions-window",
+  "stress.processor-partitions-window",
+  "scenario.processor-partitions-wasm",
+  "stress.processor-partitions-wasm",
+  "scenario.processor-partition-recovery-drain",
+  "stress.processor-partition-recovery-drain",
+]
+
+[[owner]]
 gap = "The listed schedule-transition workloads reach the tracked maintenance-handle lock when an existing partition service is replaced. The partition registry's async owner lock and immutable branch-table publication are outside Deloxide; focused Shuttle and Turmoil checks cover their ordering and transport faults."
 path = "src/runtime/parametrizer_partition/install.rs"
 workloads = [
@@ -5773,6 +5760,14 @@ workloads = [
 ]
 
 [[owner]]
+gap = "The tracked lock holding the coordinator's end of guest state resets is taken once, as the node's one coordinator attaches while the node starts. No other path takes it, so it has no order with another tracked lock. The request channel and each branch's waiting flag are async primitives and atomics outside Deloxide."
+path = "src/runtime/wasm_guest_state_reset.rs"
+workloads = [
+  "scenario.wasm-reset-authority-recovery",
+  "stress.wasm-reset-authority-recovery",
+]
+
+[[owner]]
 path = "src/runtime/relay_boundary.rs"
 workloads = [
   "scenario.inherited-kafka-readers",
@@ -5943,7 +5938,6 @@ path = "src/runtime_ack.rs"
 workloads = [
   "scenario.inferencer-promoted-acknowledgement",
   "stress.inferencer-promoted-acknowledgement",
-  "owner.emitter-branch-retirement",
   "scenario.sqs-parallel-batch",
   "stress.sqs-parallel-batch",
   "scenario.client-alter-drain",

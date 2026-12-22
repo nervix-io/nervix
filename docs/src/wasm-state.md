@@ -66,9 +66,9 @@ The archive stores a typed descriptor for each saved branch: processor, schema f
 branch key and its fingerprint, generation, and checkpoint revision. Raw guest bytes occupy a
 separate section with a measured length and digest. `WITHOUT PAUSE` exports the latest published
 checkpoints with crash-consistent semantics; `WITHOUT STATE` omits them. Capture filters the
-current scheduled identity and active lifecycle before reconstructing branch keys. Retained
-checkpoints for TTL or LRU evicted branches are omitted; they remain available for local branch
-reappearance without preventing a backup of the current lifecycle.
+current scheduled identity and active lifecycle before reconstructing branch keys. A branch evicted
+for its `TTL` or the branch limit takes its guest state with it, so a backup never meets the save of
+an evicted branch.
 The owner checks the committed generation before opening each selected save from the cut's
 database view. It reads and stages one save at a time under an admitted `restore_metadata` charge
 for the inline checkpoint and a bulk charge of two 64 KiB buffers beside the staged writer's output
@@ -131,10 +131,17 @@ values.
 
 A branch evicted for its `TTL` or the branch limit stops without a quiesce flush,
 and its live instance and the work it buffered are dropped with it, as for every evicted processor
-branch. Its guest-state checkpoint stays. Guest state is addressed by branch key and generation, not
-by the incarnation of the branch, so the same key appearing again restores the last checkpoint that
-branch committed. The other kinds of branch state differ: an evicted window, deduplicator or
-inferencer branch publishes an empty final copy.
+branch. Its guest state ends with it, as an evicted window's, deduplicator's or inferencer's state
+does: the owner removes the branch's save from its storage, and each replica removes its copy once
+the branch lifecycle it holds no longer names the branch. The same key appearing again begins a new
+lifetime of the branch, whose guest starts empty.
+
+Every save names the lifetime of the branch that made it, the incarnation its parametrizer
+partition gave the branch, and a guest continues only from a save its own lifetime made. A copy of
+an ended lifetime that a node kept, because it was down when the branch ended, is never restored
+into a later lifetime of the key: that lifetime starts empty, and its first save replaces the copy.
+A save a later lifetime of the key made is left alone when an earlier branch of the key ends.
+Unparametrized work names no lifetime and is never evicted.
 
 ## What Is Durable
 
@@ -144,7 +151,7 @@ instance uses to execute belongs to that instance.
 
 | State | Where it lives | Survives |
 | --- | --- | --- |
-| Guest computation state, the bytes `nervix_dump_state` returns | The state store of the owner and of every replica that confirmed it | A restart, and an owner loss when a replica holds it |
+| Guest computation state, the bytes `nervix_dump_state` returns, with the lifetime of the branch that saved them | The state store of the owner and of every replica that confirmed it | A restart, and an owner loss when a replica holds it; not the branch's eviction |
 | Generations, the latest reset, and the recovery attempts refused lifetimes spent | The committed record of each of the processor's units | Everything consensus survives |
 | Checkpoint revisions | Stored with each checkpoint; the owner's next revision is derived from the one it restored | With the checkpoint |
 | Input the guest buffers, with its ACK tokens, row sidecars, and input-column references | The instance | Nothing; the branch's end answers each such input as not processed |
@@ -541,11 +548,14 @@ again:
   ownership, which covers every generation the unit's record names, so a preparation staged before a
   transition cannot activate after it;
 - a restarted former owner is inert until it has applied the committed schedule, and a checkpoint of
-  a branch whose generation moved on is refused before it is saved.
+  a branch whose generation moved on is refused before it is saved;
+- every save names the lifetime of the branch that made it, and a guest continues only from a save of
+  its own branch lifetime, so a copy of a branch that ended never becomes a later branch's state.
 
-These fences compare generations and schema fingerprints, and they order checkpoints within one
-placement by revision. A schema change keeps the generation and moves the state to a placement with
-the new fingerprint, and each node removes the replaced placement's checkpoints when it applies the
+These fences compare generations, branch lifetimes and schema fingerprints, and they order
+checkpoints within one placement by revision. A schema change keeps the generation and moves the
+state to a placement with the new fingerprint, and each node removes the replaced placement's
+checkpoints when it applies the
 committed schedule of the running domain. A node that did not apply that schedule while the domain
 ran, because it was down or the domain was stopped, keeps them. When the processor's schemas later
 return to the earlier fingerprint, that placement is current again, and so is every checkpoint kept
@@ -931,8 +941,6 @@ Nervix does not provide, and these limits apply:
 - **A failed storage synchronization is permanent** until the node restarts.
 - **A whole-cluster restart keeps ownership** only for owners that answer the new leader's health
   probes before those have failed for the whole node-unavailability timeout, ten seconds by default.
-- **Evicted branches keep their state.** A branch key that returns after eviction restores its last
-  committed checkpoint.
 - **A schema that returns to an earlier fingerprint** can make a checkpoint kept by a node that
   missed the intermediate schedule current again; see [Why State Does Not
   Resurrect](#why-state-does-not-resurrect).

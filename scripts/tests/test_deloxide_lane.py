@@ -591,7 +591,6 @@ class InventoryTests(unittest.TestCase):
                 "pool-wait",
                 "stress-pool-wait",
                 "rate-limit-store",
-                "emitter-branch-retirement",
                 "shared-pool-maintenance",
                 "probes",
                 "primitive-conformance",
@@ -614,11 +613,10 @@ class InventoryTests(unittest.TestCase):
             self.assertEqual(inventory.invocations[name].selections, {"deloxide", "deloxide-order"})
         for name in ("primitive-conformance", "owner-tests"):
             self.assertEqual(inventory.invocations[name].selections, {"deloxide", "deloxide-order", "deloxide-stress"})
-        for name in ("emitter-branch-retirement", "shared-pool-maintenance"):
-            self.assertEqual(
-                inventory.invocations[name].selections,
-                {"deloxide", "deloxide-order", "deloxide-stress", "deloxide-stress-restore"},
-            )
+        self.assertEqual(
+            inventory.invocations["shared-pool-maintenance"].selections,
+            {"deloxide", "deloxide-order", "deloxide-stress", "deloxide-stress-restore"},
+        )
         for name in ("stress-transaction-retention", "stress-scenarios", "stress-endpoint-acknowledgement", "stress-paced-simulation"):
             self.assertEqual(inventory.invocations[name].selections, {"deloxide-stress"})
         self.assertEqual(inventory.invocations["stress-restore-scenarios"].selections, {"deloxide-stress-restore"})

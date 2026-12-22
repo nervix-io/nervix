@@ -338,17 +338,22 @@ impl SessionServiceImpl {
         &self,
         shutdown: nervix_primitives::sync::CancellationToken,
     ) {
+        let mut requests = self
+            .inner
+            .runtime
+            .attach_guest_wasm_state_reset_coordinator();
         let service = self.clone();
         self.inner.service_tasks.spawn(async move {
             loop {
                 nervix_primitives::task::consume_budget().await;
-                for request in service.inner.runtime.take_guest_wasm_state_resets() {
-                    service.coordinate_guest_wasm_state_reset(request).await;
-                }
-                nervix_primitives::select! {
+                let request = nervix_primitives::select! {
                     _ = shutdown.cancelled() => break,
-                    () = service.inner.runtime.guest_wasm_state_reset_requested() => {}
-                }
+                    request = requests.next() => request,
+                };
+                let Some(request) = request else {
+                    break;
+                };
+                service.coordinate_guest_wasm_state_reset(request).await;
             }
         });
     }

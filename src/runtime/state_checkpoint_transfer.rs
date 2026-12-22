@@ -126,7 +126,7 @@ impl CheckpointSource {
         match &self.0 {
             Held::Stored(copy) => copy.metadata.length,
             Held::Saved { save, .. } => {
-                u64::try_from(save.bytes().len()).verified("a guest save length fits u64")
+                u64::try_from(save.stored().len()).verified("a guest save length fits u64")
             }
         }
     }
@@ -171,7 +171,7 @@ impl CheckpointSource {
                     .checked_add(size)
                     .verified("a read ends within the save it reads");
                 let bytes = save
-                    .bytes()
+                    .stored()
                     .get(start..end)
                     .verified("a read lies within the save it reads");
                 buffer.extend_from_slice(bytes);
@@ -232,14 +232,14 @@ impl Runtime {
         // so a large save never keeps the async worker from its other tasks.
         let unit: usize = nervix_execution::COOPERATIVE_UNIT_BYTES.arch_into();
         let mut hasher = blake3::Hasher::new();
-        for chunk in save.bytes().chunks(unit) {
+        for chunk in save.stored().chunks(unit) {
             hasher.update(chunk);
             nervix_execution::yield_unit().await;
         }
         StateSnapshotEnvelope {
             lineage: source.lineage(),
             lsm: save.revision(),
-            length: u64::try_from(save.bytes().len()).verified("a guest save length fits u64"),
+            length: u64::try_from(save.stored().len()).verified("a guest save length fits u64"),
             digest: *hasher.finalize().as_bytes(),
         }
     }

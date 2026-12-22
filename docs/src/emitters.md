@@ -177,9 +177,13 @@ guidance](plexus-overview.md).
 An emitter may place `COLLECT FOR <duration> [MAX BATCH SIZE <bytes>]` immediately after the
 complete `FROM <relay> [WHERE ...] [, ...]` list. This input policy runs before emitter filtering,
 construction, encoding, and the required output `FLUSH` policy. Omission means no additional input
-collection: each incoming relay batch enters emitter execution directly. When configured,
-collection is independent for each source relay and branch and releases on the timer or
-optional size boundary. Equal keys from branches of different parametrizers are never collected together.
+collection: each incoming relay batch enters emitter execution directly. When configured, the
+emitter collects each source relay on its own, all of that relay's branches together under one timer
+and one size boundary, and releases on the timer or the optional size boundary; each branch's rows
+then enter execution as a batch of their own. The emitter keeps nothing per branch, so the maximum
+size bounds what it holds for the whole relay, and a relay with many active branches releases
+smaller, more frequent batches than one with few. Equal keys from branches of different
+parametrizers are never collected together, because those branches arrive on different relays.
 Branch identity still collapses only after successful publication.
 
 Emitter filtering, construction, headers, direct `VALUES`, encoding, and generated integration
@@ -273,9 +277,9 @@ by different instances have no order between them.
 Every instance is its own placement unit and task, with its own buffer, `FLUSH` cadence, retry
 schedule and backoff, open destination, confirmation window and acknowledgement keepalive. A relay
 partition delivers its records only to the instance that serves it, on that instance's node,
-whether the partition's owner is the same node or another one. `COLLECT FOR` still collects each
-source relay and branch on its own. A pooled destination leases from the pool of the node
-its instance runs on.
+whether the partition's owner is the same node or another one. `COLLECT FOR` collects each source
+relay partition the instance reads on its own, every branch of it together. A pooled destination
+leases from the pool of the node its instance runs on.
 
 The input relays of an emitter with more than one instance share one parametrizer, as the inputs of
 a multi-input processor do, or are all unparametrized; `INSTANCES PER PARTITION` requires a

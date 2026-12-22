@@ -345,9 +345,11 @@ pub mod processor_branch_benchmark;
 mod processor_branch_events;
 mod processor_branch_restore;
 mod processor_branch_task;
+mod processor_creation;
 mod processor_key_columns;
 mod processor_output;
 mod processor_partition_moves;
+mod processor_parts;
 mod processor_plan_binding;
 mod processor_state_inspection;
 mod processor_template;
@@ -447,9 +449,10 @@ use branch_lru_state::{
     BranchLruSnapshotError, decode_branch_lru_snapshot, encode_branch_lru_snapshot,
 };
 use branch_runtime::{
-    BranchRuntime, BranchRuntimeMetrics, IngestorRouteRuntime, MaterializedBatchWaitContext,
-    MaterializedDomainHandles, PendingMaterializedBatch, RouteStop, branch_lru_placement,
-    flush_branch_junction, persist_branch_lru_snapshot, publish_branch_lru_snapshot,
+    BranchLifecycle, BranchRuntime, BranchRuntimeMetrics, IngestorRouteRuntime,
+    MaterializedBatchWaitContext, MaterializedDomainHandles, PendingMaterializedBatch, RouteStop,
+    branch_lru_placement, flush_branch_junction, persist_branch_lru_snapshot,
+    publish_branch_lru_snapshot,
 };
 use capacity_attempt::AttemptProgress;
 #[cfg(test)]
@@ -650,17 +653,19 @@ use processor_branch_task::{
     ProcessorCheckpointPurpose, ProcessorNodeCommand, ProcessorSnapshotRequest, ProcessorUnitRead,
     SpawnedSnapshotTask,
 };
+use processor_creation::{Followed, FollowedDecisions};
 use processor_output::{
     PendingProcessorOutputBatch, PendingProcessorOutputMessageError, ProcessorMaterializedState,
     ProcessorOutputBatchScope, ProcessorOutputDispatchContext, ProcessorOutputError,
     dispatch_processor_output, dispatch_processor_outputs, flush_all_processor_outputs,
     flush_due_processor_outputs, pending_output_batches_by_key,
 };
-use processor_partition_moves::{ProcessorBranchSlot, ProcessorBranches};
+use processor_partition_moves::ProcessorBranchSlot;
+use processor_parts::{HeldBranch, ProcessorBranchesRead, ProcessorParts};
 pub(crate) use processor_state_inspection::{
     BranchStateReadError, PageReply, ProcessorStatePageBounds, ProcessorStatePageError,
     ProcessorStatePageMemory, ProcessorStatePageRead, ProcessorStateSectionColumns,
-    ProcessorStateSelection, ProcessorStateTableFilter, ReplyMemory,
+    ProcessorStateTableFilter, ReplyMemory,
 };
 use processor_state_inspection::{
     BranchStateView, HandledEvents, HeldCorrelatorRecord, HeldReordererBatch, HeldRowsView,
@@ -798,8 +803,8 @@ use wasm_checkpoint::{
 };
 pub(crate) use wasm_guest_state_reset::GuestWasmStateResetRequest;
 use wasm_guest_state_reset::{
-    PendingGuestWasmStateResets, WasmGuestStateResetContext, WasmGuestStateResetFence,
-    refuse_fenced_wasm_branch_input, request_wasm_guest_state_reset,
+    PendingGuestWasmStateResets, WaitingWasmRequest, WasmGuestStateResetContext,
+    WasmGuestStateResetFence, refuse_fenced_wasm_branch_input, request_wasm_guest_state_reset,
 };
 use wasm_output::{
     WasmCallbackOutput, WasmMaterializedOutput, WasmOutputContext, dispatch_wasm_output_envelopes,
@@ -815,7 +820,6 @@ use wasm_state::{
 pub(crate) use wasm_state_description::{
     WasmDescriptionPlan, WasmDescriptionSize, WasmDescriptionSource,
 };
-use wasm_state_recovery::RaisedWasmStateRecoveries;
 pub(crate) use wasm_state_recovery::WasmStateRecoveryRequest;
 pub(crate) use wasm_state_reset::WasmStateResetPreparation;
 use wasm_state_reset::{
@@ -857,6 +861,13 @@ pub mod wasm_checkpoint_benchmark;
 #[cfg(feature = "benchmarks")]
 #[doc(hidden)]
 pub use state_replication::benchmark::{ReplicaCatchUpBenchmark, StateReplicationBenchmark};
+mod wasm_guest_save;
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod wasm_guest_save_properties;
 mod wasm_guest_state_reset;
 mod wasm_output;
 mod wasm_processor;

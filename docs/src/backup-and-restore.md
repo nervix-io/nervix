@@ -873,7 +873,7 @@ arrives.
 | `domains/<domain>/resources/<resource>/<version>/version.rkyv` | One resource version record | Every resource version |
 | `domains/<domain>/resources/<resource>/<version>/archive.tar` | The version's original upload | Published versions, unless `WITHOUT RESOURCES` |
 | `domains/<domain>/state/wasm_processor/<processor>/<unit>/<branch>/descriptor.rkyv` | Typed WASM checkpoint identity, schema fingerprint, generation and revision | Saved WASM branches unless `WITHOUT STATE` |
-| `domains/<domain>/state/wasm_processor/<processor>/<unit>/<branch>/guest.bin` | Raw guest save bytes | With each WASM descriptor |
+| `domains/<domain>/state/wasm_processor/<processor>/<unit>/<branch>/guest.bin` | The stored guest save: the guest's own bytes and the lifetime of the branch that saved them | With each WASM descriptor |
 | `domains/<domain>/state/inferencer/<processor>/<unit>/<branch>/descriptor.rkyv` | Inferencer identity, schema and model fingerprints, typed branch key and fingerprint, incarnation, revision, shapes, raw byte length and digest | Every captured inferencer branch unless `WITHOUT STATE` |
 | `domains/<domain>/state/inferencer/<processor>/<unit>/<branch>/state.bin` | Ordered little-endian F32 tensor bit patterns | With each inferencer descriptor |
 | `domains/<domain>/state/kafka_offset/<ingestor>/<unit>/offsets.rkyv` | Ingestor schema fingerprint and next offsets by topic and partition | Published Kafka domain offsets unless `WITHOUT STATE` |

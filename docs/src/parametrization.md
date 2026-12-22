@@ -93,9 +93,8 @@ transition and how to inspect it.
    identity through collection and delivery. A successfully emitted record leaves the graph.
 4. **Retire a branch's state.** Idle expiry and eviction retire the runtime parts for the affected
    key under their lifecycle rules. A later record for that key can create those parts again, and
-   they start empty: a deduplicator's keys, a window's rows and an inferencer's tensors ended with
-   their branch. WASM guest state is the exception:
-   [a returning key finds it](wasm-state.md#branch-ownership).
+   they start empty: a deduplicator's keys, a window's rows, an inferencer's tensors and a WASM
+   processor's [guest state](wasm-state.md#branch-ownership) ended with their branch.
    Sending an individual record through a reingestor boundary or out of an emitter ends that
    record's path. Other records can still use the branch while it is live.
 

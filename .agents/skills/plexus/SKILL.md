@@ -893,7 +893,8 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   one gated handoff or not at all. It is a one-time move, not pinning.
 - An emitter may list multiple `FROM <relay> [WHERE <expr>]` inputs when every relay declares the
   same payload schema. Unlike ordinary processors, those inputs may use differently named
-  branches. Keep collection separate per source relay and branch, and remember that one
+  branches. Collection is per source relay, every branch of it together, so `MAX BATCH SIZE`
+  bounds what the emitter holds for the whole relay; remember also that one
   node-wide materialized dependency or message-error relay must be exact-branch compatible with
   every source. An emitter is not a part of any branch: a branch's removal, by TTL or by the limit,
   never discards rows it holds, so a long flush interval costs latency, not rows. Check
@@ -1143,8 +1144,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   node's own arms, before its first `TO`, for failures before any route.
 - Add `COLLECT FOR <duration> [MAX BATCH SIZE <bytes>]` after a relay input list only when the node
   should assemble input batches before execution. Omission means no additional input collection.
-  The policy is per source relay and branch; correlators configure each side
-  independently. Its duration uses the domain clock and starts when an empty collector receives
+  The policy is per source relay: a processor applies it in each branch, while a reingestor or
+  emitter collects all branches of the relay together under one timer and one size boundary;
+  correlators configure each side independently. Its duration uses the domain clock and starts when an empty collector receives
   data. Never add it to an ingestor.
 - Add `FLUSH EACH <duration> MAX BATCH SIZE <bytes>` or `FLUSH IMMEDIATE` to every flush-based
   route. `FLUSH EACH` is domain-logical and branch-local, in emitters and the Iceberg `COMMIT EACH`

@@ -15,7 +15,7 @@
     nervix::layer(vocabulary, reason = "owns the vocabulary boundary declared above")
 )]
 
-use std::{collections::BTreeMap, num::NonZeroU64};
+use std::num::NonZeroU64;
 
 use meticulous::OptionExt as _;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -457,14 +457,7 @@ impl WasmUnitStateSelection {
         };
         let reset = scheduled.wasm_state_reset.as_ref();
         let reset_generation = reset.map(|reset| generations.of_reset_scope(reset.scope()));
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "processor or generator bookkeeping independently tracks branches; use branch-owned parts or the partition table in https://app.clickup.com/t/86bd1z1bj"
-            )
-        )]
-        let mut entries = BTreeMap::<WasmStateEntryKey, WasmBranchStateInspection>::new();
+        let mut entries = Vec::<WasmBranchStateInspection>::new();
         let mut checkpoint_counts = WasmCheckpointCounts::default();
         let mut reset_checkpoint_confirmed = false;
         for checkpoint in checkpoints {
@@ -482,15 +475,12 @@ impl WasmUnitStateSelection {
                 continue;
             }
             checkpoint_counts.count(&checkpoint.state);
-            entries.insert(
-                WasmStateEntryKey(checkpoint.branch),
-                WasmBranchStateInspection {
-                    branch: checkpoint.branch,
-                    checkpoint: Some(checkpoint.state),
-                    recovery: None,
-                    description: None,
-                },
-            );
+            entries.push(WasmBranchStateInspection {
+                branch: checkpoint.branch,
+                checkpoint: Some(checkpoint.state),
+                recovery: None,
+                description: None,
+            });
         }
         let mut recovery_counts = WasmRecoveryCounts::default();
         for (scope, recovery) in recorded.iter() {
@@ -511,17 +501,28 @@ impl WasmUnitStateSelection {
                 outcome: recovery.outcome(),
             };
             recovery_counts.count(&recovery);
-            let entry =
-                entries
-                    .entry(WasmStateEntryKey(branch))
-                    .or_insert(WasmBranchStateInspection {
-                        branch,
-                        checkpoint: None,
-                        recovery: None,
-                        description: None,
-                    });
-            entry.recovery = Some(recovery);
+            entries.push(WasmBranchStateInspection {
+                branch,
+                checkpoint: None,
+                recovery: Some(recovery),
+                description: None,
+            });
         }
+        // Sorting in entry order brings a branch's checkpoint and its refusal record together, where
+        // they become one entry.
+        entries.sort_by_key(|entry| WasmStateEntryKey(entry.branch));
+        entries.dedup_by(|later, kept| {
+            if later.branch != kept.branch {
+                return false;
+            }
+            if let Some(checkpoint) = later.checkpoint.take() {
+                kept.checkpoint = Some(checkpoint);
+            }
+            if let Some(recovery) = later.recovery.take() {
+                kept.recovery = Some(recovery);
+            }
+            true
+        });
         let reset = match (reset, reset_generation) {
             (Some(reset), Some(generation)) => {
                 let readiness = match reset.phase() {
@@ -544,7 +545,7 @@ impl WasmUnitStateSelection {
             reset,
             checkpoints: checkpoint_counts,
             recoveries: recovery_counts,
-            entries: entries.into_values().collect(),
+            entries,
         })
     }
 

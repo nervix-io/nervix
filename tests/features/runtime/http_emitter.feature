@@ -1532,7 +1532,7 @@ Feature: HTTP REQUEST emitter
       | 3            |
 
   @http_emitter_requests
-  Scenario Outline: Interleaved branches of two source relays keep their own collection, records and error routes, with one request awaiting a response at a time
+  Scenario Outline: Interleaved branches of two source relays, each relay collected on its own, keep their own records and error routes, with one request awaiting a response at a time
     Given HTTP receiver "api" is running
     And HTTP receiver "api" answers requests whose body contains '"event_id":"n2"' with "respond 404; after 100ms"
     And HTTP receiver "api" answers requests whose body contains '"event_id":"s3"' with "respond 409; after 100ms"

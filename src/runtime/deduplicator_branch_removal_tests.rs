@@ -40,8 +40,8 @@ fn deduplicator() -> ModelName {
     named::<ModelName>("unique_users")
 }
 
-/// A deduplicator of `orders` by `input.user_id` without output routes. It is keyed by the batches
-/// a test hands it, without a scheduled parametrizer.
+/// A deduplicator of `orders` by `input.user_id` without output routes. Its unit holds its branches
+/// over a test partition, and the batches a test hands it start them.
 fn unique_users() -> Arc<BranchTemplate> {
     let processor = deduplicator();
     let mut template = junction_branch_template(processor.as_str(), "orders");
@@ -99,7 +99,7 @@ struct DeduplicatorUnit {
     context: ProcessorRuntimeContext,
     domain_clock: DomainClock,
     template: Arc<BranchTemplate>,
-    instances: ProcessorBranches,
+    instances: ProcessorParts,
     steps: UnitSteps,
 }
 
@@ -111,11 +111,13 @@ impl DeduplicatorUnit {
         let domain_clock = runtime
             .bind_domain_clock(&domain)
             .assured("the fixture installs a running unpaced clock");
+        let template = unique_users();
+        let instances = ProcessorParts::over_test_partition(&runtime, &domain, &template.owner);
         Self {
             context: ProcessorRuntimeContext::new(runtime, domain),
             domain_clock,
-            template: unique_users(),
-            instances: ProcessorBranches::new(),
+            template,
+            instances,
             steps: UnitSteps::new(),
         }
     }
@@ -265,12 +267,12 @@ impl DeduplicatorUnit {
             .snapshot()
             .assured("the test domain runs")
             .now();
-        drop(self.instances.insert_restored(
+        self.instances.restored(
             key.clone(),
             resumed_at,
             incarnation,
             ProcessorBranchSlot::Live(prepared.start(VecDeque::new())),
-        ));
+        );
     }
 
     /// The state this node holds in memory for the branch of `key`.
@@ -509,7 +511,7 @@ async fn a_released_branch_its_partition_removes_leaves_no_keys() {
     let handed_over = handed_over
         .await
         .assured("a released branch hands its lifetime over");
-    drop(unit.instances.insert_restored(
+    unit.instances.restored(
         acme.clone(),
         handed_over.restored_at,
         handed_over.incarnation,
@@ -518,7 +520,7 @@ async fn a_released_branch_its_partition_removes_leaves_no_keys() {
             incarnation: handed_over.incarnation,
             checkpoints: Vec::new(),
         }),
-    ));
+    );
     assert!(
         unit.held(&acme).is_some(),
         "a released branch's state waits here for its claimant"

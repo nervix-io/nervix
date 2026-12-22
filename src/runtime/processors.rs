@@ -444,6 +444,9 @@ pub(super) enum RelayProcessorOperationNode {
         compiled: Option<WasmCompiledBranchProcessor>,
         instance: Option<Box<WasmLiveInstance>>,
         replicated_state: Arc<ReplicatedWasmProcessorState>,
+        /// The lifetime of this branch, which every save of its guest names. Unparametrized work
+        /// names none.
+        lifetime: nervix_branches::BranchLifetime,
         /// The inputs the guest holds undecided, which the branch's end answers as not processed.
         ack_map: WasmHeldInputs,
         next_ack_token: u64,
@@ -1375,6 +1378,7 @@ pub(super) struct WasmFlushContext<'a> {
     pub(super) limits: nervix_models::WasmProcessorLimits,
     pub(super) rejected_state_policy: nervix_models::WasmRejectedStatePolicy,
     pub(super) replicated_state: &'a ReplicatedWasmProcessorState,
+    pub(super) lifetime: nervix_branches::BranchLifetime,
     pub(super) result_roots: &'a NewRowRoots,
     pub(super) execution_now: Timestamp,
 }

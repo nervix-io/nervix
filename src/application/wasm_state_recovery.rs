@@ -121,11 +121,10 @@ impl SessionServiceImpl {
                 .runtime
                 .report_wasm_state_recovery_failure(&placement, &format!("{error:#}"));
         }
-        // The decision is durable, so releasing the raise cannot turn a spent attempt into a second
-        // reset. It only lets a branch that is refused again ask once more and be told the same.
-        self.inner
-            .runtime
-            .release_raised_wasm_state_recovery(&placement);
+        // The decision is durable, so the end of this request cannot turn a spent attempt into a
+        // second reset. It only lets a branch that is refused again ask once more and be told the
+        // same.
+        drop(request);
     }
 
     async fn decide_wasm_state_recovery(

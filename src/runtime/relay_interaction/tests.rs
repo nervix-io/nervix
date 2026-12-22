@@ -1749,3 +1749,212 @@ async fn a_wake_its_clock_cannot_resolve_fails_as_wake_timing() {
     assert!(failure.error.current_context().is_wake_timing());
     assert!(failure.error.contains::<DomainClockAccessError>());
 }
+
+/// A relay's collection over its own line of held memory, without quiesce counters.
+fn collection(
+    policy: RuntimeInputCollectPolicy,
+    held: nervix_execution::HeldLine,
+) -> RelayInputCollection {
+    RelayInputCollection::new(
+        RelayInputCollectionMode::Collect {
+            policy,
+            domain_clock: test_domain_clock(&domain("relay_interaction")),
+            held,
+        },
+        None,
+    )
+}
+
+/// The tenant a released batch belongs to and the values of its rows, in their order.
+fn released(batch: &RelayRecordBatch) -> (String, Vec<i64>) {
+    let Some(key) = batch.key.as_ref() else {
+        panic!("a collected parametrized batch keeps its branch");
+    };
+    let Some(RuntimeValue::String(tenant)) = key.field_value("tenant") else {
+        panic!("the test branch key holds a STRING tenant");
+    };
+    let rows = usize::try_from(batch.message_count()).expect("a test batch count fits usize");
+    let values = (0..rows)
+        .map(|row| {
+            let record = batch.runtime_row(row).expect("the counted row exists");
+            let Ok(Some(RuntimeValue::I64(value))) = record.value("value") else {
+                panic!("test value must be I64")
+            };
+            value
+        })
+        .collect();
+    (tenant.clone(), values)
+}
+
+fn tenant_batch(value: i64, tenant: &str) -> RelayRecordBatch {
+    batch_with(value, branch(tenant), AckSet::empty())
+}
+
+#[test]
+fn one_deadline_times_every_branch_of_a_relay() {
+    let memory = nervix_execution::HeldMemory::new();
+    let mut collection = collection(
+        RuntimeInputCollectPolicy {
+            interval: std::time::Duration::from_secs(60),
+            max_batch_size: None,
+        },
+        memory.line(nervix_models::HeldMemoryHolder::Buffers),
+    );
+    for (value, tenant) in [(1, "alpha"), (2, "beta"), (3, "gamma")] {
+        let collected = collection
+            .push(tenant_batch(value, tenant))
+            .expect("the running clock collects the batch");
+        assert!(collected.is_none(), "no size boundary is declared");
+    }
+
+    assert!(
+        collection.deadline().is_some(),
+        "the relay's input waits on one timer, started by its first batch"
+    );
+}
+
+#[test]
+fn a_size_boundary_reached_across_branches_releases_every_branch() {
+    let memory = nervix_execution::HeldMemory::new();
+    let one_batch = tenant_batch(1, "alpha").estimated_bytes();
+    let mut collection = collection(
+        RuntimeInputCollectPolicy {
+            interval: std::time::Duration::from_secs(60),
+            max_batch_size: Some(
+                one_batch
+                    .checked_add(1)
+                    .expect("a one-row batch is far below u64"),
+            ),
+        },
+        memory.line(nervix_models::HeldMemoryHolder::Buffers),
+    );
+    assert!(
+        collection
+            .push(tenant_batch(1, "alpha"))
+            .expect("the running clock collects the batch")
+            .is_none(),
+        "one branch's batch stays below the relay's boundary"
+    );
+    let first = collection
+        .push(tenant_batch(2, "beta"))
+        .expect("the running clock collects the batch")
+        .expect("two branches together reach the relay's boundary");
+    assert_eq!(released(&first), ("alpha".to_string(), vec![1]));
+
+    let second = collection
+        .take_due()
+        .expect("the running clock reads the release")
+        .expect("the other branch left with the same boundary, before its timer");
+    assert_eq!(released(&second), ("beta".to_string(), vec![2]));
+    assert!(
+        collection
+            .take_due()
+            .expect("the running clock reads the release")
+            .is_none()
+    );
+    assert!(collection.deadline().is_none());
+}
+
+#[test]
+fn released_branches_leave_in_first_appearance_with_their_rows_in_order() {
+    let memory = nervix_execution::HeldMemory::new();
+    let mut collection = collection(
+        RuntimeInputCollectPolicy {
+            interval: std::time::Duration::from_secs(60),
+            max_batch_size: None,
+        },
+        memory.line(nervix_models::HeldMemoryHolder::Buffers),
+    );
+    for (value, tenant) in [
+        (1, "gamma"),
+        (2, "alpha"),
+        (3, "gamma"),
+        (4, "beta"),
+        (5, "alpha"),
+    ] {
+        collection
+            .push(tenant_batch(value, tenant))
+            .expect("the running clock collects the batch");
+    }
+    let take = |collection: &mut RelayInputCollection| {
+        collection
+            .take_any()
+            .expect("collected batches of one schema concatenate")
+            .map(|batch| released(&batch))
+    };
+
+    assert_eq!(
+        take(&mut collection),
+        Some(("gamma".to_string(), vec![1, 3]))
+    );
+    // A batch arriving while the release goes out follows every batch released before it.
+    collection
+        .push(tenant_batch(6, "gamma"))
+        .expect("the running clock collects the batch");
+    assert_eq!(
+        take(&mut collection),
+        Some(("alpha".to_string(), vec![2, 5]))
+    );
+    assert_eq!(take(&mut collection), Some(("beta".to_string(), vec![4])));
+    assert_eq!(take(&mut collection), Some(("gamma".to_string(), vec![6])));
+    assert_eq!(take(&mut collection), None);
+}
+
+#[test]
+fn released_branches_count_as_held_until_each_leaves() {
+    let memory = nervix_execution::HeldMemory::new();
+    let holder = nervix_models::HeldMemoryHolder::Buffers;
+    let counters = nervix_primitives::sync::Arc::new(NodeQuiesceCounters::default());
+    let mut collection = RelayInputCollection::new(
+        RelayInputCollectionMode::Collect {
+            policy: RuntimeInputCollectPolicy {
+                interval: std::time::Duration::from_secs(60),
+                max_batch_size: None,
+            },
+            domain_clock: test_domain_clock(&domain("relay_interaction")),
+            held: memory.line(holder),
+        },
+        Some(counters.clone()),
+    );
+    let alpha = tenant_batch(1, "alpha");
+    let beta = tenant_batch(2, "beta");
+    let beta_bytes = beta.held_bytes();
+    let carried = alpha
+        .held_bytes()
+        .checked_add(beta_bytes)
+        .expect("two one-row batches fit u64");
+    for batch in [alpha, beta] {
+        collection
+            .push(batch)
+            .expect("the running clock collects the batch");
+    }
+    let held = |memory: &nervix_execution::HeldMemory| {
+        memory
+            .report()
+            .bytes_of(holder)
+            .expect("a report lists every kind of holder")
+    };
+    assert_eq!(held(&memory), carried);
+    assert_eq!(counters.outstanding_work(), 2);
+
+    let first = collection
+        .take_any()
+        .expect("collected batches of one schema concatenate")
+        .expect("the collection holds two branches");
+    assert_eq!(released(&first).0, "alpha");
+    assert_eq!(
+        held(&memory),
+        beta_bytes,
+        "the branch still waiting to leave stays on the collection's line"
+    );
+    assert_eq!(counters.outstanding_work(), 1);
+
+    drop(first);
+    let second = collection
+        .take_any()
+        .expect("collected batches of one schema concatenate")
+        .expect("the second branch is still released");
+    assert_eq!(released(&second).0, "beta");
+    assert_eq!(held(&memory), 0);
+    assert_eq!(counters.outstanding_work(), 0);
+}

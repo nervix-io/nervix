@@ -212,11 +212,11 @@ impl PendingProcessorBranchRestore {
         }
     }
 
-    /// Install every branch `attempt` built into `instances` and release the lifecycle that names
-    /// them, all of them or none. Returns the window branches among them that continued from running
-    /// copies.
+    /// Install every branch `attempt` built into `parts` and release the lifecycle that names
+    /// them, all of them or none. Returns the window branches among them that continued from
+    /// running copies.
     ///
-    /// A failed attempt leaves `instances`, the lifecycle and the handed-over input as they were,
+    /// A failed attempt leaves `parts`, the lifecycle and the handed-over input as they were,
     /// and schedules the next attempt after the backoff.
     #[cfg_attr(
         nervix_lint,
@@ -231,7 +231,7 @@ impl PendingProcessorBranchRestore {
         attempt: ProcessorBranchRestoreAttempt,
         context: &ProcessorRuntimeContext,
         template: &BranchTemplate,
-        instances: &mut ProcessorBranches,
+        parts: &mut ProcessorParts,
         last_persisted_lru_lsm: &mut u64,
     ) -> error_stack::Result<WindowRecoveries, ProcessorBranchTaskError> {
         let built = attempt
@@ -248,7 +248,7 @@ impl PendingProcessorBranchRestore {
             return Ok(WindowRecoveries::default());
         };
         let InstalledBranches { lsm, recoveries } =
-            built.start(context, template, instances, &mut self.source);
+            built.start(context, template, parts, &mut self.source);
         // The restored lifecycle is the revision this node last persisted or had transferred to
         // it, so the task writes it again only once it changes.
         *last_persisted_lru_lsm = lsm;
@@ -305,7 +305,7 @@ impl BuiltBranches {
         self,
         context: &ProcessorRuntimeContext,
         template: &BranchTemplate,
-        instances: &mut ProcessorBranches,
+        parts: &mut ProcessorParts,
         source: &mut ProcessorBranchRestoreSource,
     ) -> InstalledBranches {
         let Self {
@@ -343,10 +343,10 @@ impl BuiltBranches {
                 template.parametrizer.as_ref(),
                 &built.lifetime.key,
             );
-            instances.insert_restored(
-                built.lifetime.key,
-                built.lifetime.last_ingestion,
+            parts.install(
+                &built.lifetime.key,
                 built.lifetime.incarnation,
+                built.lifetime.last_ingestion,
                 ProcessorBranchSlot::Live(task),
             );
         }
@@ -356,7 +356,7 @@ impl BuiltBranches {
             &ModelName::from(&template.owner.node.identifier),
         );
         let lsm = lifecycle.lsm();
-        instances.set_version(lsm);
+        parts.set_version(lsm);
         runtime.release_restored_branch_lru_snapshot(lifecycle);
         InstalledBranches { lsm, recoveries }
     }

@@ -149,8 +149,6 @@ async fn measure() {
         selection: StateInspectionBranchSelection::All,
         after: None,
         bounds: MaterializedPageBounds { rows, bytes },
-        catalog_requested: false,
-        filter: None,
         where_filter: None,
         reply: crate::runtime::MaterializedPageReply::Local,
     };
@@ -431,8 +429,6 @@ async fn measure_filtered() {
                             selection: StateInspectionBranchSelection::All,
                             after: None,
                             bounds: MaterializedPageBounds { rows, bytes },
-                            catalog_requested: false,
-                            filter: None,
                             where_filter: Some(MaterializedStateTableFilter {
                                 filter: compiled.clone(),
                                 partition: 0,

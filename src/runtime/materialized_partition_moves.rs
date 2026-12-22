@@ -567,6 +567,11 @@ impl MaterializedPartitionMoves {
             } => {
                 settled.batches.extend(self.claimant.claim_settled(&key));
                 self.claim_queued(runtime);
+                // The state task installs the released row as soon as this returns, which makes it
+                // visible to a state read, so the move is stamped first.
+                if row.is_some() {
+                    self.holdings.receiving_one();
+                }
                 self.publish();
                 if let Some(row) = row {
                     settled.claimed = Some(ClaimedRow { key, holder, row });
@@ -639,6 +644,13 @@ impl MaterializedPartitionMoves {
             }
             RowHolderStep::ConfirmRelease { capture, response } => {
                 let outcome = self.confirm_release(state.read(), &request.key, capture);
+                // The unit no longer answers for a released row once its claimant may, so the
+                // release is published before the claimant hears of it.
+                if matches!(outcome, ReleaseConfirmation::Released)
+                    && self.holdings.released_one(&request.key)
+                {
+                    self.publish();
+                }
                 response
                     .send(Ok(outcome))
                     .means_peer_left("partition claimant");

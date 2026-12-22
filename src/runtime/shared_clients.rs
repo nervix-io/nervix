@@ -602,6 +602,19 @@ mod tests {
         }
     }
 
+    // The diagnostic workload runs in a fresh process and installs the detector before the
+    // ordinary async test entry point constructs its runtime, whose fault injection state holds
+    // a tracked lock.
+    #[cfg(feature = "deloxide")]
+    #[test]
+    fn diagnostic_shared_pool_maintenance_ends_with_its_last_lease() {
+        let directory = std::env::var_os("NERVIX_DEADLOCK_EVIDENCE_DIRECTORY")
+            .map(nervix_deadlock::EvidenceDirectory::new);
+        nervix_deadlock::DiagnosticRun::start(directory)
+            .assured("the shared pool maintenance diagnostic process starts its detector once");
+        shared_pool_maintenance_ends_with_its_last_lease();
+    }
+
     #[nervix_primitives::test]
     async fn shared_pool_maintenance_ends_with_its_last_lease() {
         let runtime = Runtime::new();

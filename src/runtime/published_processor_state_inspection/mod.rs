@@ -19,8 +19,6 @@
     )
 )]
 
-use std::collections::BTreeSet;
-
 use arrow_array::{TimestampNanosecondArray, UInt32Array, builder::StringBuilder};
 use arrow_schema::{FieldRef, Schema as ArrowSchema};
 use error_stack::{Report, ResultExt as _};
@@ -42,9 +40,9 @@ use super::{
     processor_state_inspection::{
         PageReply, ProcessorStatePage, ProcessorStatePageBounds, ProcessorStatePageError,
         ProcessorStatePageMemory, ProcessorStatePageRead, ProcessorStateRun,
-        ProcessorStateSectionColumns, ProcessorStateSelection, ProcessorStateTableFilter,
-        ReplyMemory, extend_runs, held_row_bytes, map_processor_filter_error,
-        memory as page_memory, payload_columns, timestamp_column,
+        ProcessorStateSectionColumns, ProcessorStateTableFilter, ReplyMemory, extend_runs,
+        held_row_bytes, map_processor_filter_error, memory as page_memory, payload_columns,
+        timestamp_column,
     },
     published_generation::Generation,
     state_memory::{StateMemoryMeasure, slots as state_slots},

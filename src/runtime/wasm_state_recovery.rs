@@ -2,8 +2,8 @@
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** The request an owner raises for a refused guest-state lifetime, and the record of
-//!   which refused lifetimes it has already raised.
+//! - **Owns.** The request an owner raises for a refused guest-state lifetime, once for as long as
+//!   it waits for an answer.
 //! - **Depends on.** The branch's guest-state placement and the channel the control plane drains.
 //! - **Must not know.** Consensus, schedules, entity gates, or how a reset is coordinated. Whether
 //!   a refused lifetime still has an attempt left is decided from committed state, not here.
@@ -21,17 +21,20 @@ use super::*;
 ///
 /// The placement and the refused generation are read from one another at construction and are never
 /// set apart, so a request cannot name a placement of one lifetime and a generation of another.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct WasmStateRecoveryRequest {
     placement: RuntimeStatePlacement,
     generation: WasmStateGeneration,
     rejection: WasmSavedStateRejection,
     unit: Option<Unit>,
+    /// Held until the control plane has answered. Without it, every record arriving for a refused
+    /// branch would ask the leader the same question again, one cluster round trip per record, and
+    /// get the same answer, because the budget is decided from committed state.
+    _waiting: WaitingWasmRequest,
 }
 
 impl WasmStateRecoveryRequest {
-    /// The branch-local guest state whose saved snapshot was refused. It is what releases the raise
-    /// once the control plane has answered.
+    /// The branch-local guest state whose saved snapshot was refused.
     pub(crate) fn placement(&self) -> &RuntimeStatePlacement {
         &self.placement
     }
@@ -71,46 +74,6 @@ impl WasmStateRecoveryRequest {
         } else {
             WasmStateResetTarget::Unparametrized
         }
-    }
-}
-
-/// The refused lifetimes this node has raised and not yet seen answered.
-///
-/// The key is the branch's guest-state placement, which already carries the refused generation, so
-/// a branch that reaches a new lifetime and has that one refused too is a different entry. Without
-/// this, every record arriving for a refused branch would ask the leader the same question again.
-/// The answer would not change, because the budget is decided from committed state, but the asking
-/// would cost one cluster round trip per record.
-#[derive(Debug, Default)]
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        bounded,
-        key = "refused guest branch generation",
-        bound = "at most 33 retained refused-recovery entries",
-        reason = "recovery claims and releases belong to the bounded refused-state owner"
-    )
-)]
-pub(in crate::runtime) struct RaisedWasmStateRecoveries {
-    #[cfg_attr(
-        nervix_lint,
-        expect(
-            nervix::branch_inversion,
-            reason = "processor or generator bookkeeping independently tracks branches; use branch-owned parts or the partition table in https://app.clickup.com/t/86bd1z1bj"
-        )
-    )]
-    raised: DashMap<RuntimeStatePlacement, (), RandomState>,
-}
-
-impl RaisedWasmStateRecoveries {
-    /// Claim the right to raise `placement`, or report that it is already raised.
-    fn claim(&self, placement: RuntimeStatePlacement) -> bool {
-        self.raised.insert(placement, ()).is_none()
-    }
-
-    /// Release a raised lifetime once the control plane has answered it.
-    fn release(&self, placement: &RuntimeStatePlacement) {
-        self.raised.remove(placement);
     }
 }
 
@@ -165,44 +128,33 @@ impl Runtime {
         receiver
     }
 
-    /// Report that the control plane has answered the refused lifetime at `placement`.
-    ///
-    /// A spent attempt is durable, so a branch that is refused again after this raises one more
-    /// request, which the leader answers from committed state rather than with a second reset.
-    pub(crate) fn release_raised_wasm_state_recovery(&self, placement: &RuntimeStatePlacement) {
-        self.inner.raised_wasm_state_recoveries.release(placement);
-    }
-
     /// Raise the refused guest-state lifetime of one branch, unless it is already raised.
     pub(in crate::runtime) fn raise_wasm_state_recovery(
         &self,
-        placement: &RuntimeStatePlacement,
+        state: &ReplicatedWasmProcessorState,
         rejection: WasmSavedStateRejection,
     ) {
+        let placement = &state.placement;
         let RuntimeState::WasmProcessor { generation, .. } = placement.state else {
             return;
         };
         let Some(sender) = self.inner.wasm_state_recovery_requests.load_full() else {
             return;
         };
-        if !self
-            .inner
-            .raised_wasm_state_recoveries
-            .claim(placement.clone())
-        {
+        let Some(waiting) = state.recovery.begin() else {
             return;
-        }
+        };
         let request = WasmStateRecoveryRequest {
             placement: placement.clone(),
             generation,
             rejection,
             unit: self.wasm_lifetime_unit(&placement.domain, &placement.identifier, placement.unit),
+            _waiting: waiting,
         };
         if sender.try_send(request).is_err() {
             // The control plane has either stopped draining, which happens as the node stops, or
-            // is already deciding this many distinct lifetimes. Neither is a reason to keep the
-            // claim: the branch's next record raises it again.
-            self.inner.raised_wasm_state_recoveries.release(placement);
+            // is already deciding this many distinct lifetimes. The request that was not sent has
+            // ended, so the branch's next record raises it again.
             return;
         }
         info!(

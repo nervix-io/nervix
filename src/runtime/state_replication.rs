@@ -695,7 +695,17 @@ impl Runtime {
         let branches = held
             .branches()
             .map_err(|error| RuntimeStateOperationError::replication(error.to_string()))?;
-        lifecycle.prune_passive_checkpoints(branches);
+        let ended = lifecycle.prune_passive_checkpoints(branches);
+        // A WASM branch's guest state ends with the branch, on the replicas as on its owner.
+        if let Some(store) = self.inner.state_store.as_ref() {
+            for placement in ended {
+                if let RuntimeState::WasmProcessor { .. } = placement.state {
+                    store
+                        .remove_wasm_guest_state(&placement)
+                        .change_context(RuntimeStateOperationError::Persistence)?;
+                }
+            }
+        }
         Ok(())
     }
 

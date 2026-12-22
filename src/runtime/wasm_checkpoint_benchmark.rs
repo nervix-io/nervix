@@ -78,6 +78,7 @@ impl WasmCheckpointBenchmark {
                     None,
                     Arc::new(nervix_primitives::publication::ArcSwapOption::empty()),
                 )
+                .assured("a branch without a save opens")
             })
             .collect();
         Self {
@@ -89,12 +90,21 @@ impl WasmCheckpointBenchmark {
         }
     }
 
+    /// The bytes a guest's save returns, with the spare capacity the engine leaves after them.
+    fn guest_save(&self) -> Vec<u8> {
+        let mut guest =
+            Vec::with_capacity(self.state_bytes + super::wasm_guest_save::GuestSave::SEAL_CAPACITY);
+        guest.resize(self.state_bytes, 7);
+        guest
+    }
+
     /// Checkpoint every branch once, all of them at the same time, and return once every
     /// checkpoint is on stable storage.
     pub async fn checkpoint_every_branch(&self) {
         let checkpoints = self.branches.iter().map(|branch| async move {
             let captured = branch.capture(
-                vec![7; self.state_bytes],
+                self.guest_save(),
+                nervix_branches::BranchLifetime::new(Some(1)),
                 WasmCheckpointBoundary::LocalStorage,
             );
             self.store
@@ -110,7 +120,8 @@ impl WasmCheckpointBenchmark {
     pub async fn write_every_branch_without_synchronization(&self) {
         let writes = self.branches.iter().map(|branch| async move {
             let captured = branch.capture(
-                vec![7; self.state_bytes],
+                self.guest_save(),
+                nervix_branches::BranchLifetime::new(Some(1)),
                 WasmCheckpointBoundary::LocalStorage,
             );
             let saved = captured.saved();
@@ -123,7 +134,7 @@ impl WasmCheckpointBenchmark {
                 .assured("a benchmark write is admitted by an idle executor");
             self.executor
                 .run_blocking(reservation, move |_charge, _cancellation| {
-                    store.persist_latest_snapshot(&placement, saved.revision(), saved.bytes())
+                    store.persist_latest_snapshot(&placement, saved.revision(), saved.stored())
                 })
                 .await
                 .assured("a benchmark storage job runs to completion")

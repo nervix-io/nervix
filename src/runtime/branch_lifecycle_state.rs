@@ -191,15 +191,26 @@ impl ReplicatedBranchLifecycle {
         });
     }
 
-    pub(super) fn prune_passive_checkpoints(&self, branches: &NamedBranches) {
-        self.passive.rcu(|current| {
+    /// Stop holding the copies of every branch `branches` does not name, and return the
+    /// placements of those copies.
+    pub(super) fn prune_passive_checkpoints(
+        &self,
+        branches: &NamedBranches,
+    ) -> Vec<RuntimeStatePlacement> {
+        let named = |placement: &RuntimeStatePlacement| {
+            placement.branch_key.is_none() || branches.names(placement.branch_key.as_ref())
+        };
+        let previous = self.passive.rcu(|current| {
             #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"))]
             let mut next = current.as_ref().clone();
-            next.retain(|placement, _| {
-                placement.branch_key.is_none() || branches.names(placement.branch_key.as_ref())
-            });
+            next.retain(|placement, _| named(placement));
             next
         });
+        previous
+            .keys()
+            .filter(|placement| !named(placement))
+            .cloned()
+            .collect()
     }
 
     #[cfg_attr(

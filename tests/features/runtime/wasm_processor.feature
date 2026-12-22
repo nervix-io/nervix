@@ -2269,3 +2269,47 @@ Feature: WASM processor runtime behavior
       | 3            | 4      |
       | 3            | 8      |
       | 3            | 11     |
+
+  # A WASM branch's guest state belongs to the branch's lifetime, as an inferencer's tensors and a
+  # window's rows do. The counting guest emits "even" for every second record of a branch, so a key
+  # that returns after eviction emits it on its second record only if its guest started empty.
+  Scenario Outline: An evicted WASM branch's guest state ends with it and its returning key starts empty
+    Given branch expiration scan interval is configured as "100ms"
+    And runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
+    And a parametrized state-counting WASM reset graph with branch TTL "8s" is running
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":1}
+      """
+    Then within "30s" the 1 branches of WASM PROCESSOR "counting_guest" have committed revision 1 with <replica_count> confirmed replicas
+    And cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 1
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      reason="ttl"
+      """
+    And within "30s" the 0 branches of WASM PROCESSOR "counting_guest" have committed revision 1 with <replica_count> confirmed replicas
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":2}
+      """
+    Then within "30s" the 1 branches of WASM PROCESSOR "counting_guest" have committed revision 1 with <replica_count> confirmed replicas
+    And the relay subscription does not receive a payload containing fragments within "1s"
+      """
+      key={"tenant":"alpha"} | "note":"even"
+      """
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":3}
+      """
+    Then within "10s" the relay subscription receives payloads containing all fragments
+      """
+      key={"tenant":"alpha"} | "tenant":"alpha" | "note":"even"
+      """
+
+    Examples:
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 1             |

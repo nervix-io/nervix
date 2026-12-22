@@ -809,6 +809,9 @@ impl RelayProcessorTemplate {
                         compiled: compiled.clone(),
                         instance: None,
                         replicated_state,
+                        lifetime: nervix_branches::BranchLifetime::new(
+                            key.as_ref().map(|_| incarnation),
+                        ),
                         ack_map: WasmHeldInputs::new(
                             self.processor.clone(),
                             BranchScope::from(key),

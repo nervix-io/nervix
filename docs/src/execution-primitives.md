@@ -414,7 +414,7 @@ No CPU work has priority over other CPU work: control work shares the CPUs with 
 | Form | Where it runs | What runs this way |
 | --- | --- | --- |
 | Inline (`CpuForm::Inline`) | In its caller's poll, on the async worker that runs it | Small, bounded work: control messages, acknowledgements, hellos and answers, loading the cluster signer from its stored key, and small fixed encodes such as a snapshot header |
-| Cooperative | On the async worker that owns it, in bounded units with a yield between them | Loops over records, rows, keys or chunks: checkpoint-transfer BLAKE3 digests, state-inspection page digests and their checks, window checkpoint section copies, materialized resident-container copies, the open-relay record check, restore branch-key conversion, regrouping and branch-key validation, listener body growth copies, the `DESCRIBE INFERENCER` route scan and the state-inspection census |
+| Cooperative | On the async worker that owns it, in bounded units with a yield between them | Loops over records, rows, keys or chunks: checkpoint-transfer BLAKE3 digests, state-inspection page digests and their checks, window checkpoint section copies, materialized resident-container copies, the open-relay record check, restore branch-key conversion, regrouping and branch-key validation, listener body growth copies and the `DESCRIBE INFERENCER` route scan |
 | Behind the data-path semaphore (`CpuForm::Behind(CpuSemaphore::DataPath)`) | On a protected blocking thread, once granted a data-path permit | Data-plane and interconnect work that cannot yield, listed below |
 | Behind the control semaphore (`CpuForm::Behind(CpuSemaphore::Control)`) | On a protected blocking thread, once granted a control permit | Heavy control-plane work that cannot yield, listed below |
 | Behind the password semaphore | On a protected blocking thread, once granted a password permit | Password hashing and verification |
@@ -599,9 +599,9 @@ bulk memory or an open bulk stream:
   whole payload before it opens the stream, and a receive into the store admits the one chunk it
   holds before it opens its stream.
 - An operation that keeps memory across steps that take classes of their own keeps it in the class
-  it takes first. A state inspection keeps the census of a moving partition in state-read memory,
-  and admits it together with one share of that class for the steps that may need it
-  (`Executor::allowance_of`), so no step waits for the class while the operation holds part of it.
+  it takes first, and admits it together with one share of that class for the steps that may need
+  it (`Executor::allowance_of`), so no step waits for the class while the operation holds part of
+  it.
 
 An operation that keeps memory of a class for as long as it runs, and learns only on the way that a
 step needs more of it, gives all of it back before it waits. A restore keeps its archive's

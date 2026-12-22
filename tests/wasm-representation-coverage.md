@@ -24,11 +24,13 @@ both modes. All retained inputs contain synthetic data and describe the current 
 | SDK restore rejection | `wasm-sdk-rejections` | Envelope, init-metadata and application-state contexts, retained protocol/application causes and distinct verdict codes; stateless restore accepts only empty application bytes |
 | Archive `WasmStateDescriptor` and remote branch fields | `wasm-state-descriptors` | Complete domain/entity/unit/schema/branch fingerprints, every named scalar/nested branch value with float bits, typed generation and revision |
 | Inline/segmented stored checkpoint and placement key | `wasm-stored-checkpoints` | Every inline raw byte/revision or segmented length/digest/revision; fixed segmented encoding size; exact namespace and placement-key bytes; typed state/kind/entity/unit/branch identity; a branch reset changes only its selected generation |
+| Stored guest save record | `wasm-guest-saves` | No lifetime, the first, the last or any branch lifetime with any bounded guest bytes; sealing in place keeps the guest's bytes where they lie; the sealed record equals the owned record's encoding and opens to its exact lifetime and bytes |
 | Chunk key to placement/revision set | `wasm-stored-checkpoints` | One-way projection preserves the complete placement key and revision, discards the offset, and produces an exclusive cursor beyond every offset, including `u64::MAX` |
 | Arbitrary protocol frames | `wasm-protocol-malformed` | Every short-header boundary and arbitrary bytes produce a typed error or a fully decoded value that reencodes to itself |
 | Structured protocol corruption | `wasm-protocol-corruption` | All five families reject truncation, size mismatches, trailing bytes, invalid identifiers/root offsets and impossible vector counts before effects |
 | Protocol tags and column descriptors | `wasm-protocol-tags` | Unknown union/type/source tags, missing collection elements and nonzero uninitialized column indices fail with their specific typed context |
 | Malformed archive descriptor | `wasm-state-descriptors-malformed` | Current invalid generation, branch absence/presence/order/name and domain/entity fields fail with the exact owning field context; arbitrary record bodies are verified before conversion |
+| Malformed stored guest save | `wasm-guest-saves-malformed` | Bounded arbitrary bytes fail with the typed decode refusal or open to a lifetime and guest bytes that seal and open again unchanged |
 | Malformed stored checkpoint | `wasm-stored-checkpoints-malformed` | Bounded arbitrary storage bytes fail with the typed persistence error or decode to a complete value that reencodes to itself |
 
 ## Contract Boundaries

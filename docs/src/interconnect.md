@@ -750,8 +750,7 @@ scratch; the unit representation does not add alignment padding to unrelated rel
 
 Inherited branch keys carry their immutable external coordinate, partition epoch and actual unit
 alongside their fields. Direct keys carry their fields without an origin. Fingerprints identify
-the fields in either case; claim censuses carry origin witnesses to select the authoritative copy
-across retained units. Materialized page requests and WASM checkpoint inspection and reset targets
+the fields in either case. Materialized page requests and WASM checkpoint inspection and reset targets
 retain the concrete unit because hashing inherited key fields cannot locate its state. These shapes
 and the atomic partition-topology consensus update share the current wire fingerprint.
 
@@ -3976,14 +3975,11 @@ encoded lengths in the descriptor. The request carries the time that remains of 
 deadline, which bounds the owner's page; a `DESCRIBE` count carries none, and its owner answers for
 as long as it takes.
 
-A deduplicator, window or inferencer inspection during repartitioning additionally requests the complete
-selected branch-fingerprint catalog and a set of copies to exclude. Count-only census requests
-use an empty exclusion set. The returned catalog precedes exclusion, while counts, rows and
-continuation positions describe only the selected authoritative copies. The coordinator compares
-each page's catalog with its census and refuses raced membership as `not_ready`. Ordinary requests
-carry no partition selection or catalog. The receiver checks catalog presence, selector membership
-and the filtered branch count before accepting a page. Catalog metadata stays inside the existing
-bounded descriptor, with no new stream framing or checkpoint-transfer operation.
+During repartitioning, a materialized relay, deduplicator, window or inferencer page descriptor
+carries the stamp of the moves its unit took part in, which the coordinator compares with the stamp
+the unit reported first and refuses a changed one as `not_ready`. Pages outside a transition carry
+none. The stamp stays inside the existing bounded descriptor, with no new stream framing or
+checkpoint-transfer operation.
 
 The stream frames an eight-byte little-endian descriptor length, a bounded typed rkyv descriptor and
 each returned section's rows as one or more native Arrow snapshot sections, in row order, each

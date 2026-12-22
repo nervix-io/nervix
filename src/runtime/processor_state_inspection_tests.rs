@@ -463,8 +463,12 @@ fn branch_channels() -> (ProcessorBranchTask, mpsc::Receiver<ProcessorBranchComm
 /// through the production answer from its own registry, which holds `branch` live as its
 /// unparametrized state, while its restore is pending or once it has installed that branch.
 fn selecting_unit(branch: ProcessorBranchTask, restore_pending: bool) -> ScheduledNodeTask {
-    let mut instances = ProcessorBranches::new();
-    instances.insert_restored(
+    let mut instances = ProcessorParts::new(
+        &Runtime::default(),
+        &domain("restoring"),
+        &junction_branch_template("route_orders", "orders"),
+    );
+    instances.restored(
         None,
         Timestamp::from_unix_nanos(1_000),
         7,
@@ -533,7 +537,7 @@ async fn a_unit_still_restoring_its_branches_refuses_its_page_without_reading_a_
                 domain: &domain,
                 processor: &processor,
                 unit: Unit::SINGLE,
-                selection: StateInspectionBranchSelection::All.into(),
+                selection: StateInspectionBranchSelection::All,
                 table: None,
                 where_filter: None,
                 after: None,
@@ -608,7 +612,7 @@ async fn a_unit_still_restoring_its_branches_refuses_its_page_without_reading_a_
                 domain: &domain,
                 processor: &processor,
                 unit: Unit::SINGLE,
-                selection: StateInspectionBranchSelection::All.into(),
+                selection: StateInspectionBranchSelection::All,
                 table: None,
                 where_filter: None,
                 after: None,
@@ -761,7 +765,7 @@ impl HoldingReorderer {
                     domain: &self.domain,
                     processor: &self.processor,
                     unit: Unit::SINGLE,
-                    selection: StateInspectionBranchSelection::All.into(),
+                    selection: StateInspectionBranchSelection::All,
                     table: None,
                     where_filter: None,
                     after,

@@ -151,45 +151,32 @@ pub(super) fn pending_output_batches_by_key(
             metadata,
         }]);
     };
-    #[cfg_attr(
-        nervix_lint,
-        expect(
-            nervix::branch_inversion,
-            reason = "processor or generator bookkeeping independently tracks branches; use branch-owned parts or the partition table in https://app.clickup.com/t/86bd1z1bj"
-        )
-    )]
-    let mut groups = Vec::<(BranchKey, Vec<usize>)>::new();
-    #[cfg_attr(
-        nervix_lint,
-        expect(
-            nervix::branch_inversion,
-            reason = "processor or generator bookkeeping independently tracks branches; use branch-owned parts or the partition table in https://app.clickup.com/t/86bd1z1bj"
-        )
-    )]
-    let mut positions = HashMap::<BranchKey, usize>::default();
-    for (row, outcome) in keys.into_iter().enumerate() {
-        let Ok(key) = outcome else {
-            continue;
-        };
-        if let Some(position) = positions.get(&key).copied() {
-            groups[position].1.push(row);
-        } else {
-            positions.insert(key.clone(), groups.len());
-            groups.push((key, vec![row]));
-        }
-    }
+    // Row positions sorted by key bring each key's rows together, in their own order, without a
+    // list of keys. The groups then leave in the order their keys first appeared.
+    let key_of = |row: usize| keys[row].as_ref().ok();
+    let mut rows = (0..keys.len())
+        .filter(|row| key_of(*row).is_some())
+        .collect::<Vec<_>>();
+    rows.sort_by(|left, right| match (key_of(*left), key_of(*right)) {
+        (Some(left), Some(right)) => left.identity_order(right),
+        (left, right) => left.is_some().cmp(&right.is_some()),
+    });
+    let mut groups = rows
+        .chunk_by(|left, right| key_of(*left) == key_of(*right))
+        .collect::<Vec<_>>();
+    groups.sort_unstable_by_key(|rows| rows[0]);
     let mut pending = Vec::with_capacity(groups.len());
-    for (key, rows) in groups {
+    for rows in groups {
         let branch_batch = batch
-            .take(&rows)
+            .take(rows)
             .change_context(ProcessorOutputError::TakeBranchRows)?;
-        let branch_metadata = metadata.take(&rows).verified(
+        let branch_metadata = metadata.take(rows).verified(
             "the shape check above proved the metadata has one row for every grouped key",
         );
         pending.push(PendingProcessorOutputBatch {
             output_index,
             input_rows: rows.iter().map(|row| input_rows[*row]).collect(),
-            key: Some(key),
+            key: key_of(rows[0]).cloned(),
             batch: branch_batch,
             metadata: branch_metadata,
         });
@@ -946,5 +933,69 @@ mod tests {
             error.current_context().to_string(),
             "pending output has 2 input rows, 1 keys, 1 Arrow rows, and 0 metadata rows"
         );
+    }
+
+    /// Interleaved keys leave in the order each first appeared, with each key's rows in their own
+    /// order beside their metadata and input rows, and a row whose key failed joins no batch.
+    #[test]
+    fn pending_output_batches_keep_first_appearance_and_row_order() {
+        const KEYS: [Option<&str>; 7] = [
+            Some("gamma"),
+            Some("acme"),
+            None,
+            Some("gamma"),
+            Some("beta"),
+            Some("acme"),
+            Some("gamma"),
+        ];
+        let rows = (0_u32..)
+            .zip(KEYS)
+            .map(|(row, _)| [("id".to_string(), RuntimeValue::U32(row))])
+            .collect::<Vec<_>>();
+        let batch = test_schema(&[("id", ParseAsType::U32)])
+            .batch_from_test_rows(rows)
+            .expect("the test rows form one batch");
+        let keys = KEYS
+            .into_iter()
+            .map(|key| match key {
+                Some(key) => Ok(string_branch_key("tenant", key).expect("a non-empty key")),
+                None => Err(ParametrizationRowError::NotSelected),
+            })
+            .collect();
+        let nanos = |rows: &[i64]| rows.iter().map(|row| 100 + row).collect::<Vec<_>>();
+        let every_row = nanos(&[0, 1, 2, 3, 4, 5, 6]);
+
+        let pending = pending_output_batches_by_key(
+            3,
+            &[10, 11, 12, 13, 14, 15, 16],
+            PendingOutputKeys::Parametrized(keys),
+            batch,
+            RecordMetadataColumns::from_nanos(every_row.clone(), every_row),
+        )
+        .expect("rows, keys and metadata agree");
+
+        let expected = [
+            ("gamma", vec![0, 3, 6]),
+            ("acme", vec![1, 5]),
+            ("beta", vec![4]),
+        ];
+        assert_eq!(pending.len(), expected.len());
+        for (pending, (key, rows)) in pending.into_iter().zip(expected) {
+            assert_eq!(pending.output_index, 3);
+            assert_eq!(pending.key, string_branch_key("tenant", key));
+            let input_rows = rows.iter().map(|row| row + 10).collect::<Vec<usize>>();
+            assert_eq!(pending.input_rows, input_rows);
+            assert_eq!(pending.metadata.len(), rows.len());
+            for (position, row) in rows.into_iter().enumerate() {
+                let id = u32::try_from(row).expect("a small row number");
+                assert_eq!(
+                    pending.batch.value(position, "id").expect("the id column"),
+                    Some(RuntimeValue::U32(id)),
+                );
+                let metadata = pending.metadata.row(position).expect("one row of metadata");
+                let ingested = metadata.ingested_at_low_watermark().unix_nanos();
+                assert_eq!(ingested, 100 + i64::from(id));
+            }
+        }
     }
 }

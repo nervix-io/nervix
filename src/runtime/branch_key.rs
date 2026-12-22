@@ -710,6 +710,15 @@ impl BranchKey {
         self.inner().fingerprint
     }
 
+    /// Orders keys of one key schema so that equal order means an equal key. The fingerprint
+    /// decides almost always; the canonical text, which identifies a typed key within its schema,
+    /// separates keys whose fingerprints agree.
+    pub(crate) fn identity_order(&self, other: &Self) -> std::cmp::Ordering {
+        self.fingerprint()
+            .cmp(&other.fingerprint())
+            .then_with(|| self.as_str().cmp(other.as_str()))
+    }
+
     /// The seed this key is partitioned by: the first eight bytes of its fingerprint. A key lands
     /// in partition `seed mod n` of a parametrizer declared with n partitions.
     pub(crate) fn partition_seed(&self) -> PartitionSeed {

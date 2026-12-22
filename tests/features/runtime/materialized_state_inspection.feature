@@ -634,9 +634,9 @@ Feature: Bounded typed materialized relay inspection
       {"branch":{"tenant":"beta"},"fields":{"tenant":"beta","seq":1}}
       {"branch":{"tenant":"acme"},"fields":{"tenant":"acme","seq":2}}
       """
-    # A stopped domain's partitions claim no key, so the change stays open, and every read keeps a
-    # census of which partition holds each key. Its restarted owners have installed none of its rows,
-    # so each opens the rows it stored, in state-read memory.
+    # A stopped domain's partitions claim no key, so the change stays open, and every read first
+    # asks each partition for the stamp of its moves. Its restarted owners have installed none of
+    # its rows, so each opens the rows it stored, in state-read memory.
     When these Plexus commands are executed on the leader node
       """
       STOP;
