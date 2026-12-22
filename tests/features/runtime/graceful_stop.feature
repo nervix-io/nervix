@@ -847,9 +847,9 @@ Feature: A domain STOP lets the work already inside the domain finish
       | 3            | node-3       |
 
   @graceful_stop_reorderer_rows_cut
-  Scenario Outline: A STOP does not wait for rows a reorderer holds; it lists them as cut and the source sends them again after START on <cluster_size> nodes
+  Scenario Outline: A STOP does not wait for rows a reorderer holds; it lists them as cut and the source sends them again after START on <cluster_size> nodes with <replica_count> replicas
     Given Kafka is running
-    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And Kafka topic "stop_reorder_{{test_id}}" exists with 1 partitions
     And the leader node is configured with these Plexus commands
@@ -885,9 +885,11 @@ Feature: A domain STOP lets the work already inside the domain finish
       [{"tenant":"acme","seq":2},{"tenant":"globex","seq":4},{"tenant":"acme","seq":1},{"tenant":"globex","seq":3}]
       """
     Then within "30s" DESCRIBE DOMAIN section "input_output" metric "messages_total" "sent" relay "incoming" across physical nodes totals 4
+    # The reorderer's node has saved a copy of the rows, for the case that the node is lost.
+    When physical time passes for "3s"
     # The reorderer holds the rows for up to ten minutes. The stop does not wait for that timer:
-    # the rows cannot be saved yet, so they are cut, and the answer names their holder.
-    When these Plexus commands are executed on the leader node
+    # it cannot save their acknowledgements yet, so it cuts them, and the answer names their holder.
+    And these Plexus commands are executed on the leader node
       """
       STOP;
       """
@@ -912,11 +914,16 @@ Feature: A domain STOP lets the work already inside the domain finish
     # The cut rows were answered "not processed", so the source sends all four again: the relay's
     # cumulative count doubles.
     And within "30s" DESCRIBE DOMAIN section "input_output" metric "messages_total" "sent" relay "incoming" across physical nodes totals 8
+    # The saved copy ended with the stop, so no row comes back beside the one its source sent again.
+    Given client "reader" is connected to node "node-1"
+    Then within "30s" client "reader" sees reorderer "order_rows" hold 4 rows
+    And the last processor state counts 4 rows in 2 branches
 
     Examples:
-      | cluster_size |
-      | 1            |
-      | 3            |
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 0             |
+      | 3            | 1             |
 
   @graceful_stop_correlator_records_cut
   Scenario Outline: A STOP does not wait for records a correlator holds; it lists them as cut on <cluster_size> nodes
