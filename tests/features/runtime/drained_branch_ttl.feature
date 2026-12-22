@@ -84,17 +84,17 @@ Feature: A branch's TTL counts from the moment the branch is drained
       """
 
     Examples:
-      | cluster_size | holder_node | holder                      | ingestor_flush              | processor                                                                     | processor_flush             |
-      | 1            | node-1      | the ingestor's route buffer | EACH 9s MAX BATCH SIZE 1MiB | JUNCTION hold FROM parcels                                                    | IMMEDIATE                   |
-      | 3            | node-2      | the ingestor's route buffer | EACH 9s MAX BATCH SIZE 1MiB | JUNCTION hold FROM parcels                                                    | IMMEDIATE                   |
-      | 1            | node-1      | a collected batch           | IMMEDIATE                   | JUNCTION hold FROM parcels COLLECT FOR 9s                                     | IMMEDIATE                   |
-      | 3            | node-2      | a collected batch           | IMMEDIATE                   | JUNCTION hold FROM parcels COLLECT FOR 9s                                     | IMMEDIATE                   |
-      | 1            | node-1      | a detached junction's batch | IMMEDIATE                   | JUNCTION hold FROM parcels COLLECT FOR 9s DETACHED                            | IMMEDIATE                   |
-      | 3            | node-2      | a detached junction's batch | IMMEDIATE                   | JUNCTION hold FROM parcels COLLECT FOR 9s DETACHED                            | IMMEDIATE                   |
-      | 1            | node-1      | a junction's route buffer   | IMMEDIATE                   | JUNCTION hold FROM parcels                                                    | EACH 9s MAX BATCH SIZE 1MiB |
-      | 3            | node-2      | a junction's route buffer   | IMMEDIATE                   | JUNCTION hold FROM parcels                                                    | EACH 9s MAX BATCH SIZE 1MiB |
-      | 1            | node-1      | a reorderer                 | IMMEDIATE                   | REORDERER hold FROM parcels BY SCHEMA parcel_order INHERIT seq MAX TIME 9s    | IMMEDIATE                   |
-      | 3            | node-2      | a reorderer                 | IMMEDIATE                   | REORDERER hold FROM parcels BY SCHEMA parcel_order INHERIT seq MAX TIME 9s    | IMMEDIATE                   |
+      | cluster_size | holder_node | holder                      | ingestor_flush              | processor                                                                  | processor_flush             |
+      | 1            | node-1      | the ingestor's route buffer | EACH 9s MAX BATCH SIZE 1MiB | JUNCTION hold FROM parcels                                                 | IMMEDIATE                   |
+      | 3            | node-2      | the ingestor's route buffer | EACH 9s MAX BATCH SIZE 1MiB | JUNCTION hold FROM parcels                                                 | IMMEDIATE                   |
+      | 1            | node-1      | a collected batch           | IMMEDIATE                   | JUNCTION hold FROM parcels COLLECT FOR 9s                                  | IMMEDIATE                   |
+      | 3            | node-2      | a collected batch           | IMMEDIATE                   | JUNCTION hold FROM parcels COLLECT FOR 9s                                  | IMMEDIATE                   |
+      | 1            | node-1      | a detached junction's batch | IMMEDIATE                   | JUNCTION hold FROM parcels COLLECT FOR 9s DETACHED                         | IMMEDIATE                   |
+      | 3            | node-2      | a detached junction's batch | IMMEDIATE                   | JUNCTION hold FROM parcels COLLECT FOR 9s DETACHED                         | IMMEDIATE                   |
+      | 1            | node-1      | a junction's route buffer   | IMMEDIATE                   | JUNCTION hold FROM parcels                                                 | EACH 9s MAX BATCH SIZE 1MiB |
+      | 3            | node-2      | a junction's route buffer   | IMMEDIATE                   | JUNCTION hold FROM parcels                                                 | EACH 9s MAX BATCH SIZE 1MiB |
+      | 1            | node-1      | a reorderer                 | IMMEDIATE                   | REORDERER hold FROM parcels BY SCHEMA parcel_order INHERIT seq MAX TIME 9s | IMMEDIATE                   |
+      | 3            | node-2      | a reorderer                 | IMMEDIATE                   | REORDERER hold FROM parcels BY SCHEMA parcel_order INHERIT seq MAX TIME 9s | IMMEDIATE                   |
 
   Scenario Outline: Records parked on REQUIRED WAIT keep their branches until the state they need arrives on <cluster_size> nodes
     Given branch expiration scan interval is configured as "100ms"
