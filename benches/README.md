@@ -367,6 +367,23 @@ and p99 request latency in milliseconds. Any refusal fails the run. A final unti
 that the model processed all inputs with the expected score. Use timings from passing cases and
 compare the two modes at the same cluster size and on the same host.
 
+### Guest callbacks on one and three nodes
+
+Run `just bench-wasm-state-cluster` on an otherwise idle host. It uses the scenario runner's
+development build and a fresh loopback cluster for each of six cases: a guest that saves 4 bytes
+and one that saves 4 MiB, each without a replica on one and on three nodes and with one replica on
+three. The guest counts the messages of its one branch, the host saves its state after every
+callback, and the HTTP intake answers a request once the callback that read it has completed. The
+two relays and the processor share the intake's node in every case.
+
+Each case is timed twice after 50 warmup requests: with one request at a time, which measures one
+callback, and with up to eight in flight, which measures how fast one branch works through a queue.
+`GUEST_BENCHMARK` reports acknowledged rows per second and nearest-rank p50, p95 and p99 request
+latency in milliseconds. Any refusal fails the run, and the output relay's row count checks that
+the guest counted every message once. To compare two revisions, build both scenario binaries before
+timing and alternate them on one host with `just test-scenarios-binary <binary> --input
+benches/wasm-state.feature --concurrency 1 --retry 0`.
+
 ### Expression VM function workbench
 
 `just bench-vm` runs the existing Criterion VM harness. Its `execute_program_batch_size` group

@@ -6,7 +6,7 @@ Feature: Replica catch-up of branch-keyed state
   take an offer tells the owner it is not ready, and the owner offers it nothing until it says it is
   ready again, which has the owner offer it the entity's changes then.
 
-  Scenario: A WASM checkpoint completes once a replica that declined its offers is ready again
+  Scenario: A replica that declines a WASM guest's saves holds up no answer and catches up once it is ready again
     Given Kafka is running
     And runtime replication is configured with replica count 1 and snapshot interval "100ms"
     And runtime state replicas decline every offer
@@ -63,8 +63,8 @@ Feature: Replica catch-up of branch-keyed state
       kind=wasm_processor name=filter_even_rows owner=
       """
     And Kafka consumer group "wasm_catch_up_group_{{test_id}}" eventually has 1 consumers
-    # Each checkpoint releases its source acknowledgement only once the replica holds it, and the
-    # replica declines every offer until it takes offers again.
+    # A step answers its message once the guest's state is saved in the owner's memory. The replica
+    # declines every offer until it takes offers again, so it holds no copy of either branch.
     When Kafka message is published to topic "wasm_catch_up_in_{{test_id}}"
       """
       {"value":1,"tenant":"alpha"}
@@ -81,14 +81,15 @@ Feature: Replica catch-up of branch-keyed state
       """
       {"value":12,"tenant":"beta"}
       """
-    Then within "30s" Kafka consumer group "wasm_catch_up_group_{{test_id}}" next offset for topic "wasm_catch_up_in_{{test_id}}" partition 0 is "below 1"
-    When runtime state replicas take offers again
-    Then within "90s" Kafka consumer group "wasm_catch_up_group_{{test_id}}" next offset for topic "wasm_catch_up_in_{{test_id}}" partition 0 is "at least 4"
+    Then within "30s" Kafka consumer group "wasm_catch_up_group_{{test_id}}" next offset for topic "wasm_catch_up_in_{{test_id}}" partition 0 is "at least 4"
     And within "10s" the relay subscription receives payloads containing all fragments
       """
       key={"tenant":"alpha"} | "tenant":"alpha" | "value":2
       key={"tenant":"beta"} | "tenant":"beta" | "value":12
       """
+    And within "30s" the 2 branches of WASM PROCESSOR "filter_even_rows" have published revision 2 and 1 replicas without a copy
+    When runtime state replicas take offers again
+    Then within "90s" the 2 branches of WASM PROCESSOR "filter_even_rows" have revision 2 on disk and on 1 replicas
 
   Scenario: A promoted replica suppresses the duplicates of every branch it caught up once it took offers again
     Given runtime replication is configured with replica count 1 and snapshot interval "100ms"

@@ -226,6 +226,57 @@ Feature: WASM guest-state qualification across failures, stops and losses
       | 1            | 0             |
       | 3            | 1             |
 
+  # The branch's last write is the only copy a stopped cut can read, so STOP returns only once it
+  # is made, however slow the storage is.
+  @long_running
+  Scenario Outline: A stopped cut taken as soon as STOP returns holds the guest saves whose last writes are slow on <cluster_size> nodes
+    Given runtime replication is configured with replica count <replica_count> and snapshot interval "10m"
+    And the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
+    And a parametrized state-counting WASM reset graph is running
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":1}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":1}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":2}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":2}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":3}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"alpha"} | "tenant":"alpha" | "note":"even"
+      key={"tenant":"beta"} | "tenant":"beta" | "note":"even"
+      """
+    And the current leader node is saved as placeholder "leader"
+    When the CLI backs up "domain {{domain}}" from node "{{leader}}" into "running.nvxb" reporting JSON
+    Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
+    Given every branch of WASM processor "counting_guest" takes "15s" to write its state as it stops
+    When these Plexus commands are executed on the leader node
+      """
+      STOP;
+      """
+    And the CLI backs up "domain {{domain}}" from node "{{leader}}" into "stopped.nvxb" reporting JSON
+    Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
+    And backup archives "running.nvxb" and "stopped.nvxb" have identical guest saves
+
+    Examples:
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 1             |
+
   Scenario: A planned move carries the newest guest state that only memory held
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
     And the production sticky scheduler is configured

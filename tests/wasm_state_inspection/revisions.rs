@@ -23,6 +23,8 @@ enum CopyRevision {
     /// The revision the branch published last, whichever it is.
     Newest,
     At(u64),
+    /// No copy of any save of the branch.
+    Missing,
 }
 
 /// The replicas each branch is expected to name, and the revision each of them stored.
@@ -44,11 +46,11 @@ struct ExpectedSaves {
 
 impl CopyRevision {
     fn is(self, revision: &Value, newest: u64) -> bool {
-        let expected = match self {
-            Self::Newest => newest,
-            Self::At(expected) => expected,
-        };
-        revision.as_u64() == Some(expected)
+        match self {
+            Self::Newest => revision.as_u64() == Some(newest),
+            Self::At(expected) => revision.as_u64() == Some(expected),
+            Self::Missing => revision.is_null(),
+        }
     }
 }
 
@@ -260,6 +262,31 @@ async fn branches_have_published_revision_and_replica_revisions(
         replicas: Some(ReplicaCopies {
             count: replicas,
             revision: CopyRevision::At(replicated),
+        }),
+    }
+    .await_within(world, &duration, &processor)
+    .await;
+}
+
+#[then(
+    expr = "within {string} the {int} branches of WASM PROCESSOR {string} have published revision \
+            {int} and {int} replicas without a copy"
+)]
+async fn branches_have_published_revision_and_no_replica_copy(
+    world: &mut ScenarioWorld,
+    duration: String,
+    branches: usize,
+    processor: String,
+    published: u64,
+    replicas: usize,
+) {
+    ExpectedSaves {
+        branches,
+        published: CopyRevision::At(published),
+        persisted: None,
+        replicas: Some(ReplicaCopies {
+            count: replicas,
+            revision: CopyRevision::Missing,
         }),
     }
     .await_within(world, &duration, &processor)
