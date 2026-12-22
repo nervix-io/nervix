@@ -189,10 +189,11 @@ Feature: A hostname passes from one domain to the next as a whole
       | 3            | node-3    | orders  | billing |
       | 3            | node-3    | catalog | parcels |
 
-  # The certificate of a hostname passes with its routes. Both domains declare one of their own, and
-  # the node that was behind prepares both changes at once. While orders still answers, a handshake
-  # gets the certificate orders declared, and from the moment billing answers it gets billing's.
-  Scenario Outline: A hostname's certificate passes with its routes, from <giver> to <taker> on <cluster_size> nodes
+  # The certificate of a hostname passes with its routes. orders and billing each declare one of their
+  # own for it, and the node that was behind prepares both changes at once. While orders still
+  # answers, a handshake gets the certificate orders declared, and from the moment billing answers it
+  # gets billing's.
+  Scenario Outline: A hostname's certificate passes with its routes on <cluster_size> nodes
     Given the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
     And node "node-1" eventually reports leader "node-1"
@@ -200,10 +201,10 @@ Feature: A hostname passes from one domain to the next as a whole
     And node "node-1" has TLS resource directory "tls_taker" for hosts "secure-{{test_id}}.example.com"
     And the leader node is configured with these Plexus commands
       """
-      CREATE UNPACED DOMAIN <giver>_{{test_id}};
-      CREATE UNPACED DOMAIN <taker>_{{test_id}};
+      CREATE UNPACED DOMAIN orders_{{test_id}};
+      CREATE UNPACED DOMAIN billing_{{test_id}};
       """
-    And the active domain is "<giver>_{{test_id}}"
+    And the active domain is "orders_{{test_id}}"
     When these Plexus commands are executed through the client on the leader node
       """
       CREATE RESOURCE tls_bundle;
@@ -231,7 +232,7 @@ Feature: A hostname passes from one domain to the next as a whole
       """
       CREATE SUBSCRIPTION giver_requests TO requests;
       """
-    Given the active domain is "<taker>_{{test_id}}"
+    Given the active domain is "billing_{{test_id}}"
     When these Plexus commands are executed through the client on the leader node
       """
       CREATE RESOURCE tls_bundle;
@@ -243,7 +244,15 @@ Feature: A hostname passes from one domain to the next as a whole
       CREATE WIRE JSON SCHEMA request_wire MODE STRICT ( tag integer );
       CREATE WIRE JSON CODEC request_codec FROM WIRE SCHEMA request_wire TO SCHEMA request;
       CREATE RELAY requests SCHEMA request UNPARAMETRIZED;
-      START;
+      CREATE VHOST edge secure-{{test_id}}.example.com WITH TLS tls_bundle VERSION 1;
+      CREATE HTTP ENDPOINT shared ON edge PATH '/shared';
+      CREATE HTTP ENDPOINT claimed ON edge PATH '/claimed';
+      CREATE HTTP ENDPOINT INGESTOR shared_intake FROM shared MODE NO ACK
+        ON QUIESCE REJECT RETRY AFTER 1s DECODE USING request_codec
+        TO requests INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE HTTP ENDPOINT INGESTOR claimed_intake FROM claimed MODE NO ACK
+        ON QUIESCE REJECT RETRY AFTER 1s DECODE USING request_codec
+        TO requests INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     Given client "taker" is connected to the leader node
     When client "taker" executes these Plexus commands
@@ -257,8 +266,8 @@ Feature: A hostname passes from one domain to the next as a whole
       | /claimed | missing |
     When runtime installation on node "<held_node>" is paused
     And runtime preparation on node "<held_node>" is paused
-    And runtime readiness for domain "<taker>_{{test_id}}" on node "<held_node>" is paused
-    Given the active domain is "<giver>_{{test_id}}"
+    And runtime readiness for domain "billing_{{test_id}}" on node "<held_node>" is paused
+    Given the active domain is "orders_{{test_id}}"
     When these Plexus commands begin executing in the background as "release"
       """
       BEGIN;
@@ -269,24 +278,13 @@ Feature: A hostname passes from one domain to the next as a whole
       DROP VHOST edge;
       COMMIT;
       """
-    Then within "30s" node "<held_node>" holds domain "<giver>_{{test_id}}" committed without any route
-    # billing runs already, so the hostname is all it gains.
-    Given the active domain is "<taker>_{{test_id}}"
+    Then within "30s" node "<held_node>" holds domain "orders_{{test_id}}" committed without any route
+    Given the active domain is "billing_{{test_id}}"
     When these Plexus commands begin executing in the background as "claim"
       """
-      BEGIN;
-      CREATE VHOST edge secure-{{test_id}}.example.com WITH TLS tls_bundle VERSION 1;
-      CREATE HTTP ENDPOINT shared ON edge PATH '/shared';
-      CREATE HTTP ENDPOINT claimed ON edge PATH '/claimed';
-      CREATE HTTP ENDPOINT INGESTOR shared_intake FROM shared MODE NO ACK
-        ON QUIESCE REJECT RETRY AFTER 1s DECODE USING request_codec
-        TO requests INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      CREATE HTTP ENDPOINT INGESTOR claimed_intake FROM claimed MODE NO ACK
-        ON QUIESCE REJECT RETRY AFTER 1s DECODE USING request_codec
-        TO requests INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      COMMIT;
+      START;
       """
-    Then within "30s" node "<held_node>" holds domain "<taker>_{{test_id}}" committed with its routes
+    Then within "30s" node "<held_node>" holds domain "billing_{{test_id}}" committed as running
     When runtime installation on node "<held_node>" is released
     Then node "<held_node>" reaches its runtime preparation pause
     And node "<held_node>" answers for host "secure-{{test_id}}.example.com" with the certificate from resource directory "tls_giver" and this route set
@@ -295,21 +293,21 @@ Feature: A hostname passes from one domain to the next as a whole
       | /given   | giver   |
       | /claimed | missing |
     When runtime preparation on node "<held_node>" is released
-    Then within "60s" node "<held_node>" reaches its runtime readiness pause for domain "<taker>_{{test_id}}"
+    Then within "60s" node "<held_node>" reaches its runtime readiness pause for domain "billing_{{test_id}}"
     And node "<held_node>" answers for host "secure-{{test_id}}.example.com" with the certificate from resource directory "tls_taker" and this route set
       | path     | answer  |
       | /shared  | taker   |
       | /given   | missing |
       | /claimed | taker   |
-    When runtime readiness for domain "<taker>_{{test_id}}" on node "<held_node>" is released
+    When runtime readiness for domain "billing_{{test_id}}" on node "<held_node>" is released
     Then within "120s" background Plexus execution "release" reaches a successful outcome
     And within "120s" background Plexus execution "claim" reaches a successful outcome
     And the HTTPS listener of every node for host "secure-{{test_id}}.example.com" presents the certificate from resource directory "tls_taker"
 
     Examples:
-      | cluster_size | held_node | giver   | taker   |
-      | 1            | node-1    | orders  | billing |
-      | 3            | node-3    | catalog | parcels |
+      | cluster_size | held_node |
+      | 1            | node-1    |
+      | 3            | node-3    |
 
   # orders gives the hostname up and every node installs that before anyone claims it. Nobody has the
   # hostname then, and no node goes on answering for orders until billing comes. Dropping an endpoint

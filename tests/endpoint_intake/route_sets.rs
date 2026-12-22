@@ -236,59 +236,29 @@ async fn holds_committed_release(
     node: String,
     domain: String,
 ) {
-    wait_for_committed_routes(world, &within, &node, &domain, CommittedRoutes::Absent).await;
-}
-
-/// The committed state `node` applied holds a VHOST or an endpoint of `domain`, whatever the node
-/// installed of it.
-#[then(expr = "within {string} node {string} holds domain {string} committed with its routes")]
-async fn holds_committed_claim(
-    world: &mut ScenarioWorld,
-    within: String,
-    node: String,
-    domain: String,
-) {
-    wait_for_committed_routes(world, &within, &node, &domain, CommittedRoutes::Present).await;
-}
-
-/// Whether a domain has VHOSTs or endpoints in the committed state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CommittedRoutes {
-    Absent,
-    Present,
-}
-
-async fn wait_for_committed_routes(
-    world: &ScenarioWorld,
-    within: &str,
-    node: &str,
-    domain: &str,
-    expected: CommittedRoutes,
-) {
     let deadline =
-        PhaseDeadline::after(parse_duration_text(within).assured("the step names a duration"));
-    let node = expand_placeholders(world, node);
+        PhaseDeadline::after(parse_duration_text(&within).assured("the step names a duration"));
+    let node = expand_placeholders(world, &node);
     let domain =
-        DomainName::parse(&expand_placeholders(world, domain)).assured("the step names a domain");
+        DomainName::parse(&expand_placeholders(world, &domain)).assured("the step names a domain");
     let observer = world.fault_injection.consensus_observer(&node_name(&node));
     loop {
         nervix_primitives::task::consume_budget().await;
         let inputs = observer.domain_planning_inputs(&domain).await;
-        let mut committed = CommittedRoutes::Absent;
+        let mut routes = Vec::new();
         if let Some(schedule) = inputs.schedule() {
             for entity in schedule.nodes.keys() {
                 if let ModelKind::Vhost | ModelKind::Endpoint = entity.kind {
-                    committed = CommittedRoutes::Present;
+                    routes.push(entity.clone());
                 }
             }
         }
-        if committed == expected {
+        if routes.is_empty() {
             return;
         }
         assert!(
             !deadline.has_passed(),
-            "node '{node}' holds the routes of '{domain}' committed as {committed:?} after \
-             {within}, not as {expected:?}"
+            "node '{node}' still holds routes of '{domain}' committed after {within}: {routes:?}"
         );
         deadline.pause(POLL_INTERVAL).await;
     }
