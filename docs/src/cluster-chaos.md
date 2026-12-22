@@ -3548,8 +3548,8 @@ fixture generator and its verdict without Docker.
 just chaos run credential-renewal --image nervix:al2023
 ```
 
-A node reads the files it was started with again only when SIGHUP asks it to, as [Reloading Node
-Files](node-settings.md#reloading-node-files) describes. This scenario qualifies, on three nodes and
+A node reads the files it was started with again only when SIGHUP asks it to, as [Node File
+Reload](node-file-reload.md) describes. This scenario qualifies, on three nodes and
 under the continuous Kafka load, that a renewal of a node's interconnect credentials from the same
 authority stays unread until the signal, is then applied and presented to new handshakes, that files
 which do not form a node's credentials are refused while the node keeps every file it had, and that

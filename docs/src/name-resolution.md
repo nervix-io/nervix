@@ -88,7 +88,7 @@ runtime. The read is one of the declared owners of the blocking pool outside the
 because the Rust client and the CLI load the same resolver without an executor; see
 [Blocking work outside the executor](./execution-primitives.md#blocking-work-outside-the-executor).
 A node reads both files again only when SIGHUP asks it to [reload its
-files](./node-settings.md#reloading-node-files). The reload reads them with the same grammar and
+files](./node-file-reload.md). The reload reads them with the same grammar and
 settings, the explicit `--dns-name-server` list included, and builds the resolver they configure
 without changing the one in use; once every file of the reload passed its check, the new
 configuration is published. Every clone of the resolver, the ones the node handed to its ingestors,
@@ -563,10 +563,11 @@ nothing else of the operating system's name service:
   container runtimes arrange by writing it into the container's hosts file.
 - It sends no multicast DNS, and it applies no `sortlist` and none of the options
   [Configuration](#configuration) lists as having no effect.
-- It reads its files once. A change that a DHCP client, a VPN or a network manager makes to
-  `/etc/resolv.conf` reaches the node only when it next starts. A local stub such as the
+- It watches no file. A change that a DHCP client, a VPN or a network manager makes to
+  `/etc/resolv.conf` reaches the node only when SIGHUP asks it to [reload its
+  files](./node-file-reload.md), or when it next starts. A local stub such as the
   `systemd-resolved` listener at `127.0.0.53` keeps a stable address while its own upstream servers
-  change, so a node that names the stub follows such changes without a restart.
+  change, so a node that names the stub follows such changes without a signal or a restart.
 - A platform split-DNS policy applies only as far as the name server the configuration names
   applies it, which is the case for the `systemd-resolved` stub.
 - It speaks plain DNS over UDP and TCP to the servers it is given. It does not validate DNSSEC and
@@ -720,7 +721,10 @@ Each key is the name of the option its value comes from. `dns_name_server` reads
 resolver configuration that could not be read is logged at `warn` as
 `ignored a line of the resolver configuration`, with the file and the parser's reason, and a node
 that cannot load its resolver exits with the startup failure [Configuration](#configuration)
-describes.
+describes. A [file reload](./node-file-reload.md) reads both files again and logs a line it ignores
+the same way, but not the `loaded` line: its outcome names `name resolution` among the inputs it
+applied, or, with the cause, among those it refused ([What Each Attempt
+Reports](./node-file-reload.md#what-each-attempt-reports)).
 
 A failed lookup is visible through the path that asked. The resolver itself logs no individual
 lookup and exports no metric of its own.
@@ -770,10 +774,12 @@ These follow from the contract above; [Evidence](#evidence) names the checks beh
 - **The first answer cannot be reached.** A caller that dials for itself moves to the next answer
   when the first refuses or its share of the budget ends; a caller that dials through a library
   moves on under that library's policy, as [Dialling The Answers](#dialling-the-answers) describes.
-- **The DNS configuration must change.** Edit the resolver configuration or hosts file, or change
-  `--dns-name-server`, and restart the node; a rolling restart applies it across a cluster. A node
-  that names a local stub such as `systemd-resolved` follows the stub's upstream changes without a
-  restart.
+- **The DNS configuration must change.** Edit the resolver configuration or hosts file, then send
+  each node SIGHUP: it [reloads its files](./node-file-reload.md) and resolves through the new
+  configuration from its next lookup on, and a configuration it cannot read or build leaves it
+  resolving as before. `--dns-name-server` is an option, so changing it takes a restart; a rolling
+  restart applies it across a cluster. A node that names a local stub such as `systemd-resolved`
+  follows the stub's upstream changes without either.
 - **A node will not start.** `failed to load the name resolver configuration` names the file and
   the reason. Make the file readable, give it a `nameserver` line or pass `--dns-name-server`, or
   correct the search domain, and start the node again.

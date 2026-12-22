@@ -955,6 +955,19 @@ export. The export timeout encloses DNS and TCP after resolver installation; a m
 configuration still fails startup, in the startup preflight, as `PreflightError::Resolver` beneath
 `AppError::Preflight`. Telemetry failures have no connector retry or ACK disposition.
 
+### Node File Reloads
+
+A [node file reload](./node-file-reload.md) decides nothing about a file: each input's owner reports
+its own failure. The interconnect credentials report an `InterconnectCredentialsError` that names a
+file they could not read by its kind, credentials that do not form the node's, or a refusal as the
+transport published them, above the transport's own error. A listener certificate reports a
+`TlsMaterialError`, the resolver files a `DnsConfigurationError`, and the storage keys a
+`StorageKeyReloadError` above their source's `ReloadRefusal`. The reload keeps every report whole and
+renders them once, at its reporting boundary, the attempt's outcome line, as the input's name and
+`{report:#}`, so one line names every failed input with its typed causes. A refusal is not retried
+and changes nothing a node uses; only the storage keys record their own refusal in their
+observations.
+
 ### Connectors
 
 A connector reports through the contract's own contexts and keeps its integration's error beneath
