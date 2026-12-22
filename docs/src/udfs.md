@@ -71,7 +71,11 @@ The Roto column names for scalar declarations are `U8Column`, `I8Column`, `U16Co
 `I16Column`, `U32Column`, `I32Column`, `U64Column`, `I64Column`, `F32Column`, `F64Column`,
 `BoolColumn`, `StringColumn`, `BytesColumn`, `DatetimeColumn`, and `DurationColumn`. A one-level
 sequence uses `VecU8Column` through `VecDurationColumn`, including `VecBytesColumn`; deeper nesting
-uses `AnyColumn`. A bytes column carries Arrow `Binary` values directly.
+uses `AnyColumn`. A bytes column carries Arrow `Binary` values directly. No column bridge reads or
+writes a `DECIMAL` yet, so a UDF that declares one as an argument or as its result, alone or as a
+list element at any depth, is refused when it is created: `UDF 'price_of' in domain 'trading'
+cannot take DECIMAL argument 'value': a UDF does not read a DECIMAL`, or `cannot return a DECIMAL:
+a UDF does not write one`.
 
 A duration column carries Arrow `Duration(Nanosecond)` values, each a signed 64-bit count of
 nanoseconds, which Roto's `i64` holds exactly; no value is narrowed or rounded on the way in or out.

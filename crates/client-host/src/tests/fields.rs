@@ -2,17 +2,14 @@
 //! type level at a time.
 //!
 //! A field is described by its levels from its own type inwards, each a `FieldType` with the
-//! element count of a fixed-size list, and the list yields the original field. Every scalar level
-//! names its scalar back through the type's kind.
+//! element count of a fixed-size list or, for a decimal, its digits, and the list yields the
+//! original field. Every scalar level names its scalar back through the type's kind.
 
-use std::{
-    num::{NonZeroU32, NonZeroUsize},
-    ops::RangeInclusive,
-};
+use std::{num::NonZeroU32, ops::RangeInclusive};
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::{Arbitrary, Domain, Entropy};
-use nervix_models::{FieldName, ParseAsType, SchemaField};
+use nervix_models::{DecimalType, FieldName, ParseAsType, SchemaField};
 
 use crate::{FieldType, Fields, TypeKind, TypeLevels};
 
@@ -26,11 +23,12 @@ const MAX_FIXED_LENGTH: u32 = i32::MAX.cast_unsigned();
 const FIELDS: usize = 4;
 
 /// One level of a field's type as a binding passes it: its type, and the element count of a
-/// fixed-size list, which is zero for every other level.
+/// fixed-size list, which is zero for every other level, or a decimal's digits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TypedLevel {
     field_type: FieldType,
     length: u32,
+    decimal: Option<DecimalType>,
 }
 
 impl TypedLevel {
@@ -39,9 +37,14 @@ impl TypedLevel {
             ParseAsType::Array { len, .. } => len.get(),
             _ => 0,
         };
+        let decimal = match ty {
+            ParseAsType::Decimal(decimal) => Some(*decimal),
+            _ => None,
+        };
         Self {
             field_type: FieldType::from(ty),
             length,
+            decimal,
         }
     }
 }
@@ -59,12 +62,9 @@ fn levels(ty: &ParseAsType) -> Vec<TypedLevel> {
     typed
 }
 
-/// Any scalar the vocabulary has.
-fn scalar(entropy: &mut Entropy<'_>) -> ParseAsType {
-    let scalars = ParseAsType::scalar_variants();
-    let count = NonZeroUsize::new(scalars.len()).assured("the vocabulary has scalar types");
-    let index = entropy.index(count);
-    scalars[index].clone()
+/// Any scalar the vocabulary has, a decimal of any digits included.
+fn scalar(arbitrary: &mut Arbitrary<'_>) -> ParseAsType {
+    arbitrary.scalar_type()
 }
 
 /// An element count from `range`, either end as likely as the rest.
@@ -91,8 +91,8 @@ fn generated_list(entropy: &mut Entropy<'_>, element: ParseAsType) -> ParseAsTyp
 /// or not and sensitive or not.
 fn generated_field(arbitrary: &mut Arbitrary<'_>) -> SchemaField {
     let name = arbitrary.rule_name::<FieldName>();
+    let mut ty = scalar(arbitrary);
     let entropy = arbitrary.entropy();
-    let mut ty = scalar(entropy);
     for _ in 0..entropy.boundary_biased(0..=MAX_LISTS) {
         ty = generated_list(entropy, ty);
     }
@@ -111,17 +111,29 @@ fn describe(list: &mut Fields, field: &SchemaField) {
     let Some((own, elements)) = levels.split_first() else {
         panic!("every type has its own level");
     };
-    list.add(
-        field.name.as_str(),
-        own.field_type,
-        own.length,
-        field.optional,
-        field.sensitive,
-    )
-    .assured("a generated field's own level starts it");
+    let started = match own.decimal {
+        Some(decimal) => list.add_decimal(
+            field.name.as_str(),
+            decimal.precision(),
+            decimal.scale(),
+            field.optional,
+            field.sensitive,
+        ),
+        None => list.add(
+            field.name.as_str(),
+            own.field_type,
+            own.length,
+            field.optional,
+            field.sensitive,
+        ),
+    };
+    started.assured("a generated field's own level starts it");
     for element in elements {
-        list.element(element.field_type, element.length)
-            .assured("a generated field's next level is the element of its innermost list");
+        let placed = match element.decimal {
+            Some(decimal) => list.element_decimal(decimal.precision(), decimal.scale()),
+            None => list.element(element.field_type, element.length),
+        };
+        placed.assured("a generated field's next level is the element of its innermost list");
     }
 }
 
@@ -136,6 +148,13 @@ fn assert_levels_name_their_types(field: &SchemaField) {
         match (ty, FieldType::from(ty).kind()) {
             (ParseAsType::Vec { .. }, TypeKind::List) => {}
             (ParseAsType::Array { .. }, TypeKind::FixedList) => {}
+            (ParseAsType::Decimal(decimal), TypeKind::Decimal) => assert_eq!(
+                levels
+                    .decimal(level)
+                    .assured("a decimal level names its digits"),
+                *decimal,
+                "level {level}"
+            ),
             (ty, TypeKind::Scalar(scalar)) => assert_eq!(&scalar, ty, "level {level}"),
             (ty, _) => panic!("level {level} of type {ty:?} names another kind"),
         }
@@ -164,4 +183,47 @@ fn bolero_typed_field_descriptions_round_trip() {
                 .assured("every description ends its field with a scalar");
             assert_eq!(described, fields);
         });
+}
+
+#[test]
+fn a_decimal_level_names_its_digits_or_is_refused() {
+    let mut list = Fields::default();
+    let refused = list
+        .add("price", FieldType::Decimal, 0, false, false)
+        .err()
+        .assured("a DECIMAL level without its digits is refused");
+    assert!(
+        refused.message().contains("names its precision and scale"),
+        "{refused:?}"
+    );
+    for (precision, scale) in [(0, 0), (77, 0), (10, 11)] {
+        let refused = list
+            .add_decimal("price", precision, scale, false, false)
+            .err()
+            .assured("digits no decimal declares are refused");
+        assert!(refused.message().contains("digits"), "{refused:?}");
+    }
+    list.add("prices", FieldType::List, 0, false, false)
+        .assured("a list starts a field");
+    list.element_decimal(40, 4)
+        .assured("a decimal ends the list's field");
+    list.add_decimal("price", 10, 2, true, false)
+        .assured("a decimal is a field of its own");
+    let fields = list.schema_fields().assured("both fields are complete");
+    let decimal = |precision, scale| {
+        ParseAsType::Decimal(DecimalType::new(precision, scale).assured("valid test digits"))
+    };
+    assert_eq!(
+        fields[0].ty,
+        ParseAsType::Vec {
+            element: Box::new(decimal(40, 4)),
+        }
+    );
+    assert_eq!(fields[1].ty, decimal(10, 2));
+    assert!(fields[1].optional);
+    let refused = TypeLevels::of(&fields[0].ty)
+        .decimal(0)
+        .err()
+        .assured("a list level holds no decimal digits");
+    assert_eq!(refused.kind(), crate::FailureKind::Type);
 }

@@ -1,6 +1,7 @@
 //! How an OTEL emitter reports a failure: the connector named as the vocabulary spells it, the
 //! typed cause beneath the connector's context, and the description the host shows for it.
 
+use nervix_connector_fake::DamagedKeyFile;
 use otel_prost::bytes::Bytes;
 
 use super::{tests::config, *};
@@ -185,4 +186,60 @@ async fn a_trust_root_that_cannot_be_read_keeps_the_contract_read_failure() {
              error 2)"
         ))
     );
+}
+
+/// A TLS file a copy mistake damaged is what describes the emitter over either protocol, by its name
+/// and the kind of its damage, and nothing it holds is shown.
+#[nervix_primitives::test]
+async fn a_damaged_tls_file_describes_the_emitter_and_is_never_shown() {
+    let files = tempfile::tempdir().assured("a temporary directory can be created");
+    let certificate = files.path().join("client.pem");
+    let damaged_file = files.path().join("damaged.pem");
+    std::fs::write(
+        &certificate,
+        "-----BEGIN CERTIFICATE-----\nAQ==\n-----END CERTIFICATE-----\n",
+    )
+    .assured("the certificate fixture can be written");
+    let certificate = certificate.to_str().assured("a temporary path is UTF-8");
+    let path = damaged_file.to_str().assured("a temporary path is UTF-8");
+    let dns = system_resolver().await;
+    for damaged in DamagedKeyFile::ALL {
+        std::fs::write(&damaged_file, damaged.content())
+            .assured("the damaged fixture can be written");
+        for protocol in ["grpc", "http/protobuf"] {
+            for (label, files) in [
+                ("TLS CA certificate", vec![("tls_ca_file", path)]),
+                (
+                    "TLS certificate",
+                    vec![("tls_cert_file", path), ("tls_key_file", path)],
+                ),
+                (
+                    "TLS private key",
+                    vec![("tls_cert_file", certificate), ("tls_key_file", path)],
+                ),
+            ] {
+                let mut entries = vec![
+                    ("endpoint", "https://collector.nervix.test:4317"),
+                    ("protocol", protocol),
+                    ("timeout_ms", "1000"),
+                ];
+                entries.extend(files);
+                let refused = OtlpEncoder::transport_from_config(
+                    &config(&entries),
+                    &dns,
+                    &Default::default(),
+                );
+                let Err(error) = refused else {
+                    panic!("{protocol}: a damaged {label} cannot configure the client");
+                };
+                damaged.assert_withheld_by(&error);
+                let named = format!("{label} '{path}' {}", damaged.damage());
+                let described = description(&error).assured("the emitter describes its refusal");
+                assert!(
+                    described.ends_with(&named),
+                    "{protocol}: {described} does not end with {named}"
+                );
+            }
+        }
+    }
 }
