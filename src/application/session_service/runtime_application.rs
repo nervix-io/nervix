@@ -312,10 +312,10 @@ impl SessionServiceImpl {
     }
 
     /// One installation section, run under the installation turn its application took: it reads
-    /// the newest admitted state, installs its cluster parameters, registry schedule, runtime
-    /// revision and listener certificates, and records the revision prepared. It owns its service
-    /// handle, so the runtime admission's task runs it to its end whatever happens to the
-    /// application that began it.
+    /// the newest admitted state, installs its cluster parameters, publishes its registry view,
+    /// installs its runtime revision and listener certificates, and records the revision prepared.
+    /// It owns its service handle, so the runtime admission's task runs it to its end whatever
+    /// happens to the application that began it.
     async fn install_admitted_state(
         self,
     ) -> error_stack::Result<Installation, crate::runtime::RuntimeError> {
@@ -362,7 +362,6 @@ impl SessionServiceImpl {
             .interconnect
             .install_cluster_parameters(parameters.values);
         runtime.install_cluster_parameters(parameters.values);
-        inner.registry.install_cluster_parameters(parameters.values);
         #[cfg(feature = "testing")]
         if runtime.take_runtime_installation_refusal(local_node_id) {
             return Err(Report::new(
@@ -376,10 +375,13 @@ impl SessionServiceImpl {
             revision = state.revision,
             "installing admitted cluster runtime state"
         );
+        // The registry view is the whole admitted revision, built before any of it runs: every
+        // graph decision this node makes from now on reads this revision or a newer one.
         inner
-            .registry
-            .synchronize_cluster_schedule(&state.schedule)
-            .change_context(crate::runtime::RuntimeError::SynchronizeRegistry {
+            .runtime_admission
+            .install_registry_view(&state, &parameters)
+            .await
+            .change_context(crate::runtime::RuntimeError::InstallRegistryView {
                 revision: state.revision,
             })?;
         let runtime_application = inner

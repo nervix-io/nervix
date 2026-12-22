@@ -103,13 +103,14 @@ impl SessionServiceImpl {
             let stopped = inputs
                 .state()
                 .is_some_and(|state| matches!(state.status, DomainStatus::Stopped));
-            let (true, Some(graph), Some(scheduled)) = (
-                stopped,
-                self.inner.registry.active_graph(domain),
-                inputs.scheduled(),
-            ) else {
+            let (true, Some(scheduled)) = (stopped, inputs.scheduled()) else {
                 return Ok(());
             };
+            let graph = self
+                .committed_graph(&scheduled.schedule)
+                .change_context_lazy(|| StartPlacementError::Judge {
+                    domain: domain.clone(),
+                })?;
             let planning = self
                 .capture_domain_schedule_planning_snapshot(&inputs)
                 .await;

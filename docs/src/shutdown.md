@@ -1077,7 +1077,10 @@ Nervix retains OpenRaft's leader restoration on restart. Restoring the persisted
 itself establish quorum confirmation: runtime admission still requires the linearizable read to
 confirm its leadership. Under contention, a node can therefore report leadership while its
 execution revision and HTTP intake remain uninstalled until that confirmation succeeds. A final
-leader snapshot alone establishes neither election progress nor runtime readiness.
+leader snapshot alone establishes neither election progress nor runtime readiness. Until that
+confirmation, the restarted node holds no registry view either: it builds one from the admitted
+revision as its first installation, so no graph decision and no read of a graph definition uses
+what the node held before it stopped ([The Registry View](./control-plane.md#the-registry-view)).
 
 A follower requests the moves of its units, and then the release of the cordon those moves set,
 with the `stopping_node_drain` request over the
@@ -1471,7 +1474,7 @@ publication; the replica's assignment token still fences installation if ownersh
 
 Consensus stops Raft and then waits for its storage to reach an idle barrier, which proves every
 earlier durable write has returned and released the store, before its dedicated database handle is
-dropped. The registry and runtime database is released separately after the services that hold its
+dropped. The runtime database is released separately after the services that hold its
 handles. Terminal teardown does not finish until both database locks have been released, whatever
 asked the node to stop: a termination signal, the caller embedding it, a failed listener, a refused
 initialization, or the cluster refusing its join. A node whose start fails after it opened its
@@ -1869,9 +1872,12 @@ committed schedule of a running domain removes it. Until the node has applied a 
 an entity,
 it has no fingerprint for that entity's schema-bound state and does not place that state at all.
 
-Recovery also validates the current representation before decoding its counts. Registry Model
-frames and the dedicated consensus database identify their fixed-width 64-bit count shape;
-unrecognized stored state fails with an instruction to recreate it. Window checkpoints use the
+Recovery also validates the current representation before decoding its counts. The dedicated
+consensus database identifies its fixed-width 64-bit count shape; unrecognized stored state fails
+with an instruction to recreate it. The registry recovers nothing of its own: it holds no graph
+definition until the node has caught up with a majority, and then builds its whole view from the
+admitted revision, domains removed while the node was away included, so an interrupted catch-up
+leaves nothing for the next start to read. Window checkpoints use the
 current runtime-state kind and `NVXWIN64` frame signature. Native decoding of an archived count is
 checked and cannot truncate it to fit the target. Consensus recovery accepts only the records its
 state writer stores, each under its own canonical key and in a state its transitions reach, and
