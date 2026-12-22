@@ -370,6 +370,7 @@ pub fn expression_to_plexus(
                 FieldScope::Error => Some("error".to_string()),
                 FieldScope::Node => Some(crate::NODE_SCOPE.to_string()),
                 FieldScope::State => Some("state".to_string()),
+                FieldScope::OrderingKey => Some(crate::ORDERING_KEY_SCOPE.to_string()),
             };
             let field = reference.field.as_str();
             Ok(match prefix {
@@ -2572,13 +2573,10 @@ impl CreateReorderer {
         let mut clauses = processor_input_clauses(&self.from, self.mode)?;
         clauses.extend(filter_where_clause(&self.filter_where)?);
         clauses.push(Clause::line(format!(
-            "BY {}",
-            self.order_by
-                .iter()
-                .map(expression_to_plexus)
-                .collect::<Result<Vec<_>, _>>()?
-                .join(", ")
+            "BY SCHEMA {}",
+            NamePosition::Bare.spell(self.order_by.schema.as_str())
         )));
+        clauses.extend(route_construction_clauses(&self.order_by.construction())?);
         clauses.push(Clause::line(format!("MAX TIME {}", self.max_time)));
         clauses.extend(processor_tail_clauses(
             &self.parametrized_by,
@@ -3109,14 +3107,9 @@ fn alter_reorderer_operation_to_plexus(
         AlterReordererOperation::Processor(operation) => {
             alter_processor_operation_to_plexus(operation)
         }
-        AlterReordererOperation::SetOrderBy { expressions } => Ok(format!(
-            "SET BY {}",
-            expressions
-                .iter()
-                .map(expression_to_plexus)
-                .collect::<Result<Vec<_>, _>>()?
-                .join(", ")
-        )),
+        AlterReordererOperation::SetOrderBy { key } => {
+            Ok(format!("SET BY {}", key.to_canonical_plexus()?))
+        }
         AlterReordererOperation::SetMaxTime { max_time } => Ok(format!("SET MAX TIME {max_time}")),
     }
 }

@@ -368,6 +368,8 @@ impl Runtime {
                 }
                 self.release_domain_ingestor_quiesce(&domain.domain);
                 self.release_domain_stop_intake(&domain.domain);
+                // A pause whose drain ended a key and then ran out resumes the units it left.
+                self.continue_held_row_orderings(&domain.domain);
             }
         }
         self.retain_assigned_wasm_modules(local_node_id, revision_plan);

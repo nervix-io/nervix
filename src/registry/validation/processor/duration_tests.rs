@@ -55,7 +55,7 @@ fn apply_batch_says_why_a_retention_max_time_names_no_duration() {
         CREATE RELAY ordered_metrics SCHEMA metric UNPARAMETRIZED;
         CREATE REORDERER order_metrics
           FROM raw_metrics
-          BY input.value
+          BY SCHEMA metric INHERIT value
           MAX TIME 10s
           UNPARAMETRIZED
           TO ordered_metrics INHERIT ALL FLUSH IMMEDIATE;

@@ -117,6 +117,10 @@ observe milestone "$(spec_for reorderer milestone node-3 13 '["node-2"]')" "${tm
 jq -e '.status == "table" and .table == "pending" and .rows_count == 8
        and ([.rows[] | select(.section == "pending")] | length) == 8' "${tmp_dir}/normalized-table.json" >/dev/null \
     || fail 'the normalizer did not keep the flat state table and its rows'
+# The table ends with each row's ordering key, whose sequence field shares the name of the row's
+# own sequence and holds its negation: a row keeps the value it arrived with.
+jq -e '[.rows[].fields.sequence] | sort == [1, 1, 2, 2, 3, 3, 4, 4]' "${tmp_dir}/normalized-table.json" >/dev/null \
+    || fail 'the normalizer reported a key field in place of the held row field of the same name'
 observe milestone "$(spec_for wasm milestone node-3 13 '["node-2"]')" "${tmp_dir}/normalized-page"
 jq -e '.status == "page" and .units[0].owner == "node-3" and .units[0].origin.incarnation == 13' "${tmp_dir}/normalized-page.json" >/dev/null \
     || fail 'the normalizer did not keep the WASM page and its owner'

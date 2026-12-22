@@ -118,7 +118,7 @@ pub(crate) enum ParametrizedProcessorOperationSpec {
     },
     Reorderer {
         output_routes: ParametrizedProcessorOutputsSpec,
-        order_by: Vec<nervix_models::Expression>,
+        order_by: ProcessorKeyPlan,
         max_time: String,
     },
     Correlator {
@@ -561,7 +561,13 @@ pub(crate) fn parametrized_node_specs_from_models(
                     materialized_state: reorderer.materialized_state.clone(),
                     operation: ParametrizedProcessorOperationSpec::Reorderer {
                         output_routes: parametrized_outputs(&reorderer.output_routes),
-                        order_by: reorderer.order_by.clone(),
+                        order_by: ProcessorKeyPlan {
+                            declaration: reorderer.order_by.clone(),
+                            schema: schemas
+                                .get(&reorderer.order_by.schema)
+                                .verified("reorderer key schemas were resolved during validation")
+                                .clone(),
+                        },
                         max_time: reorderer.max_time.clone(),
                     },
                 };
