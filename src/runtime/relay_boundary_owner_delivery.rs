@@ -1,11 +1,15 @@
-//! Delivery of a relay batch to the owner of its relay unit on another node.
+//! Delivery of a relay batch to the owner of its relay unit on another node, and the gates a
+//! batch passes on its way into an owner's buffer.
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** One owner delivery of a producer's batch, from its dispatch gates through the
-//!   storage of its acknowledgement records to its admission, and how it ends: admitted, failed,
-//!   or carried on to the unit's owner on its current route, after a route change replaced the
-//!   one it was sent on or the owner that route names returned to the cluster it had left.
+//! - **Owns.** How a batch passes the relay's gates into an owner's buffer: as a batch a producer
+//!   here made, or as one the relay already accepted, which another node delivered to the owner
+//!   here. One owner delivery of such a batch to an owner on another node, from its dispatch gates
+//!   through the storage of its acknowledgement records to its admission, and how it ends:
+//!   admitted, failed, or carried on to the unit's owner on its current route, after a route
+//!   change replaced the one it was sent on or the owner that route names returned to the cluster
+//!   it had left.
 //! - **Depends on.** The relay boundary's channels, routes and dispatch gates, the remote
 //!   dispatcher, the interconnect's report of whether a send reached its receiver and of whether
 //!   membership lists that receiver, and whether this node's intake closed because it stops.
