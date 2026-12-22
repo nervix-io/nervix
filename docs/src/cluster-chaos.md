@@ -4152,6 +4152,96 @@ option rules, the record generator, the statement, the client's posts mode again
 the answers by status, when a run exercised the pause, the count of restarts and the verdict, without
 Docker.
 
+### Iceberg Commit Drop
+
+```bash
+just chaos run iceberg-commit-drop --image nervix:al2023
+just chaos run iceberg-commit-drop --image nervix:al2023 --nodes 1
+just chaos run iceberg-commit-drop --image <image of the base revision> --nodes 3 \
+    --expect-failure committed-records-refused
+```
+
+This is the chaos reproduction of [Graceful Lifecycle: Settle Iceberg acknowledgements after the
+outcome is known when an emitter is dropped](https://app.clickup.com/t/1k5v1m7901n). Once the
+Iceberg catalog has applied a commit, its rows belong to the table. Every sender waiting for them
+must hear that they arrived, even when `DROP EMITTER` lands while the emitter still removes the
+local staging file of that commit.
+
+**The graph.** `fixtures/iceberg-commit-drop.plexus` runs in its own domain, `chaos_iceberg_drop`.
+An `HTTP ENDPOINT` ingestor in `MODE ACK` answers each post once its records' graph acknowledgement
+completes: 200 once the table holds them, and 503 when anything downstream answered that they
+failed. Its relay is parametrized by branch. An Iceberg table emitter in `MODE ACK` stages every
+record in a file of its node's temporary directory, and commits what it staged 20 seconds after the
+first of it, with `COMMIT EACH 20s`.
+
+**The destination.** The destination runs beside the cluster: a RustFS object store, the bucket the
+AWS CLI creates in it and an Iceberg REST catalog. Nervix creates no external entity, so the run
+provisions the namespace `chaos_iceberg_drop` and the table `records` in the catalog before it
+installs the graph.
+
+**Placement.** On three nodes, `RELOCATE` places the emitter on `node-3` while the posts reach
+`node-1`, so the records cross nodes. On one node everything runs on `node-1`.
+
+**The client.** `endpoint-client.py posts` runs in the pinned Python image. It posts all eight
+records at once, one worker each, and each record once and never again, so each answer is the
+endpoint's verdict on its record. A post waits up to ten minutes for its answer.
+
+**The sequence.**
+
+1. The destination starts within 180 seconds, and the table is provisioned. The graph is installed
+   and `START` follows. Within 60 seconds `DESCRIBE EMITTER` names the emitter's owner and reports
+   its status `OK`.
+2. The client posts the eight records. Within 60 seconds the owner's
+   `nervix_emitter_work_messages{state="staged"}` reports all of them staged.
+3. The [storage stall](#storage-faults) freezes the owner's staging filesystem, and the table must
+   still be empty.
+4. Within 90 seconds the table's current snapshot must hold every record. The catalog has applied
+   the commit, whose removal of its staging file now waits in the kernel.
+5. `DROP EMITTER` begins at once, and the run waits up to 180 seconds for every post to end.
+6. The staging is thawed. The drop must answer within 300 seconds, and every post must end within
+   180 seconds of the thaw.
+
+A run judges nothing unless it caught the commit. Every record was staged before the freeze, the
+freeze and the thaw were proven, the table was empty once the freeze held and full while it held,
+and the drop began while it held. A run that misses any of them fails as an injection failure.
+
+**The verdict.** `verify-iceberg-commit-drop.jq` judges the answer to every post, what the table
+holds after the drop and the drop's own answer:
+
+| Symptom | When |
+| --- | --- |
+| `committed-records-refused` | A post was answered 503 with the outcome `processing_failed`, although the table holds every record |
+| `unanswered-posts` | A post ended without an answer, or the client recorded no end for it |
+| `unexpected-answers` | A post was answered with any other status or outcome |
+| `missing-records`, `duplicate-records` | The table holds fewer or more records than were posted |
+| `drop-refused` | `DROP EMITTER` failed |
+| `committed-records-discarded` | The drop reported undelivered records the emitter discarded, although the catalog had applied them |
+
+The table's count is the only reading of its records; see [Guarantees And
+Limits](#guarantees-and-limits).
+
+**On the base revision.** The emitter answered the acknowledgements of a committed batch only after
+it had removed the batch's staging file. The drop ends the emitter's commit at that removal, which
+the freeze holds, so the acknowledgements were dropped unanswered. About a second after `DROP
+EMITTER`, the endpoint answered every post 503, `{"outcome":"processing_failed","cause":"rejected"}`,
+while the table held all eight records and the drop reported that it discarded nothing. On a
+developer worker, a run against the image of the base revision on three nodes and one on one node
+both refused every post this way, so the red run expects `committed-records-refused`.
+
+**Evidence.** `iceberg-commit-drop/` keeps the following:
+
+- the table's provisioning, the graph's installation and the emitter's description
+- the owner's metric scrapes in `staged.ndjson`, and the storage stall's records
+- the table's snapshots at the freeze, while the freeze held and after the drop
+- the drop's answer in `drop.txt` and `drop.json`
+- the ledger of posts and the answers by status in `answers.json`
+- `exercise.json` and `verdict.json`
+
+`results/iceberg-commit-drop-progress.json` summarizes them. `just test-chaos-iceberg-commit-drop`
+checks the option rules, the record generator, where the emitter is placed, the answers by status,
+the drop's answer, when a run caught the commit, the verdict, the catalog client against a stub
+catalog and the storage stall's argument rules, without Docker.
+
 ### Burst Loads
 
 `burst-load.sh` produces a backlog: every line of a fixture as one Kafka message, with one kcat
@@ -4670,14 +4760,14 @@ shards:
 
 | Shard | Entries, with budgets in minutes |
 | ---: | --- |
-| 1 | `mixed-seed-42` (seed 42, `preserve-quorum`, 30 minutes) 60; `baseline-1` 3; `baseline-3` 4; `cluster-restart-1` 6; `cluster-restart-3` 7 |
+| 1 | `mixed-seed-42` (seed 42, `preserve-quorum`, 30 minutes) 60; `baseline-1` 3; `baseline-3` 4; `cluster-restart-1` 6; `cluster-restart-3` 7; `iceberg-commit-drop-1` 8 |
 | 2 | `mixed-seed-45` (seed 45, `temporary-quorum-loss`) 60; `relocated-chain` 15; `leader-crash-1` 6; `leader-crash-3` 7; `follower-crash` 5; `observed-handoff` 12 |
 | 3 | `mixed-seed-136` (seed 136, `temporary-quorum-loss`) 60; `ingestor-owner-crash` 6; `ingestor-instances-owner-crash` 7; `emitter-owner-crash` 5; `stale-follower` 4; `former-owner-restart` 10 |
 | 4 | `mixed-rotating-preserve` 60; `rolling-restart-1` 5; `rolling-restart-3` 7; `backup-1` 4; `backup-3` 4; `paused-endpoint-1` 12 |
 | 5 | `mixed-rotating-temporary` 60; `mixed-burst-loss-leader-peer` 15; `pause-resume` 14 |
 | 6 | `partition-follower` 9; `partition-asymmetric` 7; `partition-leader` 7; `partition-quorum-loss` 8; `degraded-delay`, `degraded-jitter`, `degraded-random-loss`, `degraded-burst-loss`, `degraded-rate-limit`, `degraded-combined` 10 each |
 | 7 | `domain-time-1` 7; `domain-time-1-cluster-restart` 8; `domain-time-3` 7; `domain-time-3-cluster-restart` 10; `domain-time-3-voter-crash` 12; `domain-time-3-voter-pause` 20; `domain-time-3-voter-stop` 15; `paused-endpoint-3` 12 |
-| 8 | `stateful-1` 20; `stateful-1-cluster-restart` 22; `stateful-3` 20; `stateful-3-owner-crash` 20 |
+| 8 | `iceberg-commit-drop-3` 8; `stateful-1` 20; `stateful-1-cluster-restart` 22; `stateful-3` 20; `stateful-3-owner-crash` 20 |
 | 9 | `stateful-3-owner-pause` 20; `stateful-3-owner-partition` 25; `stateful-3-cluster-restart` 22; `domain-time-3-voter-partition` 25 |
 | 10 | `backup-cycles-1` 10; `backup-cycles-3` 12; `restore-into-fresh-cluster` 12; `backup-under-owner-crash` 14; `restore-under-leader-crash` 12; `restore-under-owner-crash` 11; `restore-staging-volume` 11 |
 | 11 | `backup-under-leader-crash` 14; `backup-under-partition` 15; `rolling-restart-during-backup-stream` 20; `restore-under-leader-partition` 20; `restore-reclamation-under-owner-crash` 19 |
@@ -4726,6 +4816,14 @@ A few soak entries need explanation:
   They join soak shards 4 and 7, the lightest, with 12 minutes each. On a developer worker, runs
   against the image of the base revision took under six minutes, the verifier self-check included.
   The first runs on the CI worker against the image of the fix measure them again.
+- **`iceberg-commit-drop-1` and `iceberg-commit-drop-3`.** The chaos reproduction of [Graceful
+  Lifecycle: Settle Iceberg acknowledgements after the outcome is known when an emitter is
+  dropped](https://app.clickup.com/t/1k5v1m7901n), on one node and on three, so a sender told that
+  records the table holds failed cannot return unnoticed. They join soak shards 1 and 8, the
+  lightest, with 8 minutes each. On a developer worker, runs against the release image of the fix
+  took about two minutes without the verifier self-check, which a suite runs once for every entry.
+  The budget leaves room for a slower CI worker, and the first runs on the CI worker measure them
+  again.
 - **The repartition entries.** The [repartition](#repartition) runs join smoke shard 4 and soak
   shards 12, 13 and 15 to 18 with about two and a half times their duration.
   `repartition-holder-crash` first took 7 minutes 58 seconds on the CI worker, so it has 20
