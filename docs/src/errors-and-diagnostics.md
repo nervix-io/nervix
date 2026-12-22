@@ -3583,23 +3583,22 @@ These refusals contain no branch field values.
 
 A domain clock attachment answers with its own typed disposition rather than a command disposition.
 An attach is `Attached` with the observed clock, `AlreadyAttached` when the session already follows
-that domain's clock, `DomainNotFound` when the committed domains the serving node installed hold no
-such domain, or `Failed`; a detach is `Detached`, `NotAttached` when the session does not follow
-that clock, or `Failed`. Every disposition but `Failed` names its domain. `Failed` carries only its
-message, and the server answers it only while the session holds a transaction. A node that is still
-starting answers an attach only once it has installed the committed domains, so `DomainNotFound`
-never reflects a restart. While the session holds a transaction, both fail with the session-local
-refusal that other session-scoped statements receive. The server ends an attachment with a frame
-whose typed reason is `DomainRemoved`, and the Rust client reports a lost session as an interruption
-of each clock it follows before it attaches again. An attach the new session refuses is not an error
-of any call: the Rust client reports it as a typed restoration failure carrying the refusal's
-message and the wait before it tries again, and reports a refused subscription reopening the same
-way. An attach the new session leaves unanswered past the request timeout ends that session instead,
-and the next session attaches the clock again; one it answers `DomainNotFound` ends the attachment
-as the server would. In the shared C binding both clock and subscription restoration failures
-expose their message as borrowed UTF-8 bytes and the next retry wait as unsigned nanoseconds;
-the wrong event kind returns `NX_ERROR_TYPE`. Each disposition's message is display text for a
-client that prints it; a client decides from the variant. The Rust client's `execute` turns any
+that domain's clock, or `DomainNotFound` when the serving node's installed committed domains
+lack it. An attach attempted inside a transaction answers `Refused(InTransaction)`. A detach
+answers `Detached`, `NotAttached`, or `Failed` with the transaction diagnostic. A starting
+node waits for committed domains before it answers an attach.
+
+The server ends an attachment with the typed reason `DomainRemoved`. A reconnect that receives
+`DomainNotFound` ends it the same way. A temporary refusal during restoration produces an event
+with a typed cause, display message and the condition for the next attempt. An unanswered attach
+that reaches the request timeout ends the exchange. A new session can then restore desired
+attachments. See [Restoration And Bounded Consumers](./client-session-protocol.md#restoration-and-bounded-consumers).
+The C and C++ binding exposes restoration causes and wait kinds for both clocks and subscriptions,
+with the message as borrowed UTF-8 bytes. The retry duration is available as unsigned nanoseconds
+for a timed wait. Reading a restoration field on a different event kind, or a duration on an
+event-driven wait, returns `NX_ERROR_TYPE`.
+
+The Rust client's `execute` turns any
 disposition but `Attached` or `Detached` into a `Failed` command outcome carrying that message,
 and its clock helper reports a stopped or uninstalled clock, or a projection outside the timestamp
 range, as a typed
@@ -3643,6 +3642,13 @@ unanswered subscription reopening therefore ends that session, with its normal i
 recovery behavior; it does not report `RestorationFailed` on that ended session. A waiting event
 reader that knows no server for recovery returns `ClientError::SessionClosed`. Clock readers follow
 the same exchange ending even when another restoration's retry delay is still pending.
+
+A graceful node stop ends a session with `SessionEnding(ServerShuttingDown)` before transport
+close. A successful close confirms the end of the exchange. A client learns the outcome of an
+unanswered command by recovering its original execution reference. Separately, a stopping node
+whose drain is interrupted records the leader observation and its original report. An
+unconfirmed lease means the same leader may still lead. See [Shutdown And
+Recovery](./shutdown.md#observability) for the drain log and the conditions for retrying.
 
 Every call of the Rust client returns an `error_stack::Report<ClientError>`. Its current context is
 the failure a caller acts on, and the frames beneath keep the cause: a call's transport status, the

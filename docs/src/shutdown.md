@@ -379,8 +379,9 @@ observability, and console listeners and closes the client connections those lis
 Closing admission ends every session the listeners carry, native gRPC and console alike. Each
 session is told that the server is shutting down: it writes `SessionEnding` with reason
 `ServerShuttingDown` after the replies already queued for its client, and that ending is its last
-frame. The session reads nothing more from its client, so a native session's call ends with status
-`OK` right after the ending, and a console session's WebSocket closes normally right after it.
+frame. The native exchange then ends with gRPC status `OK`, and the console WebSocket closes
+normally. Outstanding commands still need their own outcome. A client reconnects and recovers
+them under their original execution references.
 Ending a session never waits for its client to read anything: the session stops at once, its
 subscriptions stop and release the relays they held, and every request it had not yet admitted is
 cancelled before admission and never begins an effect, so the client can send it again, with the
@@ -1965,11 +1966,11 @@ The phase records are the primary signal:
 | `warn` | `repeated termination signal received; abandoning graceful shutdown` |
 
 An interrupted stopping-node drain logs at `info` with the stopping node's `node_id` and the
-original `report`: `stopping-node drain interrupted: <observation>; remaining work can be retried
-at the observed leader`. The typed observation names an unconfirmed lease and its term, a move to
-a known leader, or a move with no leader known yet. A lease refusal says the same leader may still
-lead. The stopping node waits 25 ms and observes the leader again, which may be that same node;
-the diagnostic does not promise a retry after the stopping node's shutdown timeout.
+original `report`. The message is `stopping-node drain interrupted: <observation>; remaining
+work can be retried at the observed leader`. If the observation says the leader could not confirm
+its lease in a given term, the same node may still lead. When the observation reports a move, it
+names the new leader if known. While time remains in the shutdown budget, the stopping node waits
+25 ms and reads the current leader again before retrying the remaining drain.
 
 Other drain decisions and failures are logged beside them: `preserving operator cordon across graceful
 shutdown`, `moving this node's units to other nodes within the shutdown timeout`, `timed out reaching

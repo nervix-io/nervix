@@ -213,6 +213,22 @@ ownership. State the target contract and name any contradiction and the layer it
 - Connectors adapt external systems at explicit data-plane boundaries and never weaken internal
   schema, branch, error or sensitivity rules.
 
+### Client sessions and tools
+
+- A client restores a subscription or domain clock only while it still wants that observation.
+  During restoration, a typed refusal that the domain or relay is gone or that the relay changed
+  ends the observation exactly as a server ending would. A temporary refusal keeps it interrupted
+  until the condition carried by the typed result permits another attempt. [Restoration And
+  Bounded Consumers](docs/src/client-session-protocol.md#restoration-and-bounded-consumers) owns
+  these outcomes.
+- The CLI selects its exit status from the typed disposition or error context. A completed run
+  returns 0, a definitive failure 1, and invalid arguments 2. A command or upload whose outcome
+  is uncertain returns 3 and prints its original execution reference or upload identity. A
+  completed backup whose archive could not be downloaded returns 3 with its execution reference.
+  Cancellation of a command before admission returns 130. A successful exit from an interactive
+  or streaming observer returns 0. [Exit Status](docs/src/client-tools-cli.md#exit-status) owns
+  the mappings.
+
 ### Client host bindings
 
 - A host-language binding is a Rust crate on its host's Rust binding library: pyo3 for Python,
@@ -1844,6 +1860,14 @@ Verify claims against the current system and resolve every design question. Defe
 open questions only at the user's request or with their agreement.
 
 ## Validation and Testing
+
+- A held-session scenario step that receives `OutcomeUnknown` for a transaction-binding command
+  learns the outcome on the current leader using the same prepared command, execution reference
+  and transaction position. It retains the answering session for later binding commands and
+  preserves the original exchange while it still has observations or unread work. Raw probes
+  that deliberately assert an intermediate disposition keep that observation. [Integration Test
+  Lifecycle](docs/src/integration-test-lifecycle.md#product-deadlines-and-harness-deadlines) owns the harness
+  contract.
 
 ### Test-first changes
 
