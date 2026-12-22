@@ -827,6 +827,13 @@
           "run": ["returning-branch", "--nodes", "3"]
         },
         {
+          "id": "wasm-replica-loss",
+          "shard": 1,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of State Replication 05",
+          "run": ["wasm-replica-loss"]
+        },
+        {
           "id": "repartition-holder-loss",
           "shard": 18,
           "budget_minutes": 24,
