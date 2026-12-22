@@ -3296,7 +3296,9 @@ const SLOW_LINK_ROWS: i64 = 8;
 /// The most the 16 batches may take, from the first submission to the last completion. Batches of
 /// six branches cross in three rounds, and a round costs four crossings of the link: the grant
 /// request, the grant, the body and the admission outcome, 2.2 s for all three. The bound leaves
-/// room for the rows' acknowledgements and the ingestor's hop to the relay.
+/// room for the last batch's activity report, which crosses the link and back before the window
+/// runs the batch, its rows' acknowledgements, and the producer's pace. Over the same link the
+/// relay took 18.6 s while it handed on one batch at a time.
 const SLOW_LINK_BOUND: Duration = Duration::from_secs(5);
 /// The fixed delay of every message between the observer and the relay's node, so each batch the
 /// producer submits arrives after the one before it, as long after as it was sent.
