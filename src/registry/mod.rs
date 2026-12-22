@@ -52,6 +52,7 @@ mod partition_epochs;
 mod partition_topology;
 mod placement;
 mod processor_plan;
+mod publication_rehearsal;
 mod rate_limit_plan;
 mod record_carriers;
 mod references;
@@ -144,6 +145,7 @@ pub(crate) use processor_plan::{
 };
 #[cfg(any(test, feature = "benchmarks"))]
 pub(crate) use processor_plan::{PlannedModel, parametrized_node_specs_from_models};
+pub(crate) use publication_rehearsal::{CopyChain, CopyPhase, PublicationRehearsal, UnitCopy};
 pub(crate) use rate_limit_plan::{
     IngestorRateLimitPlan, LoweredMeasure, RateLimitCharge, RateLimitClauseIssue,
     RateLimitClausePlan, clause_quota,

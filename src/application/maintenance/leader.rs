@@ -260,10 +260,11 @@ impl LeaderPass<'_> {
     }
 }
 
-/// The committed inputs a leader's pass reads: committed transactions, command executions and
-/// cluster parameters, and the restore archives this node holds. The pass marks them seen before it
-/// reads, and the wait after it ends at the first change since: a change during the pass costs one
-/// more pass, and a burst of changes costs one.
+/// The inputs a leader's pass reads, each by the watch that announces its revisions. For
+/// maintenance these are committed transactions, command executions and cluster parameters, and the
+/// restore archives this node holds. The pass marks them seen before it reads, and the wait after it
+/// ends at the first change since: a change during the pass costs one more pass, and a burst of
+/// changes costs one.
 pub(in crate::application) struct PassInputs {
     revisions: Vec<watch::Receiver<u64>>,
 }

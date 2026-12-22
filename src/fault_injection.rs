@@ -179,6 +179,7 @@ use model_publication::ModelPublicationRefusal;
 pub use model_publication::ModelPublicationRefusalKind;
 pub use ownership_handoff_commit::ObservedOwnershipHandoffReconciliations;
 pub use ownership_handoff_release::OwnershipHandoffReleaseEvent;
+use partition_observation::PartitionObservationFaults;
 use pause::TestPause;
 use payload_decoding_hold::PayloadDecodingHold;
 use processor_forward::{ProcessorForwardFaultKey, ProcessorForwardFaultState};
@@ -321,6 +322,7 @@ struct FaultInjectionState {
     /// One-shot, domain-scoped leader refusals of the next relocation commit, each keeping whether
     /// it was delivered.
     refused_relocation_commits: DashMap<DomainName, RelocationCommitRefusal, RandomState>,
+    partition_observation: PartitionObservationFaults,
     /// One-shot, domain-scoped leader refusals of the next transaction model step publication and
     /// of the pause release after it, each keeping how far it was delivered.
     refused_model_publications: DashMap<DomainName, ModelPublicationRefusal, RandomState>,
@@ -718,6 +720,7 @@ impl Default for FaultInjection {
                 handoff_engagement_transport_failures: DashMap::default(),
                 lost_handoff_gate_engagements: DashMap::default(),
                 refused_relocation_commits: DashMap::default(),
+                partition_observation: PartitionObservationFaults::default(),
                 refused_model_publications: DashMap::default(),
                 entity_drain: EntityDrainFaults::default(),
                 domain_drain: DomainDrainFaults::default(),

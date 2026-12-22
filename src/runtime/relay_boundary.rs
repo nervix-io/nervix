@@ -778,12 +778,12 @@ impl RelayConsumerFanout {
             .map(|buffer| (buffer.len(), buffer.capacity()))
     }
 
-    #[cfg(all(test, any(feature = "shuttle", feature = "loom")))]
+    #[cfg(test)]
     pub(super) fn begin_owner_admission(&self) -> RelayOwnerAdmission {
         RelayOwnerAdmission::new(self.transit.clone())
     }
 
-    #[cfg(all(test, any(feature = "shuttle", feature = "loom")))]
+    #[cfg(test)]
     pub(super) fn begin_owner_batch_completion(&self) -> RelayOwnerBatchCompletion {
         RelayOwnerBatchCompletion::new(self.transit.clone())
     }

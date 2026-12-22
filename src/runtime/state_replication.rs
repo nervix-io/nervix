@@ -1883,12 +1883,8 @@ impl Runtime {
         lifecycle.passive_checkpoint(placement).is_some()
     }
 
-    /// The copy a transfer left for `placement`, read whole from this node's store for the unit
-    /// starting here under one `restore_metadata` charge of its exact length, which the caller
-    /// holds while the unit decodes the copy. The charge waits for room while holding nothing of
-    /// the class, and covers exactly the copy read: when another copy replaced the one described
-    /// while the charge waited, the charge is given back and taken again for that copy. `None` when
-    /// no transfer left a copy: the unit then resumes from what the store holds, as a restart does.
+    /// The copy a transfer left for `placement`, read for the unit starting here. `None` when no
+    /// transfer left a copy: the unit then resumes from what the store holds, as a restart does.
     pub(in crate::runtime) async fn read_transferred_copy(
         &self,
         placement: &RuntimeStatePlacement,
@@ -1896,6 +1892,18 @@ impl Runtime {
         if !self.holds_transferred_copy(placement) {
             return Ok(None);
         }
+        self.read_stored_copy(placement).await
+    }
+
+    /// The copy this node's store selects for `placement`, read whole under one `restore_metadata`
+    /// charge of its exact length, which the caller holds while it decodes the copy. The charge
+    /// waits for room while holding nothing of the class, and covers exactly the copy read: when
+    /// another copy replaced the one described while the charge waited, the charge is given back
+    /// and taken again for that copy.
+    async fn read_stored_copy(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) -> error_stack::Result<Option<ResumedCopy>, RuntimePersistenceError> {
         let Some(store) = self.inner.state_store.as_ref() else {
             return Ok(None);
         };
@@ -2897,6 +2905,7 @@ mod checkpoint_announcement;
 mod checkpoint_listing;
 mod lifecycle;
 mod owner_requests;
+mod rehearsal;
 mod replica_branch_checkpoints;
 mod replica_catch_up;
 mod replica_readiness;

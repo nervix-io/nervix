@@ -1,0 +1,316 @@
+//! What holds up the wait for everything a node holds, and what does not, one owner at a time.
+
+use nervix_models::{CoordinationIdentity, EmitterName, IngestorName};
+use nonzero_ext::nonzero;
+
+use super::*;
+use crate::runtime::force_flush::DomainForceFlushParticipant;
+
+const FLUSHES_OPEN: &str = "the domain's flush coordinator stays open while the test runs";
+
+/// Graph nodes of one running domain on one node. `asked` names those the wait is about.
+pub(super) struct RunningNode {
+    pub(super) runtime: Runtime,
+    domain: DomainName,
+    asked: BTreeSet<NodeRef>,
+}
+
+impl RunningNode {
+    pub(super) fn new() -> Self {
+        Self {
+            runtime: Runtime::default(),
+            domain: domain("grows"),
+            asked: BTreeSet::new(),
+        }
+    }
+
+    pub(super) fn ask(&mut self, node: &NodeRef) {
+        self.asked.insert(node.clone());
+    }
+
+    pub(super) fn unit(&self, node: &NodeRef) -> DomainNodeUnitRef {
+        DomainNodeUnitRef::new(node.clone().in_domain(&self.domain), Unit::SINGLE)
+    }
+
+    /// The trackers a running ingestor's task resolves as it starts.
+    pub(super) fn ingestor(&self, name: &str) -> (NodeRef, IngestorAckRootTrackers) {
+        let ingestor = named::<IngestorName>(name);
+        let roots = self
+            .runtime
+            .ingestor_ack_root_trackers(&self.domain, &ingestor, Unit::SINGLE);
+        let node = NodeRef::new(ModelKind::Ingestor, ModelName::from(&ingestor));
+        (node, roots)
+    }
+
+    fn tracker(&self, ingestor: &NodeRef) -> Arc<AckRootTracker> {
+        self.runtime
+            .inner
+            .in_flight_by_ingestor
+            .get(&self.unit(ingestor))
+            .assured("the test resolved this ingestor's trackers")
+            .value()
+            .clone()
+    }
+
+    pub(super) fn relay(&self, name: &str) -> (NodeRef, RelayBoundaryFanout) {
+        let node = NodeRef::new(ModelKind::Relay, named::<ModelName>(name));
+        let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero!(4_usize));
+        self.runtime
+            .inner
+            .relay_boundary_fanouts
+            .insert(node.clone().in_domain(&self.domain), fanout.clone());
+        (node, fanout)
+    }
+
+    pub(super) fn junction(&self, name: &str) -> (NodeRef, DomainForceFlushParticipant) {
+        let node = NodeRef::new(ModelKind::Junction, named::<ModelName>(name));
+        let counters = self
+            .runtime
+            .node_quiesce_counters(&self.domain, node.clone());
+        let flushes = self.runtime.force_flush_participant(&self.domain, counters);
+        (node, flushes)
+    }
+
+    /// An emitter that holds `held` messages and waits to try a failed publish again.
+    pub(super) fn failing_emitter(
+        &self,
+        name: &str,
+        held: usize,
+    ) -> (NodeRef, Arc<EmitterHeldMessages>) {
+        let node = NodeRef::new(ModelKind::Emitter, named::<ModelName>(name));
+        let messages = Arc::new(EmitterHeldMessages::counting(held, held));
+        self.runtime
+            .inner
+            .emitter_buffers
+            .insert(self.unit(&node), messages.clone());
+        self.runtime.record_emitter_transient_error_with_backoff(
+            &self.domain,
+            &named::<EmitterName>(name),
+            "the destination is down",
+            Duration::from_secs(60),
+        );
+        (node, messages)
+    }
+
+    /// Holds the unit of `node` as a planned move does once it drained, until the answer is called.
+    pub(super) fn hold_for_a_planned_move(&self, node: &NodeRef) -> impl FnOnce() + Send + use<> {
+        let freeze = self
+            .runtime
+            .inner
+            .frozen_ownership_handoff_entities
+            .entry(self.unit(node))
+            .or_default()
+            .clone();
+        let planned_move = CoordinationIdentity::new(named("coordinator"), 1, 1);
+        freeze.insert(planned_move.clone());
+        move || freeze.remove(&planned_move)
+    }
+
+    pub(super) async fn finish(&self) {
+        self.finish_with(RehearsedParkedRecords::Awaited).await;
+    }
+
+    async fn finish_with(&self, parked: RehearsedParkedRecords) {
+        self.runtime
+            .finish_what_is_held(&self.domain, &self.asked, parked)
+            .await;
+    }
+}
+
+#[nervix_primitives::test]
+async fn a_node_that_holds_nothing_answers_at_once() {
+    let mut node = RunningNode::new();
+    let (reader, _roots) = node.ingestor("reader");
+    let (events, _fanout) = node.relay("events");
+    node.ask(&reader);
+    node.ask(&events);
+
+    node.finish().await;
+}
+
+#[nervix_primitives::test]
+async fn a_record_read_since_does_not_hold_the_wait_up() {
+    let mut node = RunningNode::new();
+    let (reader, roots) = node.ingestor("reader");
+    node.ask(&reader);
+    let (older, _older_completion) = roots.tracked_root();
+    let mut wait = std::pin::pin!(node.finish());
+    assert!(futures_util::poll!(wait.as_mut()).is_pending());
+
+    let (_newer, _newer_completion) = roots.tracked_root();
+    assert!(
+        futures_util::poll!(wait.as_mut()).is_pending(),
+        "the record read before the question is unfinished"
+    );
+    older.ack_success();
+    wait.await;
+
+    assert_eq!(roots.ingestor_outstanding(), 1);
+}
+
+#[nervix_primitives::test]
+async fn a_batch_a_relay_took_in_since_does_not_hold_the_wait_up() {
+    let mut node = RunningNode::new();
+    let (events, fanout) = node.relay("events");
+    node.ask(&events);
+    fanout.consumers().begin_owner_admission().accept();
+    let mut wait = std::pin::pin!(node.finish());
+    assert!(futures_util::poll!(wait.as_mut()).is_pending());
+
+    fanout.consumers().begin_owner_admission().accept();
+    assert!(
+        futures_util::poll!(wait.as_mut()).is_pending(),
+        "the relay handed on nothing yet"
+    );
+    drop(fanout.consumers().begin_owner_batch_completion());
+    wait.await;
+
+    assert_eq!(fanout.transit().held(), 1);
+}
+
+#[nervix_primitives::test]
+async fn a_unit_that_is_still_flushing_holds_the_wait_up() {
+    let mut node = RunningNode::new();
+    let (collecting, mut flushes) = node.junction("collecting");
+    node.ask(&collecting);
+    let mut wait = std::pin::pin!(node.finish());
+    assert!(futures_util::poll!(wait.as_mut()).is_pending());
+
+    let flush = flushes
+        .pending_completion()
+        .assured(FLUSHES_OPEN)
+        .assured("the wait asks the junction for a flush");
+    assert!(futures_util::poll!(wait.as_mut()).is_pending());
+    assert!(flush.complete());
+    wait.await;
+}
+
+/// The flush the wait asked for finds the destination down, so it ends without publishing.
+#[nervix_primitives::test]
+async fn an_emitter_holds_the_wait_up_until_its_destination_takes_what_it_holds() {
+    let mut node = RunningNode::new();
+    let (out, _messages) = node.failing_emitter("out", 2);
+    node.ask(&out);
+    let mut wait = std::pin::pin!(node.finish());
+    assert!(futures_util::poll!(wait.as_mut()).is_pending());
+
+    node.runtime.emitter_status(&node.unit(&out)).clear();
+    wait.await;
+}
+
+#[nervix_primitives::test]
+async fn an_emitter_that_lets_go_of_what_it_holds_ends_the_wait() {
+    let mut node = RunningNode::new();
+    let (out, messages) = node.failing_emitter("out", 2);
+    node.ask(&out);
+    let mut wait = std::pin::pin!(node.finish());
+    assert!(futures_util::poll!(wait.as_mut()).is_pending());
+
+    messages.drain_count().subtract(1);
+    assert!(futures_util::poll!(wait.as_mut()).is_pending());
+    messages.drain_count().subtract(1);
+    wait.await;
+}
+
+/// The drain of a real publication does not wait for such an emitter either.
+#[nervix_primitives::test]
+async fn an_emitter_whose_destination_is_down_holds_nothing_up_while_it_holds_no_message() {
+    let mut node = RunningNode::new();
+    let (out, _messages) = node.failing_emitter("out", 0);
+    node.ask(&out);
+
+    node.finish().await;
+}
+
+/// What the move paused goes on once the move let go, and is finished like the rest.
+#[nervix_primitives::test]
+async fn a_unit_that_a_planned_move_holds_is_waited_for_until_the_move_lets_go() {
+    let mut node = RunningNode::new();
+    let (reader, roots) = node.ingestor("reader");
+    node.ask(&reader);
+    let let_go = node.hold_for_a_planned_move(&reader);
+    let mut wait = std::pin::pin!(node.finish());
+    assert!(
+        futures_util::poll!(wait.as_mut()).is_pending(),
+        "the unit holds nothing, but no other move could take it over"
+    );
+
+    let (paused, _completion) = roots.tracked_root();
+    let_go();
+    assert!(
+        futures_util::poll!(wait.as_mut()).is_pending(),
+        "the record the move paused is unfinished"
+    );
+    paused.ack_success();
+    wait.await;
+}
+
+#[nervix_primitives::test]
+async fn a_graph_node_the_question_does_not_name_holds_nothing_up() {
+    let mut node = RunningNode::new();
+    let (asked, _asked_roots) = node.ingestor("asked");
+    node.ask(&asked);
+    let (_beside, roots) = node.ingestor("beside");
+    let (_record, _completion) = roots.tracked_root();
+    let (_stuck, fanout) = node.relay("stuck");
+    fanout.consumers().begin_owner_admission().accept();
+    let (_collecting, mut flushes) = node.junction("collecting");
+    let (_down, _messages) = node.failing_emitter("down", 1);
+    let (moving, _moving_roots) = node.ingestor("moving");
+    let _let_go = node.hold_for_a_planned_move(&moving);
+
+    node.finish().await;
+
+    let owed = flushes.pending_completion().assured(FLUSHES_OPEN);
+    assert!(
+        owed.is_none(),
+        "a graph node the question does not name keeps its cadence"
+    );
+}
+
+/// A message on `REQUIRED WAIT` can wait for its state for hours. Whether the rehearsed drain waits
+/// for it too depends on what the publication changes.
+#[nervix_primitives::test]
+async fn a_parked_record_holds_the_wait_up_only_when_the_rehearsed_drain_waits_for_it() {
+    let mut node = RunningNode::new();
+    let (reader, roots) = node.ingestor("reader");
+    node.ask(&reader);
+    let (record, _completion) = roots.tracked_root();
+    let parked = AckParkGuard::new([&record]);
+
+    node.finish_with(RehearsedParkedRecords::LeftParked).await;
+
+    let mut wait = std::pin::pin!(node.finish());
+    assert!(futures_util::poll!(wait.as_mut()).is_pending());
+    drop(parked);
+    assert!(futures_util::poll!(wait.as_mut()).is_pending());
+    record.ack_success();
+    wait.await;
+}
+
+/// Dropping the wait takes back every registration, so what the node does next costs it nothing
+/// more.
+#[nervix_primitives::test]
+async fn a_withdrawn_wait_leaves_no_registration() {
+    let mut node = RunningNode::new();
+    let (reader, roots) = node.ingestor("reader");
+    let (events, fanout) = node.relay("events");
+    let (out, messages) = node.failing_emitter("out", 1);
+    for asked in [&reader, &events, &out] {
+        node.ask(asked);
+    }
+    let tracker = node.tracker(&reader);
+    let (_record, _completion) = roots.tracked_root();
+    fanout.consumers().begin_owner_admission().accept();
+    {
+        let mut wait = std::pin::pin!(node.finish());
+        assert!(futures_util::poll!(wait.as_mut()).is_pending());
+        assert!(tracker.drain_count(false).is_observed());
+        assert!(fanout.transit().drain_count().is_observed());
+        assert!(messages.drain_count().is_observed());
+    }
+
+    assert!(!tracker.drain_count(false).is_observed());
+    assert!(!fanout.transit().drain_count().is_observed());
+    assert!(!messages.drain_count().is_observed());
+}

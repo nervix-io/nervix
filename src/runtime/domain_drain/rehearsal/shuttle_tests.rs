@@ -1,0 +1,174 @@
+//! The wait for everything a node holds, explored beside the owners that release it and the ones
+//! that take more in.
+
+use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_model_harness::shuttle::{check_pct, check_random};
+use nervix_primitives::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    task::{JoinHandle, spawn},
+};
+
+use super::tests::RunningNode;
+
+const JOINED: &str = "a modeled task's panic fails the Shuttle execution before its joiner resumes";
+const FLUSHES_OPEN: &str = "the domain's flush coordinator stays open while the check runs";
+
+fn explore(check: impl Fn() + Send + Sync + Clone + 'static) {
+    check_random(check.clone(), 1_000);
+    check_pct(check, 1_000, 3);
+}
+
+/// What the node held as the check began and has not let go of yet.
+#[derive(Clone)]
+struct Held(Arc<AtomicUsize>);
+
+impl Held {
+    fn of(items: usize) -> Self {
+        Self(Arc::new(AtomicUsize::new(items)))
+    }
+
+    /// Lets one item go in a task of its own. The item counts as gone just before `release` runs, so
+    /// a wait that ends after the last release finds none left.
+    fn release<F>(&self, release: F) -> JoinHandle<()>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let held = self.0.clone();
+        spawn(async move {
+            held.fetch_sub(1, Ordering::AcqRel);
+            release();
+        })
+    }
+
+    fn assert_none_is_left(&self) {
+        assert_eq!(
+            self.0.load(Ordering::Acquire),
+            0,
+            "the wait ended while the node held something from before it"
+        );
+    }
+}
+
+/// A record, a relay's batch and an emitter's message leave at any moment around the wait's
+/// registrations and readings. The wait ends once all three left, and never before, although the
+/// reader and the relay keep what they took in since.
+#[test]
+fn shuttle_the_wait_ends_with_the_last_of_what_the_node_held_while_it_keeps_newer_work() {
+    explore(|| {
+        shuttle::future::block_on(async {
+            let mut node = RunningNode::new();
+            let (reader, roots) = node.ingestor("reader");
+            let (events, fanout) = node.relay("events");
+            let (out, messages) = node.failing_emitter("out", 1);
+            for asked in [&reader, &events, &out] {
+                node.ask(asked);
+            }
+            let (older, _older_completion) = roots.tracked_root();
+            fanout.consumers().begin_owner_admission().accept();
+            let held = Held::of(3);
+            let releases = [
+                held.release(move || older.ack_success()),
+                held.release({
+                    let fanout = fanout.clone();
+                    move || drop(fanout.consumers().begin_owner_batch_completion())
+                }),
+                held.release(move || messages.drain_count().subtract(1)),
+            ];
+
+            let mut wait = std::pin::pin!(node.finish());
+            // The first poll registers with every owner, so what arrives from here on is newer.
+            let began = futures_util::poll!(wait.as_mut());
+            let arriving = spawn(async move {
+                fanout.consumers().begin_owner_admission().accept();
+                roots.tracked_root()
+            });
+            if began.is_pending() {
+                wait.await;
+            }
+            held.assert_none_is_left();
+
+            for release in releases {
+                release.await.assured(JOINED);
+            }
+            let _newer = arriving.await.assured(JOINED);
+        });
+    });
+}
+
+/// Two planned moves let go of the units they hold at any moment around the wait's readings, and a
+/// unit finishes the record its move paused only after that. The wait ends once both moves let go
+/// and the record is finished, and never before.
+#[test]
+fn shuttle_the_wait_outlasts_every_planned_move_and_what_it_paused() {
+    explore(|| {
+        shuttle::future::block_on(async {
+            let mut node = RunningNode::new();
+            let (reader, roots) = node.ingestor("reader");
+            let (events, _fanout) = node.relay("events");
+            node.ask(&reader);
+            node.ask(&events);
+            let (paused, _completion) = roots.tracked_root();
+            let held = Held::of(3);
+            let reader_let_go = node.hold_for_a_planned_move(&reader);
+            let reader_released = held.release(reader_let_go);
+            let resumed = {
+                let held = held.clone();
+                spawn(async move {
+                    reader_released.await.assured(JOINED);
+                    held.release(move || paused.ack_success())
+                        .await
+                        .assured(JOINED);
+                })
+            };
+            let events_let_go = node.hold_for_a_planned_move(&events);
+            let events_released = held.release(events_let_go);
+
+            node.finish().await;
+            held.assert_none_is_left();
+
+            resumed.await.assured(JOINED);
+            events_released.await.assured(JOINED);
+        });
+    });
+}
+
+/// The emitter's destination comes back at any moment around the flush the wait asked for. The wait
+/// reads the retry only after that flush, so it ends once the retry is over, and never before.
+#[test]
+fn shuttle_a_failed_publish_holds_the_wait_up_from_the_flush_to_the_end_of_the_retry() {
+    explore(|| {
+        shuttle::future::block_on(async {
+            let mut node = RunningNode::new();
+            let (collecting, mut flushes) = node.junction("collecting");
+            let (out, _messages) = node.failing_emitter("out", 1);
+            node.ask(&collecting);
+            node.ask(&out);
+            let held = Held::of(2);
+            let status = node.runtime.emitter_status(&node.unit(&out));
+            let recovering = held.release(move || status.clear());
+            let flushing = {
+                let held = held.clone();
+                spawn(async move {
+                    let flush = flushes.changed().await.assured(FLUSHES_OPEN);
+                    let finished = held.release(move || assert!(flush.complete()));
+                    finished.await.assured(JOINED);
+                    // A participant that ends counts as flushed, so it stays until the check ends.
+                    flushes
+                })
+            };
+
+            node.finish().await;
+            held.assert_none_is_left();
+
+            recovering.await.assured(JOINED);
+            let mut flushes = flushing.await.assured(JOINED);
+            assert!(
+                flushes.pending_completion().assured(FLUSHES_OPEN).is_none(),
+                "one wait asks each unit for one flush"
+            );
+        });
+    });
+}

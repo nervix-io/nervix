@@ -5505,13 +5505,20 @@ path = "src/application/entity_gate/drain_exchange.rs"
 workloads = [
   "scenario.client-alter-drain",
   "scenario.shutdown-flush-before-freeze",
+  "scenario.topology-publication-rehearsal",
   "stress.client-alter-drain",
   "stress.shutdown-flush-before-freeze",
+  "stress.topology-publication-rehearsal",
 ]
 
 [[owner]]
 path = "src/runtime_drain_count.rs"
-workloads = ["scenario.client-alter-drain", "stress.client-alter-drain"]
+workloads = [
+  "scenario.client-alter-drain",
+  "scenario.topology-publication-rehearsal",
+  "stress.client-alter-drain",
+  "stress.topology-publication-rehearsal",
+]
 
 [[owner]]
 path = "src/runtime/entity_gate.rs"
@@ -5586,6 +5593,8 @@ workloads = [
   "stress.client-alter-drain",
   "scenario.backup-parked-wait-slow-reads",
   "stress.backup-parked-wait-slow-reads",
+  "scenario.topology-publication-rehearsal",
+  "stress.topology-publication-rehearsal",
 ]
 
 [[owner]]
@@ -5966,6 +5975,13 @@ workloads = [
   "stress.wasm-kafka-restore",
   "scenario.request-intake-outcomes",
   "stress.request-intake-outcomes",
+]
+
+[[owner]]
+path = "src/runtime_ack/older_roots.rs"
+workloads = [
+  "scenario.topology-publication-rehearsal",
+  "stress.topology-publication-rehearsal",
 ]
 
 [[workload]]
@@ -8079,6 +8095,26 @@ id = "stress.inherited-growth-slow-handoff-reads"
 invariant = "A growing topology's regrouping handoff finishes within one entity gate deadline while every checkpoint read is slow, and the new epoch's readers deliver once, without a tracked deadlock."
 invocation = "stress-scenarios"
 scenario = "A growing Kafka topology is published within the entity gate deadline when every handoff checkpoint read is slow"
+selections = ["deloxide-stress"]
+
+[[workload]]
+coverage = "Production rehearsal of a failed topology publication while its ingestors run: each unit's older acknowledgement roots beside the roots it goes on beginning, the forced flush of what the nodes hold, the drain questions between the nodes, and the stored checkpoints a handoff would copy. Broker I/O, the leader's wait for a round and async observation are outside detector evidence."
+examples = 1
+feature = "tests/features/runtime/inherited_partitions_retry.feature"
+id = "scenario.topology-publication-rehearsal"
+invariant = "A failed topology publication is rehearsed on every node beside running ingestors, and the grown epoch is published once the rehearsal fits, without a tracked deadlock."
+invocation = "scenarios"
+scenario = "Kafka readers keep delivering while their state is too slow to hand over"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: Production rehearsal of a failed topology publication while its ingestors run: each unit's older acknowledgement roots beside the roots it goes on beginning, the forced flush of what the nodes hold, the drain questions between the nodes, and the stored checkpoints a handoff would copy. Broker I/O, the leader's wait for a round and async observation are outside detector evidence."
+examples = 1
+feature = "tests/features/runtime/inherited_partitions_retry.feature"
+id = "stress.topology-publication-rehearsal"
+invariant = "A failed topology publication is rehearsed on every node beside running ingestors, and the grown epoch is published once the rehearsal fits, without a tracked deadlock."
+invocation = "stress-scenarios"
+scenario = "Kafka readers keep delivering while their state is too slow to hand over"
 selections = ["deloxide-stress"]
 
 [[workload]]

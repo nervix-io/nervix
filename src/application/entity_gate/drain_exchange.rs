@@ -28,7 +28,8 @@ use nervix_interconnect::{
     DrainStatus, DrainUpdate, DrainWatch, DuplexItems, DuplexReceiver, DuplexResponses,
     DuplexSender, HandlerRegistrationError, InterconnectDuplexRequest as _,
     PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PausedDomainDrainRequest,
-    RecordDeliveryRequest, RequestContext, StreamHandlerError, Transport, TransportError,
+    PublicationRehearsalRequest, RecordDeliveryRequest, RequestContext, StreamHandlerError,
+    Transport, TransportError,
     backup::{BackupCutDrainRequest, BackupDrainStatus},
     domain_stop::{StopDrainRequest, StopDrainStatus, StopReportAnswer, StopReportRequest},
     entity_drop::{DropReportAnswer, DropReportRequest},
@@ -223,6 +224,28 @@ impl AskedDrain for RecordDeliveryRequest {
 
     fn status_of(_: DrainStatus) -> Option<Self::Status> {
         None
+    }
+}
+
+/// The answer carries nothing: the leader reads from its own clock how long the step took.
+impl AskedDrain for PublicationRehearsalRequest {
+    type Status = ();
+
+    const KIND: &'static str = "publication rehearsal";
+
+    fn domain(&self) -> &DomainName {
+        &self.domain
+    }
+
+    fn into_watch(self) -> DrainWatch {
+        DrainWatch::PublicationRehearsal(self)
+    }
+
+    fn status_of(status: DrainStatus) -> Option<Self::Status> {
+        match status {
+            DrainStatus::PublicationRehearsal => Some(()),
+            _ => None,
+        }
     }
 }
 
@@ -932,6 +955,10 @@ impl SessionServiceImpl {
             DrainWatch::RecordDelivery(request) => {
                 match self.answer_record_delivery(request).await? {}
             }
+            DrainWatch::PublicationRehearsal(request) => {
+                self.answer_publication_rehearsal(request).await?;
+                Ok(DrainStatus::PublicationRehearsal)
+            }
             DrainWatch::PartitionTransition(request) => {
                 // Only the leader retires a transition, so only its question is held.
                 self.wait_for_leading_coordinator(
@@ -961,7 +988,7 @@ mod tests {
     use nervix_interconnect::{
         DomainDrainStatusEnvelope, DrainStatus, EntityDrainRequest, EntityDrainStatusEnvelope,
         PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PausedDomainDrainRequest,
-        UnitPartitionHoldings,
+        PublicationRehearsalRequest, UnitPartitionHoldings,
         backup::{BackupCutDrainRequest, BackupDrainStatus},
         domain_stop::{StopDrainRequest, StopDrainStatus, StopReportAnswer, StopReportRequest},
         entity_drop::{DropReportAnswer, DropReportRequest},
@@ -971,8 +998,8 @@ mod tests {
     use super::AskedDrain;
 
     /// Which questions take `status` as theirs, in the order entity gate, paused domain, backup
-    /// cut, drop report, stop drain, stop report and partition transition.
-    fn takers(status: &DrainStatus) -> [bool; 7] {
+    /// cut, drop report, stop drain, stop report, partition transition and publication rehearsal.
+    fn takers(status: &DrainStatus) -> [bool; 8] {
         [
             EntityDrainRequest::status_of(status.clone()).is_some(),
             PausedDomainDrainRequest::status_of(status.clone()).is_some(),
@@ -981,6 +1008,7 @@ mod tests {
             StopDrainRequest::status_of(status.clone()).is_some(),
             StopReportRequest::status_of(status.clone()).is_some(),
             PartitionTransitionDrainRequest::status_of(status.clone()).is_some(),
+            PublicationRehearsalRequest::status_of(status.clone()).is_some(),
         ]
     }
 
@@ -1038,31 +1066,35 @@ mod tests {
 
         assert_eq!(
             takers(&DrainStatus::Entity(entity.clone())),
-            [true, false, false, false, false, false, false]
+            [true, false, false, false, false, false, false, false]
         );
         assert_eq!(
             takers(&DrainStatus::PausedDomain(paused.clone())),
-            [false, true, false, false, false, false, false]
+            [false, true, false, false, false, false, false, false]
         );
         assert_eq!(
             takers(&DrainStatus::BackupCut(cut.clone())),
-            [false, false, true, false, false, false, false]
+            [false, false, true, false, false, false, false, false]
         );
         assert_eq!(
             takers(&DrainStatus::DropReport(dropped.clone())),
-            [false, false, false, true, false, false, false]
+            [false, false, false, true, false, false, false, false]
         );
         assert_eq!(
             takers(&DrainStatus::StopDrain(stopping.clone())),
-            [false, false, false, false, true, false, false]
+            [false, false, false, false, true, false, false, false]
         );
         assert_eq!(
             takers(&DrainStatus::StopReport(stopped.clone())),
-            [false, false, false, false, false, true, false]
+            [false, false, false, false, false, true, false, false]
         );
         assert_eq!(
             takers(&DrainStatus::PartitionTransition(settled.clone())),
-            [false, false, false, false, false, false, true]
+            [false, false, false, false, false, false, true, false]
+        );
+        assert_eq!(
+            takers(&DrainStatus::PublicationRehearsal),
+            [false, false, false, false, false, false, false, true]
         );
 
         assert_eq!(

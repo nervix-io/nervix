@@ -18,7 +18,7 @@
 //! Dropping the join result with `let _` collapses the two into silence. These methods keep them
 //! apart.
 
-use nervix_primitives::task::{JoinError, JoinHandle};
+use nervix_primitives::task::{AbortOnDropHandle, JoinError, JoinHandle};
 use tracing::error;
 
 /// Joining a task the node is stopping on purpose.
@@ -39,6 +39,14 @@ impl<T> JoinShutdown for JoinHandle<T> {
 }
 
 impl<T> JoinShutdown for &mut JoinHandle<T> {
+    async fn join_after_shutdown(self, task: &str) {
+        if let Err(error) = self.await {
+            report_join_failure(&error, task);
+        }
+    }
+}
+
+impl<T> JoinShutdown for &mut AbortOnDropHandle<T> {
     async fn join_after_shutdown(self, task: &str) {
         if let Err(error) = self.await {
             report_join_failure(&error, task);

@@ -29,8 +29,9 @@ use crate::{
     EntityDrainStatusEnvelope, EntityDrainStep, EntityGatePurpose, EntityGateReleaseRequest,
     EntityGateRequest, OwnershipHandoffFailure, OwnershipHandoffResponse,
     PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PausedDomainDrainRequest,
-    PrepareOwnershipHandoffStateRequest, RecordDeliveryRequest, RemoteOperationSubject,
-    TransportError, UnitPartitionHoldings,
+    PrepareOwnershipHandoffStateRequest, PublicationRehearsalRequest, PublicationRehearsalStep,
+    RecordDeliveryRequest, RehearsedParkedRecords, RemoteOperationSubject, TransportError,
+    UnitPartitionHoldings,
     backup::{BackupCutDrainRequest, BackupCutDrainStep, BackupDrainStatus},
     domain_stop::{
         StopDrainRequest, StopDrainStatus, StopDrainStep, StopReportAnswer, StopReportRequest,
@@ -1247,7 +1248,43 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
             let delivery = DrainWatch::RecordDelivery(RecordDeliveryRequest {
                 coordination: coordination.clone(),
                 domain: domain.clone(),
-                graph_nodes,
+                graph_nodes: graph_nodes.clone(),
+            });
+            let parked = if messages.arbitrary.entropy().flag() {
+                RehearsedParkedRecords::LeftParked
+            } else {
+                RehearsedParkedRecords::Awaited
+            };
+            let rehearsed_records = DrainWatch::PublicationRehearsal(PublicationRehearsalRequest {
+                coordination: coordination.clone(),
+                domain: domain.clone(),
+                revision: messages.number(),
+                step: PublicationRehearsalStep::FinishRecords {
+                    graph_nodes,
+                    parked,
+                },
+            });
+            let readers =
+                match std::num::NonZeroU32::new(u32::from(messages.arbitrary.entropy().byte())) {
+                    Some(readers) => readers,
+                    None => std::num::NonZeroU32::MAX,
+                };
+            let rehearsed_copy = DrainWatch::PublicationRehearsal(PublicationRehearsalRequest {
+                coordination: coordination.clone(),
+                domain: domain.clone(),
+                revision: messages.number(),
+                step: PublicationRehearsalStep::CopyState {
+                    unit: nervix_models::NodeUnitRef::new(
+                        NodeRef::new(
+                            messages.arbitrary.model_kind(),
+                            messages.arbitrary.rule_name::<ModelName>(),
+                        ),
+                        nervix_models::Unit::partition(u32::from(
+                            messages.arbitrary.entropy().byte(),
+                        )),
+                    ),
+                    readers,
+                },
             });
             let cancel = DrainQuestion::Cancel(coordination.clone());
             let publishing = EmitterPublishingDrainStatusEnvelope {
@@ -1334,6 +1371,7 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                 DrainStatus::StopReport(StopReportAnswer::Unknown),
                 DrainStatus::PartitionTransition(transition_status),
                 DrainStatus::PartitionTransition(PartitionTransitionDrainStatus::default()),
+                DrainStatus::PublicationRehearsal,
             ];
             let failed = messages.failure();
             let release = EntityGateReleaseRequest {
@@ -1371,6 +1409,8 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                     stop_report,
                     transition,
                     delivery,
+                    rehearsed_records,
+                    rehearsed_copy,
                 ] {
                     round_trip_drain_frame(&codec, DrainQuestion::Watch(watch)).await;
                 }
