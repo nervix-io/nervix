@@ -31,10 +31,10 @@ use hyper_util::rt::TokioIo;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
     IngestMessageHeaders, IngestMetadataRow, IngestRowHeaders, RetainedIngestHeaders,
+    WebsocketDataFrame, WebsocketSignalingDelivery, WebsocketSignalingHost,
 };
 use nervix_connector_websockets::{
-    SignalingDataEmitter, WebsocketDataFrame, WebsocketSessionSocket, WebsocketSignalingError,
-    WebsocketSignalingSession,
+    WebsocketSessionSocket, WebsocketSignalingError, WebsocketSignalingSession,
 };
 use nervix_models::EndpointType;
 use nervix_primitives::{
@@ -285,7 +285,7 @@ impl EndpointWebsocketConnection {
         let mut websocket = WebSocketStream::from_raw_socket(io, Role::Server, Some(config)).await;
         let mut websocket = WebsocketSessionSocket::new(&mut websocket);
 
-        let connector = EndpointSignalingDataEmitter {
+        let intake = EndpointWebsocketIntake {
             runtime: &runtime,
             connection: &self,
             shutdown: &shutdown,
@@ -297,9 +297,10 @@ impl EndpointWebsocketConnection {
         };
         if let Some(protocol) = self.route.signaling_protocol() {
             let session = WebsocketSignalingSession::new(protocol.clone());
+            let signaling_host = WebsocketSignalingHost::new(&intake);
             let session_result = nervix_primitives::select! {
                 _ = shutdown.cancelled() => return,
-                result = session.run_on_socket(&mut websocket, &connector) => result,
+                result = session.run_on_socket(&mut websocket, &signaling_host) => result,
             };
             if let Err(error) = session_result {
                 if let WebsocketSignalingError::Ended = error.current_context() {
@@ -345,7 +346,7 @@ impl EndpointWebsocketConnection {
                     break;
                 }
             };
-            match connector
+            match intake
                 .respond(frame, &mut websocket, EndpointFramePhase::Established)
                 .await
             {
@@ -365,8 +366,8 @@ impl EndpointWebsocketConnection {
     }
 }
 
-/// Ingests data frames that arrive on a server-side endpoint while its handshake is running.
-struct EndpointSignalingDataEmitter<'a> {
+/// Delivers and answers data frames on a server-side endpoint throughout the connection.
+struct EndpointWebsocketIntake<'a> {
     runtime: &'a Runtime,
     connection: &'a EndpointWebsocketConnection,
     shutdown: &'a CancellationToken,
@@ -376,14 +377,11 @@ struct EndpointSignalingDataEmitter<'a> {
     held_frames: nervix_execution::HeldLine,
 }
 
-impl SignalingDataEmitter for EndpointSignalingDataEmitter<'_> {
-    async fn accept(&self, frame: WebsocketDataFrame) {
-        self.connection
-            .dispatch(self.runtime, &frame, Instant::now(), self.shutdown, None)
-            .await;
-    }
-
-    async fn deliver_data<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send>(
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send>
+    WebsocketSignalingDelivery<WebsocketSessionSocket<'_, S>, WebsocketSignalingError>
+    for EndpointWebsocketIntake<'_>
+{
+    async fn deliver_data(
         &self,
         frame: WebsocketDataFrame,
         websocket: &mut WebsocketSessionSocket<'_, S>,
@@ -409,7 +407,7 @@ enum EndpointFramePhase {
     Established,
 }
 
-impl EndpointSignalingDataEmitter<'_> {
+impl EndpointWebsocketIntake<'_> {
     async fn respond<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         &self,
         frame: WebsocketDataFrame,
@@ -963,11 +961,10 @@ mod tests {
         let held_frames = memory.line(ingest);
         let frame = WebsocketDataFrame::Text("café".into());
         let (send_answer, answer) = oneshot::channel();
-        let respond =
-            EndpointSignalingDataEmitter::await_frame_answer(&frame, &held_frames, async {
-                answer.await.assured("the test sends the frame's answer");
-                Ok(true)
-            });
+        let respond = EndpointWebsocketIntake::await_frame_answer(&frame, &held_frames, async {
+            answer.await.assured("the test sends the frame's answer");
+            Ok(true)
+        });
         let mut respond = std::pin::pin!(respond);
 
         assert!(futures_util::poll!(respond.as_mut()).is_pending());

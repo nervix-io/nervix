@@ -133,8 +133,8 @@ prepare-bolero-shard-targets shard: bolero-deps
 fuzz-plan count="3":
     python3 -m scripts.bolero plan {{ quote(count) }}
 
-# The registry and window properties share this declared server library and feature set.
-prepare-archive-counts-fuzz: (prepare-bolero "registry-archived-models")
+# The window count properties share this declared server library and feature set.
+prepare-archive-counts-fuzz: (prepare-bolero "runtime-window-archived-counts")
 
 # Run all registered properties with bounded randomized cases and source-adjacent corpus replay.
 # Native snapshot properties load the CPU runtime in their test process.
@@ -760,12 +760,12 @@ test-kafka-sign-in-high-fd: build-deps build-plexus-format build-test-cli build-
     python3 scripts/test_kafka_sign_in_high_fd.py
 
 # Exercise the WASM engine settings and guest limits through their server owners: the command
-# line, DESCRIBE CLUSTER, DESCRIBE WASM PROCESSOR, the registry's archived Models and the runtime.
+# line, DESCRIBE CLUSTER, DESCRIBE WASM PROCESSOR and the runtime.
 test-wasm-engine-owners *args: build-deps
     #!/usr/bin/env bash
     set -euo pipefail
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
-    cargo test --package nervix-server --features testing --lib -- application::cli:: application::cluster_description application::describe_output registry::storage runtime::runtime_settings runtime::wasm {{ args }}
+    cargo test --package nervix-server --features testing --lib -- application::cli:: application::cluster_description application::describe_output runtime::runtime_settings runtime::wasm {{ args }}
 
 # Exercise TLS seeds and their command-line round trip through the production settings owner.
 test-outward-tls-seeds *args: build-deps
@@ -3954,8 +3954,6 @@ coverage-archive-counts output="target/archive-counts.lcov": tests-deps
     cargo llvm-cov --no-report --package nervix-interconnect --lib
     cargo llvm-cov --no-report --package nervix-plexus --lib -- bolero_
     cargo llvm-cov --no-report --features testing --package nervix-server --lib -- \
-        registry::storage::tests
-    cargo llvm-cov --no-report --features testing --package nervix-server --lib -- \
         runtime::window_state::tests
     cargo llvm-cov --no-report --package nervix-scenarios --test scenarios -- \
         --input tests/features/runtime/session_subscription_options.feature \
@@ -3970,13 +3968,11 @@ coverage-archive-counts-tests-append output="target/archive-counts-tests.lcov":
     cargo llvm-cov --no-report --package nervix-consensus --lib
     cargo llvm-cov report --no-default-ignore-filename-regex --lcov --output-path {{ quote(output) }}
 
-# Retain the current package profiles while collecting both server archive owners.
+# Retain the current package profiles while collecting the server's window archive owner.
 coverage-archive-counts-server-append output="target/archive-counts.lcov": download-onnxruntime
     #!/usr/bin/env bash
     set -euo pipefail
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
-    cargo llvm-cov --no-clean --features testing --package nervix-server --lib -- \
-        registry::storage::tests
     cargo llvm-cov --no-clean --features testing --package nervix-server --lib -- \
         runtime::window_state::tests
     cargo llvm-cov report --no-default-ignore-filename-regex --lcov --output-path {{ quote(output) }} \
