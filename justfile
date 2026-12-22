@@ -6100,6 +6100,11 @@ test-chaos-window-terminal:
 test-chaos-returning-branch:
     exec bash scripts/chaos/tests/returning-branch-self-test.sh
 
+# Run the drained-expiry option checks, its payload generator and its branch-lifetime verdict without
+# the other external harness checks.
+test-chaos-drained-expiry:
+    exec bash scripts/chaos/tests/drained-expiry-self-test.sh
+
 # Run the relocated-chain option checks, its burst generator, its expected results, the readings it
 # names as lost and its strict verdict without the other external harness checks.
 test-chaos-relocated-chain:

@@ -88,7 +88,7 @@ Bolero obligation, and none of those discharges a suite.
 | `verify-*.sh` | The external verifiers: ledgers, the strict delivery verdict, load pacing, Docker events, and crash, pause, partition, degraded-link, recovery, restart, drain, state, repartition, state inspection, clock, mixed, endpoint, lifetimes, graceful-stop, correlator-comparison, outward TLS, node-settings and diagnostic evidence |
 | `cluster-status-units.jq`, `ingestor-units.jq` | The units `SHOW CLUSTER STATUS` reports, with their owners, replicas and ownership transitions, and the units `DESCRIBE INGESTOR` reports, with their nodes, readiness and transient errors, as the [repartition](#repartition) scenario and its verifier read them |
 | `state-inspection.sh`, `state-inspection-observation.jq` | The stateful scenario's [state inspection](#state-inspection-during-failover): the statement families it reads, its batches, its four read phases and the observation each typed answer becomes |
-| `burst-load.sh`, `negative-outcomes.sh`, `message-errors.sh`, `events-observer.sh`, `observe-events.sh`, `expected-failure.sh`, `expected-pairs.sh` | The shared harness of [correctness reproductions](#correctness-reproductions): the burst load and its accepted-input ledger, the negative-outcome and message-error counters, the error-event observers that run inside containers of the image, the expected failure of a red run, and the expected pairs of a correlation |
+| `burst-load.sh`, `negative-outcomes.sh`, `message-errors.sh`, `events-observer.sh`, `observe-events.sh`, `expected-failure.sh`, `expected-pairs.sh`, `verify-branch-lifetimes.jq` | The shared harness of [correctness reproductions](#correctness-reproductions): the burst load and its accepted-input ledger, the negative-outcome and message-error counters, the error-event observers that run inside containers of the image, the expected failure of a red run, the expected pairs of a correlation, and the [verdict on when branches expired](#branch-lifetimes) |
 | `outward-tls.sh`, `tls-probe.py`, `tls-probe-openssl.cnf` | The three-node leader crash's outward TLS observations, the restricted TLS probe that runs inside the pinned Python image, and the probe's OpenSSL configuration |
 | `continuous-load.sh`, `observe-nodes.sh`, `observe-clock.sh` | The paced producer, the listener observer and the domain-clock observer, each running inside a container |
 | `connector-metrics.sh`, `connector_metrics.py` | The held input boundary and maintained-parser evidence checks for fresh connector counters and progress after an owner crash |
@@ -236,6 +236,7 @@ reference to one repository digest before shards start. A run builds and install
 | `fixtures/correlator-comparison.plexus`, `fixtures/generate-correlator-comparison.jq` | The [correlator-comparison](#correlator-comparison) domain's graph and its burst records: orders on two interleaved branches from a source that acknowledges and one without acknowledgements, and one payment for each order with a payment of zero units ahead of every fifth order's |
 | `fixtures/window-terminal.plexus`, `fixtures/generate-window-terminal.jq` | The [window-terminal](#window-terminal) domain's graph and its burst readings: two interleaved branches per source, an acknowledged and an unacknowledged one, five bursts that leave one uncounted reading in every window between two of them, and a zero-sum first window on each acknowledged branch |
 | `fixtures/returning-branch.plexus`, `fixtures/generate-returning-branch.jq` | The [returning-branch](#returning-branch) domain's graph and its records: a window under a parametrizer that holds two branches, and the readings and the touch of three keys, each record naming its step, its key's lifetime and its sequence |
+| `fixtures/drained-expiry.plexus`, `fixtures/generate-drained-expiry.jq` | The [drained-expiry](#drained-expiry) domain's graph and its payloads: one JSON array per source with the records of seven lanes, each lane on two interleaved branches of its own, and the state the parked records wait for |
 | `fixtures/relocated-chain.plexus`, `fixtures/generate-relocated-chain.jq` | The [relocated-chain](#relocated-chain) domain's graph and its burst readings: a collecting junction that feeds a window from an acknowledged and an unacknowledged source, a second window with an unacknowledged source of its own, and six interleaved branches per source |
 | `fixtures/observed-handoff.plexus`, `fixtures/generate-observed-handoff.jq` | The [observed-handoff](#observed-handoff) domain's graph and its burst records: a Kafka reader with one instance for each of its topic's 32 partitions, and one record for every partition in each burst |
 | `fixtures/wasm/processors/branch-counter.wat` | The stateful scenario's prebuilt WASM guest, in WebAssembly text |
@@ -303,7 +304,7 @@ A run needs a Linux Docker host with the following.
   `parameter-live` mounts it into Pumba's container, after checking Pumba's version and its access
   with a dry run.
 - **Network fault support.** The partition, degraded-link, former-owner, backup-fault,
-  restore-fault, graceful-stop and observed-handoff scenarios, the `owner-partition` and
+  restore-fault, graceful-stop, drained-expiry and observed-handoff scenarios, the `owner-partition` and
   `voter-partition` faults and mixed instability need a kernel that offers the `prio`, `sfq` and
   `netem` queueing disciplines and `iptables` inside container network namespaces. Each run proves
   this on the worker before it starts; see [Network Preflight](#network-preflight).
@@ -393,6 +394,7 @@ inspection where a verdict depends on them:
 | Node unavailability timeout | 10 seconds | 15 seconds for `pause-resume`, `--fault owner-pause` and `--fault voter-pause` |
 | Raft snapshot entry threshold, covered log entries retained | 10,000; 1,000 | 64; 16 for `stale-follower` |
 | State snapshot interval, replica count | 30 seconds; 0 | 1 second, and on three nodes one replica, for `stateful` and `lifetimes`; one replica for `restore-fault` and `restore-volume` |
+| Branch expiry scan | 30 seconds | 1 second for `drained-expiry` |
 | Command retry validity | 15 minutes | 3 minutes for `restore-fault --fault reclamation-owner-crash` |
 | Interconnect relay receive bound | The executor's encoded relay limit | 8,192 bytes, node by node, for `capability-roll` |
 
@@ -467,7 +469,7 @@ take.
 | `--max-backlog N`, `--min-throughput-pct N` | `degraded-links` | 1 to 1,000, default 200; 1 to 100, default 50 |
 | `--max-recovery-backlog N`, `--max-memory-bytes N`, `--max-pending N` | `degraded-links`, `mixed-instability` | 0 to `--max-backlog`, default 20; at least 1 MiB, default 1 GiB; at least 1, default 128 |
 | `--seed N`, `--duration D`, `--policy POLICY`, `--coverage LIST`, `--plan FILE` | `mixed-instability` | See [Mixed Instability](#mixed-instability) |
-| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `inferencer-errors`, `window-result`, `window-terminal`, `returning-branch`, `relocated-chain`, `observed-handoff` and `paused-endpoint` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
+| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `inferencer-errors`, `window-result`, `window-terminal`, `returning-branch`, `drained-expiry`, `relocated-chain`, `observed-handoff` and `paused-endpoint` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
 
 The focused checks run parts of the runner on their own:
 
@@ -502,6 +504,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-correlator-comparison` | The option rules of [correlator-comparison](#correlator-comparison), its fixture generator and the split of its orders between their two sources, the [expected pairs](#expected-pairs) of its sides, earliest first among twin orders, the strict verdict of pairs with the correlator's reports as expected error events, and its verdict over the reported comparison failures: every failure reported once, none, more than failed, and evidence that cannot be judged |
 | `just test-chaos-window-terminal` | The option rules of [window-terminal](#window-terminal), its burst generator, the results it expects from accepted readings, three at a time per branch with an incomplete window left out, and its verdict on an exact ledger, a result produced twice, a result whose total differs from its readings and negative outcomes before the restart |
 | `just test-chaos-returning-branch` | The option rules of [returning-branch](#returning-branch), its record generator, the results it expects from accepted records, three readings at a time per lifetime of each branch with the touch and the windows of an ended lifetime left out, and its verdict on an exact ledger, a lost returning reading, a result produced twice and a result whose total differs from its readings |
+| `just test-chaos-drained-expiry` | The option rules of [drained-expiry](#drained-expiry), its payload generator, and the [branch-lifetime verdict](#branch-lifetimes) on branches that expired one TTL after their last record was delivered, branches that expired while they held records, branches that never expired, and an outage that held records for less than one TTL |
 | `just test-chaos-relocated-chain` | The option rules of [relocated-chain](#relocated-chain), its burst generator, the results it expects from accepted readings, three at a time per branch with an incomplete window left out, and its verdict on exact ledgers, readings either window passed over, a last result that is missing, a result produced twice, a window without results, negative outcomes and a refused move |
 | `just test-chaos-observed-handoff` | The option rules of [observed-handoff](#observed-handoff), its record generator, the transaction it makes, the changes that count as exercised, and its verdict on an exact ledger, a stalled reader whose change was reported as failed, a record delivered twice, a committed change reported as failed although its records arrived, and a change refused before its commit |
 | `just verify-chaos-clock ARGS` | The clock verifier over retained observer transcripts |
@@ -616,7 +619,8 @@ duplicates, which acknowledgement replay after a fault permits, and counts them 
 still fails on any missing, unexpected, corrupt or wrong-branch record. A [graceful
 stop](#graceful-stop) touches only its own domain, so its baseline path keeps the baseline's strict
 ledger, and it judges its own sources, whose loads are [bursts](#burst-loads), with the [strict
-verdict](#the-strict-verdict). An [observed handoff](#observed-handoff) does the same.
+verdict](#the-strict-verdict). An [observed handoff](#observed-handoff) and a [drained
+expiry](#drained-expiry) do the same.
 
 When a fault scenario's output stays short of the accepted input past its bound, the runner still
 saves the available output and runs the exact verifier, so the ledger names the missing IDs. The
@@ -744,7 +748,7 @@ imply exactly the planned links. The plan takes one of three forms:
 - **Quorum loss.** Each node gets one netem configuration that covers both of its peers.
 
 A partition plan targets only node-to-node links. The broker, load, observer, CLI and probe
-containers keep their routes. Four scenarios install rules that are not a partition plan:
+containers keep their routes. Five scenarios install rules that are not a partition plan:
 
 - [Backup Faults](#backup-faults) installs two netem rules, each on its own interface: an
   acknowledgement gate on the broker's egress to one node, and a rate limit on the leader's egress
@@ -752,6 +756,8 @@ containers keep their routes. Four scenarios install rules that are not a partit
 - [Graceful Stop](#graceful-stop) installs the same acknowledgement gate on the broker's egress to
   the node that runs its emitters, as its slow destination, for at most about half a minute
   around a `STOP`.
+- [Drained Expiry](#drained-expiry) installs that acknowledgement gate too, as a destination that
+  is gone for about 70 seconds.
 - [Restore Faults](#restore-faults) delays the leader's egress toward both followers with one netem
   rule. Its `leader-partition` fault then installs an ordinary isolation of the leader beside that
   delay, and an INPUT rule on the leader that drops what the CLI's container sends it. That is the
@@ -1012,6 +1018,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `correlator-comparison` | 1 or 3 | None; a correlator holds 60 orders while 72 payments arrive, 12 of which cannot be compared with any order | 1 s, and one burst load per source | 1,000, 1,800 s |
 | `window-terminal` | 3 | `RELOCATE`, `DRAIN NODE`, a graceful restart and a quiesced backup and restore of an attached window, and results that fail downstream | 1 s, and five burst loads per source | 180, 1,800 s |
 | `returning-branch` | 1 or 3 | SIGKILL of every node after a branch returned and its window saved a reading, while each processor's list of branches still names the key's former branch | 1 s, raised to 1 h and lowered again, and five burst steps of one source | 180, 1,200 s |
+| `drained-expiry` | 3 | A destination that is gone for longer than the branches' TTL, while records rest in every kind of buffer, in a collector, in a reorderer and on `REQUIRED WAIT`; no node faults | 1 s, and one burst load of an acknowledged and of an unacknowledged source | 1,000, 1,800 s |
 | `relocated-chain` | 3 | Four rounds of `RELOCATE` while readings cross a slow link on their way to a window: a collecting junction together with the window it feeds, from two nodes, and a window alone | 1 s, and burst loads of one acknowledged and two unacknowledged sources | 180, 1,800 s |
 | `observed-handoff` | 3 | None; 25 ms on every link between two nodes while one transaction moves a Kafka reader's 32 instances and makes the leader observe their topic again, three times | 1 s, and a burst of one record per partition before and after every change | 180, 1,200 s |
 | `paused-endpoint` | 1 or 3 | None; thirty statements, one at a time, that each pause the domain of an HTTP endpoint and rebuild it | 1 s, and HTTP posts at about 200 a second, each sent once | 180, 1,200 s |
@@ -3904,6 +3911,79 @@ last step.
 `just test-chaos-returning-branch` checks the option rules, the record generator, the expected
 results and the verdict without Docker.
 
+### Drained Expiry
+
+```bash
+just chaos run drained-expiry --image nervix:al2023
+just chaos run drained-expiry --image <image of the base revision> \
+    --expect-failure branches-expired-holding-work,missing-records,duplicate-records,negative-acknowledgements
+```
+
+This scenario is the chaos reproduction of [Graceful Lifecycle
+12](https://app.clickup.com/t/86bd1jvtg), which counts a branch's `TTL` from the moment the branch
+has finished everything it holds. Counted from the last input instead, the `TTL` passes while
+records still wait in the branch, and the branch expires and drops them.
+
+**The graph.** `fixtures/drained-expiry.plexus` runs in its own domain, `chaos_drained`, under a
+parametrizer with a `TTL` of 15 seconds. A Kafka ingestor in `MODE ACK SEQUENTIAL` and one in
+`MODE NO ACK` each read one payload, a JSON array that a JAQ codec unfolds, and nothing after it.
+A payload holds eight records for each of seven lanes. Each lane of each source has two branches of
+its own, so the records of one lane never keep a branch of another lane alive. Every node scans for
+expired branches once a second. Six lanes rest for 45 seconds, three times the `TTL`, or longer:
+
+| Lane | Where its records wait |
+| --- | --- |
+| `deliver` | Nowhere: they pass every stage and are delivered before the destination goes away |
+| `ingestor` | In each ingestor's route buffer, `FLUSH EACH 45s`, on `node-1` |
+| `collector` | In the input collector of the junction `chaos_drained_collector`, `COLLECT FOR 45s`, on `node-3` |
+| `junction` | In a route buffer of the junction `chaos_drained_forward`, `FLUSH EACH 45s`, on `node-3` |
+| `reorderer` | In the reorderer `chaos_drained_orderer`, `MAX TIME 45s`, on `node-3` |
+| `emitter` | In the buffer of the emitter `chaos_drained_holder`, `FLUSH EACH 45s`, on `node-2` |
+| `waiting` | On `REQUIRED WAIT` in the junction `chaos_drained_waiter`, on `node-3`, until their state arrives |
+
+The source without acknowledgements shows a dropped record as missing. The acknowledged source
+sends its whole payload again when one of its records is dropped, so its `deliver` lane, which the
+destination has, arrives twice.
+
+**The sequence.**
+
+1. One [error-event observer](#error-events) attaches per node. The graph is installed and placed
+   while its domain is stopped, and the [negative-outcome counters](#negative-acknowledgements) are
+   read.
+2. Each source's payload is produced as a [burst](#burst-loads) and waits in its topic. `START`
+   follows. Within 60 seconds the nodes' public metrics must show the `deliver` lanes delivered and
+   every other lane where the table puts it.
+3. The destination goes away: netem on the broker drops every packet the broker sends to `node-2`,
+   as in [Graceful Stop](#graceful-stop). It returns 70 seconds after the records came to rest.
+   That is time for every lane but the waiting one to leave its place, reach the emitters and wait
+   there for longer than another `TTL`.
+4. The destination returns. Within 90 seconds only the four branches of the waiting lanes may be
+   left.
+5. Only now does the state arrive that the waiting records need. Within 120 seconds both sources
+   must have confirmed everything they read, no branch may be left, and the output must stand still
+   for three observations in a row.
+6. The counters are read again, the observers' transcripts are kept, and the verdict follows.
+
+An image whose branches expire while they hold records misses the bounds of steps 4 and 5. The run
+goes on, and the verdict judges what it observed.
+
+**The verdict.** The [strict verdict](#the-strict-verdict) judges both sources, with the counters
+and the observers as inputs, and the [branch lifetimes](#branch-lifetimes) add when the branches
+expired. The steps that free the branches' work are `START` for the `deliver` lanes, the
+destination's return for five lanes, and the state's arrival for the waiting ones. A failing verdict
+is a product finding, and `results/symptoms.json` names every symptom for an [expected
+failure](#expected-failures). A run that would pass, but whose outage kept the records of the five
+lanes from the destination for less than one `TTL`, did not test what it is for and ends as an
+injection failure.
+
+`drained-expiry/` keeps the placement, the outage's rules, dry run and Pumba log, every reading of
+the metrics in `observations.ndjson`, the reading at rest, the plan of the steps, the settle
+observations, the counters before and after, the observers' transcripts and both verdicts.
+`results/drained-expiry-progress.json` summarizes them.
+
+The scenario covers records that an attached path holds. Branches with a generator, windows and
+session subscriptions are the subject of Cucumber scenarios.
+
 ### Relocated Chain
 
 `just chaos run relocated-chain --nodes 3 --image IMAGE` reproduces the defect [Keep every row when
@@ -4167,6 +4247,25 @@ an empty accepted ledger, a counter that went back or is missing after the run, 
 its source did not accept or that comes without its message-error counters, and a window an
 observer did not follow throughout while no unexpected error event was seen.
 
+### Branch Lifetimes
+
+`verify-branch-lifetimes.jq` judges when branches expired, for a scenario whose branches hold work
+for longer than their `TTL`. A branch's `TTL` counts from the moment it has nothing left in motion.
+The scenario reads every node's public metrics every few seconds and keeps, with the time each
+reading took, how many branches are live, how many the `TTL` ended, how many records are on their
+way to the destination, and how many the emitters have delivered. Its plan names the steps of the
+run in order. Each step frees the work of its own branches, at a moment before which none of their
+records could be answered, and its work is done once the emitters have delivered as many records as
+the step names.
+
+| Symptom | Means |
+| --- | --- |
+| `branches-expired-holding-work` | More branches had expired than had been free of work for one `TTL` |
+| `drained-branches-not-expired` | A step's branches had not all expired one `TTL`, one expiry scan and the scenario's reading slack after its work was done |
+
+The verdict also reports how long an outage kept every record it was to keep from the destination.
+[Drained Expiry](#drained-expiry) is the first scenario to use it.
+
 ### Expected Pairs
 
 A correlator writes pairs, not the records its sources accepted, so a strict verdict of its output
@@ -4273,7 +4372,7 @@ A failed run keeps `results/finding.json` when it is one of these scenarios:
 
 - a crash, pause, partition or degraded-link run
 - a recovery, backup-fault or fresh-cluster restore run
-- a stateful, domain-time, mixed or graceful-stop run
+- a stateful, domain-time, mixed, graceful-stop or drained-expiry run
 - a [node-settings](#node-setting-changes) run
 
 Every diagnostic failure keeps one too. It holds:
@@ -4298,7 +4397,7 @@ Two kinds of violation are handled differently:
   to one file per family of scenarios:
   - partitions: `results/partition-findings.ndjson`
   - the recovery, backup-fault, fresh-cluster restore, stateful, domain-time, mixed, graceful-stop,
-    observed-handoff and node-settings scenarios: `results/recovery-findings.ndjson`
+    drained-expiry, observed-handoff and node-settings scenarios: `results/recovery-findings.ndjson`
   - degraded links: `degraded/findings.ndjson`
 - **Stopping failures.** A failure that makes the later steps meaningless stops the run at once,
   after it records every node's own status. Examples are an ineffective or unremovable fault, no
@@ -4396,7 +4495,7 @@ Each run writes bounded evidence under `ARTIFACTS/RUN_ID/`, by default `target/c
 | `traffic/` | Accepted input, observed output, every Kafka end-offset read, the output-boundary polls, consumer groups, load timestamps and producer results |
 | `results/` | The verdicts: the scenario's result and progress, the ledger, the output boundary, load pacing, container images, a diagnostic run's evidence verdict, `finding.json`, and the symptoms of a scenario whose verdict names them, `symptoms.json`. Also the verifier self-check's output, `verifier-self-test.txt`, and in a run of a suite the record it adopted, `verifier-self-check.json` |
 | `diagnostics/` | The live event recording and its bounds, container inspection, Compose logs (a fresh-cluster restore adds `fresh-compose-ps.json` and `fresh-compose.log` for its second project), the image-package and startup-status records, preflight and healing records, cleanup output. Also `verifier-self-test/`, the evidence of a [verifier self-check](#the-verifier-self-check) that did not pass or left something behind |
-| `backup/`, `backup-cycles/`, `backup-fault/`, `restore-fresh/`, `restore-fault/`, `restore-volume/`, `restarts/`, `crash/`, `pauses/`, `partitions/`, `degraded/`, `stale/`, `former-owner/`, `restart/`, `capability-roll/`, `parameter-return/`, `parameter-live/`, `prerequisite-refusal/`, `credential-renewal/`, `stateful/`, `domain-time/`, `graceful-stop/`, `observed-handoff/`, `mixed/` | Each scenario's own evidence, in catalog order: `restarts/` belongs to rolling restarts and `restart/` to cluster restarts |
+| `backup/`, `backup-cycles/`, `backup-fault/`, `restore-fresh/`, `restore-fault/`, `restore-volume/`, `restarts/`, `crash/`, `pauses/`, `partitions/`, `degraded/`, `stale/`, `former-owner/`, `restart/`, `capability-roll/`, `parameter-return/`, `parameter-live/`, `prerequisite-refusal/`, `credential-renewal/`, `stateful/`, `domain-time/`, `graceful-stop/`, `drained-expiry/`, `observed-handoff/`, `mixed/` | Each scenario's own evidence, in catalog order: `restarts/` belongs to rolling restarts and `restart/` to cluster restarts |
 | `node-launch/` | A node-settings run's launch settings: each node's `settings.env` and every change to them in `changes.ndjson` |
 | `deadlock/` | A diagnostic run's per-node evidence files, their inspections and qualifications, in `node-N/` for the run's nodes and `fresh-N/` for a fresh-cluster restore's |
 | `tls/` | The run's certificates. The private keys are removed when the run ends |
@@ -4617,7 +4716,7 @@ shards:
 
 | Shard | Entries, with budgets in minutes |
 | ---: | --- |
-| 1 | `mixed-seed-42` (seed 42, `preserve-quorum`, 30 minutes) 60; `baseline-1` 3; `baseline-3` 4; `cluster-restart-1` 6; `cluster-restart-3` 7 |
+| 1 | `mixed-seed-42` (seed 42, `preserve-quorum`, 30 minutes) 60; `baseline-1` 3; `baseline-3` 4; `cluster-restart-1` 6; `cluster-restart-3` 7; `drained-expiry` 12 |
 | 2 | `mixed-seed-45` (seed 45, `temporary-quorum-loss`) 60; `relocated-chain` 15; `leader-crash-1` 6; `leader-crash-3` 7; `follower-crash` 5; `observed-handoff` 12 |
 | 3 | `mixed-seed-136` (seed 136, `temporary-quorum-loss`) 60; `ingestor-owner-crash` 6; `ingestor-instances-owner-crash` 7; `emitter-owner-crash` 5; `stale-follower` 4; `former-owner-restart` 10 |
 | 4 | `mixed-rotating-preserve` 60; `rolling-restart-1` 5; `rolling-restart-3` 7; `backup-1` 4; `backup-3` 4; `paused-endpoint-1` 12 |
@@ -4667,6 +4766,13 @@ A few soak entries need explanation:
   worker, runs against an image that still has the defect took under eleven minutes without the
   verifier self-check, which a suite runs once for every entry. About two of them went to moves that
   wait for their 30-second limit there. The first runs on the CI worker measure it again.
+- **`drained-expiry`.** The chaos reproduction of [Graceful Lifecycle
+  12](https://app.clickup.com/t/86bd1jvtg), so a branch that expires while it holds records cannot
+  return unnoticed. It joins the lightest shard, 1, with 12 minutes. On a developer worker, a run
+  against the image of the base revision took under seven and a half minutes without the verifier
+  self-check, which a suite runs once for every entry. Nearly four of them went to waits for
+  branches and sources that never settle there, so the budget holds either image. The first runs on
+  the CI worker against the image of the fix measure it again.
 - **`paused-endpoint-1` and `paused-endpoint-3`.** The chaos reproduction of [Keep every HTTP
   record while a statement pauses its domain](https://app.clickup.com/t/1k5v1m78y5u), on one node
   and on three, so an endpoint that drops or refuses posts during a pause cannot return unnoticed.
@@ -5016,7 +5122,9 @@ Its limits:
   acknowledgement gate on the broker's egress, and a rate limit on the leader's egress to the CLI.
   Each only holds a cut or a download open; no verdict judges the broker or the CLI under them.
   [Graceful Stop](#graceful-stop) closes the same acknowledgement gate toward the emitters' node
-  for at most about half a minute, only to hold a publish on the wire when the stop arrives.
+  for at most about half a minute, only to hold a publish on the wire when the stop arrives, and
+  [Drained Expiry](#drained-expiry) closes it for about 70 seconds, so that records wait at the
+  emitters for longer than their branches' `TTL`.
   [Restore Faults](#restore-faults) cuts the CLI off the isolated leader only so the CLI reaches the
   next leader before the heal.
 - **Graceful stop.** Its verdict covers the records a stop must finish. The kinds a stop still
