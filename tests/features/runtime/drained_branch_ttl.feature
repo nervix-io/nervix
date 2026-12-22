@@ -287,7 +287,7 @@ Feature: A branch's TTL counts from the moment the branch is drained
     And the active domain is "{{domain}}"
     When these Plexus commands are executed on the leader node
       """
-      CREATE SCHEMA parcel (tenant STRING, region STRING, seq I64);
+      CREATE SCHEMA parcel (region STRING, seq I64, tenant STRING);
       CREATE JAQ JSON CODEC parcel_codec TO SCHEMA parcel
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
       CREATE SCHEMA tenant_key (tenant STRING);
@@ -537,7 +537,7 @@ Feature: A branch's TTL counts from the moment the branch is drained
     And the active domain is "{{domain}}"
     When these Plexus commands are executed on the leader node
       """
-      CREATE SCHEMA reading (tenant STRING, amount I64);
+      CREATE SCHEMA reading (amount I64, tenant STRING);
       CREATE JAQ JSON CODEC reading_codec TO SCHEMA reading
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
       CREATE SCHEMA tenant_key (tenant STRING);
@@ -615,7 +615,7 @@ Feature: A branch's TTL counts from the moment the branch is drained
     And the active domain is "{{domain}}"
     When these Plexus commands are executed on the leader node
       """
-      CREATE SCHEMA reading (tenant STRING, amount I64);
+      CREATE SCHEMA reading (amount I64, tenant STRING);
       CREATE JAQ JSON CODEC reading_codec TO SCHEMA reading
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
       CREATE SCHEMA tenant_key (tenant STRING);
@@ -790,7 +790,7 @@ Feature: A branch's TTL counts from the moment the branch is drained
       CREATE WIRE JSON CODEC seed_codec FROM WIRE SCHEMA seed_wire TO SCHEMA seed;
       CREATE RELAY seeds SCHEMA seed UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY fillers SCHEMA seed UNPARAMETRIZED;
-      CREATE SCHEMA parcel (tenant STRING, seq I64);
+      CREATE SCHEMA parcel (seq I64, tenant STRING);
       CREATE JAQ JSON CODEC parcel_codec TO SCHEMA parcel
         WITH JAQ TRANSFORMATIONS ON INGESTION '.' ON EMITTING '.';
       CREATE SCHEMA tenant_key (tenant STRING);
