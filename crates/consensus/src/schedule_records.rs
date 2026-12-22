@@ -247,6 +247,7 @@ impl ScheduleRecords {
         &self,
         domain: &DomainName,
         writes: &DomainWrites,
+        raft_revision: u64,
     ) -> Result<Self, Report<DomainWriteError>> {
         let mut written = self.clone();
         match &writes.models {
@@ -268,7 +269,7 @@ impl ScheduleRecords {
         }
         for (unit, write) in &writes.units {
             match write {
-                UnitWrite::Place(placed) => written.place_unit(domain, unit, placed),
+                UnitWrite::Place(placed) => written.place_unit(domain, unit, placed, raft_revision),
                 UnitWrite::Remove => written.remove_unit(domain, unit),
             }
         }
@@ -315,10 +316,23 @@ impl ScheduleRecords {
         self.put_session_retirements(domain, owed);
     }
 
-    fn place_unit(&mut self, domain: &DomainName, unit: &NodeUnitRef, placed: &ScheduledUnit) {
-        let current = self.unit(domain, unit).map(|record| record.generation);
+    fn place_unit(
+        &mut self,
+        domain: &DomainName,
+        unit: &NodeUnitRef,
+        placed: &ScheduledUnit,
+        raft_revision: u64,
+    ) {
+        let current = self.unit(domain, unit);
+        let owner_revision = match current {
+            Some(record) if record.actual.execution_node() == placed.execution_node() => {
+                record.owner_revision
+            }
+            _ => raft_revision,
+        };
         let record = UnitRecord {
-            generation: RecordGeneration::after(current),
+            generation: RecordGeneration::after(current.map(|record| record.generation)),
+            owner_revision,
             actual: placed.clone(),
         };
         self.put_unit(domain, unit.clone(), record);
@@ -464,10 +478,56 @@ impl From<ClusterSchedule> for ScheduleRecords {
         for (domain, scheduled) in &schedule.domains {
             let first = DomainWrites::between(None, Some(scheduled));
             records = meticulous::ResultExt::assured(
-                records.after(domain, &first),
+                records.after(domain, &first, 0),
                 "the test schedules the node of every unit it places",
             );
         }
         records
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replica_changes_keep_the_owners_committed_history() {
+        let domain = DomainName::parse("payments").expect("the domain name is valid");
+        let unit = NodeUnitRef::new(
+            NodeRef::new(
+                nervix_models::ModelKind::Deduplicator,
+                nervix_models::ModelName::parse("ledger").expect("the model name is valid"),
+            ),
+            nervix_models::Unit::SINGLE,
+        );
+        let owner =
+            nervix_models::ClusterNodeName::parse("node-1").expect("the owner name is valid");
+        let replica =
+            nervix_models::ClusterNodeName::parse("node-2").expect("the replica name is valid");
+        let replacement =
+            nervix_models::ClusterNodeName::parse("node-3").expect("the replacement name is valid");
+        let mut placed = ScheduledUnit {
+            primary_node: Some(owner.clone()),
+            assigned_nodes: vec![owner, replica],
+            ownership_transition: None,
+            wasm_state_generations: None,
+            wasm_state_reset: None,
+            wasm_state_recoveries: None,
+        };
+        let mut records = ScheduleRecords::default();
+        records.place_unit(&domain, &unit, &placed, 10);
+        assert_eq!(records.unit(&domain, &unit).unwrap().owner_revision, 10);
+
+        placed.assigned_nodes.push(replacement.clone());
+        records.place_unit(&domain, &unit, &placed, 11);
+        assert_eq!(records.unit(&domain, &unit).unwrap().owner_revision, 10);
+
+        placed.primary_node = Some(replacement);
+        records.place_unit(&domain, &unit, &placed, 12);
+        assert_eq!(records.unit(&domain, &unit).unwrap().owner_revision, 12);
+
+        records.remove_unit(&domain, &unit);
+        records.place_unit(&domain, &unit, &placed, 13);
+        assert_eq!(records.unit(&domain, &unit).unwrap().owner_revision, 13);
     }
 }

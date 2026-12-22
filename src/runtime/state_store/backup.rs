@@ -149,9 +149,10 @@ impl RuntimeStateStore {
                 return Ok(());
             }
             let CheckpointMetadata {
-                lsm,
+                lsm: _,
                 length,
                 digest,
+                ..
             } = metadata;
             let checkpoint = StoredCheckpoint::Segmented(metadata);
             let placement_key = StateNamespace::Restored(authority.generation).key(placement)?;
@@ -253,7 +254,7 @@ impl RuntimeStateStore {
             batch.insert(&self.latest, placement_key.clone(), header);
             batch.insert(
                 &self.lsm_index,
-                index_key(&placement_key, lsm),
+                super::generation::revision_index_key(&placement_key, metadata.revision()),
                 placement_key,
             );
             batch.insert(&self.restore_staging, receipt_key, encoded.to_vec());
@@ -663,6 +664,7 @@ mod tests {
                 let staged = StagedRestoreCheckpoint {
                     authority: authority.clone(),
                     metadata: CheckpointMetadata {
+                        lineage: nervix_models::CheckpointLineage::new(0),
                         lsm: case.revision,
                         length: u64::from(case.length),
                         digest: *blake3::hash(&vec![case.byte; usize::from(case.length)])
@@ -720,10 +722,12 @@ mod tests {
                 }
                 for checkpoint in [
                     StoredCheckpoint::Inline(PersistedRuntimeStateEntry {
+                        lineage: nervix_models::CheckpointLineage::new(0),
                         lsm: case.revision,
                         payload: vec![case.byte; usize::from(case.length)],
                     }),
                     StoredCheckpoint::Segmented(CheckpointMetadata {
+                        lineage: nervix_models::CheckpointLineage::new(0),
                         lsm: case.revision,
                         length: u64::from(case.length),
                         digest: staged.metadata.digest,
@@ -769,6 +773,7 @@ mod tests {
                 authority,
                 placement,
                 CheckpointMetadata {
+                    lineage: nervix_models::CheckpointLineage::new(0),
                     lsm: revision,
                     length: u64::try_from(payload.len()).verified("test payload fits"),
                     digest: *blake3::hash(payload).as_bytes(),
@@ -801,6 +806,7 @@ mod tests {
 
     fn placement(domain: &str, state: RuntimeState) -> RuntimeStatePlacement {
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: DomainName::parse(domain).assured("test domain is valid"),
             kind: if state.kind() == RuntimeStateKind::KafkaOffset {
                 ModelKind::Ingestor
@@ -1346,6 +1352,7 @@ mod tests {
                 .assured("current checkpoint reads")
                 .assured("checkpoint exists"),
             PersistedRuntimeStateEntry {
+                lineage: nervix_models::CheckpointLineage::new(0),
                 lsm: 11,
                 payload: b"live".to_vec()
             }
@@ -1370,6 +1377,7 @@ mod tests {
                 .key(&offsets)
                 .assured("the placement encoding is bounded"),
             &CheckpointMetadata {
+                lineage: nervix_models::CheckpointLineage::new(0),
                 lsm: 10,
                 length: 8,
                 digest: *blake3::hash(b"complete").as_bytes(),
@@ -1660,6 +1668,7 @@ mod tests {
                         &authority,
                         &guest,
                         CheckpointMetadata {
+                            lineage: nervix_models::CheckpointLineage::new(0),
                             lsm: 10,
                             length,
                             digest,

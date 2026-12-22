@@ -32,6 +32,7 @@ fn forced_recovery_refuses_missing_or_stale_preparation_without_changing_state()
     let source = named::<ClusterNodeName>("node-1");
     let destination = named::<ClusterNodeName>("node-2");
     let placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain.clone(),
         state: RuntimeState::Deduplicator {
             schema: SchemaFingerprint::from_digest([7; 32]),
@@ -42,11 +43,13 @@ fn forced_recovery_refuses_missing_or_stale_preparation_without_changing_state()
         branch_key: string_branch_key("tenant", "acme"),
     };
     let sibling_branch = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         unit: nervix_models::Unit::SINGLE,
         branch_key: string_branch_key("tenant", "globex"),
         ..placement.clone()
     };
     let other_entity = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         identifier: named("other_deduplicator"),
         ..placement.clone()
     };
@@ -91,6 +94,7 @@ fn forced_recovery_refuses_missing_or_stale_preparation_without_changing_state()
         RuntimePersistenceError::MissingForcedRecoveryPreparation
     ));
     let stale_checkpoint = PersistedRuntimeStateEntry {
+        lineage: nervix_models::CheckpointLineage::new(0),
         lsm: 5,
         payload: payload.clone(),
     };

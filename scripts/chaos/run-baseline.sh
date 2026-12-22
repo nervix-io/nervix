@@ -55,7 +55,7 @@ Options:
   --partition-seconds N  Minimum verified partition window, 20..600 (default: ${partition_seconds}).
   --isolation-seconds N  former-owner-restart window in which the restarted former owner stays
                          isolated before startup admission, 20..600 (default: ${isolation_seconds}).
-  --fault FAULT          stateful fault: none, owner-crash, owner-pause, owner-partition or
+  --fault FAULT          stateful fault: none, owner-crash, owner-restart-then-crash, owner-pause, owner-partition or
                          cluster-restart; endpoints and lifetimes fault: none, owner-crash,
                          owner-partition or cluster-restart; repartition fault: none,
                          holder-crash, claimant-crash, or leader-crash with --growth
@@ -733,8 +733,10 @@ case "${scenario}" in
         ;;
     stateful)
         case "${fault}" in
+            owner-restart-then-crash)
+                [[ "${node_count}" == 3 ]] || setup_error 'owner-restart-then-crash requires three nodes' ;;
             none | owner-crash | owner-pause | owner-partition | cluster-restart) ;;
-            *) setup_error "--fault for stateful must be none, owner-crash, owner-pause, owner-partition or cluster-restart, not ${fault}" ;;
+            *) setup_error "--fault for stateful must be none, owner-crash, owner-restart-then-crash, owner-pause, owner-partition or cluster-restart, not ${fault}" ;;
         esac
         ;;
     repartition)
@@ -3420,6 +3422,12 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=stateful-scenario.sh
         source "${script_dir}/stateful-scenario.sh"
         run_stateful
+        if [[ "${fault}" == owner-restart-then-crash ]]; then
+            # This focused fault judges its own Kafka input, replicated branch state and output.
+            # The generic tail below reads chaos_input, which this fault does not produce.
+            current_phase="complete"
+            exit 0
+        fi
     elif [[ "${scenario}" == database-failure ]]; then
         # shellcheck source=stateful-scenario.sh
         source "${script_dir}/stateful-scenario.sh"

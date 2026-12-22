@@ -313,14 +313,16 @@ impl LatestSnapshotWriter {
             let key = copy.namespace.key(placement)?;
             let current = self.selected(&view, &key)?;
             if matches!(when, CopySelection::Newer)
-                && current.lsm.is_some_and(|lsm| lsm >= copy.lsm())
+                && current
+                    .revision
+                    .is_some_and(|revision| revision >= copy.metadata.revision())
             {
                 return Ok(false);
             }
             self.select_header(
                 &key,
                 current,
-                copy.lsm(),
+                copy.metadata.revision(),
                 StoredCheckpoint::Segmented(copy.metadata).encode()?,
                 Some(copy.metadata),
             )?;
@@ -411,6 +413,7 @@ impl RuntimeStateStore {
         charge: Reservation,
     ) -> error_stack::Result<HeldCopy, RuntimePersistenceError> {
         let metadata = CheckpointMetadata {
+            lineage: entry.lineage,
             lsm: entry.lsm,
             length: u64::try_from(entry.payload.len()).verified("a payload length fits u64"),
             digest: *blake3::hash(&entry.payload).as_bytes(),
@@ -445,6 +448,7 @@ impl RuntimeStateStore {
         entry: &PersistedRuntimeStateEntry,
     ) -> error_stack::Result<HeldCopy, RuntimePersistenceError> {
         let metadata = CheckpointMetadata {
+            lineage: entry.lineage,
             lsm: entry.lsm,
             length: u64::try_from(entry.payload.len()).verified("a payload length fits u64"),
             digest: *blake3::hash(&entry.payload).as_bytes(),
@@ -514,7 +518,7 @@ impl RuntimeStateStore {
     {
         let capacity = usize::try_from(metadata.length)
             .map_err(|_| Report::new(RuntimePersistenceError::InvalidCheckpointChunks))?;
-        let lsm = metadata.lsm;
+        let revision = metadata.revision();
         self.executor
             .run_blocking(charge, move |charge, _cancellation| {
                 let mut payload = Vec::new();
@@ -524,7 +528,11 @@ impl RuntimeStateStore {
                 std::io::Read::read_to_end(&mut reader, &mut payload)
                     .change_context(RuntimePersistenceError::InvalidCheckpointChunks)?;
                 Ok::<_, Report<RuntimePersistenceError>>((
-                    PersistedRuntimeStateEntry { lsm, payload },
+                    PersistedRuntimeStateEntry {
+                        lineage: revision.lineage,
+                        lsm: revision.lsm,
+                        payload,
+                    },
                     charge,
                 ))
             })
@@ -730,14 +738,19 @@ impl ReceivedCopy {
     /// stored whole.
     pub(in crate::runtime) async fn install_if_newer(
         self,
-    ) -> error_stack::Result<Option<u64>, RuntimePersistenceError> {
-        let lsm = self.held.lsm();
+    ) -> error_stack::Result<Option<nervix_models::CheckpointRevision>, RuntimePersistenceError>
+    {
+        let revision = self.held.metadata.revision();
         let installed = match self.whole {
             Some(payload) => self
                 .store
                 .persist_replica_snapshot_if_newer(
                     &self.placement,
-                    PersistedRuntimeStateEntry { lsm, payload },
+                    PersistedRuntimeStateEntry {
+                        lineage: revision.lineage,
+                        lsm: revision.lsm,
+                        payload,
+                    },
                 )
                 .await?
                 .is_some(),
@@ -747,7 +760,7 @@ impl ReceivedCopy {
                     .await?
             }
         };
-        Ok(installed.then_some(lsm))
+        Ok(installed.then_some(revision))
     }
 
     /// Select the copy as its placement's checkpoint whatever revision the placement held before,
@@ -756,13 +769,17 @@ impl ReceivedCopy {
     pub(in crate::runtime) async fn install_replacing(
         self,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
-        let lsm = self.held.lsm();
+        let revision = self.held.metadata.revision();
         match self.whole {
             Some(payload) => {
                 self.store
                     .install_moved_snapshot(
                         &self.placement,
-                        PersistedRuntimeStateEntry { lsm, payload },
+                        PersistedRuntimeStateEntry {
+                            lineage: revision.lineage,
+                            lsm: revision.lsm,
+                            payload,
+                        },
                     )
                     .await
             }
@@ -829,6 +846,7 @@ mod tests {
 
     fn placement() -> RuntimeStatePlacement {
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: DomainName::parse("testing").assured("the domain name is valid"),
             state: RuntimeState::Deduplicator {
                 schema: SchemaFingerprint::from_digest([3; 32]),
@@ -842,6 +860,7 @@ mod tests {
 
     fn metadata(lsm: u64, payload: &[u8]) -> CheckpointMetadata {
         CheckpointMetadata {
+            lineage: nervix_models::CheckpointLineage::new(0),
             lsm,
             length: u64::try_from(payload.len()).assured("the payload length fits"),
             digest: *blake3::hash(payload).as_bytes(),
@@ -901,13 +920,17 @@ mod tests {
                 .install_if_newer()
                 .await
                 .assured("the copy installs"),
-            Some(4)
+            Some(nervix_models::CheckpointRevision::new(
+                nervix_models::CheckpointLineage::new(0),
+                4,
+            ))
         );
         assert_eq!(
             store
                 .latest_snapshot(&placement)
                 .assured("the installed checkpoint reads"),
             Some(PersistedRuntimeStateEntry {
+                lineage: nervix_models::CheckpointLineage::new(0),
                 lsm: 4,
                 payload: bytes,
             })
@@ -944,6 +967,7 @@ mod tests {
                 .latest_snapshot(&placement)
                 .assured("the previous checkpoint reads"),
             Some(PersistedRuntimeStateEntry {
+                lineage: nervix_models::CheckpointLineage::new(0),
                 lsm: 1,
                 payload: b"previous".to_vec(),
             })
@@ -1018,6 +1042,7 @@ mod tests {
             .write_held_copy(
                 &placement,
                 PersistedRuntimeStateEntry {
+                    lineage: nervix_models::CheckpointLineage::new(0),
                     lsm: 1,
                     payload: first.clone(),
                 },
@@ -1048,6 +1073,7 @@ mod tests {
                 .latest_snapshot(&placement)
                 .assured("the third checkpoint reads"),
             Some(PersistedRuntimeStateEntry {
+                lineage: nervix_models::CheckpointLineage::new(0),
                 lsm: 3,
                 payload: third,
             })

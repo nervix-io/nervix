@@ -64,6 +64,7 @@ mod name_spelling;
 mod names;
 mod node_capabilities;
 pub use database_settings::*;
+mod checkpoint_lineage;
 mod node_endpoint;
 mod node_loss;
 mod node_operations;
@@ -131,6 +132,7 @@ pub use canonical::{
     canonical_plexus_document, expression_to_plexus, ingest_quiesce_to_plexus,
     ingestor_input_body_to_plexus, string_literal,
 };
+pub use checkpoint_lineage::{CheckpointLineage, CheckpointRevision};
 pub use client_consumer::{
     ClientConsumerLimits, MAX_CLIENT_CONSUMER_BATCHES, MAX_CLIENT_CONSUMERS_PER_SESSION,
 };

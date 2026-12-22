@@ -183,6 +183,7 @@ async fn measure() {
     .assured("the retained window restores");
     let state = StdArc::new(ReplicatedWindowProcessorState::new(
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: DomainName::parse("inspection_cost").assured("a valid domain name"),
             state: RuntimeState::WindowProcessor {
                 schema: SchemaFingerprint::from_digest([3; 32]),

@@ -159,6 +159,7 @@ fn bolero_scheduled_units_round_trip_through_current_storage_shape() {
                 let decoded_unit: Unit = in_this_instance(unit);
                 assert_eq!(decoded_unit, *unit);
                 let record = UnitRecord {
+                    owner_revision: arbitrary.entropy().any_u64(),
                     generation: in_this_instance(&arbitrary.record_generation()),
                     actual: scheduled.clone(),
                 };

@@ -180,7 +180,13 @@ fn serve(transport: &Transport, revision: u64, fixture: CheckpointFixture) {
                 request.placement == fixture.placement("acme")
                     || request.placement == fixture.placement("beta")
             );
-            assert_eq!(request.after_lsm, Some(revision - 1));
+            assert_eq!(
+                request.after,
+                Some(nervix_models::CheckpointRevision::new(
+                    nervix_models::CheckpointLineage::new(0),
+                    revision - 1,
+                ))
+            );
             let tenant = if request.placement == fixture.placement("acme") {
                 "acme"
             } else {
@@ -189,6 +195,7 @@ fn serve(transport: &Transport, revision: u64, fixture: CheckpointFixture) {
             let payload = fixture.payload(tenant, revision);
             StateSyncResponse {
                 result: Ok(Some(StateSnapshotEnvelope {
+                    lineage: nervix_models::CheckpointLineage::new(0),
                     lsm: revision,
                     length: u64::try_from(payload.len()).assured("batch length fits u64"),
                     digest: *blake3::hash(&payload).as_bytes(),
@@ -364,6 +371,7 @@ async fn open_state_stream(
             .request_stream(
                 peer,
                 FetchStateCheckpoint {
+                    lineage: nervix_models::CheckpointLineage::new(0),
                     placement: fixture.placement(tenant),
                     lsm: revision,
                     read: StateCheckpointRead::Published,
@@ -445,7 +453,14 @@ fn exchange_fixture(run: ScenarioRun, fixture: CheckpointFixture) -> Result<(), 
                                                 &peer,
                                                 StateSyncRequest {
                                                     placement: fixture.placement(tenant),
-                                                    after_lsm: Some(revision - 1),
+                                                    after: Some(
+                                                        nervix_models::CheckpointRevision::new(
+                                                            nervix_models::CheckpointLineage::new(
+                                                                0,
+                                                            ),
+                                                            revision - 1,
+                                                        ),
+                                                    ),
                                                 },
                                             )
                                             .await;

@@ -314,9 +314,10 @@ impl ReplicatedWasmProcessorState {
     /// this node's stable storage recorded in `catalog`, so the entity's replicas learn of it.
     pub(super) fn cataloged(mut self, catalog: &BranchCheckpointCatalog) -> Self {
         let revision = self.published.load().revision;
-        self.catalog = Some(catalog.register(
+        self.catalog = Some(catalog.register_in_line(
             self.placement.branch_key.clone(),
             self.placement.state,
+            self.placement.checkpoint_lineage.current(),
             revision,
         ));
         self
@@ -471,7 +472,7 @@ impl ReplicatedWasmProcessorState {
         let revision = saved.revision;
         self.published.store(saved.clone());
         if let Some(catalog) = &self.catalog {
-            catalog.record(revision);
+            catalog.record_in_line(self.placement.checkpoint_lineage.current(), revision);
         }
         self.record_progress(WasmCheckpointProgress::LocallyDurable);
         LocallyDurableWasmCheckpoint { saved, boundary }
@@ -566,6 +567,7 @@ mod tests {
 
     fn placement() -> RuntimeStatePlacement {
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: DomainName::parse("test").expect("valid domain"),
             state: RuntimeState::WasmProcessor {
                 schema: SchemaFingerprint::from_digest([7; 32]),
@@ -634,6 +636,7 @@ mod tests {
     #[test]
     fn a_checkpoint_restores_raw_guest_bytes() {
         let initial = PersistedRuntimeStateEntry {
+            lineage: nervix_models::CheckpointLineage::new(0),
             lsm: 7,
             payload: vec![9, 8, 7],
         };

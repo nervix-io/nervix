@@ -122,7 +122,7 @@ const _: () = assert!(StoredCheckpoint::SEGMENTED_BYTES <= RESTORE_STATE_CHUNK_B
 /// prepared handoff or forced recovery keeps instead of payloads, or the one revision-index entry a
 /// placement keeps for its selected checkpoint, so a store written in an earlier shape fails to
 /// open instead of being read as the current one.
-pub(super) const STORAGE_FORMAT: &[u8] = b"content-addressed-checkpoint-pieces";
+pub(super) const STORAGE_FORMAT: &[u8] = b"lineaged-checkpoint-pieces";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StateNamespace {
@@ -220,17 +220,40 @@ pub(super) fn index_key(placement_key: &[u8], lsm: u64) -> Vec<u8> {
     key
 }
 
+/// One current-checkpoint index entry stores the committed history before the local revision.
+pub(super) fn revision_index_key(
+    placement_key: &[u8],
+    revision: nervix_models::CheckpointRevision,
+) -> Vec<u8> {
+    let mut key = placement_key.to_vec();
+    key.push(0);
+    key.extend_from_slice(&revision.lineage.raft_index().to_be_bytes());
+    key.extend_from_slice(&revision.lsm.to_be_bytes());
+    key
+}
+
 /// Decode only the revision belonging to this exact placement's current index entry.
 pub(super) fn indexed_revision(
     placement_key: &[u8],
     key: &[u8],
-) -> error_stack::Result<u64, RuntimePersistenceError> {
+) -> error_stack::Result<nervix_models::CheckpointRevision, RuntimePersistenceError> {
     let Some([0, revision @ ..]) = key.strip_prefix(placement_key) else {
         return Err(Report::new(RuntimePersistenceError::InvalidStorageFormat));
     };
-    let revision = <[u8; 8]>::try_from(revision)
+    let revision = <[u8; 16]>::try_from(revision)
         .change_context(RuntimePersistenceError::InvalidStorageFormat)?;
-    Ok(u64::from_be_bytes(revision))
+    Ok(nervix_models::CheckpointRevision::new(
+        nervix_models::CheckpointLineage::new(u64::from_be_bytes(
+            revision[..8]
+                .try_into()
+                .verified("a lineage has eight bytes"),
+        )),
+        u64::from_be_bytes(
+            revision[8..]
+                .try_into()
+                .verified("a revision has eight bytes"),
+        ),
+    ))
 }
 
 /// One current checkpoint has exactly one revision-index entry in the same database view.
@@ -241,7 +264,7 @@ pub(super) fn latest_indexed_revision(
     latest: &Keyspace,
     index: &Keyspace,
     placement_key: &[u8],
-) -> error_stack::Result<Option<u64>, RuntimePersistenceError> {
+) -> error_stack::Result<Option<nervix_models::CheckpointRevision>, RuntimePersistenceError> {
     let mut prefix = placement_key.to_vec();
     prefix.push(0);
     let mut entries = view.prefix(index, prefix);
@@ -274,8 +297,8 @@ pub(super) fn latest_indexed_revision(
 }
 
 /// The prefix of every chunk of the checkpoint copy `metadata` names under `placement_key`. A
-/// copy is named by its revision and digest, so two copies of one revision that differ never share
-/// a chunk, and identical copies share theirs.
+/// copy is named by its local revision and digest, so two copies of one local number that differ
+/// never share a chunk, while identical bytes can share chunks across owner histories.
 pub(super) fn chunk_prefix(placement_key: &[u8], metadata: &CheckpointMetadata) -> Vec<u8> {
     let mut prefix = index_key(placement_key, metadata.lsm);
     prefix.push(0);
@@ -286,9 +309,16 @@ pub(super) fn chunk_prefix(placement_key: &[u8], metadata: &CheckpointMetadata) 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
 pub(in crate::runtime) struct CheckpointMetadata {
+    pub(in crate::runtime) lineage: nervix_models::CheckpointLineage,
     pub(in crate::runtime) lsm: u64,
     pub(in crate::runtime) length: u64,
     pub(in crate::runtime) digest: [u8; 32],
+}
+
+impl CheckpointMetadata {
+    pub(in crate::runtime) fn revision(self) -> nervix_models::CheckpointRevision {
+        nervix_models::CheckpointRevision::new(self.lineage, self.lsm)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
@@ -532,7 +562,12 @@ pub(super) fn read_checkpoint(
     let checkpoint = StoredCheckpoint::decode(raw)?;
     match checkpoint {
         StoredCheckpoint::Inline(entry) => Ok(entry),
-        StoredCheckpoint::Segmented(CheckpointMetadata { lsm, length, .. }) => {
+        StoredCheckpoint::Segmented(CheckpointMetadata {
+            lineage,
+            lsm,
+            length,
+            ..
+        }) => {
             let capacity = usize::try_from(length)
                 .map_err(|_| RuntimePersistenceError::InvalidCheckpointChunks)?;
             let mut payload = Vec::new();
@@ -550,7 +585,11 @@ pub(super) fn read_checkpoint(
                     Ok(())
                 },
             )?;
-            Ok(PersistedRuntimeStateEntry { lsm, payload })
+            Ok(PersistedRuntimeStateEntry {
+                lineage,
+                lsm,
+                payload,
+            })
         }
     }
 }

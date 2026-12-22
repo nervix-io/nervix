@@ -106,6 +106,7 @@ pub(super) fn ordinary_replacement_removes_restored_chunks_and_keeps_complete_sn
             .assured("current checkpoint reads")
             .assured("current checkpoint exists"),
         PersistedRuntimeStateEntry {
+            lineage: nervix_models::CheckpointLineage::new(0),
             lsm: 4,
             payload: b"resumed".to_vec()
         }
@@ -267,6 +268,7 @@ pub(super) fn cancellation_during_active_deletion_preserves_snapshot_and_resumes
         .hold_selected(
             &checkpoint,
             CheckpointMetadata {
+                lineage: nervix_models::CheckpointLineage::new(0),
                 lsm: 3,
                 length: u64::try_from(payload.len()).verified("test payload fits u64"),
                 digest: *blake3::hash(&payload).as_bytes(),
