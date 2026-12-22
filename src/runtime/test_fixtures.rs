@@ -489,6 +489,72 @@ pub(super) async fn attach_loopback_cluster_over(
     incarnation
 }
 
+/// Makes each of two loopback transports dial the other, as membership does for the nodes of one
+/// cluster.
+pub(super) fn connect_transports(first: &Transport, second: &Transport) {
+    for (dialing, dialled) in [(first, second), (second, first)] {
+        dialing.register_outbound_target(
+            dialled.node_id().clone(),
+            nervix_models::NodeEndpoint::from(dialled.local_addr()),
+        );
+    }
+}
+
+/// How often other nodes asked a node which holds of planned moves it released, and how many of
+/// those questions it has yet to answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ReleaseQuestions {
+    pub(super) asked: u64,
+    pub(super) open: u64,
+}
+
+/// A question that counts as open until it is answered or withdrawn.
+struct OpenQuestion {
+    questions: watch::Sender<ReleaseQuestions>,
+}
+
+impl OpenQuestion {
+    fn begin(questions: &watch::Sender<ReleaseQuestions>) -> Self {
+        questions.send_modify(|seen| {
+            seen.asked += 1;
+            seen.open += 1;
+        });
+        Self {
+            questions: questions.clone(),
+        }
+    }
+}
+
+impl Drop for OpenQuestion {
+    fn drop(&mut self) {
+        self.questions.send_modify(|seen| seen.open -= 1);
+    }
+}
+
+/// Answers over `transport` which holds of planned moves `runtime` released, as the application of
+/// that node does, and returns what it was asked.
+pub(super) fn serve_handoff_releases(
+    runtime: &super::Runtime,
+    transport: &Transport,
+) -> watch::Receiver<ReleaseQuestions> {
+    let (questions, asked) = watch::channel(ReleaseQuestions::default());
+    let runtime = runtime.clone();
+    transport
+        .register_handler::<nervix_interconnect::HandoffReleasesRequest, _, _>(
+            move |_context, request| {
+                let runtime = runtime.clone();
+                let question = OpenQuestion::begin(&questions);
+                async move {
+                    let released = runtime.handoff_releases_differing_from(request.held).await;
+                    drop(question);
+                    nervix_interconnect::HandoffReleasesResponse { released }
+                }
+            },
+        )
+        .expect("the handler registers once");
+    asked
+}
+
 pub(super) fn test_ingestor_quiesce_control(
     runtime: &super::Runtime,
     domain: &DomainName,

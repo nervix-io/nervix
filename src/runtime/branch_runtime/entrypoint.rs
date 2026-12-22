@@ -182,10 +182,8 @@ impl IngestorRouteTask {
                             let mut changed = false;
                             loop {
                                 let result = nervix_primitives::select! {
-                                    result = self.runtime_handle.report_branch_activity(
-                                        &self.domain, parametrizer, key, incarnation,
-                                        nervix_interconnect::BranchActivitySource::EntrypointInput,
-                                        accepted_at,
+                                    result = self.runtime_handle.report_entrypoint_branch_activity(
+                                        &self.domain, parametrizer, key, incarnation, accepted_at,
                                     ) => Some(result),
                                     () = wait_for_enforced_route_stop(&mut stop_rx) => None,
                                 };

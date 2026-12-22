@@ -213,15 +213,17 @@ impl Runtime {
                 } else {
                     None
                 };
-                let mut guard = nervix_primitives::expect_lint!(
-                    nervix::sync_acquisition,
-                    "one partition owner lock per declared scan or snapshot tick serializes \
-                     expiry and checkpoints with placement and reports",
-                    service.owner.lock().await,
-                );
-                let Some(owner) = guard.as_mut() else {
-                    break;
+                let mut owner = match runtime.partition_owner_turn(&service).await {
+                    OwnerTurn::Decides(owner) => owner,
+                    OwnerTurn::Rests => {
+                        // Activity waits with everything else while the owner rests. It is reported
+                        // as soon as the move ends, so no branch may expire before that is recorded.
+                        next_expiration_scan = Instant::now() + scan_interval;
+                        continue;
+                    }
+                    OwnerTurn::NotOwner => break,
                 };
+                let owner = &mut *owner;
                 let _backup_publication = runtime.backup_publication(&owner.subject.domain);
                 if let Some(publication) =
                     snapshot.and_then(|snapshot| owner.expire(snapshot.now()))

@@ -40,20 +40,8 @@ impl Runtime {
             .ok()
             .flatten()
             .ok_or_else(|| RemoteOperationFailure::rejected(subject_failure(&subject)))?;
-        let mut owner = nervix_primitives::expect_lint!(
-            nervix::sync_acquisition,
-            "one partition owner lock serializes a new-key place request with expiry and reports",
-            service.owner.lock().await,
-        );
-        if !self.serves_branch_partition(&subject) {
-            return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
-        }
-        let owner = owner
-            .as_mut()
-            .ok_or_else(|| RemoteOperationFailure::rejected(subject_failure(&subject)))?;
-        if owner.subject != subject {
-            return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
-        }
+        let mut owner = self.partition_owner_for_request(&service).await?;
+        let owner = &mut *owner;
         // This node may have prepared a newer epoch than the source still runs.
         // Validate against the requested service's layout, not the node's newest
         // execution, while the old service remains available.
@@ -176,21 +164,8 @@ impl Runtime {
             .ok()
             .flatten()
             .ok_or_else(|| RemoteOperationFailure::rejected(subject_failure(&subject)))?;
-        let mut owner = nervix_primitives::expect_lint!(
-            nervix::sync_acquisition,
-            "one partition owner lock records the follower's accepted input against the current \
-             incarnation",
-            service.owner.lock().await,
-        );
-        if !self.serves_branch_partition(&subject) {
-            return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
-        }
-        let owner = owner
-            .as_mut()
-            .ok_or_else(|| RemoteOperationFailure::rejected(subject_failure(&subject)))?;
-        if owner.subject != subject {
-            return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
-        }
+        let mut owner = self.partition_owner_for_request(&service).await?;
+        let owner = &mut *owner;
         let _backup_publication = self.backup_publication(&subject.domain);
         if source != BranchActivitySource::GeneratorOutput {
             let (reported, publication) = owner.report(&key, incarnation, accepted_at);

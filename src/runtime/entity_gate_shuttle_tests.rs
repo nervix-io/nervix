@@ -916,6 +916,7 @@ fn releasing_an_ownership_handoff_wakes_every_frozen_waiter(deadline: Instant) {
                 &ingestors,
                 &ingestor_quiescence,
                 &releasing_entities,
+                &HandoffReleases::default(),
                 &releasing_domain,
                 EntityAlterHold {
                     coordination: coordination(),
@@ -992,6 +993,7 @@ fn observing_an_ownership_handoff_freeze_never_misses_its_release() {
                 &ingestors,
                 &ingestor_quiescence,
                 &releasing_entities,
+                &HandoffReleases::default(),
                 &domain,
                 EntityAlterHold {
                     coordination: coordination(),

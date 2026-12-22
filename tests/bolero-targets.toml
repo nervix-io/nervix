@@ -2066,6 +2066,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/interconnect/src/__fuzz__/handoff_releases__tests__bolero_handoff_releases_messages_round_trip/corpus"
+domain_version = 1
+features = []
+id = "handoff-releases-wire"
+invariant = "A node's question how many holds of planned moves another node has released, with the count it holds or without one, and the answering node's count survive the production typed-request payload encoder and decoder unchanged."
+manifest = "Cargo.toml"
+max_input_bytes = 32
+package = "nervix-interconnect"
+random_iterations = 128
+source = "crates/interconnect/src/handoff_releases.rs"
+test = "handoff_releases::tests::bolero_handoff_releases_messages_round_trip"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/client_endpoints__tests__bolero_client_endpoints_awaited_messages_round_trip/corpus"
 domain_version = 1
 features = []
@@ -2592,10 +2607,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/__fuzz__/runtime__entity_gate__tests__bolero_freeze_sequences_publish_exact_coordination_owners/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "entity-freeze-transitions"
-invariant = "Every engagement and release publishes exactly its active coordination owners and every retained watch sees that publication."
+invariant = "Every engagement, copy and release publishes exactly the moves that freeze a unit and which of them copied its state, a copy is recorded only for a move that still freezes the unit, and every retained watch sees that publication."
 manifest = "Cargo.toml"
 max_input_bytes = 64
 package = "nervix-server"

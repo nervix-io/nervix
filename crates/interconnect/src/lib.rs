@@ -54,6 +54,7 @@ pub use relay_message_span::{RelayMessagePosition, RelayMessageSpan};
 pub use relay_slicing::RelaySliceCursor;
 mod connection;
 mod entropy;
+mod handoff_releases;
 mod health;
 mod held_memory;
 mod identity;
@@ -91,6 +92,7 @@ pub use connection::{
     RelayCancellationGuard, RelaySendProgress,
 };
 pub use entropy::TransportEntropy;
+pub use handoff_releases::{HandoffReleasesRequest, HandoffReleasesResponse};
 pub use health::{
     HealthProbeAnswer, LossRuling, ProbeEvidence, ProbeFinding, ProbeHistory, ProbeStanding,
     RunProbes, RunStanding,

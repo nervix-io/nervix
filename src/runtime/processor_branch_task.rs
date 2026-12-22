@@ -29,6 +29,7 @@ use super::{
     capacity_attempt::{CapacityAttempt, DetachedAttempt},
     entity_drop,
     materialized_read::MaterializedStateWait,
+    parametrizer_partition::{PartitionMove, PartitionMoveWait},
     processor_branch_events::{BranchCommands, beside_commands},
     processor_partition_moves::{
         ClaimProgress, ClaimProgressOutcome, HolderKeyRequest, HolderStepStart,
@@ -493,6 +494,8 @@ enum UnitEvent {
     Progressed,
     /// The parametrizer partition published a new branch lifetime table.
     BranchTable,
+    /// The move that kept a partition from recording the waiting input may have ended.
+    PartitionMoved,
 }
 
 async fn until_branch_table_change(receiver: &mut Option<watch::Receiver<u64>>) {
@@ -541,6 +544,22 @@ async fn until_restore_progresses(attempt: &mut Option<ProcessorBranchRestoreAtt
     }
 }
 
+/// The end of the move that keeps a partition from recording the waiting input; pending while the
+/// input waits for nothing of the kind.
+async fn until_partition_moved(resting: &mut Option<PartitionMoveWait>) {
+    match resting {
+        Some(partition_move) => {
+            nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "input waits here only when it meets a partition that is moving to another node",
+                partition_move.ended()
+            )
+            .await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
 /// The end of the build a key's first batch waits for; pending while no build waits.
 async fn until_built(pending: &mut Option<PendingBranchBuild>) -> Option<NewBranchBuild> {
     match pending {
@@ -575,6 +594,19 @@ pub(super) enum DispatchedInput {
     Building(PendingBranchBuild),
     /// A step of the unit is changing the batch's branch, so the batch waits for the step.
     Changing(ProcessorBranchInput),
+    /// A planned move takes the partition of the batch's key to another node, and its owner records
+    /// nothing until the move ends, so the batch waits for that.
+    Resting {
+        input: ProcessorBranchInput,
+        partition_move: PartitionMoveWait,
+    },
+}
+
+/// A batch the unit could not dispatch yet.
+pub(super) struct HeldInput {
+    pub(super) input: ProcessorBranchInput,
+    /// The move the batch waits for. Without one it waits for a step of the unit.
+    pub(super) partition_move: Option<PartitionMoveWait>,
 }
 
 /// The first batch of a key the unit had not seen, waiting for the build of its branch.
@@ -599,14 +631,15 @@ type NewBranchBuild = error_stack::Result<PreparedProcessorBranch, ProcessorBran
 
 /// Dispatch one batch to its branch, building the branch when its key has none and waiting for
 /// that build however long it waits for capacity, as input that other input follows in order does.
-/// Returns the batch when a step of the unit is changing its branch, so that it waits for the step.
+/// Returns the batch when a step of the unit is changing its branch or the partition of its key
+/// moves, so that it waits for that.
 pub(super) async fn dispatch_processor_node_input(
     context: ProcessorNodeDispatchContext<'_>,
     instances: &mut ProcessorBranches,
     relay: RelayName,
     batch: RelayRecordBatch,
     dequeued_work: NodeQuiesceWorkGuard,
-) -> Option<ProcessorBranchInput> {
+) -> Option<HeldInput> {
     let dispatched = dispatch_processor_node_input_beside_builds(
         &context,
         instances,
@@ -626,7 +659,17 @@ pub(super) async fn dispatch_processor_node_input(
             .await;
             None
         }
-        DispatchedInput::Changing(input) => Some(input),
+        DispatchedInput::Changing(input) => Some(HeldInput {
+            input,
+            partition_move: None,
+        }),
+        DispatchedInput::Resting {
+            input,
+            partition_move,
+        } => Some(HeldInput {
+            input,
+            partition_move: Some(partition_move),
+        }),
     }
 }
 
@@ -732,8 +775,10 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
         if let (Some(parametrizer), Some(branch_key)) =
             (template.parametrizer.as_ref(), key.as_ref())
         {
+            let mut watched = None;
             loop {
-                match runtime_handle
+                nervix_primitives::task::consume_budget().await;
+                let refusal = match runtime_handle
                     .report_branch_activity(
                         domain,
                         parametrizer,
@@ -745,45 +790,69 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
                     .await
                 {
                     Ok(()) => break,
-                    Err(error) => {
-                        if runtime_handle
-                            .refresh_branch_partition_view(domain, parametrizer, branch_key)
-                            .await
-                            .is_ok()
-                            && let Ok(decision) = runtime_handle.entrypoint_branch_incarnation(
-                                domain,
-                                parametrizer,
-                                branch_key,
-                            )
-                            && decision != Some(incarnation)
-                        {
-                            runtime_handle.handle_internal_processor_error_for_acks(
-                                domain,
-                                template.owner.node.kind,
-                                &template.owner.node.identifier,
-                                batch.acks.iter(),
-                                &error.change_context(ProcessorBranchTaskError::OwnerDecision {
-                                    branch: BranchScope::from(&key),
-                                }),
-                            );
-                            return DispatchedInput::Done;
-                        }
-                        tracing::debug!(
-                            domain = domain.as_str(),
-                            branch = %BranchScope::from(&key),
-                            error = %format_args!("{error:#}"),
-                            "processor branch activity will retry after owner handoff"
-                        );
-                        nervix_primitives::declare_timer!(
-                            retry,
-                            "Retry reporting processor branch activity after an owner or transport failure",
-                            setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(
-                                runtime_handle.branch_follow_retry_interval(),
-                            )
-                        )
-                        .await;
+                    Err(refusal) => refusal,
+                };
+                // An owner whose partition moves records nothing until the move ends. The batch
+                // waits for that beside the unit's reads, its steps and its maintenance.
+                let moving = nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "a batch asks about a move only when it meets a partition that is moving",
+                    runtime_handle.partition_move(watched.take(), refusal)
+                )
+                .await;
+                let error = match moving {
+                    Ok(PartitionMove::Found(partition_move)) => {
+                        watched = Some(partition_move);
+                        continue;
                     }
+                    Ok(PartitionMove::Underway(partition_move)) => {
+                        return DispatchedInput::Resting {
+                            input: ProcessorBranchInput {
+                                relay,
+                                batch,
+                                work: dequeued_work,
+                            },
+                            partition_move,
+                        };
+                    }
+                    Err(error) => error,
+                };
+                if runtime_handle
+                    .refresh_branch_partition_view(domain, parametrizer, branch_key)
+                    .await
+                    .is_ok()
+                    && let Ok(decision) = runtime_handle.entrypoint_branch_incarnation(
+                        domain,
+                        parametrizer,
+                        branch_key,
+                    )
+                    && decision != Some(incarnation)
+                {
+                    runtime_handle.handle_internal_processor_error_for_acks(
+                        domain,
+                        template.owner.node.kind,
+                        &template.owner.node.identifier,
+                        batch.acks.iter(),
+                        &error.change_context(ProcessorBranchTaskError::OwnerDecision {
+                            branch: BranchScope::from(&key),
+                        }),
+                    );
+                    return DispatchedInput::Done;
                 }
+                tracing::debug!(
+                    domain = domain.as_str(),
+                    branch = %BranchScope::from(&key),
+                    error = %format_args!("{error:#}"),
+                    "processor branch activity will retry after owner handoff"
+                );
+                nervix_primitives::declare_timer!(
+                    retry,
+                    "Retry reporting processor branch activity after an owner or transport failure",
+                    setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(
+                        runtime_handle.branch_follow_retry_interval(),
+                    )
+                )
+                .await;
             }
         }
         if instances

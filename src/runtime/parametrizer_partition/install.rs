@@ -74,15 +74,61 @@ impl Runtime {
             .filter(|service| {
                 &service.key().entity.domain == domain && !expected.contains(service.key())
             })
-            .map(|service| service.key().clone())
+            .map(|service| (service.key().clone(), service.value().clone()))
             .collect::<Vec<_>>();
-        for key in stale {
-            if let Some((_, service)) = self.inner.parametrizer_partitions.remove(&key) {
-                self.inner
-                    .previous_parametrizer_partitions
-                    .insert((key, service.subject.epoch), service);
-            }
+        for (key, service) in stale {
+            // The service is reachable by its epoch before it leaves its place, so its maintenance
+            // never finds it gone.
+            self.inner
+                .previous_parametrizer_partitions
+                .insert((key.clone(), service.subject.epoch), service);
+            self.withdraw_partition_service(&key);
         }
+    }
+
+    /// Makes `service` this node's service of its partition in place of any other, and wakes the
+    /// questions that wait for a move to end: the next one goes to the owner this service names.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a schedule or its rollback installs each partition unit's service once"
+        )
+    )]
+    pub(super) fn install_partition_service(&self, service: &Arc<ParametrizerPartitionService>) {
+        self.inner
+            .parametrizer_partitions
+            .insert(partition_key(&service.subject), service.clone());
+        self.announce_partition_services();
+    }
+
+    /// Takes this node's service of the partition `key` out of its place, and wakes the questions
+    /// that wait for a move to end: this node no longer answers for the partition.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a schedule, a stop or a rollback withdraws one installed partition service"
+        )
+    )]
+    pub(super) fn withdraw_partition_service(
+        &self,
+        key: &DomainNodeUnitRef,
+    ) -> Option<Arc<ParametrizerPartitionService>> {
+        let (_, service) = self.inner.parametrizer_partitions.remove(key)?;
+        self.announce_partition_services();
+        Some(service)
+    }
+
+    /// Announces that this node answers for a partition through another service, or no longer does.
+    fn announce_partition_services(&self) {
+        self.inner
+            .parametrizer_partition_installs
+            .send_modify(|installs| {
+                *installs = installs
+                    .checked_add(1)
+                    .assured("a node changes its partition services fewer than 2^64 times");
+            });
     }
 
     fn build_partition_owner(
@@ -251,7 +297,12 @@ impl Runtime {
                         // place request. Keep its publication subscription across a revision
                         // that leaves this owner in place.
                         retain_scheduled_peers(current, &peers);
-                        self.enforce_installed_partition_limit(current, Some(existing))?;
+                        // A resting owner evicts nothing: the partition's next owner starts from a
+                        // copy that names every branch here. If the move is given up, the next
+                        // maintenance pass trims to the new share.
+                        if !existing.freeze.is_copied() {
+                            self.enforce_installed_partition_limit(current, Some(existing))?;
+                        }
                         continue;
                     }
                     if current.is_none()
@@ -308,15 +359,14 @@ impl Runtime {
                     None
                 };
                 let service = ParametrizerPartitionService::new(
-                    subject.clone(),
+                    subject,
                     owner,
                     scheduled_owner,
                     partitioning,
                     self.next_branch_place_request(),
+                    OwnershipHandoffFreezeState::of_unit(self, service_key),
                 );
-                self.inner
-                    .parametrizer_partitions
-                    .insert(service_key, service.clone());
+                self.install_partition_service(&service);
                 if node.unit_executes_on(unit, local_node_id) {
                     self.start_parametrizer_partition_maintenance(&service);
                 }

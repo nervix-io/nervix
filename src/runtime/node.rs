@@ -111,6 +111,9 @@ pub(in crate::runtime) struct RuntimeInner {
         Arc<parametrizer_partition::ParametrizerPartitionService>,
         RandomState,
     >,
+    /// Announces every change of `parametrizer_partitions` to the questions that wait for a move
+    /// to end, once a reader finds the change there. Each change raises the count.
+    pub(in crate::runtime) parametrizer_partition_installs: watch::Sender<u64>,
     /// Distinguishes place requests from this node if its entry point is cancelled while waiting.
     pub(in crate::runtime) branch_place_sequence: AtomicU64,
     /// Stable per-domain publication handles retained across execution rebuilds. Data-plane tasks
@@ -185,6 +188,9 @@ pub(in crate::runtime) struct RuntimeInner {
     /// its lease expires.
     pub(in crate::runtime) frozen_ownership_handoff_entities:
         Arc<DashMap<DomainNodeUnitRef, Arc<OwnershipHandoffFreezeState>, RandomState>>,
+    /// The holds of planned moves this node released, which it counts for whoever waits for one.
+    /// Also held by the entity gate's deadline task, alongside the freezes a release lifts.
+    pub(in crate::runtime) handoff_releases: Arc<handoff_releases::HandoffReleases>,
     /// Owns the tasks that finish entity-gate engagements and releases and end each lease, so
     /// teardown can end every lease this node holds once its domains have stopped and wait for
     /// them, rather than leave one to a deadline past the node's stop.

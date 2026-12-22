@@ -265,6 +265,7 @@ mod filter_map;
 mod force_flush;
 mod forced_recovery_decision;
 mod generator;
+mod handoff_releases;
 mod held_batches;
 mod held_rows_journal;
 mod inferencer;
