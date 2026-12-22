@@ -202,14 +202,24 @@ impl StateSnapshotTasks {
     /// domain's execution and told each of its checkpoint writers to make its last write, so each
     /// task this waits for is making that write.
     pub(in crate::runtime) async fn wait_for_domain(&self, domain: &DomainName) {
-        let Some(domain_tasks) = self.domains.get(domain) else {
-            return;
-        };
-        let tasks = domain_tasks.value().clone();
-        // The shard is released before the wait, which lasts as long as the slowest write.
-        drop(domain_tasks);
-        tasks.wait().await;
-        self.domains.remove_if(domain, |_, tasks| tasks.is_empty());
+        loop {
+            let Some(domain_tasks) = self.domains.get(domain) else {
+                return;
+            };
+            let tasks = domain_tasks.value().clone();
+            // The shard is released before the wait, which lasts as long as the slowest write.
+            drop(domain_tasks);
+            tasks.wait().await;
+            // A closed tracker can become briefly empty and wake this wait before another
+            // snapshot task registers. Keep waiting when that task joined before removal.
+            if self
+                .domains
+                .remove_if(domain, |_, tasks| tasks.is_empty())
+                .is_some()
+            {
+                return;
+            }
+        }
     }
 }
 

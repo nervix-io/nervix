@@ -143,6 +143,22 @@ async fn stopped_inference_releases_its_native_copy_after_the_final_checkpoint()
     store
         .persist_latest_snapshot(&placement, latest.lsm, &latest.payload)
         .expect("write the final copy");
+    // A successor's newly committed assignment does not change the history of the former
+    // owner's native copy or the final checkpoint it wrote before relinquishing the unit.
+    runtime.publish_state_assignment(
+        placement.entity(),
+        ScheduledStateAssignment {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(42),
+            identity: ScheduledStateIdentity {
+                inferencer_model: Some(nervix_models::InferencerModelFingerprint::from_digest(
+                    [9; 32],
+                )),
+                schema_fingerprint: unchanged_schema_fingerprint(),
+                wasm_state_generations: None,
+            },
+            checkpoint_owners: None,
+        },
+    );
     runtime.release_stopped_graph_state(&placement.domain);
     assert!(routing.resolve(&placement).is_none());
     let stored = store

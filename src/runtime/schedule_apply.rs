@@ -1935,7 +1935,11 @@ impl Runtime {
                         state: RuntimeStateKind::BranchAggregated,
                     })?;
                 let aggregate = self
-                    .replicated_branch_aggregated_state(aggregate_placement, Some(primary.clone()))
+                    .replicated_branch_aggregated_state(
+                        aggregate_placement,
+                        Some(primary.clone()),
+                        executes_locally,
+                    )
                     .change_context_lazy(|| ExecutionBuildError::AssignState {
                         node: node.identity(),
                         state: RuntimeStateKind::BranchAggregated,

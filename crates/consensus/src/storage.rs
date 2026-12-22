@@ -601,6 +601,12 @@ impl StateMachineData {
         let EntryPayload::Normal(command) = &entry.payload else {
             return AppliedConsensusCommand::applied(StateMachineChanges::default());
         };
+        let earlier_lineages = matches!(
+            command,
+            ConsensusCommand::AnnounceNodeRecord { .. }
+                | ConsensusCommand::FenceNodeAdmission { .. }
+        )
+        .then(|| self.checkpoint_lineages());
         let applied = apply_consensus_command_at(
             self,
             command,
@@ -608,7 +614,9 @@ impl StateMachineData {
                 leader_term: entry.log_id.leader_id.term,
             },
         );
-        self.record_runtime_revision(entry.log_id.index, &applied);
+        let checkpoint_lineages_changed =
+            earlier_lineages.is_some_and(|earlier| earlier != self.checkpoint_lineages());
+        self.record_runtime_revision(entry.log_id.index, &applied, checkpoint_lineages_changed);
         applied
     }
 

@@ -2159,9 +2159,11 @@ impl StateMachineData {
         }
     }
 
-    /// What every node applies from this state: the schedule, the domains, their clock authorities
-    /// and the MQTT session retirements their ingestor instances owe, under the runtime revision.
-    fn runtime_state(&self) -> ConsensusRuntimeState {
+    /// The committed owner history of each placed unit. A node record for a server that owns no
+    /// unit does not change any of these histories.
+    fn checkpoint_lineages(
+        &self,
+    ) -> BTreeMap<nervix_models::DomainNodeUnitRef, nervix_models::CheckpointLineage> {
         let mut checkpoint_lineages = BTreeMap::new();
         for (domain, _) in self.schedule.schedules() {
             for (unit, placement) in self.schedule.units(domain) {
@@ -2187,19 +2189,32 @@ impl StateMachineData {
                 );
             }
         }
+        checkpoint_lineages
+    }
+
+    /// What every node applies from this state: the schedule, the domains, their clock authorities
+    /// and the MQTT session retirements their ingestor instances owe, under the runtime revision.
+    fn runtime_state(&self) -> ConsensusRuntimeState {
         ConsensusRuntimeState {
             parameters: self.parameters,
             revision: self.runtime_revision,
             schedule: (&self.schedule).into(),
-            checkpoint_lineages,
+            checkpoint_lineages: self.checkpoint_lineages(),
             domains: (&self.domains).into(),
             domain_clock_authorities: (&self.domain_clock_authorities).into(),
             mqtt_session_retirements: self.schedule.owed_session_retirements(),
         }
     }
 
-    fn record_runtime_revision(&mut self, revision: u64, applied: &AppliedConsensusCommand) {
-        if applied.schedule_changed || applied.domains_changed || applied.placement_changed {
+    fn record_runtime_revision(
+        &mut self,
+        revision: u64,
+        applied: &AppliedConsensusCommand,
+        checkpoint_lineages_changed: bool,
+    ) {
+        // Inspectors keep a continuation across an unrelated server's return. The runtime
+        // installer still wakes when an actual owner's admitted run changes its checkpoint line.
+        if applied.schedule_changed || applied.domains_changed || checkpoint_lineages_changed {
             self.runtime_revision = revision;
         }
     }
@@ -8967,19 +8982,19 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        AdmissionRefusal, AdmissionRefusalReason, AppliedEntryContext, AutomaticScheduleFence,
-        ClusterSchedule, CommandExecution, CommandExecutionAdmissionPolicy,
+        AdmissionRefusal, AdmissionRefusalReason, AppliedConsensusCommand, AppliedEntryContext,
+        AutomaticScheduleFence, ClusterSchedule, CommandExecution, CommandExecutionAdmissionPolicy,
         CommandExecutionDisposition, CommandExecutionEffect, CommandExecutionRequestConflict,
         CommandExecutionResult, CommandExecutionState, ConsensusCommand, ConsensusConflict,
         ConsensusResponse, DomainChange, DomainReadConflict, FjallLogReader, FjallStore,
         GossipNode, GossipState, IncomingSnapshotTransfer, IncompatibleVoter, LeaderTenure,
         MembershipMutation, MembershipSnapshot, NewcomerRefusal, ProtocolOriginError, RefusedRuns,
         ResourceRecords, SnapshotChunkPart, SnapshotMeta, SnapshotTransferError,
-        SnapshotTransferIds, StateMachineData, StoredMembership, TransactionApplicationOutcome,
-        TransactionCommandResult, TransactionCommitAdmissionFailure, TransactionMutationError,
-        TransactionOutcome, TransactionStatement, TransactionStatementRequest,
-        TransactionStepEffect, TransactionStepResult, TypeConfig, UserRecord,
-        apply_consensus_command, apply_consensus_command_at, io_error, storage_decode,
+        SnapshotTransferIds, StateMachineChanges, StateMachineData, StoredMembership,
+        TransactionApplicationOutcome, TransactionCommandResult, TransactionCommitAdmissionFailure,
+        TransactionMutationError, TransactionOutcome, TransactionStatement,
+        TransactionStatementRequest, TransactionStepEffect, TransactionStepResult, TypeConfig,
+        UserRecord, apply_consensus_command, apply_consensus_command_at, io_error, storage_decode,
         validate_protocol_origin,
     };
     use crate::{
@@ -11887,7 +11902,7 @@ mod tests {
                 mutation: None,
             },
         );
-        state.record_runtime_revision(41, &domain_change);
+        state.record_runtime_revision(41, &domain_change, false);
         assert_eq!(state.runtime_revision, 41);
 
         let user_change = apply_consensus_command(
@@ -11903,7 +11918,7 @@ mod tests {
                 }),
             },
         );
-        state.record_runtime_revision(42, &user_change);
+        state.record_runtime_revision(42, &user_change, false);
         assert_eq!(state.runtime_revision, 41);
 
         let change = schedule_change(&state, "tenant", Some(&scheduled_domain("tenant")));
@@ -11915,8 +11930,23 @@ mod tests {
                 mutation: None,
             },
         );
-        state.record_runtime_revision(43, &changed);
+        state.record_runtime_revision(43, &changed, false);
         assert_eq!(state.runtime_revision, 43);
+
+        let placement_only = AppliedConsensusCommand::applied(StateMachineChanges {
+            placement_changed: true,
+            ..StateMachineChanges::default()
+        });
+        state.record_runtime_revision(44, &placement_only, false);
+        assert_eq!(
+            state.runtime_revision, 43,
+            "an unrelated node return does not invalidate an inspection continuation"
+        );
+        state.record_runtime_revision(45, &placement_only, true);
+        assert_eq!(
+            state.runtime_revision, 45,
+            "an owner's new checkpoint history wakes the runtime installer"
+        );
     }
 
     /// A domain whose one ingestor, `events`, reads the persistent MQTT topic `topic` with one

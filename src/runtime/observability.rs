@@ -1600,7 +1600,7 @@ mod tests {
             .persist_latest_snapshot(&placement, 7, &payload)
             .assured("the prepared checkpoint is written before activation");
         let state = runtime
-            .replicated_branch_aggregated_state(placement, Some(owner.clone()))
+            .replicated_branch_aggregated_state(placement, Some(owner.clone()), true)
             .assured("the new instance installs the prepared checkpoint");
         let route = resolve_route(&runtime.inner.metrics);
 

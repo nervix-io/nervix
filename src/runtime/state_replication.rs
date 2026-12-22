@@ -2841,6 +2841,7 @@ impl Runtime {
         &self,
         placement: RuntimeStatePlacement,
         primary_node: Option<ClusterNodeName>,
+        active_owner: bool,
     ) -> error_stack::Result<Arc<ReplicatedBranchAggregatedState>, RuntimePersistenceError> {
         let transferred = self.take_transferred_runtime_state_snapshot(&placement)?;
         if transferred.is_none()
@@ -2850,6 +2851,9 @@ impl Runtime {
                 .get(&placement)
         {
             existing.rebind_roles(StateReplicationRoles::owned_by(primary_node.clone()));
+            if active_owner {
+                existing.begin_owner_run();
+            }
             if let Some(snapshot) = self
                 .inner
                 .state_store
@@ -2872,6 +2876,9 @@ impl Runtime {
             &self.inner.metrics,
             initial,
         )?);
+        if active_owner {
+            state.begin_owner_run();
+        }
         self.inner
             .replicated_branch_aggregated_states
             .insert(placement.clone(), state.clone());

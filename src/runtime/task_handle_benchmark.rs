@@ -124,7 +124,7 @@ impl TaskHandleBenchmark {
             branch_key: None,
         };
         runtime
-            .replicated_branch_aggregated_state(placement, None)
+            .replicated_branch_aggregated_state(placement, None, false)
             .assured("empty metric state is valid");
         let ingest = runtime
             .ingest_task_handles(&domain, &ingestor, nervix_models::Unit::SINGLE)

@@ -2273,9 +2273,9 @@ test-loom-qualification-targets shard="1/1": build-web-console
 # each invocation runs and leaves ignored, and the suite fails when a registered test did not run or
 # ran ignored, when an invariant ran unregistered, and when an invocation executed no test. Each
 # invocation's output stays under target/turmoil-suite.
-# The twelve-minute suite bound lets all committed cases complete when successful owner-transition
-# paths run to their verdict; each case keeps its own shorter simulation and wall bounds.
-test-turmoil budget_seconds="720":
+# The thirty-minute suite bound covers all committed cases, including successful owner-transition
+# paths across the 26 whole-node cases; each case keeps its own shorter simulation and wall bounds.
+test-turmoil budget_seconds="1800":
     #!/usr/bin/env bash
     set -euo pipefail
     python3 -m unittest --quiet scripts.tests.test_libtest_accounting

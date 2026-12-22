@@ -354,7 +354,7 @@ fn every_acknowledgement_reaches_the_replication_of_the_state_it_names() {
     );
     publish_current_assignment(&runtime, &aggregated);
     let aggregated_state = runtime
-        .replicated_branch_aggregated_state(aggregated.clone(), None)
+        .replicated_branch_aggregated_state(aggregated.clone(), None, false)
         .expect("branch-aggregated state initializes");
     acknowledge(&runtime, &replica, &aggregated);
     assert_eq!(
