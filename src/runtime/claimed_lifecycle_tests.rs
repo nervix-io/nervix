@@ -3,7 +3,8 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Focused tests of which stored revision ends a claim's wait, of when a failed save is
-//!   tried again, and of what one save stores, waits for and leaves behind as its unit ends.
+//!   tried again, and of what one save stores, waits for and leaves behind as its unit ends, or as
+//!   the unit's owner history goes on.
 //! - **Depends on.** The production accounting and save, the runtime's executor and state store in
 //!   a temporary directory.
 //! - **Must not know.** How a key's state moves between units, or when a unit's own lifecycle
@@ -17,13 +18,13 @@
 use std::time::Duration;
 
 use futures_util::FutureExt as _;
-use nervix_models::{ModelKind, ModelName, Timestamp, Unit};
+use nervix_models::{CheckpointLineage, CheckpointRevision, ModelKind, ModelName, Timestamp, Unit};
 use nervix_primitives::time::{sleep, timeout};
 
 use super::*;
 use crate::runtime::{
     RuntimeEnvironment, RuntimeSettings, RuntimeStateKind,
-    branch_lru_state::decode_branch_lru_snapshot,
+    branch_lru_state::{decode_branch_lru_snapshot, encode_branch_lru_snapshot},
     test_fixtures::{
         domain, install_unpaced_test_domain, named, publish_state_identity, small_bulk_executor,
         string_branch_key,
@@ -33,6 +34,12 @@ use crate::runtime::{
 /// How long a test waits for something that happens at once, so a regression that leaves it waiting
 /// fails the test instead of hanging it.
 const WAIT: Duration = Duration::from_secs(30);
+
+/// The owner history a unit of these tests starts in.
+const FIRST_HISTORY: CheckpointLineage = CheckpointLineage::new(0);
+
+/// An owner history that began after [`FIRST_HISTORY`].
+const LATER_HISTORY: CheckpointLineage = CheckpointLineage::new(9);
 
 /// A claimant unit on a node of its own, whose lifecycle a save stores.
 struct SavingUnit {
@@ -96,10 +103,58 @@ impl SavingUnit {
     }
 }
 
-/// One saved lifecycle: its revision and each branch's key and incarnation.
+/// Takes the free room of `executor`'s bulk class until the save started afterwards waits for its
+/// own.
+struct FullBulkClass {
+    executor: Executor,
+    /// The room the class had free before.
+    free: u64,
+    held: Reservation,
+}
+
+impl FullBulkClass {
+    /// Leaves the class one byte, which the next charge takes as it begins to wait.
+    fn of(executor: &Executor) -> Self {
+        let free = executor.memory(MemoryClass::Bulk).available_bytes();
+        let held = executor
+            .try_reserve(
+                MemoryClass::Bulk,
+                free.checked_sub(1)
+                    .expect("an idle bulk class has more than one byte free"),
+            )
+            .expect("the idle bulk class admits all but one byte of its free room");
+        Self {
+            executor: executor.clone(),
+            free,
+            held,
+        }
+    }
+
+    fn free_bytes(&self) -> u64 {
+        self.executor.memory(MemoryClass::Bulk).available_bytes()
+    }
+
+    async fn until_a_save_waits(&self) {
+        timeout(WAIT, async {
+            while self.free_bytes() != 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the save waits for room in the full bulk class");
+    }
+
+    /// Frees the room again, and returns the class to what it was.
+    fn release(self) -> (Executor, u64) {
+        drop(self.held);
+        (self.executor, self.free)
+    }
+}
+
+/// One saved lifecycle: its owner history and revision, and each branch's key and incarnation.
 #[derive(Debug, PartialEq, Eq)]
 struct SavedLifecycle {
-    revision: u64,
+    revision: CheckpointRevision,
     branches: Vec<(Option<BranchKey>, u64)>,
 }
 
@@ -112,18 +167,41 @@ impl SavedLifecycle {
             branches.push((branch.key, branch.incarnation));
         }
         Self {
-            revision: snapshot.lsm,
+            revision: snapshot.revision(),
             branches,
         }
     }
 
     /// What a save of `lifecycle_of(count)` at `revision` leaves behind.
     fn expected(revision: u64, count: u64) -> Option<Self> {
+        Self::expected_in(FIRST_HISTORY, revision, count)
+    }
+
+    /// What a save of `lifecycle_of(count)` at `revision` leaves behind in the owner history
+    /// `history`.
+    fn expected_in(history: CheckpointLineage, revision: u64, count: u64) -> Option<Self> {
         let mut branches = Vec::new();
         for branch in lifecycle_of(count) {
             branches.push((branch.key, branch.incarnation));
         }
-        Some(Self { revision, branches })
+        Some(Self {
+            revision: CheckpointRevision::new(history, revision),
+            branches,
+        })
+    }
+}
+
+/// The lifecycle of `lifecycle_of(count)` as an owner stores it at `revision` in `history`.
+fn stored_lifecycle(
+    history: CheckpointLineage,
+    revision: u64,
+    count: u64,
+) -> PersistedRuntimeStateEntry {
+    PersistedRuntimeStateEntry {
+        lineage: history,
+        lsm: revision,
+        payload: encode_branch_lru_snapshot(&lifecycle_of(count))
+            .expect("the owner's lifecycle encodes"),
     }
 }
 
@@ -279,25 +357,10 @@ async fn a_save_that_still_waits_for_memory_is_withdrawn_as_its_unit_ends() {
     let directory = tempfile::tempdir().expect("the state directory opens");
     let executor = Executor::default();
     let unit = SavingUnit::new(executor.clone(), Some(&directory));
-    let free = executor.memory(MemoryClass::Bulk).available_bytes();
-    let held = executor
-        .try_reserve(
-            MemoryClass::Bulk,
-            free.checked_sub(1)
-                .expect("an idle bulk class has more than one byte free"),
-        )
-        .expect("the idle bulk class admits all but one byte of its free room");
-
+    let full = FullBulkClass::of(&executor);
     let mut save = ClaimedLifecycleSave::default();
     save.start(&unit.runtime, unit.placement.clone(), 7, lifecycle_of(2));
-    // A waiting charge takes the byte left, so the class is empty once the save waits.
-    timeout(WAIT, async {
-        while executor.memory(MemoryClass::Bulk).available_bytes() != 0 {
-            sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the save waits for room in the full bulk class");
+    full.until_a_save_waits().await;
     let end = timeout(WAIT, save.finish())
         .await
         .expect("a save that waits for memory ends with its unit");
@@ -308,8 +371,80 @@ async fn a_save_that_still_waits_for_memory_is_withdrawn_as_its_unit_ends() {
     assert!(!save.runs());
     assert_eq!(unit.stored(), None, "a withdrawn save stores nothing");
     assert_eq!(unit.held(), None, "a withdrawn save leaves nothing behind");
-    drop(held);
+    let (executor, free) = full.release();
     assert_eq!(executor.memory(MemoryClass::Bulk).available_bytes(), free);
+}
+
+/// A save can wait for its memory while its node learns that a later history of the same owner
+/// began. The lifecycle the node held went on into that history, and the one the save brings
+/// follows it there: held in the history the save began in, it would lose to its own predecessor,
+/// and a unit started again in the same process would go on without the claimed key.
+#[nervix_primitives::test]
+async fn a_save_that_waits_while_a_later_owner_history_begins_ends_up_in_it() {
+    let directory = tempfile::tempdir().expect("the state directory opens");
+    let executor = Executor::default();
+    let unit = SavingUnit::new(executor.clone(), Some(&directory));
+    let lifecycle = unit.runtime.replicated_branch_lifecycle(&unit.placement);
+    lifecycle.publish(stored_lifecycle(FIRST_HISTORY, 6, 1));
+
+    let full = FullBulkClass::of(&executor);
+    let mut save = ClaimedLifecycleSave::default();
+    save.start(&unit.runtime, unit.placement.clone(), 7, lifecycle_of(2));
+    full.until_a_save_waits().await;
+    unit.placement.checkpoint_lineage.store(LATER_HISTORY);
+    lifecycle.advance_lineage(LATER_HISTORY);
+    assert_eq!(
+        unit.held(),
+        SavedLifecycle::expected_in(LATER_HISTORY, 6, 1)
+    );
+    full.release();
+
+    let end = timeout(WAIT, save.until_ended())
+        .await
+        .expect("the save ends");
+    assert!(
+        matches!(end, Some(LifecycleSaveEnd::Stored { revision: 7 })),
+        "the save stored its lifecycle, found {end:?}"
+    );
+    let expected = SavedLifecycle::expected_in(LATER_HISTORY, 7, 2);
+    assert_eq!(unit.stored(), expected);
+    assert_eq!(unit.held(), expected);
+}
+
+/// The store keeps the lifecycle of the unit's later owner instead of one the earlier owner still
+/// saves. That later owner never learned of the claims that wait for the save, so they are not
+/// settled, and their holders keep the keys.
+#[nervix_primitives::test]
+async fn a_save_settles_nothing_when_the_store_keeps_another_owners_lifecycle() {
+    let directory = tempfile::tempdir().expect("the state directory opens");
+    let unit = SavingUnit::new(Executor::default(), Some(&directory));
+    unit.runtime
+        .inner
+        .state_store
+        .as_ref()
+        .expect("the node keeps its state")
+        .persist_captured_snapshot(&unit.placement, &stored_lifecycle(LATER_HISTORY, 12, 1))
+        .expect("the later owner's lifecycle is stored");
+
+    let mut save = ClaimedLifecycleSave::default();
+    save.start(&unit.runtime, unit.placement.clone(), 7, lifecycle_of(2));
+    let end = timeout(WAIT, save.until_ended())
+        .await
+        .expect("the save ends");
+    let Some(LifecycleSaveEnd::Failed(error)) = end else {
+        panic!("no lifecycle that names the claimed keys is stored, found {end:?}");
+    };
+    assert!(
+        matches!(
+            error.current_context(),
+            BranchLruSnapshotError::Superseded { lsm: 7 }
+        ),
+        "the save names what the store did not take, found {error:?}"
+    );
+    assert_eq!(
+        unit.stored(),
+        SavedLifecycle::expected_in(LATER_HISTORY, 12, 1)
+    );
 }
 
 /// The bulk class can never admit a lifecycle whose save needs more than the whole class has. Such

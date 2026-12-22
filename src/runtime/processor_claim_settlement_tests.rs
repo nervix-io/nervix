@@ -180,6 +180,7 @@ impl RepartitionedUnit {
                     wasm_state_generations: None,
                 },
                 checkpoint_owners: None,
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
             },
         );
         Self {
@@ -1345,6 +1346,7 @@ async fn a_unit_ended_after_a_claims_save_goes_on_from_the_lifecycle_the_save_st
     let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
     // The unit's last snapshot named no branch.
     let snapshot = PersistedRuntimeStateEntry {
+        lineage: nervix_models::CheckpointLineage::new(0),
         lsm: 1,
         payload: encode_branch_lru_snapshot(&[]).expect("an empty lifecycle encodes"),
     };

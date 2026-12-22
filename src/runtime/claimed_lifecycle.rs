@@ -6,8 +6,8 @@
 //! - **Owns.** Which revision of a claimant unit's lifecycle is known to be stored, the newest one
 //!   its installed claims wait for, when a failed save is tried again, and the one save of the
 //!   lifecycle that runs beside the unit's loop for them.
-//! - **Depends on.** A unit's branch keys and lifetimes, the lifecycle's measured encoding, the
-//!   lifecycle this node holds in memory, the bounded executor and the state store.
+//! - **Depends on.** A unit's branch keys and lifetimes, its owner history, the lifecycle's measured
+//!   encoding, the lifecycle this node holds in memory, the bounded executor and the state store.
 //! - **Must not know.** How a key's state moves between units, what an installed claim does once
 //!   its lifecycle is stored, when the unit's own lifecycle snapshots and offers fall due, or
 //!   Plexus text.
@@ -37,8 +37,8 @@ use nervix_primitives::{
 };
 
 use super::{
-    BranchKey, BranchSnapshotEntry, PersistedRuntimeStateEntry, Runtime, RuntimeReconnectBackoff,
-    RuntimeStatePlacement, RuntimeStateStore,
+    BranchKey, BranchSnapshotEntry, CheckpointLineageHandle, PersistedRuntimeStateEntry, Runtime,
+    RuntimeReconnectBackoff, RuntimeStatePlacement, RuntimeStateStore,
     branch_lifecycle_state::BranchLifecycleCheckpoint,
     branch_lru_state::{BranchLruSnapshotError, LifecycleFootprint},
 };
@@ -271,6 +271,9 @@ impl ClaimedLifecycleSave {
 /// The write takes no part in a backup's publication fence. The cut of a quiesced domain waits for
 /// the input this save holds back, and every cut reads all lifecycles and checkpoints from one view
 /// of the store, where a claimed key's checkpoint is stored before a lifecycle names the key.
+///
+/// The save can wait for its place while its unit's owner history goes on, so the lifecycle takes
+/// the history the unit is in once it is encoded, and not the one the save began in.
 async fn store_lifecycle(
     runtime: Runtime,
     placement: RuntimeStatePlacement,
@@ -284,7 +287,12 @@ async fn store_lifecycle(
         return LifecycleSaveEnd::Stored { revision };
     };
     let encoded = waits
-        .run_until_cancelled_owned(encode_lifecycle(runtime.executor(), revision, branches))
+        .run_until_cancelled_owned(encode_lifecycle(
+            runtime.executor(),
+            placement.checkpoint_lineage.clone(),
+            revision,
+            branches,
+        ))
         .await;
     let EncodedLifecycle {
         snapshot,
@@ -297,16 +305,43 @@ async fn store_lifecycle(
     };
     runtime
         .replicated_branch_lifecycle(&placement)
-        .install(held);
-    match store
+        .install_own(&held, &placement.checkpoint_lineage);
+    let written = store
         .persist_owned_snapshot(&placement, snapshot, charge)
         .await
-    {
-        // The store keeps a newer revision when it holds one, which the unit stored since.
-        Ok(_written) => LifecycleSaveEnd::Stored { revision },
-        Err(error) => LifecycleSaveEnd::Failed(
-            error.change_context(BranchLruSnapshotError::Persist { lsm: revision }),
-        ),
+        .change_context(BranchLruSnapshotError::Persist { lsm: revision });
+    let stored = match written {
+        Ok(true) => Ok(()),
+        Ok(false) => require_later_own_lifecycle(store, &placement, revision),
+        Err(error) => Err(error),
+    };
+    match stored {
+        Ok(()) => LifecycleSaveEnd::Stored { revision },
+        Err(error) => LifecycleSaveEnd::Failed(error),
+    }
+}
+
+/// Checks that the lifecycle the store kept instead of the one of `revision` settles the same
+/// claims, which only a later one of the same unit does. A lifecycle of a later owner history than
+/// the unit's own is another owner's, which never learned of the claims that wait here, so their
+/// holders keep their keys.
+fn require_later_own_lifecycle(
+    store: &RuntimeStateStore,
+    placement: &RuntimeStatePlacement,
+    revision: u64,
+) -> error_stack::Result<(), BranchLruSnapshotError> {
+    let kept = store
+        .latest_checkpoint_revision(placement)
+        .change_context(BranchLruSnapshotError::Persist { lsm: revision })?;
+    match kept {
+        Some(kept)
+            if kept.lineage <= placement.checkpoint_lineage.current() && kept.lsm >= revision =>
+        {
+            Ok(())
+        }
+        _ => Err(Report::new(BranchLruSnapshotError::Superseded {
+            lsm: revision,
+        })),
     }
 }
 
@@ -318,10 +353,11 @@ struct EncodedLifecycle {
     charge: Reservation,
 }
 
-/// Encodes the lifecycle of `branches` at `revision` once the bulk class has room for all the save
-/// holds.
+/// Encodes the lifecycle of `branches` at `revision`, in the owner history `lineage` names by then,
+/// once the bulk class has room for all the save holds.
 async fn encode_lifecycle(
     executor: &Executor,
+    lineage: CheckpointLineageHandle,
     revision: u64,
     branches: Vec<BranchSnapshotEntry<Option<BranchKey>>>,
 ) -> error_stack::Result<EncodedLifecycle, BranchLruSnapshotError> {
@@ -344,9 +380,11 @@ async fn encode_lifecycle(
             CpuForm::BySize(CpuSemaphore::DataPath),
             charge,
             move |charge, cancellation| {
+                let payload = footprint.encode(&branches, cancellation)?;
                 let snapshot = PersistedRuntimeStateEntry {
+                    lineage: lineage.current(),
                     lsm: revision,
-                    payload: footprint.encode(&branches, cancellation)?,
+                    payload,
                 };
                 let held = StdArc::new(BranchLifecycleCheckpoint::new(snapshot.clone()));
                 Ok(EncodedLifecycle {

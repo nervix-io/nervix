@@ -1850,6 +1850,14 @@ that route from one immutable publication, never from the state, execution or id
 An announcer retains its selected route for its whole lifetime and reads the current primary and
 replica set from the assignment slot.
 
+A reported checkpoint carries both its committed owner history and its local revision. The owner
+history is ordered by the Raft log: a change of owner, a removed and recreated unit, or a newly
+committed run of its owner starts a later history. A write that changes only replicas keeps the same
+history. Replica progress is cleared when that history changes, and a late
+acknowledgement from the old history cannot confirm a new one. The state key still names the same
+placement. This lets an owner restore from its local save and publish a lower numbered checkpoint
+without waiting for its old local counter to pass a replica's copy from the previous run.
+
 Branch-aggregate byte capture keeps the narrow `lifecycle_call` expectation for scanning the
 metrics inventory at an explicit snapshot boundary. Each placement retains one encoded snapshot
 under its own blocking mutex. Capture reads the dirty revision first and chooses that revision's
@@ -1869,9 +1877,10 @@ path adds a shared hot-path lock or a new
 wait-and-notify protocol; Deloxide sees the existing state-store installation lock but cannot see
 stream scheduling or async memory admission.
 
-A replica's progress only rises. Acknowledgements travel independently, and a replica acknowledges
-what it holds again whenever it is offered a checkpoint, so an acknowledgement of an older revision
-can arrive after a newer one; it leaves the newer one in place. The registered [Kani
+A replica's progress only rises within one owner history. Acknowledgements travel independently,
+and a replica acknowledges what it holds again whenever it is offered a checkpoint, so an
+acknowledgement of an older revision can arrive after a newer one; it leaves the newer one in place.
+The registered [Kani
 proofs](./kani-proofs.md), `just test-kani replica-progress`, check that bookkeeping for every
 sequence of up to four reports over three replicas with full-width revisions: a report changes the
 progress exactly when it raises a replica's highest revision or is its first, and the replicas
@@ -2048,6 +2057,12 @@ asks for the changes after the cursor its previous read returned. A cursor of an
 cursor older than the oldest removal the catalog kept, or no cursor at all restarts the listing
 from the catalog's beginning. A listing is paged within the replication frame budget, accounting for both entry layout and
 variable branch keys while preserving ordered cursor progress.
+
+The catalog and each announcement include the owner's committed history beside the local revision.
+A later history wins even when its local revision is lower. When the same owner continues through a
+new committed placement, it reannounces idle branches in the new history so replicas revisit them
+without waiting for another input. A former owner's stored copy retains its earlier history when
+it rejoins as a replica; catch-up replaces it with the current owner's copy.
 
 A round runs when the task starts and when the owner offers a checkpoint or what changed among the
 entity's branches. It synchronizes the lifecycle, reads the catalog's changes, and looks only at the
@@ -2918,6 +2933,13 @@ the lifecycle to the replicas on their own cadence. A snapshot, an offer or a WA
 that stores a lifecycle naming the key settles its claim just as well. A running reset holds the
 save back, as it does the snapshots.
 
+A later history of the same owner can begin while the save waits for its place. The lifecycle the
+node holds goes on into that history, and the one the save brings follows it there. Left in the
+earlier history, it would lose to the lifecycle before it. The store can also keep another lifecycle
+instead of the save's. A later one of the same unit names the claimed keys too and settles their
+claims. One of a later owner settles nothing: that owner never learned of the claims, so their
+holders keep the keys.
+
 The end of the unit gives up a save that still waits for its place and waits for one that writes.
 The unit then stores its lifecycle itself and runs the input of the claims it had installed with the
 rest of its work in motion, before its branches stop or are handed over. It asks its partition's
@@ -2965,6 +2987,8 @@ units' next periodic snapshots. In `A key that moved to a new partition keeps th
 saved there when every node is killed`, the claimant has just settled its claim. In `A key that
 moves away and back keeps its newest window row when every node is killed in between`, the holder
 has just forgotten the key, which a later count change gives back to it.
+`shuttle_a_saved_lifecycle_is_held_as_a_later_owner_history_begins` races the save's step into the
+node's memory with the beginning of a later owner history.
 
 ## Ordering Fences
 
@@ -4844,7 +4868,7 @@ A family of names means each member runs independently through the recipe.
 | Resolved state replication (`src/runtime/state_replication/routing_shuttle_tests.rs`) | `shuttle_state_replacement_and_retirement_fence_frames_in_flight` exercises the production routing owner: a frame can complete only on its selected lifetime, never change a successor, and cannot enter a route after retirement. ArcSwap internals remain opaque; this check covers owner use and scheduling, with no new Nervix-owned memory-ordering claim. |
 | Branch publication wake (`src/runtime/published_generation_shuttle_tests.rs`) | `shuttle_a_branch_change_racing_the_snapshot_task_wait_is_never_missed` races a branch task that changes its live state twice, marking it dirty, and publishes when asked, against the snapshot task that registers for the wake, reads the mark and asks for a publication while it is dirty: the snapshot task ends having had the last change published, and the last publication leaves the state clean. A missed wake would leave it waiting while the state is dirty, which Shuttle reports as a deadlock. |
 | Removed deduplicator branch (`src/runtime/deduplicator_branch_removal_tests.rs`) | `shuttle_a_branch_keys_next_lifetime_never_sees_the_removed_branchs_keys` drives the production unit steps, dispatch and deduplicator branch task: the partition removes a branch while its key's next record arrives and a reader keeps resolving the state the node holds for the key. Whenever the removed branch ends, the next record waits for that end, the node holds neither an entry nor a route of the removed branch once the unit applied the removal, the next branch remembers its own record alone, and no publication shows one lifetime's keys as another's. |
-| Replica catch-up announcements (`src/runtime/branch_lifecycle_state_shuttle_tests.rs`) | `shuttle_an_announced_branch_racing_the_replica_round_is_never_missed` races an owner's announcement of a branch checkpoint against the replica task taking the pending announcements and waiting for the next: the task takes it whether it lands before the take, between the take and the wait, or during the wait. `shuttle_announcements_of_one_branch_keep_the_newest_pending` delivers two announcements of one branch in either order while the task takes them: an older one never replaces a newer one still pending. |
+| Replica catch-up announcements and the held lifecycle (`src/runtime/branch_lifecycle_state_shuttle_tests.rs`) | `shuttle_an_announced_branch_racing_the_replica_round_is_never_missed` races an owner's announcement of a branch checkpoint against the replica task taking the pending announcements and waiting for the next: the task takes it whether it lands before the take, between the take and the wait, or during the wait. `shuttle_announcements_of_one_branch_keep_the_newest_pending` delivers two announcements of one branch in either order while the task takes them: an older one never replaces a newer one still pending. `shuttle_a_saved_lifecycle_is_held_as_a_later_owner_history_begins` races a unit's save, which holds the lifecycle it formed, against the installation of a later history of the same owner, which carries the lifecycle held so far into it: the node ends up holding the saved lifecycle in the later history, never the one before it. |
 | Backup capture, restore publication and reclamation (`src/runtime/backup_capture_fence.rs`, `src/runtime/branch_state_capture_shuttle_tests.rs`, `crates/consensus/src/restore.rs`, `materialized_state.rs`) | `shuttle_backup_cut_includes_pre_cut_branch_publication` includes every registered publication before a cut. `shuttle_a_forced_deduplicator_publication_holds_every_key_acknowledged_before_the_cut` and `shuttle_a_forced_window_publication_holds_every_step_acknowledged_before_the_cut` race a branch task's admissions or window steps against the cut's checkpoint request over the branch task's own command and input channels: once the task answers, the keyspace or window the capture reads holds every change acknowledged before the cut asked. `shuttle_a_forced_window_publication_holds_every_row_confirmed_before_the_cut` races a source that sends each row under a fresh acknowledgement root, and waits for the window to confirm it, against the same checkpoint request: the window the capture reads holds every row the window confirmed before the cut asked. The cut waits for the first acknowledged change and then races the second, because an unwaited cut reads before any acknowledgement in almost every schedule and bounds nothing. `shuttle_backup_cut_includes_pre_cut_branch_publication` explores random and PCT schedules only, since its publisher and its cut each spin while waiting for the other. Restored deduplicator and window checkpoints install through the same staged publisher and domain handle clear as the other kinds, so the restore checks below hold their installation order too; the unit test `a_restored_domain_drops_its_deduplicator_and_window_handles` requires that clear to drop both kinds' handles of the restored domain and only its own. `shuttle_restore_publication_and_handle_clear_precede_resume_and_fence_delayed_publishers` drives the applied-state authority guard against a successor generation and RESUME, requiring complete publication and cleared handles before activation. `shuttle_materialized_capture_names_exactly_its_branch_generation` races capture with an update and eviction. `shuttle_replica_synchronization_preserves_the_restored_materialized_revision` races delayed and current owner snapshots. `shuttle_restore_reclamation_holds_the_revision_through_queued_installation` races the reclamation guard with a successor generation and queued installer, requiring the borrowed revision to stay fixed through deletion and preserving the current installation. They register in the shared Shuttle inventory and use its exploration, nondeterminism and replay contract. |
 | Domain clock (`src/runtime/domain_clock.rs`) | `shuttle_lifecycle_tests::concurrent_reads_of_one_installed_generation_never_decrease` checks the nondecreasing watermark; `a_clock_bound_to_a_replaced_generation_is_refused_by_revalidation` rejects a superseded generation; `readers_never_observe_an_installation_older_than_one_they_observed` prevents publication regression. `shuttle_delivery_sends_state_before_ticks_without_regressing_progress` explores the production observer and attachment delivery order across accepted ticks, same-generation unassignment and reassignment, and a generation change. `shuttle_an_attach_waiting_for_the_first_installation_observes_its_domains` races an attach's wait and lookup against the node's first installation of the committed domains and requires the lookup to find the domain and its clock. `a_logical_waiter_wakes_when_its_generation_stops`, `a_logical_waiter_wakes_when_its_generation_is_replaced`, `a_logical_waiter_wakes_when_its_domain_is_removed`, and `a_logical_waiter_wakes_when_a_replacement_mapping_reaches_its_deadline` cover each lifecycle wakeup. |
 

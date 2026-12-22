@@ -105,6 +105,7 @@ impl ClaimantUnit {
                     wasm_state_generations: None,
                 },
                 checkpoint_owners: None,
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
             },
         );
         let instances = ProcessorBranches::new();
