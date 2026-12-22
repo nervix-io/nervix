@@ -1560,6 +1560,17 @@ leaves the key out, until [its follow-up](https://app.clickup.com/t/1k5v1m77bp3)
 `handshake_timeout_ms`. A connection that runs out of its deadline is reported naming the key and
 its bound.
 
+An entity reads exactly the deadline keys its waits name. A client declares each key's readers, so
+an entity none of whose waits ends at a key is left out of them, and the registry refuses, at
+`CREATE` and `ALTER`, to bind it to a client that sets the key. An operator's limit is then either
+used or refused, never ignored. Readers are entities rather than directions, because the entities of
+one direction can differ: a NATS client's `timeout_ms` bounds the write of a `NATS SUBJECT` emitter
+and the release of a `NATS STREAM` ingestor's pull, while a `NATS SUBJECT` ingestor and a
+`NATS STREAM` emitter refuse it. Four pairs still accept a limit they ignore, until
+[their follow-up](https://app.clickup.com/t/1k5v1m796e1) closes them: `timeout_ms` on a
+`RABBITMQ QUEUE` ingestor, `timeout_ms` and `connect_timeout_ms` on a `ZEROMQ PULL` ingestor, and
+`idle_timeout_ms` on a `REDIS PUBSUB` emitter.
+
 A connector that dials for itself spends one `OperationBudget` from `nervix-dns` on an operation. The
 caller declares how much of it the name lookup may take: whatever is left for an operation that is
 only a connection, or at most a fixed share for one that sends a request after connecting, as the
@@ -1600,6 +1611,8 @@ A change that adds or alters a connector's buffers or network waits checks that:
 - every node setting its declaration names is a setting the node declares, by its definition's
   name;
 - every deadline key it reads keeps the meaning above and is read through `ConfiguredDeadline`;
+- every deadline key its client declares has as its readers exactly the entities whose waits name
+  the key;
 - no driver call parks an asynchronous worker;
 - every deadline key its declaration names has its stalled-peer scenario in the inventory.
 
