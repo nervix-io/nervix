@@ -432,6 +432,38 @@ fn whole_nodes_deliver_a_checkpoint_offer_across_a_broken_link() {
 }
 
 #[test]
+fn whole_nodes_keep_restarted_owner_checkpoints_across_a_partition_and_failover() {
+    Scenario {
+        name: "a replica follows the current history after its owner restarts behind a broken link",
+        fault_plan: "save a seed, publish two more keys, partition the replica, restart the owner \
+                     from its older disk, repair the link, publish a fourth key, then crash the \
+                     current owner and require its replica to keep that owner's state",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::RestartedOwnerHistory)
+    });
+}
+
+#[test]
+fn whole_nodes_ignore_a_partitioned_former_owners_higher_checkpoint() {
+    Scenario {
+        name: "a returning former owner's high local number cannot displace its successor",
+        fault_plan: "cut the replica off while the owner saves two keys, crash the owner and \
+                     promote the replica, publish a different key on the successor, restart the \
+                     former owner behind a partition, then lose the successor and keep its key",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::FormerOwnerHistory)
+    });
+}
+
+#[test]
 fn whole_nodes_forward_consumers_both_ways_between_two_full_nodes() {
     Scenario {
         name: "consumers forwarded both ways between two full nodes",
@@ -661,6 +693,8 @@ enum Check {
     BackupOwnerDeparture,
     Barrier(BarrierFault),
     ReplicaFreshness,
+    RestartedOwnerHistory,
+    FormerOwnerHistory,
     BranchFollowing,
     CredentialReload,
     FilteredStateTable,
@@ -959,6 +993,8 @@ impl Fixture {
             | Check::BackupOwnerDeparture
             | Check::Placement
             | Check::ReplicaFreshness
+            | Check::RestartedOwnerHistory
+            | Check::FormerOwnerHistory
             | Check::OneWayLoss(_)
             | Check::Barrier(_)
             | Check::BranchFollowing
@@ -1044,7 +1080,10 @@ impl Fixture {
             )
             .assured("the retention bounds declare no validation");
         }
-        if check == Check::ReplicaFreshness {
+        if matches!(
+            check,
+            Check::ReplicaFreshness | Check::RestartedOwnerHistory | Check::FormerOwnerHistory
+        ) {
             // Checkpoints are saved every second until the scenario stops them, and no replica
             // asks its owner within the scenario, so a replica holds only what its owner offers.
             settings.scheduling = nervix_server::application::SchedulingSettings::resolve(Some(1))
@@ -1186,6 +1225,19 @@ async fn exercise(
         Check::Placement => return placement_fault_plan(trace, faults, pauses, leader).await,
         Check::ReplicaFreshness => {
             return replica_freshness_plan(trace, [&first, &second, &third], faults, leader).await;
+        }
+        Check::RestartedOwnerHistory => {
+            return restarted_owner_history_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &leader,
+            )
+            .await;
+        }
+        Check::FormerOwnerHistory => {
+            return former_owner_history_plan(trace, [&first, &second, &third], &faults, &leader)
+                .await;
         }
         Check::OneWayLoss(target) => {
             return one_way_loss_plan(
@@ -3945,12 +3997,260 @@ async fn fault_plan(
     Ok(())
 }
 
-/// The deduplicator's owner saves a second key while its replica is cut off from every peer, and
-/// offers the checkpoint while the link is down. The link is repaired within the node
-/// unavailability timeout, no later save makes a revision, and the replica never asks within the
-/// scenario, so it holds the key only because the offer waits for the replica's answer and is sent
-/// again over the connection that replaces the broken one: nothing offers on a timer. After the
-/// owner crashes, the promoted replica serves both keys.
+/// The first owner saves more keys while its replica is partitioned. The replica takes over from
+/// its lower checkpoint, publishes a different key in its newer owner history, and gives that
+/// checkpoint to a third node. The former owner returns with its higher local number. A second
+/// failover must keep the successor's key rather than choosing the former owner's older history.
+async fn former_owner_history_plan(
+    trace: SemanticTrace,
+    sessions: [&Client; NODES.len()],
+    faults: &mpsc::Sender<FaultRequest>,
+    leader: &ClusterNodeName,
+) -> io::Result<()> {
+    let [first, ..] = sessions;
+    let leader_host = host_name(leader)?;
+    let preferred_owner = NODES
+        .into_iter()
+        .find(|name| *name != leader_host)
+        .assured("the fixture has a non-leader owner");
+    command(first, "CREATE UNPACED DOMAIN replay_domain;").await?;
+    first.set_domain(Some(domain())).await;
+    command(first, "BEGIN;").await?;
+    command(first, GRAPH).await?;
+    command(first, "COMMIT;").await?;
+    command(first, "START;").await?;
+    command(
+        first,
+        &format!("RELOCATE DEDUPLICATOR dedupe ONTO NODE {preferred_owner} IGNORE PREFERENCES;"),
+    )
+    .await?;
+    publish(first, EVENT_KEY).await?;
+    let expected_owner: ClusterNodeName = preferred_owner
+        .parse()
+        .assured("the preferred owner is a fixture node");
+    let owner = wait_for_state(first, Some(&expected_owner)).await?;
+    let owner_host = host_name(&owner)?;
+    let described = command(first, "DESCRIBE DEDUPLICATOR dedupe;").await?;
+    let replica = described
+        .message
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("replicas: "))
+        .and_then(|replicas| replicas.split(',').map(str::trim).find(|name| *name != "-"))
+        .ok_or_else(|| io::Error::other("the deduplicator has no replica"))?;
+    let replica_host = NODES
+        .into_iter()
+        .find(|name| *name == replica)
+        .ok_or_else(|| io::Error::other(format!("the replica {replica} is no fixture node")))?;
+    let coordinator = NODES
+        .into_iter()
+        .find(|name| *name != owner_host && *name != replica_host)
+        .assured("the fixture has one node other than the owner and replica");
+    trace.record(
+        "observer",
+        format!("former owner {owner_host}, replica {replica_host}"),
+    );
+    for relocation in [
+        format!("RELOCATE INGESTOR ingest ONTO NODE {owner_host} IGNORE PREFERENCES;"),
+        format!("RELOCATE RELAY inbound ONTO NODE {owner_host} IGNORE PREFERENCES;"),
+        format!("RELOCATE RELAY deduped ONTO NODE {owner_host} IGNORE PREFERENCES;"),
+    ] {
+        consume_budget().await;
+        command(first, &relocation).await?;
+    }
+
+    // The original owner stores a higher local number while its replica is cut off. A successor
+    // recovered from that replica will publish a lower number in a later committed history.
+    sleep(Duration::from_secs(3)).await;
+    let owner_client = ready(owner_host).await?;
+    owner_client.set_domain(Some(domain())).await;
+    request(faults, Fault::Partition(replica_host)).await?;
+    for key in [EVENT_KEY + 1, EVENT_KEY + 2] {
+        publish(&owner_client, key).await?;
+        sleep(Duration::from_secs(2)).await;
+    }
+    wait_for_checkpoint_keys(&owner_client, Some(&owner), &[1, 2, 3]).await?;
+    request(faults, Fault::Crash(owner_host)).await?;
+    request(faults, Fault::Repair(replica_host)).await?;
+    let observer = ready(coordinator).await?;
+    observer.set_domain(Some(domain())).await;
+    let promoted: ClusterNodeName = replica_host
+        .parse()
+        .assured("the replica is a valid node name");
+    wait_for_checkpoint_keys(&observer, Some(&promoted), &[1]).await?;
+    command(
+        &observer,
+        "ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 1, NODE_UNAVAILABILITY_TIMEOUT = 4s;",
+    )
+    .await?;
+    timeout(READY, async {
+        loop {
+            consume_budget().await;
+            if let Ok(described) = command(&observer, "DESCRIBE DEDUPLICATOR dedupe;").await
+                && described
+                    .message
+                    .lines()
+                    .any(|line| line.trim() == format!("replicas: {coordinator}"))
+            {
+                break;
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other("the successor never assigned the coordinator as its replica"))?;
+    publish(&observer, EVENT_KEY + 3).await?;
+    wait_for_checkpoint_keys(&observer, Some(&promoted), &[1, 4]).await?;
+    trace.record("observer", format!("{replica_host} published key 4"));
+
+    request(faults, Fault::Partition(owner_host)).await?;
+    request(faults, Fault::Restart(owner_host)).await?;
+    sleep(Duration::from_secs(2)).await;
+    request(faults, Fault::Repair(owner_host)).await?;
+    sleep(Duration::from_secs(15)).await;
+    let described = command(&observer, "DESCRIBE DEDUPLICATOR dedupe;").await?;
+    let replicas = described
+        .message
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("replicas: "));
+    trace.record(
+        "observer",
+        format!("before successor loss: replicas {replicas:?}"),
+    );
+    if replicas != Some(coordinator) {
+        return Err(io::Error::other(format!(
+            "the successor lost its assigned replica before the final crash: {replicas:?}"
+        )));
+    }
+    request(faults, Fault::Crash(replica_host)).await?;
+    let recovered = match wait_for_checkpoint_keys(&observer, None, &[1, 4]).await {
+        Ok(owner) => owner,
+        Err(error) => {
+            let observed_keys = command(&observer, "SHOW DEDUPLICATOR dedupe STATE keys;")
+                .await
+                .ok()
+                .and_then(|outcome| outcome.state)
+                .and_then(|state| match state.result {
+                    StateInspectionResult::Table(table) => checkpoint_keys(&table),
+                    _ => None,
+                });
+            let observed_owner = command(&observer, "DESCRIBE DEDUPLICATOR dedupe;")
+                .await
+                .ok()
+                .and_then(|outcome| described_owner(&outcome.message).map(str::to_owned));
+            return Err(io::Error::other(format!(
+                "{error}; observed keys {observed_keys:?}, owner {observed_owner:?}"
+            )));
+        }
+    };
+    trace.record(
+        "observer",
+        format!("{recovered} took over with the successor's keys, not the former owner's"),
+    );
+    Ok(())
+}
+
+async fn restarted_owner_history_plan(
+    trace: SemanticTrace,
+    sessions: [&Client; NODES.len()],
+    faults: &mpsc::Sender<FaultRequest>,
+    leader: &ClusterNodeName,
+) -> io::Result<()> {
+    let [first, ..] = sessions;
+    let coordinator = host_name(leader)?;
+    command(first, &format!("CORDON NODE {coordinator};")).await?;
+    command(first, "CREATE UNPACED DOMAIN replay_domain;").await?;
+    first.set_domain(Some(domain())).await;
+    command(first, "BEGIN;").await?;
+    command(first, GRAPH).await?;
+    command(first, "COMMIT;").await?;
+    command(first, "START;").await?;
+    publish(first, EVENT_KEY).await?;
+    let owner = wait_for_state(first, None).await?;
+    let owner_host = host_name(&owner)?;
+    let described = command(first, "DESCRIBE DEDUPLICATOR dedupe;").await?;
+    let replica = described
+        .message
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("replicas: "))
+        .and_then(|replicas| replicas.split(',').map(str::trim).find(|name| *name != "-"))
+        .ok_or_else(|| io::Error::other("the deduplicator has no replica"))?;
+    let replica_host = NODES
+        .into_iter()
+        .find(|name| *name == replica)
+        .ok_or_else(|| io::Error::other(format!("the replica {replica} is no fixture node")))?;
+    trace.record(
+        "observer",
+        format!("owner {owner_host}, replica {replica_host}, coordinator {coordinator}"),
+    );
+
+    // A graceful stop saves the seed. Later publications go to the replica without a scheduled
+    // owner save, so a restart from disk must start a new committed checkpoint history.
+    command(first, "STOP;").await?;
+    command(
+        first,
+        "ALTER CLUSTER SET RUNTIME_STATE_SNAPSHOT_INTERVAL = 10m, NODE_UNAVAILABILITY_TIMEOUT = \
+         2m;",
+    )
+    .await?;
+    command(first, "START;").await?;
+    for key in [EVENT_KEY + 1, EVENT_KEY + 2] {
+        publish(first, key).await?;
+    }
+    wait_for_checkpoint_keys(first, Some(&owner), &[1, 2, 3]).await?;
+    sleep(Duration::from_secs(3)).await;
+    // Keep the owner connected to the leader. While it is down, the isolated replica cannot form
+    // a quorum with the leader and replace the owner before this restart tests its new history.
+    request(faults, Fault::Partition(replica_host)).await?;
+    request(faults, Fault::Crash(owner_host)).await?;
+    request(faults, Fault::Restart(owner_host)).await?;
+    request(faults, Fault::Repair(replica_host)).await?;
+    let observer = ready(coordinator).await?;
+    observer.set_domain(Some(domain())).await;
+    // A forced ending restores the owner's last periodic save. The two later keys may be lost in
+    // that crash; recovering them is not the checkpoint-lineage contract. The replica must follow
+    // the restarted owner's newly published state, whatever that save contained.
+    let (resumed_owner, resumed_keys) =
+        wait_for_checkpoint_keys_containing(&observer, &[EVENT_KEY]).await?;
+    trace.record(
+        "observer",
+        format!(
+            "{owner_host} returned; committed owner {resumed_owner} serves keys {resumed_keys:?}"
+        ),
+    );
+
+    publish(&observer, EVENT_KEY + 3).await?;
+    wait_for_checkpoint_keys_containing(&observer, &[EVENT_KEY, EVENT_KEY + 3]).await?;
+    sleep(Duration::from_secs(15)).await;
+    let (published_owner, published_keys) =
+        wait_for_checkpoint_keys_containing(&observer, &[EVENT_KEY, EVENT_KEY + 3]).await?;
+    trace.record(
+        "observer",
+        format!("{published_owner} published its current keys {published_keys:?}"),
+    );
+    let described = command(&observer, "DESCRIBE DEDUPLICATOR dedupe;").await?;
+    let current_replica = described
+        .message
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("replicas: "))
+        .and_then(|replicas| replicas.split(',').map(str::trim).find(|name| *name != "-"))
+        .ok_or_else(|| io::Error::other("the current deduplicator has no replica"))?;
+    let promoted: ClusterNodeName = current_replica
+        .parse()
+        .map_err(|_| io::Error::other(format!("{current_replica} is not a fixture node")))?;
+    command(
+        &observer,
+        "ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 4s;",
+    )
+    .await?;
+    request(faults, Fault::Crash(host_name(&published_owner)?)).await?;
+    wait_for_checkpoint_keys(&observer, Some(&promoted), &published_keys).await?;
+    trace.record(
+        "observer",
+        format!("{promoted} took over with the current owner's published keys"),
+    );
+    Ok(())
+}
+
 async fn replica_freshness_plan(
     trace: SemanticTrace,
     sessions: [&Client; NODES.len()],
@@ -5034,6 +5334,94 @@ async fn wait_for_state(
             "the deduplicator did not report its key on owner {owner:?}"
         ))
     })
+}
+
+async fn wait_for_checkpoint_keys(
+    client: &Client,
+    owner: Option<&ClusterNodeName>,
+    expected: &[i64],
+) -> io::Result<ClusterNodeName> {
+    timeout(READY, async {
+        loop {
+            consume_budget().await;
+            if let Ok(outcome) = command(client, "SHOW DEDUPLICATOR dedupe STATE keys;").await
+                && let Some(state) = outcome.state
+                && let StateInspectionResult::Table(table) = state.result
+                && checkpoint_keys(&table).as_deref() == Some(expected)
+                && let Ok(described) = command(client, "DESCRIBE DEDUPLICATOR dedupe;").await
+                && let Some(actual_owner) = described_owner(&described.message)
+                && let Ok(actual_owner) = actual_owner.parse::<ClusterNodeName>()
+            {
+                match owner {
+                    None => return actual_owner,
+                    Some(expected_owner) if expected_owner == &actual_owner => return actual_owner,
+                    Some(_) => {}
+                }
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        io::Error::other(format!(
+            "the deduplicator did not keep {expected:?} on owner {owner:?}"
+        ))
+    })
+}
+
+async fn wait_for_checkpoint_keys_containing(
+    client: &Client,
+    required: &[i64],
+) -> io::Result<(ClusterNodeName, Vec<i64>)> {
+    let mut last_keys = None;
+    let mut last_owner = None;
+    timeout(READY, async {
+        loop {
+            consume_budget().await;
+            if let Ok(outcome) = command(client, "SHOW DEDUPLICATOR dedupe STATE keys;").await
+                && let Some(state) = outcome.state
+                && let StateInspectionResult::Table(table) = state.result
+                && let Some(keys) = checkpoint_keys(&table)
+            {
+                last_keys = Some(keys.clone());
+                if let Ok(described) = command(client, "DESCRIBE DEDUPLICATOR dedupe;").await {
+                    last_owner = described_owner(&described.message).map(str::to_owned);
+                    if let Some(owner) = last_owner
+                        .as_deref()
+                        .and_then(|name| name.parse::<ClusterNodeName>().ok())
+                        && required.iter().all(|key| keys.contains(key))
+                    {
+                        return (owner, keys);
+                    }
+                }
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        io::Error::other(format!(
+            "the deduplicator did not report keys containing {required:?} on its committed owner; \
+             last keys: {last_keys:?}, last owner: {last_owner:?}"
+        ))
+    })
+}
+
+fn checkpoint_keys(table: &StateTablePage) -> Option<Vec<i64>> {
+    let key_index = table.columns.iter().position(|column| {
+        column.scope == StateTableColumnScope::State && column.field.name.as_str() == "event_id"
+    })?;
+    let mut keys = Vec::new();
+    for frame in &table.frames {
+        for row in frame.batch().rows() {
+            match row.get(key_index) {
+                Some(CellView::I64(key)) => keys.push(key),
+                _ => return None,
+            }
+        }
+    }
+    keys.sort_unstable();
+    Some(keys)
 }
 
 fn contains_key(table: &StateTablePage) -> bool {

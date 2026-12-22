@@ -2158,6 +2158,7 @@ observations.
 just chaos run stateful --image nervix:al2023
 just chaos run stateful --image nervix:al2023 --nodes 1
 just chaos run stateful --image nervix:al2023 --fault owner-crash
+just chaos run stateful --image nervix:al2023 --fault owner-restart-then-crash
 just chaos run stateful --image nervix:al2023 --state-partitions 4 --fault owner-crash
 just chaos run stateful --image nervix:al2023 --fault owner-pause
 just chaos run stateful --image nervix:al2023 --fault owner-partition
@@ -2168,6 +2169,16 @@ just chaos run stateful --image nervix:al2023 --nodes 1 --fault cluster-restart
 For an owner crash or partition, `--fault-node node-1`, `node-2` or `node-3` moves the
 stateful work to that node before the fault. Run all three choices to check recovery when
 each cluster node owns the affected work. The default still chooses a non-leader owner.
+
+On three nodes, `owner-restart-then-crash` checks the copies a replica keeps across two losses of
+the same owner. After two branches are saved, the run lengthens the owner's disk snapshot interval
+and sends two bursts so the replica can receive newer copies. The first kill ends with the same
+container returning before ownership moves. The returning owner takes new records and publishes
+their state. The second kill stays in effect while the replica takes over. The run compares the
+retained window rows in both branches with their contents before the second kill. It sends two
+repeated keys and two fresh keys through the promoted deduplicator. Its output must contain only
+the two fresh keys. The `stateful-3-owner-restart-then-crash` soak entry retains both fault records,
+placement observations, branch rows and the deduplicator output.
 
 **The graph.** `fixtures/stateful.plexus` runs in the baseline domain beside the baseline path, which
 keeps its own traffic and exact ledger. A separate kcat container produces records to
@@ -4524,7 +4535,7 @@ shards:
 | 14 | `lifetimes-3-owner-crash`, `lifetimes-3-owner-partition`, `lifetimes-3-cluster-restart` 25 each; `repartition-sequential-group-holder-crash` (`--partitioning inherited-group --growth sequential --fault holder-crash`) 23; `credential-renewal` 8 |
 | 15 | `stateful-partitions-3-owner-crash` 25; `inspection-partitions-3-owner-crash` 30; `alteration-handover` 12; `repartition-holder-crash` 20 |
 | 16 | `binding-endpoints-1` 10; `binding-endpoints-3-owner-stop`, `binding-endpoints-3-owner-crash`, `binding-endpoints-1-cluster-restart` 12 each; `key-failures` 10; `repartition-claimant-crash` 21; `repartition-sequential-leader-crash` (`--partitioning inherited --growth sequential --fault leader-crash`) 20 |
-| 17 | `ingestor-metrics-owner-crash`, `emitter-metrics-owner-crash` 10 each; `graceful-stop` 12; `correlator-comparison` 12; `alteration-handover-error-arm` (`--replaces error-arm`) 12; `inspection-3-owner-crash` 30; `repartition-sequential-holder-crash` (`--partitioning inherited --growth sequential --fault holder-crash`) 22 |
+| 17 | `ingestor-metrics-owner-crash`, `emitter-metrics-owner-crash` 10 each; `graceful-stop` 12; `correlator-comparison` 12; `alteration-handover-error-arm` (`--replaces error-arm`) 12; `inspection-3-owner-crash` 30; `repartition-sequential-holder-crash` (`--partitioning inherited --growth sequential --fault holder-crash`) 22; `stateful-3-owner-restart-then-crash` 12 |
 | 18 | `capability-roll` 10; `parameter-return` 9; `parameter-live` 7; `prerequisite-refusal` 10; `acknowledgements` 15; `inferencer-errors` 8; `repartition-holder-loss` (`--fault holder-crash --state-replicas 0`) 24 |
 
 A few soak entries need explanation:
