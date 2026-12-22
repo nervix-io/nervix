@@ -301,6 +301,11 @@ impl IngestorQuiesceBuffer {
         }
     }
 
+    /// Whether [`Self::take_oldest`] would take a payload out for delivery now.
+    pub(super) fn can_take(&self) -> bool {
+        self.delivering.is_none() && self.retained_records() > 0
+    }
+
     /// Takes the oldest payload out for delivery, unless one already is.
     pub(super) fn take_oldest(&mut self) -> Option<RetainedIngestEntry> {
         if self.delivering.is_some() {

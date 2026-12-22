@@ -87,7 +87,6 @@ fn is_reserved_word(word: &str) -> bool {
             | "leak"
             | "sensitive"
             | "invoke"
-            | "as"
             | "cast"
             | "try_cast"
             | "parse"
@@ -129,7 +128,7 @@ mod tests {
     #[test]
     fn a_plain_word_no_position_reserves_is_written_bare() {
         for name in [
-            "status", "to", "on", "by", "max", "path", "output", "_", "a1_b",
+            "status", "to", "on", "by", "max", "path", "output", "as", "_", "a1_b",
         ] {
             for position in [
                 NamePosition::Qualified,

@@ -91,7 +91,7 @@ Bolero obligation, and none of those discharges a suite.
 | `outward-tls.sh`, `tls-probe.py`, `tls-probe-openssl.cnf` | The three-node leader crash's outward TLS observations, the restricted TLS probe that runs inside the pinned Python image, and the probe's OpenSSL configuration |
 | `continuous-load.sh`, `observe-nodes.sh`, `observe-clock.sh` | The paced producer, the listener observer and the domain-clock observer, each running inside a container |
 | `connector-metrics.sh`, `connector_metrics.py` | The held input boundary and maintained-parser evidence checks for fresh connector counters and progress after an owner crash |
-| `endpoint-client.py` | The [endpoints](#endpoints) scenario's HTTP and WebSocket client, which runs inside the pinned Python image and writes its ledger of attempts to its log |
+| `endpoint-client.py` | The [endpoints](#endpoints) scenario's HTTP and WebSocket client and the [paused-endpoint](#paused-endpoint) scenario's posts, which run inside the pinned Python image and write their ledgers to their logs |
 | `binding_client.py`, `binding_evidence.py`, `binding-scenario.sh`, `binding-image.sh`, `install_binding.py` | The binding endpoint scenario's Python-package producer/consumer, its exact effect and settlement verdict, fault coordination, source/wheel identity checks and offline image preparation |
 | `docker-event-recording.sh` | The run's live Docker event recording and its marker windows |
 | `output-boundary.sh`, `consumer-group.sh`, `startup-status.sh`, `image-package-check.sh`, `image-identity.sh`, `tool-images.sh`, `select-subnet.sh`, `require-jq.sh` | Kafka end-offset observations and the output boundary, the ingestor consumer group's members and the nodes that run them, startup status publication, the image-package check, image identity rules, the tool image pins, network selection and the jq requirement |
@@ -1013,6 +1013,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `returning-branch` | 1 or 3 | SIGKILL of every node after a branch returned and its window saved a reading, while each processor's list of branches still names the key's former branch | 1 s, raised to 1 h and lowered again, and five burst steps of one source | 180, 1,200 s |
 | `relocated-chain` | 3 | Four rounds of `RELOCATE` while readings cross a slow link on their way to a window: a collecting junction together with the window it feeds, from two nodes, and a window alone | 1 s, and burst loads of one acknowledged and two unacknowledged sources | 180, 1,800 s |
 | `observed-handoff` | 3 | None; 25 ms on every link between two nodes while one transaction moves a Kafka reader's 32 instances and makes the leader observe their topic again, three times | 1 s, and a burst of one record per partition before and after every change | 180, 1,200 s |
+| `paused-endpoint` | 1 or 3 | None; thirty statements, one at a time, that each pause the domain of an HTTP endpoint and rebuild it | 1 s, and HTTP posts at about 200 a second, each sent once | 180, 1,200 s |
 
 A fixture runs out when the load has produced its last record, so its size bounds how long faults
 can be observed:
@@ -3548,8 +3549,8 @@ fixture generator and its verdict without Docker.
 just chaos run credential-renewal --image nervix:al2023
 ```
 
-A node reads the files it was started with again only when SIGHUP asks it to, as [Reloading Node
-Files](node-settings.md#reloading-node-files) describes. This scenario qualifies, on three nodes and
+A node reads the files it was started with again only when SIGHUP asks it to, as [Node File
+Reload](node-file-reload.md) describes. This scenario qualifies, on three nodes and
 under the continuous Kafka load, that a renewal of a node's interconnect credentials from the same
 authority stays unread until the signal, is then applied and presented to new handshakes, that files
 which do not form a node's credentials are refused while the node keeps every file it had, and that
@@ -3894,6 +3895,89 @@ without them did not exercise the move and fails as an observation failure. The 
 changes in `changes.ndjson`, the accepted and delivered ledgers, and the delays' evidence.
 `just test-chaos-observed-handoff` checks the option rules, the record generator, the transaction and
 the verdict without Docker.
+
+### Paused Endpoint
+
+```bash
+just chaos run paused-endpoint --image nervix:al2023
+just chaos run paused-endpoint --image nervix:al2023 --nodes 1
+just chaos run paused-endpoint --image <image of the base revision> --nodes 3 \
+    --expect-failure refused-unavailable
+```
+
+This is the chaos reproduction of [Graceful Lifecycle: Keep every HTTP record while a statement
+pauses its domain](https://app.clickup.com/t/1k5v1m78y5u): an HTTP endpoint whose ingestor keeps
+its records during a pause must not notice that a statement pauses its domain. Every record it
+answers with 202 must arrive exactly once, and no sender may hear 404 for an endpoint that exists or
+503 while the pause buffer has room.
+
+**The graph.** `fixtures/paused-endpoint.plexus` runs in its own domain, `chaos_paused`. An `HTTP
+ENDPOINT` ingestor in `MODE NO ACK` with `ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE` sends
+each post into a relay parametrized by branch, with two partitions, and an emitter delivers every
+record to `chaos_paused_output`. Endpoint ingestors serve on every node.
+
+**The client.** `endpoint-client.py posts` runs in the pinned Python image. Four workers each post
+at most one record every 20 ms through every node's HTTP listener in turn, two of them on the branch
+`alpha` and two on `beta`; on a developer worker they posted about 200 records a second. A record is
+posted once and never again, whatever its answer, so the answer is the endpoint's verdict on it.
+Every post is one line of the client's ledger, with its node, its status, its retry delay and its
+times, or the error that ended it. The pause buffer never fills: a second of posts is about 200
+records of about 110 bytes each, some 22 KB of its 1 MiB.
+
+**The sequence.**
+
+1. The graph is installed and `START` follows. The client starts, and within 60 seconds the endpoint
+   must take 100 posts, at least one through every node.
+2. Thirty statements follow, one at a time through the packaged CLI, with a second of running
+   domain between them: `ALTER PARAMETRIZER chaos_paused_branch SET MAX BRANCHES`, alternately 1025
+   and 1024. Each must answer `quiesce level: DOMAIN_PAUSE`: the change pauses the domain while its
+   execution is rebuilt around the new shares, and the rebuild stops the endpoint's ingestor on
+   every node and starts it again once the domain resumes. The posts go on throughout.
+3. Three seconds after the last answer the client stops. Within 180 seconds, the output must stand
+   still for three observations five seconds apart once it holds as many records as the endpoint
+   took, or for six while it holds fewer.
+4. Every node's log since the scenario began is kept, and the stops and starts of the endpoint's
+   ingestor in it are counted.
+
+A run judges nothing unless it exercised the pause: every statement that succeeded answered
+`DOMAIN_PAUSE`, a post was in motion during every statement, and a node logged a stop of the
+endpoint's ingestor. A run without them fails as an injection failure.
+
+**The verdict.** `verify-paused-endpoint.jq` judges every answer in the client's ledger, every
+statement, and the [strict verdict](#the-strict-verdict) of the output over the records the endpoint
+took with 202:
+
+| Symptom | When |
+| --- | --- |
+| `refused-not-found` | A post was answered 404, although the endpoint exists throughout |
+| `refused-unavailable` | A post was answered 503, although the pause buffer had room |
+| `unanswered-posts` | A post ended without an answer |
+| `unexpected-answers` | A post was answered with any other status |
+| `statement-refused` | A statement that pauses the domain failed |
+| `missing-records`, `duplicate-records`, `changed-records`, `unexpected-records` | A record taken with 202 did not arrive exactly once with its content, or a record the endpoint did not take arrived |
+
+A post that ended without an answer may or may not have been taken, so the strict verdict leaves its
+record out; its own symptom judges it.
+
+**On the base revision.** The rebuild stops the endpoint's ingestor, which leaves the route without
+an intake, so a post is answered 503. It then withdraws the domain's routes until the rebuilt
+execution publishes them again, so a post is answered 404. The routes then return without an intake,
+and posts are answered 503 until the ingestor starts once the domain resumes. Installing the paused
+domain also stops its clock before the ingestor's quiesce engages, so a post the ingestor let in just
+before the pause can be answered 202 and lost: its node logs `failed to dispatch endpoint message`
+with `domain 'chaos_paused' is paused`. On a developer worker, three runs against the image of the
+base revision answered 37, 5 and 51 posts with 503 and 3, 7 and 4 posts with 404, and two of them
+each lost one record they had answered 202. Only the 503 appears often enough in every run to be
+expected, so the red run expects `refused-unavailable`; the other symptoms join it when they appear.
+
+**Evidence.** `paused-endpoint/` keeps the ledger of posts, each statement's answer and
+`statements.ndjson`, and the answers by status in `answers.json`, which counts apart the posts made
+and refused while a statement ran. It also keeps the restarts of the ingestor, the settle
+observations, the node logs, the accepted and delivered ledgers, `delivery.json` and `verdict.json`.
+`results/paused-endpoint-progress.json` summarizes them. `just test-chaos-paused-endpoint` checks the
+option rules, the record generator, the statement, the client's posts mode against a stub endpoint,
+the answers by status, when a run exercised the pause, the count of restarts and the verdict, without
+Docker.
 
 ### Burst Loads
 
@@ -4415,10 +4499,10 @@ shards:
 | 1 | `mixed-seed-42` (seed 42, `preserve-quorum`, 30 minutes) 60; `baseline-1` 3; `baseline-3` 4; `cluster-restart-1` 6; `cluster-restart-3` 7 |
 | 2 | `mixed-seed-45` (seed 45, `temporary-quorum-loss`) 60; `relocated-chain` 15; `leader-crash-1` 6; `leader-crash-3` 7; `follower-crash` 5; `observed-handoff` 12 |
 | 3 | `mixed-seed-136` (seed 136, `temporary-quorum-loss`) 60; `ingestor-owner-crash` 6; `ingestor-instances-owner-crash` 7; `emitter-owner-crash` 5; `stale-follower` 4; `former-owner-restart` 10 |
-| 4 | `mixed-rotating-preserve` 60; `rolling-restart-1` 5; `rolling-restart-3` 7; `backup-1` 4; `backup-3` 4 |
+| 4 | `mixed-rotating-preserve` 60; `rolling-restart-1` 5; `rolling-restart-3` 7; `backup-1` 4; `backup-3` 4; `paused-endpoint-1` 12 |
 | 5 | `mixed-rotating-temporary` 60; `mixed-burst-loss-leader-peer` 15; `pause-resume` 14 |
 | 6 | `partition-follower` 9; `partition-asymmetric` 7; `partition-leader` 7; `partition-quorum-loss` 8; `degraded-delay`, `degraded-jitter`, `degraded-random-loss`, `degraded-burst-loss`, `degraded-rate-limit`, `degraded-combined` 10 each |
-| 7 | `domain-time-1` 7; `domain-time-1-cluster-restart` 8; `domain-time-3` 7; `domain-time-3-cluster-restart` 10; `domain-time-3-voter-crash` 12; `domain-time-3-voter-pause` 20; `domain-time-3-voter-stop` 15 |
+| 7 | `domain-time-1` 7; `domain-time-1-cluster-restart` 8; `domain-time-3` 7; `domain-time-3-cluster-restart` 10; `domain-time-3-voter-crash` 12; `domain-time-3-voter-pause` 20; `domain-time-3-voter-stop` 15; `paused-endpoint-3` 12 |
 | 8 | `stateful-1` 20; `stateful-1-cluster-restart` 22; `stateful-3` 20; `stateful-3-owner-crash` 20 |
 | 9 | `stateful-3-owner-pause` 20; `stateful-3-owner-partition` 25; `stateful-3-cluster-restart` 22; `domain-time-3-voter-partition` 25 |
 | 10 | `backup-cycles-1` 10; `backup-cycles-3` 12; `restore-into-fresh-cluster` 12; `backup-under-owner-crash` 14; `restore-under-leader-crash` 12; `restore-under-owner-crash` 11; `restore-staging-volume` 11 |
@@ -4462,6 +4546,12 @@ A few soak entries need explanation:
   worker, runs against an image that still has the defect took under eleven minutes without the
   verifier self-check, which a suite runs once for every entry. About two of them went to moves that
   wait for their 30-second limit there. The first runs on the CI worker measure it again.
+- **`paused-endpoint-1` and `paused-endpoint-3`.** The chaos reproduction of [Keep every HTTP
+  record while a statement pauses its domain](https://app.clickup.com/t/1k5v1m78y5u), on one node
+  and on three, so an endpoint that drops or refuses posts during a pause cannot return unnoticed.
+  They join soak shards 4 and 7, the lightest, with 12 minutes each. On a developer worker, runs
+  against the image of the base revision took under six minutes, the verifier self-check included.
+  The first runs on the CI worker against the image of the fix measure them again.
 - **The repartition entries.** The [repartition](#repartition) runs join smoke shard 4 and soak
   shards 12, 13 and 15 to 18 with about two and a half times their duration.
   `repartition-holder-crash` first took 7 minutes 58 seconds on the CI worker, so it has 20
