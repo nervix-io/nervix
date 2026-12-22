@@ -837,8 +837,7 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
         (template.parametrizer.as_ref(), key.as_ref())
     {
         let followed = loop {
-            if let Ok(Some(followed)) =
-                runtime_handle.live_branch(domain, parametrizer, branch_key)
+            if let Ok(Some(followed)) = runtime_handle.live_branch(domain, parametrizer, branch_key)
             {
                 break followed;
             }
@@ -846,11 +845,7 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
                 .refresh_branch_partition_view(domain, parametrizer, branch_key)
                 .await
             {
-                Ok(()) => match runtime_handle.live_branch(
-                    domain,
-                    parametrizer,
-                    branch_key,
-                ) {
+                Ok(()) => match runtime_handle.live_branch(domain, parametrizer, branch_key) {
                     Ok(Some(followed)) => break followed,
                     Ok(None) => {
                         // A complete current-owner table says this branch was removed while
@@ -905,8 +900,7 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
         };
         if followed.owner_elsewhere && held_incarnation == Some(followed.incarnation) {
             owed_report = Some(OwedActivityReport::send(runtime_handle, &activity));
-        } else if let BranchActivityRecord::Refused(failure) =
-            activity.record(runtime_handle).await
+        } else if let BranchActivityRecord::Refused(failure) = activity.record(runtime_handle).await
         {
             runtime_handle.handle_internal_processor_error_for_acks(
                 domain,
@@ -1894,10 +1888,13 @@ async fn run_processor_branch_task(
         if let Some(ProcessorBranchInput { relay, batch, work }) = arrived {
             let accepting = branch.owner.node.in_domain(&domain);
             beside_commands!(commands, branch, events, now, |node| {
-                runtime_handle.inner.fault_injection.run_accepted_processor_input(
-                    &accepting,
-                    branch.accept_processor_input(&processor, node, &relay, batch),
-                )
+                runtime_handle
+                    .inner
+                    .fault_injection
+                    .run_accepted_processor_input(
+                        &accepting,
+                        branch.accept_processor_input(&processor, node, &relay, batch),
+                    )
             });
             // Under an ended key nothing holds rows back for an order that no longer applies: the
             // batch leaves while it still counts as work in motion.

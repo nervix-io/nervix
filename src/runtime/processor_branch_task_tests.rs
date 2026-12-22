@@ -2121,7 +2121,9 @@ mod owed_activity_reports {
 
         /// Hands the branch one batch whose activity report the test answers, and returns the
         /// answer's sender and what the batch's source hears.
-        async fn hand_owing_report(&self) -> (oneshot::Sender<BranchActivityRecord>, AckCompletion) {
+        async fn hand_owing_report(
+            &self,
+        ) -> (oneshot::Sender<BranchActivityRecord>, AckCompletion) {
             let (answer, answered) = oneshot::channel();
             let report = OwedActivityReport(AbortOnDropHandle::new(
                 nervix_primitives::task::spawn(async move {

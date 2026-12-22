@@ -235,10 +235,8 @@ impl LaneTask {
                 let Some(owed) = owed else {
                     return;
                 };
-                self.unconfirmed.push_back(UnconfirmedAcknowledgement {
-                    owed,
-                    record: None,
-                });
+                self.unconfirmed
+                    .push_back(UnconfirmedAcknowledgement { owed, record: None });
             }
             if let Some((sent, error)) = failed.take() {
                 // A stream that failed to open, or broke, opens again as every send towards another
@@ -483,10 +481,8 @@ impl LaneTask {
                     idle_writer = Some(writer);
                 }
                 Turn::Owed(Some(owed)) => {
-                    self.unconfirmed.push_back(UnconfirmedAcknowledgement {
-                        owed,
-                        record: None,
-                    });
+                    self.unconfirmed
+                        .push_back(UnconfirmedAcknowledgement { owed, record: None });
                 }
                 Turn::Owed(None) => {
                     // Every sender is gone, with the target that held them. What is unconfirmed is

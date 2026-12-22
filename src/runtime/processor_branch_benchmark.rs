@@ -45,8 +45,7 @@ use super::{
     RetainedStateOpening, Runtime, RuntimeEnvironment, RuntimeSettings, ScheduledStateAssignment,
     ScheduledStateIdentity, TaskStopWait, planning,
     processor_branch_task::{
-        BranchTaskInput, ProcessorBranchInput, ProcessorBranchStopMode,
-        stop_processor_branch_task,
+        BranchTaskInput, ProcessorBranchInput, ProcessorBranchStopMode, stop_processor_branch_task,
     },
 };
 use crate::{

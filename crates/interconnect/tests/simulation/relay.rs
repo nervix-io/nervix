@@ -1423,8 +1423,9 @@ fn unconfirmed_acknowledgements_go_again_in_order_on_the_next_stream() {
                         ready.send_replace(true);
                         let mut first_arrivals = Vec::new();
                         let mut arrivals = 0_usize;
-                        while first_arrivals.len() < usize::try_from(OWED_ACKNOWLEDGEMENTS)
-                            .assured("six acknowledgements fit usize")
+                        while first_arrivals.len()
+                            < usize::try_from(OWED_ACKNOWLEDGEMENTS)
+                                .assured("six acknowledgements fit usize")
                         {
                             nervix_primitives::task::consume_budget().await;
                             let received = timeout(HOST_DEADLINE, incoming.recv())
@@ -1512,7 +1513,9 @@ fn unconfirmed_acknowledgements_go_again_in_order_on_the_next_stream() {
                                 sender
                                     .send(
                                         &peer,
-                                        Envelope::Ack(registration.resolution(RemoteAckOutcome::Ack)),
+                                        Envelope::Ack(
+                                            registration.resolution(RemoteAckOutcome::Ack),
+                                        ),
                                     )
                                     .await
                             }));
@@ -1520,9 +1523,9 @@ fn unconfirmed_acknowledgements_go_again_in_order_on_the_next_stream() {
                             nervix_primitives::time::sleep(Duration::from_millis(1)).await;
                         }
                         for send in sends {
-                            send.await
-                                .assured("the send task completes")
-                                .assured("every acknowledgement is confirmed once the link returns");
+                            send.await.assured("the send task completes").assured(
+                                "every acknowledgement is confirmed once the link returns",
+                            );
                         }
                         trace.record("client", "every acknowledgement was confirmed");
                         done.send_replace(true);

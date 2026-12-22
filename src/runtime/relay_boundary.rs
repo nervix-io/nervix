@@ -128,13 +128,10 @@ impl RelayOwnerDelivery {
         batch: RelayRecordBatch,
         completion: RelayOwnerBatchCompletion,
     ) {
-        remote
-            .deliver(&runtime, &services, &batch)
-            .await
-            .discarded(
-                "the batch is acknowledged inside the fanout, and the owner task has no second \
-                 consumer for a rejected copy",
-            );
+        remote.deliver(&runtime, &services, &batch).await.discarded(
+            "the batch is acknowledged inside the fanout, and the owner task has no second \
+             consumer for a rejected copy",
+        );
         drop(completion);
     }
 
@@ -2678,7 +2675,9 @@ impl Runtime {
                 self.finish_owner_batch(domain, services, batch, removed);
                 RelayOwnerHandOn::Done(result)
             }
-            OwnerHandOn::Remote(remote) => RelayOwnerHandOn::Remote(RelayOwnerRemoteHandOn { remote }),
+            OwnerHandOn::Remote(remote) => {
+                RelayOwnerHandOn::Remote(RelayOwnerRemoteHandOn { remote })
+            }
         }
     }
 
@@ -3125,11 +3124,11 @@ impl OwnerHandOnRefusal {
 mod tests;
 
 #[cfg(test)]
-#[path = "relay_boundary_keepalive_tests.rs"]
-mod keepalive_tests;
-#[cfg(test)]
 #[path = "relay_boundary_hand_on_tests.rs"]
 mod hand_on_tests;
+#[cfg(test)]
+#[path = "relay_boundary_keepalive_tests.rs"]
+mod keepalive_tests;
 
 #[cfg(test)]
 #[path = "relay_task_stop_tests.rs"]

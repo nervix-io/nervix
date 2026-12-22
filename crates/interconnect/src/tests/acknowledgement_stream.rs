@@ -21,10 +21,7 @@ use super::*;
 
 /// The acknowledgement numbers `incoming` takes until it has taken each of `owed`, in the order
 /// each first arrived.
-async fn first_arrivals(
-    incoming: &mut mpsc::Receiver<ReceivedEnvelope>,
-    owed: &[u64],
-) -> Vec<u64> {
+async fn first_arrivals(incoming: &mut mpsc::Receiver<ReceivedEnvelope>, owed: &[u64]) -> Vec<u64> {
     let mut arrived = Vec::new();
     while !owed.iter().all(|ack_id| arrived.contains(ack_id)) {
         nervix_primitives::task::consume_budget().await;
@@ -59,9 +56,8 @@ async fn acknowledgements_owed_across_a_broken_link_reach_the_peer_in_order() {
         node_a.clone(),
         NodeEndpoint::new("localhost", transport_a.local_addr().port()),
     );
-    let resolution = |ack_id| {
-        Envelope::Ack(registration(ack_id, &node_a).resolution(RemoteAckOutcome::Ack))
-    };
+    let resolution =
+        |ack_id| Envelope::Ack(registration(ack_id, &node_a).resolution(RemoteAckOutcome::Ack));
 
     // The first acknowledgement opens the stream.
     let opened = transport_b.send(&node_a, resolution(1));

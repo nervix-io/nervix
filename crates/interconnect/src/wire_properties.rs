@@ -31,9 +31,9 @@ use strum::{EnumCount as _, IntoEnumIterator as _};
 
 use super::{
     AcknowledgementReceipt, ConnectionAccepted, ConnectionAnswer, ConnectionHello, Decoded,
-    RelayAdmissionRequest,
-    RelayAdmissionResponse, RelayGrantDisposition, RelayGrantRequest, RelayGrantResponse,
-    RelayMetadata, decode_aligned, decode_rkyv_within, encode_rkyv, validation_depth,
+    RelayAdmissionRequest, RelayAdmissionResponse, RelayGrantDisposition, RelayGrantRequest,
+    RelayGrantResponse, RelayMetadata, decode_aligned, decode_rkyv_within, encode_rkyv,
+    validation_depth,
 };
 use crate::{
     PoolClass, RelayAdmissionStatus, RelayDelivery, RelayGrantRefusal, RelayMessagePosition,
