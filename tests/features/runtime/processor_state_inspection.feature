@@ -21,9 +21,10 @@ Feature: Bounded typed reorderer and correlator state inspection
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
         FLUSH IMMEDIATE;
+      CREATE SCHEMA held_order ( sequence I64 );
       CREATE REORDERER held_notifications
         FROM incoming
-        BY input.sequence
+        BY SCHEMA held_order INHERIT sequence
         MAX TIME 10m
         PARAMETRIZED BY by_region
         TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
@@ -52,10 +53,10 @@ Feature: Bounded typed reorderer and correlator state inspection
     And the last state page reports private bytes and shared input
     And the last processor state section "pending" rows match
       """
-      {"branch":{"region":"east"},"fields":{"region":"east","sequence":3,"secret":"\u003cmasked\u003e","output":0,"order_key_1":3}}
-      {"branch":{"region":"east"},"fields":{"region":"east","sequence":1,"secret":"\u003cmasked\u003e","output":0,"order_key_1":1}}
-      {"branch":{"region":"west"},"fields":{"region":"west","sequence":2,"secret":"\u003cmasked\u003e","output":0,"order_key_1":2}}
-      {"branch":{"region":"west"},"fields":{"region":"west","sequence":1,"secret":"\u003cmasked\u003e","output":0,"order_key_1":1}}
+      {"branch":{"region":"east"},"fields":{"region":"east","sequence":3,"secret":"\u003cmasked\u003e","output":0},"ordering_key":{"sequence":3}}
+      {"branch":{"region":"east"},"fields":{"region":"east","sequence":1,"secret":"\u003cmasked\u003e","output":0},"ordering_key":{"sequence":1}}
+      {"branch":{"region":"west"},"fields":{"region":"west","sequence":2,"secret":"\u003cmasked\u003e","output":0},"ordering_key":{"sequence":2}}
+      {"branch":{"region":"west"},"fields":{"region":"west","sequence":1,"secret":"\u003cmasked\u003e","output":0},"ordering_key":{"sequence":1}}
       """
     And the last processor state releases every "pending" row "10m" after the earliest held row of its branch was received
     And the last processor state never carries the bytes of "east-three", "east-one", "west-two" or "west-one"
@@ -68,8 +69,8 @@ Feature: Bounded typed reorderer and correlator state inspection
     And the typed inspection used its unit owner and a remote page when the cluster permits it
     And the last processor state section "pending" rows match
       """
-      {"branch":{"region":"west"},"fields":{"region":"west","sequence":2,"secret":"\u003cmasked\u003e","output":0,"order_key_1":2}}
-      {"branch":{"region":"west"},"fields":{"region":"west","sequence":1,"secret":"\u003cmasked\u003e","output":0,"order_key_1":1}}
+      {"branch":{"region":"west"},"fields":{"region":"west","sequence":2,"secret":"\u003cmasked\u003e","output":0},"ordering_key":{"sequence":2}}
+      {"branch":{"region":"west"},"fields":{"region":"west","sequence":1,"secret":"\u003cmasked\u003e","output":0},"ordering_key":{"sequence":1}}
       """
     And the last inspection JSON is the complete typed envelope
     And client "reader" reads reorderer "held_notifications" state one row per page with unchanged complete counts
@@ -311,9 +312,10 @@ Feature: Bounded typed reorderer and correlator state inspection
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
         FLUSH IMMEDIATE;
+      CREATE SCHEMA steady_order ( sequence I64 );
       CREATE REORDERER steady_notifications
         FROM incoming
-        BY input.sequence
+        BY SCHEMA steady_order INHERIT sequence
         MAX TIME 300ms
         PARAMETRIZED BY by_region
         TO ordered INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
@@ -384,9 +386,10 @@ Feature: Bounded typed reorderer and correlator state inspection
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
         FLUSH IMMEDIATE;
+      CREATE SCHEMA held_order ( sequence I64 );
       CREATE REORDERER held_notifications
         FROM incoming
-        BY input.sequence
+        BY SCHEMA held_order INHERIT sequence
         MAX TIME 10m
         PARAMETRIZED BY by_region
         TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
@@ -506,9 +509,10 @@ Feature: Bounded typed reorderer and correlator state inspection
         ON QUIESCE BUFFER MAX SIZE 4MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE SCHEMA held_order ( value I64 );
       CREATE REORDERER held
         FROM incoming
-        BY input.value
+        BY SCHEMA held_order INHERIT value
         MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 64MiB;
@@ -561,9 +565,10 @@ Feature: Bounded typed reorderer and correlator state inspection
         ON QUIESCE BUFFER MAX SIZE 4MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE SCHEMA held_order ( value I64 );
       CREATE REORDERER held
         FROM incoming
-        BY input.value
+        BY SCHEMA held_order INHERIT value
         MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 64MiB;
@@ -617,9 +622,10 @@ Feature: Bounded typed reorderer and correlator state inspection
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
         FLUSH IMMEDIATE;
+      CREATE SCHEMA held_order ( sequence I64 );
       CREATE REORDERER held_notifications
         FROM incoming
-        BY input.sequence
+        BY SCHEMA held_order INHERIT sequence
         MAX TIME 10m
         PARAMETRIZED BY by_region
         TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
@@ -659,10 +665,10 @@ Feature: Bounded typed reorderer and correlator state inspection
     And the last processor state counts 4 rows in 2 branches
     And the last processor state section "pending" rows match
       """
-      {"branch":{"region":"east"},"fields":{"region":"east","sequence":3,"output":0,"order_key_1":3}}
-      {"branch":{"region":"east"},"fields":{"region":"east","sequence":1,"output":0,"order_key_1":1}}
-      {"branch":{"region":"west"},"fields":{"region":"west","sequence":2,"output":0,"order_key_1":2}}
-      {"branch":{"region":"west"},"fields":{"region":"west","sequence":1,"output":0,"order_key_1":1}}
+      {"branch":{"region":"east"},"fields":{"region":"east","sequence":3,"output":0},"ordering_key":{"sequence":3}}
+      {"branch":{"region":"east"},"fields":{"region":"east","sequence":1,"output":0},"ordering_key":{"sequence":1}}
+      {"branch":{"region":"west"},"fields":{"region":"west","sequence":2,"output":0},"ordering_key":{"sequence":2}}
+      {"branch":{"region":"west"},"fields":{"region":"west","sequence":1,"output":0},"ordering_key":{"sequence":1}}
       """
     When inspection client "reader" connects away from the last relay owner when possible
     Then within "5s" client "reader" sees reorderer "held_notifications" hold 4 rows
@@ -708,9 +714,10 @@ Feature: Bounded typed reorderer and correlator state inspection
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
         FLUSH IMMEDIATE;
+      CREATE SCHEMA held_order ( sequence I64 );
       CREATE REORDERER held_notifications
         FROM incoming
-        BY input.sequence
+        BY SCHEMA held_order INHERIT sequence
         MAX TIME 10m
         PARAMETRIZED BY by_region
         TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;

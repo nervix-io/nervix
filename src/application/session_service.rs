@@ -24,10 +24,10 @@ use nervix_client_wire::{
 use nervix_consensus::{Administrator, CommandExecutionTransactionTarget, Proposer};
 use nervix_interconnect::Transport;
 use nervix_models::{
-    BuiltinFunctionScope, CodecDirection, CommandExecutionReference, DomainName, Model, ModelIndex,
-    ModelKind, ModelName, NodeRef, PlacementPolicy, RelayQuestion, ReportedError,
-    RequestedResourceVersion, ResourceId, ResourceName, ResourceVersionStatus, SchemaField,
-    SemanticReference, Setting, Statement, TransactionPosition,
+    BuiltinFunctionScope, CodecDirection, CommandExecutionReference, DomainName, KeyedProcessor,
+    Model, ModelIndex, ModelKind, ModelName, NodeRef, PlacementPolicy, RelayQuestion,
+    ReportedError, RequestedResourceVersion, ResourceId, ResourceName, ResourceVersionStatus,
+    SchemaField, SemanticReference, Setting, Statement, TransactionPosition,
 };
 use nervix_plexus::{
     Token, Word,
@@ -357,7 +357,7 @@ pub(in crate::application) fn create_registry_error_response(
         | RegistryError::InvalidModel { .. } => {
             failed_at(format!("{err}"), find_identifier_span(query, model_id))
         }
-        RegistryError::DeduplicatorKey { .. } => {
+        RegistryError::ProcessorKey { .. } => {
             failed_at(format!("{err:#}"), find_identifier_span(query, model_id))
         }
         RegistryError::MissingReference { reference, .. } => {
@@ -600,12 +600,24 @@ impl CompletionSnapshot<'_> {
             SemanticReference::RelayField(relay_name) => {
                 self.relay_field_candidates(&relay_name, &prefix)
             }
-            SemanticReference::DeduplicatorInputField(name) => {
-                let node = NodeRef::new(ModelKind::Deduplicator, &name);
-                let Some(Model::Deduplicator(deduplicator)) = self.models.get(&node) else {
-                    return Vec::new();
+            SemanticReference::KeyInputField(processor) => {
+                let inputs = match &processor {
+                    KeyedProcessor::Deduplicator(name) => {
+                        let node = NodeRef::new(ModelKind::Deduplicator, name);
+                        let Some(Model::Deduplicator(deduplicator)) = self.models.get(&node) else {
+                            return Vec::new();
+                        };
+                        &deduplicator.from
+                    }
+                    KeyedProcessor::Reorderer(name) => {
+                        let node = NodeRef::new(ModelKind::Reorderer, name);
+                        let Some(Model::Reorderer(reorderer)) = self.models.get(&node) else {
+                            return Vec::new();
+                        };
+                        &reorderer.from
+                    }
                 };
-                let Some(relay) = deduplicator.from.first() else {
+                let Some(relay) = inputs.first() else {
                     return Vec::new();
                 };
                 self.relay_field_candidates(relay, &prefix)
@@ -615,6 +627,9 @@ impl CompletionSnapshot<'_> {
             }
             SemanticReference::StateTableColumn { target, table } => {
                 self.state_table_column_candidates(&target, &table, &prefix)
+            }
+            SemanticReference::StateTableOrderingKeyField(reorderer) => {
+                self.state_table_ordering_key_candidates(&reorderer, &prefix)
             }
             SemanticReference::BuiltinFunction(scope) => {
                 let mut names = FunctionName::ordinary_completion_names();

@@ -31,7 +31,8 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
-      CREATE REORDERER counted FROM readings BY input.value MAX TIME 1h
+      CREATE SCHEMA counted_key ( value I64 );
+      CREATE REORDERER counted FROM readings BY SCHEMA counted_key INHERIT value MAX TIME 1h
         PARAMETRIZED BY by_tenant TO summaries INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       START;
       """
@@ -286,7 +287,8 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
-      CREATE REORDERER order_rows FROM readings BY input.value MAX TIME 1h
+      CREATE SCHEMA order_rows_key ( value I64 );
+      CREATE REORDERER order_rows FROM readings BY SCHEMA order_rows_key INHERIT value MAX TIME 1h
         PARAMETRIZED BY by_tenant TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       START;
       """

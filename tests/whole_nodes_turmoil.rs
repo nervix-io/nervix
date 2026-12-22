@@ -3206,6 +3206,7 @@ async fn branch_following_plan(
 const HOLDING_GRAPH: &str = "
     CREATE SCHEMA tenant_event ( tenant STRING, value I64 );
     CREATE SCHEMA tenant_branch ( tenant STRING );
+    CREATE SCHEMA event_order ( value I64 );
     CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 1h MAX BRANCHES 16 EVICT LRU;
     CREATE RELAY incoming SCHEMA tenant_event PARAMETRIZED BY by_tenant;
     CREATE RELAY answers SCHEMA tenant_event PARAMETRIZED BY by_tenant;
@@ -3217,7 +3218,7 @@ const HOLDING_GRAPH: &str = "
         ON QUIESCE SUSPEND TIMESTAMP NOW
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
-    CREATE REORDERER held FROM incoming DETACHED BY input.value MAX TIME 10m
+    CREATE REORDERER held FROM incoming DETACHED BY SCHEMA event_order INHERIT value MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
     CREATE CORRELATOR pairs LEFT FROM incoming RIGHT FROM answers DETACHED

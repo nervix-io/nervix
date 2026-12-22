@@ -1254,8 +1254,9 @@ mod tests {
         ArmOwner {
             kind: ModelKind::Reorderer,
             route: None,
-            statement: "CREATE REORDERER handling FROM readings BY input.id MAX TIME 10s \
-                        UNPARAMETRIZED {arms} TO totals INHERIT id, amount FLUSH IMMEDIATE;",
+            statement: "CREATE REORDERER handling FROM readings BY SCHEMA reading INHERIT ALL MAX \
+                        TIME 10s UNPARAMETRIZED {arms} TO totals INHERIT id, amount FLUSH \
+                        IMMEDIATE;",
         },
         ArmOwner {
             kind: ModelKind::WindowProcessor,
@@ -1314,8 +1315,9 @@ mod tests {
         ArmOwner {
             kind: ModelKind::Reorderer,
             route: Some("totals"),
-            statement: "CREATE REORDERER handling FROM readings BY input.id MAX TIME 10s \
-                        UNPARAMETRIZED TO totals INHERIT id, amount FLUSH IMMEDIATE {arms};",
+            statement: "CREATE REORDERER handling FROM readings BY SCHEMA reading INHERIT ALL MAX \
+                        TIME 10s UNPARAMETRIZED TO totals INHERIT id, amount FLUSH IMMEDIATE \
+                        {arms};",
         },
         ArmOwner {
             kind: ModelKind::WindowProcessor,

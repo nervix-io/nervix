@@ -1069,9 +1069,12 @@ async fn a_state_condition_returns_the_records_it_read() {
     let filter = ProcessorStateTableFilter {
         filter: crate::runtime::state_table_filter::CompiledStateTableFilter::compile(
             &condition,
-            true,
-            &[tenant],
-            &fields,
+            crate::runtime::state_table_filter::StateTableScopes {
+                parametrized: true,
+                branch: &[tenant],
+                state: &fields,
+                ordering_key: &[],
+            },
             None,
         )
         .assured("the condition compiles against the state table"),
