@@ -9,8 +9,8 @@
 //!   insert every write becomes under the emitter's `BATCH` limits and the size of one protocol
 //!   message, its parameters and their exact encoded size, the `ON CONFLICT` clause of a conflict
 //!   action, statement deadlines and the classification of every answer by its declared SQLSTATE.
-//! - **Depends on.** The connector contract, vocabulary values, Arrow arrays, `error-stack`, Tokio
-//!   and the `sqlx` driver.
+//! - **Depends on.** The connector contract, vocabulary values, Arrow arrays, the node's bounded
+//!   executor, `error-stack`, Tokio and the `sqlx` driver.
 //! - **Must not know.** Runtime batches, relays, branches, schedules, registry state, or another
 //!   connector implementation.
 
@@ -28,10 +28,12 @@
 #![cfg_attr(
     nervix_lint,
     nervix::host_services(
+        executor,
         metrics,
         pool,
-        reason = "the Postgres table emitter writes through the pool its host leased for it and \
-                  records the inserts it prepares"
+        reason = "the Postgres table emitter writes through the pool its host leased for it, \
+                  which looks at refused TLS files on the node's bounded executor, and records \
+                  the inserts it prepares"
     )
 )]
 
@@ -49,6 +51,7 @@ use nervix_connector::{
     RowEmitter, RowRequest, RowRequestLimits, client_tls_paths, optional_bool_client_config_value,
     optional_client_config_value,
 };
+use nervix_execution::Executor;
 use nervix_models::{
     ClientConfigEntry, ClientConfigSchemaError, ClientDeadline, ClientPoolBounds, ConnectorKind,
     ConnectorOutcome, EmitterBatchPolicy, ExternalErrorCode, ExternalResponseCode, FieldPath,
@@ -66,9 +69,11 @@ use url::Url;
 
 mod bindings;
 mod statement_deadline;
+mod tls_files;
 
 use bindings::{Bindings, BindingsSql, add_bytes, count};
 use statement_deadline::PostgresStatementDeadline;
+use tls_files::PostgresTlsFiles;
 
 const POSTGRES: ConnectorKind = PostgresPool::CONNECTOR;
 
@@ -103,6 +108,8 @@ pub struct PostgresPool {
     /// The deadline each checkout keeps, which one that runs out of it names.
     checkout: ConfiguredDeadline,
     statement: Option<PostgresStatementDeadline>,
+    /// The TLS files the driver reads for every connection it opens.
+    tls_files: PostgresTlsFiles,
 }
 
 /// One connection borrowed from the shared pool, returned to it when this is dropped.
@@ -159,13 +166,14 @@ impl PooledClient for PostgresPool {
 
     type OpenError = EmitterOpenError;
 
-    /// The driver resolves and dials the server itself, so the pool takes nothing from its node.
+    /// The driver resolves and dials the server itself, so the pool takes from its node only the
+    /// executor that looks at the TLS files the driver refused.
     async fn open(
         config: &[ClientConfigEntry],
         bounds: ClientPoolBounds,
-        _host: &PooledClientHost,
+        host: &PooledClientHost,
     ) -> EmitterStartResult<Self> {
-        Self::open(config, bounds).await
+        Self::open(config, bounds, host.executor()).await
     }
 }
 
@@ -578,10 +586,12 @@ impl PostgresPool {
     /// Open the node's shared Postgres pool for one named client, sized by its declared bounds.
     ///
     /// SQLx's own pool enforces the ceiling and treats its connections as [`PostgresPoolPolicy`]
-    /// describes, retiring them within the same maximum.
+    /// describes, retiring them within the same maximum. When the driver refuses the client's TLS
+    /// files, `executor` looks at them.
     pub async fn open(
         config: &[ClientConfigEntry],
         bounds: ClientPoolBounds,
+        executor: &Executor,
     ) -> EmitterStartResult<Self> {
         let Some(addr) = optional_client_config_value(config, POSTGRES_ADDRESS_KEY) else {
             let cause = ClientConfigSchemaError::MissingRequired {
@@ -595,6 +605,7 @@ impl PostgresPool {
         };
         let PostgresConnectionOptions { driver, statement } = connect_options(addr, config)?;
         let policy = PostgresPoolPolicy::read(config)?;
+        let tls_files = PostgresTlsFiles::new(&driver, executor.clone());
         let opened = policy.pool_options(bounds).connect_with(driver).await;
         match opened {
             Ok(connections) => Ok(Self {
@@ -602,6 +613,7 @@ impl PostgresPool {
                 places: ClientPlaces::new(bounds.maximum()),
                 checkout: policy.checkout,
                 statement,
+                tls_files,
             }),
             Err(source) => {
                 let failed = if refuses_setup(&source) {
@@ -613,7 +625,10 @@ impl PostgresPool {
                         connector: POSTGRES.keyword(),
                     }
                 };
-                Err(checkout_failure(source, policy.checkout, failed))
+                match tls_files.refusal(&source).await {
+                    Some(refusal) => Err(refusal.change_context(failed)),
+                    None => Err(checkout_failure(source, policy.checkout, failed)),
+                }
             }
         }
     }
@@ -638,7 +653,10 @@ impl PostgresPool {
                         connector: POSTGRES.keyword(),
                     }
                 };
-                Err(checkout_failure(source, self.checkout, failed))
+                match self.tls_files.refusal(&source).await {
+                    Some(refusal) => Err(refusal.change_context(failed)),
+                    None => Err(checkout_failure(source, self.checkout, failed)),
+                }
             }
         }
     }

@@ -627,7 +627,7 @@ impl EmitterConnectorContext {
 }
 
 /// How an emitter describes `error`. Entity failures name the exact entity. Other failures
-/// use the connector's description, the TLS file the node could not read with the reason, the
+/// use the connector's description, the TLS file the node cannot use with the reason, the
 /// unavailable host service or client, or the outer context.
 #[cfg_attr(
     nervix_lint,
@@ -643,8 +643,8 @@ pub(super) fn emitter_error_message<C: error_stack::Context>(error: &Report<C>) 
     if let Some(attached) = emitter_attached_message(error) {
         return attached;
     }
-    if let Some(unreadable) = ClientConfigError::unreadable_tls_file(error) {
-        return unreadable;
+    if let Some(unusable) = ClientConfigError::unusable_tls_file(error) {
+        return unusable;
     }
     for frame in error.frames() {
         if let Some(refused) = frame.downcast_ref::<HostServiceError>() {

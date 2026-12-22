@@ -214,6 +214,7 @@ enum ExactValue {
     String(String),
     Datetime(String),
     Duration(i64),
+    Decimal(nervix_models::RemoteDecimal),
     F32(u32),
     F64(u64),
     Array(Vec<ExactValue>),
@@ -235,6 +236,7 @@ impl ExactValue {
             RemoteRuntimeValue::String(v) => Self::String(v.clone()),
             RemoteRuntimeValue::Datetime(v) => Self::Datetime(v.clone()),
             RemoteRuntimeValue::Duration(v) => Self::Duration(*v),
+            RemoteRuntimeValue::Decimal(v) => Self::Decimal(**v),
             RemoteRuntimeValue::F32(v) => Self::F32(v.to_bits()),
             RemoteRuntimeValue::F64(v) => Self::F64(v.to_bits()),
             RemoteRuntimeValue::Array(values) => {
@@ -260,6 +262,7 @@ impl ExactValue {
             RemoteRuntimeElementValue::String(v) => Self::String(v.clone()),
             RemoteRuntimeElementValue::Datetime(v) => Self::Datetime(v.clone()),
             RemoteRuntimeElementValue::Duration(v) => Self::Duration(*v),
+            RemoteRuntimeElementValue::Decimal(v) => Self::Decimal(**v),
             RemoteRuntimeElementValue::F32(v) => Self::F32(v.to_bits()),
             RemoteRuntimeElementValue::F64(v) => Self::F64(v.to_bits()),
             RemoteRuntimeElementValue::Array(values) => {
@@ -536,8 +539,8 @@ fn registration(arbitrary: &mut Arbitrary<'_>) -> RemoteAckRegistration {
 }
 
 /// A branch key as the wire carries it, or none. The wire carries whatever a peer wrote, so a
-/// field may hold any name, any datetime text and any float bit pattern; the receiving runtime
-/// validates the key against what a branch is.
+/// field may hold any name, any datetime text, any decimal digits and any float bit pattern; the
+/// receiving runtime validates the key against what a branch is.
 fn branch_key(arbitrary: &mut Arbitrary<'_>) -> nervix_models::RemoteBranchKey {
     if !arbitrary.entropy().flag() {
         return nervix_models::RemoteBranchKey::Unparametrized;
@@ -571,7 +574,7 @@ fn branch_key(arbitrary: &mut Arbitrary<'_>) -> nervix_models::RemoteBranchKey {
 
 fn remote_value(arbitrary: &mut Arbitrary<'_>, depth: u8) -> RemoteRuntimeValue {
     let collections = if depth == 0 { 0 } else { 2 };
-    let choice = arbitrary.entropy().byte() % (14 + collections);
+    let choice = arbitrary.entropy().byte() % (15 + collections);
     match choice {
         0 => RemoteRuntimeValue::U8(arbitrary.entropy().byte()),
         1 => RemoteRuntimeValue::I8(i8::from_le_bytes([arbitrary.entropy().byte()])),
@@ -589,7 +592,8 @@ fn remote_value(arbitrary: &mut Arbitrary<'_>, depth: u8) -> RemoteRuntimeValue 
         )))),
         12 => RemoteRuntimeValue::F64(f64::from_bits(arbitrary.entropy().any_u64())),
         13 => RemoteRuntimeValue::Duration(arbitrary.entropy().any_i64()),
-        14 => RemoteRuntimeValue::Array(elements(arbitrary, depth)),
+        14 => RemoteRuntimeValue::Decimal(Box::new(remote_decimal(arbitrary.entropy()))),
+        15 => RemoteRuntimeValue::Array(elements(arbitrary, depth)),
         _ => RemoteRuntimeValue::Vec(elements(arbitrary, depth)),
     }
 }
@@ -608,7 +612,7 @@ fn elements(arbitrary: &mut Arbitrary<'_>, depth: u8) -> Vec<RemoteRuntimeElemen
 
 fn remote_element(arbitrary: &mut Arbitrary<'_>, depth: u8) -> RemoteRuntimeElementValue {
     let collections = if depth == 0 { 0 } else { 2 };
-    let choice = arbitrary.entropy().byte() % (14 + collections);
+    let choice = arbitrary.entropy().byte() % (15 + collections);
     match choice {
         0 => RemoteRuntimeElementValue::U8(arbitrary.entropy().byte()),
         1 => RemoteRuntimeElementValue::I8(i8::from_le_bytes([arbitrary.entropy().byte()])),
@@ -626,8 +630,18 @@ fn remote_element(arbitrary: &mut Arbitrary<'_>, depth: u8) -> RemoteRuntimeElem
         )))),
         12 => RemoteRuntimeElementValue::F64(f64::from_bits(arbitrary.entropy().any_u64())),
         13 => RemoteRuntimeElementValue::Duration(arbitrary.entropy().any_i64()),
-        14 => RemoteRuntimeElementValue::Array(elements(arbitrary, depth)),
+        14 => RemoteRuntimeElementValue::Decimal(Box::new(remote_decimal(arbitrary.entropy()))),
+        15 => RemoteRuntimeElementValue::Array(elements(arbitrary, depth)),
         _ => RemoteRuntimeElementValue::Vec(elements(arbitrary, depth)),
+    }
+}
+
+/// A decimal as a peer may write it: any precision, scale and unscaled bytes.
+fn remote_decimal(entropy: &mut Entropy<'_>) -> nervix_models::RemoteDecimal {
+    nervix_models::RemoteDecimal {
+        precision: entropy.byte(),
+        scale: entropy.byte(),
+        unscaled: bytes(entropy),
     }
 }
 

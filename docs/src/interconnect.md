@@ -640,6 +640,11 @@ The fingerprint also covers the `DURATION` type: the Models that declare it or w
 literal, and the duration values branch keys, relay payloads, materialized records and other
 runtime values carry between nodes as signed nanoseconds.
 
+The fingerprint also covers the `DECIMAL` type: the Models that declare it with its precision and
+scale, the `Decimal128` and `Decimal256` columns of relay payloads, and the decimal values branch
+keys, materialized records and other runtime values carry between nodes as their unscaled integer
+with its digits. A receiver refuses a value that holds more digits than its declared precision.
+
 The fingerprint also covers bounded entity labels on configuration Models and the typed label edits retained in transactions, with their committed acceptance limits. It identifies the combined label, inferencer-description, inferencer state page, listener-capability, licensing stop-gate, licensing transition (a quota reduction or a removed capability), node-record and inherited partition-topology contract; metadata-only edits preserve the execution and state identities those reports observe.
 
 All nodes in a running cluster use one current wire contract. A fixed fingerprint covers the set of

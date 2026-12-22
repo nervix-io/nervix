@@ -132,6 +132,12 @@ pub const MYSQL_STORE_ENCODINGS: StoreEncodings = {
                     reason: "no MySQL column holds a DURATION losslessly",
                 },
             ),
+            ScalarEncoding::new(
+                S::Decimal,
+                E::Rejected {
+                    reason: "a MySQL emitter writes no DECIMAL",
+                },
+            ),
         ],
         "recursive JSON text",
         JSON_TEXT_ELEMENTS,

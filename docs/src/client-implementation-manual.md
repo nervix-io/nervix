@@ -629,10 +629,13 @@ fields of the branch key in key order. Every later batch is positional against t
   - only a nullable field holds `NullCell`;
   - every other cell holds exactly the cell type of its field's declared type, and a fixed-length
     list holds exactly its declared number of elements;
+  - a `DecimalCell` holds 16 bytes for a field whose precision is at most 38 and 32 above it, and
+    its unscaled integer has no more digits than the field's precision;
   - a list element is never `NullCell` or `RedactedCell`.
 - **R-3.** A client MUST NOT convert a value to another type while reading it. An integer keeps its
   width and signedness, a `DATETIME` is signed nanoseconds since the Unix epoch in UTC, a `DURATION`
-  is a signed count of nanoseconds, never a unit-converted or floating-point length, a `STRING`
+  is a signed count of nanoseconds, never a unit-converted or floating-point length, a `DECIMAL` is
+  its exact number, its cell's unscaled integer under its field's scale, never a float, a `STRING`
   is UTF-8 that may contain NUL, and a `BYTES` value is raw octets that may be empty or not UTF-8.
 - **R-4.** A client MUST keep a null value, a withheld value, and a present value distinct in its
   data model. A presentation MAY render a withheld value as a placeholder such as `"<masked>"`.
@@ -649,6 +652,7 @@ fields of the branch key in key order. Every later batch is positional against t
 | `BYTES` | `BytesCell` | Raw octets |
 | `DATETIME` | `DatetimeCell` | Signed Unix nanoseconds in UTC |
 | `DURATION` | `DurationCell` | Signed nanoseconds |
+| `DECIMAL<p, s>` | `DecimalCell` | The unscaled integer, two's complement little-endian: 16 bytes for `p` up to 38, 32 above; the field's `DecimalFieldType` gives `p` and `s` |
 | Fixed-length list | `ListCell` | Exactly the declared number of elements, each a cell of the element type |
 | Variable-length list | `ListCell` | Any number of elements, each a cell of the element type |
 
@@ -670,6 +674,7 @@ lists, a NaN with a payload, infinity, and nullable and sensitive branch key fie
 | C and C++ | Strings may contain NUL, and the binding never terminates them. | Use the length every accessor returns; never treat a value as a C string. |
 | Python | A `memoryview` borrows memory it does not own. | Keep the object that owns the buffer alive for as long as the view is used. |
 | Python | `datetime.timedelta` holds whole microseconds. | Keep a `DURATION` as an `int` of nanoseconds. |
+| Every runtime | A binary float holds most decimal fractions only approximately, and a 256-bit decimal exceeds every primitive integer. | Read a `DECIMAL` into the runtime's exact decimal type, `decimal.Decimal`, `BigDecimal` or `java.math.BigDecimal`, from its canonical text or its unscaled integer and scale, never through a float. |
 | Every runtime | A borrowed value reads the frame it was verified in. | Keep the frame alive, and unchanged, while any borrowed value is used, and copy what must outlive it. |
 
 ## Domain Clock Attachment
@@ -1277,8 +1282,10 @@ it. A CPython host follows these rules instead:
   and `uncertainty` raise `TypeMismatchError` otherwise.
 - **N-5.** A host that exchanges Arrow data through the PyCapsule interface MUST give a submission
   the producer's field names in order, exactly its types, `timestamp[ns, tz=+00:00]` for a
-  `DATETIME`, `duration[ns]` for a `DURATION`, and no null in a required field or in any list
-  element. The package refuses anything else with `InvalidArgumentError` before it sends a batch. A
+  `DATETIME`, `duration[ns]` for a `DURATION`, `decimal128(p, s)` up to 38 digits and
+  `decimal256(p, s)` above for a `DECIMAL<p, s>`, holding no value with more digits than `p`, and no
+  null in a required field or in any list element. The package refuses anything else with
+  `InvalidArgumentError` before it sends a batch. A
   rows event's Arrow export marks every sensitive field nullable and reads a withheld value as a
   null; a host MUST read `states` to tell a withheld value from a null.
 

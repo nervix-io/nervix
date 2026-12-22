@@ -13,7 +13,7 @@
 use arrow_buffer::BooleanBufferBuilder;
 use error_stack::ResultExt as _;
 use nervix_connector::{PropertyValue, TypedRecordHeader};
-use nervix_models::HeaderValues;
+use nervix_models::{DecimalType, DecimalValue, HeaderValues};
 
 use super::*;
 
@@ -1348,9 +1348,12 @@ fn typed_emitter_headers(
             VmTypedArray::Datetime(values) => {
                 PropertyValue::Datetime(Timestamp::from_unix_nanos(non_null!(values)))
             }
+            // The registry refuses a header write of any of these types before the commit.
             VmTypedArray::Float32(_)
             | VmTypedArray::Float64(_)
             | VmTypedArray::Duration(_)
+            | VmTypedArray::Decimal128(_)
+            | VmTypedArray::Decimal256(_)
             | VmTypedArray::Generic(_)
             | VmTypedArray::Uninitialized { .. } => {
                 return Err(Report::new(EmitterHeaderError::ArgumentTypes));
@@ -1550,6 +1553,68 @@ pub(super) fn append_filter_map_duration(
     }
 }
 
+/// Appends a decimal to a decimal column of `data_type`, refusing a value of other digits, which
+/// is no value of the column's type.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "external Arrow builders own their generic data access effects, and `unscaled` \
+                  only reads the value's unscaled integer"
+    )
+)]
+fn append_filter_map_decimal<B>(
+    builder: &mut dyn ArrayBuilder,
+    data_type: &ArrowDataType,
+    value: Option<&RuntimeValue>,
+    field: &arrow_schema::Field,
+    unscaled: impl FnOnce(&DecimalValue) -> Option<B::Native>,
+) -> error_stack::Result<(), RuntimeSchemaError>
+where
+    B: arrow_array::types::DecimalType,
+{
+    let builder = builder
+        .as_any_mut()
+        .downcast_mut::<arrow_array::builder::PrimitiveBuilder<B>>()
+        .ok_or_else(|| {
+            Report::new(RuntimeSchemaError::ArrowBuilderTypeMismatch {
+                field: field.name().clone(),
+                expected: data_type.clone(),
+            })
+        })?;
+    let location = || RuntimeValueLocation::VmInputField {
+        field: field.name().clone(),
+        elements: Vec::new(),
+    };
+    let Some(expected) = DecimalType::of_arrow(data_type) else {
+        return Err(Report::new(RuntimeSchemaError::UnsupportedArrowType {
+            data_type: data_type.clone(),
+        }));
+    };
+    match value {
+        None => {
+            builder.append_null();
+            Ok(())
+        }
+        Some(RuntimeValue::Decimal(value)) if DecimalType::from(value.digits()) == expected => {
+            match unscaled(value) {
+                Some(unscaled) => {
+                    builder.append_value(unscaled);
+                    Ok(())
+                }
+                None => Err(Report::new(RuntimeSchemaError::RuntimeValueOutOfRange {
+                    location: location(),
+                    expected: ParseAsType::Decimal(expected),
+                })),
+            }
+        }
+        Some(value) => Err(Report::new(RuntimeSchemaError::RuntimeValueTypeMismatch {
+            location: location(),
+            expected: ParseAsType::Decimal(expected),
+            found: value.kind(),
+        })),
+    }
+}
+
 #[cfg_attr(
     nervix_lint,
     nervix::dispatch(
@@ -1604,6 +1669,16 @@ pub(super) fn append_filter_map_nested_value(
         ArrowDataType::Duration(arrow_schema::TimeUnit::Nanosecond) => {
             append_primitive!(DurationNanosecondBuilder, append_filter_map_duration)
         }
+        ArrowDataType::Decimal128(_, _) => append_filter_map_decimal::<
+            arrow_array::types::Decimal128Type,
+        >(builder, data_type, value, field, |value| {
+            value.unscaled_i128()
+        }),
+        ArrowDataType::Decimal256(_, _) => append_filter_map_decimal::<
+            arrow_array::types::Decimal256Type,
+        >(builder, data_type, value, field, |value| {
+            Some(value.unscaled())
+        }),
         ArrowDataType::List(element) => {
             let builder = builder
                 .as_any_mut()

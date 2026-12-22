@@ -735,6 +735,65 @@ static void test_boundary_fields_and_arguments(void) {
     HOLD(nx_cancel, longest);
 }
 
+static void test_boundary_decimal_fields_text_and_words(void) {
+    nx_fields *fields = nx_fields_new();
+    HOLD(nx_fields, fields);
+    // ANCHOR: decimal_fields
+    /* DECIMAL<10, 2> holds ten digits, two of them after the point. */
+    suite_check(nx_fields_add_decimal(fields, suite_bytes("price"), 5, 10, 2, false, false));
+    /* VEC<DECIMAL<40, 4>> is a list, then its decimal element. */
+    suite_check(nx_fields_add(fields, suite_bytes("fees"), 4, NX_TYPE_LIST, 0, false, false));
+    suite_check(nx_fields_element_decimal(fields, 40, 4));
+    // ANCHOR_END: decimal_fields
+    /* A decimal names its digits, so a bare NX_TYPE_DECIMAL level names none and is refused. */
+    suite_kind(nx_fields_add(fields, suite_bytes("bare"), 4, NX_TYPE_DECIMAL, 0, false, false),
+               NX_ERROR_INVALID_ARGUMENT);
+    suite_kind(nx_fields_add_decimal(fields, suite_bytes("wide"), 4, 77, 2, false, false),
+               NX_ERROR_INVALID_ARGUMENT);
+    suite_kind(nx_fields_add_decimal(fields, suite_bytes("odd"), 3, 10, 11, false, false),
+               NX_ERROR_INVALID_ARGUMENT);
+    suite_check(nx_fields_add(fields, suite_bytes("more"), 4, NX_TYPE_LIST, 0, false, false));
+    suite_kind(nx_fields_element(fields, NX_TYPE_DECIMAL, 0), NX_ERROR_INVALID_ARGUMENT);
+    suite_kind(nx_fields_element_decimal(fields, 0, 0), NX_ERROR_INVALID_ARGUMENT);
+
+    // ANCHOR: decimal_text_and_words
+    /* 19.90 under DECIMAL<10, 2> is the unscaled integer 1990 in 16 native-order bytes. */
+    uint8_t words[16];
+    suite_check(nx_decimal_words(suite_bytes("19.9"), 4, 10, 2, words, sizeof words));
+    size_t text_len = 0;
+    suite_check(nx_decimal_text(words, sizeof words, 10, 2, NULL, 0, &text_len));
+    uint8_t text[16];
+    REQUIRE(text_len <= sizeof text);
+    suite_check(nx_decimal_text(words, sizeof words, 10, 2, text, sizeof text, &text_len));
+    REQUIRE(suite_equal(text, text_len, "19.90"));
+    // ANCHOR_END: decimal_text_and_words
+    __int128 unscaled = 0;
+    memcpy(&unscaled, words, sizeof unscaled);
+    REQUIRE(unscaled == 1990);
+    uint8_t wide[32];
+    suite_check(nx_decimal_words(suite_bytes("-0.0001"), 7, 40, 4, wide, sizeof wide));
+    for (size_t i = 0; i < sizeof wide; ++i) REQUIRE(wide[i] == 0xff);
+    suite_check(nx_decimal_text(wide, sizeof wide, 40, 4, text, sizeof text, &text_len));
+    REQUIRE(suite_equal(text, text_len, "-0.0001"));
+    /* Text is read exactly: a digit the scale would lose, or one too many before the point, is
+     * refused rather than rounded, and words of the other width or with too many digits too. */
+    suite_kind(nx_decimal_words(suite_bytes("19.999"), 6, 10, 2, words, sizeof words),
+               NX_ERROR_INVALID_ARGUMENT);
+    suite_kind(nx_decimal_words(suite_bytes("100000000"), 9, 10, 2, words, sizeof words),
+               NX_ERROR_INVALID_ARGUMENT);
+    suite_kind(nx_decimal_words(suite_bytes("19.9"), 4, 10, 2, wide, sizeof wide),
+               NX_ERROR_INVALID_ARGUMENT);
+    unscaled = (__int128)10000000000;
+    memcpy(words, &unscaled, sizeof unscaled);
+    suite_kind(nx_decimal_text(words, sizeof words, 10, 2, text, sizeof text, &text_len),
+               NX_ERROR_INVALID_ARGUMENT);
+    /* A buffer below the text's length is refused after the length it needs is written. */
+    suite_check(nx_decimal_words(suite_bytes("19.9"), 4, 10, 2, words, sizeof words));
+    suite_kind(nx_decimal_text(words, sizeof words, 10, 2, text, 2, &text_len),
+               NX_ERROR_INVALID_ARGUMENT);
+    REQUIRE(text_len == 5);
+}
+
 /* ABI enums are signed discriminants: every named state is positive and distinguishable from
  * the others in its domain. The live cases below hold returned states to their actual meaning;
  * this boundary case also holds the full header vocabulary to those representation guarantees. */
@@ -1415,6 +1474,85 @@ static void suite_await_held_rows(nx_session *session) {
         nanosleep(&pause, NULL);
     }
     suite_require(false, "the reorderer held both rows within 120 seconds");
+}
+
+/* A producer's schema names each decimal level's digits, its builder takes unscaled words in
+ * native byte order, and a value with more digits than its field is refused before it is sent. */
+static void test_decimal_columns_carry_their_digits_through_a_producer(void) {
+    nx_session *session = suite_connect(NULL, NULL);
+    const char *domain = suite_env("NERVIX_PROBE_DOMAIN");
+    suite_completed(session, "CREATE SCHEMA c_quote ( price DECIMAL<10, 2>, fees VEC<DECIMAL<40, 4>> );");
+    suite_completed(session, "CREATE RELAY c_quotes SCHEMA c_quote UNPARAMETRIZED;");
+    suite_completed(session,
+        "CREATE CLIENT PRODUCER INGESTOR c_quotes_in FROM SCHEMA c_quote "
+        "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
+        "TIMESTAMP NOW TO c_quotes INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;");
+    nx_fields *fields = nx_fields_new();
+    HOLD(nx_fields, fields);
+    suite_check(nx_fields_add_decimal(fields, suite_bytes("price"), 5, 10, 2, false, false));
+    suite_check(nx_fields_add(fields, suite_bytes("fees"), 4, NX_TYPE_LIST, 0, false, false));
+    suite_check(nx_fields_element_decimal(fields, 40, 4));
+    nx_producer *producer = NULL;
+    const char *name = "c_quotes_in";
+    suite_check(nx_session_open_ingestor(session, suite_bytes(domain), strlen(domain),
+                  suite_bytes(name), strlen(name), fields, 1, 1u << 20,
+                  suite_deadline(120000), &producer));
+    HOLD(nx_producer, producer);
+    nx_schema *schema = NULL;
+    suite_check(nx_producer_schema(producer, &schema));
+    HOLD(nx_schema, schema);
+    // ANCHOR: decimal_digits
+    nx_type type = NX_TYPE_U8;
+    uint32_t length = 0;
+    suite_check(nx_schema_field_level(schema, NX_PART_ROWS, 0, 0, &type, &length));
+    REQUIRE(type == NX_TYPE_DECIMAL);
+    uint8_t precision = 0, scale = 0;
+    suite_check(nx_schema_field_level_decimal(schema, NX_PART_ROWS, 0, 0, &precision, &scale));
+    REQUIRE(precision == 10 && scale == 2);
+    // ANCHOR_END: decimal_digits
+    suite_check(nx_schema_field_level_decimal(schema, NX_PART_ROWS, 1, 1, &precision, &scale));
+    REQUIRE(precision == 40 && scale == 4);
+    suite_kind(nx_schema_field_level_decimal(schema, NX_PART_ROWS, 1, 0, &precision, &scale),
+               NX_ERROR_TYPE);
+    suite_kind(nx_schema_field_level_decimal(schema, NX_PART_ROWS, 1, 2, &precision, &scale),
+               NX_ERROR_INVALID_ARGUMENT);
+
+    // ANCHOR: decimal_column
+    uint8_t prices[32];
+    suite_check(nx_decimal_words(suite_bytes("19.99"), 5, 10, 2, prices, 16));
+    suite_check(nx_decimal_words(suite_bytes("-0.05"), 5, 10, 2, prices + 16, 16));
+    uint8_t fees[32];
+    suite_check(nx_decimal_words(suite_bytes("0.0001"), 6, 40, 4, fees, sizeof fees));
+    uint64_t lists[] = {0, 1, 1};
+    nx_batch_builder *builder = NULL;
+    suite_check(nx_batch_builder_new(schema, 2, &builder));
+    HOLD(nx_batch_builder, builder);
+    suite_check(nx_batch_builder_fixed(builder, 0, 0, prices, sizeof prices));
+    suite_check(nx_batch_builder_offsets(builder, 1, 0, lists, 3));
+    suite_check(nx_batch_builder_fixed(builder, 1, 1, fees, sizeof fees));
+    nx_batch *batch = NULL;
+    suite_check(nx_batch_builder_finish(builder, &batch));
+    HOLD(nx_batch, batch);
+    // ANCHOR_END: decimal_column
+    uint8_t copied[32];
+    suite_check(nx_batch_fixed(batch, 0, 0, copied, sizeof copied));
+    REQUIRE(memcmp(copied, prices, sizeof copied) == 0);
+    nx_submission_outcome *outcome = suite_rejoin(producer, suite_submit(producer, batch));
+    REQUIRE(nx_submission_outcome_result(outcome) == NX_SUBMISSION_COMPLETED);
+
+    /* Eleven digits do not fit DECIMAL<10, 2>; Arrow would carry them, so the binding refuses. */
+    __int128 too_many = (__int128)10000000000;
+    memcpy(prices, &too_many, sizeof too_many);
+    nx_batch_builder *refused = NULL;
+    suite_check(nx_batch_builder_new(schema, 2, &refused));
+    HOLD(nx_batch_builder, refused);
+    suite_check(nx_batch_builder_fixed(refused, 0, 0, prices, sizeof prices));
+    suite_check(nx_batch_builder_offsets(refused, 1, 0, lists, 3));
+    suite_check(nx_batch_builder_fixed(refused, 1, 1, fees, sizeof fees));
+    nx_batch *none = NULL;
+    suite_kind(nx_batch_builder_finish(refused, &none), NX_ERROR_INVALID_ARGUMENT);
+    REQUIRE(none == NULL);
+    suite_check(nx_producer_close(producer, suite_deadline(120000)));
 }
 
 /* Two rows reorderer c_held holds back until its route's hourly flush, published through a
@@ -2718,6 +2856,7 @@ static void test_b1_an_upload_completes_again_under_its_identity_and_refuses_ano
 
 #define SUITE_CONTRACT_TESTS \
     {"boundary", "test_boundary_fields_and_arguments", test_boundary_fields_and_arguments}, \
+    {"boundary", "test_boundary_decimal_fields_text_and_words", test_boundary_decimal_fields_text_and_words}, \
     {"boundary", "test_boundary_public_enumeration_domains", test_boundary_public_enumeration_domains}, \
     {"boundary", "test_boundary_notice_reads_refuse_a_missing_session_or_result", test_boundary_notice_reads_refuse_a_missing_session_or_result}, \
     {"boundary", "test_boundary_silent_peer_deadline", test_boundary_silent_peer_deadline}, \
@@ -2734,6 +2873,7 @@ static void test_b1_an_upload_completes_again_under_its_identity_and_refuses_ano
     {"cluster", "test_node_preview_retains_committed_facts", test_node_preview_retains_committed_facts}, \
     {"cluster", "test_state_memory_is_the_state_line_of_the_node_that_holds_it", test_state_memory_is_the_state_line_of_the_node_that_holds_it}, \
     {"cluster", "test_drop_report_says_what_the_dropped_entity_discarded", test_drop_report_says_what_the_dropped_entity_discarded}, \
+    {"cluster", "test_decimal_columns_carry_their_digits_through_a_producer", test_decimal_columns_carry_their_digits_through_a_producer}, \
     {"cluster", "test_stop_report_says_how_the_stop_ended_and_what_it_cut", test_stop_report_says_how_the_stop_ended_and_what_it_cut}, \
     {"cluster", "test_inspection_retains_typed_state_after_its_outcome_is_released", test_inspection_retains_typed_state_after_its_outcome_is_released}, \
     {"cluster", "test_b7_subscription_gap_end_and_variant_accessors", test_b7_subscription_gap_end_and_variant_accessors}, \
