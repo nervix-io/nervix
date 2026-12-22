@@ -468,7 +468,8 @@ pub(super) fn begin_eviction(
 }
 
 /// Stop exactly the local handles whose lifetime the partition owner removed or replaced. Returns
-/// how many of those branches a restore had continued from a running copy of their window.
+/// how many of those branches a restore had continued from a running copy, which the partition's
+/// list was not known to name.
 pub(super) fn begin_owner_removals(
     context: &ProcessorRuntimeContext,
     template: &Arc<BranchTemplate>,
@@ -564,9 +565,14 @@ fn begin_branch_stops(
     if stopping.is_empty() {
         return 0;
     }
-    let continued_windows = stopping
+    let continued_copies = stopping
         .iter()
-        .filter(|branch| branch.slot.live().is_some_and(|task| task.continued_window))
+        .filter(|branch| {
+            branch
+                .slot
+                .live()
+                .is_some_and(ProcessorBranchTask::continues_unlisted_copy)
+        })
         .count();
     steps.start_branch_step(
         cause.reach(),
@@ -578,7 +584,49 @@ fn begin_branch_stops(
             context.runtime_handle.graceful_task_stop(),
         ),
     );
-    continued_windows
+    continued_copies
+}
+
+/// Report the `branches` branches of a unit that ended although a restore had brought them back
+/// from copies they had published while they kept running, because their parametrizer partition's
+/// list of branches does not name them.
+///
+/// A node recovers that list apart from the copies, so the newest list that survived can be older
+/// than they are. A branch the cluster lost its record of ends, and what its copy held is lost
+/// with it.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        lifecycle,
+        reason = "one processor restore compares its branches with their partition's list once"
+    )
+)]
+pub(super) fn report_lost_branches(
+    context: &ProcessorRuntimeContext,
+    template: &BranchTemplate,
+    branches: usize,
+) {
+    if branches == 0 {
+        return;
+    }
+    let processor = ModelName::from(&template.owner.node.identifier);
+    if template.owner.node.kind == ModelKind::WindowProcessor {
+        WindowRecoveries::report_lost_branches(
+            &context.runtime_handle,
+            &context.domain,
+            &processor,
+            branches,
+        );
+        return;
+    }
+    info!(
+        domain = context.domain.as_str(),
+        kind = template.owner.node.kind.as_str(),
+        processor = processor.as_str(),
+        branches,
+        "processor branches ended because their parametrizer's list of branches does not name \
+         them; every waiting record their copies held is lost"
+    );
 }
 
 /// Applies the stops of an expiry or an eviction: each stopped branch leaves the unit.
@@ -604,6 +652,7 @@ fn retained_state_placement(
 ) -> Option<RuntimeStatePlacement> {
     let owner = &template.owner;
     let state = match owner.node.kind {
+        ModelKind::Correlator => RuntimeStateKind::Correlator,
         ModelKind::Deduplicator => RuntimeStateKind::Deduplicator,
         ModelKind::Inferencer => RuntimeStateKind::Inferencer,
         ModelKind::WindowProcessor => RuntimeStateKind::WindowProcessor,

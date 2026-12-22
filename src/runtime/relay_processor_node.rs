@@ -468,11 +468,11 @@ impl RelayProcessorNode {
     }
 
     /// Begin the state of a branch the unit has just created for its key, as
-    /// [`BranchLifetime::beginning`] decides: a deduplicator's keys, a window's rows or an
-    /// inferencer's tensors that another lifetime of the key published are withdrawn, a higher
-    /// number included, and the branch keeps what its own lifetime published. A unit restored from
-    /// a list of branches older than the key's present branch creates that branch again, and the
-    /// branch continues from the state it saved.
+    /// [`BranchLifetime::beginning`] decides: a deduplicator's keys, a window's rows, an
+    /// inferencer's tensors or a correlator's waiting records that another lifetime of the key
+    /// published are withdrawn, a higher number included, and the branch keeps what its own
+    /// lifetime published. A unit restored from a list of branches older than the key's present
+    /// branch creates that branch again, and the branch continues from the state it saved.
     pub(super) fn begin_branch_state(
         &mut self,
         executor: &Executor,
@@ -501,9 +501,9 @@ impl RelayProcessorNode {
                     carried.begin();
                 }
             }
+            RelayProcessorOperationNode::Correlator { publisher, .. } => publisher.begin(),
             RelayProcessorOperationNode::Junction { .. }
             | RelayProcessorOperationNode::Reorderer { .. }
-            | RelayProcessorOperationNode::Correlator { .. }
             | RelayProcessorOperationNode::WasmProcessor { .. } => {}
         }
         Ok(())
@@ -574,6 +574,17 @@ impl RelayProcessorNode {
         }
     }
 
+    /// End the saved copies of a correlator branch the partition removed: publish that no record
+    /// waits any more, before the branch's last checkpoint is written, so a key that returns never
+    /// finds the records of the branch it replaces.
+    pub(super) fn evict_correlator_state(&mut self) {
+        if let RelayProcessorOperationNode::Correlator { publisher, .. } = &self.operation {
+            publisher.withdraw();
+        }
+    }
+
+    /// Retire the state of an evicted branch that only its replication route holds, once its last
+    /// checkpoint is written.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -581,14 +592,22 @@ impl RelayProcessorNode {
             reason = "retirement follows the exact branch task and its final checkpoint ending"
         )
     )]
-    pub(super) fn retire_evicted_inferencer_state(&self, runtime: &Runtime) {
-        if let RelayProcessorOperationNode::Inferencer { session, .. } = &self.operation
-            && let Some(carried) = session.carried()
-        {
-            runtime
-                .inner
-                .state_replication_routing
-                .retire_inferencer(carried.publication());
+    pub(super) fn retire_evicted_state(&self, runtime: &Runtime) {
+        let routing = &runtime.inner.state_replication_routing;
+        match &self.operation {
+            RelayProcessorOperationNode::Inferencer { session, .. } => {
+                if let Some(carried) = session.carried() {
+                    routing.retire_inferencer(carried.publication());
+                }
+            }
+            RelayProcessorOperationNode::Correlator { publisher, .. } => {
+                routing.retire_correlator(publisher.publication());
+            }
+            RelayProcessorOperationNode::Deduplicator { .. }
+            | RelayProcessorOperationNode::WindowProcessor { .. }
+            | RelayProcessorOperationNode::Junction { .. }
+            | RelayProcessorOperationNode::Reorderer { .. }
+            | RelayProcessorOperationNode::WasmProcessor { .. } => {}
         }
     }
 
@@ -1459,6 +1478,7 @@ impl RelayProcessorNode {
                     compiled_key_programs,
                     compiled_output_programs,
                     state,
+                    publisher,
                 } => {
                     let side = if left_relays.contains(incoming_relay) {
                         CorrelatorSide::Left
@@ -1575,6 +1595,8 @@ impl RelayProcessorNode {
                     let mut correlations =
                         Vec::<(CorrelatorPendingMessage, CorrelatorPendingMessage)>::new();
                     let materialized_state = state.side_inputs(materialized_values);
+                    // Every record with a key starts to wait or takes its partner away.
+                    publisher.changed();
                     for (message, key) in messages.into_iter().zip(keys) {
                         nervix_primitives::task::consume_budget().await;
                         // A record whose key failed left the batch with its acknowledgement, as
@@ -1959,6 +1981,7 @@ impl RelayProcessorNode {
                     max_time,
                     timeout_policy,
                     state,
+                    publisher,
                     ..
                 } => {
                     let timed_out = state
@@ -1969,6 +1992,9 @@ impl RelayProcessorNode {
                             CorrelatorSide::Right => (timeout_policy.right.clone(), message),
                         })
                         .collect::<Vec<_>>();
+                    if !timed_out.is_empty() {
+                        publisher.changed();
+                    }
                     for (action, message) in timed_out {
                         handle_correlator_timeout_action(
                             CorrelatorTimeoutContext {
@@ -2338,25 +2364,9 @@ impl RelayProcessorNode {
         })
     }
 
-    /// Publish the live state this branch task owns for everything outside the task to read,
-    /// while the branch keeps running.
-    pub(super) fn snapshot_live_state(
-        &mut self,
-        branch: &mut BranchRuntime,
-    ) -> error_stack::Result<(), ProcessorLiveStateError> {
-        self.publish_live_state(branch, LiveStatePublication::Running)
-    }
-
-    /// Publish the live state this branch task owns as the last state before the branch stops,
-    /// so a window's copy says it confirmed nothing after it.
-    pub(super) fn publish_final_live_state(
-        &mut self,
-        branch: &mut BranchRuntime,
-    ) -> error_stack::Result<(), ProcessorLiveStateError> {
-        self.publish_live_state(branch, LiveStatePublication::Final)
-    }
-
-    fn publish_live_state(
+    /// Publish the live state this branch task owns for everything outside the task to read, as
+    /// far as `publication` lets the branch's kind publish.
+    pub(super) fn publish_live_state(
         &mut self,
         branch: &mut BranchRuntime,
         publication: LiveStatePublication,
@@ -2374,7 +2384,7 @@ impl RelayProcessorNode {
                 let changed = replicated_state.generations.is_live_dirty();
                 let publication = match publication {
                     LiveStatePublication::Final => WindowPublication::Final,
-                    LiveStatePublication::Running => {
+                    LiveStatePublication::Running | LiveStatePublication::Held => {
                         if !changed {
                             return Ok(());
                         }
@@ -2418,9 +2428,22 @@ impl RelayProcessorNode {
                 }
                 Ok(())
             }
+            RelayProcessorOperationNode::Correlator {
+                state, publisher, ..
+            } => {
+                match publication {
+                    LiveStatePublication::Running => publisher.publish(state),
+                    // The move or the ending cuts the records the branch still holds, and the
+                    // handoff's checkpoint or the final publication says so.
+                    LiveStatePublication::Held => {}
+                    // The branch cuts and reports the records it still holds, so none of them may
+                    // come back from its last copy.
+                    LiveStatePublication::Final => publisher.withdraw(),
+                }
+                Ok(())
+            }
             RelayProcessorOperationNode::Junction { .. }
             | RelayProcessorOperationNode::Reorderer { .. }
-            | RelayProcessorOperationNode::Correlator { .. }
             | RelayProcessorOperationNode::Inferencer { .. }
             | RelayProcessorOperationNode::WasmProcessor { .. } => Ok(()),
         }
@@ -2490,7 +2513,32 @@ impl RelayProcessorNode {
                     }
                 }
             }
-            _ => Ok(()),
+            RelayProcessorOperationNode::Correlator {
+                state, publisher, ..
+            } => {
+                match purpose {
+                    ProcessorCheckpointPurpose::OwnershipHandoff => publisher.hand_over(state),
+                    // A backup leaves the waiting records out, so its cut asks for no copy.
+                    ProcessorCheckpointPurpose::BackupCut => {}
+                }
+                Ok(())
+            }
+            RelayProcessorOperationNode::Junction { .. }
+            | RelayProcessorOperationNode::Reorderer { .. } => Ok(()),
+        }
+    }
+
+    /// Whether the branch holds records that leave it without further input, once their time is
+    /// up: a correlator's waiting records run their timeout action.
+    pub(super) fn holds_timed_records(&self) -> bool {
+        match &self.operation {
+            RelayProcessorOperationNode::Correlator { state, .. } => state.waiting_records() > 0,
+            RelayProcessorOperationNode::Deduplicator { .. }
+            | RelayProcessorOperationNode::WindowProcessor { .. }
+            | RelayProcessorOperationNode::Inferencer { .. }
+            | RelayProcessorOperationNode::Junction { .. }
+            | RelayProcessorOperationNode::Reorderer { .. }
+            | RelayProcessorOperationNode::WasmProcessor { .. } => false,
         }
     }
 
@@ -2515,9 +2563,11 @@ impl RelayProcessorNode {
                 };
                 PublishedBranchState::Inferencer(carried.publication().clone())
             }
+            RelayProcessorOperationNode::Correlator { publisher, .. } => {
+                PublishedBranchState::Correlator(publisher.publication().clone())
+            }
             RelayProcessorOperationNode::Junction { .. }
             | RelayProcessorOperationNode::Reorderer { .. }
-            | RelayProcessorOperationNode::Correlator { .. }
             | RelayProcessorOperationNode::WasmProcessor { .. } => {
                 return SpawnedSnapshotTask {
                     task: None,
@@ -2610,10 +2660,16 @@ impl RelayProcessorNode {
 #[path = "relay_processor_node_tests.rs"]
 mod tests;
 
-/// Whether a branch publishes its live state while it keeps running or as it stops.
+/// When a branch publishes its live state, which decides what its kind may publish.
 #[derive(Debug, Clone, Copy)]
-enum LiveStatePublication {
+pub(super) enum LiveStatePublication {
+    /// The branch runs and goes on running.
     Running,
+    /// A planned move holds the branch frozen, or its task is ending and publishes its final state
+    /// next.
+    Held,
+    /// The branch publishes the last state before it stops, so a window's copy says it confirmed
+    /// nothing after it.
     Final,
 }
 

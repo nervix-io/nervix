@@ -102,6 +102,16 @@ pub(super) enum ProcessorTemplateError {
         processor: ModelName,
         branch: BranchScope,
     },
+    #[error("correlator '{}' has no bound layout for its saved copies", .processor.as_str())]
+    CorrelatorStateLayout { processor: ModelName },
+    #[error(
+        "failed to restore the waiting records of correlator '{}' ({branch})",
+        .processor.as_str()
+    )]
+    CorrelatorRestore {
+        processor: ModelName,
+        branch: BranchScope,
+    },
     #[error("could not bind branch domain clock")]
     BindDomainClock,
 }
@@ -276,6 +286,9 @@ impl RelayProcessorOperationNode {
                     timeout_policy: desired_timeout_policy,
                     compiled_key_programs: desired_key_programs,
                     compiled_output_programs: desired_output_programs,
+                    // The branch keeps its layout: the sides, the key and the materialized
+                    // dependencies it follows from never change in place.
+                    state_layout: _,
                 },
             ) => {
                 if left_relays != desired_left_relays || right_relays != desired_right_relays {
@@ -679,7 +692,55 @@ impl RelayProcessorTemplate {
                     timeout_policy,
                     compiled_key_programs,
                     compiled_output_programs,
+                    state_layout,
                 } => {
+                    let layout = state_layout.clone().ok_or_else(|| {
+                        Report::new(ProcessorTemplateError::CorrelatorStateLayout {
+                            processor: self.processor.clone(),
+                        })
+                    })?;
+                    let replicated_state_error = || ProcessorTemplateError::ReplicatedState {
+                        kind: self.kind,
+                        processor: self.processor.clone(),
+                        branch: BranchScope::from(key),
+                    };
+                    let placement = runtime
+                        .state_placement_for_unit(
+                            domain,
+                            RuntimeStateKind::Correlator,
+                            self.kind,
+                            &self.processor,
+                            unit,
+                            key.clone(),
+                        )
+                        .change_context_lazy(replicated_state_error)?;
+                    let resumed = runtime
+                        .read_transferred_copy(&placement)
+                        .await
+                        .change_context_lazy(replicated_state_error)?;
+                    let (resumed, charge) = ResumedCopy::into_parts(resumed);
+                    let publication = runtime
+                        .resumed_correlator_state(placement, resumed)
+                        .change_context_lazy(replicated_state_error)?;
+                    let mut state = CorrelatorBranchState::counted(&super::state_memory::line(
+                        runtime.executor(),
+                    ));
+                    let publisher = WaitingRecordsPublisher::restore(
+                        publication,
+                        layout,
+                        incarnation,
+                        &mut state,
+                        &NewRowRoots::new(runtime.domain_ack_root_tracker(domain)),
+                        opening.executor(runtime),
+                    )
+                    .await
+                    .change_context_lazy(|| {
+                        ProcessorTemplateError::CorrelatorRestore {
+                            processor: self.processor.clone(),
+                            branch: BranchScope::from(key),
+                        }
+                    })?;
+                    drop(charge);
                     let output_routes = Self::instantiate_outputs(output_routes, &held_outputs);
                     RelayProcessorOperationNode::Correlator {
                         output_routes,
@@ -695,9 +756,8 @@ impl RelayProcessorTemplate {
                             .cloned()
                             .map(|program| program.map(Box::new))
                             .collect(),
-                        state: Box::new(CorrelatorBranchState::counted(
-                            &super::state_memory::line(runtime.executor()),
-                        )),
+                        state: Box::new(state),
+                        publisher,
                     }
                 }
                 RelayProcessorOperationTemplate::Junction { output_routes } => {

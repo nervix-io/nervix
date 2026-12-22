@@ -57,6 +57,17 @@ pub(super) type ProcessorBranchRestoreAttempt = CapacityAttempt<RestoreBuilt>;
 /// nothing when the processor never formed a lifecycle, or why it could not build them.
 pub(super) type RestoreBuilt = error_stack::Result<Option<BuiltBranches>, ProcessorBranchTaskError>;
 
+/// Whether the unit compares the branches a restore brought back with its partition's list at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ListComparison {
+    /// A branch continued from a copy it had published while it kept running, which can be older
+    /// or newer than the list this node recovered.
+    Due,
+    /// Every branch starts from what its last task left as it ended, so the comparison waits for
+    /// the next change of the list or the next expiry scan.
+    NotDue,
+}
+
 /// The lifecycle a restore's branches belong to and the lifetime each of them resumes.
 struct RestorePlan {
     lifecycle: RestorableBranchLifecycle,
@@ -79,8 +90,7 @@ struct BuiltBranch {
 struct InstalledBranches {
     /// The revision of the lifecycle the branches resumed.
     lsm: u64,
-    /// The window branches among them that continued from running copies.
-    recoveries: WindowRecoveries,
+    comparison: ListComparison,
 }
 
 impl PendingProcessorBranchRestore {
@@ -233,7 +243,7 @@ impl PendingProcessorBranchRestore {
         template: &BranchTemplate,
         instances: &mut ProcessorBranches,
         last_persisted_lru_lsm: &mut u64,
-    ) -> error_stack::Result<WindowRecoveries, ProcessorBranchTaskError> {
+    ) -> error_stack::Result<ListComparison, ProcessorBranchTaskError> {
         let built = attempt
             .into_outcome()
             .verified("the task finishes an attempt only once its build has ended");
@@ -245,14 +255,14 @@ impl PendingProcessorBranchRestore {
             }
         };
         let Some(built) = built else {
-            return Ok(WindowRecoveries::default());
+            return Ok(ListComparison::NotDue);
         };
-        let InstalledBranches { lsm, recoveries } =
+        let InstalledBranches { lsm, comparison } =
             built.start(context, template, instances, &mut self.source);
         // The restored lifecycle is the revision this node last persisted or had transferred to
         // it, so the task writes it again only once it changes.
         *last_persisted_lru_lsm = lsm;
-        Ok(recoveries)
+        Ok(comparison)
     }
 }
 
@@ -321,6 +331,7 @@ impl BuiltBranches {
         };
         // A window reports once for the restore every branch that continued from a running copy.
         let mut recoveries = WindowRecoveries::default();
+        let mut comparison = ListComparison::NotDue;
         for mut built in branches {
             let continued_from = built.branch.take_window_recovery(template);
             if let Some(published_at) = continued_from {
@@ -338,6 +349,9 @@ impl BuiltBranches {
             };
             let mut task = built.branch.start(pending_materialized);
             task.continued_window = continued_from.is_some();
+            if template.parametrizer.is_some() && task.continues_unlisted_copy() {
+                comparison = ListComparison::Due;
+            }
             runtime.observe_branch_created(
                 &context.domain,
                 template.parametrizer.as_ref(),
@@ -358,7 +372,7 @@ impl BuiltBranches {
         let lsm = lifecycle.lsm();
         instances.set_version(lsm);
         runtime.release_restored_branch_lru_snapshot(lifecycle);
-        InstalledBranches { lsm, recoveries }
+        InstalledBranches { lsm, comparison }
     }
 }
 

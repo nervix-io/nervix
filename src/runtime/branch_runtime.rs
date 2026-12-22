@@ -608,6 +608,7 @@ impl BranchRuntime {
             }
             processor.evict_deduplicator_state();
             processor.evict_inferencer_state();
+            processor.evict_correlator_state();
         }
     }
 
@@ -842,27 +843,16 @@ impl BranchRuntime {
             .is_some_and(|processor| !processor.pending_materialized.is_empty())
     }
 
-    pub(super) fn snapshot_processor_live_state(
+    /// Publish `processor_id`'s live state, as far as `publication` lets its kind publish.
+    pub(super) fn publish_processor_live_state(
         &mut self,
         processor_id: &ModelName,
+        publication: LiveStatePublication,
     ) -> error_stack::Result<(), ProcessorLiveStateError> {
         let Some(mut processor) = self.processors.remove(processor_id) else {
             return Ok(());
         };
-        let result = processor.snapshot_live_state(self);
-        self.processors.insert(processor_id.clone(), processor);
-        result
-    }
-
-    /// Publish `processor_id`'s live state as the last state before this branch stops.
-    pub(super) fn publish_final_processor_state(
-        &mut self,
-        processor_id: &ModelName,
-    ) -> error_stack::Result<(), ProcessorLiveStateError> {
-        let Some(mut processor) = self.processors.remove(processor_id) else {
-            return Ok(());
-        };
-        let result = processor.publish_final_live_state(self);
+        let result = processor.publish_live_state(self, publication);
         self.processors.insert(processor_id.clone(), processor);
         result
     }

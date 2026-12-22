@@ -998,6 +998,7 @@ impl Runtime {
                             ),
                     });
                 }
+                // A cut carries neither: `OwnershipStateComponent::is_archived` says why.
                 RuntimeStateKind::BranchAggregated | RuntimeStateKind::Correlator => {}
             }
         }

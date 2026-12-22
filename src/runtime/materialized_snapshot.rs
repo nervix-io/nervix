@@ -28,10 +28,7 @@ mod checkpoint_reader;
 #[path = "materialized_container_memory.rs"]
 mod container_memory;
 
-use std::{
-    io::{Read as _, Write as _},
-    ops::Range,
-};
+use std::{io::Read as _, ops::Range};
 
 pub(in crate::runtime) mod column_index;
 
@@ -230,8 +227,8 @@ struct MaterializedRecordLayout {
 pub(in crate::runtime) enum RestoredRows {
     /// A relay's materialized records, within the resolved relay memory budget.
     Relay,
-    /// A window's retained rows, which the window's own model bounds: as many as the state-read memory
-    /// class holds while the window reopens.
+    /// The rows one branch of a window or a correlator retains, which its own model bounds: as many
+    /// as the state-read memory class holds while the branch reopens.
     Window,
 }
 
@@ -1393,8 +1390,9 @@ impl RestoredMaterializedSnapshot {
         .await
     }
 
-    /// Opens one of a window checkpoint's two containers, held in memory by its owner, within
-    /// `share`, the state-read memory its owner admitted for what `opening` says its rows keep.
+    /// Opens one of the two containers of a window's or a correlator's checkpoint, held in memory by
+    /// its owner, within `share`, the state-read memory its owner admitted for what `opening` says
+    /// its rows keep.
     ///
     /// Each section's bytes and its decoder's scratch are one bulk charge, which the opening takes
     /// while it holds nothing else of the bulk class. So it never waits for state-read memory, and
@@ -2540,15 +2538,12 @@ async fn write_in_units(
     buffer: &mut BudgetedBuffer,
     bytes: &[u8],
 ) -> Result<(), Report<MaterializedSnapshotError>> {
-    let unit: usize = nervix_execution::COOPERATIVE_UNIT_BYTES.arch_into();
-    for chunk in bytes.chunks(unit) {
-        buffer
-            .write_all(chunk)
-            .map_err(MaterializedSnapshotError::encoding)?;
-        nervix_execution::yield_unit().await;
-    }
-    Ok(())
+    buffer
+        .extend_in_units(bytes)
+        .await
+        .map_err(|error| MaterializedSnapshotError::encoding(format_args!("{error:#}")))
 }
+
 /// Encodes `header` as its archive on `charge`, memory its caller already holds for exactly that
 /// archive, which the encoded bytes keep. The header holds nothing out of line, so its serializer
 /// takes no scratch.

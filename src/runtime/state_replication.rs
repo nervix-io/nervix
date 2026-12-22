@@ -473,11 +473,6 @@ impl Runtime {
                 "runtime state replica installation failed",
             ));
         }
-        if placement.state.kind() == RuntimeStateKind::Correlator {
-            return Err(RuntimeStateOperationError::replication(
-                "correlator buffers are not transferable runtime state",
-            ));
-        }
         Ok(())
     }
 
@@ -783,8 +778,13 @@ impl Runtime {
                 .map_err(|error| OwnershipHandoffError::state(error.to_string()))?,
             RuntimeStateKind::BranchLru => encode_branch_lru_snapshot(&[])
                 .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?,
-            RuntimeStateKind::Correlator
-            | RuntimeStateKind::Deduplicator
+            // A correlator branch saves its first copy once a record has waited in it, so a branch
+            // without one has nothing waiting.
+            RuntimeStateKind::Correlator => {
+                ReplicatedCorrelatorState::empty_copy(0, &self.inner.executor)
+                    .change_context(OwnershipHandoffError::Persistence)?
+            }
+            RuntimeStateKind::Deduplicator
             | RuntimeStateKind::WasmProcessor
             | RuntimeStateKind::WindowProcessor
             | RuntimeStateKind::Inferencer => {
@@ -1292,11 +1292,6 @@ impl Runtime {
                 decode_branch_aggregated_snapshot(&snapshot.payload)
                     .map_err(|error| OwnershipHandoffError::state(format!("{error:#}")))?;
             }
-            RuntimeStateKind::Correlator => {
-                return Err(OwnershipHandoffError::state(
-                    "correlator buffers are not transferable runtime state",
-                ));
-            }
             RuntimeStateKind::Deduplicator => {
                 ReplicatedDeduplicatorState::new(placement.clone(), Some(snapshot.clone()))
                     .map_err(|error| OwnershipHandoffError::state(format!("{error:#}")))?;
@@ -1317,6 +1312,8 @@ impl Runtime {
             // Native frames travel opaquely after transport length/digest verification. Their
             // bounded decoder and exact tensor-plan check run when the branch restores.
             RuntimeStateKind::Inferencer => {}
+            // A correlator's copy is decoded and checked whole when its branch restores it.
+            RuntimeStateKind::Correlator => {}
             RuntimeStateKind::BranchLru => {
                 decode_branch_lru_snapshot(&snapshot.payload)
                     .map_err(|error| OwnershipHandoffError::state(error.to_string()))?;
@@ -2101,6 +2098,10 @@ impl Runtime {
                     .change_context_lazy(capture)?;
                 Ok(snapshot.after(after_lsm))
             }
+            ReplicatedState::Correlator(state) => state
+                .snapshot_after(after_lsm, &self.inner.executor)
+                .await
+                .change_context_lazy(capture),
             ReplicatedState::Inferencer(state) => state
                 .snapshot_after(after_lsm, &self.inner.executor)
                 .await
@@ -2771,6 +2772,44 @@ impl Runtime {
         self.publish_state_replication_route(
             &placement,
             ReplicatedState::Inferencer(state.clone()),
+        );
+        Ok(state)
+    }
+
+    /// The waiting records of `placement` on this node: from `resumed`, the copy a transfer left
+    /// that the unit starting here read with [`Self::read_transferred_copy`], or else from a copy a
+    /// transfer left, the state its route already holds, or what this node's store holds.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "installs a retained correlator state when a branch is created"
+        )
+    )]
+    pub(in crate::runtime) fn resumed_correlator_state(
+        &self,
+        placement: RuntimeStatePlacement,
+        resumed: Option<PersistedRuntimeStateEntry>,
+    ) -> error_stack::Result<Arc<ReplicatedCorrelatorState>, RuntimePersistenceError> {
+        let transferred = self.take_transferred_runtime_state(&placement, resumed)?;
+        if transferred.is_none()
+            && let Some(route) = self.inner.state_replication_routing.resolve(&placement)
+            && let Some(existing) = route.state()
+            && let ReplicatedState::Correlator(state) = existing.as_ref()
+        {
+            return Ok(state.clone());
+        }
+        let initial = match transferred {
+            Some(snapshot) => Some(snapshot),
+            None => self.stored_runtime_state_snapshot(&placement)?,
+        };
+        let catalog = self.branch_checkpoint_catalog(&placement);
+        let state = ReplicatedCorrelatorState::counted(placement.clone(), initial, self)
+            .change_context(RuntimePersistenceError::CorrelatorSnapshot)?;
+        let state = Arc::new(state.cataloged(&catalog));
+        self.publish_state_replication_route(
+            &placement,
+            ReplicatedState::Correlator(state.clone()),
         );
         Ok(state)
     }

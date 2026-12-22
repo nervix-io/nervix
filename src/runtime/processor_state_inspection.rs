@@ -300,14 +300,18 @@ impl HeldReordererBatch {
     }
 }
 
-/// One record a correlator side holds waiting for its partner, as an inspection reads it: a view
-/// of the record and when it arrived, without the acknowledgements it waits with.
+/// One record a correlator side holds waiting for its partner, as an inspection reads it and as a
+/// saved copy of the branch keeps it: a view of the record, when it arrived, its key and the
+/// materialized values its pair reads, without the acknowledgements it waits with.
 #[derive(Debug, Clone)]
 pub(super) struct HeldCorrelatorRecord {
     pub(super) row: RuntimeRow,
     pub(super) received_at: Timestamp,
     /// The key the record waits under, sharing the allocation of its group's key.
     pub(super) key: CorrelationKeyValue,
+    /// The values the record observed as it arrived, shared by the records that arrived with it.
+    /// An inspection does not show them.
+    pub(super) materialized_state: Arc<super::CorrelatorSideInputs>,
 }
 
 /// What an inspection of one branch reads: what the branch held at the end of one of its events, as

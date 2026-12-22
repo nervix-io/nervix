@@ -17,9 +17,9 @@
 use std::collections::BTreeSet;
 
 use nervix_models::{
-    DomainSchedule, DynamicModelUpdate, ModelKind, NodeRef, NodeUnitRef, ParametrizerName,
-    QuiesceLevel, RelayName, ResolvedParametrization, ScheduledDomain, ScheduledNode,
-    WasmStateResetPhase,
+    DomainSchedule, DynamicModelUpdate, ModelChangeAspect, ModelChangeAspects, ModelKind, NodeRef,
+    NodeUnitRef, ParametrizerName, QuiesceLevel, RelayName, ResolvedParametrization,
+    ScheduledDomain, ScheduledNode, WasmStateResetPhase,
 };
 use sorted_vec::SortedSet;
 
@@ -242,7 +242,9 @@ impl ScheduleDelta {
                 entities.push(desired_node.identity());
             }
             let schema_fingerprint_may_change = level == QuiesceLevel::EntityPause
-                && (desired_node.kind() == ModelKind::Emitter || aspects.replaces_processor_key());
+                && (desired_node.kind() == ModelKind::Emitter
+                    || aspects.replaces_processor_key()
+                    || Self::redefines_waiting_records(desired_node.kind(), &aspects));
             let model_derived_residue_may_change = matches!(
                 desired_node.kind(),
                 ModelKind::Reingestor | ModelKind::Generator
@@ -296,6 +298,22 @@ impl ScheduleDelta {
             reassignments: SortedSet::from_unsorted(reassignments).into_vec(),
             dynamic_updates: updates,
         }
+    }
+
+    /// Whether `aspects` change what a record a correlator saved while it waited means: the relays
+    /// of its sides, how it chooses a partner, or the materialized relays its records observe. They
+    /// join the correlator's fingerprint beside its key, so the entity swap that changes them
+    /// replaces the fingerprint too.
+    fn redefines_waiting_records(kind: ModelKind, aspects: &ModelChangeAspects) -> bool {
+        kind == ModelKind::Correlator
+            && aspects.aspects().iter().any(|aspect| {
+                matches!(
+                    aspect,
+                    ModelChangeAspect::ProcessorInputs
+                        | ModelChangeAspect::ProcessorMaterializedState
+                        | ModelChangeAspect::CorrelatorMatchPolicy
+                )
+            })
     }
 
     fn is_coordinated_wasm_reset(
@@ -1089,6 +1107,107 @@ mod tests {
             ScheduleDelta::classify(&existing, &moved),
             ScheduleDelta::Rebuild
         );
+    }
+
+    /// A correlator's sides, key, match policy and observed relays give its saved records their
+    /// meaning, so a change of any of them replaces its fingerprint in an entity swap. A
+    /// fingerprint that moves beside another change of the correlator still rebuilds.
+    #[test]
+    fn a_redefined_correlator_swaps_the_entity_despite_its_fingerprint() {
+        let key = |field: &str| nervix_models::KeyConstruction {
+            inherit: Some(nervix_models::Inheritance::Fields(vec![
+                nervix_models::InheritedField {
+                    field: named(field),
+                    leak_sensitive: false,
+                },
+            ])),
+            assignments: Vec::new(),
+        };
+        let correlator = nervix_models::CreateCorrelator {
+            labels: Default::default(),
+            name: named("match_events"),
+            left: ProcessorInputs::single(named("orders")),
+            right: ProcessorInputs::single(named("payments")),
+            output_routes: ProcessorOutputs::new(vec![ProcessorOutput::new(named("matched"))]),
+            parametrized_by: NodeParametrization::unparametrized(),
+            correlate_by: nervix_models::CorrelationKey {
+                schema: named("order_key"),
+                left: key("order_id"),
+                right: key("order_id"),
+            },
+            match_policy: nervix_models::CorrelatorMatchPolicy::Earliest,
+            max_time: "1h".to_string(),
+            timeout_policy: nervix_models::CorrelationTimeoutPolicy {
+                left: nervix_models::CorrelationTimeoutAction::Drop,
+                right: nervix_models::CorrelationTimeoutAction::Drop,
+            },
+            mode: AckMode::Attached,
+            filter_where: None,
+            materialized_state: Vec::new(),
+            error_arms: nervix_models::ErrorArms::NONE,
+        };
+        let existing = ScheduledDomain::new(
+            DomainName::parse("testing").expect("valid domain"),
+            vec![
+                NodeSchedule::new(
+                    Model::Correlator(correlator.clone()),
+                    SchemaFingerprint::from_digest([1; 32]),
+                )
+                .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()))
+                .placed_on(
+                    Some(ClusterNodeName::parse("node-1").expect("valid name")),
+                    vec![ClusterNodeName::parse("node-1").expect("valid name")],
+                ),
+            ],
+            Vec::new(),
+        );
+        let classify = |change: &dyn Fn(&mut nervix_models::CreateCorrelator)| {
+            let mut redefined = correlator.clone();
+            change(&mut redefined);
+            let mut desired = existing.clone();
+            *desired.schedule.nodes[0].config = Model::Correlator(redefined);
+            desired.schedule.nodes[0].schema_fingerprint = SchemaFingerprint::from_digest([2; 32]);
+            ScheduleDelta::classify(&existing, &desired)
+        };
+        let swapped = ScheduleDelta::EntitySwap {
+            entities: vec![NodeRef {
+                kind: ModelKind::Correlator,
+                identifier: named("match_events"),
+            }],
+            reassignments: Vec::new(),
+            dynamic_updates: Vec::new(),
+        };
+
+        assert_eq!(
+            classify(&|correlator| correlator.correlate_by.schema = named("payment_key")),
+            swapped
+        );
+        assert_eq!(
+            classify(&|correlator| {
+                std::mem::swap(&mut correlator.left, &mut correlator.right);
+            }),
+            swapped
+        );
+        assert_eq!(
+            classify(&|correlator| {
+                correlator.match_policy = nervix_models::CorrelatorMatchPolicy::Latest;
+            }),
+            swapped
+        );
+        assert_eq!(
+            classify(&|correlator| {
+                correlator.materialized_state = vec![nervix_models::MaterializedStateDependency {
+                    relay: named("discounts"),
+                    policy: nervix_models::MaterializedStatePolicy::RequiredSkip,
+                }];
+            }),
+            swapped
+        );
+        assert_eq!(
+            classify(&|correlator| correlator.max_time = "2h".to_string()),
+            ScheduleDelta::Rebuild
+        );
+        assert_eq!(classify(&|_| {}), ScheduleDelta::Rebuild);
     }
 
     #[test]

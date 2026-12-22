@@ -199,12 +199,10 @@ impl OwnershipStateComponent {
             | Self::MaterializedRelay
             | Self::WasmProcessor
             | Self::WindowProcessor
-            | Self::Inferencer => StateReplication::Replicated,
+            | Self::Inferencer
+            | Self::CorrelatorRecords => StateReplication::Replicated,
             Self::ReordererRows => StateReplication::HeldWithoutReplica {
                 repair: "https://app.clickup.com/t/1k5v1m77hfx",
-            },
-            Self::CorrelatorRecords => StateReplication::HeldWithoutReplica {
-                repair: "https://app.clickup.com/t/1k5v1m77hfz",
             },
             Self::RequiredWaitMessages => StateReplication::HeldWithoutReplica {
                 repair: "https://app.clickup.com/t/86bd1jt5r",
@@ -274,9 +272,16 @@ impl OwnershipStateComponent {
     /// Whether a backup archive carries this state. A state no replica keeps has no saved form, so
     /// no archive carries it either. Branch-aggregated metrics are never archived: a restored
     /// entity starts its metrics afresh.
+    ///
+    /// The records a correlator holds are the one recorded exception to the rule that a state
+    /// replicas keep has its archive section: an archived record would come back beside the one its
+    /// source sends again after the restore. <https://app.clickup.com/t/86bd1jt22> changes what a
+    /// planned operation does with held records, and gives them their section.
     pub fn is_archived(self) -> bool {
         match self.replication() {
-            StateReplication::Replicated => self != Self::BranchAggregated,
+            StateReplication::Replicated => {
+                !matches!(self, Self::BranchAggregated | Self::CorrelatorRecords)
+            }
             StateReplication::HeldWithoutReplica { .. } => false,
         }
     }

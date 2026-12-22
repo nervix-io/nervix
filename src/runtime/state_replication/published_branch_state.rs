@@ -1,5 +1,6 @@
 //! Layer: data plane.
-//! Owns: selecting the typed published state of a deduplicator, inferencer or window branch.
+//! Owns: selecting the typed published state of a deduplicator, inferencer, window or correlator
+//! branch.
 //! May depend on: the shared replicated branch-state owner, the state store, and snapshot requests.
 //! Must not know: how a branch task changes its live state, control-plane transactions, or edge
 //! protocols.
@@ -15,6 +16,7 @@ use super::*;
 /// reads.
 #[derive(Debug, Clone)]
 pub(in crate::runtime) enum PublishedBranchState {
+    Correlator(Arc<ReplicatedCorrelatorState>),
     Deduplicator(Arc<ReplicatedDeduplicatorState>),
     Inferencer(Arc<ReplicatedInferencerState>),
     WindowProcessor(Arc<ReplicatedWindowProcessorState>),
@@ -23,6 +25,7 @@ pub(in crate::runtime) enum PublishedBranchState {
 impl PublishedBranchState {
     pub(super) fn placement(&self) -> &RuntimeStatePlacement {
         match self {
+            Self::Correlator(state) => &state.placement,
             Self::Deduplicator(state) => &state.placement,
             Self::Inferencer(state) => &state.placement,
             Self::WindowProcessor(state) => &state.placement,
@@ -31,6 +34,7 @@ impl PublishedBranchState {
 
     pub(super) fn replication(&self) -> &CheckpointReplication {
         match self {
+            Self::Correlator(state) => state.replication(),
             Self::Deduplicator(state) => state.replication(),
             Self::Inferencer(state) => state.replication(),
             Self::WindowProcessor(state) => state.replication(),
@@ -41,6 +45,7 @@ impl PublishedBranchState {
     /// publication.
     pub(super) fn changed(&self) -> &Notify {
         match self {
+            Self::Correlator(state) => state.generations.changed(),
             Self::Deduplicator(state) => state.generations.changed(),
             Self::Inferencer(state) => state.generations.changed(),
             Self::WindowProcessor(state) => state.generations.changed(),
@@ -50,6 +55,7 @@ impl PublishedBranchState {
     /// Whether the branch task changed its live state after its last publication.
     pub(super) fn is_live_dirty(&self) -> bool {
         match self {
+            Self::Correlator(state) => state.generations.is_live_dirty(),
             Self::Deduplicator(state) => state.generations.is_live_dirty(),
             Self::Inferencer(state) => state.generations.is_live_dirty(),
             Self::WindowProcessor(state) => state.generations.is_live_dirty(),
@@ -59,6 +65,7 @@ impl PublishedBranchState {
     /// Whether the branch published a generation it has not saved yet.
     pub(super) fn holds_unsaved_publication(&self) -> bool {
         match self {
+            Self::Correlator(state) => state.generations.holds_unsaved_publication(),
             Self::Deduplicator(state) => state.generations.holds_unsaved_publication(),
             Self::Inferencer(state) => state.generations.holds_unsaved_publication(),
             Self::WindowProcessor(state) => state.generations.holds_unsaved_publication(),
@@ -68,6 +75,7 @@ impl PublishedBranchState {
     /// The revision of the generation the branch published last.
     pub(super) fn published_revision(&self) -> u64 {
         match self {
+            Self::Correlator(state) => state.generations.load().revision,
             Self::Deduplicator(state) => state.generations.load().revision,
             Self::Inferencer(state) => state.generations.load().revision,
             Self::WindowProcessor(state) => state.generations.load().revision,
@@ -78,6 +86,7 @@ impl PublishedBranchState {
     /// return whether it had to.
     pub(super) fn withdraw(&self) -> bool {
         match self {
+            Self::Correlator(state) => state.withdraw_records(),
             Self::Deduplicator(state) => state.withdraw_keys(),
             Self::Inferencer(state) => state.withdraw_tensors(),
             Self::WindowProcessor(state) => state.withdraw_window(),
@@ -89,7 +98,7 @@ impl PublishedBranchState {
     /// rather than on its interval: a window's first running copy after a final one.
     pub(super) fn persists_promptly(&self) -> bool {
         match self {
-            Self::Deduplicator(_) | Self::Inferencer(_) => false,
+            Self::Correlator(_) | Self::Deduplicator(_) | Self::Inferencer(_) => false,
             Self::WindowProcessor(state) => state.persists_promptly(),
         }
     }
@@ -99,6 +108,7 @@ impl PublishedBranchState {
         snapshot_requests: &mpsc::Sender<ProcessorSnapshotRequest>,
     ) -> RuntimeStateResult<()> {
         match self {
+            Self::Correlator(state) => state.request_publication(snapshot_requests).await,
             Self::Deduplicator(state) => state.request_publication(snapshot_requests).await,
             Self::Inferencer(state) => state.request_publication(snapshot_requests).await,
             Self::WindowProcessor(state) => state.request_publication(snapshot_requests).await,
@@ -113,6 +123,7 @@ impl PublishedBranchState {
         staging: &SnapshotStaging,
     ) -> RuntimeStateResult<Option<u64>> {
         match self {
+            Self::Correlator(state) => state.persist_published(store, executor, staging).await,
             Self::Deduplicator(state) => state.persist_published(store, executor, staging).await,
             Self::Inferencer(state) => state.persist_published(store, executor, staging).await,
             Self::WindowProcessor(state) => state.persist_published(store, executor, staging).await,

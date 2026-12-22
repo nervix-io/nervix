@@ -413,6 +413,14 @@ pub(super) struct CorrelatorSideInputs {
     memory: Option<nervix_execution::HeldBytes>,
 }
 
+impl CorrelatorSideInputs {
+    /// The captured values by their `relay_state.<relay>.<field>` names. A field without a value
+    /// was null when the records arrived.
+    pub(super) fn values(&self) -> &HashMap<String, RuntimeValue> {
+        &self.values
+    }
+}
+
 /// One record of a correlator branch, from its arrival until it pairs, times out or is released.
 #[derive(Debug)]
 pub(super) struct CorrelatorPendingMessage {

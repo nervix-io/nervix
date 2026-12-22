@@ -214,6 +214,7 @@ mod backup_state;
 mod branch_aggregated_state;
 mod branch_buffering;
 mod branch_checkpoint_catalog;
+mod branch_confirmation;
 mod branch_key;
 mod branch_lifecycle_state;
 mod branch_lru_state;
@@ -222,6 +223,7 @@ mod capacity_attempt;
 mod client_emitter;
 mod client_ingestor;
 mod correlator;
+mod correlator_state;
 mod deduplicator;
 mod deduplicator_archive;
 mod domain_clock;
@@ -466,9 +468,12 @@ pub(crate) use client_ingestor::{
 use correlator::{
     ArrivingKeys, CorrelationKeyValue, CorrelatorBranchState, CorrelatorError,
     CorrelatorMatchedBatch, CorrelatorOutputCompileContext, CorrelatorOutputContext,
-    CorrelatorPendingMessage, CorrelatorSide, CorrelatorTimeoutContext,
+    CorrelatorPendingMessage, CorrelatorSide, CorrelatorSideInputs, CorrelatorTimeoutContext,
     compile_correlator_key_programs, correlator_arriving_keys, enqueue_correlator_output,
     evaluate_correlator_output_batch, handle_correlator_timeout_action,
+};
+use correlator_state::{
+    CorrelatorStateLayout, ObservedRelay, ReplicatedCorrelatorState, WaitingRecordsPublisher,
 };
 use deduplicator::{
     AdmittedKey, CompiledDeduplicatorKeyProgram, DeduplicatorKey, DeduplicatorKeyspace,
@@ -639,7 +644,9 @@ use planning::{
     ProcessorPlanBindingContext, bind_published_processor_plans,
     materialize_ingestor_route_template, parse_branch_flush_policy, parse_input_collect_policy,
 };
-use processor_branch_restore::{PendingProcessorBranchRestore, ProcessorBranchRestoreAttempt};
+use processor_branch_restore::{
+    ListComparison, PendingProcessorBranchRestore, ProcessorBranchRestoreAttempt,
+};
 pub(in crate::runtime) use processor_branch_task::{
     HeldRowOrdering, ProcessorRuntimeContext, spawn_processor_node_runtime,
     spawn_processor_node_runtime_with_handoffs,
@@ -703,7 +710,7 @@ pub(in crate::runtime) use relay_channel::{
 use relay_interaction::{
     RelayInteraction, RelayInteractionCommand, RelayInteractionEvent, RelayInteractionInput,
 };
-use relay_processor_node::RelayProcessorError;
+use relay_processor_node::{LiveStatePublication, RelayProcessorError};
 pub(in crate::runtime) use relay_refusal::{RelayDispatchResult, RelayRefusal, RelayRejection};
 use relay_state_task::{RelayStateTask, RelayStateTaskSpec};
 use relay_transit::{

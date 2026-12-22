@@ -26,6 +26,7 @@ use nervix_execution::CapacityWaits;
 use nervix_models::DiscardedWorkKind;
 
 use super::{
+    branch_confirmation::{BranchConfirmation, ListedBranch},
     capacity_attempt::{CapacityAttempt, DetachedAttempt},
     entity_drop,
     materialized_read::MaterializedStateWait,
@@ -37,7 +38,8 @@ use super::{
     },
     processor_unit_steps::{
         StepDone, UnitSteps, begin_eviction, begin_expiry, begin_owner_removals,
-        finish_branch_stops, finish_checkpoint, over_branch_limit, start_checkpoint,
+        finish_branch_stops, finish_checkpoint, over_branch_limit, report_lost_branches,
+        start_checkpoint,
     },
     processor_wasm_state_reset::{
         AfterPreparation, CommitStart, PreparationAsked, ProcessorWasmStateResetContext,
@@ -149,6 +151,29 @@ pub(super) struct ProcessorBranchTask {
     /// published while it kept running. When the partition's list of branches then does not name
     /// the branch, the rows of that copy are lost with it.
     pub(super) continued_window: bool,
+    /// Present for a branch a restore brought back with records that leave it by themselves: they
+    /// stay with the branch until the unit found it in its partition's list and confirms it here.
+    pub(super) confirmation: Option<BranchConfirmation>,
+}
+
+impl ProcessorBranchTask {
+    /// Lets the branch act on what a restore brought back, now that its partition's list names it.
+    pub(super) fn confirm_listed(&self) {
+        if let Some(confirmation) = &self.confirmation {
+            confirmation.confirm();
+        }
+    }
+
+    /// Whether a restore continued the branch from a copy it had published while it kept running,
+    /// and nothing has shown yet that its partition still lists it. What that copy held is lost
+    /// when the list does not name the branch.
+    pub(super) fn continues_unlisted_copy(&self) -> bool {
+        self.continued_window
+            || self
+                .confirmation
+                .as_ref()
+                .is_some_and(BranchConfirmation::is_awaited)
+    }
 }
 
 pub(super) struct ProcessorBranchInput {
@@ -160,6 +185,9 @@ pub(super) struct ProcessorBranchInput {
 pub(super) struct ProcessorBranchRunIdentity {
     pub(super) processor: ModelName,
     pub(super) incarnation: u64,
+    /// Whether the branch's partition is known to list it, which a branch that came back with
+    /// records of its own waits for before any of them leaves.
+    pub(super) listed: ListedBranch,
 }
 
 /// A snapshot task asking the branch task to publish the live state it owns.
@@ -172,8 +200,9 @@ pub(super) struct ProcessorSnapshotTask {
     pub(super) requests: Option<mpsc::Receiver<ProcessorSnapshotRequest>>,
 }
 
-/// What spawning a processor's snapshot task produced. Stateful inferencers, deduplicators and
-/// window processors answer snapshot requests; other processors still report their spawned task.
+/// What spawning a processor's snapshot task produced. Stateful inferencers, deduplicators,
+/// correlators and window processors answer snapshot requests; other processors still report their
+/// spawned task.
 pub(super) struct SpawnedSnapshotTask {
     pub(super) task: Option<JoinHandle<()>>,
     pub(super) requests: Option<mpsc::Receiver<ProcessorSnapshotRequest>>,
@@ -1216,6 +1245,8 @@ pub(super) struct PreparedProcessorBranch {
     branch: BranchRuntime,
     delivery_lifetime: CancellationToken,
     incarnation: u64,
+    /// Whether the branch's records stay with it until its unit found it in its partition's list.
+    awaits_list: bool,
 }
 
 impl PreparedProcessorBranch {
@@ -1290,16 +1321,25 @@ impl PreparedProcessorBranch {
             && let ProcessorBranchLifetime::Appeared = lifetime
         {
             branch
-                .snapshot_processor_live_state(&processor)
+                .publish_processor_live_state(&processor, LiveStatePublication::Running)
                 .change_context_lazy(|| ProcessorBranchTaskError::InitializeWindow {
                     branch: BranchScope::from(&branch_key),
                 })?;
         }
+        // The input a branch appears with proves that its partition lists it. A restored one can
+        // stem from a copy of a branch the partition has removed since.
+        let awaits_list = matches!(lifetime, ProcessorBranchLifetime::Restored)
+            && template.parametrizer.is_some()
+            && branch
+                .processors
+                .get(&processor)
+                .is_some_and(RelayProcessorNode::holds_timed_records);
         Ok(Self {
             context,
             branch,
             delivery_lifetime,
             incarnation,
+            awaits_list,
         })
     }
 
@@ -1317,6 +1357,7 @@ impl PreparedProcessorBranch {
             mut branch,
             delivery_lifetime,
             incarnation,
+            awaits_list,
         } = self;
         let processor = branch.owner.node.identifier.clone();
         if let Some(node) = branch.processors.get_mut(&processor) {
@@ -1340,11 +1381,18 @@ impl PreparedProcessorBranch {
         let quiesce_counters = context
             .runtime_handle
             .unit_quiesce_counters(&context.domain, branch.owner.clone());
+        let (confirmation, listed) = if awaits_list {
+            let (confirmation, listed) = BranchConfirmation::awaited();
+            (Some(confirmation), listed)
+        } else {
+            (None, ListedBranch::known())
+        };
         let task = nervix_primitives::task::spawn(run_processor_branch_task(
             context,
             ProcessorBranchRunIdentity {
                 processor,
                 incarnation,
+                listed,
             },
             branch,
             input_rx,
@@ -1358,6 +1406,7 @@ impl PreparedProcessorBranch {
             delivery_lifetime,
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
             continued_window: false,
+            confirmation,
         }
     }
 }
@@ -1371,7 +1420,7 @@ pub(super) async fn stop_processor_snapshot_task(
         requests.close();
         while let Some(response) = requests.recv().await {
             nervix_primitives::task::consume_budget().await;
-            let result = branch.snapshot_processor_live_state(processor);
+            let result = branch.publish_processor_live_state(processor, LiveStatePublication::Held);
             response
                 .send(result)
                 .means_peer_left("processor snapshot requester");
@@ -1380,12 +1429,15 @@ pub(super) async fn stop_processor_snapshot_task(
     // The branch publishes its live state as it stops, whether or not this node persists it: the
     // next task for this branch restores from what was published, and the snapshot task's final
     // flush persists it. It is the branch's final copy: a window's says it confirmed nothing after
-    // it. A failed publication keeps the state it could not publish and reports the failure
-    // through the processor's error policy, so the branch tries once more. If that attempt fails
-    // too, the earlier publication stays the last state anyone can restore, and this is the only
-    // place that fact exists.
-    if branch.publish_final_processor_state(processor).is_err()
-        && let Err(error) = branch.publish_final_processor_state(processor)
+    // it, and a correlator's that no record waits. A failed publication keeps the state it could
+    // not publish and reports the failure through the processor's error policy, so the branch
+    // tries once more. If that attempt fails too, the earlier publication stays the last state
+    // anyone can restore, and this is the only place that fact exists.
+    if branch
+        .publish_processor_live_state(processor, LiveStatePublication::Final)
+        .is_err()
+        && let Err(error) =
+            branch.publish_processor_live_state(processor, LiveStatePublication::Final)
     {
         warn!(
             processor = processor.as_str(),
@@ -1427,6 +1479,7 @@ async fn run_processor_branch_task(
     let ProcessorBranchRunIdentity {
         processor,
         incarnation,
+        mut listed,
     } = identity;
     let ProcessorRuntimeContext {
         runtime_handle,
@@ -1505,7 +1558,10 @@ async fn run_processor_branch_task(
                 break;
             }
         };
-        if !ownership_frozen
+        // What a restored branch holds leaves by itself only once its unit found the branch in its
+        // partition's list: the partition can have removed it after its copy was saved.
+        let timers_held = ownership_frozen || !listed.is_known();
+        if !timers_held
             && (buffer_deadline_due
                 || branch
                     .next_deadline()
@@ -1526,14 +1582,14 @@ async fn run_processor_branch_task(
         // Freeze rechecks are physical, so they stay a plain monotonic sleep. The branch's own
         // deadline is logical and is awaited on the domain clock below. An unfrozen branch with
         // no deadline waits only for its input and commands.
-        let awaited_branch_deadline = if ownership_frozen {
+        let awaited_branch_deadline = if timers_held {
             None
         } else {
             branch
                 .next_deadline()
                 .map(|deadline| domain_clock.deadline_at(deadline))
         };
-        let buffer_deadlines = if ownership_frozen {
+        let buffer_deadlines = if timers_held {
             Vec::new()
         } else {
             branch.buffer_deadlines()
@@ -1594,7 +1650,12 @@ async fn run_processor_branch_task(
             }, if snapshot.requests.is_some() => {
                 match snapshot_request {
                     Some(response) => {
-                        let result = branch.snapshot_processor_live_state(&processor);
+                        let publication = if ownership_frozen {
+                            LiveStatePublication::Held
+                        } else {
+                            LiveStatePublication::Running
+                        };
+                        let result = branch.publish_processor_live_state(&processor, publication);
                         response
                             .send(result)
                             .means_peer_left("processor snapshot requester");
@@ -1602,9 +1663,11 @@ async fn run_processor_branch_task(
                     None => snapshot.requests = None,
                 }
             }
+            () = listed.confirmed(), if !listed.is_known() => {}
             received = input.recv(), if !ownership_frozen => {
                 match received {
                     Some(ProcessorBranchInput { relay, batch, work }) => {
+                        listed.input_arrived();
                         let accepting = branch.owner.node.in_domain(&domain);
                         beside_commands!(commands, branch, events, now, |node| {
                             runtime_handle.inner.fault_injection.run_accepted_processor_input(
@@ -1786,7 +1849,7 @@ async fn run_processor_branch_task(
                     nervix::lifecycle_call,
                     "the evicted branch and its final writer have ended before exact route \
                      retirement",
-                    node.retire_evicted_inferencer_state(&branch.runtime)
+                    node.retire_evicted_state(&branch.runtime)
                 );
             }
         }

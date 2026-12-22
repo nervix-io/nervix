@@ -897,6 +897,8 @@ pub(crate) enum RuntimePersistenceError {
     WindowSnapshot,
     #[error("failed to seal or restore an inferencer snapshot")]
     InferencerSnapshot,
+    #[error("failed to seal or restore a correlator's waiting records")]
+    CorrelatorSnapshot,
     #[error("deduplicator snapshot has an invalid format header")]
     InvalidDeduplicatorSnapshotHeader,
     #[error("prepared ownership handoff state is unavailable")]

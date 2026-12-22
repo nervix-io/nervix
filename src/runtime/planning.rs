@@ -110,6 +110,12 @@ pub(in crate::runtime) enum PlanningError {
         node: ModelName,
         relay: RelayName,
     },
+    #[error("{kind:?} '{node}' materialized relay '{relay}' has no runtime schema")]
+    MissingMaterializedSchema {
+        kind: ModelKind,
+        node: ModelName,
+        relay: RelayName,
+    },
     #[error("failed to bind prepared VM programs for {kind:?} '{node}'")]
     ProcessorProgramCompilation { kind: ModelKind, node: ModelName },
 }
@@ -534,6 +540,7 @@ fn materialize_nodes(
                     compiled_output_programs: (0..output_routes.routes.len())
                         .map(|_| None)
                         .collect(),
+                    state_layout: None,
                 },
                 ParametrizedProcessorOperationSpec::Junction { output_routes } => {
                     RelayProcessorOperationTemplate::Junction {
@@ -1151,6 +1158,7 @@ fn bind_processor_template_programs(
                 correlate_by,
                 compiled_key_programs,
                 compiled_output_programs,
+                state_layout,
                 ..
             } => {
                 let left_relay = left_relays.first().ok_or_else(|| {
@@ -1190,6 +1198,28 @@ fn bind_processor_template_programs(
                     )
                     .change_context_lazy(compilation_error)?,
                 );
+                let mut observed = Vec::with_capacity(processor.materialized_state.len());
+                for dependency in &processor.materialized_state {
+                    let spec = materialized_stream_specs
+                        .get(&dependency.relay)
+                        .ok_or_else(|| {
+                            Report::new(PlanningError::MissingMaterializedSchema {
+                                kind: processor.kind,
+                                node: processor.processor.clone(),
+                                relay: dependency.relay.clone(),
+                            })
+                        })?;
+                    observed.push(ObservedRelay {
+                        relay: &dependency.relay,
+                        schema: &spec.schema,
+                    });
+                }
+                *state_layout = Some(Arc::new(CorrelatorStateLayout::new(
+                    left_schema,
+                    right_schema,
+                    &compile_schema(correlate_by.schema.as_ref()),
+                    observed,
+                )));
                 compiled_output_programs.clear();
                 for output in &output_routes.routes {
                     let output_schema =

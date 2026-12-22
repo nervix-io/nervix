@@ -4,8 +4,8 @@
 //! Layer: data plane.
 //! - **Owns.** What a branch does with the state published under its branch key by a lifetime of
 //!   that key: when the branch opens its state, when its partition has just created it, and when
-//!   its partition removes it. A deduplicator's keys, a window's rows and an inferencer's carried
-//!   tensors follow this one rule.
+//!   its partition removes it. A deduplicator's keys, a window's rows, an inferencer's carried
+//!   tensors and a correlator's waiting records follow this one rule.
 //! - **Depends on.** The lifetime numbers a parametrizer partition gives its branches, in the order
 //!   they begin.
 //! - **Must not know.** What the state is, how it is encoded, persisted or replicated, or how a

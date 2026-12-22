@@ -156,14 +156,19 @@ impl<E: Clone> HeldRowsJournal<E> {
         held
     }
 
-    /// Releases `entry`, which this journal holds.
+    /// Releases `entry`, which this journal holds. Once nothing is held the journal starts again
+    /// empty, so what the last entry shared is freed with it rather than at the next snapshot.
     pub(super) fn release(&mut self, entry: HeldEntry) {
-        self.pending.push(Change::Released(entry));
-        self.measure_pending();
         self.held = self
             .held
             .checked_sub(1)
             .assured("a holder releases only entries it holds");
+        if self.held == 0 {
+            self.clear();
+            return;
+        }
+        self.pending.push(Change::Released(entry));
+        self.measure_pending();
         self.released_since_base = self
             .released_since_base
             .checked_add(1)
@@ -183,9 +188,7 @@ impl<E: Clone> HeldRowsJournal<E> {
     /// recorded since the last snapshot as one group first.
     pub(super) fn snapshot(&mut self) -> HeldRowsSnapshot<E> {
         if self.held == 0 {
-            // Everything taken was released, so the snapshot holds nothing: the journal starts
-            // again empty rather than committing changes no reader would walk.
-            self.clear();
+            // Releasing the last entry emptied the journal, so there is no change to commit.
             return HeldRowsSnapshot::default();
         }
         if !self.pending.is_empty() {
