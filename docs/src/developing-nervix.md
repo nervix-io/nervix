@@ -318,7 +318,8 @@ reads passes too; an incomplete or invalid update leaves the active bundle in se
 SIGHUP reads a corrected one.
 
 `RUST_LOG` selects what the node logs to standard output, `info` for every target when it is unset.
-Whatever it selects, the node never logs a dependency event that carries a record's payload; see
+Whatever it selects, the node never logs a dependency event that carries a record's payload, or a
+connector driver's event that repeats what a client's TLS file holds; see
 [The Node's Log](./errors-and-diagnostics.md#the-nodes-log).
 
 OpenTelemetry trace export is optional and uses the existing `tracing` instrumentation:
@@ -1410,8 +1411,8 @@ request without the label still checks the book's structure and its tooling.
 
 ### Credential Storage Release Note
 
-This revision requires the `raft_8ab8261d7a589a0f_*` consensus namespace
-and `ClusterState` encoding 109. A stored state with a different namespace or encoding fails with
+This revision requires the `raft_23f7911e7cfc5e69_*` consensus namespace
+and `ClusterState` encoding 110. A stored state with a different namespace or encoding fails with
 `invalid consensus record storage; recreate the node's stored state` before user records or log
 entries are decoded. Recreate the node's stored state; no credential conversion is performed.
 User backup records require version 3 and contain the complete typed credential and the user's
