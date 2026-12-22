@@ -29,6 +29,31 @@ use thiserror::Error;
 
 use crate::registry::graph_loop::GraphLoop;
 
+/// The kind of processor whose named key a refusal names: the kind constructs the key under its
+/// own clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
+pub enum KeyedProcessorKind {
+    #[strum(serialize = "deduplicator")]
+    Deduplicator,
+    #[strum(serialize = "reorderer")]
+    Reorderer,
+    /// One side of a correlator, which constructs the key from its own record.
+    #[strum(serialize = "correlator")]
+    Correlator(nervix_models::CorrelatorSide),
+}
+
+impl KeyedProcessorKind {
+    /// The clause that declares the kind's key, as its statement writes it.
+    pub const fn clause(self) -> &'static str {
+        match self {
+            Self::Deduplicator => "DEDUPLICATE ON",
+            Self::Reorderer => "BY",
+            Self::Correlator(nervix_models::CorrelatorSide::Left) => "CORRELATE BY LEFT",
+            Self::Correlator(nervix_models::CorrelatorSide::Right) => "CORRELATE BY RIGHT",
+        }
+    }
+}
+
 /// The metadata fields an ingestor entity declares, as a refusal names them after the entity's
 /// phrase: "declare only metadata.status and metadata.polled_at", or "declare no metadata field".
 struct DeclaredIngestorMetadata(IngestorEntityKind);
@@ -921,23 +946,14 @@ pub(crate) enum RegistryError {
         reason: String,
     },
     #[error(
-        "deduplicator '{node}' in domain '{domain}' DEDUPLICATE ON compile failed for schema \
-         '{schema}'"
+        "{kind} '{node}' in domain '{domain}' {clause} compile failed for schema '{schema}'",
+        clause = .kind.clause()
     )]
-    DeduplicatorKey {
+    ProcessorKey {
         domain: DomainName,
+        kind: KeyedProcessorKind,
         node: ModelName,
         schema: nervix_models::SchemaName,
-    },
-    #[error(
-        "correlator '{node}' in domain '{domain}' CORRELATE BY {side} compile failed for schema \
-         '{schema}'"
-    )]
-    CorrelatorKey {
-        domain: DomainName,
-        node: ModelName,
-        schema: nervix_models::SchemaName,
-        side: nervix_models::CorrelatorSide,
     },
     #[error("{kind} emitter '{identifier}' in domain '{domain}' has an invalid LOCATION")]
     EmitterLocation {

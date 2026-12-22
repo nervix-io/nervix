@@ -16,6 +16,7 @@ Feature: State tables with WHERE filtering across all stateful kinds
       CREATE SCHEMA summary ( samples I64, total I64 );
       CREATE SCHEMA scored ( score <output_type> );
       CREATE SCHEMA dedup_key ( txn_id I64 );
+      CREATE SCHEMA held_order ( txn_id I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, txn_id integer, latency integer, vector array );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE WIRE JSON SCHEMA payment_wire MODE STRICT ( tenant string, txn_id integer, amount integer );
@@ -45,7 +46,7 @@ Feature: State tables with WHERE filtering across all stateful kinds
         MAX TIME 1h PARAMETRIZED BY by_tenant
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE REORDERER held_events FROM incoming
-        BY input.txn_id
+        BY SCHEMA held_order INHERIT txn_id
         MAX TIME 10m PARAMETRIZED BY by_tenant
         TO ordered_events INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE CORRELATOR match_orders
@@ -157,6 +158,16 @@ Feature: State tables with WHERE filtering across all stateful kinds
       /outcome = "table"
       /table = "pending"
       /rows = 2
+      """
+    When client "reader" executes these Plexus commands
+      """
+      SHOW REORDERER held_events STATE pending WHERE ordering_key.txn_id = 101 FORMAT JSON;
+      """
+    Then the last command output is a JSON document where
+      """
+      /outcome = "table"
+      /table = "pending"
+      /rows = 1
       """
     When client "reader" executes these Plexus commands
       """

@@ -89,23 +89,25 @@ pub enum Expression {
         #[rkyv(omit_bounds)]
         high: Box<Self>,
     },
-    /// `JSON_VALUE(document, 'path' AS target)`: the value `path` leads to in the JSON text
-    /// `document` holds, read as `target`. A missing value and JSON null are a typed null, and a
-    /// document or value that cannot be read as `target` fails the message.
+    /// `JSON_VALUE[::<target>](document, 'path')`: the value `path` leads to in the JSON text
+    /// `document` holds, read as its type. A missing value and JSON null are a typed null, and a
+    /// document or value that cannot be read as that type fails the message.
     JsonValue {
         #[rkyv(omit_bounds)]
         document: Box<Self>,
         path: JsonPath,
-        target: ParseAsType,
+        /// The type argument the author wrote. A declared assignment can supply an omitted type.
+        target: Option<ParseAsType>,
     },
-    /// `TRY_JSON_VALUE(document, 'path' AS target)`: the read `JsonValue` performs, except that a
-    /// document or value that cannot be read as `target` becomes a typed null instead of failing
+    /// `TRY_JSON_VALUE[::<target>](document, 'path')`: the read `JsonValue` performs, except that a
+    /// document or value that cannot be read as its type becomes a typed null instead of failing
     /// the message.
     TryJsonValue {
         #[rkyv(omit_bounds)]
         document: Box<Self>,
         path: JsonPath,
-        target: ParseAsType,
+        /// The type argument the author wrote. A declared assignment can supply an omitted type.
+        target: Option<ParseAsType>,
     },
     /// `JSON_EXISTS(document, 'path')`: whether `path` leads to a value, JSON null included, in
     /// the JSON text `document` holds. A document that cannot be read fails the message.
@@ -569,13 +571,18 @@ pub enum FieldScope {
     Branch,
     Left,
     Right,
-    RelayState { relay: RelayName },
+    RelayState {
+        relay: RelayName,
+    },
     Metadata,
     Payload,
     PartialOutput,
     Error,
     Node,
     State,
+    /// The ordering key of a row a reorderer holds, as a `WHERE` on its `pending` state table reads
+    /// it: `ordering_key.<field>` names a field of the reorderer's key schema.
+    OrderingKey,
 }
 
 #[derive(
@@ -868,12 +875,12 @@ mod tests {
             Expression::JsonValue {
                 document: document(),
                 path: path.clone(),
-                target: ParseAsType::I64,
+                target: Some(ParseAsType::I64),
             },
             Expression::TryJsonValue {
                 document: document(),
                 path: path.clone(),
-                target: ParseAsType::String,
+                target: None,
             },
             Expression::JsonExists {
                 document: document(),

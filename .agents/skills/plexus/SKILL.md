@@ -253,8 +253,10 @@ For stateful processor tables (`keys`, `pending`, `left`/`right`, `rows`/`header
 `header`/`state`), read [Processors → Inspect Held Rows](../../../docs/src/processors.md#inspect-held-rows)
 and sibling inspection sections; all six non-WASM statements use `STATE <table> [WHERE <condition>]`
 and reject `FOR` clauses (only `SHOW WASM PROCESSOR` and `RESET WASM PROCESSOR` use `FOR`). A
-correlator's pending record lists its fields, then the key it waits under as `key_<field>` columns
-in key schema order. Read
+reorderer's `pending` table carries each row's key as `ordering_key.<field>` columns, and a
+correlator's `left` and `right` tables carry the key each record waits under as
+`correlation_key.<field>` columns, under the key schema's exact field names, beside the row's own
+`state.<column>` columns even when the names coincide, and `WHERE` reads them the same way. Read
 the CLI chapter for one-shot JSON output; programs consume `CommandOutcome.state` directly.
 
 For Model, domain, logical resource and user metadata, read [Entity Labels](../../../docs/src/entity-labels.md)
@@ -553,9 +555,11 @@ changes pause the domain; structural junction, emitter/client/codec/collect/publ
 instance or attachment changes, ingestor,
 emitter source-predicate, and relay materialized-state changes gate and drain only affected
 entities. Changing emitter `FROM` membership pauses the domain because it changes topology.
-Deduplicator key and reorderer ordering changes also use entity pause; their `MAX TIME` changes are
-dynamic. `DROP <kind> <name>` names the kind phrase of the entity's `CREATE` head without its
-connector (`WINDOW PROCESSOR`, `WASM PROCESSOR`, `HASH MAP`, `SIGNALING PROTOCOL`, `EMITTER`, …).
+Deduplicator key and reorderer key changes also use entity pause; a reorderer releases the rows it
+holds in the old key's order first, and an edit of its key schema's fields, a domain pause,
+releases them during the pause's drain. Their `MAX TIME` changes are dynamic. `DROP <kind> <name>`
+names the kind phrase of the entity's `CREATE` head without its connector (`WINDOW PROCESSOR`,
+`WASM PROCESSOR`, `HASH MAP`, `SIGNALING PROTOCOL`, `EMITTER`, …).
 A drop is immediate and dynamic: it waits for nothing the entity holds, discards it, counts the
 entity's share of each held message as done and reports what was discarded; warn that it is not a
 graceful stop. Write an ingestor's `ALTER` under the stored ingestor's own head, such as
@@ -711,13 +715,14 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
     a duration only through `to_duration`, each with a full unit name (`'second'`), and a result
     outside its type fails the message;
   - write `NOT (a > b)` to negate a comparison and `CAST::<I8>(-128)` to convert a negative value;
-  - `CAST` changes a type and `PARSE` reads text. Their `TRY_` forms yield null on conversion
-    failure. Omit `::<TYPE>` only for the full value or conditional result of a declared assignment.
-    Both are strict: a value converts only when nothing is lost, so round a fraction with
-    `floor`, `ceil`, `trunc` or `round` before casting it to an integer, cast only `0` or `1` to
-    `BOOL`, and expect a float out of range, untrimmed text and `t`/`yes` booleans to fail. The error
-    shows the value unless the operand reads a sensitive field.
-    See [Conversions](../../../docs/src/filter-map-functions.md#conversions);
+  - `CAST` changes a type, `PARSE` reads text, and `JSON_VALUE` reads one value of a JSON document.
+    Their `TRY_` forms yield null on failure. Omit `::<TYPE>` on any of them only for the full value
+    or conditional result of a declared assignment. `CAST` and `PARSE` are strict: a value converts
+    only when nothing is lost, so round a fraction with `floor`, `ceil`, `trunc` or `round` before
+    casting it to an integer, cast only `0` or `1` to `BOOL`, and expect a float out of range,
+    untrimmed text and `t`/`yes` booleans to fail. The error shows the value unless the operand reads
+    a sensitive field. See [Conversions](../../../docs/src/filter-map-functions.md#conversions) and
+    [JSON Documents](../../../docs/src/filter-map-functions.md#json-documents);
   - `SUM`, `AVG`, `sum`, and `mean` return the type of the field they fill, or the type written
     after the name in a filter, an operand, or an argument (`SUM::<I64>(input.small) > 1000`). A
     sum of integers returns any integer type, a sum of floats and an average `F32` or `F64`; any
@@ -735,8 +740,8 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
     only through `coalesce`;
   - every route whose functions can fail has an `ON EVALUATION ERROR` arm, or one that covers it,
     which also receives a failed ingestor `PARAMETRIZED BY ... SET`, and expressions that can fail
-    stay out of deduplication keys, reorderer `BY`, correlator `CORRELATE BY` keys, inferencer
-    `INPUTS`, and a reingestor's `PARAMETRIZED BY ... SET`, which have no error route;
+    stay out of deduplication, reorderer and correlator keys, inferencer `INPUTS`, and a
+    reingestor's `PARAMETRIZED BY ... SET`, which have no error route;
   - equality and membership return required `BOOL`. Two `NULL` values compare equal, a simple
     `CASE` can match `WHEN NULL`, and `IN` sets can contain `NULL` alongside constants of the
     operand's exact type. See [Comparison And Equality](../../../docs/src/filter-map-functions.md#comparison-and-equality);
@@ -826,6 +831,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `input.field` read the original record. `output.field` reads a key field initialized earlier.
   A change to the key definition, including a field rename, clears its history after the pause.
   Use `SET LABELS` for changes to the schema's descriptive labels.
+- Declare a reorderer key with `BY SCHEMA <schema>` followed by `INHERIT`, ordered `SET`
+  assignments, or both, under the same construction rules. Rows sort by the schema's field order,
+  whatever order the construction writes them in; nulls first, lists element by element with a
+  proper prefix first, and equal keys in arrival order. A change to the key, including an edit of the
+  key schema's fields, releases the held rows under the old key before the new one applies.
 - Pair correlator records by a key: `CORRELATE BY SCHEMA <schema> LEFT <construction> RIGHT
   <construction>`, where each side writes `INHERIT`, ordered `SET` assignments, or both, from its
   own record only. A left `SET` reads `left.field` and a right `SET` reads `right.field`; either

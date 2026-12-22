@@ -244,6 +244,15 @@ configuration. HTTP and WebSockets endpoint plans remain distinct entities while
 host's intake lifetime mechanism. Labels are derived from declarations and retained at plan/start
 time, without an allocation per published batch.
 
+A connector plan is made of vocabulary types and checked values only. The ingestor planner and the
+emitter start planner depend on the vocabulary and the shared connector contract, never on a
+connector crate, and the compiler refuses a decision that names a crate declaring
+`nervix::connector(implementation)`. The capabilities they check are the entity declarations the
+host reads too, so planning and execution read one family. The server converts each leaf into its
+connector's own plan as it opens the unit, and registered Bolero properties hold each conversion to
+read back as its declaration. [Plans and the composition
+root](./connector-contract.md#plans-and-the-composition-root) owns that boundary.
+
 An HTTP polling leaf carries the validated method, header declarations with literal values or
 client-secret keys, and effective response size limit together with its cadence and client reference.
 Runtime composition renders the client and its mount once and captures the current HTTP header
@@ -469,17 +478,27 @@ hold in phases, from the schedule the domain runs. Each phase closes the relays 
 node still delivers into and drains the nodes that read them, and what those nodes deliver into
 closes in a later one. A relay between two such nodes is then held too, even if only affected nodes
 write into it, so that the second node can drain in its turn. A domain's graph has no loops, so this
-order always exists. When no affected node delivers into a relay the hold closes, the hold closes
-them all at once. Either way, the ingestors it suspends drain before any relay closes ([Transaction
-Quiescence](transaction-quiescence.md)).
+order always exists.
 
-A planned move holds the input relays of the units it moves, except a relay that only moved nodes
-write into, whichever way they write it, and holds no relay between two moved nodes. Its hold
-follows the same order, narrowed to the units it moves: a held relay closes in the phase that drains
-the first moved node that reads it, so a phase fences a relay only for moved units, and the moved
-ingestors drain first only when their rows reach a held relay, or when a moved node that runs on
-another cluster node can still hold their records. The order names only nodes the domain
-runs, since a node the change creates has delivered nothing ([Planned Ownership Handoffs And
+A node the alteration leaves alone can stand in the way too, when it reads one held relay and its rows
+reach another. Once the second one is closed it takes nothing more in, so the first one would never
+empty. The second one therefore closes in a later phase, once the first has emptied. When neither an
+affected node nor such a relay delivers into what the hold closes, the hold closes everything at once.
+Either way, the ingestors it suspends drain before any relay closes ([Transaction
+Quiescence](transaction-quiescence.md)). When what the hold covers runs on more than one cluster node,
+a phase ends only once every one of them has handed on what it held and then found nothing left, since
+a node can hand a row on to another after the other found itself drained.
+
+A planned move holds the input relays of the units it moves, except a relay that only moved units
+write into, whichever way they write it, when those units, the relay and the moved units that read it
+all run on one cluster node. A relay a moved generator samples is always held, because the generator
+stops only once it is closed, and so is a relay whose rows a node the move leaves alone carries on
+into another held one. The hold follows the same order, narrowed to the units it moves: a held relay
+closes in the phase that drains the first moved node that reads it, or in the one that empties it, so
+a phase fences a relay only for moved units. The moved ingestors go first when their rows reach a held
+relay, or when a moved node that runs on another cluster node can still hold their records. The
+order names only nodes the domain runs, since a node the change creates has delivered nothing
+([Planned Ownership Handoffs And
 Failover](control-plane.md#planned-ownership-handoffs-and-failover)).
 
 The same answer also says what a node does with the acknowledgement of a row it reads. The relay
@@ -887,8 +906,9 @@ resume operation and never changes the plan or the ownership of retained records
 ## Outward TLS Construction
 
 A committed TLS policy is a validated pair of resolved algorithm selections. Runtime installation
-projects the pair once into the node-owned TLS engine; connector composition passes that engine's
-handle as a construction input, alongside its existing DNS and execution handles. A connector reads
-no Model and reparses no algorithm text. Its retained rustls template resolves an immutable crypto
+projects the pair once into the node-owned TLS engine, and a connector takes that engine's handle
+from the `tls_policy` service of its [host handle](./connector-contract.md#host-handles-and-declared-services),
+as it takes the node's resolver and executor. A connector reads no Model and reparses no algorithm
+text. Its retained rustls template resolves an immutable crypto
 snapshot when a new connection is constructed. Certificate/trust/ALPN owners and driver lifetimes
 stay independent of that publication. See [Algorithm Policy](cryptography.md#algorithm-policy).

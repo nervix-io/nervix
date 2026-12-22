@@ -627,10 +627,9 @@ impl CreateSignals {
         };
         let draft = processor.get_untracked();
         let mut controls = Vec::new();
-        if matches!(
-            draft.family(),
-            ProcessorFamily::Deduplicator | ProcessorFamily::Correlator
-        ) {
+        if draft.family().key_clause().is_some()
+            || matches!(draft.family(), ProcessorFamily::Correlator)
+        {
             controls.push(ChoiceControl::ProcessorKeySchema);
         }
         if draft.family().reads_inputs() {

@@ -16,10 +16,7 @@
 
 use super::*;
 use crate::{
-    runtime::{
-        state_memory::slots,
-        vm_compile::{KeyProjectionTarget, compile_named_key_projection},
-    },
+    runtime::{state_memory::slots, vm_compile::compile_named_key_projection},
     std_collection_memory,
 };
 
@@ -88,7 +85,8 @@ pub(in crate::runtime) fn compile_correlator_key_programs(
 ) -> error_stack::Result<CompiledCorrelatorKeyPrograms, ProcessorCompileError> {
     let compile = |side: CorrelatorSide, input_schema: &CompiledSchema| {
         let compiled = compile_named_key_projection(
-            KeyProjectionTarget::new(KeyProjectionKind::Correlator(side), processor.clone()),
+            KeyProjectionKind::Correlator(side),
+            processor,
             &key.side(side),
             input_schema,
             udfs,

@@ -34,9 +34,10 @@ Feature: A failover names every state no replica keeps
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE SCHEMA held_order ( sequence I64 );
       CREATE REORDERER held_notifications
         FROM incoming
-        BY input.sequence
+        BY SCHEMA held_order INHERIT sequence
         MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;

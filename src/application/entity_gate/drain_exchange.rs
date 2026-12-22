@@ -783,7 +783,10 @@ impl IncomingExchange {
                 }
                 item = self.items.next() => match item {
                     Ok(Some(ChargedItem { item: DrainQuestion::Watch(watch), charge }))
-                        if self.context.authenticates(watch.coordination()) =>
+                        if self.context.authenticates(watch.coordination())
+                            && watch
+                                .gate()
+                                .is_none_or(|gate| self.context.authenticates(gate)) =>
                     {
                         drop(charge);
                         if self.cancellation.contains_key(watch.coordination()) {
@@ -881,9 +884,14 @@ impl SessionServiceImpl {
                 // A standing question: the node announces its readings until the coordinator
                 // withdraws it, and never answers.
                 match self
-                    .answer_paused_domain_drain(&request.domain, request.revision, |status| {
-                        progress(DrainStatus::PausedDomain(status));
-                    })
+                    .answer_paused_domain_drain(
+                        &request.domain,
+                        request.revision,
+                        &request.ending_orderings,
+                        |status| {
+                            progress(DrainStatus::PausedDomain(status));
+                        },
+                    )
                     .await {}
             }
             DrainWatch::BackupCut(request) => self

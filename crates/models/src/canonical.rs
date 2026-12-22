@@ -370,6 +370,7 @@ pub fn expression_to_plexus(
                 FieldScope::Error => Some("error".to_string()),
                 FieldScope::Node => Some(crate::NODE_SCOPE.to_string()),
                 FieldScope::State => Some("state".to_string()),
+                FieldScope::OrderingKey => Some(crate::ORDERING_KEY_SCOPE.to_string()),
             };
             let field = reference.field.as_str();
             Ok(match prefix {
@@ -465,22 +466,12 @@ pub fn expression_to_plexus(
             document,
             path,
             target,
-        } => Ok(format!(
-            "JSON_VALUE({}, {} AS {})",
-            expression_to_plexus(document)?,
-            string_literal(&path.to_string()),
-            parse_as_to_keyword(target)
-        )),
+        } => json_value_read_to_plexus("JSON_VALUE", document, path, target.as_ref()),
         Expression::TryJsonValue {
             document,
             path,
             target,
-        } => Ok(format!(
-            "TRY_JSON_VALUE({}, {} AS {})",
-            expression_to_plexus(document)?,
-            string_literal(&path.to_string()),
-            parse_as_to_keyword(target)
-        )),
+        } => json_value_read_to_plexus("TRY_JSON_VALUE", document, path, target.as_ref()),
         Expression::JsonExists { document, path } => Ok(format!(
             "JSON_EXISTS({}, {})",
             expression_to_plexus(document)?,
@@ -558,6 +549,28 @@ pub fn expression_to_plexus(
             rendered.push_str(" END");
             Ok(rendered)
         }
+    }
+}
+
+/// A JSON value read written as `name`, with its type argument exactly when its author wrote one, so
+/// that `SHOW CREATE` keeps whether the read names its type or takes the type of the field it fills.
+fn json_value_read_to_plexus(
+    name: &str,
+    document: &Expression,
+    path: &crate::JsonPath,
+    target: Option<&ParseAsType>,
+) -> error_stack::Result<String, CanonicalPlexusError> {
+    let arguments = format!(
+        "{}, {}",
+        expression_to_plexus(document)?,
+        string_literal(&path.to_string())
+    );
+    match target {
+        Some(target) => Ok(format!(
+            "{name}::<{}>({arguments})",
+            parse_as_to_keyword(target)
+        )),
+        None => Ok(format!("{name}({arguments})")),
     }
 }
 
@@ -2596,13 +2609,10 @@ impl CreateReorderer {
         let mut clauses = processor_input_clauses(&self.from, self.mode)?;
         clauses.extend(filter_where_clause(&self.filter_where)?);
         clauses.push(Clause::line(format!(
-            "BY {}",
-            self.order_by
-                .iter()
-                .map(expression_to_plexus)
-                .collect::<Result<Vec<_>, _>>()?
-                .join(", ")
+            "BY SCHEMA {}",
+            NamePosition::Bare.spell(self.order_by.schema.as_str())
         )));
+        clauses.extend(route_construction_clauses(&self.order_by.construction())?);
         clauses.push(Clause::line(format!("MAX TIME {}", self.max_time)));
         clauses.extend(processor_tail_clauses(
             &self.parametrized_by,
@@ -3133,14 +3143,9 @@ fn alter_reorderer_operation_to_plexus(
         AlterReordererOperation::Processor(operation) => {
             alter_processor_operation_to_plexus(operation)
         }
-        AlterReordererOperation::SetOrderBy { expressions } => Ok(format!(
-            "SET BY {}",
-            expressions
-                .iter()
-                .map(expression_to_plexus)
-                .collect::<Result<Vec<_>, _>>()?
-                .join(", ")
-        )),
+        AlterReordererOperation::SetOrderBy { key } => {
+            Ok(format!("SET BY {}", key.to_canonical_plexus()?))
+        }
         AlterReordererOperation::SetMaxTime { max_time } => Ok(format!("SET MAX TIME {max_time}")),
     }
 }
@@ -6423,7 +6428,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_json_extractions_with_their_canonical_path_and_declared_type() {
+    fn renders_json_extractions_with_their_canonical_path_and_written_type() {
         let path = |text: &str| crate::JsonPath::parse(text).expect("test paths are valid");
         let document = || Box::new(scoped_field(FieldScope::Input, "doc"));
         let vector = ParseAsType::Vec {
@@ -6436,19 +6441,37 @@ mod tests {
             expression_to_plexus(&Expression::JsonValue {
                 document: document(),
                 path: path(r#"$["plain"][0]"#),
-                target: ParseAsType::I64,
+                target: Some(ParseAsType::I64),
             })
             .expect("must render"),
-            "JSON_VALUE(input.doc, '$.plain[0]' AS I64)"
+            "JSON_VALUE::<I64>(input.doc, '$.plain[0]')"
+        );
+        assert_eq!(
+            expression_to_plexus(&Expression::JsonValue {
+                document: document(),
+                path: path(r#"$["plain"][0]"#),
+                target: None,
+            })
+            .expect("must render"),
+            "JSON_VALUE(input.doc, '$.plain[0]')"
         );
         assert_eq!(
             expression_to_plexus(&Expression::TryJsonValue {
                 document: document(),
                 path: path(r#"$["odd key"]"#),
-                target: vector,
+                target: Some(vector),
             })
             .expect("must render"),
-            r#"TRY_JSON_VALUE(input.doc, '$["odd key"]' AS VEC<ARRAY<F32, 2>>)"#
+            r#"TRY_JSON_VALUE::<VEC<ARRAY<F32, 2>>>(input.doc, '$["odd key"]')"#
+        );
+        assert_eq!(
+            expression_to_plexus(&Expression::TryJsonValue {
+                document: document(),
+                path: path(r#"$["odd key"]"#),
+                target: None,
+            })
+            .expect("must render"),
+            r#"TRY_JSON_VALUE(input.doc, '$["odd key"]')"#
         );
         assert_eq!(
             expression_to_plexus(&Expression::JsonExists {

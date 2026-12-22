@@ -26,10 +26,11 @@ use crate::{
     DescribeIngestorRequest, DomainDrainStatusEnvelope, DrainExchange, DrainProgress,
     DrainQuestion, DrainStatus, DrainUpdate, DrainWatch, DuplexCodec,
     EmitterPublishingDrainStateEnvelope, EmitterPublishingDrainStatusEnvelope, EntityDrainRequest,
-    EntityDrainStatusEnvelope, EntityGatePurpose, EntityGateReleaseRequest, EntityGateRequest,
-    OwnershipHandoffFailure, OwnershipHandoffResponse, PartitionTransitionDrainRequest,
-    PartitionTransitionDrainStatus, PausedDomainDrainRequest, PrepareOwnershipHandoffStateRequest,
-    RecordDeliveryRequest, RemoteOperationSubject, TransportError, UnitPartitionHoldings,
+    EntityDrainStatusEnvelope, EntityDrainStep, EntityGatePurpose, EntityGateReleaseRequest,
+    EntityGateRequest, OwnershipHandoffFailure, OwnershipHandoffResponse,
+    PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PausedDomainDrainRequest,
+    PrepareOwnershipHandoffStateRequest, RecordDeliveryRequest, RemoteOperationSubject,
+    TransportError, UnitPartitionHoldings,
     backup::{BackupCutDrainRequest, BackupCutDrainStep, BackupDrainStatus},
     domain_stop::{
         StopDrainRequest, StopDrainStatus, StopDrainStep, StopReportAnswer, StopReportRequest,
@@ -1127,12 +1128,27 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
             };
             let entity = DrainWatch::Entity(EntityDrainRequest {
                 coordination: coordination.clone(),
+                gate: CoordinationIdentity::new(
+                    coordination.coordinator().clone(),
+                    messages.number(),
+                    messages.number(),
+                ),
                 domain: domain.clone(),
+                step: match messages.arbitrary.entropy().byte() % 3 {
+                    0 => EntityDrainStep::EmptyRelays,
+                    1 => EntityDrainStep::HandOn,
+                    _ => EntityDrainStep::Settle,
+                },
             });
+            let mut ending_orderings = Vec::new();
+            for _ in 0..messages.arbitrary.entropy().count(3) {
+                ending_orderings.push(messages.arbitrary.rule_name());
+            }
             let paused = DrainWatch::PausedDomain(PausedDomainDrainRequest {
                 coordination: coordination.clone(),
                 domain: domain.clone(),
                 revision: messages.number(),
+                ending_orderings,
             });
             let step = match messages.arbitrary.entropy().byte() % 3 {
                 0 => BackupCutDrainStep::Quiet,

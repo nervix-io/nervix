@@ -99,14 +99,15 @@ fn copy(
 }
 
 /// What a reorderer branch whose one route holds what `buffer` holds answers an inspection with,
-/// its order key typed as the `BY input.sequence` program of the fixture rows types it.
+/// its key typed as the key that inherits the fixture rows' `sequence` types it.
 fn held_view(buffer: &mut ReordererOutputBuffer) -> HeldRowsView {
-    let (sample, _) = batch(0, 1);
     let program = compile_reorderer_program(
         &named("held_notifications"),
-        &[named("incoming")],
-        &[expression("input.sequence")],
-        sample.arrow_schema(),
+        &test_inherited_key_plan("sequence", ParseAsType::U64),
+        &test_schema(&[
+            ("sequence", ParseAsType::U64),
+            ("note", ParseAsType::String),
+        ]),
         None,
         nervix_vm::VmSettings::default(),
     )
@@ -342,8 +343,8 @@ fn reorderer_sections_keep_row_order_in_branch_runs_with_typed_keys_and_deadline
         .downcast_ref::<StringArray>()
         .assured("the note column stays text");
     assert_eq!(note.value(1), "note-0001");
-    let [output, key, received_at, release_at] = section.appended.as_slice() else {
-        panic!("output, one order key, received and release columns");
+    let [output, received_at, release_at, key] = section.appended.as_slice() else {
+        panic!("output, received and release columns, then the one key field last");
     };
     assert_eq!(
         output.as_primitive::<UInt32Type>().values().to_vec(),
@@ -497,9 +498,11 @@ fn selecting_unit(branch: ProcessorBranchTask, restore_pending: bool) -> Schedul
             SelectedStateBranches::answer(response, &instances, selection, restore_pending);
         }
     });
+    let (held_rows, _unit) = watch::channel(HeldRowOrdering::Continues);
     ScheduledNodeTask {
         commands,
         reads,
+        held_rows,
         task,
     }
 }

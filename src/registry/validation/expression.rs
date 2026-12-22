@@ -163,8 +163,8 @@ pub(in crate::registry) fn visit_model_expressions(
         Model::Reorderer(model) => {
             visit_inputs(&model.from, visitor);
             visit_filter(&model.filter_where, visitor);
-            for expression in &model.order_by {
-                visitor(expression);
+            for assignment in &model.order_by.assignments {
+                visitor(&assignment.value);
             }
             visit_outputs(&model.output_routes, visitor);
         }

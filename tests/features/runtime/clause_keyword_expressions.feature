@@ -141,7 +141,8 @@ Feature: Clause keywords written inside expressions
         TO distinct_readings INHERIT ALL FLUSH IMMEDIATE;
       CREATE REORDERER peaks_in_order
         FROM sensors
-        BY coalesce(max(input.readings), 0)
+        BY SCHEMA peak_key
+        SET peak = coalesce(max(input.readings), 0)
         MAX TIME 10s
         UNPARAMETRIZED
         TO ordered_readings INHERIT ALL FLUSH IMMEDIATE;
@@ -169,7 +170,8 @@ Feature: Clause keywords written inside expressions
       CREATE REORDERER peaks_in_order
         FROM sensors
         ATTACHED
-        BY coalesce(max(input.readings), 0)
+        BY SCHEMA peak_key
+        SET peak = coalesce(max(input.readings), 0)
         MAX TIME 10s
         UNPARAMETRIZED
         TO ordered_readings

@@ -12,10 +12,15 @@ CREATE KAFKA TOPIC INGESTOR chaos_inspect_ingestor
 
 CREATE RELAY chaos_released SCHEMA chaos_state_record PARAMETRIZED BY chaos_state_branch CAPACITY 1;
 
+CREATE SCHEMA chaos_inspect_order (
+  sequence I64
+);
+
 CREATE REORDERER chaos_reorderer
   FROM chaos_inspect_records
   ATTACHED
-  BY input.sequence
+  BY SCHEMA chaos_inspect_order
+  INHERIT sequence
   MAX TIME 1h
   PARAMETRIZED BY chaos_state_branch
   TO chaos_released

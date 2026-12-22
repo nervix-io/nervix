@@ -311,9 +311,11 @@ of the form `nervix://cluster/<cluster-id>/node/<node-id>`. Peers with a differe
 or a certificate identity that disagrees with their protocol identity are rejected. Gossip, Raft,
 resource transfer, and relay traffic use independent connection pools on this listener; bounded
 rkyv is the internal control encoding, while relay batches remain Arrow IPC.
-The server monitors all three interconnect PEM files. It reloads a changed bundle only after two
-consecutive reads agree and the complete replacement passes certificate, identity, and lifetime
-validation; an incomplete or invalid update leaves the active bundle in service and is retried.
+The server reads all three interconnect PEM files again only when SIGHUP asks it to [reload its
+files](node-file-reload.md). It applies a changed bundle only when the complete
+replacement passes certificate, identity, and lifetime validation and every other file the reload
+reads passes too; an incomplete or invalid update leaves the active bundle in service until a later
+SIGHUP reads a corrected one.
 
 `RUST_LOG` selects what the node logs to standard output, `info` for every target when it is unset.
 Whatever it selects, the node never logs a dependency event that carries a record's payload; see
@@ -1408,8 +1410,8 @@ request without the label still checks the book's structure and its tooling.
 
 ### Credential Storage Release Note
 
-This revision requires the `raft_c417100d7becde9a_*` consensus namespace
-and `ClusterState` encoding 107. A stored state with a different namespace or encoding fails with
+This revision requires the `raft_947ffac79cb4cdc9_*` consensus namespace
+and `ClusterState` encoding 108. A stored state with a different namespace or encoding fails with
 `invalid consensus record storage; recreate the node's stored state` before user records or log
 entries are decoded. Recreate the node's stored state; no credential conversion is performed.
 User backup records require version 3 and contain the complete typed credential and the user's

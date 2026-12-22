@@ -462,7 +462,8 @@ Feature: Plexus file formatting
       create deduplicator distinct_peaks from sensors deduplicate on schema peak_key
         set peak = max(input.readings), id = input.id
         max time 10m unparametrized to distinct_readings inherit all flush immediate;
-      create reorderer peaks_in_order from sensors by max(input.readings) max time 10s unparametrized
+      create reorderer peaks_in_order from sensors by schema peak_key
+        set peak = max(input.readings), id = input.id max time 10s unparametrized
         to ordered_readings inherit all flush immediate;
       create correlator suffix_matches left from sensors where right(left.name, 2) = right.suffix
         right from labels where output.id > 0 correlate by schema suffix_key
@@ -498,7 +499,9 @@ Feature: Plexus file formatting
       CREATE REORDERER peaks_in_order
         FROM sensors
         ATTACHED
-        BY max(input.readings)
+        BY SCHEMA peak_key
+        SET peak = max(input.readings),
+            id = input.id
         MAX TIME 10s
         UNPARAMETRIZED
         TO ordered_readings
@@ -533,7 +536,8 @@ Feature: Plexus file formatting
       create deduplicator distinct_trips from trips deduplicate on schema trip_key
         set destination = input.to, source = by max time 10m
         unparametrized to distinct_trips_out inherit to, on flush immediate;
-      create reorderer ordered_trips from trips by input.by, max max time 10s unparametrized
+      create reorderer ordered_trips from trips by schema trip_order inherit by, max
+        set destination = input.to max time 10s unparametrized
         to ordered_trips_out inherit all except on flush immediate;
       create correlator matched_trips left from trips where left.to > 0 right from stops
         correlate by schema stop_key left set match = left.to right inherit match
@@ -573,7 +577,9 @@ Feature: Plexus file formatting
       CREATE REORDERER ordered_trips
         FROM trips
         ATTACHED
-        BY input.by, max
+        BY SCHEMA trip_order
+        INHERIT by, max
+        SET destination = input.to
         MAX TIME 10s
         UNPARAMETRIZED
         TO ordered_trips_out

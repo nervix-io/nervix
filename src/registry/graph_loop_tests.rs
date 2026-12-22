@@ -192,7 +192,8 @@ fn self_loop_of(kind: ModelKind) -> Option<SelfLoop> {
             expected: "RELAY 'a' → DEDUPLICATOR 'n' → RELAY 'a'",
         }),
         ModelKind::Reorderer => Some(SelfLoop {
-            shape: "CREATE REORDERER n FROM a BY input.v MAX TIME 10s
+            shape: "CREATE SCHEMA loop_order (v I64);
+                    CREATE REORDERER n FROM a BY SCHEMA loop_order INHERIT v MAX TIME 10s
                       UNPARAMETRIZED TO a INHERIT ALL FLUSH IMMEDIATE;",
             expected: "RELAY 'a' → REORDERER 'n' → RELAY 'a'",
         }),

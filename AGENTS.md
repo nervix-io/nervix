@@ -191,7 +191,11 @@ ownership. State the target contract and name any contradiction and the layer it
   request resolves it once, and a WebSocket connection keeps its selected route and signaling
   protocol. An ingestor's close or drop ends its exact intake lifetime before the binding is withdrawn,
   so retained routes reject further intake and cannot attach to a replacement ingestor; a request
-  admitted before that ending may finish through the intake it borrowed.
+  admitted before that ending may finish through the intake it borrowed. A copy that ends inside its
+  ingestor's quiesce instead leaves a stand-in on its routes that admits only into that quiesce,
+  which outlives the copy: a request reaching the stand-in, or still holding the ended intake, follows
+  the ingestor's `ON QUIESCE` mode, and what the mode keeps reaches the next copy only through the
+  quiesce. A pause holds new intake through the quiesce alone, never through the domain's clock.
 - Every server-side runtime entity that binds a configured listening port runs on every live node,
   with a listener independent of leadership and placement that stays present across every cluster
   event: leader changes, node joins, node restarts and recovery.
@@ -248,9 +252,28 @@ checklists.
 - A connector is an engine the host drives. The host, the server's data plane, owns task lifecycle,
   branch routing, acknowledgement tracking, quiesce, retry and flush cadence, buffering, metrics and
   events; the connector owns its driver, configuration interpretation, header semantics and
-  per-record outcomes and decides nothing about the graph. It reads no Model, only the typed plan
-  the decision layer converts once, and only the server, the composition root, names every
-  connector.
+  per-record outcomes and decides nothing about the graph. It reads no Model, only its typed plan:
+  the decision layer decides the plan in vocabulary types and names no connector crate, which the
+  compiler refuses through `nervix::connector(implementation)`, and the server, the composition
+  root and the only crate that names every connector, converts it once into the connector's own
+  plan. [Plans and the composition root](docs/src/connector-contract.md#plans-and-the-composition-root)
+- Ingestors and emitters share one lifecycle. `open(plan, host)` is the only constructor of a
+  connector crate's entity, and the host opens each instance once and keeps it across failures:
+  `resume` acquires or repairs its transport, `suspend` stops using it, `verify_entity` checks a
+  provisioned entity, and `close` ends the exact instance, once an emitter has answered `finish` for
+  what its client still holds. The host publishes each instance's readiness on both sides. Client
+  producers and consumers are server-owned entities that follow the same lifecycle: a producer opens
+  through the ingestor composition path as a request connector and hands each batch to the request
+  intake HTTP and WebSocket endpoints share, and a consumer opens through the emitter composition
+  path.
+  [One lifecycle on both sides](docs/src/connector-contract.md#one-lifecycle-on-both-sides)
+- What the host must know to run an entity is declared once beside its capabilities and read
+  through its `KIND` by one composition path on each side: whether every node runs it, the loop
+  that drives it, when an intake leaves its group, a paced entity's first poll and intake batch,
+  its use of the node resolver, the input an emitter takes and its instancing. No start plan,
+  composer or host loop decides any of it again, and no entity declares a refusal for a full node:
+  every intake waits for its place. [Declared host
+  policy](docs/src/connector-contract.md#declared-host-policy)
 - Every connector component reaches its node only through its host handle: an ingestor or emitter
   through `IngestorHost` or `EmitterHost`, which the host hands to `open` and to every ingestor
   `resume` and read, a pooled client through `PooledClientHost` and a partition inspector through
@@ -616,6 +639,10 @@ own contract.
 - Setting declarations, defaults, derivations, fixed contracts, validation, carriers, change
   procedures, capability sizing and enforcement. [Node Settings](docs/src/node-settings.md)
   Operator node and cluster sizing and settings during a roll belong in [Sizing A Node](docs/src/sizing.md).
+- The files `nervix-server` options name and the node reads again on SIGHUP: which take part, the
+  first read, request admission, the round of checks and the all-or-nothing apply, outcomes and
+  their logs, overlapping signals and the stop, the renewal the Kubernetes operator drives, and the
+  checklist for a new node-local file input. [Node File Reload](docs/src/node-file-reload.md)
 - TLS providers, security digests, randomness, password and key derivation, signatures, fixed
   interconnect TLS, outward policy and paths, non-approved hashes and their purpose records,
   cryptography dependencies in the `nervix-server` graph, authored-cryptography check,
@@ -1157,7 +1184,7 @@ apply throughout the transition.
   before any route, batched or one message at a time, and a route's `FLUSH` governs dispatch only.
   `STATE` is a variation of one message at a time that carries its tensors from message to message,
   never a second execution path, and an inferencer behaves differently with and without `STATE`
-  only where [State tensors](docs/src/processors.md#state-tensors) declares it.
+  only where [Carried state](docs/src/processors.md#carried-state) declares it.
 - An inferencer form the grammar accepts is honoured by the runtime in the same change; no accepted
   clause, declaration or mode is stored and ignored. [Inferencer State And
   Recovery](docs/src/inferencer-state.md) owns the carried state's contract.
@@ -1271,9 +1298,11 @@ The interconnect chapter owns the contract. [Cluster Interconnect](docs/src/inte
   exact instant when a time-dependent state will change. Publish only when state changes so a
   pass that wakes on its own publication converges.
 - Wait for an input that can clear a failed step, and include each child task's completion in
-  the wait. Periodic safety checks alongside these events are reserved for file reloads. Send live
-  events only through committed state or the interconnect, and preserve any announcement the
-  waiter depends on. Declare each channel's capacity and keep the cooperative
+  the wait. A node reads its files again only when SIGHUP asks it to; nothing watches or polls
+  them, and no periodic check is kept beside the signal ([Node File
+  Reload](docs/src/node-file-reload.md)). Send live events only through committed state or the
+  interconnect, and preserve any
+  announcement the waiter depends on. Declare each channel's capacity and keep the cooperative
   budget call in every loop.
 - Declare each timer's purpose at its source operation. Existing polls carry a narrow expectation
   naming the ClickUp task that removes them. Use the event behind an existing poll when new code
@@ -1380,6 +1409,15 @@ The interconnect chapter owns the contract. [Cluster Interconnect](docs/src/inte
 - Server command-line, startup settings or initialization changes update the operator's generated
   startup command, chart and example in the same delivery, verified by the server image
   deployment check. [Kubernetes operator](docs/src/installation-kubernetes.md#deployment-qualification)
+- A node reads each file a `nervix-server` option names as it starts and again only when SIGHUP
+  asks it to reload its files; one round checks every such file and the node applies the whole set
+  or none of it. A new option whose file a running node keeps using joins that reload in the same
+  change: one check shared with startup, an apply that cannot fail once checked, no change for a
+  file that holds what the node uses, a typed refusal that names the input by its role and never a
+  secret or its path, help that says SIGHUP rereads the file, and the documentation and evidence the
+  [checklist](docs/src/node-file-reload.md#adding-a-node-local-file-input) lists. A new option whose
+  file the node never reads again, such as a directory it writes, says in its help when the node
+  reads or writes it.
 - `nervix::hidden_tunable` rejects governed numeric constants and literals choosing durations,
   capacities, channel capacities or permit counts outside definitions, group defaults, typed
   derivations or fixed contracts. It rejects duration multiplication or division by numeric

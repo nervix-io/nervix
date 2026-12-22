@@ -2,8 +2,8 @@
 //!
 //! Layer: edges.
 //!
-//! - **Owns.** Browser editing of a named deduplication key or ordered `BY` expressions and
-//!   the `MAX TIME` text of a processor draft.
+//! - **Owns.** Browser editing of a deduplicator's or reorderer's named key, its schema, inherited
+//!   fields and ordered `SET` assignments, and the `MAX TIME` text of a processor draft.
 //! - **Depends on.** Processor drafts and Leptos signals.
 //! - **Must not know.** Key compilation, duration validation, keyspaces or ordering buffers.
 
@@ -31,9 +31,8 @@ pub(super) fn ProcessorKeyEditor(
 ) -> impl IntoView {
     let draft = signals.processor(family);
     let pending = move || signals.progress.get().is_pending();
-    let named = clause == KeyClause::DeduplicateOn;
-    let item = if named { "assignment" } else { "expression" };
-    let schema = named.then(|| {
+    let item = "assignment";
+    let schema = {
         view! {
             <ChoiceGroup class_name="create-processor-key-schema" label="Key schema"
                 control=ChoiceControl::ProcessorKeySchema signals=signals request_tx=request_tx
@@ -57,7 +56,7 @@ pub(super) fn ProcessorKeyEditor(
                     } />
             </label>
         }
-    });
+    };
     let expression_count = move || {
         let state = draft.get();
         match state.keyed() {
@@ -88,7 +87,7 @@ pub(super) fn ProcessorKeyEditor(
                                 });
                                 signals.edit();
                             }>
-                            {format!("{} {}", if named { "Assignment" } else { "Expression" }, index + 1)}
+                            {format!("Assignment {}", index + 1)}
                         </button>
                     } />
                 <button type="button" class="create-processor-add-key" disabled=pending
@@ -127,7 +126,7 @@ pub(super) fn ProcessorKeyEditor(
             </div>
             <label class="create-field"><span>{format!("{clause} {item}")}</span>
                 <textarea class="create-processor-key-expression"
-                    placeholder=if named { "key_field = input.field" } else { "" }
+                    placeholder="key_field = input.field"
                     prop:value=move || {
                         let state = draft.get();
                         let Some(keyed) = state.keyed() else {

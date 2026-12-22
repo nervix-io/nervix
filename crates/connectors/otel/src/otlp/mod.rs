@@ -49,8 +49,8 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
 use nervix_connector::{
-    BackoffHint, ConfiguredDeadline, EmitterFinish, EmitterFinishResult, EmitterHost,
-    EmitterOpenError, EmitterRecordPosition, EmitterRowRequest, EmitterStartResult,
+    BackoffHint, ClientConfigError, ConfiguredDeadline, EmitterFinish, EmitterFinishResult,
+    EmitterHost, EmitterOpenError, EmitterRecordPosition, EmitterRowRequest, EmitterStartResult,
     EmitterWriteError, EmitterWriteResult, HeldLine, Http2Windows, HttpClientConfig,
     MappedEmitterCarrier, MappedEmitterRows, MeasuredRequest, PreparedRowRequest,
     RejectedEmitterMember, RowRequest, RowRequestLimits, RowRequestOutcome, RowRequestPreparation,
@@ -58,8 +58,8 @@ use nervix_connector::{
     read_tls_file,
 };
 use nervix_models::{
-    ClientConfigEntry, ConnectorKind, EmitterBatchPolicy, FieldPath, HeaderPair, OtelValueRule,
-    PayloadSizeLimit, PercentEncodedHeaders, Timestamp,
+    ClientConfigEntry, ConnectorKind, EmitterBatchPolicy, HeaderPair, MappedValueType,
+    OtelValueRule, PayloadSizeLimit, PercentEncodedHeaders, Timestamp,
 };
 use nervix_primitives::{sync::StdArc, time::Instant};
 use opentelemetry_proto::tonic::{
@@ -91,13 +91,13 @@ use tonic::{
 use tracing::{debug, warn};
 
 mod grpc_response;
+mod record_error;
 mod request_memory;
 mod transport;
 
+use record_error::OtelRecordError;
 use request_memory::RequestMemory;
 use transport::TransportBody;
-
-const OTEL: &str = "otel";
 
 const MEASURED_REQUEST: &str = "OTEL export request";
 
@@ -423,63 +423,7 @@ enum OtelTransportOutcome {
     Failed(Report<EmitterWriteError>),
 }
 
-#[derive(Debug, Error)]
-#[error("{reason}")]
-struct OtelRecordError {
-    key: String,
-    reason: String,
-}
-
-impl OtelRecordError {
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(
-            reason = "the caller supplies typed name and error conversions at the OTEL boundary"
-        )
-    )]
-    fn new(key: impl Into<String>, reason: impl Into<String>) -> Report<Self> {
-        Report::new(Self {
-            key: key.into(),
-            reason: reason.into(),
-        })
-    }
-
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(
-            reason = "the caller supplies typed name and error conversions at the OTEL boundary"
-        )
-    )]
-    fn from_value(key: impl Into<String>, error: Report<OtelValueError>) -> Report<Self> {
-        let reason = error.current_context().to_string();
-        error.change_context(Self {
-            key: key.into(),
-            reason,
-        })
-    }
-
-    /// The rejection the host delivers for the row this value came from.
-    fn rejected(
-        error: Report<Self>,
-        position: EmitterRecordPosition,
-        occurred_at: Timestamp,
-    ) -> RejectedEmitterMember<EmitterRecordPosition> {
-        let context = error.current_context();
-        let connector = ConnectorKind::Otel.keyword();
-        let mut path = [connector, ".", context.key.as_str()].concat();
-        // Field paths lowercase the connector's name and keep the mapped key as written.
-        let (namespace, _) = path.split_at_mut(connector.len());
-        namespace.make_ascii_lowercase();
-        RejectedEmitterMember::invalid(
-            position,
-            occurred_at,
-            context.reason.clone(),
-            [FieldPath::new(path)],
-        )
-    }
-}
-
-#[derive(Debug, Error)]
+#[derive(Debug, Error, PartialEq, Eq)]
 enum OtelValueError {
     #[error("OTEL {signal} VALUES key '{key}' requires {expected}, found {actual}")]
     InvalidMappedType {
@@ -518,21 +462,58 @@ enum OtelValueError {
 
 type OtelValueResult<T> = error_stack::Result<T, OtelValueError>;
 
-/// A configuration this emitter cannot start with.
-fn invalid_configuration(reason: impl std::fmt::Display) -> Report<EmitterOpenError> {
-    Report::new(EmitterOpenError::InvalidConfiguration { connector: OTEL })
-        .attach_printable(reason.to_string())
+/// Why an OTEL client's settings cannot open an emitter. A cause a library reported stays beneath
+/// the variant that names what it refuses.
+#[derive(Debug, Error)]
+enum OtelClientConfigError {
+    /// The `endpoint` is no address the transport can dial: the URL parser's or Tonic's error is
+    /// beneath.
+    #[error("invalid OTEL endpoint")]
+    Endpoint,
+    #[error("OTEL endpoint must use http or https, found '{scheme}'")]
+    EndpointScheme { scheme: String },
+    #[error("OTEL endpoint must include a host")]
+    EndpointHost,
+    #[error("invalid OTEL protocol '{protocol}'; expected 'grpc' or 'http/protobuf'")]
+    Protocol { protocol: String },
+    #[error("invalid OTEL compression '{compression}'; expected 'gzip'")]
+    Compression { compression: String },
+    /// Tonic refused the TLS configuration built from the client's files: its error is beneath.
+    #[error("invalid OTEL TLS configuration")]
+    Tls,
+    #[error("OTEL TLS files require an https endpoint")]
+    TlsWithoutHttps,
+    /// A `RESOURCE` attribute holds a value OTLP cannot carry: the value's error is beneath.
+    #[error("invalid OTEL RESOURCE attribute '{key}'")]
+    ResourceAttribute { key: String },
 }
 
-/// A failed export the host retries on its declared backoff.
-#[cfg_attr(
-    nervix_lint,
-    nervix::dispatch(
-        reason = "the caller supplies typed name and error conversions at the OTEL boundary"
-    )
-)]
-fn publish_failure(reason: impl std::fmt::Display) -> Report<EmitterWriteError> {
-    Report::new(EmitterWriteError::Publish { connector: OTEL }).attach_printable(reason.to_string())
+impl OtelClientConfigError {
+    /// The emitter's refusal to open with the settings this names.
+    fn refusal(self) -> Report<EmitterOpenError> {
+        OtlpEncoder::invalid_configuration(Report::new(self))
+    }
+}
+
+impl OtlpEncoder {
+    /// The one name every failure of an OTEL emitter carries, as the vocabulary displays the
+    /// connector its logs, metrics and traces entities share.
+    fn connector_name() -> &'static str {
+        ConnectorKind::Otel.keyword()
+    }
+
+    /// A configuration the emitter cannot open with. `cause` stays beneath the refusal, and its
+    /// rendering is the description the host shows for the emitter.
+    fn invalid_configuration<C: error_stack::Context>(
+        cause: Report<C>,
+    ) -> Report<EmitterOpenError> {
+        let description = format!("{cause:#}");
+        cause
+            .change_context(EmitterOpenError::InvalidConfiguration {
+                connector: Self::connector_name(),
+            })
+            .attach_printable(description)
+    }
 }
 
 /// Interprets the receiver's `Retry-After` using UTC at the point the answer arrives.
@@ -540,75 +521,48 @@ fn http_retry_after(headers: &HeaderMap) -> Option<BackoffHint> {
     BackoffHint::retry_after(headers, nervix_connector::physical_time::actual_utc_now())
 }
 
-/// A failed export the host retries, carrying the back-off hint the receiver stated with it, if
-/// any.
-fn publish_failure_after(
-    reason: impl std::fmt::Display,
-    hint: Option<BackoffHint>,
-) -> Report<EmitterWriteError> {
-    let failure = publish_failure(reason);
-    match hint {
-        Some(hint) => failure.attach(hint),
-        None => failure,
-    }
-}
-
-/// A refused export that no retry would change, such as a receiver that rejects this endpoint.
-#[cfg_attr(
-    nervix_lint,
-    nervix::dispatch(
-        reason = "the caller supplies typed name and error conversions at the OTEL boundary"
-    )
-)]
-fn misconfigured(reason: impl std::fmt::Display) -> Report<EmitterWriteError> {
-    Report::new(EmitterWriteError::Misconfigured { connector: OTEL })
-        .attach_printable(reason.to_string())
-}
-
 impl OtelClientSettings {
     fn parse(config: &[ClientConfigEntry]) -> EmitterStartResult<Self> {
         let schema = nervix_models::CreateClientOtel::<u64>::DECLARATION.config;
-        schema
-            .validate_rendered(config)
-            .change_context(EmitterOpenError::InvalidConfiguration { connector: OTEL })?;
+        schema.validate_rendered(config).change_context(
+            EmitterOpenError::InvalidConfiguration {
+                connector: OtlpEncoder::connector_name(),
+            },
+        )?;
 
         let endpoint = client_config_value(config, "endpoint", ConnectorKind::Otel)
-            .map_err(invalid_configuration)?;
+            .map_err(OtlpEncoder::invalid_configuration)?;
         let endpoint = url::Url::parse(&endpoint)
-            .map_err(|error| invalid_configuration(format!("invalid OTEL endpoint: {error}")))?;
+            .change_context(OtelClientConfigError::Endpoint)
+            .map_err(OtlpEncoder::invalid_configuration)?;
         if endpoint.scheme() != "http" && endpoint.scheme() != "https" {
-            return Err(invalid_configuration(format!(
-                "OTEL endpoint must use http or https, found '{}'",
-                endpoint.scheme()
-            )));
+            let scheme = endpoint.scheme().to_string();
+            return Err(OtelClientConfigError::EndpointScheme { scheme }.refusal());
         }
         if endpoint.host_str().is_none() {
-            return Err(invalid_configuration("OTEL endpoint must include a host"));
+            return Err(OtelClientConfigError::EndpointHost.refusal());
         }
 
         let protocol = client_config_value(config, "protocol", ConnectorKind::Otel)
-            .map_err(invalid_configuration)?;
+            .map_err(OtlpEncoder::invalid_configuration)?;
         let protocol = match protocol.as_str() {
             "grpc" => OtelProtocol::Grpc,
             "http/protobuf" => OtelProtocol::HttpProtobuf,
-            _ => {
-                return Err(invalid_configuration(format!(
-                    "invalid OTEL protocol '{protocol}'; expected 'grpc' or 'http/protobuf'"
-                )));
-            }
+            _ => return Err(OtelClientConfigError::Protocol { protocol }.refusal()),
         };
 
         let compression = match optional_client_config_value(config, "compression") {
             None => OtelCompression::None,
             Some("gzip") => OtelCompression::Gzip,
             Some(compression) => {
-                return Err(invalid_configuration(format!(
-                    "invalid OTEL compression '{compression}'; expected 'gzip'"
-                )));
+                let compression = compression.to_string();
+                return Err(OtelClientConfigError::Compression { compression }.refusal());
             }
         };
         let timeout = ConfiguredDeadline::timeout(config)
-            .change_context(EmitterOpenError::InvalidConfiguration { connector: OTEL })?
+            .change_context(EmitterOpenError::InvalidConfiguration {
+                connector: OtlpEncoder::connector_name(),
+            })?
             .verified("the OTEL schema above requires a positive timeout_ms")
             .bound();
         let headers = match optional_client_config_value(config, "headers") {
@@ -626,8 +580,11 @@ impl OtelClientSettings {
     }
 
     fn parse_headers(raw: &str) -> EmitterStartResult<Vec<HeaderPair>> {
-        let headers = PercentEncodedHeaders::parse(raw)
-            .change_context(EmitterOpenError::InvalidConfiguration { connector: OTEL })?;
+        let headers = PercentEncodedHeaders::parse(raw).change_context(
+            EmitterOpenError::InvalidConfiguration {
+                connector: OtlpEncoder::connector_name(),
+            },
+        )?;
         Ok(headers.into_pairs())
     }
 }
@@ -652,9 +609,9 @@ impl OtlpEncoder {
         } = config;
         // A node without its resolver cannot open the emitter at all, so that is reported before
         // anything its configuration says.
-        let dns = host
-            .dns()
-            .change_context(EmitterOpenError::Initialize { connector: OTEL })?;
+        let dns = host.dns().change_context(EmitterOpenError::Initialize {
+            connector: Self::connector_name(),
+        })?;
         let tls_policy = host.tls_policy();
         let client = OtelClient {
             transport: Self::transport_from_config(&config, &dns, &tls_policy)?,
@@ -671,7 +628,10 @@ impl OtlpEncoder {
             let value = attribute
                 .value
                 .any_value()
-                .map_err(|error| invalid_configuration(format!("{error:?}")))?;
+                .change_context_lazy(|| OtelClientConfigError::ResourceAttribute {
+                    key: attribute.key.clone(),
+                })
+                .map_err(Self::invalid_configuration)?;
             if let Some(value) = value {
                 attribute_values.push(KeyValue {
                     key: attribute.key,
@@ -714,12 +674,11 @@ impl OtlpEncoder {
         let settings = OtelClientSettings::parse(config)?;
         match settings.protocol {
             OtelProtocol::Grpc => {
-                let mut endpoint =
-                    Endpoint::from_shared(settings.endpoint.to_string()).map_err(|error| {
-                        invalid_configuration(format!("invalid OTEL endpoint: {error}"))
-                    })?;
-                let windows = Http2Windows::read(config, ConnectorKind::Otel.keyword())
-                    .map_err(|error| invalid_configuration(format!("{error:?}")))?;
+                let mut endpoint = Endpoint::from_shared(settings.endpoint.to_string())
+                    .change_context(OtelClientConfigError::Endpoint)
+                    .map_err(Self::invalid_configuration)?;
+                let windows = Http2Windows::read(config, Self::connector_name())
+                    .map_err(Self::invalid_configuration)?;
                 endpoint = endpoint
                     .timeout(settings.timeout)
                     .connect_timeout(settings.timeout)
@@ -736,32 +695,30 @@ impl OtlpEncoder {
                         .domain_name(host.to_string());
                     if let Some(ca_file) = tls.ca_file.as_ref() {
                         let ca = read_tls_file(ca_file, "OTEL TLS CA certificate")
-                            .map_err(invalid_configuration)?;
+                            .map_err(Self::invalid_configuration)?;
                         tls_config = tls_config.ca_certificate(Certificate::from_pem(ca));
                     }
                     match (&tls.cert_file, &tls.key_file) {
                         (Some(cert_file), Some(key_file)) => {
                             let cert = read_tls_file(cert_file, "OTEL TLS certificate")
-                                .map_err(invalid_configuration)?;
+                                .map_err(Self::invalid_configuration)?;
                             let key = read_tls_file(key_file, "OTEL TLS private key")
-                                .map_err(invalid_configuration)?;
+                                .map_err(Self::invalid_configuration)?;
                             tls_config = tls_config.identity(Identity::from_pem(cert, key));
                         }
                         (None, None) => {}
                         _ => {
-                            return Err(invalid_configuration(
-                                "OTEL TLS client authentication requires both 'tls_cert_file' and \
-                                 'tls_key_file'",
-                            ));
+                            return Err(Self::invalid_configuration(Report::new(
+                                ClientConfigError::IncompleteTlsIdentity,
+                            )));
                         }
                     }
-                    endpoint = endpoint.tls_config(tls_config).map_err(|error| {
-                        invalid_configuration(format!("invalid OTEL TLS configuration: {error}"))
-                    })?;
+                    endpoint = endpoint
+                        .tls_config(tls_config)
+                        .change_context(OtelClientConfigError::Tls)
+                        .map_err(Self::invalid_configuration)?;
                 } else if !tls.is_empty() {
-                    return Err(invalid_configuration(
-                        "OTEL TLS files require an https endpoint",
-                    ));
+                    return Err(OtelClientConfigError::TlsWithoutHttps.refusal());
                 }
                 // Tonic keeps the configured URI for authority and TLS. Its custom connector
                 // still wraps DNS, TCP and TLS in the endpoint's connection deadline.
@@ -781,10 +738,9 @@ impl OtlpEncoder {
                 })
             }
             OtelProtocol::HttpProtobuf => {
-                let client =
-                    HttpClientConfig::new(config, ConnectorKind::Otel.keyword(), dns, tls_policy)
-                        .build()
-                        .map_err(invalid_configuration)?;
+                let client = HttpClientConfig::new(config, Self::connector_name(), dns, tls_policy)
+                    .build()
+                    .map_err(Self::invalid_configuration)?;
                 let headers = Self::http_headers(&settings.headers)?;
                 Ok(OtelTransport::HttpProtobuf {
                     client,
@@ -799,10 +755,16 @@ impl OtlpEncoder {
     fn grpc_metadata(headers: &[HeaderPair]) -> EmitterStartResult<MetadataMap> {
         let mut metadata = MetadataMap::new();
         for pair in headers {
-            let key = MetadataKey::<Ascii>::from_bytes(pair.name().as_bytes())
-                .change_context(EmitterOpenError::InvalidConfiguration { connector: OTEL })?;
-            let value = MetadataValue::<Ascii>::from_str(pair.value())
-                .change_context(EmitterOpenError::InvalidConfiguration { connector: OTEL })?;
+            let key = MetadataKey::<Ascii>::from_bytes(pair.name().as_bytes()).change_context(
+                EmitterOpenError::InvalidConfiguration {
+                    connector: Self::connector_name(),
+                },
+            )?;
+            let value = MetadataValue::<Ascii>::from_str(pair.value()).change_context(
+                EmitterOpenError::InvalidConfiguration {
+                    connector: Self::connector_name(),
+                },
+            )?;
             metadata.insert(key, value);
         }
         Ok(metadata)
@@ -811,10 +773,16 @@ impl OtlpEncoder {
     fn http_headers(headers: &[HeaderPair]) -> EmitterStartResult<HeaderMap> {
         let mut parsed = HeaderMap::new();
         for pair in headers {
-            let name = HeaderName::from_bytes(pair.name().as_bytes())
-                .change_context(EmitterOpenError::InvalidConfiguration { connector: OTEL })?;
-            let value = HeaderValue::from_str(pair.value())
-                .change_context(EmitterOpenError::InvalidConfiguration { connector: OTEL })?;
+            let name = HeaderName::from_bytes(pair.name().as_bytes()).change_context(
+                EmitterOpenError::InvalidConfiguration {
+                    connector: Self::connector_name(),
+                },
+            )?;
+            let value = HeaderValue::from_str(pair.value()).change_context(
+                EmitterOpenError::InvalidConfiguration {
+                    connector: Self::connector_name(),
+                },
+            )?;
             parsed.insert(name, value);
         }
         Ok(parsed)
@@ -893,13 +861,11 @@ impl OtlpEncoder {
         }
     }
 
-    fn timestamp_to_unix_nano(value: i64, key: &str) -> error_stack::Result<u64, OtelRecordError> {
-        u64::try_from(value).map_err(|source| {
-            Report::new(source).change_context(OtelRecordError {
-                key: key.to_string(),
-                reason: format!("OTEL {key} cannot be before the Unix epoch"),
-            })
-        })
+    fn timestamp_to_unix_nano(
+        value: i64,
+        key: &'static str,
+    ) -> error_stack::Result<u64, OtelRecordError> {
+        u64::try_from(value).change_context(OtelRecordError::BeforeUnixEpoch { key })
     }
 
     fn observation_time_unix_nano() -> error_stack::Result<u64, OtelRecordError> {
@@ -932,18 +898,10 @@ impl OtlpEncoder {
     ) -> EmitterWriteResult<RowRequestPreparation> {
         let mut preparation = RowRequestPreparation::default();
         let mut prepared_memory = RequestMemory::new(self.buffer_memory.as_ref());
-        let observed_time = {
-            let mapping_input = OtlpEncoder::observation_time_unix_nano();
-            match mapping_input {
-                Ok(mapped_value) => Ok(mapped_value),
-                Err(error) => Err({
-                    let reason = error.current_context().reason.clone();
-                    error
-                        .change_context(EmitterWriteError::Publish { connector: OTEL })
-                        .attach_printable(reason)
-                }),
-            }
-        }?;
+        let observed_time = match OtlpEncoder::observation_time_unix_nano() {
+            Ok(observed_time) => observed_time,
+            Err(refused) => return Err(OtelRecordError::failed_preparation(refused)),
+        };
         for carrier in &rows.carriers {
             nervix_primitives::task::consume_budget().await;
             self.prepare_carrier(
@@ -1289,29 +1247,33 @@ struct OtelMappedBatch<'a> {
 
 impl OtelMappedBatch<'_> {
     /// The column one signal key was mapped to, or nothing when the emitter does not map it.
-    fn value_array(&self, key: &str) -> error_stack::Result<Option<ArrayRef>, OtelRecordError> {
+    fn value_array(
+        &self,
+        key: &'static str,
+    ) -> error_stack::Result<Option<ArrayRef>, OtelRecordError> {
         let Some(index) = self.value_columns.get(key).copied() else {
             return Ok(None);
         };
-        let array = self.batch.columns().get(index).ok_or_else(|| {
-            OtelRecordError::new(key, format!("OTEL VALUES output omitted key '{key}'"))
-        })?;
+        let array = self
+            .batch
+            .columns()
+            .get(index)
+            .ok_or_else(|| Report::new(OtelRecordError::OmittedValue { key }))?;
         Ok(Some(array.clone()))
     }
 
     fn required_string(
         &self,
-        key: &str,
+        key: &'static str,
         row: usize,
     ) -> error_stack::Result<String, OtelRecordError> {
-        self.optional_string(key, row)?.ok_or_else(|| {
-            OtelRecordError::new(key, format!("OTEL VALUES key '{key}' cannot be NULL"))
-        })
+        self.optional_string(key, row)?
+            .ok_or_else(|| Report::new(OtelRecordError::NullValue { key }))
     }
 
     fn optional_string(
         &self,
-        key: &str,
+        key: &'static str,
         row: usize,
     ) -> error_stack::Result<Option<String>, OtelRecordError> {
         let Some(array) = self.value_array(key)? else {
@@ -1324,24 +1286,26 @@ impl OtelMappedBatch<'_> {
             .as_any()
             .downcast_ref::<StringArray>()
             .ok_or_else(|| {
-                OtelRecordError::new(key, format!("OTEL VALUES key '{key}' is not STRING"))
+                Report::new(OtelRecordError::ValueType {
+                    key,
+                    expected: MappedValueType::String,
+                })
             })?;
         Ok(Some(array.value(row).to_string()))
     }
 
     fn required_timestamp(
         &self,
-        key: &str,
+        key: &'static str,
         row: usize,
     ) -> error_stack::Result<u64, OtelRecordError> {
-        self.optional_timestamp(key, row)?.ok_or_else(|| {
-            OtelRecordError::new(key, format!("OTEL VALUES key '{key}' cannot be NULL"))
-        })
+        self.optional_timestamp(key, row)?
+            .ok_or_else(|| Report::new(OtelRecordError::NullValue { key }))
     }
 
     fn optional_timestamp(
         &self,
-        key: &str,
+        key: &'static str,
         row: usize,
     ) -> error_stack::Result<Option<u64>, OtelRecordError> {
         let Some(array) = self.value_array(key)? else {
@@ -1354,7 +1318,10 @@ impl OtelMappedBatch<'_> {
             .as_any()
             .downcast_ref::<TimestampNanosecondArray>()
             .ok_or_else(|| {
-                OtelRecordError::new(key, format!("OTEL VALUES key '{key}' is not DATETIME"))
+                Report::new(OtelRecordError::ValueType {
+                    key,
+                    expected: MappedValueType::Datetime,
+                })
             })?;
         OtlpEncoder::timestamp_to_unix_nano(array.value(row), key).map(Some)
     }
@@ -1367,13 +1334,10 @@ impl OtelMappedBatch<'_> {
                 .checked_add(offset)
                 .assured("an emitter maps fewer columns than usize can count");
             let array = self.batch.columns().get(index).ok_or_else(|| {
-                OtelRecordError::new(
-                    key.clone(),
-                    format!("OTEL ATTRIBUTES output omitted key '{key}'"),
-                )
+                Report::new(OtelRecordError::OmittedAttribute { key: key.clone() })
             })?;
             if let Some(value) = any_value_at(array, row)
-                .map_err(|error| OtelRecordError::from_value(key.clone(), error))?
+                .change_context_lazy(|| OtelRecordError::Attribute { key: key.clone() })?
             {
                 values.push(KeyValue {
                     key: key.clone(),
@@ -1394,9 +1358,7 @@ impl OtelMappedBatch<'_> {
                 let value = array
                     .as_any()
                     .downcast_ref::<Int32Array>()
-                    .ok_or_else(|| {
-                        OtelRecordError::new("severity_number", "OTEL severity_number is not I32")
-                    })?
+                    .ok_or_else(|| Report::new(OtelRecordError::SeverityNumberType))?
                     .value(row);
                 parse_severity_number(value)?
             }
@@ -1441,24 +1403,14 @@ impl OtelMappedBatch<'_> {
             Some("CLIENT") => i32::from(span::SpanKind::Client),
             Some("PRODUCER") => i32::from(span::SpanKind::Producer),
             Some("CONSUMER") => i32::from(span::SpanKind::Consumer),
-            Some(_) => {
-                return Err(OtelRecordError::new(
-                    "kind",
-                    "OTEL span kind must be INTERNAL, SERVER, CLIENT, PRODUCER, or CONSUMER",
-                ));
-            }
+            Some(_) => return Err(Report::new(OtelRecordError::SpanKind)),
         };
         let status_code = match self.optional_string("status_code", row)?.as_deref() {
             None => None,
             Some("UNSET") => Some(i32::from(status::StatusCode::Unset)),
             Some("OK") => Some(i32::from(status::StatusCode::Ok)),
             Some("ERROR") => Some(i32::from(status::StatusCode::Error)),
-            Some(_) => {
-                return Err(OtelRecordError::new(
-                    "status_code",
-                    "OTEL span status_code must be UNSET, OK, or ERROR",
-                ));
-            }
+            Some(_) => return Err(Report::new(OtelRecordError::SpanStatusCode)),
         };
         let status_message = self.optional_string("status_message", row)?;
         let status = match (status_code, status_message) {
@@ -1598,17 +1550,14 @@ impl OtelMappedBatch<'_> {
         row: usize,
         require_start_time: bool,
     ) -> error_stack::Result<NumberDataPoint, OtelRecordError> {
-        let array = self.value_array("value")?.ok_or_else(|| {
-            OtelRecordError::new("value", "OTEL metric VALUES requires key 'value'")
-        })?;
+        let array = self
+            .value_array("value")?
+            .ok_or_else(|| Report::new(OtelRecordError::UnmappedMetricValue))?;
         if array.is_null(row) {
-            return Err(OtelRecordError::new(
-                "value",
-                "OTEL metric value cannot be NULL",
-            ));
+            return Err(Report::new(OtelRecordError::NullMetricValue));
         }
-        let value = number_value_at(&array, row)
-            .map_err(|error| OtelRecordError::from_value("value", error))?;
+        let value =
+            number_value_at(&array, row).change_context(OtelRecordError::Value { key: "value" })?;
         Ok(NumberDataPoint {
             attributes: self.attributes(row)?,
             start_time_unix_nano: if require_start_time {
@@ -1651,22 +1600,23 @@ impl OtelMappedBatch<'_> {
         })
     }
 
-    fn required_u64(&self, key: &str, row: usize) -> error_stack::Result<u64, OtelRecordError> {
-        let array = self.value_array(key)?.ok_or_else(|| {
-            OtelRecordError::new(key, format!("OTEL VALUES requires key '{key}'"))
-        })?;
+    fn required_u64(
+        &self,
+        key: &'static str,
+        row: usize,
+    ) -> error_stack::Result<u64, OtelRecordError> {
+        let array = self
+            .value_array(key)?
+            .ok_or_else(|| Report::new(OtelRecordError::UnmappedValue { key }))?;
         if array.is_null(row) {
-            return Err(OtelRecordError::new(
-                key,
-                format!("OTEL VALUES key '{key}' cannot be NULL"),
-            ));
+            return Err(Report::new(OtelRecordError::NullValue { key }));
         }
-        integer_as_u64(&array, row).map_err(|error| OtelRecordError::from_value(key, error))
+        integer_as_u64(&array, row).change_context(OtelRecordError::Value { key })
     }
 
     fn optional_f64(
         &self,
-        key: &str,
+        key: &'static str,
         row: usize,
     ) -> error_stack::Result<Option<f64>, OtelRecordError> {
         let Some(array) = self.value_array(key)? else {
@@ -1675,65 +1625,48 @@ impl OtelMappedBatch<'_> {
         if array.is_null(row) {
             return Ok(None);
         }
-        {
-            let mapping_input = numeric_as_f64(&array, row).map(Some);
-            match mapping_input {
-                Ok(mapped_value) => Ok(mapped_value),
-                Err(error) => Err(OtelRecordError::from_value(key, error)),
-            }
-        }
+        let value = numeric_as_f64(&array, row).change_context(OtelRecordError::Value { key })?;
+        Ok(Some(value))
     }
 
     fn required_u64_list(
         &self,
-        key: &str,
+        key: &'static str,
         row: usize,
     ) -> error_stack::Result<Vec<u64>, OtelRecordError> {
-        let array = self.value_array(key)?.ok_or_else(|| {
-            OtelRecordError::new(key, format!("OTEL VALUES requires key '{key}'"))
-        })?;
+        let array = self
+            .value_array(key)?
+            .ok_or_else(|| Report::new(OtelRecordError::UnmappedValue { key }))?;
         let values = list_value(&array, row)
-            .map_err(|error| OtelRecordError::from_value(key, error))?
-            .ok_or_else(|| {
-                OtelRecordError::new(key, format!("OTEL VALUES key '{key}' cannot be NULL"))
-            })?;
+            .change_context(OtelRecordError::Value { key })?
+            .ok_or_else(|| Report::new(OtelRecordError::NullValue { key }))?;
         (0..values.len())
             .map(|index| {
                 if values.is_null(index) {
-                    return Err(OtelRecordError::new(
-                        key,
-                        format!("OTEL {key} cannot contain NULL elements"),
-                    ));
+                    return Err(Report::new(OtelRecordError::NullElement { key }));
                 }
-                integer_as_u64(&values, index)
-                    .map_err(|error| OtelRecordError::from_value(key, error))
+                integer_as_u64(&values, index).change_context(OtelRecordError::Value { key })
             })
             .collect()
     }
 
     fn required_f64_list(
         &self,
-        key: &str,
+        key: &'static str,
         row: usize,
     ) -> error_stack::Result<Vec<f64>, OtelRecordError> {
-        let array = self.value_array(key)?.ok_or_else(|| {
-            OtelRecordError::new(key, format!("OTEL VALUES requires key '{key}'"))
-        })?;
+        let array = self
+            .value_array(key)?
+            .ok_or_else(|| Report::new(OtelRecordError::UnmappedValue { key }))?;
         let values = list_value(&array, row)
-            .map_err(|error| OtelRecordError::from_value(key, error))?
-            .ok_or_else(|| {
-                OtelRecordError::new(key, format!("OTEL VALUES key '{key}' cannot be NULL"))
-            })?;
+            .change_context(OtelRecordError::Value { key })?
+            .ok_or_else(|| Report::new(OtelRecordError::NullValue { key }))?;
         (0..values.len())
             .map(|index| {
                 if values.is_null(index) {
-                    return Err(OtelRecordError::new(
-                        key,
-                        format!("OTEL {key} cannot contain NULL elements"),
-                    ));
+                    return Err(Report::new(OtelRecordError::NullElement { key }));
                 }
-                numeric_as_f64(&values, index)
-                    .map_err(|error| OtelRecordError::from_value(key, error))
+                numeric_as_f64(&values, index).change_context(OtelRecordError::Value { key })
             })
             .collect()
     }
@@ -1750,36 +1683,28 @@ fn parse_severity_number(value: i32) -> error_stack::Result<i32, OtelRecordError
     if OtelValueRule::SeverityNumber.admits_integer(i128::from(value)) {
         Ok(value)
     } else {
-        Err(OtelRecordError::new(
-            "severity_number",
-            "OTEL severity_number must be in the range 0..=24",
-        ))
+        Err(Report::new(OtelRecordError::SeverityNumberRange))
     }
 }
 
 fn parse_hex_id(
     value: &str,
     byte_len: usize,
-    key: &str,
+    key: &'static str,
 ) -> error_stack::Result<Vec<u8>, OtelRecordError> {
     let bytes = value.as_bytes();
+    let digits = byte_len * 2;
     let mut decoded = vec![0_u8; byte_len];
     // faster-hex checks and decodes the digits of both cases in vector registers. An exact length
     // is checked first because it decodes a longer value's leading digits without complaint.
-    if bytes.len() != byte_len * 2 || faster_hex::hex_decode(bytes, &mut decoded).is_err() {
-        return Err(OtelRecordError::new(
+    if bytes.len() != digits || faster_hex::hex_decode(bytes, &mut decoded).is_err() {
+        return Err(Report::new(OtelRecordError::IdentifierDigits {
             key,
-            format!(
-                "OTEL {key} must contain exactly {} hexadecimal characters",
-                byte_len * 2
-            ),
-        ));
+            digits,
+        }));
     }
     if decoded.iter().all(|byte| *byte == 0) {
-        return Err(OtelRecordError::new(
-            key,
-            format!("OTEL {key} cannot be all zeroes"),
-        ));
+        return Err(Report::new(OtelRecordError::ZeroIdentifier { key }));
     }
     Ok(decoded)
 }
@@ -1789,10 +1714,7 @@ fn validate_histogram_buckets(
     explicit_bounds: &[f64],
 ) -> error_stack::Result<(), OtelRecordError> {
     if bucket_counts.len() != explicit_bounds.len() + 1 {
-        return Err(OtelRecordError::new(
-            "bucket_counts",
-            "OTEL histogram bucket_counts length must equal explicit_bounds length plus one",
-        ));
+        return Err(Report::new(OtelRecordError::BucketCountsLength));
     }
     Ok(())
 }
@@ -2234,6 +2156,20 @@ mod prepared_request_tests;
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
+mod failure_report_tests;
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod record_error_tests;
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
 mod tests {
     use nervix_connector::BackoffHintSource;
     use nervix_dns::{DnsConfiguration, NameServers};
@@ -2245,7 +2181,7 @@ mod tests {
 
     use super::{grpc_response::CollectorStatus, *};
 
-    fn config(entries: &[(&str, &str)]) -> Vec<ClientConfigEntry> {
+    pub(super) fn config(entries: &[(&str, &str)]) -> Vec<ClientConfigEntry> {
         entries
             .iter()
             .map(|(key, value)| ClientConfigEntry {
@@ -2488,8 +2424,26 @@ mod tests {
         };
         assert_eq!(
             error.current_context(),
-            &EmitterWriteError::Publish { connector: OTEL },
+            &EmitterWriteError::Publish {
+                connector: ConnectorKind::Otel.keyword()
+            },
             "an unreachable receiver is a failure the host retries"
+        );
+        // The status tonic reported stays beneath the failure, typed, and the description the host
+        // shows names it by its code and message.
+        assert!(
+            matches!(
+                error.downcast_ref::<transport::OtelExportError>(),
+                Some(transport::OtelExportError::GrpcUnanswered)
+            ),
+            "{error:?}"
+        );
+        assert!(error.contains::<GrpcStatus>(), "{error:?}");
+        let description =
+            failure_report_tests::description(&error).assured("an export failure describes itself");
+        assert!(
+            description.starts_with("OTEL gRPC export ended without an answer from the receiver: "),
+            "{description}"
         );
         Ok(())
     }
@@ -2624,10 +2578,12 @@ mod tests {
             "0011223344556677 ",
         ] {
             let error = parse_hex_id(invalid, 8, "span_id").expect_err("not eight hex bytes");
-            let error = error.current_context();
-            assert_eq!(error.key, "span_id", "{invalid}");
             assert_eq!(
-                error.reason, "OTEL span_id must contain exactly 16 hexadecimal characters",
+                *error.current_context(),
+                OtelRecordError::IdentifierDigits {
+                    key: "span_id",
+                    digits: 16
+                },
                 "{invalid}"
             );
         }
@@ -2768,23 +2724,6 @@ mod tests {
             .expect("the receiver's RetryInfo is the export's back-off hint");
         assert_eq!(hint.delay(), Duration::from_secs(2));
         assert_eq!(hint.source(), BackoffHintSource::GrpcRetryInfo);
-    }
-
-    #[test]
-    fn row_conversion_keeps_its_typed_cause_without_a_value() {
-        let report =
-            OtelRecordError::from_value("value", Report::new(OtelValueError::NegativeUnsigned));
-        assert!(report.contains::<OtelValueError>());
-        assert_eq!(report.current_context().key, "value");
-        assert_eq!(
-            report.current_context().reason,
-            "OTEL unsigned value cannot be negative"
-        );
-
-        let timestamp = OtlpEncoder::timestamp_to_unix_nano(-1, "time")
-            .expect_err("negative event time is invalid for OTLP");
-        assert!(timestamp.contains::<std::num::TryFromIntError>());
-        assert_eq!(timestamp.current_context().key, "time");
     }
 
     #[test]

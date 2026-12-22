@@ -1134,10 +1134,16 @@ Feature: Relocating runtime nodes onto a named cluster node
   # the coordinator commits the move. The new leader ends the hold that the former leader's move
   # left, and runs the relocation again itself. The former leader's commit, released only afterwards,
   # must not install its copy: the deduplicator keeps every key it saw, wherever it ran.
+  #
+  # The new leader asks the other nodes to hold the deduplicator as soon as it leads. Node-2 has not
+  # learned of the election when that request reaches it, and it still keeps the former leader's hold
+  # until it catches up. It waits until it sees the new leader, and then, as the move's destination,
+  # until the new leader's reconciliation has ended the former hold, instead of refusing either. The
+  # gate deadline leaves room for those waits, so the operator's relocation still completes.
   @ownership-state-handoff @shutdown_qualification @slots_4
   Scenario: A relocation whose leader loses its leadership before the commit loses no key the deduplicator saw
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
-    And entity gate deadline is configured as "5s"
+    And entity gate deadline is configured as "30s"
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -1224,7 +1230,12 @@ Feature: Relocating runtime nodes onto a named cluster node
       """
       {"tenant":"acme","transaction_id":"txn-2","amount":11}
       """
+    Given a planned move's request for its hold in domain "{{domain}}" pauses when it reaches node "node-2"
+    When consensus connectivity for node "node-2" is blocked
     And leadership is transferred from node "node-1" to node "node-3"
+    Then the planned move's request for its hold in domain "{{domain}}" is paused on node "node-2"
+    When the planned move's paused request for its hold in domain "{{domain}}" goes on at node "node-2"
+    And consensus connectivity for node "node-2" is restored
     Then within "60s" the relay subscription receives payloads containing all fragments
       """
       {"amount":21,"tenant":"beta","transaction_id":"txn-2"} | key={"tenant":"beta"}

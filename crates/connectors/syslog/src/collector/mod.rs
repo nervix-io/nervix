@@ -60,8 +60,6 @@ use tokio_rustls::{TlsConnector, client::TlsStream};
 
 use crate::config::{SyslogConfigError, tls_client_config};
 
-const SYSLOG: &str = "syslog";
-
 /// What one Syslog emitter sends through: the entries its client declares its transport with.
 ///
 /// The node resolver every connection resolves the collector's host through, and the outward TLS
@@ -189,9 +187,9 @@ impl SyslogCollectorEmitter {
     ) -> EmitterStartResult<Self> {
         // A node without its resolver cannot open the emitter at all, so that is reported before
         // anything its configuration says.
-        let dns = host
-            .dns()
-            .change_context(EmitterOpenError::Initialize { connector: SYSLOG })?;
+        let dns = host.dns().change_context(EmitterOpenError::Initialize {
+            connector: Self::connector_name(),
+        })?;
         let tls_policy = host.tls_policy();
         let client = Self::client_config(&config.config)?;
         let connect_timeout = Self::connect_timeout(&config.config)?;
@@ -207,7 +205,7 @@ impl SyslogCollectorEmitter {
                     );
                     return Err(Report::new(error)
                         .change_context(EmitterOpenError::InvalidConfiguration {
-                            connector: SYSLOG,
+                            connector: Self::connector_name(),
                         })
                         .attach_printable(description));
                 }
@@ -233,8 +231,9 @@ impl SyslogCollectorEmitter {
 
     /// The deadline the client's `connect_timeout_ms` sets on opening the emitter's connection.
     fn connect_timeout(config: &[ClientConfigEntry]) -> EmitterStartResult<ConfiguredDeadline> {
-        ConfiguredDeadline::connect(config)
-            .change_context(EmitterOpenError::InvalidConfiguration { connector: SYSLOG })
+        ConfiguredDeadline::connect(config).change_context(EmitterOpenError::InvalidConfiguration {
+            connector: Self::connector_name(),
+        })
     }
 
     /// The deadline the client's `timeout_ms` sets on writing and flushing each frame, where it
@@ -242,8 +241,9 @@ impl SyslogCollectorEmitter {
     fn write_timeout(
         config: &[ClientConfigEntry],
     ) -> EmitterStartResult<Option<ConfiguredDeadline>> {
-        ConfiguredDeadline::timeout(config)
-            .change_context(EmitterOpenError::InvalidConfiguration { connector: SYSLOG })
+        ConfiguredDeadline::timeout(config).change_context(EmitterOpenError::InvalidConfiguration {
+            connector: Self::connector_name(),
+        })
     }
 
     /// Why no connection was opened, with each address attempt's failure. When the attempts ran
@@ -255,7 +255,9 @@ impl SyslogCollectorEmitter {
         step: &'static str,
         failures: Vec<String>,
     ) -> Report<EmitterOpenError> {
-        let initialize = EmitterOpenError::Initialize { connector: SYSLOG };
+        let initialize = EmitterOpenError::Initialize {
+            connector: Self::connector_name(),
+        };
         let elapsed = if budget.remaining().is_zero() {
             Some(connect_timeout.elapsed(step))
         } else {
@@ -298,7 +300,9 @@ impl SyslogCollectorEmitter {
                 Err(error) => Err({
                     let reason = error.current_context().to_string();
                     error
-                        .change_context(EmitterOpenError::Initialize { connector: SYSLOG })
+                        .change_context(EmitterOpenError::Initialize {
+                            connector: Self::connector_name(),
+                        })
                         .attach_printable(reason)
                 }),
             }
@@ -463,7 +467,9 @@ impl SyslogCollectorEmitter {
     async fn publish_payload(&mut self, payload: &[u8]) -> Result<(), FrameWriteFailure> {
         let Some(mut sender) = self.sender.take() else {
             return Err(FrameWriteFailure {
-                error: Report::new(EmitterWriteError::NotInitialized { connector: SYSLOG }),
+                error: Report::new(EmitterWriteError::NotInitialized {
+                    connector: Self::connector_name(),
+                }),
                 transfer: FrameTransfer::Separate,
             });
         };
@@ -543,7 +549,9 @@ impl SyslogCollectorEmitter {
         let elapsed = deadline.elapsed("writing a frame to the Syslog server");
         let message = elapsed.to_string();
         Report::new(elapsed)
-            .change_context(EmitterWriteError::Publish { connector: SYSLOG })
+            .change_context(EmitterWriteError::Publish {
+                connector: Self::connector_name(),
+            })
             .attach_printable(message)
     }
 
@@ -574,14 +582,18 @@ impl SyslogCollectorEmitter {
         // it, so the reason is the whole chain.
         let reason = format!("{error:#}");
         error
-            .change_context(EmitterOpenError::InvalidConfiguration { connector: SYSLOG })
+            .change_context(EmitterOpenError::InvalidConfiguration {
+                connector: Self::connector_name(),
+            })
             .attach_printable(reason)
     }
 
     fn start_error(error: std::io::Error) -> Report<EmitterOpenError> {
         let description = error.to_string();
         Report::new(error)
-            .change_context(EmitterOpenError::Initialize { connector: SYSLOG })
+            .change_context(EmitterOpenError::Initialize {
+                connector: Self::connector_name(),
+            })
             .attach_printable(description)
     }
 
@@ -591,14 +603,22 @@ impl SyslogCollectorEmitter {
                                    their effects; local callbacks remain analyzed")
     )]
     fn publish_error(error: impl std::fmt::Display) -> Report<EmitterWriteError> {
-        Report::new(EmitterWriteError::Publish { connector: SYSLOG })
-            .attach_printable(error.to_string())
+        Report::new(EmitterWriteError::Publish {
+            connector: Self::connector_name(),
+        })
+        .attach_printable(error.to_string())
     }
 }
 
 impl SyslogCollectorEmitter {
     pub const KIND: nervix_models::EmitterEntityKind =
         nervix_models::EmitterEntityKind::Syslog(nervix_models::SyslogEmitterEntity::Collector);
+
+    /// The one name every failure of this emitter carries, as the vocabulary displays the
+    /// connector of its entity.
+    fn connector_name() -> &'static str {
+        Self::KIND.connector().keyword()
+    }
 }
 
 #[async_trait]
@@ -625,7 +645,7 @@ impl EmitterLifecycle for SyslogCollectorEmitter {
                     Self::connect(&self.client, &self.tls, self.connect_timeout, &self.dns)
                         .await
                         .change_context(nervix_connector::EmitterLifecycleError::Resume {
-                            connector: SYSLOG,
+                            connector: Self::connector_name(),
                         })?,
                 );
             }
@@ -749,9 +769,15 @@ mod tests {
             report.downcast_ref::<ClientConfigSchemaError>(),
             Some(&ClientConfigSchemaError::MissingRequired { key: "addr" })
         );
+        // The refusal names the connector as the vocabulary spells it, as every connector does.
+        let syslog = nervix_models::ConnectorKind::Syslog.keyword();
         assert_eq!(
             report.current_context(),
-            &EmitterOpenError::InvalidConfiguration { connector: SYSLOG }
+            &EmitterOpenError::InvalidConfiguration { connector: syslog }
+        );
+        assert_eq!(
+            report.current_context().to_string(),
+            format!("invalid {syslog} emitter configuration")
         );
     }
 
@@ -1037,7 +1063,9 @@ mod tests {
         // The failure is the node's, not the configuration's, so the host opens the emitter again.
         assert_eq!(
             *error.current_context(),
-            EmitterOpenError::Initialize { connector: SYSLOG }
+            EmitterOpenError::Initialize {
+                connector: SyslogCollectorEmitter::connector_name()
+            }
         );
         assert_eq!(
             error.downcast_ref::<nervix_connector::HostServiceError>(),
@@ -1107,10 +1135,12 @@ mod tests {
         .await
         .err()
         .assured("the fixture name has no address");
-        assert!(matches!(
+        assert_eq!(
             failure.current_context(),
-            EmitterOpenError::Initialize { connector: SYSLOG }
-        ));
+            &EmitterOpenError::Initialize {
+                connector: SyslogCollectorEmitter::connector_name()
+            }
+        );
         assert!(format!("{failure:?}").contains("the name does not exist"));
     }
 
@@ -1159,10 +1189,12 @@ mod tests {
         .assured("connect_timeout_ms bounds the connection")
         .err()
         .assured("a server that never answers cannot be connected");
-        assert!(matches!(
+        assert_eq!(
             failure.current_context(),
-            EmitterOpenError::Initialize { connector: SYSLOG }
-        ));
+            &EmitterOpenError::Initialize {
+                connector: SyslogCollectorEmitter::connector_name()
+            }
+        );
         let elapsed = failure
             .frames()
             .find_map(|frame| frame.downcast_ref::<DeadlineElapsed>())
@@ -1218,11 +1250,11 @@ mod tests {
                     .await
                     .err()
                     .assured("an invalid deadline fails the open");
-                assert!(
-                    matches!(
-                        failure.current_context(),
-                        EmitterOpenError::InvalidConfiguration { connector: SYSLOG }
-                    ),
+                assert_eq!(
+                    failure.current_context(),
+                    &EmitterOpenError::InvalidConfiguration {
+                        connector: SyslogCollectorEmitter::connector_name()
+                    },
                     "{key} {value:?}: {failure:?}"
                 );
             }
@@ -1263,7 +1295,9 @@ mod tests {
             .assured("an unreadable trust root fails the open");
         assert_eq!(
             failure.current_context(),
-            &EmitterOpenError::InvalidConfiguration { connector: SYSLOG }
+            &EmitterOpenError::InvalidConfiguration {
+                connector: SyslogCollectorEmitter::connector_name()
+            }
         );
     }
 
@@ -1323,10 +1357,12 @@ mod tests {
                 partly_written: true
             }
         );
-        assert!(matches!(
+        assert_eq!(
             failure.current_context(),
-            EmitterWriteError::Publish { connector: SYSLOG }
-        ));
+            &EmitterWriteError::Publish {
+                connector: SyslogCollectorEmitter::connector_name()
+            }
+        );
         let elapsed = failure
             .frames()
             .find_map(|frame| frame.downcast_ref::<DeadlineElapsed>())

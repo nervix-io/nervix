@@ -14,20 +14,20 @@ use chumsky::prelude::*;
 use meticulous::OptionExt as _;
 use nervix_models::{
     AlterDeduplicator, AlterDeduplicatorOperation, CreateDeduplicator, CreateStatement,
-    ProcessorKey, SemanticReference,
+    KeyedProcessor, ProcessorKey, SemanticReference,
 };
 
 use crate::{
     lexer::{Identifier, Token},
     parser_support::{
-        KeyCompletion, LexedInput, ParseError, ParseFromSourceError, ack_mode, alter_op_separator,
-        alter_processor_operation, completion_context, completion_tokens, deduplicator_name,
-        deduplicator_ref, duration_lit, error_arms, filter_where_clause, flushed_processor_outputs,
-        from_relay_clauses, if_not_exists_clause, into_parse_error, kw, kw_phrase2, kw_phrase3,
-        lex_input, materialized_state_dependencies, node_parametrization, processor_key, relay_ref,
-        schema_ref, suggest_from, suggestions_from_errors, tok,
+        LexedInput, ParseError, ParseFromSourceError, ProcessorKeyCompletion, ack_mode,
+        alter_op_separator, alter_processor_operation, completion_context, completion_tokens,
+        deduplicator_name, deduplicator_ref, duration_lit, error_arms, filter_where_clause,
+        flushed_processor_outputs, from_relay_clauses, if_not_exists_clause, into_parse_error, kw,
+        kw_phrase2, kw_phrase3, lex_input, materialized_state_dependencies, node_parametrization,
+        processor_key, processor_key_completion, relay_ref, suggest_from, suggestions_from_errors,
+        tok,
     },
-    semantic_program::{RouteClause, read_processor_key_prefix},
 };
 
 fn deduplicate_on<'src>(
@@ -37,24 +37,25 @@ fn deduplicate_on<'src>(
         .ignore_then(processor_key(inside_alter))
 }
 
-/// The key schema and input of the construction at the cursor. The shared construction parser
-/// decides where the key ends so clauses after MAX TIME or the next ALTER operation use their own
-/// completion scope.
-pub(crate) fn key_completion(tokens: &[Token]) -> Option<KeyCompletion> {
-    let keyword = |token: &Token, expected| matches!(token, Token::Word(crate::lexer::Word::KnownWord { iden, .. }) if *iden == expected);
+/// The key schema and input of the construction at the cursor, when the cursor is inside the key of
+/// a `CREATE DEDUPLICATOR` or `ALTER DEDUPLICATOR`.
+pub(crate) fn key_completion(tokens: &[Token]) -> Option<ProcessorKeyCompletion> {
     let first = tokens.first()?;
-    let inside_alter = keyword(first, Identifier::Alter);
-    let (input, head_len) = if inside_alter {
-        let head = kw(Identifier::Alter)
+    let (input, head_len, inside_alter) = if first.is_keyword(Identifier::Alter) {
+        let (name, head_len) = kw(Identifier::Alter)
             .ignore_then(kw(Identifier::Deduplicator))
             .ignore_then(deduplicator_ref())
             .map_with(|name, extra| (name, extra.span().end))
             .lazy()
             .parse(tokens)
             .into_output()?;
-        (SemanticReference::DeduplicatorInputField(head.0), head.1)
+        (
+            SemanticReference::KeyInputField(KeyedProcessor::Deduplicator(name)),
+            head_len,
+            true,
+        )
     } else {
-        let head = kw(Identifier::Create)
+        let (relay, head_len) = kw(Identifier::Create)
             .ignore_then(if_not_exists_clause())
             .ignore_then(kw(Identifier::Deduplicator))
             .ignore_then(deduplicator_name())
@@ -64,43 +65,14 @@ pub(crate) fn key_completion(tokens: &[Token]) -> Option<KeyCompletion> {
             .lazy()
             .parse(tokens)
             .into_output()?;
-        (SemanticReference::RelayField(head.0), head.1)
+        (SemanticReference::RelayField(relay), head_len, false)
     };
-    let body = tokens.get(head_len..)?;
-    let start = body.windows(3).rposition(|window| {
-        keyword(&window[0], Identifier::Deduplicate)
-            && keyword(&window[1], Identifier::On)
-            && keyword(&window[2], Identifier::Schema)
-    })?;
-    let (schema, clauses) = body.get(start.checked_add(3)?..)?.split_first()?;
-    let schema = schema_ref()
-        .then_ignore(end())
-        .parse(std::slice::from_ref(schema))
-        .into_output()?;
-    if let Some((first, tail)) = clauses.split_first() {
-        let first = if keyword(first, Identifier::Inherit) {
-            RouteClause::Inherit
-        } else if keyword(first, Identifier::Set) {
-            RouteClause::Set
-        } else {
-            return None;
-        };
-        let separator = if inside_alter {
-            crate::parser_support::alter_list_separator().boxed()
-        } else {
-            tok(Token::Comma).boxed()
-        };
-        if let Ok(prefix) = read_processor_key_prefix(tail, first, separator)
-            && prefix.length < tail.len()
-        {
-            return None;
-        }
-    }
-    Some(KeyCompletion {
-        schema,
+    processor_key_completion(
+        tokens.get(head_len..)?,
+        &[Identifier::Deduplicate, Identifier::On, Identifier::Schema],
+        inside_alter,
         input,
-        scope: Identifier::Input,
-    })
+    )
 }
 
 pub fn create_deduplicator_parser<'src>()

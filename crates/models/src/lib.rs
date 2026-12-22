@@ -146,8 +146,8 @@ pub use command::{
     CommandExecutionReferenceTimestampError,
 };
 pub use completion::{
-    BuiltinFunctionScope, CodecDirection, RelayQuestion, RelayRule, SemanticReference,
-    StateTableTarget, WindowRouteValue,
+    BuiltinFunctionScope, CodecDirection, KeyedProcessor, RelayQuestion, RelayRule,
+    SemanticReference, StateTableTarget, WindowRouteValue,
 };
 /// The required receive limit of a Pulsar client.
 pub use connector::PULSAR_MAX_MESSAGE_SIZE_KEY;
@@ -435,17 +435,17 @@ pub use processor::{
     AlterErrorArmsError, AlterErrorArmsOperation, AlterInferencer, AlterJunction,
     AlterJunctionError, AlterProcessorError, AlterProcessorOperation, AlterReingestor,
     AlterReingestorError, AlterReorderer, AlterReordererError, AlterReordererOperation,
-    AlterWasmProcessor, AlterWindowProcessor, CorrelationKey, CorrelationTimeoutAction, CorrelationTimeoutPolicy,
-    CorrelatorMatchPolicy, CorrelatorSide, CreateCorrelator, CreateDeduplicator, CreateInferencer, CreateJunction,
-    CreateReingestor, CreateReorderer, CreateWasmProcessor, CreateWindowProcessor,
-    DescribeInferencer, DescribeWasmProcessor, FlushPolicy, InferencerExecutionMode,
-    InferencerInputSource, InferencerStateDeclaration, InferencerStateInitial,
-    InferencerStateInitialization, InferencerStateSave, InferencerTensorDeclaration,
-    InferencerTensorDimension, InferencerTensorElementType, InferencerTensorMapping,
-    InferencerTensorRepresentation, InferencerTensorSchema, InferencerTensorSchemaError,
-    InferencerWorkingMemory, InputCollectPolicy, KeyConstruction, ProcessorInputWhere, ProcessorInputs,
-    ProcessorKey, ProcessorOutput, ProcessorOutputs, WasmProcessorLimits, WasmRejectedStatePolicy,
-    WindowBound, WindowStateLimit,
+    AlterWasmProcessor, AlterWindowProcessor, CorrelationKey, CorrelationTimeoutAction,
+    CorrelationTimeoutPolicy, CorrelatorMatchPolicy, CorrelatorSide, CreateCorrelator,
+    CreateDeduplicator, CreateInferencer, CreateJunction, CreateReingestor, CreateReorderer,
+    CreateWasmProcessor, CreateWindowProcessor, DescribeInferencer, DescribeWasmProcessor,
+    FlushPolicy, InferencerExecutionMode, InferencerInputSource, InferencerStateDeclaration,
+    InferencerStateInitial, InferencerStateInitialization, InferencerStateSave,
+    InferencerTensorDeclaration, InferencerTensorDimension, InferencerTensorElementType,
+    InferencerTensorMapping, InferencerTensorRepresentation, InferencerTensorSchema,
+    InferencerTensorSchemaError, InferencerWorkingMemory, InputCollectPolicy, KeyConstruction,
+    ProcessorInputWhere, ProcessorInputs, ProcessorKey, ProcessorOutput, ProcessorOutputs,
+    WasmProcessorLimits, WasmRejectedStatePolicy, WindowBound, WindowStateLimit,
 };
 pub use quiesce::{
     ActivationAction, ActivationImpact, ActualExecutionStepImpact, ActualQuiescence,
@@ -518,11 +518,12 @@ pub use state_branch_selection::{
     ResolvedStateBranchSelection, StateBranchField, StateBranchSelection, StateBranchSelectionError,
 };
 pub use state_inspection::{
-    MATERIALIZED_RELAY_STATE_TABLE, PartitionTransitionTotals, ProcessorStateSection,
-    ResidentStateMemory, RotateContinuationSecret, StateInspectionBranchSelection,
-    StateInspectionCounts, StateInspectionEntity, StateInspectionOrigin, StateInspectionPosition,
-    StateInspectionRefusal, StateInspectionRejection, StateInspectionStage, StateTableColumn,
-    StateTableColumnScope, UnitPartitionCounts, fixed_state_tables,
+    MATERIALIZED_RELAY_STATE_TABLE, ORDERING_KEY_SCOPE, PartitionTransitionTotals,
+    ProcessorStateSection, ResidentStateMemory, RotateContinuationSecret,
+    StateInspectionBranchSelection, StateInspectionCounts, StateInspectionEntity,
+    StateInspectionOrigin, StateInspectionPosition, StateInspectionRefusal,
+    StateInspectionRejection, StateInspectionStage, StateTableColumn, StateTableColumnScope,
+    UnitPartitionCounts, fixed_state_tables,
 };
 pub use state_inspection_catalog::{StateInspectionFingerprints, StateInspectionKeyCatalog};
 pub use state_inspection_settings::{

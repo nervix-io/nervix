@@ -51,14 +51,24 @@ There is no Plexus statement, API call, or cluster command that stops a node. `C
 `DRAIN NODE`, `RELOCATE`, and `DROP NODE` move work and change eligibility; none of them ends a
 process. Stopping a process is an operator or supervisor action delivered as a signal.
 
-Both signals are registered before the node starts any other work, and they stay registered until
-the process exits. A node that cannot register them refuses to start, reporting
-`failed to register termination signal handlers` and exiting with status `1`. A diagnostic node,
-the server built in the `deloxide` mode, then installs its deadlock detector before it starts a
-runtime worker, so the detector's threads exist only once neither signal can end the process by its
-default action; a diagnostic node whose deadlock diagnostics cannot start refuses to start,
-reporting `failed to start the diagnostic node's deadlock diagnostics` and exiting with status `1`. A signal that arrives
-while the node is still starting is held rather than lost: it takes effect once startup completes.
+Both signals, and SIGHUP, are registered before the node starts any other work, and they stay
+registered until the process exits. A node that cannot register them refuses to start, reporting
+`failed to register process signal handlers` and exiting with status `1`. A diagnostic node, the
+server built in the `deloxide` mode, then installs its deadlock detector before it starts a runtime
+worker, so the detector's threads exist only once no signal can end the process by its default
+action; a diagnostic node whose deadlock diagnostics cannot start refuses to start, reporting
+`failed to start the diagnostic node's deadlock diagnostics` and exiting with status `1`. A signal
+that arrives while the node is still starting is held rather than lost: it takes effect once startup
+completes.
+
+SIGHUP never stops a node. It asks the node to [reload its files](node-file-reload.md)
+and logs `file reload signal received; reloading the node's files`. The signal thread only hands the
+request to the node's reload owner, so a reload whose file read never returns holds up neither a
+termination signal nor the forced exit a repeated one asks for. Once the node's stop was requested,
+SIGHUP reloads nothing and logs `file reload signal received while the node is stopping; reloading
+nothing`, and a reload still reading its files is abandoned with
+`node file reload abandoned because the node is stopping`; a reload that has started to apply what
+it read finishes first, so a stop never leaves a set of files half applied.
 
 Repeated requests are idempotent. A later stop request never restarts, extends, or replaces the
 first one; it can only end the process sooner.
@@ -442,7 +452,10 @@ discards the body if it is still in the pause buffer.
 
 Endpoint ingestor close and terminal table clearing end each exact intake lifetime before withdrawing
 its binding. HTTP requests and WebSocket sessions that retained a route then see absent intake on
-later admission; a replacement ingestor does not reopen that retained lifetime. A request already
+later admission; a replacement ingestor does not reopen that retained lifetime. Only an ingestor
+whose quiesce is engaged when it closes leaves a stand-in that admits into that quiesce, and a
+node's termination engages the quiesce of every ingestor with its shutdown cause, which refuses
+whatever the mode, so the stand-in refuses too. A request already
 holding an intake lease may finish within the listeners' grace period. Endpoint definitions and
 intake leases are volatile publications and are reconstructed from the installed revision on startup.
 
@@ -872,15 +885,16 @@ nothing on its transport any more, so the node that takes the ingestor over can 
 again, as it does any record whose acknowledgement was open when the save ended.
 
 Each participant closes intake and boundary gates, requests a force flush and confirms its
-admission hold. The coordinator asks all participants at once when their part of the hold drains.
-Each participant tracks its own admitted work and keeps flushing it as it moves. It publishes its
-capture freeze under the retained hold when it answers that the hold has drained. Capture verifies
-both the held operation and its exact freeze identity, so a pending flush cannot make mutable state
-ready for capture.
+admission hold. The coordinator asks all participants at once to drain their part of the hold. Where
+rows can pass between nodes it asks twice: first until every participant handed on what it held, then
+until what arrived meanwhile has settled. Each participant tracks its own admitted work and keeps
+flushing it as it moves. It publishes its capture freeze under the retained hold when it answers the
+last question. Capture verifies both the held operation and its exact freeze identity, so a pending
+flush cannot make mutable state ready for capture.
 Frozen owners retain state until capture and activation finish. Preparation retains its original
 deadline, which bounds neither the hold nor the activation. A pending-drain timeout reports its node
-and counts,
-releases every attempted hold, and leaves independent schedule units available for later moves.
+and counts, releases every attempted hold, and leaves independent schedule units available for later
+moves.
 Engagement and the drain wait share the gate's deadline. A live participant that drains slowly
 costs the unit latency. If the connection breaks, a replacement stream can carry outstanding drain
 questions with their original coordination identities within the preparation deadline.

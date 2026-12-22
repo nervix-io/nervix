@@ -1,5 +1,5 @@
 Feature: Typed JSON extraction
-  Scenario Outline: JSON_VALUE reads declared scalar and collection types from one document
+  Scenario Outline: JSON_VALUE reads scalar and collection types from one document, from the assigned field or written
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -51,20 +51,20 @@ Feature: Typed JSON extraction
         UNPARAMETRIZED
         TO extracted_events
           SET id = input.id,
-              count = JSON_VALUE(input.doc, '$.count' AS I64),
-              level = JSON_VALUE(input.doc, '$.level' AS U8),
-              offset = JSON_VALUE(input.doc, '$.offset' AS I8),
-              ratio = JSON_VALUE(input.doc, '$.ratio' AS F64),
-              label = JSON_VALUE(input.doc, '$.label' AS STRING),
-              active = JSON_VALUE(input.doc, '$.active' AS BOOL),
-              tags = JSON_VALUE(input.doc, '$.tags' AS <string_vec>),
-              point = JSON_VALUE(input.doc, '$.point' AS <point_type>),
-              matrix = JSON_VALUE(input.doc, '$.matrix' AS <matrix_type>),
-              second_items = JSON_VALUE(input.doc, '$.orders[1].items' AS <integer_vec>),
-              odd = JSON_VALUE(input.doc, '$["odd key"]' AS U16),
+              count = JSON_VALUE(input.doc, '$.count'),
+              level = JSON_VALUE::< U8 >(input.doc, '$.level'),
+              offset = JSON_VALUE(input.doc, '$.offset'),
+              ratio = JSON_VALUE(input.doc, '$.ratio'),
+              label = JSON_VALUE(input.doc, '$.label'),
+              active = JSON_VALUE(input.doc, '$.active'),
+              tags = JSON_VALUE(input.doc, '$.tags'),
+              point = JSON_VALUE(input.doc, '$.point'),
+              matrix = JSON_VALUE::< <matrix_type> >(input.doc, '$.matrix'),
+              second_items = JSON_VALUE(input.doc, '$.orders[1].items'),
+              odd = JSON_VALUE(input.doc, '$["odd key"]'),
               note_state = CASE
                 WHEN NOT JSON_EXISTS(input.doc, '$.note') THEN 'absent'
-                WHEN is_null(JSON_VALUE(input.doc, '$.note' AS STRING)) THEN 'null'
+                WHEN is_null(JSON_VALUE::< STRING >(input.doc, '$.note')) THEN 'null'
                 ELSE 'present'
               END
           FLUSH IMMEDIATE
@@ -145,21 +145,21 @@ Feature: Typed JSON extraction
         UNPARAMETRIZED
         TO strict_readings
           SET id = input.id,
-              count = JSON_VALUE(input.doc, '$.count' AS I64),
-              level = JSON_VALUE(input.doc, '$.level' AS U8),
-              tags = JSON_VALUE(input.doc, '$.tags' AS <integer_vec>),
-              point = JSON_VALUE(input.doc, '$.point' AS <point_type>)
+              count = JSON_VALUE(input.doc, '$.count'),
+              level = JSON_VALUE(input.doc, '$.level'),
+              tags = JSON_VALUE(input.doc, '$.tags'),
+              point = JSON_VALUE(input.doc, '$.point')
           FLUSH IMMEDIATE
           ON ANY ERROR SEND TO reading_errors
           SET input_id = input.id,
               error_message = error.message
         TO tolerant_readings
           SET id = input.id,
-              count = TRY_JSON_VALUE(input.doc, '$.count' AS I64),
-              count_read = NOT is_null(TRY_JSON_VALUE(input.doc, '$.count' AS I64)),
-              level_read = NOT is_null(TRY_JSON_VALUE(input.doc, '$.level' AS U8)),
-              tags_read = NOT is_null(TRY_JSON_VALUE(input.doc, '$.tags' AS <integer_vec>)),
-              point_read = NOT is_null(TRY_JSON_VALUE(input.doc, '$.point' AS <point_type>))
+              count = TRY_JSON_VALUE(input.doc, '$.count'),
+              count_read = NOT is_null(TRY_JSON_VALUE::< I64 >(input.doc, '$.count')),
+              level_read = NOT is_null(TRY_JSON_VALUE::< U8 >(input.doc, '$.level')),
+              tags_read = NOT is_null(TRY_JSON_VALUE::< <integer_vec> >(input.doc, '$.tags')),
+              point_read = NOT is_null(TRY_JSON_VALUE::< <point_type> >(input.doc, '$.point'))
           FLUSH IMMEDIATE
           ON ANY ERROR SEND TO reading_errors
           SET input_id = input.id,
@@ -245,11 +245,11 @@ Feature: Typed JSON extraction
         TO routed_numbers
           SET id = input.id,
               number = CASE
-                WHEN input.kind = 'json' THEN JSON_VALUE(input.doc, '$.n' AS I64)
-                WHEN input.kind = 'tolerant' THEN TRY_JSON_VALUE(input.doc, '$.n' AS I64)
+                WHEN input.kind = 'json' THEN JSON_VALUE(input.doc, '$.n')
+                WHEN input.kind = 'tolerant' THEN TRY_JSON_VALUE(input.doc, '$.n')
                 ELSE -1
               END,
-              tolerant_number = TRY_JSON_VALUE(input.doc, '$.n' AS I64)
+              tolerant_number = TRY_JSON_VALUE(input.doc, '$.n')
           FLUSH IMMEDIATE
           ON ANY ERROR SEND TO routed_errors
           SET input_id = input.id,
@@ -275,6 +275,57 @@ Feature: Typed JSON extraction
       | cluster_size | replica_count |
       | 1            | 0             |
       | 3            | 0             |
+
+  Scenario Outline: SHOW CREATE writes each JSON read's type as its author wrote it
+    Given a <cluster_size> node nervix cluster is started
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA raw_document (
+        id STRING,
+        doc STRING
+      );
+      CREATE SCHEMA read_document (
+        id STRING,
+        count I64 OPTIONAL,
+        label STRING OPTIONAL,
+        tags VEC< I64 > OPTIONAL
+      );
+      CREATE RELAY raw_documents SCHEMA raw_document UNPARAMETRIZED;
+      CREATE RELAY read_documents SCHEMA read_document UNPARAMETRIZED;
+      CREATE JUNCTION read_written_types
+        FROM raw_documents
+        UNPARAMETRIZED
+        TO read_documents
+          SET id = input.id,
+              count = JSON_VALUE(input.doc, '$.count'),
+              label = TRY_JSON_VALUE::< STRING >(input.doc, '$.label'),
+              tags = TRY_JSON_VALUE(input.doc, '$["tag list"]')
+          WHERE JSON_VALUE::< I64 >(input.doc, '$.count') > 10
+          FLUSH IMMEDIATE;
+      SHOW CREATE JUNCTION read_written_types;
+      """
+    Then the last command output contains
+      """
+      count = JSON_VALUE(input.doc, '$.count')
+      """
+    And the last command output contains
+      """
+      <written_label>
+      """
+    And the last command output contains
+      """
+      tags = TRY_JSON_VALUE(input.doc, '$["tag list"]')
+      """
+    And the last command output contains
+      """
+      <written_filter>
+      """
+
+    Examples:
+      | cluster_size | written_label                                          | written_filter                                     |
+      | 1            | label = TRY_JSON_VALUE::<STRING>(input.doc, '$.label') | WHERE JSON_VALUE::<I64>(input.doc, '$.count') > 10 |
+      | 3            | label = TRY_JSON_VALUE::<STRING>(input.doc, '$.label') | WHERE JSON_VALUE::<I64>(input.doc, '$.count') > 10 |
 
   Scenario Outline: A JSON extraction keeps the type and sensitivity contract of its statement
     Given a <cluster_size> node nervix cluster is started
@@ -303,16 +354,20 @@ Feature: Typed JSON extraction
       """
 
     Examples:
-      | cluster_size | amount_type       | extraction                                          | error                                                           |
-      | 1            | I64               | JSON_VALUE(input.doc, '$.amount' AS I64)            | SET field 'amount' may be null but the output field is required |
-      | 3            | I64               | JSON_VALUE(input.doc, '$.amount' AS I64)            | SET field 'amount' may be null but the output field is required |
-      | 1            | I64 OPTIONAL      | JSON_VALUE(input.secret_doc, '$.amount' AS I64)     | would store sensitive data in a non-sensitive output field      |
-      | 3            | I64 OPTIONAL      | TRY_JSON_VALUE(input.secret_doc, '$.amount' AS I64) | would store sensitive data in a non-sensitive output field      |
-      | 1            | STRING OPTIONAL   | JSON_VALUE(input.doc, '$.amount' AS I64)            | has expression type Int64, expected declared output type Utf8   |
-      | 3            | STRING OPTIONAL   | JSON_VALUE(input.doc, '$.amount' AS I64)            | has expression type Int64, expected declared output type Utf8   |
-      | 1            | DATETIME OPTIONAL | JSON_VALUE(input.doc, '$.amount' AS DATETIME)       | JSON_VALUE cannot read DATETIME                                 |
-      | 3            | BYTES OPTIONAL    | JSON_VALUE(input.doc, '$.amount' AS BYTES)          | JSON_VALUE cannot read BYTES                                    |
-      | 1            | I64 OPTIONAL      | JSON_VALUE(input.number, '$.amount' AS I64)         | JSON_VALUE document must be STRING, found Int64                 |
-      | 3            | BOOL              | JSON_EXISTS(input.number, '$.amount')               | JSON_EXISTS document must be STRING, found Int64                |
-      | 1            | I64 OPTIONAL      | JSON_VALUE(input.doc, '$.items[-1]' AS I64)         | invalid JSON path '$.items[-1]'                                 |
-      | 3            | I64 OPTIONAL      | JSON_VALUE(input.doc, 'amount' AS I64)              | invalid JSON path 'amount'                                      |
+      | cluster_size | amount_type       | extraction                                     | error                                                                                            |
+      | 1            | I64               | JSON_VALUE(input.doc, '$.amount')              | SET field 'amount' may be null but the output field is required                                  |
+      | 3            | I64               | JSON_VALUE::<I64>(input.doc, '$.amount')       | SET field 'amount' may be null but the output field is required                                  |
+      | 1            | I64 OPTIONAL      | JSON_VALUE(input.secret_doc, '$.amount')       | would store sensitive data in a non-sensitive output field                                       |
+      | 3            | I64 OPTIONAL      | TRY_JSON_VALUE(input.secret_doc, '$.amount')   | would store sensitive data in a non-sensitive output field                                       |
+      | 1            | STRING OPTIONAL   | JSON_VALUE::<I64>(input.doc, '$.amount')       | has expression type Int64, expected declared output type Utf8                                    |
+      | 3            | STRING OPTIONAL   | TRY_JSON_VALUE::<I64>(input.doc, '$.amount')   | has expression type Int64, expected declared output type Utf8                                    |
+      | 1            | DATETIME OPTIONAL | JSON_VALUE(input.doc, '$.amount')              | JSON_VALUE cannot read DATETIME                                                                  |
+      | 3            | BYTES OPTIONAL    | JSON_VALUE::<BYTES>(input.doc, '$.amount')     | JSON_VALUE cannot read BYTES                                                                     |
+      | 1            | DURATION OPTIONAL | TRY_JSON_VALUE(input.doc, '$.amount')          | TRY_JSON_VALUE cannot read DURATION                                                              |
+      | 1            | I64 OPTIONAL      | JSON_VALUE(input.number, '$.amount')           | JSON_VALUE document must be STRING, found Int64                                                  |
+      | 3            | BOOL              | JSON_EXISTS(input.number, '$.amount')          | JSON_EXISTS document must be STRING, found Int64                                                 |
+      | 1            | I64 OPTIONAL      | JSON_VALUE(input.doc, '$.items[-1]')           | invalid JSON path '$.items[-1]'                                                                  |
+      | 3            | I64 OPTIONAL      | JSON_VALUE::<I64>(input.doc, 'amount')         | invalid JSON path 'amount'                                                                       |
+      | 1            | I64 OPTIONAL      | JSON_VALUE(input.doc, '$.amount') + 1          | JSON_VALUE needs a result type here. Write JSON_VALUE::<I64>(...) with the intended type         |
+      | 3            | I64 OPTIONAL      | abs(TRY_JSON_VALUE(input.doc, '$.amount'))     | TRY_JSON_VALUE needs a result type here. Write TRY_JSON_VALUE::<I64>(...) with the intended type |
+      | 1            | I64 OPTIONAL      | coalesce(JSON_VALUE(input.doc, '$.amount'), 0) | JSON_VALUE needs a result type here. Write JSON_VALUE::<I64>(...) with the intended type         |

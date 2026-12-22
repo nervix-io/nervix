@@ -955,6 +955,19 @@ export. The export timeout encloses DNS and TCP after resolver installation; a m
 configuration still fails startup, in the startup preflight, as `PreflightError::Resolver` beneath
 `AppError::Preflight`. Telemetry failures have no connector retry or ACK disposition.
 
+### Node File Reloads
+
+A [node file reload](./node-file-reload.md) decides nothing about a file: each input's owner reports
+its own failure. The interconnect credentials report an `InterconnectCredentialsError` that names a
+file they could not read by its kind, credentials that do not form the node's, or a refusal as the
+transport published them, above the transport's own error. A listener certificate reports a
+`TlsMaterialError`, the resolver files a `DnsConfigurationError`, and the storage keys a
+`StorageKeyReloadError` above their source's `ReloadRefusal`. The reload keeps every report whole and
+renders them once, at its reporting boundary, the attempt's outcome line, as the input's name and
+`{report:#}`, so one line names every failed input with its typed causes. A refusal is not retried
+and changes nothing a node uses; only the storage keys record their own refusal in their
+observations.
+
 ### Connectors
 
 A connector reports through the contract's own contexts and keeps its integration's error beneath
@@ -1675,10 +1688,14 @@ without displaying the file's contents. The ingestor reports it as
 the same way before it commits it, as `OfflineClientConfigError::InvalidKey`, whose public message
 names only the key.
 
-OTEL keeps a row conversion failure in the invalid-record channel and names its mapped key as the
-affected field. A lower OTEL value type or range error stays in the internal report until the
-rejection is constructed. Database emitter insert reports keep transport driver or pool causes while the
-connector inspects the current typed error for definite row rejection. Postgres SQLSTATE, MySQL
+OTEL refuses a row it cannot convert with an `OtelRecordError`: the rule the row broke, typed with
+the key it was mapped to and what the rule requires, such as the type or the number of hexadecimal
+digits. When OTLP cannot carry the value itself, the value's own type or range error stays beneath.
+No sentence is built while the row is converted. It is rendered once, when the invalid-record
+rejection is constructed, and the mapped key is the affected field.
+
+Database emitter insert reports keep transport driver or pool causes while the connector inspects
+the current typed error for definite row rejection. Postgres SQLSTATE, MySQL
 SQLSTATE and code, and ClickHouse named rejection remain the same external classifications.
 Database response text that could quote a bound value is discarded after extracting that safe
 classification; diagnostics do not quote the row payload.
@@ -2915,6 +2932,18 @@ record with the status as its code, a `destination_limit` one for `413`. A refus
 several records names none of them, so the emitter divides the request into one request for each
 record, and only a record the receiver refuses alone is rejected; a `413` for several records is
 instead a misconfiguration whose reason names the emitter's `BATCH MAX SIZE`.
+
+Every OTEL failure keeps the typed cause it came from beneath the connector's context. A
+configuration the emitter cannot open with keeps the contract's `ClientConfigError` or
+`HttpClientConfigError` beneath `EmitterOpenError::InvalidConfiguration`, and the URL parser's or
+Tonic's error, or the value error of a `RESOURCE` attribute, beneath an `OtelClientConfigError` that
+names what it refuses. An export that ended without an answer keeps Reqwest's error without its
+request URL, Tonic's status, Prost's decode error or the gzip I/O error beneath `OtelExportError`,
+and an answered status that ends the write is an `OtlpAnswerError` holding that status. The emitter
+describes each failure by its rendered report, which `DESCRIBE EMITTER` shows, such as
+`OTEL HTTP export returned non-retryable status 401 Unauthorized`. A gRPC export without an answer
+is described by its status's code and message instead, because Tonic renders a status's source in
+its debug form.
 
 The Sentry emitter classifies an answer that did not take its envelope once, where its status still
 has its type, against the [outcomes](connector-contract.md#failure-and-observation) the event entity

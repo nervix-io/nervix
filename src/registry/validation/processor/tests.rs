@@ -854,7 +854,10 @@ fn apply_batch_rejects_deduplicator_field_missing_from_schema() {
 
     assert!(matches!(
         err.current_context(),
-        RegistryError::DeduplicatorKey { .. }
+        RegistryError::ProcessorKey {
+            kind: crate::registry::error::KeyedProcessorKind::Deduplicator,
+            ..
+        }
     ));
     assert!(format!("{err}").contains("DEDUPLICATE ON compile failed"));
 
@@ -941,8 +944,11 @@ fn apply_batch_rejects_a_correlation_key_side_whose_construction_does_not_fit_th
         assert!(
             matches!(
                 err.current_context(),
-                RegistryError::CorrelatorKey { side: refused, schema, .. }
-                    if *refused == side && schema.as_str() == "event_key"
+                RegistryError::ProcessorKey {
+                    kind: crate::registry::error::KeyedProcessorKind::Correlator(refused),
+                    schema,
+                    ..
+                } if *refused == side && schema.as_str() == "event_key"
             ),
             "{case}: {err:#}"
         );

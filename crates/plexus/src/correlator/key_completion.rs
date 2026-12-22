@@ -16,23 +16,19 @@ use chumsky::prelude::*;
 use nervix_models::{CorrelatorSide, SemanticReference};
 
 use crate::{
-    lexer::{Identifier, Token, Word},
+    lexer::{Identifier, Token},
     parser_support::{
-        KeyCompletion, correlator_name, if_not_exists_clause, kw, relay_ref, schema_ref, tok,
+        ProcessorKeyCompletion, correlator_name, if_not_exists_clause, kw, relay_ref, schema_ref,
+        tok,
     },
     semantic_program::{RouteClause, read_processor_key_prefix},
 };
 
-/// Whether `token` is the keyword `expected`.
-fn keyword(token: &Token, expected: Identifier) -> bool {
-    matches!(token, Token::Word(Word::KnownWord { iden, .. }) if *iden == expected)
-}
-
 /// The clause a side's construction opens with, when `token` opens one.
 fn opening_clause(token: &Token) -> Option<RouteClause> {
-    if keyword(token, Identifier::Inherit) {
+    if token.is_keyword(Identifier::Inherit) {
         Some(RouteClause::Inherit)
-    } else if keyword(token, Identifier::Set) {
+    } else if token.is_keyword(Identifier::Set) {
         Some(RouteClause::Set)
     } else {
         None
@@ -56,7 +52,7 @@ fn first_relay(tokens: &[Token], side: CorrelatorSide) -> Option<SemanticReferen
             // `right(` and `right.` are a call and a scope, so `RIGHT FROM` only opens the right
             // inputs.
             let start = tokens.windows(2).position(|window| {
-                keyword(&window[0], Identifier::Right) && keyword(&window[1], Identifier::From)
+                window[0].is_keyword(Identifier::Right) && window[1].is_keyword(Identifier::From)
             })?;
             let relay = tokens.get(start.checked_add(2)?)?;
             relay_ref()
@@ -86,15 +82,15 @@ fn runs_to_the_end(clauses: &[Token]) -> bool {
 
 /// The key schema, the side and the side's first relay of the correlator key construction that
 /// `tokens`, a statement prefix, end inside of.
-pub(crate) fn key_completion(tokens: &[Token]) -> Option<KeyCompletion> {
+pub(crate) fn key_completion(tokens: &[Token]) -> Option<ProcessorKeyCompletion> {
     let first = tokens.first()?;
-    if !keyword(first, Identifier::Create) {
+    if !first.is_keyword(Identifier::Create) {
         return None;
     }
     let start = tokens.windows(3).rposition(|window| {
-        keyword(&window[0], Identifier::Correlate)
-            && keyword(&window[1], Identifier::By)
-            && keyword(&window[2], Identifier::Schema)
+        window[0].is_keyword(Identifier::Correlate)
+            && window[1].is_keyword(Identifier::By)
+            && window[2].is_keyword(Identifier::Schema)
     })?;
     let (schema, body) = tokens.get(start.checked_add(3)?..)?.split_first()?;
     let schema = schema_ref()
@@ -102,13 +98,13 @@ pub(crate) fn key_completion(tokens: &[Token]) -> Option<KeyCompletion> {
         .parse(std::slice::from_ref(schema))
         .into_output()?;
     let (side_keyword, left_clauses) = body.split_first()?;
-    if !keyword(side_keyword, Identifier::Left) {
+    if !side_keyword.is_keyword(Identifier::Left) {
         return None;
     }
     // A `RIGHT` that opens a construction begins the right side; any other `RIGHT` is a field, a
     // call or a scope of the left side.
     let right_start = left_clauses.windows(2).position(|window| {
-        keyword(&window[0], Identifier::Right) && opening_clause(&window[1]).is_some()
+        window[0].is_keyword(Identifier::Right) && opening_clause(&window[1]).is_some()
     });
     let (side, clauses) = match right_start {
         Some(right_start) => (
@@ -124,7 +120,7 @@ pub(crate) fn key_completion(tokens: &[Token]) -> Option<KeyCompletion> {
         CorrelatorSide::Left => Identifier::Left,
         CorrelatorSide::Right => Identifier::Right,
     };
-    Some(KeyCompletion {
+    Some(ProcessorKeyCompletion {
         schema,
         input: first_relay(tokens, side)?,
         scope,
@@ -143,7 +139,7 @@ mod tests {
     use super::*;
     use crate::lexer::lex;
 
-    fn completion(source: &str) -> Option<KeyCompletion> {
+    fn completion(source: &str) -> Option<ProcessorKeyCompletion> {
         let tokens = lex(source)
             .expect("the prefix lexes")
             .into_iter()

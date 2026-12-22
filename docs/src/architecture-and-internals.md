@@ -16,8 +16,13 @@ Use it for:
 - [execution plans: the committed schedule, typed revisions, local binding, publication, and recovery](./execution-plans.md)
 - [typed failure ownership, the report model, fixed outcome boundaries, sensitivity, recovery, enforcement, and public diagnostics](./errors-and-diagnostics.md)
 - [typed absence, semantic states, validation boundaries, state identity, and boundary encodings](./typed-states.md)
-- [connector and entity kinds through statement heads, Models, typed plans and composition](./connector-contract.md#connector-and-entity-kinds)
+- [node file reload: the files a node reads at startup and again only on SIGHUP, one round of
+  checks and an all-or-nothing apply, outcomes and secret-free logs, overlapping signals and the
+  stop, the Kubernetes operator's managed renewal, and the checklist for a new node-local file
+  input](./node-file-reload.md)
+- [connector and entity kinds through statement heads and Models](./connector-contract.md#connector-and-entity-kinds)
 - [connector crate ownership, the shared ingestor and emitter contract, and host execution](./connector-contract.md#ownership-and-dependency-direction)
+- [one lifecycle on both sides, host handles, declared host policy, plans converted at the composition root and the shared request intake](./connector-contract.md#one-lifecycle-on-both-sides)
 - [emitter batching: compatible membership, exact byte bounds, native containers, retry, lifecycle
   and measured tuning evidence](./emitter-batching.md)
 - [HTTP emitter request preparation, delivery, lifecycle, and qualification](./http-emitter-architecture.md)

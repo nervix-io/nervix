@@ -2,6 +2,7 @@
 
 # Test-owned construction, bounded host waits and the scenario's declared action exchange.
 require 'nervix_client'
+require 'json'
 require 'socket'
 require 'uri'
 require 'weakref'
@@ -200,11 +201,11 @@ module RubySuite
       fields
     end
 
-    def build(schema, id = 101, tenant = 'acme')
+    def build(schema, id = 101, tenant = 'acme', amount: -9_223_372_036_854_775_808)
       builder = NX::BatchBuilder.new(schema, 1)
       builder.fixed(0, 0, [id].pack('L'))
       builder.varlen(1, 0, [0, tenant.bytesize], tenant)
-      builder.fixed(2, 0, [-9_223_372_036_854_775_808].pack('q'))
+      builder.fixed(2, 0, [amount].pack('q'))
       builder.fixed(3, 0, [0x8000000000000000].pack('Q'))
       builder.fixed(4, 0, [1].pack('C'))
       builder.states(5, [false])

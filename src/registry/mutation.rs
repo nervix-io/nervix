@@ -541,6 +541,21 @@ impl QuiescePlan {
     pub(crate) fn changed(&self) -> &[ChangedModelImpact] {
         &self.changed
     }
+
+    /// The reorderers whose ordering key the change replaces, by `ALTER REORDERER … SET BY` or by
+    /// an edit of their key schema's fields, each named once: the rows each holds were admitted
+    /// under a key that ends with the change, so they leave in that key's order before it applies.
+    pub(crate) fn ending_orderings(&self) -> Vec<nervix_models::ReordererName> {
+        let mut ending = Vec::new();
+        for change in &self.changed {
+            if change.node.kind == ModelKind::Reorderer
+                && change.state_resets.contains(&StatePurge::ReordererBuffer)
+            {
+                ending.push(nervix_models::ReordererName::from(&change.node.identifier));
+            }
+        }
+        ending
+    }
 }
 
 pub(in crate::registry) fn classify_quiesce(
@@ -558,27 +573,21 @@ pub(in crate::registry) fn classify_quiesce(
             Some(candidate_model) => {
                 let aspects = base_model.change_aspects_against(candidate_model);
                 let mut purges = aspects.state_purges();
-                if deduplicator_key_schema_changed(base, candidate, base_model, candidate_model)
-                    && !purges.contains(&StatePurge::DeduplicatorKeyspace)
+                if let Some(purge) =
+                    key_schema_change_purge(base, candidate, base_model, candidate_model)
+                    && !purges.contains(&purge)
                 {
-                    purges.push(StatePurge::DeduplicatorKeyspace);
-                }
-                // A changed key schema changes what every waiting record's key means, as a
-                // changed key does.
-                if correlator_key_schema_changed(base, candidate, base_model, candidate_model)
-                    && !purges.contains(&StatePurge::CorrelationBuffer)
-                {
-                    purges.push(StatePurge::CorrelationBuffer);
+                    purges.push(purge);
                 }
                 if aspects.is_empty() && purges.is_empty() {
                     continue;
                 }
-                let level = if purges.contains(&StatePurge::DeduplicatorKeyspace)
-                    || purges.contains(&StatePurge::CorrelationBuffer)
-                {
-                    aspects.quiesce_level().max(QuiesceLevel::EntityPause)
-                } else {
+                // Every purge an aspect declares comes at entity pause or above, and so does the
+                // purge an edit of the key schema's fields adds to a processor that did not change.
+                let level = if purges.is_empty() {
                     aspects.quiesce_level()
+                } else {
+                    aspects.quiesce_level().max(QuiesceLevel::EntityPause)
                 };
                 (level, purges)
             }
@@ -645,34 +654,39 @@ pub(in crate::registry) fn classify_quiesce(
     }
 }
 
-fn correlator_key_schema_changed(
+/// The state a processor keeps under its named key that an edit of the key schema's fields
+/// invalidates, when `before` and `after` are one deduplicator, one reorderer or one correlator
+/// whose key schema's fields differ between `base` and `candidate`.
+fn key_schema_change_purge(
     base: &ModelIndex,
     candidate: &ModelIndex,
     before: &Model,
     after: &Model,
-) -> bool {
-    let (Model::Correlator(before), Model::Correlator(after)) = (before, after) else {
-        return false;
+) -> Option<StatePurge> {
+    let (before_schema, after_schema, purge) = match (before, after) {
+        (Model::Deduplicator(before), Model::Deduplicator(after)) => (
+            &before.deduplicate_on.schema,
+            &after.deduplicate_on.schema,
+            StatePurge::DeduplicatorKeyspace,
+        ),
+        (Model::Reorderer(before), Model::Reorderer(after)) => (
+            &before.order_by.schema,
+            &after.order_by.schema,
+            StatePurge::ReordererBuffer,
+        ),
+        // A changed key schema changes what every waiting record's key means.
+        (Model::Correlator(before), Model::Correlator(after)) => (
+            &before.correlate_by.schema,
+            &after.correlate_by.schema,
+            StatePurge::CorrelationBuffer,
+        ),
+        _ => return None,
     };
-    base.configured::<nervix_models::CreateSchema>(&before.correlate_by.schema)
-        .map(|schema| &schema.fields)
-        != candidate
-            .configured::<nervix_models::CreateSchema>(&after.correlate_by.schema)
-            .map(|schema| &schema.fields)
-}
-
-fn deduplicator_key_schema_changed(
-    base: &ModelIndex,
-    candidate: &ModelIndex,
-    before: &Model,
-    after: &Model,
-) -> bool {
-    let (Model::Deduplicator(before), Model::Deduplicator(after)) = (before, after) else {
-        return false;
-    };
-    base.configured::<nervix_models::CreateSchema>(&before.deduplicate_on.schema)
-        .map(|schema| &schema.fields)
-        != candidate
-            .configured::<nervix_models::CreateSchema>(&after.deduplicate_on.schema)
-            .map(|schema| &schema.fields)
+    let before_fields = base
+        .configured::<nervix_models::CreateSchema>(before_schema)
+        .map(|schema| &schema.fields);
+    let after_fields = candidate
+        .configured::<nervix_models::CreateSchema>(after_schema)
+        .map(|schema| &schema.fields);
+    (before_fields != after_fields).then_some(purge)
 }

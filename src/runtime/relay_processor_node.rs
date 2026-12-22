@@ -1314,11 +1314,12 @@ impl RelayProcessorNode {
                     let mut held_rows = Vec::with_capacity(row_count);
                     let mut failed = Vec::new();
                     for row in 0..row_count {
-                        let key = match row_key(
+                        let key = match super::reorderer::row_key_with(
                             &key_result.batch,
                             program.key_column_offset,
                             program.key_count,
                             row,
+                            super::processor_key_columns::named_key_part,
                         ) {
                             RowKey::Parts(parts) => parts,
                             RowKey::Failed(side_error) => {
@@ -2152,6 +2153,45 @@ impl RelayProcessorNode {
                 self.operation.output_routes_mut(),
             )
             .await;
+        })
+    }
+
+    /// Releases every row a reorderer holds, each route's rows in the order of the key that
+    /// admitted them, because that key ends with this branch's unit. Other kinds hold no rows for
+    /// a key of their own.
+    pub(super) fn release_held_rows<'a>(
+        &'a mut self,
+        branch: &'a mut BranchRuntime,
+        execution_now: Timestamp,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let RelayProcessorOperationNode::Reorderer {
+                output_routes,
+                output_buffers,
+                ..
+            } = &mut self.operation
+            else {
+                return;
+            };
+            for (output_index, output_buffer) in output_buffers.iter_mut().enumerate() {
+                nervix_primitives::task::consume_budget().await;
+                if output_buffer.is_empty() {
+                    continue;
+                }
+                flush_branch_reorderer_output(
+                    ReordererFlushContext {
+                        branch,
+                        node_kind: self.kind,
+                        processor: &self.processor,
+                        output_routes,
+                        materialized_state: &self.materialized_state,
+                        execution_now,
+                    },
+                    output_buffer,
+                    output_index,
+                )
+                .await;
+            }
         })
     }
 

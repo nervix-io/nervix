@@ -171,6 +171,17 @@ node reads and waits until it has drained, and a later phase gates the relay it 
 chain of such nodes takes one phase for each of them, in the order [Execution
 Plans](execution-plans.md#incremental-changes-and-rebuilds) describes.
 
+A node outside the pause can also read one gated relay and deliver into another. It takes nothing
+more in once the second relay is gated, so a phase gates the first one and waits until that relay is
+empty, and a later phase gates the second one. Such a phase pauses no node. When the pause covers more
+than one cluster node, each phase waits until every one of them handed on what it held before it asks
+whether they drained, so a row one node hands on to another cannot slip past the next phase.
+
+Each phase, and then the full hold, engages the cluster nodes one after another. One that hands
+batches to the owner of a gated relay on another cluster node goes before that owner, so the batches
+it still has on their way enter the relay rather than hold its own part of the hold back
+([Data-Plane Concurrency](data-plane-concurrency.md#dispatch-gate-engagement)).
+
 Every phase stays engaged until the full subgraph hold is, so neither admission nor a gate reopens
 between the phases. They share the alteration's physical deadline and retain separate exact
 coordination identities. Failure releases the attempted holds and keeps the committed contract;
@@ -401,7 +412,13 @@ time it changes, releasing what it holds, until every node's part drained. A nod
 records an entity gate's ingestors wait for delivers them while a participant waits, and is asked for
 no reading. A node announces nothing of a paused domain
 before it applied the revision that paused the domain on the coordinator, and answering never
-installs runtime state. Participant exchanges use their remaining operation budget and the applicable
+installs runtime state. A domain pause for a change that replaces a reorderer's ordering key, an
+edit of its key schema's fields, names that reorderer in its drain: its branches release the rows
+they hold in the order of the key that admitted them during the drain, while the rest of the domain
+still carries them on, and the replaced execution ends holding none of them. An entity pause that
+replaces the key releases them as the reorderer's unit hands its branches over, before the
+replacement takes input. A pause that ends without the change leaves the reorderer holding its
+rows again. Participant exchanges use their remaining operation budget and the applicable
 transport deadline. Local retry cadence and recovery
 concurrency remain node capabilities.
 [Node Settings](node-settings.md#control-plane-and-session-capabilities) owns these values and

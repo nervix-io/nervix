@@ -9,7 +9,7 @@
 
 #![cfg_attr(
     nervix_lint,
-    nervix::layer(language, reason = "owns the processor key grammar declared above")
+    nervix::layer(language, reason = "owns the language boundary declared above")
 )]
 
 use chumsky::prelude::*;
@@ -20,18 +20,6 @@ use crate::{
     lexer::{Identifier, Token},
     semantic_program::{RouteClause, read_processor_key_prefix},
 };
-
-/// Where a processor key construction being written reads its record from, for semantic
-/// completion: the key schema its targets name, the record its reads name and the scope that names
-/// that record.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct KeyCompletion {
-    pub(crate) schema: SchemaName,
-    /// A deduplicator's input relay, or the first relay of a correlator side.
-    pub(crate) input: SemanticReference,
-    /// `INPUT` for a deduplicator, `LEFT` or `RIGHT` for a correlator side.
-    pub(crate) scope: Identifier,
-}
 
 /// A processor key names an internal schema and writes INHERIT, SET, or both.
 pub(crate) fn processor_key<'src>(
@@ -69,4 +57,77 @@ pub(crate) fn key_construction<'src>(
             assignments: construction.assignments,
         })
         .boxed()
+}
+
+/// What the key construction at a completion cursor reads: the schema whose fields it constructs,
+/// the record its reads name and the scope that names that record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProcessorKeyCompletion {
+    pub(crate) schema: SchemaName,
+    /// A deduplicator's or reorderer's input relay, or the first relay of a correlator side.
+    pub(crate) input: SemanticReference,
+    /// `INPUT` for a deduplicator or a reorderer, `LEFT` or `RIGHT` for a correlator side.
+    pub(crate) scope: Identifier,
+}
+
+/// The key construction the cursor is inside, when `body`, the tokens after a statement's head,
+/// writes `phrase` and the schema it introduces, and the shared construction parser has not ended
+/// the key yet: the clauses after `MAX TIME` or the next `ALTER` operation use their own completion
+/// scope.
+pub(crate) fn processor_key_completion(
+    body: &[Token],
+    phrase: &[Identifier],
+    inside_alter: bool,
+    input: SemanticReference,
+) -> Option<ProcessorKeyCompletion> {
+    let start = last_phrase(body, phrase)?;
+    let (schema, clauses) = body
+        .get(start.checked_add(phrase.len())?..)?
+        .split_first()?;
+    let schema = schema_ref()
+        .then_ignore(end())
+        .parse(std::slice::from_ref(schema))
+        .into_output()?;
+    if let Some((first, tail)) = clauses.split_first() {
+        let first = if first.is_keyword(Identifier::Inherit) {
+            RouteClause::Inherit
+        } else if first.is_keyword(Identifier::Set) {
+            RouteClause::Set
+        } else {
+            return None;
+        };
+        let separator = if inside_alter {
+            alter_list_separator().boxed()
+        } else {
+            tok(Token::Comma).boxed()
+        };
+        if let Ok(prefix) = read_processor_key_prefix(tail, first, separator)
+            && prefix.length < tail.len()
+        {
+            return None;
+        }
+    }
+    Some(ProcessorKeyCompletion {
+        schema,
+        input,
+        scope: Identifier::Input,
+    })
+}
+
+/// Where the last occurrence of the keywords of `phrase` starts in `body`.
+fn last_phrase(body: &[Token], phrase: &[Identifier]) -> Option<usize> {
+    let mut found = None;
+    for (start, window) in body.windows(phrase.len()).enumerate() {
+        let mut matches = true;
+        for (token, expected) in window.iter().zip(phrase) {
+            if !token.is_keyword(*expected) {
+                matches = false;
+                break;
+            }
+        }
+        if matches {
+            found = Some(start);
+        }
+    }
+    found
 }
