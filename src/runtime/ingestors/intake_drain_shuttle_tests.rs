@@ -449,10 +449,7 @@ fn a_drain_meets_a_reading_unit<P>(
         let observations = connector.observations.clone();
         let start = node.compose(plan(connector)).await;
         node.run(&start);
-        node.runtime
-            .inner
-            .ingestor_quiescence
-            .insert(node.ingestor().runtime_key(), quiesce.clone());
+        node.register_quiesce(&quiesce);
         let HostedUnit { instance, host } =
             node.host::<P>(start, quiesce.clone(), shutdown_rx.clone());
         if intake == Intake::Retained {
