@@ -40,9 +40,11 @@ The console reports the leader each time its session connects, so the notice app
 the session reconnects: after a lost connection, after a reply that breaks the session contract, or
 after a leader change. During a leader change the node that led keeps the console's session open
 until it knows which node won, then sends the console straight there, and the console goes at once.
-A reconnect keeps the session's place: the console connects again where the redirect took it, selects
-its domain, attaches its clock, restores its subscription tabs and attaches its transaction again, and
-then sends its pending commands under their execution references.
+A reconnect restores the selected domain, its clock, and the subscriptions the server had
+acknowledged. It then attaches any open transaction before repeating pending commands under their
+original execution references. A tab can end during restoration if the new session finds that
+its relay was removed or changed. [Subscribing To A Relay](#subscribing-to-a-relay) describes
+what the tab shows.
 
 The browser page stays at the URL you opened, while its session and upload requests follow the
 leader's advertised console URL. Later reconnects keep using that destination until another
@@ -725,16 +727,16 @@ announces the schema of its rows, and streams records into it. The form reports 
 the tab is open. It reports **Failed** with the server's reason, such as a relay that no longer
 exists, a filter the server cannot compile, or an open transaction, and then no tab remains and the
 draft stays editable. A name an open tab already uses fails before anything is sent. After a
-reconnect or leader change, the console restores each open tab once under its name; the form does
-not submit it again. A restoration never changes which pane is shown: the REPL or the tab the
-operator selected stays in view while its tabs are restored.
+reconnect or leader change, the session restores each acknowledged tab under its name. The REPL
+or tab the operator selected stays in view throughout the restore.
 
 The console restores its tabs before it attaches the session's transaction again, because a session
 that holds a transaction refuses subscriptions, so an open transaction does not keep a tab from
 coming back. A tab stays **restoring** until the server answers. Restoration includes the complete
-schema the tab previously acknowledged. If the domain or relay no longer exists, or the relay's
-schema changed, the refusal turns the tab **ended**, retaining its rows and the reason. The tab
-offers the same **↻** resubscribe action as a subscription the server ended.
+schema the tab previously acknowledged. The typed refusals `DomainNotFound`, `RelayNotFound`,
+and `RelayChanged` end the tab. It keeps its rows and shows the reason, whether the relay changed
+on a live connection or while the console was reconnecting. Its **↻** action opens a new
+subscription generation.
 
 Other restoration failures leave the tab **interrupted**. Each attempt reports its typed refusal,
 server diagnostics and what the tab waits for in that tab, preserving the REPL's history. When the

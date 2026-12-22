@@ -836,7 +836,6 @@ fn compile_error_program(
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use std::fs;
 
     use nervix_models::{
         AlterRelay, AlterRelayOperation, AlterSchema, AlterSchemaOperation, ParseAsType,
@@ -847,11 +846,11 @@ mod tests {
     use super::*;
     use crate::registry::{
         mutation::RegistryMutation,
-        storage::Registry,
         test_fixtures::{
             branch_schema, error_arms, explicitly_unparametrized_relay, named, parametrizer,
-            relay_parametrized_by, schema, temp_db_path, unparametrized_correlator,
+            relay_parametrized_by, schema, unparametrized_correlator,
         },
+        view::Registry,
     };
 
     #[test]
@@ -909,26 +908,20 @@ mod tests {
             ]
         };
 
-        let valid_path = temp_db_path();
-        Registry::open(&valid_path)
-            .expect("registry should open")
+        Registry::new()
             .apply_batch(
                 &DomainName::parse("default").expect("valid domain"),
                 models_with_arms("coalesce(partial_output.value, 'missing')"),
             )
             .expect("structured correlator error construction should validate");
-        let _ = fs::remove_dir_all(valid_path);
 
-        let invalid_path = temp_db_path();
-        let error = Registry::open(&invalid_path)
-            .expect("registry should open")
+        let error = Registry::new()
             .apply_batch(
                 &DomainName::parse("default").expect("valid domain"),
                 models_with_arms("input.value"),
             )
             .expect_err("correlator error construction must not expose input");
         assert!(format!("{error:?}").contains("input"));
-        let _ = fs::remove_dir_all(invalid_path);
     }
 
     /// A poll takes in nothing of an answer its arms refuse or cannot read, so the error has no row:
@@ -1004,20 +997,14 @@ mod tests {
         };
         let domain = DomainName::parse("default").expect("valid domain");
 
-        let valid_path = temp_db_path();
-        Registry::open(&valid_path)
-            .expect("registry should open")
+        Registry::new()
             .apply_batch(&domain, models_reading("partial_output.cents"))
             .expect("a client consumer error route reads the record its route built");
-        let _ = fs::remove_dir_all(valid_path);
 
-        let invalid_path = temp_db_path();
-        let error = Registry::open(&invalid_path)
-            .expect("registry should open")
+        let error = Registry::new()
             .apply_batch(&domain, models_reading("partial_output.amount"))
             .expect_err("partial_output holds only the fields of the output schema");
         assert!(format!("{error:?}").contains("partial_output"));
-        let _ = fs::remove_dir_all(invalid_path);
     }
 
     #[test]
@@ -1033,9 +1020,7 @@ mod tests {
         correlator.parametrized_by = NodeParametrization::parametrized_by(named("event_branch"));
         correlator.output_routes.routes[0].error_arms =
             error_arms("ON ANY ERROR SEND TO correlator_errors SET value = left.value");
-        let path = temp_db_path();
-        let error = Registry::open(&path)
-            .expect("registry should open")
+        let error = Registry::new()
             .apply_batch(
                 &DomainName::parse("default").expect("valid domain"),
                 vec![
@@ -1078,7 +1063,6 @@ mod tests {
             expected_parametrization,
             &NodeParametrization::parametrized_by(named("event_branch"))
         );
-        let _ = fs::remove_dir_all(path);
     }
 
     /// A graph of one junction, whose input, output and error relays are unparametrized, that
@@ -1101,11 +1085,8 @@ mod tests {
 
     /// The registry's verdict on a batch that creates `models`.
     fn applied(models: Vec<Model>) -> Result<(), Report<RegistryError>> {
-        let path = temp_db_path();
-        let applied = Registry::open(&path)
-            .expect("registry should open")
+        let applied = Registry::new()
             .apply_batch(&DomainName::parse("default").expect("valid domain"), models);
-        let _ = fs::remove_dir_all(path);
         applied.map(|_| ())
     }
 
@@ -1623,8 +1604,7 @@ mod tests {
     #[test]
     fn a_change_of_an_error_relay_or_its_schema_is_refused_while_an_arm_leaves_a_field_unset() {
         let domain = DomainName::parse("default").expect("valid domain");
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         registry
             .apply_batch(
                 &domain,
@@ -1689,6 +1669,5 @@ mod tests {
         registry
             .apply_mutation_batch(&domain, vec![alter_failure(auditor(true))])
             .expect("an optional field may stay unset");
-        let _ = fs::remove_dir_all(path);
     }
 }

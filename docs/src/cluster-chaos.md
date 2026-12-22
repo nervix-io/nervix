@@ -1812,13 +1812,16 @@ just chaos run former-owner-restart --image nervix:al2023 --isolation-seconds 90
 
 The run proceeds in order:
 
-1. It relocates the ingestor, relay and emitter onto the observed follower. That node must hold the
-   input partition, which the consumer group shows by its fixed address, and must emit output.
+1. It creates a second domain, `chaos_registry`, with one relay, and labels that relay and the
+   fixture's `chaos_records` with `registry_cut = 'before'`. It relocates the ingestor, relay and
+   emitter onto the observed follower. That node must hold the input partition, which the consumer
+   group shows by its fixed address, and must emit output.
 2. After a settled read confirms the leader and all three owners, the run kills that former owner.
 3. While the former owner is down, the survivors must take its work over. An acknowledged
-   `RELOCATE` then moves each unit to the survivor that failover did not choose. The consumer group
-   must run only on the new scheduled ingestor owner, while the former owner's stored schedule still
-   names it the owner of everything.
+   `RELOCATE` then moves each unit to the survivor that failover did not choose, and acknowledged
+   label edits advance both domains to `registry_cut = 'after'`. The consumer group must run only on
+   the new scheduled ingestor owner, while the former owner's stored schedule still names it the
+   owner of everything.
 4. Peer-side rules on both survivors drop the former owner's address in each direction. They are
    verified before the run starts the stopped container again from its image and volume, at the same
    address. The rules and the ICMP matrix then prove that the former owner reaches neither peer,
@@ -1833,21 +1836,29 @@ The run proceeds in order:
    - no `runtime execution admitted after linearizable consensus catch-up` line in its log
 
    Its readiness and the schedule its own status reports are recorded. The survivors must keep
-   delivering throughout the window.
+   delivering throughout the window. When the window opens, one `SHOW CREATE RELAY` of each domain
+   goes to the former owner in the background. Neither may answer a graph definition before the
+   node's admission: each is refused with the wait the node is in, such as `the node is waiting for
+   a live cluster parameter publication`, or answers after the admission.
 6. Healing must restore default rules and an open matrix. Within 90 seconds, the former owner must
    log runtime admission with its committed index, no earlier than the start of healing. The
    passing samples from step 5 show that the former owner waited for linearizable consensus
    catch-up through the isolation. Its first catch-up read can stay pending until the links
    reopen. The node logs a waiting warning when a read fails, and any warning must precede
    admission. `admission.json` records the evidence. [Recovered Ownership Is
-   Fenced](./shutdown.md#recovered-ownership-is-fenced)
+   Fenced](./shutdown.md#recovered-ownership-is-fenced) Once admitted, the former owner must
+   answer a second `SHOW CREATE RELAY` of each domain with `registry_cut = 'after'`, both from the
+   revision it caught up to. Its log must hold no load of locally stored Models, and the publication
+   of its registry view must follow its admission. `registry-reads.json` records the verdict. The
+   image of a revision whose registry loads the Models it stored before it stopped fails these
+   last two checks.
 7. Within 150 seconds, every node must agree on a caught-up leader with every peer connected, and
    the former owner must report the changed owners through `DESCRIBE` and its own schedule. The
    consumer group must run only on the scheduled ingestor owner, output must advance, and a canary
    through the former owner must be acknowledged. The node events must be exactly its kill, exit
    and start.
 
-`former-owner/` keeps the samples, admission timing, rules and matrices, and
+`former-owner/` keeps the samples, admission timing, the registry reads, rules and matrices, and
 `results/former-owner-restart-progress.json` summarizes them.
 
 ### Cluster Restart

@@ -26,8 +26,9 @@
 
 use error_stack::{AttachmentKind, FrameKind, ResultExt as _};
 use nervix_connector::{
-    EmitterFinish, EmitterFinishError, EmitterHost, EntityVerificationError, HostServiceError,
-    MissingExternalEntity, PooledClient, PooledClientLease, measure_client_capacity_wait,
+    ClientConfigError, EmitterFinish, EmitterFinishError, EmitterHost, EntityVerificationError,
+    HostServiceError, MissingExternalEntity, PooledClient, PooledClientLease,
+    measure_client_capacity_wait,
     physical_time::{PhysicalDeadline, actual_utc_now},
 };
 use nervix_models::{DiscardedWorkKind, ExternalErrorCode};
@@ -626,7 +627,8 @@ impl EmitterConnectorContext {
 }
 
 /// How an emitter describes `error`. Entity failures name the exact entity. Other failures
-/// use the connector's description, the unavailable host service or client, or the outer context.
+/// use the connector's description, the TLS file the node could not read with the reason, the
+/// unavailable host service or client, or the outer context.
 #[cfg_attr(
     nervix_lint,
     nervix::dispatch(reason = "the failure is formatted through its context's Display contract")
@@ -640,6 +642,9 @@ pub(super) fn emitter_error_message<C: error_stack::Context>(error: &Report<C>) 
     }
     if let Some(attached) = emitter_attached_message(error) {
         return attached;
+    }
+    if let Some(unreadable) = ClientConfigError::unreadable_tls_file(error) {
+        return unreadable;
     }
     for frame in error.frames() {
         if let Some(refused) = frame.downcast_ref::<HostServiceError>() {
