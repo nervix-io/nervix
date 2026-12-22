@@ -1971,8 +1971,9 @@ fn correlator_sections(
             continue;
         }
         let payload = payload_columns(rows.iter().map(|row| &row.row))?;
-        // The key the records wait under, every field in key schema order, then the received
-        // time and the timeout deadline.
+        // The received time and the timeout deadline, then the key the records wait under, every
+        // field in key schema order: the table's `correlation_key` columns, after every `state`
+        // column.
         let mut appended = Vec::new();
         if !rows.is_empty() {
             if rows
@@ -1987,6 +1988,8 @@ fn correlator_sections(
                     .checked_add(2)
                     .assured("a key schema's fields are far fewer than usize::MAX"),
             );
+            appended.push(timestamp_column(rows.iter().map(|row| row.received_at)));
+            appended.push(timestamp_column(rows.iter().map(|row| row.timeout_at)));
             for (index, field) in key_fields.iter().enumerate() {
                 let parts = rows.iter().map(|row| &row.key.parts()[index]);
                 let column = super::processor_key_columns::named_key_column(
@@ -1997,8 +2000,6 @@ fn correlator_sections(
                 .change_context(ProcessorStatePageError::Columns)?;
                 appended.push(column);
             }
-            appended.push(timestamp_column(rows.iter().map(|row| row.received_at)));
-            appended.push(timestamp_column(rows.iter().map(|row| row.timeout_at)));
         }
         sections.push(ProcessorStateSectionColumns {
             section,
@@ -2144,7 +2145,7 @@ async fn evaluate_reorderer_chunk(
             ChunkColumns {
                 branch: branch_columns,
                 state: state_columns,
-                ordering_key: key_columns,
+                key: key_columns,
             },
             chunk.len(),
             where_filter.now,
@@ -2803,11 +2804,9 @@ async fn evaluate_correlator_chunk(
         .filter
         .project_single_branch_columns(branch, chunk.len())
         .map_err(map_processor_filter_error)?;
-    // The key a record waits under, field by field, then its received time and timeout deadline.
-    let first_key_col = payload_cols;
-    let received_col = first_key_col
-        .checked_add(key_fields.len())
-        .ok_or_else(|| Report::new(ProcessorStatePageError::Filter))?;
+    // The `state` columns are the record's own, then its received time and timeout deadline; the
+    // key it waits under is the `correlation_key` columns.
+    let received_col = payload_cols;
     let timeout_col = received_col
         .checked_add(1)
         .ok_or_else(|| Report::new(ProcessorStatePageError::Filter))?;
@@ -2815,8 +2814,6 @@ async fn evaluate_correlator_chunk(
     for &col_idx in where_filter.filter.state_columns() {
         let column = if col_idx < payload_cols {
             project_runtime_rows_column(&row_refs, col_idx).map_err(map_processor_filter_error)?
-        } else if col_idx < received_col {
-            correlation_key_filter_column(key_fields, chunk, col_idx - first_key_col)?
         } else if col_idx == received_col {
             typed_array_from_arrow(timestamp_column(
                 chunk.iter().map(|entry| entry.received_at),
@@ -2834,6 +2831,10 @@ async fn evaluate_correlator_chunk(
         };
         state_columns.push(column);
     }
+    let mut key_columns = Vec::with_capacity(where_filter.filter.key_columns().len());
+    for &key_pos in where_filter.filter.key_columns() {
+        key_columns.push(correlation_key_filter_column(key_fields, chunk, key_pos)?);
+    }
     where_filter
         .filter
         .evaluate_chunk(
@@ -2842,7 +2843,7 @@ async fn evaluate_correlator_chunk(
             ChunkColumns {
                 branch: branch_columns,
                 state: state_columns,
-                ordering_key: Vec::new(),
+                key: key_columns,
             },
             chunk.len(),
             where_filter.now,

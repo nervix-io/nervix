@@ -125,7 +125,7 @@ public final class Nervix {
     }
     /** Which scope a flat state-table column belongs to. */
     public enum InspectionColumnScope implements Coded {
-        PARTITION(1), BRANCH(2), STATE(3), ORDERING_KEY(4);
+        PARTITION(1), BRANCH(2), STATE(3), ORDERING_KEY(4), CORRELATION_KEY(5);
         private final int code;
         InspectionColumnScope(int code) { this.code = code; }
         public int code() { return code; }

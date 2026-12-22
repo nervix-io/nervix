@@ -434,8 +434,10 @@ fn correlator_sections_split_each_side_and_keep_its_timeout() {
             .to_vec(),
         vec![1, 2]
     );
-    let [key, _, timeout_at] = right.appended.as_slice() else {
-        panic!("key, received and timeout columns");
+    // The timing columns are `state` columns; the key follows them as the `correlation_key`
+    // columns, after every `state` column.
+    let [_, timeout_at, key] = right.appended.as_slice() else {
+        panic!("received, timeout and key columns");
     };
     assert_eq!(
         key.as_string::<i32>().iter().collect::<Vec<_>>(),

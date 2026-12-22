@@ -224,6 +224,28 @@ impl CompletionSnapshot<'_> {
             .collect()
     }
 
+    /// The fields of the key a correlator's records wait under, for a `SHOW CORRELATOR … STATE
+    /// left|right WHERE correlation_key.<field>` target, in the key schema's order.
+    pub(super) fn state_table_correlation_key_candidates(
+        &self,
+        name: &nervix_models::CorrelatorName,
+        prefix: &str,
+    ) -> Vec<String> {
+        let Some(Model::Correlator(correlator)) =
+            self.models.get(&NodeRef::new(ModelKind::Correlator, name))
+        else {
+            return Vec::new();
+        };
+        let Some(fields) = self.schema_fields(&correlator.correlate_by.schema) else {
+            return Vec::new();
+        };
+        fields
+            .iter()
+            .filter(|field| field.name.as_str().starts_with(prefix))
+            .map(|field| field.name.to_string())
+            .collect()
+    }
+
     fn correlator_column_names(
         &self,
         name: &nervix_models::CorrelatorName,

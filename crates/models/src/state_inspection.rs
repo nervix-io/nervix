@@ -40,6 +40,10 @@ pub const fn fixed_state_tables(kind: ModelKind) -> &'static [&'static str] {
 /// `ordering_key.<field>`, and a state table's column of the scope displays so.
 pub const ORDERING_KEY_SCOPE: &str = "ordering_key";
 
+/// The word that names the scope of a correlator's key fields: a statement reads the key a record
+/// waits under as `correlation_key.<field>`, and a state table's column of the scope displays so.
+pub const CORRELATION_KEY_SCOPE: &str = "correlation_key";
+
 /// Which scope one column of a flat state table belongs to.
 #[derive(
     Debug,
@@ -64,6 +68,44 @@ pub enum StateTableColumnScope {
     /// A field of the key a reorderer orders its held rows by, under the key schema's exact name,
     /// which a `state` column of the same row may share.
     OrderingKey,
+    /// A field of the key a record a correlator holds waits under, under the key schema's exact
+    /// name, which a `state` column of the same row may share.
+    CorrelationKey,
+}
+
+/// The key a processor's state table carries after its `state` columns, by what the key does: a
+/// reorderer's `pending` rows are ordered by theirs, and a correlator's `left` and `right` records
+/// wait under theirs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateTableKeyScope {
+    Ordering,
+    Correlation,
+}
+
+impl StateTableKeyScope {
+    /// The word a statement names the key's fields by, and their columns display under.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Ordering => ORDERING_KEY_SCOPE,
+            Self::Correlation => CORRELATION_KEY_SCOPE,
+        }
+    }
+
+    /// The column scope of the key's fields in a flat state table.
+    pub const fn column_scope(self) -> StateTableColumnScope {
+        match self {
+            Self::Ordering => StateTableColumnScope::OrderingKey,
+            Self::Correlation => StateTableColumnScope::CorrelationKey,
+        }
+    }
+
+    /// The expression scope a state-table `WHERE` reads the key's fields through.
+    pub const fn field_scope(self) -> crate::FieldScope {
+        match self {
+            Self::Ordering => crate::FieldScope::OrderingKey,
+            Self::Correlation => crate::FieldScope::CorrelationKey,
+        }
+    }
 }
 
 /// One typed column of a flat state table reply, pairing its scope with its unmodified field
@@ -86,6 +128,9 @@ impl StateTableColumn {
             StateTableColumnScope::State => format!("state.{}", self.field.name),
             StateTableColumnScope::OrderingKey => {
                 format!("{ORDERING_KEY_SCOPE}.{}", self.field.name)
+            }
+            StateTableColumnScope::CorrelationKey => {
+                format!("{CORRELATION_KEY_SCOPE}.{}", self.field.name)
             }
         }
     }
@@ -384,6 +429,17 @@ impl ProcessorStateSection {
     /// The section's stable name.
     pub fn name(self) -> String {
         self.as_ref().to_string()
+    }
+
+    /// The key the section's rows carry after their `state` columns: a reorderer's `pending` rows
+    /// carry their ordering key, and a correlator's `left` and `right` records the key they wait
+    /// under.
+    pub const fn key_scope(self) -> Option<StateTableKeyScope> {
+        match self {
+            Self::Pending => Some(StateTableKeyScope::Ordering),
+            Self::Left | Self::Right => Some(StateTableKeyScope::Correlation),
+            Self::Keys | Self::Rows | Self::Header | Self::Accumulators | Self::State => None,
+        }
     }
 
     /// Resolves `table` to the section of `kind`, or `None` when `kind` offers no such table.

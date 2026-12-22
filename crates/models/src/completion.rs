@@ -13,10 +13,10 @@
 )]
 
 use crate::{
-    BuiltinFunctionName, CodecWireFormat, CreateRelay, EmitterEntityKind, FieldName,
-    IngestorEntityKind, IngestorReferenceKind, ModelKind, NodeRef, ParametrizerName, RelayName,
-    RelayParametrization, ReordererName, SchemaName, StateInspectedProcessor, WindowBound,
-    WindowStateLimit, WireSchemaName,
+    BuiltinFunctionName, CodecWireFormat, CorrelatorName, CreateRelay, EmitterEntityKind,
+    FieldName, IngestorEntityKind, IngestorReferenceKind, ModelKind, NodeRef, ParametrizerName,
+    RelayName, RelayParametrization, ReordererName, SchemaName, StateInspectedProcessor,
+    WindowBound, WindowStateLimit, WireSchemaName,
 };
 
 /// The graph node named by a `SHOW <kind> <name> [MATERIALIZED] STATE` statement.
@@ -92,6 +92,9 @@ pub enum SemanticReference {
     /// Fields of the key a reorderer orders the rows of its `pending` table by, in a state-table
     /// `WHERE`.
     StateTableOrderingKeyField(ReordererName),
+    /// Fields of the key the records of a correlator's `left` and `right` tables wait under, in a
+    /// state-table `WHERE`.
+    StateTableCorrelationKeyField(CorrelatorName),
     BuiltinFunction(BuiltinFunctionScope),
     Resource,
     ResourceVersion,

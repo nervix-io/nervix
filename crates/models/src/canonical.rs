@@ -371,6 +371,7 @@ pub fn expression_to_plexus(
                 FieldScope::Node => Some(crate::NODE_SCOPE.to_string()),
                 FieldScope::State => Some("state".to_string()),
                 FieldScope::OrderingKey => Some(crate::ORDERING_KEY_SCOPE.to_string()),
+                FieldScope::CorrelationKey => Some(crate::CORRELATION_KEY_SCOPE.to_string()),
             };
             let field = reference.field.as_str();
             Ok(match prefix {

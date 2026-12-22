@@ -108,7 +108,7 @@ codes!(inspection_rejection(host::InspectionRejection) {
     OwnerUnavailable=6,NotReady=7,Deadline=8,ReplyTooLarge=9,UnknownTable=10,UnknownColumn=11,
     InvalidCondition=12,
 });
-codes!(inspection_column_scope(host::InspectionColumnScope) {Partition=1,Branch=2,State=3,OrderingKey=4});
+codes!(inspection_column_scope(host::InspectionColumnScope) {Partition=1,Branch=2,State=3,OrderingKey=4,CorrelationKey=5});
 codes!(inspection_stage(host::InspectionStage) {Live=1,Stored=2});
 codes!(inspection_unit_kind(host::InspectionUnitKind) {Single=1,Partition=2,Instance=3});
 codes!(discarded_work_kind(host::DiscardedWorkKind) {

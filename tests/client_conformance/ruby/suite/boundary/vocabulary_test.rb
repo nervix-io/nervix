@@ -23,6 +23,7 @@ module RubySuite
           NX::InspectionColumnScope::BRANCH => 2,
           NX::InspectionColumnScope::STATE => 3,
           NX::InspectionColumnScope::ORDERING_KEY => 4,
+          NX::InspectionColumnScope::CORRELATION_KEY => 5,
         },
         NX::InspectionStage => {
           NX::InspectionStage::LIVE => 1,

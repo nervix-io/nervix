@@ -409,7 +409,7 @@ async fn measure_filtered() {
                 parametrized: true,
                 branch: &branch_fields,
                 state: &state_fields,
-                ordering_key: &[],
+                key: None,
             },
             None,
         )

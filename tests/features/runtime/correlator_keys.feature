@@ -101,21 +101,23 @@ Feature: Correlator keys
     # Each waiting record shows the key it waits under beside its own fields.
     And the last processor state section "left" rows match
       """
-      {"branch":{"region":"eu"},"fields":{"region":"eu","tenant":"south","order_id":"XyZ","item":"rug","key_tenant":"south","key_order_id":"xyz"}}
+      {"branch":{"region":"eu"},"correlation_key":{"tenant":"south","order_id":"xyz"},"fields":{"region":"eu","tenant":"south","order_id":"XyZ","item":"rug"}}
       """
     And the last processor state section "right" rows match
       """
-      {"branch":{"region":"eu"},"fields":{"region":"eu","tenant":"south","order_ref":"abc","amount":20,"key_tenant":"south","key_order_id":"abc"}}
+      {"branch":{"region":"eu"},"correlation_key":{"tenant":"south","order_id":"abc"},"fields":{"region":"eu","tenant":"south","order_ref":"abc","amount":20}}
       """
+    # The key's fields keep their declared names, in key schema order, after the record's own.
+    And the last processor state section "right" ends with the correlation key fields "tenant, order_id"
     When inspection client "reader" connects away from the last relay owner when possible
     And client "reader" executes these Plexus commands
       """
-      SHOW CORRELATOR pay_orders_by_key STATE right WHERE branch.region = 'eu' FORMAT JSON;
+      SHOW CORRELATOR pay_orders_by_key STATE right WHERE branch.region = 'eu' AND correlation_key.order_id = 'abc' FORMAT JSON;
       """
     Then the typed inspection used its unit owner and a remote page when the cluster permits it
     And the last processor state section "right" rows match
       """
-      {"branch":{"region":"eu"},"fields":{"region":"eu","tenant":"south","order_ref":"abc","amount":20,"key_tenant":"south","key_order_id":"abc"}}
+      {"branch":{"region":"eu"},"correlation_key":{"tenant":"south","order_id":"abc"},"fields":{"region":"eu","tenant":"south","order_ref":"abc","amount":20}}
       """
     # South's order arrives after its payment and meets it; both records' sources hear that the pair
     # was processed.
@@ -236,7 +238,7 @@ Feature: Correlator keys
     And within "30s" client "reader" sees correlator "pay_orders_by_key" hold 1 rows
     And the last processor state section "left" rows match
       """
-      {"branch":{"region":"eu"},"fields":{"region":"eu","tenant":"north","order_id":"o2","item":"chair","key_tenant":"north","key_order_id":"o2"}}
+      {"branch":{"region":"eu"},"correlation_key":{"tenant":"north","order_id":"o2"},"fields":{"region":"eu","tenant":"north","order_id":"o2","item":"chair"}}
       """
     When http payload is posted to host "pay-{{test_id}}.example.com" path "/payments"
       """
@@ -245,7 +247,7 @@ Feature: Correlator keys
     Then within "30s" client "reader" sees correlator "pay_orders_by_key" hold 2 rows
     And the last processor state section "right" rows match
       """
-      {"branch":{"region":"eu"},"fields":{"region":"eu","tenant":"north","order_id":"o1","amount":11,"key_tenant":"north","key_order_id":"o1"}}
+      {"branch":{"region":"eu"},"correlation_key":{"tenant":"north","order_id":"o1"},"fields":{"region":"eu","tenant":"north","order_id":"o1","amount":11}}
       """
     And the relay subscription does not receive a payload within "1s"
 
@@ -368,7 +370,7 @@ Feature: Correlator keys
     And within "30s" client "reader" sees correlator "settle_payments_to_orders" hold 1 rows
     And the last processor state section "left" rows match
       """
-      {"branch":{"tenant":"a"},"fields":{"tenant":"a","order_no":2,"cap":100,"item":"rug","key_tenant":"a","key_order_no":2}}
+      {"branch":{"tenant":"a"},"correlation_key":{"tenant":"a","order_no":2},"fields":{"tenant":"a","order_no":2,"cap":100,"item":"rug"}}
       """
     And within "10s" the active session observes a server error containing
       """
@@ -582,15 +584,15 @@ Feature: Correlator keys
     And within "30s" client "reader" sees correlator "ref_pairs" hold 3 rows
     And the last processor state section "left" rows match
       """
-      {"branch":{"region":"eu"},"fields":{"region":"eu","tenant":"south","item":"desk","key_tenant":"south"}}
+      {"branch":{"region":"eu"},"correlation_key":{"tenant":"south"},"fields":{"region":"eu","tenant":"south","item":"desk"}}
       """
     And the last processor state section "right" rows match
       """
-      {"branch":{"region":"eu"},"fields":{"region":"eu","tenant":"north","ref":"r1","amount":1,"key_tenant":"north","key_ref":"r1"}}
-      {"branch":{"region":"eu"},"fields":{"region":"eu","tenant":"east","amount":2,"key_tenant":"east"}}
+      {"branch":{"region":"eu"},"correlation_key":{"tenant":"north","ref":"r1"},"fields":{"region":"eu","tenant":"north","ref":"r1","amount":1}}
+      {"branch":{"region":"eu"},"correlation_key":{"tenant":"east"},"fields":{"region":"eu","tenant":"east","amount":2}}
       """
-    And the last processor state section "left" has 1 null cells in column "key_ref"
-    And the last processor state section "right" has 1 null cells in column "key_ref"
+    And the last processor state section "left" has 1 null cells in correlation key field "ref"
+    And the last processor state section "right" has 1 null cells in correlation key field "ref"
     And the relay subscription does not receive a payload within "1s"
 
     Examples:
@@ -685,10 +687,10 @@ Feature: Correlator keys
     And within "30s" client "reader" sees correlator "trail_pairs" hold 4 rows
     And the last processor state section "right" rows match
       """
-      {"branch":{"tenant":"east"},"fields":{"tenant":"east","path":[[1,9],[3]],"attempt":"changed-leaf","key_tenant":"east","key_trail":[[1,9],[3]]}}
-      {"branch":{"tenant":"east"},"fields":{"tenant":"east","path":[[1,2]],"attempt":"shorter","key_tenant":"east","key_trail":[[1,2]]}}
-      {"branch":{"tenant":"east"},"fields":{"tenant":"east","path":[[3],[1,2]],"attempt":"permuted","key_tenant":"east","key_trail":[[3],[1,2]]}}
-      {"branch":{"tenant":"east"},"fields":{"tenant":"east","path":[],"attempt":"empty","key_tenant":"east","key_trail":[]}}
+      {"branch":{"tenant":"east"},"correlation_key":{"tenant":"east","trail":[[1,9],[3]]},"fields":{"tenant":"east","path":[[1,9],[3]],"attempt":"changed-leaf"}}
+      {"branch":{"tenant":"east"},"correlation_key":{"tenant":"east","trail":[[1,2]]},"fields":{"tenant":"east","path":[[1,2]],"attempt":"shorter"}}
+      {"branch":{"tenant":"east"},"correlation_key":{"tenant":"east","trail":[[3],[1,2]]},"fields":{"tenant":"east","path":[[3],[1,2]],"attempt":"permuted"}}
+      {"branch":{"tenant":"east"},"correlation_key":{"tenant":"east","trail":[]},"fields":{"tenant":"east","path":[],"attempt":"empty"}}
       """
     And the relay subscription does not receive a payload within "1s"
 

@@ -1362,12 +1362,18 @@ SHOW CORRELATOR correlate_orders STATE left LIMIT 100 FORMAT JSON;
 
 `SHOW CORRELATOR <name> STATE <left | right>` reads the records the correlator holds waiting for a
 match: `left` carries the left side's fields and `right` carries the right side's fields, each
-followed by the key the record waits under, one `key_<field>` column for each field of the key
-schema in declaration order with its exact type and sensitivity, then by `received_at`, when the
-record arrived, and `timeout_at`, `MAX TIME` later, when its `ON CORRELATION TIMEOUT` action applies
-unless a match arrives first. An appended column whose name a record field already holds takes the
-first free `<name>_<n>`, so an input field and a key field that share a name stay apart, and a
-`WHERE` condition reads the key through these columns. Each branch lists its pending records on the
+followed by `received_at`, when the record arrived, and `timeout_at`, `MAX TIME` later, when its
+`ON CORRELATION TIMEOUT` action applies unless a match arrives first. The key the record waits under
+follows as the table's `correlation_key.<field>` columns, one for each field of the key schema in
+declaration order with its exact type and sensitivity, under the key schema's declared names: a
+record field and a key field that share a name stay apart in their scopes, as `state.order_id` and
+`correlation_key.order_id`, and a `WHERE` condition reads the key the same way.
+
+```plexus
+SHOW CORRELATOR correlate_orders STATE right
+  WHERE correlation_key.order_id = 'abc' FORMAT JSON;
+```
+ Each branch lists its pending records on the
 requested side in arrival order. The clauses, envelope, redaction, continuation and refusals are
 those of [`SHOW REORDERER ... STATE`](#inspect-held-rows). A pending record keeps the batch it arrived in
 alive, so the byte count is the logical Arrow bytes of the batches the held records belong to, each

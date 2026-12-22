@@ -2141,6 +2141,42 @@ mod tests {
             "{other_scope:?} offers the table's state columns, not the key's fields"
         );
 
+        // A correlator's left and right tables carry the correlation_key scope, whose fields are
+        // the correlator's key fields; the reorderer's pending table offers no such scope.
+        let waiting_where = "SHOW CORRELATOR pair STATE right WHERE ";
+        let waiting_suggestions = suggest_client_expectations(waiting_where, waiting_where.len());
+        assert!(
+            waiting_suggestions.contains(&CompletionExpectation::Literal(
+                "correlation_key.".to_string()
+            )) && !waiting_suggestions
+                .contains(&CompletionExpectation::Literal("ordering_key.".to_string())),
+            "{waiting_where:?} should offer the correlation_key scope alone"
+        );
+        assert!(
+            !suggest_client_expectations(ordered_where, ordered_where.len()).contains(
+                &CompletionExpectation::Literal("correlation_key.".to_string())
+            ),
+            "{ordered_where:?} offers no correlation_key scope"
+        );
+        let correlator = || nervix_models::CorrelatorName::parse("pair").assured("valid name");
+        let correlation_key_input = "SHOW CORRELATOR pair STATE left WHERE correlation_key.";
+        assert!(
+            suggest_client_expectations(correlation_key_input, correlation_key_input.len())
+                .contains(&CompletionExpectation::Semantic(
+                    SemanticReference::StateTableCorrelationKeyField(correlator())
+                )),
+            "{correlation_key_input:?} should offer the correlator's key fields"
+        );
+        let mismatched = "SHOW CORRELATOR pair STATE left WHERE ordering_key.";
+        assert!(
+            !suggest_client_expectations(mismatched, mismatched.len()).contains(
+                &CompletionExpectation::Semantic(SemanticReference::StateTableCorrelationKeyField(
+                    correlator()
+                ))
+            ),
+            "{mismatched:?} names a scope the table does not carry"
+        );
+
         let proc_state_input = "SHOW WINDOW PROCESSOR latency STATE accumulators WHERE state.";
         assert!(
             suggest_client_expectations(proc_state_input, proc_state_input.len()).contains(

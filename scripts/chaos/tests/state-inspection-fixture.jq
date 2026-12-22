@@ -4,8 +4,9 @@
 #    incarnation, stage}, rows: [{section, branch, fields}], wasm?: {total, failed, checkpoints}}]}
 # WASM produces a unit-page (`outcome: "page"`); the six non-WASM state-table families produce a
 # flat state table (`outcome: "table"`). The reorderer's table ends with the key each row is ordered
-# by, an `ordering_key` column `sequence` holding the negated `sequence` of the row, so a reader that
-# took a column by its name alone would report the key in place of the row's own value.
+# by, an `ordering_key` column `sequence`, and the correlator's with the key each record waits under,
+# a `correlation_key` column `sequence`; each holds the negated `sequence` of the row, so a reader
+# that took a column by its name alone would report the key in place of the row's own value.
 def entity:
     {relay: {kind: "Relay", name: "chaos_profiles"},
      deduplicator: {kind: "Deduplicator", name: "chaos_dedup"},
@@ -26,6 +27,7 @@ def table_col($scope; $name; $ty):
      display_name: (if $scope == "partition" then "partition"
                     elif $scope == "branch" then "branch.\($name)"
                     elif $scope == "ordering_key" then "ordering_key.\($name)"
+                    elif $scope == "correlation_key" then "correlation_key.\($name)"
                     else "state.\($name)" end),
      type: $ty, optional: false, sensitive: false};
 def unit_value: if . == "single" then "Single" else {Partition: (ltrimstr("partition-") | tonumber)} end;
@@ -53,7 +55,8 @@ def unit_answer:
                             checkpoint: {generation: 1, committed_revision: ., latest_revision: .,
                                          stage: "replica_confirmed", required_replicas: 1,
                                          confirmed_replicas: 1}}]}} end);
-def ordered: $spec.family == "reorderer";
+# The scope of the key the family's rows carry after their state columns, if any.
+def key_scope: {reorderer: "ordering_key", correlator: "correlation_key"}[$spec.family];
 def table_answer:
     [$spec.units[] as $unit | ($unit.rows // [])[] | . + {partition: ($unit.unit | partition_num)}] as $rows
     | (if ($rows | length) > 0 then ($rows[0].fields | to_entries) else [{key: "placeholder", value: 0}] end) as $state_fields
@@ -61,12 +64,12 @@ def table_answer:
        table: table_name,
        columns: ([table_col("partition"; "partition"; "U32"), table_col("branch"; "branch_name"; "String")]
                  + [$state_fields[] | table_col("state"; .key; (if (.value | type) == "string" then "String" else "I64" end))]
-                 + (if ordered then [table_col("ordering_key"; "sequence"; "I64")] else [] end)),
+                 + (if key_scope != null then [table_col(key_scope; "sequence"; "I64")] else [] end)),
        frames: (if ($rows | length) == 0 then [] else
            [{branch_key: null,
              rows: [$rows[] | [{type: "u32", value: .partition}, {type: "string", value: .branch}]
                               + [.fields | to_entries[] | .value | cell]
-                              + (if ordered then [{type: "i64", value: (0 - .fields.sequence)}] else [] end)]}]
+                              + (if key_scope != null then [{type: "i64", value: (0 - .fields.sequence)}] else [] end)]}]
            end),
        rows: ($rows | length),
        continuation: ($spec.continuation // null)};

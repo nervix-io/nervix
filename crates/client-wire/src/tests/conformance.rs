@@ -504,6 +504,21 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             reply(6, ReplyBody::Command(Box::new(backup))),
         ),
         (
+            "server_command_correlator_state_table.nxsm",
+            reply(
+                36,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Completed {
+                        already_existed: false,
+                    });
+                    outcome.state = Some(Box::new(
+                        crate::state_inspection::tests::correlation_key_inspection(),
+                    ));
+                    outcome
+                })),
+            ),
+        ),
+        (
             "server_command_domain_labels.nxsm",
             reply(
                 25,

@@ -747,8 +747,8 @@ class InventoryTests(unittest.TestCase):
             "backup-runtime-state-records": 35,
             "backup-streamed-state-records": 33,
             "consensus-raft-records-malformed": 140,
-            "interconnect-processor-state-inspection": 33,
-            "interconnect-state-inspection": 33,
+            "interconnect-processor-state-inspection": 34,
+            "interconnect-state-inspection": 34,
             "partition-transition-wire": 3,
             "branch-ownership-wire": 2,
             "relay-wire-messages": 44,
@@ -766,13 +766,13 @@ class InventoryTests(unittest.TestCase):
             "backup-partition-topology": 3,
             "benchmark-metrics-report": 1,
             "ingestor-describe-envelope": 39,
-            "plexus-model": 101,
-            "plexus-archive-model": 105,
+            "plexus-model": 102,
+            "plexus-archive-model": 106,
             "plexus-statement": 121,
-            "plexus-statement-text": 118,
-            "plexus-format-document": 117,
-            "plexus-format-text": 116,
-            "models-archived-models": 110,
+            "plexus-statement-text": 119,
+            "plexus-format-document": 118,
+            "plexus-format-text": 117,
+            "models-archived-models": 111,
             "registry-archived-models": 95,
             "consensus-state-records": 161,
             "consensus-state-corruption": 161,
@@ -825,7 +825,7 @@ class InventoryTests(unittest.TestCase):
     def test_state_inspection_representations_are_bounded_pairs(self) -> None:
         targets = {target.id: target for target in bolero.load_inventory().targets}
         for name, version in (
-            ("client-state-inspection", 33),
+            ("client-state-inspection", 34),
             ("state-inspection-cursor", 32),
             ("interconnect-wasm-state-inspection", 25),
             ("wasm-state-inspection-cursor", 21),
@@ -839,7 +839,7 @@ class InventoryTests(unittest.TestCase):
     def test_inference_inspection_transport_domain_has_header_and_state_sections(self) -> None:
         target = next(target for target in bolero.load_inventory().targets
                       if target.id == "interconnect-processor-state-inspection")
-        self.assertEqual(target.domain_version, 33)
+        self.assertEqual(target.domain_version, 34)
         self.assertEqual(target.max_input_bytes, 1024)
         self.assertTrue((target.corpus / "inference-tensor-layout").is_file())
 

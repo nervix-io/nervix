@@ -639,6 +639,9 @@ impl CompletionSnapshot<'_> {
             SemanticReference::StateTableOrderingKeyField(reorderer) => {
                 self.state_table_ordering_key_candidates(&reorderer, &prefix)
             }
+            SemanticReference::StateTableCorrelationKeyField(correlator) => {
+                self.state_table_correlation_key_candidates(&correlator, &prefix)
+            }
             SemanticReference::BuiltinFunction(scope) => {
                 let mut names = FunctionName::ordinary_completion_names();
                 match scope {

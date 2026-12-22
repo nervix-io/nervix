@@ -214,8 +214,8 @@ Feature: Bounded typed reorderer and correlator state inspection
     And the last state page reports private bytes and shared input
     And the last processor state section "left" rows match
       """
-      {"branch":{"tenant":"\u003cmasked\u003e"},"fields":{"tenant":"\u003cmasked\u003e","order_id":1,"note":"\u003cmasked\u003e","key_tenant":"\u003cmasked\u003e","key_order_id":1}}
-      {"branch":{"tenant":"\u003cmasked\u003e"},"fields":{"tenant":"\u003cmasked\u003e","order_id":2,"note":"\u003cmasked\u003e","key_tenant":"\u003cmasked\u003e","key_order_id":2}}
+      {"branch":{"tenant":"\u003cmasked\u003e"},"correlation_key":{"tenant":"\u003cmasked\u003e","order_id":1},"fields":{"tenant":"\u003cmasked\u003e","order_id":1,"note":"\u003cmasked\u003e"}}
+      {"branch":{"tenant":"\u003cmasked\u003e"},"correlation_key":{"tenant":"\u003cmasked\u003e","order_id":2},"fields":{"tenant":"\u003cmasked\u003e","order_id":2,"note":"\u003cmasked\u003e"}}
       """
     And the last processor state has no "right" rows
     And every "left" row of the last processor state times out "10m" after it was received
@@ -229,7 +229,7 @@ Feature: Bounded typed reorderer and correlator state inspection
     And the typed inspection used its unit owner and a remote page when the cluster permits it
     And the last processor state section "left" rows match
       """
-      {"branch":{"tenant":"\u003cmasked\u003e"},"fields":{"tenant":"\u003cmasked\u003e","order_id":2,"note":"\u003cmasked\u003e","key_tenant":"\u003cmasked\u003e","key_order_id":2}}
+      {"branch":{"tenant":"\u003cmasked\u003e"},"correlation_key":{"tenant":"\u003cmasked\u003e","order_id":2},"fields":{"tenant":"\u003cmasked\u003e","order_id":2,"note":"\u003cmasked\u003e"}}
       """
     And the last inspection TEXT uses its typed rows after the owner header
     And client "reader" reads correlator "settle_orders" state one row per page with unchanged complete counts
@@ -263,7 +263,7 @@ Feature: Bounded typed reorderer and correlator state inspection
     And the last state page reports less shared input
     And the last processor state section "left" rows match
       """
-      {"branch":{"tenant":"\u003cmasked\u003e"},"fields":{"tenant":"\u003cmasked\u003e","order_id":2,"note":"\u003cmasked\u003e","key_tenant":"\u003cmasked\u003e","key_order_id":2}}
+      {"branch":{"tenant":"\u003cmasked\u003e"},"correlation_key":{"tenant":"\u003cmasked\u003e","order_id":2},"fields":{"tenant":"\u003cmasked\u003e","order_id":2,"note":"\u003cmasked\u003e"}}
       """
     When http payload is posted to node "node-1" with host "correlator-state-{{test_id}}.example.com" path "/payments"
       """
@@ -272,11 +272,11 @@ Feature: Bounded typed reorderer and correlator state inspection
     Then within "30s" client "reader" sees correlator "settle_orders" hold 2 rows
     And the last processor state section "left" rows match
       """
-      {"branch":{"tenant":"\u003cmasked\u003e"},"fields":{"tenant":"\u003cmasked\u003e","order_id":2,"note":"\u003cmasked\u003e","key_tenant":"\u003cmasked\u003e","key_order_id":2}}
+      {"branch":{"tenant":"\u003cmasked\u003e"},"correlation_key":{"tenant":"\u003cmasked\u003e","order_id":2},"fields":{"tenant":"\u003cmasked\u003e","order_id":2,"note":"\u003cmasked\u003e"}}
       """
     And the last processor state section "right" rows match
       """
-      {"branch":{"tenant":"\u003cmasked\u003e"},"fields":{"tenant":"\u003cmasked\u003e","order_id":3,"amount":7,"key_tenant":"\u003cmasked\u003e","key_order_id":3}}
+      {"branch":{"tenant":"\u003cmasked\u003e"},"correlation_key":{"tenant":"\u003cmasked\u003e","order_id":3},"fields":{"tenant":"\u003cmasked\u003e","order_id":3,"amount":7}}
       """
     And every "right" row of the last processor state times out "10m" after it was received
     And the relay subscription does not receive a payload within "1s"
@@ -863,8 +863,8 @@ Feature: Bounded typed reorderer and correlator state inspection
     And the last state page reports private bytes and shared input
     And the last processor state section "left" rows match
       """
-      {"branch":{"tenant":"east"},"fields":{"id":3,"tenant":"east","key_id":3}}
-      {"branch":{"tenant":"west"},"fields":{"id":4,"tenant":"west","key_id":4}}
+      {"branch":{"tenant":"east"},"correlation_key":{"id":3},"fields":{"id":3,"tenant":"east"}}
+      {"branch":{"tenant":"west"},"correlation_key":{"id":4},"fields":{"id":4,"tenant":"west"}}
       """
     And node "node-2" observability metric "nervix_graph_node_shared_state_input_bytes" with labels eventually reaches at least 1
       """

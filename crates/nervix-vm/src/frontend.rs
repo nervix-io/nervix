@@ -101,11 +101,8 @@ pub enum FrontendErrorKind {
     ScopeUnavailableInNodeSelector { found: FieldScope },
     #[error("the state scope is available only in state table conditions")]
     StateScopeOutsideStateTable,
-    #[error(
-        "the {} scope is available only in state table conditions",
-        nervix_models::ORDERING_KEY_SCOPE
-    )]
-    OrderingKeyScopeOutsideStateTable,
+    #[error("the {scope} scope is available only in state table conditions")]
+    KeyScopeOutsideStateTable { scope: &'static str },
     #[error(
         "{found:?} is unavailable in a state table condition. Use {}",
         if *parametrized {
@@ -708,7 +705,8 @@ pub fn lower_parametrization(
                 | FieldScope::Node
                 | FieldScope::Error
                 | FieldScope::State
-                | FieldScope::OrderingKey => Err(FrontendError::report(
+                | FieldScope::OrderingKey
+                | FieldScope::CorrelationKey => Err(FrontendError::report(
                     span,
                     FrontendErrorKind::ScopeUnavailableDuringParametrization {
                         found: reference.scope.clone(),
@@ -1610,6 +1608,10 @@ pub(crate) fn lower_result(
                         nervix_models::ORDERING_KEY_SCOPE.to_string(),
                         reference.field.as_str().to_string(),
                     ),
+                    FieldScope::CorrelationKey => (
+                        nervix_models::CORRELATION_KEY_SCOPE.to_string(),
+                        reference.field.as_str().to_string(),
+                    ),
                     other => {
                         return Err(FrontendError::report(
                             span,
@@ -1665,7 +1667,17 @@ pub(crate) fn lower_result(
                 FieldScope::OrderingKey => {
                     return Err(FrontendError::report(
                         span,
-                        FrontendErrorKind::OrderingKeyScopeOutsideStateTable,
+                        FrontendErrorKind::KeyScopeOutsideStateTable {
+                            scope: nervix_models::ORDERING_KEY_SCOPE,
+                        },
+                    ));
+                }
+                FieldScope::CorrelationKey => {
+                    return Err(FrontendError::report(
+                        span,
+                        FrontendErrorKind::KeyScopeOutsideStateTable {
+                            scope: nervix_models::CORRELATION_KEY_SCOPE,
+                        },
                     ));
                 }
             };
