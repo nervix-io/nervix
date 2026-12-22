@@ -1063,9 +1063,19 @@ async fn junction_branch_holding(
     domain: &DomainName,
     buffered: usize,
 ) -> (BranchRuntime, RelayOwnerTask) {
+    let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(2));
+    junction_branch_into(runtime, domain, fanout, buffered).await
+}
+
+/// The branch [`junction_branch_holding`] builds, publishing through `fanout`.
+async fn junction_branch_into(
+    runtime: &Runtime,
+    domain: &DomainName,
+    fanout: RelayBoundaryFanout,
+    buffered: usize,
+) -> (BranchRuntime, RelayOwnerTask) {
     let processor = named::<ModelName>("route_orders");
     let output = named::<RelayName>("routed_orders");
-    let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(2));
     let services = Arc::new(RelayBoundaryServices::new(
         fanout,
         1,
@@ -1136,6 +1146,123 @@ async fn junction_branch_holding(
             .expect("an hour-long cadence arms its route deadline");
     }
     (branch, owner)
+}
+
+/// A planned move freezes a unit once it holds nothing, and keeps it frozen while later steps of the
+/// same move drain. A frozen branch that still holds output owes a force flush until it thaws, since
+/// it publishes nothing while its state may be captured. One that holds nothing answers each force
+/// flush at once, so the domain can start the next one, which a later step can need.
+#[nervix_primitives::test]
+async fn a_frozen_branch_answers_a_force_flush_at_once_only_once_it_holds_nothing() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    install_unpaced_test_domain(&runtime, &domain);
+    let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(2));
+    let mut downstream =
+        RelayRuntimeFanIn::new(fanout.runtime_consumer_receiver_for_mode(AckMode::Attached));
+    let (branch, owner) = junction_branch_into(&runtime, &domain, fanout, 1).await;
+    let processor = named::<ModelName>("route_orders");
+    let junction = NodeRef::new(ModelKind::Junction, &processor);
+    let counters = runtime.node_quiesce_counters(&domain, junction.clone());
+    let freeze = runtime
+        .inner
+        .frozen_ownership_handoff_entities
+        .entry(DomainNodeUnitRef::single(junction.in_domain(&domain)))
+        .or_default()
+        .clone();
+    let gate = nervix_models::CoordinationIdentity::new(named("coordinator"), 1, 1);
+    freeze.insert(gate.clone());
+    let (_input_sender, input) = mpsc::channel(1);
+    let (commands, command_rx) = mpsc::channel(1);
+    let (snapshot_shutdown, _) = watch::channel(false);
+    let task = nervix_primitives::task::spawn(run_processor_branch_task(
+        ProcessorRuntimeContext::new(runtime.clone(), domain.clone()),
+        ProcessorBranchRunIdentity {
+            processor: processor.clone(),
+            incarnation: 1,
+        },
+        branch,
+        input,
+        command_rx,
+        counters.clone(),
+        ProcessorSnapshotTask {
+            shutdown_tx: snapshot_shutdown,
+            task: None,
+            requests: None,
+        },
+    ));
+    // An inspection is answered from the branch's loop, which has taken part in force flushes and
+    // seen its freeze by then.
+    let inspect = async |commands: &mpsc::Sender<ProcessorBranchCommand>| {
+        let (response, answer) = oneshot::channel();
+        commands
+            .send(ProcessorBranchCommand::Inspect { response })
+            .await
+            .assured("the running branch takes commands");
+        answer
+            .await
+            .assured("the running branch answers an inspection");
+    };
+    inspect(&commands).await;
+
+    runtime.force_flush_domain(&domain);
+    assert_eq!(counters.force_flush_obligations(), 1);
+    assert!(
+        timeout(Duration::from_millis(50), downstream.recv())
+            .await
+            .is_err(),
+        "a frozen branch publishes nothing"
+    );
+    assert_eq!(
+        counters.force_flush_obligations(),
+        1,
+        "a frozen branch that holds output owes the flush"
+    );
+
+    freeze.remove(&gate);
+    let published = timeout(Duration::from_secs(1), downstream.recv())
+        .await
+        .expect("the thawed branch flushes the output it held")
+        .expect("the relay owner keeps the output relay open");
+    assert_eq!(published.message_count(), 1);
+    timeout(Duration::from_secs(1), async {
+        while counters.force_flush_obligations() != 0 {
+            nervix_primitives::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the thawed branch answers the flush it owed");
+
+    freeze.insert(gate.clone());
+    inspect(&commands).await;
+    runtime.force_flush_domain(&domain);
+    assert_eq!(counters.force_flush_obligations(), 1);
+    timeout(Duration::from_secs(1), async {
+        while counters.force_flush_obligations() != 0 {
+            nervix_primitives::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("a frozen branch that holds nothing answers the flush at once");
+    assert!(freeze.is_frozen(), "answering leaves the branch frozen");
+
+    freeze.remove(&gate);
+    commands
+        .send(ProcessorBranchCommand::Stop(
+            ProcessorBranchStopMode::Detach,
+        ))
+        .await
+        .assured("the running branch takes commands");
+    timeout(Duration::from_secs(2), task)
+        .await
+        .expect("a detached branch task stops")
+        .expect("the branch task does not panic");
+    owner
+        .stop(TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
+        })
+        .await
+        .expect("the fixture relay owner stops");
 }
 
 /// Runs `branch` until a detach stop ends it, as a domain's teardown ends each branch.

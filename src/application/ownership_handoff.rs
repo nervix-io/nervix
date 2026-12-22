@@ -42,8 +42,9 @@ use nervix_interconnect::{
 };
 use nervix_models::{
     ChangeDependencies, ClusterNodeIncarnation, ClusterNodeName, CoordinationIdentity, DomainName,
-    NodePlacement, NodeRef, NodeUnitRef, OwnershipStateRecoveryOutcome, OwnershipStateResetCause,
-    OwnershipTransition, PlacedNode, ScheduledDomain, ScheduledNode, Unit,
+    EntityGateTargets, NodePlacement, NodeRef, NodeUnitRef, OwnershipStateRecoveryOutcome,
+    OwnershipStateResetCause, OwnershipTransition, PlacedNode, RelayName, ScheduledDomain,
+    ScheduledNode, Unit,
 };
 use nervix_primitives::{
     sync::StdArc,
@@ -1300,6 +1301,29 @@ impl SessionServiceImpl {
             .await
     }
 
+    /// Drains the whole hold of a planned move of `targets` that holds `relays`, and then ends the
+    /// hold's phases: the drain of the whole hold froze everything the phases had frozen.
+    async fn drain_planned_move_hold(
+        &self,
+        gate: &mut ClusterEntityGate,
+        relays: &[RelayName],
+        targets: &EntityGateTargets,
+        former_owners: &[ClusterNodeName],
+        preparation_deadline: nervix_primitives::time::Instant,
+        recorder: Option<&TransactionStepImpactRecorder>,
+    ) -> Result<(), Report<DomainAlterError>> {
+        self.wait_for_cluster_entity_drain(
+            gate,
+            relays,
+            targets,
+            EntityGatePurpose::OwnershipHandoff,
+            former_owners,
+            preparation_deadline,
+        )
+        .await?;
+        self.end_hold_phases(gate, recorder).await
+    }
+
     async fn release_failed_ownership_gate(
         &self,
         gate: ClusterEntityGate,
@@ -1651,8 +1675,8 @@ impl SessionServiceImpl {
                     .to_string(),
             })
         })?;
-        // A moved node that delivers into a relay the hold fences, because a node the move leaves
-        // alone writes into it too, drains before that relay closes.
+        // A moved node that delivers into a relay the hold fences drains and freezes before that
+        // relay closes.
         let hold_order = gate_plan.hold_order(Some(current));
         // The hold waits until the records of every moved ingestor are finished, and a node that takes
         // no other part in the move can hold them.
@@ -1679,7 +1703,7 @@ impl SessionServiceImpl {
         );
         // A participant answers only the node it sees leading, and waits for that. A coordinator
         // whose leadership ended takes its requests back itself, so no participant waits for it.
-        let gate = nervix_primitives::select! {
+        let mut gate = nervix_primitives::select! {
             biased;
             engaged = engagement => engaged,
             () = self.leadership_ended(&tenure) => {
@@ -1702,23 +1726,20 @@ impl SessionServiceImpl {
         let coordination = gate.coordination.clone();
         #[cfg(feature = "testing")]
         self.inner.runtime.pause_entity_gate_if_armed(domain).await;
+        let recorder = impact.as_ref().map(|(impact, _)| *impact);
         if let Err(error) = self
-            .wait_for_cluster_entity_drain(
-                &gate,
+            .drain_planned_move_hold(
+                &mut gate,
                 relays,
                 targets,
-                EntityGatePurpose::OwnershipHandoff,
                 &former_owners,
                 preparation_deadline,
+                recorder,
             )
             .await
         {
-            self.release_failed_ownership_gate(
-                gate,
-                impact.as_ref().map(|(impact, _)| *impact),
-                &error,
-            )
-            .await;
+            self.release_failed_ownership_gate(gate, recorder, &error)
+                .await;
             return Err(error);
         }
         let mut preparations = ClusterOwnershipHandoffPreparations::new(
