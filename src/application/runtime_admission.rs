@@ -495,6 +495,7 @@ mod tests {
             parameters: None,
             revision,
             schedule: nervix_models::ClusterSchedule::from_iter(scheduled),
+            checkpoint_lineages: BTreeMap::new(),
             domains: std::collections::BTreeMap::new(),
             domain_clock_authorities: std::collections::BTreeMap::new(),
             mqtt_session_retirements: std::collections::BTreeMap::new(),
