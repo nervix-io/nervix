@@ -439,7 +439,7 @@ mod tests {
         let mut wait = OwnerUnits::join(&owner, unit.clone(), named.clone());
         let held = MaterializedUnitBranches::Held {
             instance: 1,
-            branch_generation: 1,
+            branch_changes: 1,
         };
         owner.learn(vec![(unit.clone(), held)]);
         assert!(wait.changes.has_changed().assured("the entry is alive"));

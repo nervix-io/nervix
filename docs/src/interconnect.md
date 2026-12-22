@@ -697,6 +697,10 @@ the revision, branch incarnation, tensor shapes and float bits. The interconnect
 bounded frame through the existing snapshot bulk quota; the inferencer codec validates its shape.
 A deduplicator checkpoint records the incarnation of the branch its keys belong to, which the
 deduplicator codec reads, so nodes that exchange one also agree on that shape.
+Checkpoint descriptions, branch catalogs and announcements, fetch requests, replication
+acknowledgements, and Kafka offset stream headers carry the committed owner history with the local
+revision. Receivers compare the pair in that order and reject a fetch or acknowledgement from a
+different history. A larger local number alone cannot make a former owner's copy current.
 The current fingerprint also covers materialized inspection page requests and their typed
 descriptors, so checkpoint identity and inspection operations advance as one wire contract. It also
 covers processor state pages whose sections name every one of their bounded bodies, the drain
@@ -3162,16 +3166,17 @@ the link returns, and requires the answer to name exactly the awaited endpoint t
 ## Awaited Materialized Units
 
 A message that `REQUIRED WAIT` parks for a row of a materialized relay unit another node owns waits
-for that node to answer one typed `materialized_units_awaited` request, in the commands class and its
-shared subquota ([Materialized relay entries](./data-plane-concurrency.md#materialized-relay-entries)).
-The request names every such unit the asking node's parked messages wait on at that node, each once
-with what the asking node last learned of the branches that hold a row in it: nothing yet, no state
-of the unit on that node, or the state's instance and branch generation there. The owner answers as
-soon as what it holds for a named unit differs from what the request names, at once when it differs
-now, naming exactly the units that changed. It subscribes to the unit's installed states, to the
-branches of the state it reads and to its own state assignment publications before it reads them,
-so a change while it reads still answers the request. An owner that stops answers with no unit, and
-the asking node then asks its next run.
+for that node to answer one typed `materialized_units_awaited` request, in the commands class and
+its shared subquota ([Materialized relay
+entries](./data-plane-concurrency.md#materialized-relay-entries)). The request names every such unit
+the asking node's parked messages wait on at that node, each once with what the asking node last
+learned of the branches that hold a row in it: nothing yet, no state of the unit on that node, or
+the state's instance there and how many changes of its branches that node counted, both of that
+node's current run. The owner answers as soon as what it holds for a named unit differs from what
+the request names, at once when it differs now, naming exactly the units that changed. It subscribes
+to the unit's installed states, to the branches of the state it reads and to its own state
+assignment publications before it reads them, so a change while it reads still answers the request.
+An owner that stops answers with no unit, and the asking node then asks its next run.
 
 The request has no deadline of its own. It is held on the owner's live connection for as long as no
 named unit changes, and ends with its answer, with the asking node that withdraws it, or when

@@ -22,6 +22,10 @@ use super::*;
 
 const REVISION: u64 = 3;
 
+fn rev(lsm: u64) -> nervix_models::CheckpointRevision {
+    nervix_models::CheckpointRevision::new(nervix_models::CheckpointLineage::new(0), lsm)
+}
+
 fn placement(
     state: RuntimeState,
     kind: ModelKind,
@@ -29,6 +33,7 @@ fn placement(
     branch_key: Option<BranchKey>,
 ) -> RuntimeStatePlacement {
     RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain("default"),
         state,
         kind,
@@ -61,7 +66,7 @@ async fn runtime_report_chain_checkpoint_notification_log() {
             &named("node-1"),
             nervix_interconnect::StateCheckpointAvailable {
                 placement: remote,
-                checkpoint: nervix_interconnect::OfferedCheckpoint::Revision(REVISION),
+                checkpoint: nervix_interconnect::OfferedCheckpoint::Revision(rev(REVISION)),
             },
         );
     })
@@ -83,7 +88,7 @@ fn acknowledge(runtime: &Runtime, replica: &ClusterNodeName, placement: &Runtime
         replica,
         StateSyncAck {
             placement: placement.clone(),
-            lsm: REVISION,
+            revision: rev(REVISION),
         },
     );
 }
@@ -92,6 +97,7 @@ fn publish_current_assignment(runtime: &Runtime, placement: &RuntimeStatePlaceme
     runtime.publish_state_assignment(
         placement.entity(),
         ScheduledStateAssignment {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
             identity: ScheduledStateIdentity {
                 inferencer_model: None,
                 schema_fingerprint: schema(),
@@ -128,6 +134,7 @@ async fn branch_lifecycle_confirmation_keeps_its_replica_minimum_and_generation(
         runtime.publish_state_assignment(
             placement.entity(),
             ScheduledStateAssignment {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
                 identity: ScheduledStateIdentity {
                     inferencer_model: None,
                     schema_fingerprint: fingerprint,
@@ -205,6 +212,7 @@ fn a_replaced_assignment_fences_acknowledgements_for_the_retained_state() {
     runtime.publish_state_assignment(
         entity.clone(),
         ScheduledStateAssignment {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
             identity: ScheduledStateIdentity {
                 inferencer_model: None,
                 schema_fingerprint: schema(),
@@ -225,6 +233,7 @@ fn a_replaced_assignment_fences_acknowledgements_for_the_retained_state() {
     runtime.publish_state_assignment(
         entity,
         ScheduledStateAssignment {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
             identity: ScheduledStateIdentity {
                 inferencer_model: None,
                 schema_fingerprint: SchemaFingerprint::from_digest([8; 32]),
@@ -340,7 +349,7 @@ fn every_acknowledgement_reaches_the_replication_of_the_state_it_names() {
     );
     publish_current_assignment(&runtime, &aggregated);
     let aggregated_state = runtime
-        .replicated_branch_aggregated_state(aggregated.clone(), None)
+        .replicated_branch_aggregated_state(aggregated.clone(), None, false)
         .expect("branch-aggregated state initializes");
     acknowledge(&runtime, &replica, &aggregated);
     assert_eq!(
@@ -379,12 +388,15 @@ fn every_acknowledgement_reaches_the_replication_of_the_state_it_names() {
         let admitted = route
             .state()
             .assured("a frame can borrow the current state");
+        // Installing the first owner history wakes a replica once so it can read that history.
+        // Consume that wake before checking whether a retired route receives a later one.
+        let _ = admitted.replication().next_announcement().now_or_never();
         runtime.inner.state_replication_routing.retire(placement);
         runtime.handle_state_replication_ack(
             &replica,
             StateSyncAck {
                 placement: placement.clone(),
-                lsm: REVISION + 1,
+                revision: rev(REVISION + 1),
             },
         );
         runtime.with_placement_replication(placement, CheckpointReplication::announced);
@@ -448,6 +460,10 @@ fn an_owners_announcement_wakes_the_replica_task_of_the_state_it_names() {
         .replicated_kafka_offset_state(kafka.clone(), None, Vec::new(), 0, None)
         .expect("Kafka offset state initializes");
     let replication = kafka_state.persistence.read().replication();
+    assert!(
+        replication.next_announcement().now_or_never().is_some(),
+        "the initial owner history wakes the replica once"
+    );
     assert!(
         replication.next_announcement().now_or_never().is_none(),
         "nothing was announced yet"
@@ -523,6 +539,7 @@ async fn runtime_shutdown_cancels_an_in_flight_checkpoint_announcement() {
     runtime.publish_state_assignment(
         kafka.entity(),
         ScheduledStateAssignment {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
             identity: ScheduledStateIdentity {
                 inferencer_model: None,
                 schema_fingerprint: schema(),
@@ -639,7 +656,7 @@ async fn committed_offset_after_replica_delay(delay: Duration) {
         &replica,
         StateSyncAck {
             placement: kafka.clone(),
-            lsm: 0,
+            revision: rev(0),
         },
     );
     nervix_primitives::task::yield_now().await;
@@ -657,7 +674,7 @@ async fn committed_offset_after_replica_delay(delay: Duration) {
         &replica,
         StateSyncAck {
             placement: kafka,
-            lsm: 1,
+            revision: rev(1),
         },
     );
     committing
@@ -697,7 +714,7 @@ fn an_older_acknowledgement_never_lowers_what_a_replica_holds() {
             &replica,
             StateSyncAck {
                 placement: kafka.clone(),
-                lsm,
+                revision: rev(lsm),
             },
         );
     }
@@ -726,12 +743,12 @@ fn holding_a_replica_copy_keeps_the_newer_revision_and_moves_its_payload() {
             .branch_lifecycle()
             .assured("a branch state has a lifecycle"),
     );
-    lifecycle.hold_passive_checkpoint(&deduplicator, 2);
-    lifecycle.hold_passive_checkpoint(&deduplicator, 1);
+    lifecycle.hold_passive_checkpoint(&deduplicator, rev(2));
+    lifecycle.hold_passive_checkpoint(&deduplicator, rev(1));
     let held = lifecycle
         .passive_checkpoint(&deduplicator)
         .expect("the replica holds a copy");
-    assert_eq!(held, 2, "an older copy never replaces a newer one");
+    assert_eq!(held, rev(2), "an older copy never replaces a newer one");
 }
 
 #[test]
@@ -771,7 +788,7 @@ fn a_replica_decodes_each_branch_lifecycle_once_and_prunes_the_branches_it_drops
     let acme_placement = branch_placement(&acme);
     let beta_placement = branch_placement(&beta);
     for placement in [&acme_placement, &beta_placement] {
-        lifecycle.hold_passive_checkpoint(placement, 1);
+        lifecycle.hold_passive_checkpoint(placement, rev(1));
     }
 
     runtime
@@ -858,6 +875,7 @@ fn assignment_replacement_purges_superseded_passive_guest_generations() {
         runtime.publish_state_assignment(
             guest.entity(),
             ScheduledStateAssignment {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
                 identity: ScheduledStateIdentity {
                     inferencer_model: None,
                     schema_fingerprint: schema(),
@@ -874,7 +892,7 @@ fn assignment_replacement_purges_superseded_passive_guest_generations() {
             .branch_lifecycle()
             .assured("a guest branch has an entity lifecycle"),
     );
-    lifecycle.hold_passive_checkpoint(&guest, 9);
+    lifecycle.hold_passive_checkpoint(&guest, rev(9));
     let retained = lifecycle
         .passive_checkpoint(&guest)
         .assured("the current generation is held");
@@ -889,7 +907,7 @@ fn assignment_replacement_purges_superseded_passive_guest_generations() {
         ),
     };
     publish(generations);
-    lifecycle.hold_passive_checkpoint(&current, 1);
+    lifecycle.hold_passive_checkpoint(&current, rev(1));
     runtime
         .purge_stale_runtime_state(&guest.domain)
         .assured("assignment cleanup succeeds");
@@ -897,9 +915,10 @@ fn assignment_replacement_purges_superseded_passive_guest_generations() {
     let held = lifecycle
         .passive_checkpoint(&current)
         .assured("the current generation remains held");
-    assert_eq!(held, 1);
+    assert_eq!(held, rev(1));
     assert_eq!(
-        retained, 9,
+        retained,
+        rev(9),
         "the revision read before cleanup stays what it was"
     );
 }

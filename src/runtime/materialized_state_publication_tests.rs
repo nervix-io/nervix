@@ -26,6 +26,7 @@ use crate::{
 
 fn placement() -> RuntimeStatePlacement {
     RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: DomainName::parse("publication").assured("valid test domain"),
         state: RuntimeState::MaterializedRelay {
             schema: SchemaFingerprint::from_digest([7; 32]),
@@ -1096,7 +1097,7 @@ async fn the_owner_answers_a_held_unit_question_once_its_branches_change() {
         acme,
         MaterializedUnitBranches::Held {
             instance,
-            branch_generation: 1,
+            branch_changes: 1,
         }
     );
 

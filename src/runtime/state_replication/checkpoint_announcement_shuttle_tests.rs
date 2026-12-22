@@ -22,7 +22,9 @@ use nervix_checkpoint_replication::{
     Announcer, AnnouncerStep, CheckpointReplication, ReadinessSwitch,
 };
 use nervix_model_harness::shuttle::check_interleavings;
-use nervix_models::{ClusterNodeIncarnation, ClusterNodeName};
+use nervix_models::{
+    CheckpointLineage, CheckpointRevision, ClusterNodeIncarnation, ClusterNodeName,
+};
 use nervix_primitives::sync::{
     StdArc,
     atomic::{AtomicU64, Ordering},
@@ -258,4 +260,96 @@ fn close_racing_checkpoint_dispatch() {
 #[test]
 fn shuttle_checkpoint_announcement_close_cancels_pending_dispatch() {
     check_interleavings(close_racing_checkpoint_dispatch);
+}
+
+/// A report sent during the former owner's run may arrive on either side of the committed
+/// transition. Neither interleaving can count it as progress for the new owner's checkpoint.
+fn former_owner_report_racing_new_history() {
+    shuttle::future::block_on(async {
+        let replication = StdArc::new(CheckpointReplication::new());
+        let former = CheckpointLineage::new(10);
+        let current = CheckpointLineage::new(11);
+        let peer = replica();
+        replication.set_lineage(former);
+        let late = nervix_primitives::task::spawn({
+            let replication = replication.clone();
+            let peer = peer.clone();
+            async move {
+                replication.record_in_line(&peer, CheckpointRevision::new(former, 50));
+            }
+        });
+        replication.set_lineage(current);
+        let fresh = nervix_primitives::task::spawn({
+            let replication = replication.clone();
+            let peer = peer.clone();
+            async move {
+                replication.record_in_line(&peer, CheckpointRevision::new(current, 2));
+            }
+        });
+        late.await.assured(MODEL_TASK_JOINS);
+        fresh.await.assured(MODEL_TASK_JOINS);
+        assert_eq!(
+            replication.with_progress(|progress| progress.held(&peer)),
+            Some(2),
+            "only the new owner's report confirms its checkpoint"
+        );
+    });
+}
+
+#[test]
+fn shuttle_a_former_owner_report_cannot_confirm_the_new_history() {
+    check_interleavings(former_owner_report_racing_new_history);
+}
+
+/// A replica round can still hold the former owner's announcer while the restarted owner begins
+/// a later history. Its late report and drop must not consume the new owner's offer.
+fn former_round_racing_restarted_owner_offer() {
+    shuttle::future::block_on(async {
+        let replication = StdArc::new(CheckpointReplication::new());
+        let former = CheckpointLineage::new(10);
+        let current = CheckpointLineage::new(11);
+        let peer = replica();
+        replication.set_lineage(former);
+        let mut former_announcer = replication
+            .offer(50)
+            .assured("the former owner starts an offer");
+        let former_round = nervix_primitives::task::spawn({
+            let replication = replication.clone();
+            let peer = peer.clone();
+            async move {
+                let mut replicas = BTreeSet::new();
+                replicas.insert(peer.clone());
+                let step = former_announcer.next(&replicas);
+                nervix_primitives::task::yield_now().await;
+                if let AnnouncerStep::Offer { revision, .. } = step {
+                    replication.record_in_line(&peer, CheckpointRevision::new(former, revision));
+                }
+                drop(former_announcer);
+            }
+        });
+        replication.set_lineage(current);
+        let mut current_announcer = replication
+            .offer(2)
+            .assured("the restarted owner starts its lower-numbered offer");
+        nervix_primitives::task::yield_now().await;
+        former_round.await.assured(MODEL_TASK_JOINS);
+        assert_eq!(
+            current_announcer.next(&BTreeSet::from([peer.clone()])),
+            AnnouncerStep::Offer {
+                revision: 2,
+                lagging: BTreeSet::from([peer.clone()]),
+            },
+            "the former round cannot end the restarted owner's announcement"
+        );
+        replication.record_in_line(&peer, CheckpointRevision::new(current, 2));
+        assert_eq!(
+            replication.with_progress(|progress| progress.held(&peer)),
+            Some(2)
+        );
+    });
+}
+
+#[test]
+fn shuttle_a_replica_round_racing_an_owner_restart_keeps_the_new_offer() {
+    check_interleavings(former_round_racing_restarted_owner_offer);
 }

@@ -202,14 +202,24 @@ impl StateSnapshotTasks {
     /// domain's execution and told each of its checkpoint writers to make its last write, so each
     /// task this waits for is making that write.
     pub(in crate::runtime) async fn wait_for_domain(&self, domain: &DomainName) {
-        let Some(domain_tasks) = self.domains.get(domain) else {
-            return;
-        };
-        let tasks = domain_tasks.value().clone();
-        // The shard is released before the wait, which lasts as long as the slowest write.
-        drop(domain_tasks);
-        tasks.wait().await;
-        self.domains.remove_if(domain, |_, tasks| tasks.is_empty());
+        loop {
+            let Some(domain_tasks) = self.domains.get(domain) else {
+                return;
+            };
+            let tasks = domain_tasks.value().clone();
+            // The shard is released before the wait, which lasts as long as the slowest write.
+            drop(domain_tasks);
+            tasks.wait().await;
+            // A closed tracker can become briefly empty and wake this wait before another
+            // snapshot task registers. Keep waiting when that task joined before removal.
+            if self
+                .domains
+                .remove_if(domain, |_, tasks| tasks.is_empty())
+                .is_some()
+            {
+                return;
+            }
+        }
     }
 }
 
@@ -289,15 +299,11 @@ impl Runtime {
                             return Ok(None);
                         }
                         let snapshot = state.read().latest_snapshot()?;
-                        if snapshot.lsm <= state.last_persisted_lsm() {
+                        if snapshot.revision() <= state.last_persisted_revision() {
                             return Ok(None);
                         }
-                        store.persist_latest_snapshot(
-                            state.read().placement(),
-                            snapshot.lsm,
-                            &snapshot.payload,
-                        )?;
-                        state.record_persisted(snapshot.lsm);
+                        store.persist_captured_snapshot(state.read().placement(), &snapshot)?;
+                        state.record_persisted(snapshot.revision());
                         Ok(Some(snapshot.lsm))
                     };
                 loop {
@@ -559,7 +565,7 @@ impl Runtime {
                                 &checkpointed.identifier,
                             )
                             .await;
-                        let last_persisted = state.last_persisted_lsm();
+                        let last_persisted = state.last_persisted_revision();
                         let sealed = state
                             .read()
                             .seal_after(
@@ -577,13 +583,16 @@ impl Runtime {
                                 );
                             }
                         };
-                        let revision = sealed.descriptor.revision;
+                        let revision = nervix_models::CheckpointRevision::new(
+                            sealed.descriptor.lineage,
+                            sealed.descriptor.revision,
+                        );
                         let placement = state.read().placement().clone();
                         store
                             .publish_checkpoint_artifact(&placement, revision, sealed.artifact)
                             .await?;
                         state.record_persisted(revision);
-                        Ok::<Option<u64>, Report<RuntimePersistenceError>>(Some(revision))
+                        Ok::<Option<u64>, Report<RuntimePersistenceError>>(Some(revision.lsm))
                     };
                 loop {
                     nervix_primitives::task::consume_budget().await;
@@ -659,12 +668,8 @@ impl Runtime {
                         let Some(snapshot) = state.snapshot_to_persist(metrics)? else {
                             return Ok(None);
                         };
-                        store.persist_latest_snapshot(
-                            &state.placement,
-                            snapshot.lsm,
-                            &snapshot.payload,
-                        )?;
-                        state.persisted(snapshot.lsm);
+                        store.persist_captured_snapshot(&state.placement, &snapshot)?;
+                        state.persisted(snapshot.revision());
                         Ok::<Option<u64>, Report<RuntimePersistenceError>>(Some(snapshot.lsm))
                     };
                 let save_and_offer = |runtime: &Runtime| {
@@ -752,7 +757,7 @@ impl Runtime {
                     break;
                 }
                 initial_sync_pending = false;
-                let after_lsm = offsets.current_lsm();
+                let after = offsets.current_revision();
                 let synchronized = nervix_primitives::select! {
                     changed = shutdown_rx.changed() => {
                         if changed.is_err() || *shutdown_rx.borrow() {
@@ -763,11 +768,11 @@ impl Runtime {
                     synchronized = runtime
                         .until_owner_answers::<nervix_interconnect::DescribeKafkaOffsets, _, _, _, _>(
                             &primary_node,
-                            || runtime.sync_kafka_offsets_from(&primary_node, &state, after_lsm),
+                            || runtime.sync_kafka_offsets_from(&primary_node, &state, after),
                         ) => synchronized,
                 };
                 match synchronized {
-                    Ok(lsm) => {
+                    Ok(revision) => {
                         let dispatcher = runtime.inner.remote_dispatcher.load_full();
                         if let Some(dispatcher) = dispatcher
                             && let Err(error) = dispatcher
@@ -777,7 +782,8 @@ impl Runtime {
                                         nervix_interconnect::ControlEnvelope::StateReplicationAck(
                                             nervix_interconnect::StateReplicationAck {
                                                 placement: placement.to_remote(),
-                                                lsm,
+                                                lineage: revision.lineage,
+                                                lsm: revision.lsm,
                                             },
                                         ),
                                     ),
@@ -895,7 +901,7 @@ impl Runtime {
                     break;
                 }
                 initial_sync_pending = false;
-                let after_lsm = materialized.current_lsm();
+                let after = materialized.current_revision();
                 let installed = runtime
                     .until_owner_answers::<nervix_interconnect::StateSyncRequest, _, _, _, _>(
                         &primary_node,
@@ -904,7 +910,7 @@ impl Runtime {
                                 &primary_node,
                                 materialized,
                                 &state,
-                                Some(after_lsm),
+                                Some(after),
                             )
                         },
                     )
@@ -920,7 +926,8 @@ impl Runtime {
                                         nervix_interconnect::ControlEnvelope::StateReplicationAck(
                                             nervix_interconnect::StateReplicationAck {
                                                 placement: materialized.placement().to_remote(),
-                                                lsm: revision,
+                                                lineage: revision.lineage,
+                                                lsm: revision.lsm,
                                             },
                                         ),
                                     ),
@@ -963,11 +970,11 @@ impl Runtime {
                     break;
                 }
                 initial_sync_pending = false;
-                let after_lsm = state.current_lsm.current();
+                let after = state.current_revision();
                 // An offer that describes the stored checkpoint whole is fetched at once; any other
                 // asks the owner to describe its newest checkpoint first.
                 let fetched = match state.take_offered_checkpoint() {
-                    Some(offered) if offered.lsm > after_lsm => runtime
+                    Some(offered) if nervix_models::CheckpointRevision::new(offered.lineage, offered.lsm) > after => runtime
                         .until_owner_answers::<nervix_interconnect::StateSyncRequest, _, _, _, _>(
                             &primary_node,
                             || {
@@ -989,7 +996,7 @@ impl Runtime {
                                 runtime.request_state_snapshot_with_deadline(
                                     &primary_node,
                                     &state.placement,
-                                    Some(after_lsm),
+                                    Some(after),
                                     None,
                                 )
                             },
@@ -1028,7 +1035,7 @@ impl Runtime {
                         };
                         if let Err(error) = state.apply_snapshot(
                             &runtime.inner.metrics,
-                            snapshot.lsm,
+                            snapshot.revision(),
                             &snapshot.payload,
                         ) {
                             warn!(
@@ -1046,6 +1053,7 @@ impl Runtime {
                                         nervix_interconnect::ControlEnvelope::StateReplicationAck(
                                             nervix_interconnect::StateReplicationAck {
                                                 placement: state.placement.to_remote(),
+                                                lineage: snapshot.lineage,
                                                 lsm: snapshot.lsm,
                                             },
                                         ),
@@ -1122,6 +1130,113 @@ impl Runtime {
                     .checked_add(1)
                     .assured("a node publishes fewer than 2^64 state assignments");
             });
+    }
+
+    /// Install the checkpoint histories read with the committed schedule. Existing assignments
+    /// are republished when only an owner's admitted run changed and the placement stayed put.
+    pub(crate) fn install_checkpoint_lineages(
+        &self,
+        lineages: &std::collections::BTreeMap<DomainNodeUnitRef, CheckpointLineage>,
+        revision_plan: &PlannedClusterRevision,
+        local_node_id: &ClusterNodeName,
+    ) {
+        // Only a continuing local owner may carry its live state into the new history. A former
+        // owner or replica keeps its previous handle until its assignment ends; otherwise an
+        // in-flight capture could stamp its earlier bytes with the new owner's history.
+        let locally_continued = self
+            .inner
+            .state_identities
+            .iter()
+            .filter_map(|entry| {
+                let unit = entry.key();
+                let lineage = *lineages.get(unit)?;
+                let old = entry.value().load_full()?;
+                if old.checkpoint_lineage == lineage {
+                    return None;
+                }
+                let old_owner = old.checkpoint_owners.as_ref().is_some_and(|owners| {
+                    owners.primary.as_ref() == Some(local_node_id)
+                        || (owners.primary.is_none() && owners.executors.contains(local_node_id))
+                });
+                let desired = revision_plan
+                    .domains
+                    .get(&unit.entity.domain)?
+                    .revision
+                    .nodes
+                    .get(&unit.entity.node)?
+                    .units
+                    .get(&unit.unit)?;
+                let new_owner = desired.primary_node.as_ref() == Some(local_node_id)
+                    || (desired.primary_node.is_none()
+                        && desired.assigned_nodes.contains(local_node_id));
+                (old_owner && new_owner).then(|| unit.clone())
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        let continuing_lineages = locally_continued
+            .iter()
+            .filter_map(|unit| lineages.get(unit).map(|lineage| (unit.clone(), *lineage)))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let continuing_lifecycles = self
+            .inner
+            .replicated_branch_lifecycles
+            .iter()
+            .filter_map(|entry| {
+                let unit = entry.key().unit_ref();
+                continuing_lineages
+                    .get(&unit)
+                    .map(|lineage| (entry.value().clone(), *lineage))
+            })
+            .collect::<Vec<_>>();
+        let retired = self
+            .inner
+            .checkpoint_lineages
+            .iter()
+            .filter(|entry| !lineages.contains_key(entry.key()))
+            .map(|entry| entry.key().clone())
+            .collect::<Vec<_>>();
+        for unit in retired {
+            self.inner.checkpoint_lineages.remove(&unit);
+        }
+        for (unit, lineage) in lineages {
+            if let Some(current) = self.inner.checkpoint_lineages.get(unit) {
+                if current.current() == *lineage {
+                    continue;
+                }
+                if locally_continued.contains(unit) {
+                    current.store(*lineage);
+                    continue;
+                }
+            }
+            self.inner
+                .checkpoint_lineages
+                .insert(unit.clone(), (*lineage).into());
+        }
+        self.inner
+            .state_replication_routing
+            .set_checkpoint_lineages(&continuing_lineages);
+        let mut changed = false;
+        for unit in &locally_continued {
+            let Some(entry) = self.inner.state_identities.get(unit) else {
+                continue;
+            };
+            let Some(current) = entry.value().load_full() else {
+                continue;
+            };
+            let lineage = continuing_lineages[unit];
+            if current.checkpoint_lineage == lineage {
+                continue;
+            }
+            let mut assignment = (*current).clone();
+            assignment.checkpoint_lineage = lineage;
+            entry.value().store(Some(StdArc::new(assignment)));
+            changed = true;
+        }
+        if changed {
+            self.announce_state_assignments();
+        }
+        for (lifecycle, lineage) in continuing_lifecycles {
+            lifecycle.advance_lineage(lineage);
+        }
     }
 
     /// The announcements of every change of a state assignment this node published.
@@ -1238,9 +1353,14 @@ impl Runtime {
             DomainNodeRef::node_in(domain.clone(), node.kind(), node.identifier.clone()),
             unit,
         );
+        let checkpoint_lineage = match self.inner.checkpoint_lineages.get(&key) {
+            Some(lineage) => lineage.current(),
+            None => CheckpointLineage::new(0),
+        };
         self.publish_unit_state_assignment(
             key.clone(),
             ScheduledStateAssignment {
+                checkpoint_lineage,
                 identity: ScheduledStateIdentity {
                     schema_fingerprint: Self::state_schema_fingerprint(node, start_version),
                     inferencer_model: node.inferencer_model,
@@ -1300,6 +1420,7 @@ impl Runtime {
                 let mut assignment = match slot.load_full() {
                     Some(current) => (*current).clone(),
                     None => ScheduledStateAssignment {
+                        checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
                         identity: ScheduledStateIdentity {
                             schema_fingerprint,
                             inferencer_model: node.inferencer_model,
@@ -1393,6 +1514,27 @@ impl Runtime {
         )
     }
 
+    /// Clone one published history handle. The shard guard is released before a frame uses it.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "one placed unit reads its published checkpoint history handle",
+            key = "scheduled unit",
+            bound = "one shard lookup and handle clone; no guard survives the call"
+        )
+    )]
+    fn checkpoint_lineage_for_unit(
+        &self,
+        node: &DomainNodeUnitRef,
+        fallback: CheckpointLineage,
+    ) -> CheckpointLineageHandle {
+        match self.inner.checkpoint_lineages.get(node) {
+            Some(entry) => entry.value().clone(),
+            None => fallback.into(),
+        }
+    }
+
     /// The placement of runtime state of `state` for `branch_key` in `unit`, in the identity the
     /// committed schedule publishes for its node.
     ///
@@ -1422,10 +1564,10 @@ impl Runtime {
         branch_key: Option<BranchKey>,
     ) -> error_stack::Result<RuntimeStatePlacement, StateIdentityError> {
         let identifier = identifier.into();
-        let state = match state {
-            RuntimeStateKind::BranchAggregated => RuntimeState::BranchAggregated,
-            RuntimeStateKind::KafkaOffset => RuntimeState::KafkaOffset,
-            RuntimeStateKind::Correlator
+        let (state, checkpoint_lineage) = match state {
+            RuntimeStateKind::BranchAggregated
+            | RuntimeStateKind::KafkaOffset
+            | RuntimeStateKind::Correlator
             | RuntimeStateKind::Deduplicator
             | RuntimeStateKind::MaterializedRelay
             | RuntimeStateKind::WasmProcessor
@@ -1442,26 +1584,34 @@ impl Runtime {
                     .assignment_for_unit(&node)
                     .and_then(|slot| slot.load_full());
                 let Some(assignment) = assignment else {
-                    return Err(Report::new(
-                        StateIdentityError::SchemaFingerprintUnpublished {
-                            domain: domain.clone(),
-                            kind,
-                            identifier,
-                        },
-                    ));
-                };
-                let branch = branch_key.as_ref().map(BranchKey::fingerprint);
-                let Some(state) = assignment.identity.state_of(state, branch.as_ref()) else {
-                    return Err(Report::new(StateIdentityError::GenerationUnpublished {
+                    return Err(Report::new(StateIdentityError::SchemaFingerprint {
                         domain: domain.clone(),
                         kind,
                         identifier,
                     }));
                 };
-                state
+                let branch = branch_key.as_ref().map(BranchKey::fingerprint);
+                let Some(state) = assignment.identity.state_of(state, branch.as_ref()) else {
+                    return Err(Report::new(StateIdentityError::GuestGeneration {
+                        domain: domain.clone(),
+                        kind,
+                        identifier,
+                    }));
+                };
+                if !cfg!(test) && assignment.checkpoint_lineage.raft_index() == 0 {
+                    return Err(Report::new(StateIdentityError::CheckpointLineage {
+                        domain: domain.clone(),
+                        kind,
+                        identifier,
+                    }));
+                }
+                let lineage =
+                    self.checkpoint_lineage_for_unit(&node, assignment.checkpoint_lineage);
+                (state, lineage)
             }
         };
         Ok(RuntimeStatePlacement {
+            checkpoint_lineage,
             domain: domain.clone(),
             state,
             kind,

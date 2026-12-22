@@ -1537,6 +1537,7 @@ mod tests {
             "the container is larger than the reading node's bulk class"
         );
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain("default"),
             state: RuntimeState::MaterializedRelay {
                 schema: SchemaFingerprint::from_digest([7; 32]).materialized_at(37),
@@ -1555,6 +1556,7 @@ mod tests {
             .publish_checkpoint_stream(
                 &placement,
                 CheckpointMetadata {
+                    lineage: nervix_models::CheckpointLineage::new(0),
                     lsm: sealed.descriptor.revision,
                     length: sealed.descriptor.length,
                     digest: sealed.descriptor.digest,
@@ -1600,6 +1602,7 @@ mod tests {
         let domain = domain("default");
         let relay = named::<RelayName>("profiles");
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             state: RuntimeState::MaterializedRelay {
                 schema: SchemaFingerprint::from_digest([7; 32]),

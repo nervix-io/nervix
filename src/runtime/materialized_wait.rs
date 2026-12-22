@@ -161,7 +161,7 @@ impl MaterializedStateWait {
         let held = scope
             .states
             .iter()
-            .map(MaterializedRelayStateRead::held_branch_generation)
+            .map(MaterializedRelayStateRead::held_branch_changes)
             .collect();
         let remote = scope
             .remote
@@ -262,7 +262,7 @@ impl MaterializedStateWait {
             announced.borrow_and_update();
         }
         for (state, seen) in self.scope.states.iter().zip(self.held.iter_mut()) {
-            *seen = state.held_branch_generation();
+            *seen = state.held_branch_changes();
         }
         for wait in &mut self.remote {
             wait.arm();

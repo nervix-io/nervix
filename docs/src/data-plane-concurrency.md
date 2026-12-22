@@ -909,6 +909,12 @@ upgrade through all later frames, including signaling data frames. Readers share
 allocation and borrow its prepared intakes; they do not clone route vectors, programs, codecs, or
 sender maps and do not return to a concurrent registry for each frame.
 
+The signaling engine hands accepted data to the endpoint's per-connection intake through
+`WebsocketSignalingHost`. The intake keeps the frame charged while it waits for the answer and
+can service the same socket while a pause holds the frame. The route-table, acknowledgement and
+pause Shuttle checks exercise the downstream owners. The endpoint scenarios exercise the socket
+handoff and responses.
+
 Each ingestor lifetime publishes its optional intake through `ArcSwapOption`. It also owns a
 `TaskTracker` for request handoffs. A request borrows the published intake, registers a token, and
 then checks that admission to that tracker is open. The count and closed bit share one atomic
@@ -1840,6 +1846,14 @@ that route from one immutable publication, never from the state, execution or id
 An announcer retains its selected route for its whole lifetime and reads the current primary and
 replica set from the assignment slot.
 
+A reported checkpoint carries both its committed owner history and its local revision. The owner
+history is ordered by the Raft log: a change of owner, a removed and recreated unit, or a newly
+committed run of its owner starts a later history. A write that changes only replicas keeps the same
+history. Replica progress is cleared when that history changes, and a late
+acknowledgement from the old history cannot confirm a new one. The state key still names the same
+placement. This lets an owner restore from its local save and publish a lower numbered checkpoint
+without waiting for its old local counter to pass a replica's copy from the previous run.
+
 Branch-aggregate byte capture keeps the narrow `lifecycle_call` expectation for scanning the
 metrics inventory at an explicit snapshot boundary. Each placement retains one encoded snapshot
 under its own blocking mutex. Capture reads the dirty revision first and chooses that revision's
@@ -1859,9 +1873,10 @@ path adds a shared hot-path lock or a new
 wait-and-notify protocol; Deloxide sees the existing state-store installation lock but cannot see
 stream scheduling or async memory admission.
 
-A replica's progress only rises. Acknowledgements travel independently, and a replica acknowledges
-what it holds again whenever it is offered a checkpoint, so an acknowledgement of an older revision
-can arrive after a newer one; it leaves the newer one in place. The registered [Kani
+A replica's progress only rises within one owner history. Acknowledgements travel independently,
+and a replica acknowledges what it holds again whenever it is offered a checkpoint, so an
+acknowledgement of an older revision can arrive after a newer one; it leaves the newer one in place.
+The registered [Kani
 proofs](./kani-proofs.md), `just test-kani replica-progress`, check that bookkeeping for every
 sequence of up to four reports over three replicas with full-width revisions: a report changes the
 progress exactly when it raises a replica's highest revision or is its first, and the replicas
@@ -2039,6 +2054,12 @@ cursor older than the oldest removal the catalog kept, or no cursor at all resta
 from the catalog's beginning. A listing is paged within the replication frame budget, accounting for both entry layout and
 variable branch keys while preserving ordered cursor progress.
 
+The catalog and each announcement include the owner's committed history beside the local revision.
+A later history wins even when its local revision is lower. When the same owner continues through a
+new committed placement, it reannounces idle branches in the new history so replicas revisit them
+without waiting for another input. A former owner's stored copy retains its earlier history when
+it rejoins as a replica; catch-up replaces it with the current owner's copy.
+
 A round runs when the task starts and when the owner offers a checkpoint or what changed among the
 entity's branches. It synchronizes the lifecycle, reads the catalog's changes, and looks only at the
 branches that changed, that the lifecycle names for the first time, that the owner announced, or
@@ -2156,15 +2177,15 @@ bounded group conversion, even if a later publication replaces or reclaims the g
 They retain one stored chunk and one charged group at a time and publish no runtime state.
 Running and paused backup capture continues to borrow current row views under the assignment barrier.
 
-A message that `REQUIRED WAIT` holds waits for the inputs its read consulted, and nothing else
-wakes it. For each dependency the read consults the units that may hold the key's row: the key's
-unit and the unit its previous partition count placed it in, or every unit of the relay while the
-key's origin decides. A unit this node keeps is followed through its installed states, which its
-publication announces whenever a state is installed, ended or reclaimed, and through the branches
-of each state the read consulted, which the state announces once a branch's first row or its
-removal is published, or a snapshot of a newer branch generation is installed. A newer row of a
-branch that already holds one announces nothing. A unit another node owns is followed through this
-node's held question to that owner ([Awaited Materialized
+A message that `REQUIRED WAIT` holds waits for the inputs its read consulted, and nothing else wakes
+it. For each dependency the read consults the units that may hold the key's row: the key's unit and
+the unit its previous partition count placed it in, or every unit of the relay while the key's
+origin decides. A unit this node keeps is followed through its installed states, which its
+publication announces whenever a state is installed, ended or reclaimed, and through the branches of
+each state the read consulted, which the state announces once a branch's first row or its removal is
+published, or a snapshot of another branch generation or a later owner run is installed. A newer row
+of a branch that already holds one announces nothing. A unit another node owns is followed through
+this node's held question to that owner ([Awaited Materialized
 Units](interconnect.md#awaited-materialized-units)). A read that a dispatch fence held back waits
 for the fence to lift, one whose branch an unplaced relay's partition view did not show waits for
 the view, and every wait follows the domain's installed revisions, which move where a key's row
@@ -2174,14 +2195,16 @@ The wait registers before the read it waits after. A read that finds a required 
 scope of what it consulted; a registration that covers that scope was made before the read, so the
 message waits on it, and otherwise the waiter registers on the scope and reads again. A message
 whose row is present takes no registration, so the read of a ready message pays nothing, and the
-update path notifies only when which branches hold a row changes: the branch generation advances
-once the change is published, and a waiter takes it before it reads and waits past it. A burst of
-changes wakes the waiter once, and every wake reads the dependencies again from the first
-declaration. A branch task keeps one registration for all the messages it parked and drops it once
-none waits, which withdraws its units from the question to their owners. The scope is the relay
-unit, not the key: a branch's first row wakes the messages parked for the unit's other branches too,
-which read again and wait again. Moving the wake into each branch's own part narrows it to the key
-([Branch Ownership 06](https://app.clickup.com/t/86bd1z3bd)).
+update path notifies only when which branches hold a row changes: the state counts each change once
+it is published, and a waiter takes the count before it reads and waits past it. The count is the
+node's own rather than the branch generation, which a snapshot of a later owner run may set back to
+a number seen before with other branches. A burst of changes wakes the waiter once, and every wake
+reads the dependencies again from the first declaration. A branch task keeps one registration for
+all the messages it parked and drops it once none waits, which withdraws its units from the question
+to their owners. The scope is the relay unit, not the key: a branch's first row wakes the messages
+parked for the unit's other branches too, which read again and wait again. Moving the wake into each
+branch's own part narrows it to the key ([Branch Ownership
+06](https://app.clickup.com/t/86bd1z3bd)).
 
 The registered `materialized-publication-lifetimes` property exercises bounded updates, captures,
 deletes and rebinding, then restores every captured schema, logical value, watermark and branch.

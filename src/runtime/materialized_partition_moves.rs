@@ -971,6 +971,7 @@ mod tests {
             let released = row("ready", 7);
             let domain = DomainName::parse("payments").assured("the test domain is valid");
             let placement = RuntimeStatePlacement {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
                 domain: domain.clone(),
                 state: RuntimeState::MaterializedRelay {
                     schema: SchemaFingerprint::from_digest([9; 32]),

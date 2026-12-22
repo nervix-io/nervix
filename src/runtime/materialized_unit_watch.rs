@@ -186,12 +186,12 @@ impl Runtime {
         let Some(state) = state else {
             return MaterializedUnitBranches::Absent;
         };
-        let seen = state.held_branch_generation();
+        let seen = state.held_branch_changes();
         let branches = state.held_branches();
         held.push((state, seen));
         MaterializedUnitBranches::Held {
             instance: branches.instance,
-            branch_generation: branches.branch_generation,
+            branch_changes: branches.changes,
         }
     }
 }

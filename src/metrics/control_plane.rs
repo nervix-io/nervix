@@ -43,10 +43,6 @@ impl ControlPlaneCadences {
             ("scheduling", capabilities.scheduling_interval()),
             ("health", capabilities.health_probe_interval()),
             (
-                "leadership_sync_retry",
-                capabilities.leadership_sync_retry(),
-            ),
-            (
                 "runtime_state_retry",
                 capabilities.runtime_state_retry_interval(),
             ),

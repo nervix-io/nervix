@@ -2671,8 +2671,9 @@ fn checkpoint_branch_lru_snapshot<V>(
         }
     })?;
     let _publication = runtime.backup_publication(domain);
-    let snapshot = branch_lru_snapshot(instances)
+    let mut snapshot = branch_lru_snapshot(instances)
         .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?;
+    snapshot.lineage = placement.checkpoint_lineage.current();
     runtime
         .persist_branch_lru_snapshot(placement, snapshot.clone())
         .change_context(OwnershipHandoffError::Persistence)?;
@@ -2747,6 +2748,7 @@ fn branch_lru_snapshot<V>(
     instances: &BranchRegistry<Option<BranchKey>, V>,
 ) -> error_stack::Result<PersistedRuntimeStateEntry, BranchLruSnapshotError> {
     Ok(PersistedRuntimeStateEntry {
+        lineage: nervix_models::CheckpointLineage::new(0),
         lsm: instances.version(),
         payload: encode_branch_lru_snapshot(&instances.snapshot_entries())?,
     })

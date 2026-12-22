@@ -605,6 +605,7 @@ mod tests {
     /// One branch's saved guest state, as the store keeps it.
     fn saved_copy() -> PersistedRuntimeStateEntry {
         PersistedRuntimeStateEntry {
+            lineage: nervix_models::CheckpointLineage::new(0),
             lsm: 3,
             payload: b"saved counters".to_vec(),
         }

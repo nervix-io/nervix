@@ -404,6 +404,7 @@ mod properties {
                     branch_key: self.key(),
                 },
                 snapshot: StateSnapshotEnvelope {
+                    lineage: nervix_models::CheckpointLineage::new(0),
                     lsm: self.lsm,
                     length: self.length,
                     digest: self.fingerprint,
