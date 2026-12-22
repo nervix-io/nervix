@@ -507,6 +507,24 @@ configuration still requires multiple majorities; `raft.membership_committed` sa
 effective configuration is committed. A converged voter list requires `membership_joint: false`
 and `membership_committed: true`, as well as the expected voter identities.
 
+### The Registry Is A View Of One Admitted Revision
+
+Consensus is the one durable home of the graph definitions. Each domain's Models live in its schedule
+records, and the registry keeps no stored copy of its own. A node, including a returning one or the
+single voter of a one-node cluster, builds its registry view only after it has caught up with a
+majority since it started: its runtime admission confirms a log boundary with a strict read,
+waits until the local state machine applied it, and builds the view from the state applied there.
+Log replay and snapshot installation both lead to the same admitted state, so a node rebuilds the
+same view whichever brought it current. A domain the revision no longer holds is not in the view,
+even when the node last saw it before it stopped.
+
+The view replaces the previous one as a whole, never domain by domain, and never with a view of an
+older revision. An installation that stops part way, as when the process dies, publishes nothing
+and leaves nothing behind: the next start begins from consensus again. A node that has not caught
+up builds no view from its local log alone, so it never judges a combination of definitions the
+cluster did not commit. [The Registry View](./control-plane.md#the-registry-view) describes what
+such a node still serves and what waits.
+
 ## Bounded Log Reading
 
 Committed-range application, startup replay, and leader-bounded replication streams read the log in
@@ -693,10 +711,11 @@ waiter one extra read. Callers subscribe before reading, and a burst coalesces i
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. A deduplicator Model carries its named key schema and
 construction, an inferencer Model its state schema, `INITIALIZE` and `SAVE` records and the
-`INPUTS` bindings that read a state field, and a call of `SUM`, `AVG`, `sum` or `mean` and a `JSON_VALUE` or
-`TRY_JSON_VALUE` read the result type it wrote, if any. The dedicated database owns exactly four current keyspaces:
-`raft_065eaad2fc86cfac_logs`, `raft_065eaad2fc86cfac_meta`, `raft_065eaad2fc86cfac_state` and
-`raft_065eaad2fc86cfac_snapshots`, named by the stored-shape marker `065eaad2fc86cfac` ([Keyspace
+`INPUTS` bindings that read a state field, and a call of `SUM`, `AVG`, `sum` or `mean` and a
+`JSON_VALUE` or `TRY_JSON_VALUE` read the result type it wrote, if any. The dedicated database
+owns exactly four current keyspaces: `raft_8ab8261d7a589a0f_logs`,
+`raft_8ab8261d7a589a0f_meta`, `raft_8ab8261d7a589a0f_state` and
+`raft_8ab8261d7a589a0f_snapshots`, named by the stored-shape marker `8ab8261d7a589a0f` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -1238,10 +1257,9 @@ creation policy and every recovered user before publishing the state. Snapshot m
 user records preserve the complete values. The namespace and state-encoding checks above fence
 this shape before rkyv reads any user record or log entry.
 
-Domain Model archives use a current fixed header followed by the four committed label acceptance
-limits as `u64` words and the Model archive. Readers validate the complete decoded map against
-those recorded limits; a permissive node-local default cannot reinterpret the stored policy.
-The consensus state and a backup domain cut carry their own committed policy publication, so
+Recovery checks every recovered label map against the committed label acceptance limits
+recovered with it; a permissive node-local default cannot reinterpret the stored policy. The
+consensus state and a backup domain cut carry their own committed policy publication, so
 snapshot/replay and restore validate metadata under the policy captured with that configuration.
 
 ## Declared Engine And Database Capacities

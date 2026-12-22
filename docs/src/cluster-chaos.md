@@ -1813,13 +1813,16 @@ just chaos run former-owner-restart --image nervix:al2023 --isolation-seconds 90
 
 The run proceeds in order:
 
-1. It relocates the ingestor, relay and emitter onto the observed follower. That node must hold the
-   input partition, which the consumer group shows by its fixed address, and must emit output.
+1. It creates a second domain, `chaos_registry`, with one relay, and labels that relay and the
+   fixture's `chaos_records` with `registry_cut = 'before'`. It relocates the ingestor, relay and
+   emitter onto the observed follower. That node must hold the input partition, which the consumer
+   group shows by its fixed address, and must emit output.
 2. After a settled read confirms the leader and all three owners, the run kills that former owner.
 3. While the former owner is down, the survivors must take its work over. An acknowledged
-   `RELOCATE` then moves each unit to the survivor that failover did not choose. The consumer group
-   must run only on the new scheduled ingestor owner, while the former owner's stored schedule still
-   names it the owner of everything.
+   `RELOCATE` then moves each unit to the survivor that failover did not choose, and acknowledged
+   label edits advance both domains to `registry_cut = 'after'`. The consumer group must run only on
+   the new scheduled ingestor owner, while the former owner's stored schedule still names it the
+   owner of everything.
 4. Peer-side rules on both survivors drop the former owner's address in each direction. They are
    verified before the run starts the stopped container again from its image and volume, at the same
    address. The rules and the ICMP matrix then prove that the former owner reaches neither peer,
@@ -1834,21 +1837,29 @@ The run proceeds in order:
    - no `runtime execution admitted after linearizable consensus catch-up` line in its log
 
    Its readiness and the schedule its own status reports are recorded. The survivors must keep
-   delivering throughout the window.
+   delivering throughout the window. When the window opens, one `SHOW CREATE RELAY` of each domain
+   goes to the former owner in the background. Neither may answer a graph definition before the
+   node's admission: each is refused with the wait the node is in, such as `the node is waiting for
+   a live cluster parameter publication`, or answers after the admission.
 6. Healing must restore default rules and an open matrix. Within 90 seconds, the former owner must
    log runtime admission with its committed index, no earlier than the start of healing. The
    passing samples from step 5 show that the former owner waited for linearizable consensus
    catch-up through the isolation. Its first catch-up read can stay pending until the links
    reopen. The node logs a waiting warning when a read fails, and any warning must precede
    admission. `admission.json` records the evidence. [Recovered Ownership Is
-   Fenced](./shutdown.md#recovered-ownership-is-fenced)
+   Fenced](./shutdown.md#recovered-ownership-is-fenced) Once admitted, the former owner must
+   answer a second `SHOW CREATE RELAY` of each domain with `registry_cut = 'after'`, both from the
+   revision it caught up to. Its log must hold no load of locally stored Models, and the publication
+   of its registry view must follow its admission. `registry-reads.json` records the verdict. The
+   image of a revision whose registry loads the Models it stored before it stopped fails these
+   last two checks.
 7. Within 150 seconds, every node must agree on a caught-up leader with every peer connected, and
    the former owner must report the changed owners through `DESCRIBE` and its own schedule. The
    consumer group must run only on the scheduled ingestor owner, output must advance, and a canary
    through the former owner must be acknowledged. The node events must be exactly its kill, exit
    and start.
 
-`former-owner/` keeps the samples, admission timing, rules and matrices, and
+`former-owner/` keeps the samples, admission timing, the registry reads, rules and matrices, and
 `results/former-owner-restart-progress.json` summarizes them.
 
 ### Cluster Restart
@@ -2148,6 +2159,7 @@ observations.
 just chaos run stateful --image nervix:al2023
 just chaos run stateful --image nervix:al2023 --nodes 1
 just chaos run stateful --image nervix:al2023 --fault owner-crash
+just chaos run stateful --image nervix:al2023 --fault owner-restart-then-crash
 just chaos run stateful --image nervix:al2023 --state-partitions 4 --fault owner-crash
 just chaos run stateful --image nervix:al2023 --fault owner-pause
 just chaos run stateful --image nervix:al2023 --fault owner-partition
@@ -2158,6 +2170,16 @@ just chaos run stateful --image nervix:al2023 --nodes 1 --fault cluster-restart
 For an owner crash or partition, `--fault-node node-1`, `node-2` or `node-3` moves the
 stateful work to that node before the fault. Run all three choices to check recovery when
 each cluster node owns the affected work. The default still chooses a non-leader owner.
+
+On three nodes, `owner-restart-then-crash` checks the copies a replica keeps across two losses of
+the same owner. After two branches are saved, the run lengthens the owner's disk snapshot interval
+and sends two bursts so the replica can receive newer copies. The first kill ends with the same
+container returning before ownership moves. The returning owner takes new records and publishes
+their state. The second kill stays in effect while the replica takes over. The run compares the
+retained window rows in both branches with their contents before the second kill. It sends two
+repeated keys and two fresh keys through the promoted deduplicator. Its output must contain only
+the two fresh keys. The `stateful-3-owner-restart-then-crash` soak entry retains both fault records,
+placement observations, branch rows and the deduplicator output.
 
 **The graph.** `fixtures/stateful.plexus` runs in the baseline domain beside the baseline path, which
 keeps its own traffic and exact ledger. A separate kcat container produces records to
@@ -4611,7 +4633,7 @@ shards:
 | 14 | `lifetimes-3-owner-crash`, `lifetimes-3-owner-partition`, `lifetimes-3-cluster-restart` 25 each; `repartition-sequential-group-holder-crash` (`--partitioning inherited-group --growth sequential --fault holder-crash`) 23; `credential-renewal` 8 |
 | 15 | `stateful-partitions-3-owner-crash` 25; `inspection-partitions-3-owner-crash` 30; `alteration-handover` 12; `repartition-holder-crash` 20 |
 | 16 | `binding-endpoints-1` 10; `binding-endpoints-3-owner-stop`, `binding-endpoints-3-owner-crash`, `binding-endpoints-1-cluster-restart` 12 each; `key-failures` 10; `repartition-claimant-crash` 21; `repartition-sequential-leader-crash` (`--partitioning inherited --growth sequential --fault leader-crash`) 20 |
-| 17 | `ingestor-metrics-owner-crash`, `emitter-metrics-owner-crash` 10 each; `graceful-stop` 12; `correlator-comparison` 12; `alteration-handover-error-arm` (`--replaces error-arm`) 12; `inspection-3-owner-crash` 30; `repartition-sequential-holder-crash` (`--partitioning inherited --growth sequential --fault holder-crash`) 22 |
+| 17 | `ingestor-metrics-owner-crash`, `emitter-metrics-owner-crash` 10 each; `graceful-stop` 12; `correlator-comparison` 12; `alteration-handover-error-arm` (`--replaces error-arm`) 12; `inspection-3-owner-crash` 30; `repartition-sequential-holder-crash` (`--partitioning inherited --growth sequential --fault holder-crash`) 22; `stateful-3-owner-restart-then-crash` 12 |
 | 18 | `capability-roll` 10; `parameter-return` 9; `parameter-live` 7; `prerequisite-refusal` 10; `acknowledgements` 15; `inferencer-errors` 8; `repartition-holder-loss` (`--fault holder-crash --state-replicas 0`) 24 |
 
 A few soak entries need explanation:

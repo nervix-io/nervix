@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Sourced by run-baseline.sh after the external cluster and graph are ready. Moves the ingestor,
-# relay and emitter onto one follower, SIGKILLs it, changes its schedule through the packaged CLI
-# while it is down, and starts its original container behind peer-side isolation. Until the
-# isolation heals, the restarted former owner must answer on its public listeners, produce no graph
-# output and stay unadmitted; after it heals, its public answers and the traffic must follow the
-# current schedule.
+# relay and emitter onto one follower, SIGKILLs it, changes its schedule and the graph definitions
+# of two domains through the packaged CLI while it is down, and starts its original container
+# behind peer-side isolation. Until the isolation heals, the restarted former owner must answer on
+# its public listeners, produce no graph output, stay unadmitted and answer no read of a graph
+# definition; after it heals, its public answers, its reads of both domains and the traffic must
+# follow the current revision.
 
 # shellcheck source=recovery-scenario.sh
 source "${script_dir}/recovery-scenario.sh"
@@ -21,6 +22,11 @@ former_owner_admission_bound=90
 former_owner_convergence_bound=150
 former_owner_execution_bound=90
 former_owner_delivery_bound=90
+# How long a read of a graph definition sent to the isolated former owner may wait: through the
+# whole isolation and the heal, and then for the node to catch up and answer.
+former_owner_registry_read_bound=900
+# The second domain whose graph definitions the majority changes while the former owner is down.
+former_owner_registry_domain=chaos_registry
 
 former_owner_entity() {
     case "$1" in
@@ -134,6 +140,72 @@ sample_former_owner() {
         >>"${case_dir}/pre-admission.ndjson"
 }
 
+# Reads RELAY of DOMAIN through HOST in the background, as a read of PHASE: `isolated` while the
+# node is cut off, `admitted` after its runtime admission. Once the read ends, it records when it
+# started and ended, whether it answered, which `registry_cut` label its answer shows and, for a read
+# that did not answer, the refusal it got, as one JSON line in CASE_DIR/registry-reads.ndjson. The
+# background job is a child of the calling shell, so the caller can wait for it, and its process id
+# joins the caller's `registry_read_jobs`.
+start_registry_read() {
+    local case_dir="$1"
+    local host="$2"
+    local phase="$3"
+    local domain="$4"
+    local relay="$5"
+    local label="$6"
+    local read_dir="${case_dir}/registry-reads/${phase}-${label}"
+    mkdir -p "${read_dir}"
+    (
+        local started_ms ended_ms answered=false cut="" refusal=""
+        started_ms="$(epoch_ms)"
+        admin_cli_batch "${host}" "${domain}" "${read_dir}" "${former_owner_registry_read_bound}" \
+            read "SHOW CREATE RELAY ${relay};" || true
+        ended_ms="$(epoch_ms)"
+        if batch_read_succeeded "${read_dir}" read; then
+            answered=true
+            cut="$(sed -n "s/.*'registry_cut' = '\([a-z]*\)'.*/\1/p" "${read_dir}/read.txt" | head -n 1)"
+        elif [[ -e "${read_dir}/read.txt" ]]; then
+            refusal="$(grep -m 1 -E 'Error:|^error:' "${read_dir}/read.txt" || true)"
+        fi
+        jq -nc \
+            --arg label "${label}" \
+            --arg phase "${phase}" \
+            --arg domain "${domain}" \
+            --arg host "${host}" \
+            --argjson started_ms "${started_ms}" \
+            --argjson ended_ms "${ended_ms}" \
+            --argjson answered "${answered}" \
+            --arg cut "${cut}" \
+            --arg refusal "${refusal}" \
+            '{label: $label, phase: $phase, domain: $domain, host: $host, started_ms: $started_ms,
+              ended_ms: $ended_ms, answered: $answered,
+              cut: (if $cut == "" then null else $cut end),
+              refusal: (if $refusal == "" then null else $refusal end)}' \
+            >>"${case_dir}/registry-reads.ndjson"
+    ) >"${read_dir}/job.log" 2>&1 &
+    registry_read_jobs+=("$!")
+}
+
+# Labels the relay of the fixture domain and the relay of the second domain with the `registry_cut`
+# value CUT, through HOST, and fails the run unless both changes are acknowledged.
+label_registry_cut() {
+    local case_dir="$1"
+    local host="$2"
+    local cut="$3"
+    local outcome
+    outcome="$(configuration_change "${case_dir}" "chaos_registry_cut_${cut}_baseline" "${host}" chaos_baseline \
+        "SET LABELS ON RELAY chaos_records { 'registry_cut' = '${cut}' };" \
+        "updated labels on RELAY 'chaos_records'" model)"
+    [[ "${outcome}" == acknowledged ]] \
+        || recovery_fail product "labelling the fixture relay '${cut}' through ${host} was ${outcome}"
+    outcome="$(configuration_change "${case_dir}" "chaos_registry_cut_${cut}_second" "${host}" \
+        "${former_owner_registry_domain}" \
+        "SET LABELS ON RELAY registry_cut_events { 'registry_cut' = '${cut}' };" \
+        "updated labels on RELAY 'registry_cut_events'" model)"
+    [[ "${outcome}" == acknowledged ]] \
+        || recovery_fail product "labelling the second domain's relay '${cut}' through ${host} was ${outcome}"
+}
+
 run_former_owner_restart() {
     local case_dir="${artifact_dir}/former-owner"
     mkdir -p "${case_dir}"
@@ -157,6 +229,20 @@ run_former_owner_restart() {
         'CREATE RESOURCE chaos_owner_before;' "created resource 'chaos_owner_before'")"
     [[ "${outcome}" == acknowledged ]] \
         || recovery_fail product "the control canary before the fault was ${outcome}, not acknowledged"
+    # A second domain beside the fixture's, so the majority can advance two domains while the former
+    # owner is down, and a read of each shows which revision the node answers from.
+    cli_host="${leader_host}"
+    run_cli "" "CREATE UNPACED DOMAIN ${former_owner_registry_domain};" \
+        >"${case_dir}/registry-domain.txt" 2>&1 \
+        || recovery_fail product "creating domain ${former_owner_registry_domain} through ${leader_host} failed"
+    run_cli "${former_owner_registry_domain}" "CREATE SCHEMA registry_cut_event ( value U32 );" \
+        >"${case_dir}/registry-schema.txt" 2>&1 \
+        || recovery_fail product "creating the schema of ${former_owner_registry_domain} through ${leader_host} failed"
+    run_cli "${former_owner_registry_domain}" \
+        "CREATE RELAY registry_cut_events SCHEMA registry_cut_event UNPARAMETRIZED;" \
+        >"${case_dir}/registry-relay.txt" 2>&1 \
+        || recovery_fail product "creating the relay of ${former_owner_registry_domain} through ${leader_host} failed"
+    label_registry_cut "${case_dir}" "${leader_host}" before
 
     phase "former owner: moving the ingestor, relay and emitter onto ${owner_host}"
     local kind
@@ -280,6 +366,8 @@ run_former_owner_restart() {
             || recovery_fail product "changing the ${kind} schedule while ${owner_host} was down was ${outcome}"
         current_schedule["${kind}"]="${target}"
     done
+    # Both domains advance on the majority while the former owner is down.
+    label_registry_cut "${case_dir}" "${survivor_leader_host}" after
     local schedule_json
     schedule_json="$(jq -nc \
         --arg ingestor "${current_schedule[ingestor]}" \
@@ -342,6 +430,14 @@ run_former_owner_restart() {
 
     failure_category=product
     phase "former owner: ${owner_host} before startup admission"
+    # One read of each advanced domain goes to the isolated former owner now. It answers no graph
+    # definition before the node's admission: it is refused with the wait the node is in, or it
+    # answers after the admission from the current revision.
+    : >"${case_dir}/registry-reads.ndjson"
+    local registry_read_jobs=()
+    start_registry_read "${case_dir}" "${owner_host}" isolated chaos_baseline chaos_records baseline
+    start_registry_read "${case_dir}" "${owner_host}" isolated "${former_owner_registry_domain}" \
+        registry_cut_events second
     local output_isolated
     output_isolated="$(topic_end_offset chaos_output)"
     # Samples run until one starts after the declared window, so they cover all of it.
@@ -391,6 +487,25 @@ run_former_owner_restart() {
         --not-before-ns "${heal_started_ns}" --pre-admission "${case_dir}/pre-admission.json" \
         --output "${case_dir}/admission.json" \
         || recovery_finding "${case_dir}" "${owner_host} did not prove runtime admission after its isolation healed"
+    local job
+    for job in "${registry_read_jobs[@]}"; do
+        wait "${job}" || true
+    done
+    # Once admitted, the former owner answers a read of each domain from the revision it caught up to.
+    registry_read_jobs=()
+    start_registry_read "${case_dir}" "${owner_host}" admitted chaos_baseline chaos_records baseline
+    start_registry_read "${case_dir}" "${owner_host}" admitted "${former_owner_registry_domain}" \
+        registry_cut_events second
+    for job in "${registry_read_jobs[@]}"; do
+        wait "${job}" || true
+    done
+    run_bounded 20 docker logs --since "${restart_started_at}" "${container_id}" \
+        >"${case_dir}/node-since-restart.log" 2>&1
+    trim_file "${case_dir}/node-since-restart.log" 2097152
+    "${script_dir}/verify-recovery-evidence.sh" registry-reads --reads "${case_dir}/registry-reads.ndjson" \
+        --expected-reads 2 --expected-cut after \
+        --log "${case_dir}/node-since-restart.log" --output "${case_dir}/registry-reads.json" \
+        || recovery_finding "${case_dir}" "the former owner ${owner_host} used graph definitions it had not caught up to, or did not answer from the current revision once admitted"
     mkdir -p "${case_dir}/recovered"
     wait_for 'every node rejoined, caught up and connected' "${former_owner_convergence_bound}" \
         cluster_settled_and_connected "${case_dir}/recovered" \
@@ -461,6 +576,7 @@ run_former_owner_restart() {
         --argjson delivery_ms "${delivery_ms}" \
         --slurpfile pre_admission "${case_dir}/pre-admission.json" \
         --slurpfile admission "${case_dir}/admission.json" \
+        --slurpfile registry_reads "${case_dir}/registry-reads.json" \
         '{former_owner: $owner, address: $address, leader_before: $leader, survivor_leader: $survivor_leader,
           fault_since: $fault_since, changed_schedule: $schedule,
           schedule_reported_by_isolated_owner: $stale_schedule,
@@ -469,6 +585,7 @@ run_former_owner_restart() {
           heal_ms: $heal_ms, convergence_after_heal_ms: $convergence_ms,
           delivery_after_heal_ms: $delivery_ms,
           pre_admission: $pre_admission[0], admission: $admission[0],
+          registry_reads: $registry_reads[0],
           samples: "former-owner/pre-admission.ndjson",
           links: {isolated: "former-owner/links-isolated.json", healed: "former-owner/links-healed.json"},
           node_events: "former-owner/node-events.ndjson",
