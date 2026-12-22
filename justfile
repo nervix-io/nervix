@@ -6116,6 +6116,11 @@ test-chaos-credential-renewal:
 test-chaos-observed-handoff:
     exec bash scripts/chaos/tests/observed-handoff-self-test.sh
 
+# Run the moved-partition option checks, its record generator, how it reads a drain's answer and its
+# strict verdict without the other external harness checks.
+test-chaos-moved-partition:
+    exec bash scripts/chaos/tests/moved-partition-self-test.sh
+
 # Run the paused-endpoint option checks, its record generator, its client's posts mode and its verdict
 # without the other external harness checks.
 test-chaos-paused-endpoint:
