@@ -966,6 +966,16 @@ Unexpected owner loss is not a handoff. The failed tasks and their volatile buff
 immediately, attached work is negatively acknowledged, and the scheduler promotes a live replica or
 chooses a fresh owner without waiting for a gate.
 
+Every retained checkpoint keeps the committed owner history in which it was written, as well as its
+local revision. The history comes from the later of the unit's committed owner choice and the
+owner's committed node-run record. A write that changes only replicas keeps the same owner history. A
+restarted owner may publish revision 12 again after reopening an older
+save, while a replica still holds a different revision 12 from its previous run. The newer owner
+history wins even when its local number is equal or lower. Likewise, a former owner's high-numbered
+save cannot outrank a checkpoint from the owner that replaced it. The history orders recovery
+inputs; it does not give a returning node permission to run. That permission comes from the
+committed schedule and its admission checks.
+
 The scheduler acts on what application health and gossip report, so a forced recovery can also move
 work off a node that is still running. That node stops the moved runtime when it applies the
 published schedule. A batch a relay owner routed to it for a moved consumer, and that reaches its
@@ -998,6 +1008,12 @@ the coordinator does not publish the schedule, every replica keeps its checkpoin
 scheduling pass prepares the recovery again with a fresh budget. A replica that liveness ended, or
 that answers that it holds nothing, is skipped, and the other failed-preparation policies below
 apply.
+
+On the destination, recovery captures a live checkpoint before checking stored copies. It keeps
+the owner history of the route that published that checkpoint, even when the requested placement
+now has a newer history. This lets a replica promote state published since its last periodic disk
+snapshot without treating a returning former owner's state as new. A durable copy remains eligible
+when a restarted replica has published an empty lifecycle handle but has not loaded the copy yet.
 
 A forced recovery of a WASM processor starts a new guest-state generation for every branch in the
 same schedule publication, and activation publishes the staged checkpoints in that generation. The
@@ -1078,7 +1094,10 @@ Nervix retains OpenRaft's leader restoration on restart. Restoring the persisted
 itself establish quorum confirmation: runtime admission still requires the linearizable read to
 confirm its leadership. Under contention, a node can therefore report leadership while its
 execution revision and HTTP intake remain uninstalled until that confirmation succeeds. A final
-leader snapshot alone establishes neither election progress nor runtime readiness.
+leader snapshot alone establishes neither election progress nor runtime readiness. Until that
+confirmation, the restarted node holds no registry view either: it builds one from the admitted
+revision as its first installation, so no graph decision and no read of a graph definition uses
+what the node held before it stopped ([The Registry View](./control-plane.md#the-registry-view)).
 
 A follower requests the moves of its units, and then the release of the cordon those moves set,
 with the `stopping_node_drain` request over the
@@ -1472,7 +1491,7 @@ publication; the replica's assignment token still fences installation if ownersh
 
 Consensus stops Raft and then waits for its storage to reach an idle barrier, which proves every
 earlier durable write has returned and released the store, before its dedicated database handle is
-dropped. The registry and runtime database is released separately after the services that hold its
+dropped. The runtime database is released separately after the services that hold its
 handles. Terminal teardown does not finish until both database locks have been released, whatever
 asked the node to stop: a termination signal, the caller embedding it, a failed listener, a refused
 initialization, or the cluster refusing its join. A node whose start fails after it opened its
@@ -1870,9 +1889,19 @@ committed schedule of a running domain removes it. Until the node has applied a 
 an entity,
 it has no fingerprint for that entity's schema-bound state and does not place that state at all.
 
-Recovery also validates the current representation before decoding its counts. Registry Model
-frames and the dedicated consensus database identify their fixed-width 64-bit count shape;
-unrecognized stored state fails with an instruction to recreate it. Window checkpoints use the
+Within one placement, each checkpoint also records an owner history from the committed Raft log
+and a local revision within that history. The former changes when the owner changes, the unit is
+removed and recreated, or its owner starts a newly committed run. The latter may restart from a
+crash. Replication, acknowledgements, handoff and forced recovery compare the history first, then
+the local revision. Physical state keys remain the placement keys above, so older copies can be
+found and rejected without treating their local numbers as current.
+
+Recovery also validates the current representation before decoding its counts. The dedicated
+consensus database identifies its fixed-width 64-bit count shape; unrecognized stored state fails
+with an instruction to recreate it. The registry recovers nothing of its own: it holds no graph
+definition until the node has caught up with a majority, and then builds its whole view from the
+admitted revision, domains removed while the node was away included, so an interrupted catch-up
+leaves nothing for the next start to read. Window checkpoints use the
 current runtime-state kind and `NVXWIN64` frame signature. Native decoding of an archived count is
 checked and cannot truncate it to fit the target. Consensus recovery accepts only the records its
 state writer stores, each under its own canonical key and in a state its transitions reach, and

@@ -123,6 +123,7 @@ impl Fixture {
         let mut states = Vec::new();
         for index in 0..instances {
             let placement = RuntimeStatePlacement {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
                 domain: domain.clone(),
                 state: RuntimeState::KafkaOffset,
                 kind: ModelKind::Ingestor,

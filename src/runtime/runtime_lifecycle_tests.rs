@@ -589,6 +589,7 @@ impl PublishedWindow {
         )
         .expect("the runtime opens its state store");
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain("default"),
             state: RuntimeState::WindowProcessor {
                 schema: SchemaFingerprint::from_digest([8; 32]),
@@ -957,6 +958,7 @@ impl AppliedRelay {
         let runtime = Runtime::with_persistence(Some(database), Duration::from_secs(3_600))
             .expect("the runtime opens its state store");
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain("default"),
             state: RuntimeState::MaterializedRelay {
                 schema: SchemaFingerprint::from_digest([9; 32]),

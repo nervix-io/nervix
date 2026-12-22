@@ -16,6 +16,7 @@ This chapter owns that suite:
 - the deployment, what a run observes and how it reads Kafka
 - how each fault is injected and proven, every scenario and the verdicts it reaches
 - seeded experiments and their replay
+- how a task proves a correctness fix, and the harness its reproductions share
 - failure categories and exit statuses, budgets, artifacts, cleanup and signal handling
 - diagnostic images, the smoke and soak suites and their CI
 - the limits of every claim
@@ -469,7 +470,7 @@ take.
 | `--max-backlog N`, `--min-throughput-pct N` | `degraded-links` | 1 to 1,000, default 200; 1 to 100, default 50 |
 | `--max-recovery-backlog N`, `--max-memory-bytes N`, `--max-pending N` | `degraded-links`, `mixed-instability` | 0 to `--max-backlog`, default 20; at least 1 MiB, default 1 GiB; at least 1, default 128 |
 | `--seed N`, `--duration D`, `--policy POLICY`, `--coverage LIST`, `--plan FILE` | `mixed-instability` | See [Mixed Instability](#mixed-instability) |
-| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `stopped-intake`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `inferencer-errors`, `window-result`, `window-terminal`, `returning-branch`, `relocated-chain`, `observed-handoff` and `paused-endpoint` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
+| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `stopped-intake`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `inferencer-errors`, `window-result`, `window-terminal`, `returning-branch`, `relocated-chain`, `observed-handoff`, `paused-endpoint` and `stopped-requests` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
 
 The focused checks run parts of the runner on their own:
 
@@ -1819,13 +1820,16 @@ just chaos run former-owner-restart --image nervix:al2023 --isolation-seconds 90
 
 The run proceeds in order:
 
-1. It relocates the ingestor, relay and emitter onto the observed follower. That node must hold the
-   input partition, which the consumer group shows by its fixed address, and must emit output.
+1. It creates a second domain, `chaos_registry`, with one relay, and labels that relay and the
+   fixture's `chaos_records` with `registry_cut = 'before'`. It relocates the ingestor, relay and
+   emitter onto the observed follower. That node must hold the input partition, which the consumer
+   group shows by its fixed address, and must emit output.
 2. After a settled read confirms the leader and all three owners, the run kills that former owner.
 3. While the former owner is down, the survivors must take its work over. An acknowledged
-   `RELOCATE` then moves each unit to the survivor that failover did not choose. The consumer group
-   must run only on the new scheduled ingestor owner, while the former owner's stored schedule still
-   names it the owner of everything.
+   `RELOCATE` then moves each unit to the survivor that failover did not choose, and acknowledged
+   label edits advance both domains to `registry_cut = 'after'`. The consumer group must run only on
+   the new scheduled ingestor owner, while the former owner's stored schedule still names it the
+   owner of everything.
 4. Peer-side rules on both survivors drop the former owner's address in each direction. They are
    verified before the run starts the stopped container again from its image and volume, at the same
    address. The rules and the ICMP matrix then prove that the former owner reaches neither peer,
@@ -1840,21 +1844,29 @@ The run proceeds in order:
    - no `runtime execution admitted after linearizable consensus catch-up` line in its log
 
    Its readiness and the schedule its own status reports are recorded. The survivors must keep
-   delivering throughout the window.
+   delivering throughout the window. When the window opens, one `SHOW CREATE RELAY` of each domain
+   goes to the former owner in the background. Neither may answer a graph definition before the
+   node's admission: each is refused with the wait the node is in, such as `the node is waiting for
+   a live cluster parameter publication`, or answers after the admission.
 6. Healing must restore default rules and an open matrix. Within 90 seconds, the former owner must
    log runtime admission with its committed index, no earlier than the start of healing. The
    passing samples from step 5 show that the former owner waited for linearizable consensus
    catch-up through the isolation. Its first catch-up read can stay pending until the links
    reopen. The node logs a waiting warning when a read fails, and any warning must precede
    admission. `admission.json` records the evidence. [Recovered Ownership Is
-   Fenced](./shutdown.md#recovered-ownership-is-fenced)
+   Fenced](./shutdown.md#recovered-ownership-is-fenced) Once admitted, the former owner must
+   answer a second `SHOW CREATE RELAY` of each domain with `registry_cut = 'after'`, both from the
+   revision it caught up to. Its log must hold no load of locally stored Models, and the publication
+   of its registry view must follow its admission. `registry-reads.json` records the verdict. The
+   image of a revision whose registry loads the Models it stored before it stopped fails these
+   last two checks.
 7. Within 150 seconds, every node must agree on a caught-up leader with every peer connected, and
    the former owner must report the changed owners through `DESCRIBE` and its own schedule. The
    consumer group must run only on the scheduled ingestor owner, output must advance, and a canary
    through the former owner must be acknowledged. The node events must be exactly its kill, exit
    and start.
 
-`former-owner/` keeps the samples, admission timing, rules and matrices, and
+`former-owner/` keeps the samples, admission timing, the registry reads, rules and matrices, and
 `results/former-owner-restart-progress.json` summarizes them.
 
 ### Cluster Restart
@@ -2154,6 +2166,7 @@ observations.
 just chaos run stateful --image nervix:al2023
 just chaos run stateful --image nervix:al2023 --nodes 1
 just chaos run stateful --image nervix:al2023 --fault owner-crash
+just chaos run stateful --image nervix:al2023 --fault owner-restart-then-crash
 just chaos run stateful --image nervix:al2023 --state-partitions 4 --fault owner-crash
 just chaos run stateful --image nervix:al2023 --fault owner-pause
 just chaos run stateful --image nervix:al2023 --fault owner-partition
@@ -2164,6 +2177,16 @@ just chaos run stateful --image nervix:al2023 --nodes 1 --fault cluster-restart
 For an owner crash or partition, `--fault-node node-1`, `node-2` or `node-3` moves the
 stateful work to that node before the fault. Run all three choices to check recovery when
 each cluster node owns the affected work. The default still chooses a non-leader owner.
+
+On three nodes, `owner-restart-then-crash` checks the copies a replica keeps across two losses of
+the same owner. After two branches are saved, the run lengthens the owner's disk snapshot interval
+and sends two bursts so the replica can receive newer copies. The first kill ends with the same
+container returning before ownership moves. The returning owner takes new records and publishes
+their state. The second kill stays in effect while the replica takes over. The run compares the
+retained window rows in both branches with their contents before the second kill. It sends two
+repeated keys and two fresh keys through the promoted deduplicator. Its output must contain only
+the two fresh keys. The `stateful-3-owner-restart-then-crash` soak entry retains both fault records,
+placement observations, branch rows and the deduplicator output.
 
 **The graph.** `fixtures/stateful.plexus` runs in the baseline domain beside the baseline path, which
 keeps its own traffic and exact ledger. A separate kcat container produces records to
@@ -3742,15 +3765,113 @@ option checks, its fixture generator, its expected pairs and its verdict without
 
 ## Correctness Reproductions
 
-A correctness fix removes a way for Nervix to lose, repeat, reorder or change data it accepted. Its
-chaos reproduction fails on the image of the base revision with the defect's own symptom and passes
-on the image of the fix. The scenarios above cannot show such a defect on their own: their loads
-send one record per interval, so no buffer holds work when something is taken away; their fault
-ledgers accept identical replay duplicates, which is exactly what a record answered "not processed"
-and sent again looks like; and every source they judge is Kafka, which sends a dropped record again,
-so it never shows as missing. The pieces below give a reproduction what it needs instead. They
-belong to the one harness under `scripts/chaos`: the first reproduction to need a piece adds it,
-and every later one reuses and extends it. [Graceful Stop](#graceful-stop) is the first.
+A correctness fix removes a way for Nervix to lose, repeat, reorder or change data it accepted, or
+to tell a source something untrue about that data. [Correctness
+fixes](https://github.com/nervix-io/nervix/blob/main/AGENTS.md#correctness-fixes) in `AGENTS.md` is
+the rule for such a fix. Its chaos reproduction fails on the image of the base revision with the
+defect's own symptom and passes on the image of the fix. [Proving A Fix](#proving-a-fix) says how a
+task shows both.
+
+The other scenarios can pass although such a defect exists. A paced load leaves almost nothing
+waiting in a buffer when something is taken away, a fault ledger accepts identical replay
+duplicates, and a source that acknowledges sends a dropped record again. [Guarantees And
+Limits](#guarantees-and-limits) states each of these limits. The pieces below give a reproduction
+what it needs instead. They belong to the one harness under `scripts/chaos`: the first reproduction
+to need a piece adds it, every later one reuses and extends it, and none copies it into a harness of
+its own. [Graceful Stop](#graceful-stop) is the first.
+
+### Proving A Fix
+
+In the commands below, `SCENARIO` is the reproduction, and `TASK` is a prefix that keeps the images
+and runs of one task apart from those of another.
+
+**The scenario comes first.** Take the reproduction that already reaches the defect, or add one. Its
+verdict names the defect's own symptom, and nothing in the scenario may hide it. That takes a
+[burst](#burst-loads) where work has to be waiting, a [source without
+acknowledgements](#sources-without-acknowledgements) where a record could be dropped, and the
+[strict verdict](#the-strict-verdict) where nothing may arrive twice. Commit the scenario without
+any of the fix: an image built from that commit holds the product of the base revision.
+
+**Red.** Build that image and run the scenario on it, naming the symptoms the defect predicts:
+
+```bash
+just docker-build-al2023 23 nervix:TASK-base
+just chaos run SCENARIO --image nervix:TASK-base --run-id TASK-red \
+    --expect-failure SYMPTOM[,SYMPTOM...]
+```
+
+The defect's own symptom is what the defect does to the records of this load, named before the run.
+A stop that cuts buffered records, for example, shows `missing-records` at the source without
+acknowledgements and `duplicate-records` at the one that acknowledges. When a symptom does not
+appear in every run, expect only those that do, as [Paused Endpoint](#paused-endpoint) does; the
+verdict still names the others when they appear.
+
+The run is red evidence only when it exits 0 with the outcome `reproduced`. A run that passed, or
+that failed for another reason, shows nothing about the defect; see [Expected
+Failures](#expected-failures). The red image may also be the overlay that
+`just build-chaos-local-image` builds from the same commit, which compiles only a debug server and
+CLI. The red run is recorded on the task before the fix is written.
+
+**Green.** Build the release image and the diagnostic image of the fix. Run the same scenario
+without `--expect-failure`, five times in a row on the first and once on the second:
+
+```bash
+just docker-build-al2023 23 nervix:TASK-fix
+just docker-build-diagnostic deloxide-order 23 nervix:TASK-fix-diagnostic
+for run in 1 2 3 4 5; do
+    just chaos run SCENARIO --image nervix:TASK-fix --run-id "TASK-green-${run}" || break
+done
+just chaos run SCENARIO --image nervix:TASK-fix-diagnostic --run-id TASK-green-diagnostic
+```
+
+Images that CI built from the pull request serve as well. A run that does not pass ends the series,
+whatever its [category](#verdicts-findings-and-failure-categories). Its evidence is kept and its
+cause found, and a new series of five starts, under new run IDs because a run refuses one whose
+directory exists.
+
+**Unchanged.** Red and green judge the same scenario: its options, graph, load, expected results and
+verdict. When one of them changes after the red run, the red run is repeated with the changed
+scenario, and the green series starts over.
+
+**Recorded.** A run directory stays on the machine that ran it, so the task carries the proof in its
+ClickUp comments:
+
+| Recorded | Where a run keeps it |
+| --- | --- |
+| The base and the fixed revision | `image_revision` in `manifest.json`, which names the commit an image was built from. For the red image, also the base revision that commit builds on |
+| The image digests | `resolved_image_id` and `resolved_repo_digests` in `manifest.json` |
+| The commands | The `just chaos run` lines as they ran, with their options and run IDs |
+| The red result | `expected_failure` in `manifest.json`, and each symptom with its detail in `results/symptoms.json` |
+| The green results | `status`, `started_at` and `finished_at` in the `manifest.json` of every run, in the order they ran, and the verdicts in `results/`. The diagnostic run adds `results/diagnostic-evidence.json` |
+| The artifacts | An attached archive with each run's `manifest.json`, `phases.ndjson`, `results/`, `traffic/` and the scenario's own directory |
+
+**In a suite.** An entry in `suites.json` keeps the defect from returning unnoticed. The `chaos`
+label runs the `smoke` suite, and the `chaos-soak` label the `soak` suite. An entry names its shard,
+its budget and its run, and may carry a note:
+
+```json
+{"id": "graceful-stop", "shard": 17, "budget_minutes": 12,
+ "note": "the chaos reproduction of Graceful Lifecycle 01", "run": ["graceful-stop"]}
+```
+
+It joins the shard with the smallest execution budget, which `just chaos suite shards SUITE` prints.
+Its own budget follows [Budgets And Timing](#budgets-and-timing). Until the CI worker has measured
+the entry, that budget is an estimate, and the [catalog](#catalog) says what it rests on. An entry
+never carries an expected failure. `just test-chaos-suites` checks the definitions, and the
+catalog's tables change with them.
+
+A new scenario is registered with the runner first: its options, bounds and symptoms in
+`run-baseline.sh`, its usage and description in `chaos.sh`, and a self-test of its verdict that
+`tests/self-test.sh` runs and a `just test-chaos-*` recipe starts alone. This chapter gets its row
+in the [Scenario Catalog](#scenario-catalog), its recipe under [Commands](#commands) and its own
+section.
+
+**A change that is no fix.** A change that rewrites a path a reproduction covers runs that
+reproduction without `--expect-failure` on the image before the change and on the image after it,
+and both runs must pass.
+
+**No reproduction.** A defect that chaos cannot reproduce needs the exception `AGENTS.md` describes,
+approved on the task before the fix is accepted.
 
 ### Inferencer Input Failures
 
@@ -4660,7 +4781,7 @@ shards:
 | 14 | `lifetimes-3-owner-crash`, `lifetimes-3-owner-partition`, `lifetimes-3-cluster-restart` 25 each; `repartition-sequential-group-holder-crash` (`--partitioning inherited-group --growth sequential --fault holder-crash`) 23; `credential-renewal` 8 |
 | 15 | `stateful-partitions-3-owner-crash` 25; `inspection-partitions-3-owner-crash` 30; `alteration-handover` 12; `repartition-holder-crash` 20 |
 | 16 | `binding-endpoints-1` 10; `binding-endpoints-3-owner-stop`, `binding-endpoints-3-owner-crash`, `binding-endpoints-1-cluster-restart` 12 each; `key-failures` 10; `repartition-claimant-crash` 21; `repartition-sequential-leader-crash` (`--partitioning inherited --growth sequential --fault leader-crash`) 20 |
-| 17 | `ingestor-metrics-owner-crash`, `emitter-metrics-owner-crash` 10 each; `graceful-stop` 12; `correlator-comparison` 12; `alteration-handover-error-arm` (`--replaces error-arm`) 12; `inspection-3-owner-crash` 30; `repartition-sequential-holder-crash` (`--partitioning inherited --growth sequential --fault holder-crash`) 22 |
+| 17 | `ingestor-metrics-owner-crash`, `emitter-metrics-owner-crash` 10 each; `graceful-stop` 12; `correlator-comparison` 12; `alteration-handover-error-arm` (`--replaces error-arm`) 12; `inspection-3-owner-crash` 30; `repartition-sequential-holder-crash` (`--partitioning inherited --growth sequential --fault holder-crash`) 22; `stateful-3-owner-restart-then-crash` 12 |
 | 18 | `capability-roll` 10; `parameter-return` 9; `parameter-live` 7; `prerequisite-refusal` 10; `acknowledgements` 15; `inferencer-errors` 8; `repartition-holder-loss` (`--fault holder-crash --state-replicas 0`) 24; `stopped-requests-1` 12 |
 
 A few soak entries need explanation:
@@ -4686,7 +4807,8 @@ A few soak entries need explanation:
   of the lightest, with 10 and 12 minutes. On a developer worker, runs against an image with the
   defect took under three minutes each without the verifier self-check, which a suite runs once for
   every entry. About twenty seconds of that is the route's own computing, which a CI worker does
-  more slowly, so the budgets hold a worker several times slower.
+  more slowly, so the budgets hold a worker several times slower. The first runs on the CI worker
+  against the image of the fix measure them again.
 - **`correlator-comparison`.** The chaos reproduction of [Error Handling
   06](https://app.clickup.com/t/86bd54e26), so a correlator that loses its waiting records or
   refuses its pairs cannot return unnoticed. It joins shard 17 with 12 minutes. On a developer
@@ -5036,6 +5158,21 @@ Its limits:
   of several hosts or zones.
 - **Timing.** Fault timing comes from real scheduling, not from a model, so a passing run proves the
   timings it met, not every timing. A replay reproduces the plan and inputs, not the schedule.
+- **Paced loads.** A paced load sends one record per interval, by default 250 ms to 2 s apart
+  depending on the load, and a run whose records come closer together than a quarter of the interval
+  fails as a controller failure; see [Load Pacing](#load-pacing). The graphs these loads feed flush
+  every record at once, so almost nothing waits in a buffer when a fault takes something away, and a
+  passing run establishes little about buffered work. A [burst load](#burst-loads) puts work there.
+- **Replay duplicates.** The ledger of a fault scenario accepts identical replay duplicates and only
+  counts them; see [Traffic And Ledgers](#traffic-and-ledgers). A record that was delivered but
+  answered "not processed" is sent again and looks exactly like one, so a passing run does not
+  establish that Nervix confirmed what it delivered. The [strict verdict](#the-strict-verdict)
+  accepts none.
+- **Sources that send again.** Every paced load reaches Nervix through a Kafka ingestor in
+  `MODE ACK`, and the HTTP client of [Endpoints](#endpoints) attempts a record again until it is
+  answered 200. A record that Nervix drops without confirming it is therefore sent again and
+  arrives, and the loss never shows as a missing record. A [source without
+  acknowledgements](#sources-without-acknowledgements) shows it.
 - **Network faults.** Partitions and link degradations touch only node-to-node links. The broker,
   the CLI path and the tools keep their routes, and the single Kafka broker is never crashed, paused
   or partitioned. [Backup Faults](#backup-faults) adds two rules off those links: an
