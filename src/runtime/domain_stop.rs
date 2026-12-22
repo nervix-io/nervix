@@ -447,7 +447,7 @@ impl Runtime {
     pub(in crate::runtime) fn domain_route_stop(&self, domain: &DomainName) -> RouteStop {
         match self.stop_teardown(domain) {
             Some(teardown) if teardown.enforced => RouteStop::Now,
-            Some(_) | None => RouteStop::Finish,
+            Some(_) | None => RouteStop::FinishWithDomain,
         }
     }
 

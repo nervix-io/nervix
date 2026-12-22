@@ -27,6 +27,7 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use futures_util::FutureExt as _;
 use nervix_connector::{
     IngestMetadataRow, IngestorConnector, IngestorHost, IngestorResult, NoIngestHeaders,
     NoIngestMetadata,
@@ -465,11 +466,12 @@ fn shuttle_a_pause_decides_on_what_a_composed_unit_of_an_acknowledging_entity_re
 ///
 /// A rebind that keeps the unit running refuses none of its commits, so no record is rejected, which
 /// would have the transport deliver it again, each is delivered exactly once, and the domain ends
-/// with the position after the last one. A refused commit ends the execution where the host reports
-/// it, because Shuttle does not model the runtime's event channel.
+/// with the position after the last one. The host reports a refused commit as an error of the node
+/// and goes on, so the check also asks that the node reported none.
 fn rebinds_meet_a_composed_unit_that_keeps_its_positions_in_its_domain() {
     shuttle::future::block_on(async move {
         let mut node = ComposingNode::resolving().await;
+        let mut errors = node.runtime.events().subscribe();
         let offsets = node.offsets();
         let originator = offsets
             .bind(LOCAL_NODE, "node-2")
@@ -536,6 +538,11 @@ fn rebinds_meet_a_composed_unit_that_keeps_its_positions_in_its_domain() {
         assert_eq!(observations.acknowledged, [[1], [2]]);
         assert!(observations.rejected.is_empty());
         assert_eq!(offsets.recorded(), Some(3));
+        drop(observations);
+        assert!(
+            errors.recv().now_or_never().is_none(),
+            "a rebind that keeps the unit refuses none of its commits"
+        );
     });
 }
 

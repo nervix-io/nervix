@@ -42,35 +42,61 @@ const BRANCH_HANDOFF_CAPACITY: usize = 1;
 /// ends it at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) enum RouteStop {
-    /// The route takes its remaining input, waits for every branch's dispatch in hand and every
-    /// one queued behind it, then writes its final branch snapshot and removes its branches.
+    /// A change of a running domain ends the route. It takes its remaining input, waits for every
+    /// branch's dispatch in hand and every one queued behind it, then writes its final branch
+    /// snapshot and removes its branches. It asks the owner of a branch's partition for as long as
+    /// that owner can still answer.
     Finish,
+    /// The route ends because its domain leaves this node. It finishes as [`Self::Finish`] says,
+    /// but asks a partition's owner once at most, and not at all when the domain's plan has already
+    /// left the node: the owner can run the domain's next plan by now, or be stopping itself.
+    FinishWithDomain,
     /// An enforced operation ends the route at once: the delivery of every branch ends, every
     /// batch the route still holds or has not taken yet is refused with a reason, and the route
     /// still writes its final branch snapshot and removes its branches.
     Now,
 }
 
+/// What a task of a parametrized route was told about the route's end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RouteEnding {
+    /// Nobody stops the route.
+    Running,
+    /// The operation that stops the route has begun, and what feeds the route ends first. The route
+    /// still takes what it is handed.
+    Announced(RouteStop),
+    /// The route ends now, as the stop asks.
+    Ending(RouteStop),
+}
+
+impl RouteEnding {
+    /// How the route ends, once the operation that stops it has begun.
+    fn stop(self) -> Option<RouteStop> {
+        match self {
+            Self::Running => None,
+            Self::Announced(stop) | Self::Ending(stop) => Some(stop),
+        }
+    }
+
+    /// Announces `stop` to a task of the route, unless the task is already ending.
+    fn announce(ending: &watch::Sender<Self>, stop: RouteStop) {
+        ending.send_if_modified(|ending| match ending {
+            Self::Running | Self::Announced(_) => {
+                *ending = Self::Announced(stop);
+                true
+            }
+            Self::Ending(_) => false,
+        });
+    }
+}
+
 /// Why an enforced stop refuses a batch its parametrized route held or had not taken yet.
 pub(super) const ENFORCED_ROUTE_STOP: &str =
     "an enforced stop ended the parametrized route before it delivered this batch";
 
-async fn wait_for_enforced_route_stop(
-    receiver: &mut Option<&mut watch::Receiver<Option<RouteStop>>>,
-) {
-    let Some(receiver) = receiver.as_deref_mut() else {
-        std::future::pending::<()>().await;
-        return;
-    };
-    loop {
-        if *receiver.borrow_and_update() == Some(RouteStop::Now) {
-            return;
-        }
-        if receiver.changed().await.is_err() {
-            std::future::pending::<()>().await;
-        }
-    }
-}
+/// Why a route that is ending refuses a batch whose branch this node's table does not name.
+pub(super) const UNNAMED_BRANCH_AT_ROUTE_STOP: &str =
+    "the parametrized route stopped before it knew the branch of this batch";
 
 async fn wait_for_entrypoint_branch_table_change(receiver: &mut Option<watch::Receiver<u64>>) {
     match receiver {
@@ -220,15 +246,15 @@ pub(super) struct BranchExecutionRuntime {
     pub(super) sender: mpsc::Sender<BranchHandOver>,
     pub(super) checkpoints:
         mpsc::Sender<oneshot::Sender<OwnershipHandoffResult<PersistedRuntimeStateEntry>>>,
-    /// How the branch lifecycle task is asked to end; `None` while it runs.
-    stop: watch::Sender<Option<RouteStop>>,
+    /// What the branch lifecycle task was told about its end.
+    ending: watch::Sender<RouteEnding>,
     pub(super) task: nervix_primitives::sync::blocking::Mutex<Option<JoinHandle<()>>>,
 }
 
 pub(super) struct IngestorRouteRuntime {
     pub(super) sender: mpsc::Sender<EntrypointInput>,
-    /// How the route task is asked to end; `None` while it runs.
-    stop: watch::Sender<Option<RouteStop>>,
+    /// What the route task was told about its end.
+    ending: watch::Sender<RouteEnding>,
     pub(super) task: nervix_primitives::sync::blocking::Mutex<Option<JoinHandle<()>>>,
     pub(super) branch_runtime: Arc<BranchExecutionRuntime>,
 }
@@ -273,7 +299,8 @@ pub(super) struct BranchExecutionDispatchContext<'a> {
     pub(super) ingestor: &'a IngestorName,
     pub(super) template: &'a BranchTemplate,
     pub(super) domain_clock: &'a DomainClock,
-    pub(super) enforced_stop: Option<&'a watch::Receiver<Option<RouteStop>>>,
+    /// What the branch lifecycle task was told about its end.
+    pub(super) ending: &'a watch::Receiver<RouteEnding>,
 }
 
 struct BranchDispatchCompletion {
@@ -1283,6 +1310,9 @@ impl BranchRuntime {
 }
 
 mod entrypoint;
+mod owner_question;
+use entrypoint::{refuse_batch_for_stop, refuse_unnamed_batch};
+use owner_question::{OwnerQuestion, ReportedActivity, RouteBranch};
 
 impl BranchExecutionRuntime {
     /// Ends every branch whose partition's owner no longer holds it in the lifetime this entry
@@ -1349,67 +1379,32 @@ impl BranchExecutionRuntime {
                      branch owner"
         )
     )]
-    async fn place_dispatch_branch(
-        runtime_handle: &Runtime,
-        domain: &DomainName,
-        ingestor: &IngestorName,
+    async fn dispatch_branch(
+        context: BranchExecutionDispatchContext<'_>,
         parametrizer: &ParametrizerName,
-        branch_key: &BranchKey,
+        key: &BranchKey,
         accepted_at: Timestamp,
-        enforced_stop: Option<&watch::Receiver<Option<RouteStop>>>,
-    ) -> Option<u64> {
+    ) -> RouteBranch {
+        if let Ok(Some(incarnation)) =
+            context
+                .runtime_handle
+                .entrypoint_branch_incarnation(context.domain, parametrizer, key)
+        {
+            return RouteBranch::Held(incarnation);
+        }
         // A schedule can replace the owner after the route accepted this batch but before its
         // branch lane dispatches it. Ask the current owner to place the key.
-        let request = runtime_handle.next_branch_place_request();
-        let mut stop_rx = enforced_stop.cloned();
-        let mut stop_ref = stop_rx.as_mut();
-        loop {
-            let result = nervix_primitives::select! {
-                result = runtime_handle.place_entrypoint_branch(
-                    domain, parametrizer, branch_key, accepted_at, request,
-                ) => Some(result),
-                () = wait_for_enforced_route_stop(&mut stop_ref) => None,
-            };
-            match result {
-                Some(Ok(incarnation))
-                    if !stop_ref
-                        .as_deref()
-                        .is_some_and(|rx| *rx.borrow() == Some(RouteStop::Now)) =>
-                {
-                    return Some(incarnation);
-                }
-                Some(Err(error)) => {
-                    runtime_handle.events().report_error(format!(
-                        "branch place for '{}' in domain '{}' will retry: {error:#}",
-                        ingestor.as_str(),
-                        domain.as_str(),
-                    ));
-                    nervix_primitives::select! {
-                        () = nervix_primitives::declare_timer!(
-                            retry,
-                            "Retry placing a branch after an owner or transport failure",
-                            setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(
-                                runtime_handle.branch_follow_retry_interval()
-                            )
-                        ) => {},
-                        () = wait_for_enforced_route_stop(&mut stop_ref) => {},
-                    }
-                }
-                Some(Ok(_)) | None => {
-                    if let Err(error) = runtime_handle
-                        .withdraw_entrypoint_branch(domain, parametrizer, branch_key, request)
-                        .await
-                    {
-                        runtime_handle.events().report_error(format!(
-                            "branch place withdrawal for '{}' in domain '{}' failed: {error:#}",
-                            ingestor.as_str(),
-                            domain.as_str(),
-                        ));
-                    }
-                    return None;
-                }
-            }
+        OwnerQuestion {
+            runtime_handle: context.runtime_handle,
+            domain: context.domain,
+            ingestor: context.ingestor,
+            parametrizer,
+            key,
+            accepted_at,
+            ending: context.ending,
         }
+        .place()
+        .await
     }
 
     #[cfg_attr(
@@ -1434,7 +1429,7 @@ impl BranchExecutionRuntime {
             ingestor,
             template,
             domain_clock,
-            enforced_stop,
+            ending: _,
         } = context;
         if inputs.is_empty() {
             return;
@@ -1467,37 +1462,21 @@ impl BranchExecutionRuntime {
             let key = message.batch.key.clone();
             let owned_incarnation = match (template.parametrizer.as_ref(), key.as_ref()) {
                 (Some(parametrizer), Some(branch_key)) => {
-                    match runtime_handle.entrypoint_branch_incarnation(
-                        domain,
-                        parametrizer,
-                        branch_key,
-                    ) {
-                        Ok(Some(incarnation)) => Some(incarnation),
-                        Ok(None) | Err(_) => {
-                            let Some(incarnation) = Self::place_dispatch_branch(
-                                runtime_handle,
-                                domain,
-                                ingestor,
-                                parametrizer,
-                                branch_key,
-                                accepted_at,
-                                enforced_stop,
-                            )
-                            .await
-                            else {
-                                for ack in &message.batch.acks {
-                                    ack.no_ack(ENFORCED_ROUTE_STOP);
-                                }
-                                lanes.release(message.admission);
-                                for pending in inputs {
-                                    for ack in &pending.batch.acks {
-                                        ack.no_ack(ENFORCED_ROUTE_STOP);
-                                    }
-                                    lanes.release(pending.admission);
-                                }
-                                return;
-                            };
-                            Some(incarnation)
+                    match Self::dispatch_branch(context, parametrizer, branch_key, accepted_at)
+                        .await
+                    {
+                        RouteBranch::Held(incarnation) => Some(incarnation),
+                        RouteBranch::Unnamed(error) => {
+                            refuse_unnamed_batch(domain, ingestor, &message.batch, &error);
+                            lanes.release(message.admission);
+                            continue;
+                        }
+                        RouteBranch::Enforced => {
+                            for refused in std::iter::once(message).chain(inputs) {
+                                refuse_batch_for_stop(&refused.batch);
+                                lanes.release(refused.admission);
+                            }
+                            return;
                         }
                     }
                 }
@@ -1662,51 +1641,40 @@ impl BranchExecutionRuntime {
         next_deadline: &mut Option<Timestamp>,
         completion: BranchDispatchCompletion,
     ) {
-        let BranchExecutionDispatchContext {
-            runtime_handle,
-            domain,
-            ingestor,
-            template,
-            domain_clock,
-            enforced_stop,
-        } = context;
         let key = completion.key.clone();
         let admission = completion.admission;
         Self::handle_dispatch_completion(
-            runtime_handle,
-            domain,
-            ingestor,
-            template,
+            context.runtime_handle,
+            context.domain,
+            context.ingestor,
+            context.template,
             next_deadline,
             completion,
         );
         lanes.release(admission);
         let was_active = lanes.active.remove(&key);
         debug_assert!(was_active, "completed branch dispatch must own its lane");
-        let Some(next) = lanes.take_next(&key) else {
-            // Nothing waits for the branch any more: the removal its delivery held back ends it
-            // now.
-            if let Some(parametrizer) = template.parametrizer.as_ref()
-                && Self::absent_from_owner(runtime_handle, domain, parametrizer, instances, &key)
-            {
-                Self::end_branch(instances, &key).await;
+        // A batch that is refused, or whose branch cannot start, never takes the lane, so no
+        // completion follows it. The batch queued behind it then takes its turn at once.
+        while let Some(next) = lanes.take_next(&key) {
+            nervix_primitives::task::consume_budget().await;
+            Self::enqueue_prepared_inputs(context, instances, vec![next], lanes).await;
+            if lanes.active.contains(&key) {
+                return;
             }
-            return;
-        };
-        Self::enqueue_prepared_inputs(
-            BranchExecutionDispatchContext {
-                runtime_handle,
-                domain,
-                ingestor,
-                template,
-                domain_clock,
-                enforced_stop,
-            },
-            instances,
-            vec![next],
-            lanes,
-        )
-        .await;
+        }
+        // Nothing waits for the branch any more: the removal its delivery held back ends it now.
+        if let Some(parametrizer) = context.template.parametrizer.as_ref()
+            && Self::absent_from_owner(
+                context.runtime_handle,
+                context.domain,
+                parametrizer,
+                instances,
+                &key,
+            )
+        {
+            Self::end_branch(instances, &key).await;
+        }
     }
 
     /// Ends the route as `stop` asks, with no limit of its own. Either way the route stops taking
@@ -1726,7 +1694,7 @@ impl BranchExecutionRuntime {
     ) {
         input.close();
         match stop {
-            RouteStop::Finish => {
+            RouteStop::Finish | RouteStop::FinishWithDomain => {
                 while let Some(message) = input.recv().await {
                     nervix_primitives::task::consume_budget().await;
                     let admitted = lanes.admit(message);
@@ -1818,16 +1786,9 @@ impl BranchExecutionRuntime {
         instances: &mut EntrypointBranches,
         inputs: Vec<EntrypointInput>,
     ) -> Option<Timestamp> {
-        let BranchExecutionDispatchContext {
-            runtime_handle,
-            domain,
-            ingestor,
-            template,
-            domain_clock,
-            enforced_stop,
-        } = context;
         let mut lanes = BranchDispatchLanes::new(
-            runtime_handle
+            context
+                .runtime_handle
                 .executor()
                 .held_memory()
                 .line(nervix_models::HeldMemoryHolder::WaitingForRoom),
@@ -1836,32 +1797,12 @@ impl BranchExecutionRuntime {
             .into_iter()
             .map(|batch| lanes.admit(BranchHandOver::counted_apart(batch)))
             .collect();
-        Self::enqueue_prepared_inputs(
-            BranchExecutionDispatchContext {
-                runtime_handle,
-                domain,
-                ingestor,
-                template,
-                domain_clock,
-                enforced_stop,
-            },
-            instances,
-            admitted,
-            &mut lanes,
-        )
-        .await;
+        Self::enqueue_prepared_inputs(context, instances, admitted, &mut lanes).await;
         let mut next_deadline = None;
         while let Some(completion) = lanes.pending.next().await {
             nervix_primitives::task::consume_budget().await;
             Self::finish_dispatch(
-                BranchExecutionDispatchContext {
-                    runtime_handle,
-                    domain,
-                    ingestor,
-                    template,
-                    domain_clock,
-                    enforced_stop,
-                },
+                context,
                 instances,
                 &mut lanes,
                 &mut next_deadline,
@@ -1927,13 +1868,13 @@ impl BranchExecutionRuntime {
         // input from ingestor/re-ingestor
         let (sender, mut input) = mpsc::channel(BRANCH_HANDOFF_CAPACITY);
         let (checkpoints, mut checkpoint_requests) = mpsc::channel(BRANCH_HANDOFF_CAPACITY);
-        let (stop, mut stop_rx) = watch::channel(None);
+        let (ending, mut ending_rx) = watch::channel(RouteEnding::Running);
         let runtime = Arc::new(Self {
             domain: domain.clone(),
             ingestor: ingestor.clone(),
             sender,
             checkpoints,
-            stop,
+            ending,
             task: nervix_primitives::sync::blocking::Mutex::new(None),
         });
         if template.parametrizer.is_none() {
@@ -1949,7 +1890,7 @@ impl BranchExecutionRuntime {
             )
         )]
         let task = nervix_primitives::task::spawn(async move {
-            let stop_observer = stop_rx.clone();
+            let ending_observer = ending_rx.clone();
             let domain_clock = match nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "this task or branch transition attaches its retained domain clock before \
@@ -2190,7 +2131,7 @@ impl BranchExecutionRuntime {
                                 ingestor: &ingestor,
                                 template: &template,
                                 domain_clock: &domain_clock,
-                                enforced_stop: Some(&stop_observer),
+                                ending: &ending_observer,
                             },
                             &mut instances,
                             &mut lanes,
@@ -2210,7 +2151,7 @@ impl BranchExecutionRuntime {
                                         ingestor: &ingestor,
                                         template: &template,
                                         domain_clock: &domain_clock,
-                                        enforced_stop: Some(&stop_observer),
+                                        ending: &ending_observer,
                                     },
                                     &mut instances,
                                     &mut lanes,
@@ -2229,7 +2170,7 @@ impl BranchExecutionRuntime {
                                 ingestor: &ingestor,
                                 template: &template,
                                 domain_clock: &domain_clock,
-                                enforced_stop: Some(&stop_observer),
+                                ending: &ending_observer,
                             },
                             &mut instances,
                             vec![admitted],
@@ -2237,14 +2178,14 @@ impl BranchExecutionRuntime {
                         )
                         .await;
                     }
-                    changed = stop_rx.changed() => {
+                    changed = ending_rx.changed() => {
                         let stop = match changed {
                             // The runtime that owned this route is gone without asking for an
                             // ending, so the route finishes what it holds.
                             Err(_) => RouteStop::Finish,
-                            Ok(()) => match *stop_rx.borrow_and_update() {
-                                Some(stop) => stop,
-                                None => continue,
+                            Ok(()) => match *ending_rx.borrow_and_update() {
+                                RouteEnding::Ending(stop) => stop,
+                                RouteEnding::Running | RouteEnding::Announced(_) => continue,
                             },
                         };
                         Self::end_route(
@@ -2254,7 +2195,7 @@ impl BranchExecutionRuntime {
                                 ingestor: &ingestor,
                                 template: &template,
                                 domain_clock: &domain_clock,
-                                enforced_stop: Some(&stop_observer),
+                                ending: &ending_observer,
                             },
                             stop,
                             &mut input,
@@ -2370,9 +2311,15 @@ impl BranchExecutionRuntime {
         self.sender.clone()
     }
 
+    /// Tells the branch lifecycle task that it will be asked to end as `stop` says. Until then it
+    /// takes what the route hands it.
+    pub(super) fn begin_stop(&self, stop: RouteStop) {
+        RouteEnding::announce(&self.ending, stop);
+    }
+
     /// Asks the branch lifecycle task to end as `stop` says, without waiting for it.
     pub(super) fn request_stop(&self, stop: RouteStop) {
-        self.stop.send_replace(Some(stop));
+        self.ending.send_replace(RouteEnding::Ending(stop));
     }
 
     /// Stops the branch lifecycle task as `stop` asks and waits until it has ended, with no limit

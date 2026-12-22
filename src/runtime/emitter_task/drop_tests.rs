@@ -706,8 +706,8 @@ mod shuttle_checks {
     /// record once, the emitter answers its share of each once and as done, and no program is left
     /// waiting for a permit.
     ///
-    /// Shuttle models no broadcast channel, which a node reports its events on, and a client that
-    /// cannot open is such an event. A client emitter opens without a network.
+    /// A client emitter opens without a network, so no client that cannot open takes part in the
+    /// race.
     #[test]
     fn shuttle_a_drop_racing_a_batch_the_emitter_prepares_accounts_for_each_record_once() {
         // The task's fair `select!` polling requests modeled random data, which a depth-first
