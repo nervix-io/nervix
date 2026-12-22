@@ -6100,6 +6100,11 @@ test-chaos-window-terminal:
 test-chaos-returning-branch:
     exec bash scripts/chaos/tests/returning-branch-self-test.sh
 
+# Run the surviving-copy option checks, its record generator, its evidence predicates and its strict
+# verdict without the other external harness checks.
+test-chaos-surviving-copy:
+    exec bash scripts/chaos/tests/surviving-copy-self-test.sh
+
 # Run the relocated-chain option checks, its burst generator, its expected results, the readings it
 # names as lost and its strict verdict without the other external harness checks.
 test-chaos-relocated-chain:

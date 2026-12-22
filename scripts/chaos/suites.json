@@ -827,6 +827,13 @@
           "run": ["returning-branch", "--nodes", "3"]
         },
         {
+          "id": "surviving-copy",
+          "shard": 1,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of Sync 01",
+          "run": ["surviving-copy", "--nodes", "3"]
+        },
+        {
           "id": "repartition-holder-loss",
           "shard": 18,
           "budget_minutes": 24,
