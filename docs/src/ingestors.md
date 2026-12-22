@@ -3907,6 +3907,11 @@ identifies the missing handle or names the invalid attribute. If the read gather
 it hands them to the host before reporting the error on the next read. The invalid message
 becomes visible again when its visibility timeout expires.
 
+A receive whose connection breaks, or that Nervix gives up on after the client's `timeout_ms`, can
+still be waiting at SQS. The service may answer it with the next message, which then reaches nobody
+and stays hidden until the queue's visibility timeout ends. The ingestor receives that message
+afterwards, so after such a failure a message can arrive late by up to the visibility timeout.
+
 Suspension stops polling. Messages wait in the queue only for its configured retention period, and
 the ingestor resumes by polling past anything the service expired. A poll still waiting when the
 ingestor quiesces or stops is never abandoned, because the service hides the message it answers
