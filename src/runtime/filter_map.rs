@@ -533,7 +533,9 @@ pub(super) fn settle_filter_map_plan(
                 RelayMessage {
                     key: keys[input_row].clone(),
                     record,
-                    acks: acks.take_row(input_row).verified(SELECTED_ROW_IS_IN_ITS_BATCH),
+                    acks: acks
+                        .take_row(input_row)
+                        .verified(SELECTED_ROW_IS_IN_ITS_BATCH),
                 },
                 program.structured_side_error(now, reason, side_error.span, operation),
                 partial_output.and_then(Result::ok),
@@ -558,7 +560,9 @@ pub(super) fn settle_filter_map_plan(
                 RelayMessage {
                     key: keys[input_row].clone(),
                     record,
-                    acks: acks.take_row(input_row).verified(SELECTED_ROW_IS_IN_ITS_BATCH),
+                    acks: acks
+                        .take_row(input_row)
+                        .verified(SELECTED_ROW_IS_IN_ITS_BATCH),
                 },
                 raised_message_error(
                     now,
@@ -731,7 +735,9 @@ pub(super) fn settle_emitter_filter_map(
                 RelayMessage {
                     key: input.keys[input_row].clone(),
                     record: source_record,
-                    acks: acks.take_row(input_row).verified(SELECTED_ROW_IS_IN_ITS_BATCH),
+                    acks: acks
+                        .take_row(input_row)
+                        .verified(SELECTED_ROW_IS_IN_ITS_BATCH),
                 },
                 program.body.structured_side_error(
                     execution_now,
@@ -765,7 +771,9 @@ pub(super) fn settle_emitter_filter_map(
                     RelayMessage {
                         key: input.keys[input_row].clone(),
                         record: source_record,
-                        acks: acks.take_row(input_row).verified(SELECTED_ROW_IS_IN_ITS_BATCH),
+                        acks: acks
+                            .take_row(input_row)
+                            .verified(SELECTED_ROW_IS_IN_ITS_BATCH),
                     },
                     raised_message_error(
                         execution_now,
@@ -796,7 +804,9 @@ pub(super) fn settle_emitter_filter_map(
                 RelayMessage {
                     key: input.keys[input_row].clone(),
                     record: source_record,
-                    acks: acks.take_row(input_row).verified(SELECTED_ROW_IS_IN_ITS_BATCH),
+                    acks: acks
+                        .take_row(input_row)
+                        .verified(SELECTED_ROW_IS_IN_ITS_BATCH),
                 },
                 raised_message_error(
                     execution_now,

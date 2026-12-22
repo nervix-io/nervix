@@ -671,7 +671,8 @@ impl Runtime {
                 continue;
             }
             let removed = state.work.as_ref().is_some_and(BranchWork::is_removed);
-            for ((route, _), mut route_state) in routes.iter().zip(std::mem::take(&mut state.routes))
+            for ((route, _), mut route_state) in
+                routes.iter().zip(std::mem::take(&mut state.routes))
             {
                 let pending = route_state.take_pending();
                 if pending.is_empty() || removed {

@@ -512,8 +512,8 @@ impl Runtime {
                 acks.hold(hold.clone());
             }
         }
-        let batch = RelayRecordBatch::single(route.schema.clone(), key, record, acks)
-            .map_err(|error| {
+        let batch =
+            RelayRecordBatch::single(route.schema.clone(), key, record, acks).map_err(|error| {
                 Report::new(MessageErrorHandlingError::BatchConstruction {
                     domain: failed.domain.clone(),
                     node: failed.error.node.clone(),

@@ -1849,14 +1849,7 @@ impl RelayBoundaryServices {
             .map(|consumer| consumer.node_id.clone())
             .collect::<BTreeSet<_>>();
         dispatcher
-            .dispatch_subscription_fanout(
-                self,
-                domain,
-                relay,
-                unit,
-                batch,
-                &excluded_nodes,
-            )
+            .dispatch_subscription_fanout(self, domain, relay, unit, batch, &excluded_nodes)
             .await;
     }
 

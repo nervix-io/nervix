@@ -275,6 +275,10 @@ impl ParametrizerPartition {
 
     /// Settle what the nodes said about draining branches in two successive rounds, and remove
     /// those that are drained.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the scan pairs the answers it already holds of its two rounds")
+    )]
     fn settle_draining_branches(
         &mut self,
         rounds: impl IntoIterator<Item = (AskedBranch, AskedBranch)>,
@@ -326,7 +330,7 @@ impl ParametrizerPartitionService {
     /// on another one that said so.
     fn take_finished_branches(&self) -> Vec<NamedBranch> {
         // A branch can finish while the view that says it drains is still being stored.
-        drop(self.view_updates.lock());
+        drop(self.view_updates.begin());
         let view = self.view.load();
         let mut finished = Vec::new();
         for (key, entry) in &view.branches {
@@ -380,12 +384,18 @@ impl ParametrizerPartitionService {
         if view.owner.as_ref() != Some(&self.scheduled_owner) {
             return None;
         }
-        let work = |branch: &NamedBranch| {
-            view.work(&branch.key, branch.incarnation)
-                .or_else(|| former.work(&branch.key, branch.incarnation))
-                .map_or(NodeWork::UNKNOWN, BranchWork::read)
-        };
-        Some(branches.iter().map(work).collect())
+        let mut in_motion = Vec::with_capacity(branches.len());
+        for branch in branches {
+            let counted = match view.work(&branch.key, branch.incarnation) {
+                Some(work) => Some(work),
+                None => former.work(&branch.key, branch.incarnation),
+            };
+            in_motion.push(match counted {
+                Some(work) => work.read(),
+                None => NodeWork::UNKNOWN,
+            });
+        }
+        Some(in_motion)
     }
 }
 
@@ -488,7 +498,8 @@ impl Runtime {
         for page in branch_pages(&scan.dispatcher, &scan.quiet) {
             let asked = self.ask_about(service, scan, page).await?;
             let draining = self.drain_answered_branches(service, now, asked).await?;
-            self.remove_drained_branches(service, scan, draining).await?;
+            self.remove_drained_branches(service, scan, draining)
+                .await?;
         }
         Ok(())
     }
@@ -585,14 +596,10 @@ impl Runtime {
     /// Whether `service` is the one this node runs its partition with, rather than an earlier one
     /// that still answers the entry points of the revision before.
     fn is_installed(&self, service: &ParametrizerPartitionService) -> bool {
-        nervix_primitives::expect_lint!(
-            nervix::sync_acquisition,
-            "one short lookup per scan step reads the partition's installed service",
-            self.inner
-                .parametrizer_partitions
-                .get(&partition_key(&service.subject)),
-        )
-        .is_some_and(|installed| installed.generation == service.generation)
+        self.inner
+            .parametrizer_partitions
+            .get(&partition_key(&service.subject))
+            .is_some_and(|installed| installed.generation == service.generation)
     }
 
     /// Ask every node of the scan, and this one, what it has in motion of `branches`.
@@ -764,8 +771,11 @@ fn branch_pages(dispatcher: &RemoteDispatcher, branches: &[NamedBranch]) -> Vec<
                 if !page.is_empty() {
                     pages.push(std::mem::take(&mut page));
                 }
-                // A name longer than the limit has a page to itself.
-                limit.saturating_sub(size)
+                match limit.checked_sub(size) {
+                    Some(left) => left,
+                    // A name longer than the limit has a page to itself.
+                    None => 0,
+                }
             }
         };
         page.push(branch.clone());
@@ -870,6 +880,9 @@ mod tests;
 #[cfg(all(test, feature = "shuttle"))]
 #[cfg_attr(
     nervix_lint,
-    nervix::layer(harness, reason = "explores the owner's scan against a branch's messages")
+    nervix::layer(
+        harness,
+        reason = "explores the owner's scan against a branch's messages"
+    )
 )]
 mod shuttle_tests;

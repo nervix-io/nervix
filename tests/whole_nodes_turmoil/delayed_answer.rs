@@ -10,12 +10,13 @@
 
 use std::{io, time::Duration};
 
+use meticulous::OptionExt as _;
 use nervix_primitives::time::Instant;
 
 use super::{
-    AbortOnDropHandle, Client, ClusterNodeName, Fault, FaultRequest, NODES, OptionExt as _, POLL,
-    READY, SemanticTrace, branch_existence, command, consume_budget, domain, mpsc,
-    publish_tenant_into, request, sleep, sleep_until, spawn, timeout, wait_for_existence,
+    AbortOnDropHandle, Client, ClusterNodeName, Fault, FaultRequest, NODES, POLL, READY,
+    SemanticTrace, branch_existence, command, consume_budget, domain, mpsc, publish_tenant_into,
+    request, sleep, sleep_until, spawn, timeout, wait_for_existence,
 };
 
 /// The `TTL` of `by_sender` in [`DELAYED_ANSWER_GRAPH`].

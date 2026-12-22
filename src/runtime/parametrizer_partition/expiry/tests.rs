@@ -88,7 +88,10 @@ fn a_branch_that_was_idle_for_its_ttl_drains_and_is_then_removed() {
     let second_round = asked(&branch, [FINISHED; 2]);
     let settled = owner.settle_draining_branches(draining.into_iter().zip([second_round]));
     let removal = settled.removal.expect("a drained branch is removed");
-    assert_eq!(kinds(&removal), [(acme.clone(), BranchDecisionKind::Remove)]);
+    assert_eq!(
+        kinds(&removal),
+        [(acme.clone(), BranchDecisionKind::Remove)]
+    );
     assert!(removal.version > drain.version);
     assert!(settled.moving.is_empty() && !settled.unheard);
     assert!(!owner.registry.contains_key(&acme));

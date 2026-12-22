@@ -92,7 +92,7 @@ impl Runtime {
         service: &ParametrizerPartitionService,
         owner: &mut ParametrizerPartition,
     ) {
-        for reader in std::mem::take(&mut *service.readers.lock()) {
+        for reader in service.readers.take() {
             if reader != service.scheduled_owner && !owner.peers.contains(&reader) {
                 owner.peers.push(reader);
                 owner.needs_resync = true;

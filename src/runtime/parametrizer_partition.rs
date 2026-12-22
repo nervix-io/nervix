@@ -18,6 +18,7 @@ use std::{collections::BTreeSet, num::NonZeroUsize};
 mod counted_view;
 mod expiry;
 mod install;
+mod installed;
 mod lifecycle_offers;
 mod maintenance;
 mod requests;
@@ -28,6 +29,7 @@ use counted_view::{
 };
 use error_stack::{Report, ResultExt as _};
 use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
+pub(in crate::runtime) use installed::InstalledPartitions;
 use meticulous::OptionExt as _;
 use nervix_interconnect::{
     BranchDecisionChange, BranchDecisionKind, BranchOwnershipAnswer, BranchOwnershipRequest,
@@ -50,10 +52,7 @@ use nervix_primitives::{
 use super::{
     BranchKey, BranchRegistry, BranchSnapshotEntry, DomainClockLifecycle, NodeSave,
     PersistedRuntimeStateEntry, RelayPartitioning, Runtime,
-    branch_work::{
-        BranchHold, BranchStanding, BranchWork, DecidingView,
-        WorkOrigin,
-    },
+    branch_work::{BranchHold, BranchStanding, BranchWork, DecidingView, WorkOrigin},
     partition_claims::UnitPartitionTransition,
     partition_holdings::HoldingsTracker,
 };
@@ -147,6 +146,26 @@ impl BranchTableView {
     /// view knows that lifetime.
     pub(super) fn work(&self, key: &BranchKey, incarnation: u64) -> Option<&BranchWork> {
         self.branches.get(key)?.work(incarnation)
+    }
+
+    /// The count of `key`'s branch, if the table holds one that takes input.
+    fn living(&self, key: &BranchKey) -> Option<&BranchWork> {
+        match self.branches.get(key)? {
+            BranchViewEntry::Decided { decision, work } if decision.is_living() => Some(work),
+            BranchViewEntry::Decided { .. } | BranchViewEntry::Awaited(_) => None,
+        }
+    }
+
+    /// The count of `key`'s branch, if the table holds one that drains.
+    fn draining(&self, key: &BranchKey) -> Option<&BranchWork> {
+        match self.branches.get(key)? {
+            BranchViewEntry::Decided { decision, work }
+                if decision.standing == BranchTableStanding::Draining =>
+            {
+                Some(work)
+            }
+            BranchViewEntry::Decided { .. } | BranchViewEntry::Awaited(_) => None,
+        }
     }
 
     /// This view after `publication`, or `None` when the publication does not follow from it.
@@ -826,6 +845,63 @@ impl ParametrizerPartition {
     }
 }
 
+/// Orders the changes of a partition's view on this node. Each change holds it while the next view is
+/// made from the current one and stored, so that every branch keeps its one count and hears the
+/// partition's decisions in their order.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        bounded,
+        reason = "the next view is made from the one the change before it stored",
+        key = "one installed partition on this node",
+        bound = "one synchronous change of the view; the guard never crosses an await, and only \
+                 the counts of the partition's branches are locked under it"
+    )
+)]
+struct ViewUpdates(blocking::Mutex<()>);
+
+impl ViewUpdates {
+    fn new() -> Self {
+        Self(blocking::Mutex::new(()))
+    }
+
+    /// Wait for the change in progress, and hold back the next one until the guard is dropped.
+    fn begin(&self) -> blocking::MutexGuard<'_, ()> {
+        self.0.lock()
+    }
+}
+
+/// The nodes that read the owner's table on their own, until the owner sends them its decisions
+/// too.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        bounded,
+        reason = "a reader's request names its node, and the owner's next maintenance tick takes \
+                  the names",
+        key = "one installed partition on its owner's node",
+        bound = "one name for each node of the cluster; the guard never crosses an await"
+    )
+)]
+struct TableReaders(blocking::Mutex<BTreeSet<ClusterNodeName>>);
+
+impl TableReaders {
+    fn new() -> Self {
+        Self(blocking::Mutex::new(BTreeSet::new()))
+    }
+
+    fn note(&self, node: &ClusterNodeName) {
+        let mut nodes = self.0.lock();
+        if !nodes.contains(node) {
+            nodes.insert(node.clone());
+        }
+    }
+
+    fn take(&self) -> BTreeSet<ClusterNodeName> {
+        std::mem::take(&mut *self.0.lock())
+    }
+}
+
 /// A node's one view of a partition, and its owner state only when the schedule places the
 /// partition here. Tokio's mutex admits place requests in their arrival order.
 pub(super) struct ParametrizerPartitionService {
@@ -835,9 +911,7 @@ pub(super) struct ParametrizerPartitionService {
     generation: u64,
     pub(super) owner: Mutex<Option<ParametrizerPartition>>,
     pub(super) view: ArcSwap<BranchTableView>,
-    /// Held while the next view is made from the current one and stored, so that every branch
-    /// keeps its one count and hears the partition's decisions in their order.
-    view_updates: blocking::Mutex<()>,
+    view_updates: ViewUpdates,
     /// Where this partition's keys can lie while the partition count changes.
     transition: Option<UnitPartitionTransition>,
     /// The clock of the partition's domain.
@@ -845,9 +919,7 @@ pub(super) struct ParametrizerPartitionService {
     /// Wakes whoever looks for draining branches that were finished: the partition's owner, or this
     /// node's reports to it. The branches' own counts say which ones were.
     finished: Arc<Notify>,
-    /// The nodes that read the owner's table on their own, until the owner sends them its
-    /// decisions too.
-    readers: blocking::Mutex<Vec<ClusterNodeName>>,
+    readers: TableReaders,
     changed: watch::Sender<u64>,
     /// How many branches the published table has created, a claimed key's included. The owner's
     /// offers of its registry follow it.
@@ -901,11 +973,11 @@ impl ParametrizerPartitionService {
             generation,
             owner: Mutex::new(None),
             view: ArcSwap::from(StdArc::new(view)),
-            view_updates: blocking::Mutex::new(()),
+            view_updates: ViewUpdates::new(),
             transition,
             clock,
             finished: Arc::new(Notify::new()),
-            readers: blocking::Mutex::new(Vec::new()),
+            readers: TableReaders::new(),
             changed: watch::channel(0).0,
             created: watch::channel(0).0,
             maintenance: blocking::Mutex::new(None),
@@ -925,7 +997,7 @@ impl ParametrizerPartitionService {
     /// this one was taken back.
     fn resume(&self) {
         {
-            let _updating = self.view_updates.lock();
+            let _updating = self.view_updates.begin();
             let deciding = DecidingView(self.generation);
             for entry in self.view.load().branches.values() {
                 let released = entry
@@ -952,10 +1024,7 @@ impl ParametrizerPartitionService {
     /// node that no part of the graph runs on reads the table for a session's rows alone, and has to
     /// hear when their branch is removed.
     fn note_reader(&self, node: &ClusterNodeName) {
-        let mut readers = self.readers.lock();
-        if !readers.contains(node) {
-            readers.push(node.clone());
-        }
+        self.readers.note(node);
     }
 
     fn counts<'a>(&'a self, former: &'a FormerViews) -> ViewCounts<'a> {
@@ -975,10 +1044,9 @@ impl ParametrizerPartitionService {
             match decision {
                 CountDecision::Entered(work) => work.take_over(deciding),
                 CountDecision::Lives(work) => work.decide(deciding, BranchStanding::Living),
-                CountDecision::Drains(work) => work.decide(
-                    deciding,
-                    BranchStanding::Draining(self.finished.clone()),
-                ),
+                CountDecision::Drains(work) => {
+                    work.decide(deciding, BranchStanding::Draining(self.finished.clone()))
+                }
                 CountDecision::Removed(work) => work.decide(deciding, BranchStanding::Removed),
             }
         }
@@ -994,7 +1062,7 @@ impl ParametrizerPartitionService {
             return false;
         }
         {
-            let _updating = self.view_updates.lock();
+            let _updating = self.view_updates.begin();
             let current = self.view.load_full();
             let Some(changed) = current.apply(publication, &self.counts(former)) else {
                 return false;
@@ -1034,7 +1102,7 @@ impl ParametrizerPartitionService {
 
     fn replace_view(&self, followed: OwnersTable, former: &FormerViews) {
         {
-            let _updating = self.view_updates.lock();
+            let _updating = self.view_updates.begin();
             let current = self.view.load_full();
             let superseded = current.owner.as_ref() == Some(&followed.owner)
                 && current.version > followed.table.version;
@@ -1072,7 +1140,7 @@ impl ParametrizerPartitionService {
     fn replace_view_after_handoff(&self, followed: OwnersTable, former: &FormerViews) {
         let version = followed.table.version;
         {
-            let _updating = self.view_updates.lock();
+            let _updating = self.view_updates.begin();
             let current = self.view.load_full();
             self.store_view(current.following(&followed, &self.counts(former)));
         }
@@ -1082,16 +1150,11 @@ impl ParametrizerPartitionService {
 
     /// The count of a branch whose part this node just built or restored. A part can come here
     /// before the partition's table does, and what it holds counts from then on.
-    fn work_of_part(
-        &self,
-        key: &BranchKey,
-        incarnation: u64,
-        former: &FormerViews,
-    ) -> BranchWork {
+    fn work_of_part(&self, key: &BranchKey, incarnation: u64, former: &FormerViews) -> BranchWork {
         if let Some(work) = self.view.load().work(key, incarnation) {
             return work.clone();
         }
-        let _updating = self.view_updates.lock();
+        let _updating = self.view_updates.begin();
         let current = self.view.load_full();
         if let Some(work) = current
             .work(key, incarnation)
@@ -1120,7 +1183,7 @@ impl ParametrizerPartitionService {
         incarnation: u64,
         former: &FormerViews,
     ) -> Option<BranchWork> {
-        let _updating = self.view_updates.lock();
+        let _updating = self.view_updates.begin();
         let current = self.view.load_full();
         if let Some(work) = current
             .work(key, incarnation)
@@ -1203,13 +1266,18 @@ pub(super) enum BranchOwnershipError {
 }
 
 fn partition_key(subject: &BranchPartitionSubject) -> DomainNodeUnitRef {
+    unit_key(&subject.domain, &subject.parametrizer, subject.unit)
+}
+
+/// The key under which this node installs the partition `unit` of `parametrizer` in `domain`.
+fn unit_key(domain: &DomainName, parametrizer: &ParametrizerName, unit: Unit) -> DomainNodeUnitRef {
     DomainNodeUnitRef::new(
         DomainNodeRef::node_in(
-            subject.domain.clone(),
+            domain.clone(),
             ModelKind::Parametrizer,
-            ModelName::from(&subject.parametrizer),
+            ModelName::from(parametrizer),
         ),
-        subject.unit,
+        unit,
     )
 }
 
@@ -1250,7 +1318,6 @@ impl Runtime {
         let Some(service) = self.inner.parametrizer_partitions.get(&key) else {
             return Err(Report::new(BranchOwnershipError::Unavailable));
         };
-        let service = service.value().clone();
         let guard = service.owner.lock().await;
         let owner = guard
             .as_ref()
@@ -1284,21 +1351,11 @@ impl Runtime {
         parametrizer: &ParametrizerName,
         unit: Unit,
     ) -> Option<watch::Receiver<u64>> {
-        let key = DomainNodeUnitRef::new(
-            DomainNodeRef::node_in(
-                domain.clone(),
-                ModelKind::Parametrizer,
-                ModelName::from(parametrizer),
-            ),
-            unit,
-        );
-        nervix_primitives::expect_lint!(
-            nervix::sync_acquisition,
-            "a follower subscribes to one installed partition's revision before waiting; the map \
-             guard is released immediately",
-            self.inner.parametrizer_partitions.get(&key),
-        )
-        .map(|service| service.changes())
+        let service =
+            self.inner
+                .parametrizer_partitions
+                .get(&unit_key(domain, parametrizer, unit))?;
+        Some(service.changes())
     }
 
     /// While a key moves to another partition, its former unit retains the old table entry until
@@ -1397,17 +1454,25 @@ impl Runtime {
         parametrizer: &ParametrizerName,
         key: &BranchKey,
     ) -> error_stack::Result<Option<u64>, BranchOwnershipError> {
+        let view = self.owners_view(domain, parametrizer, key)?;
+        Ok(view.living(key).map(BranchWork::incarnation))
+    }
+
+    /// This node's view of the partition that decides about `key`. A view that is not the table of
+    /// the partition's scheduled owner says nothing about a branch.
+    fn owners_view(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        key: &BranchKey,
+    ) -> error_stack::Result<StdArc<BranchTableView>, BranchOwnershipError> {
         let subject = self.branch_partition_subject(domain, parametrizer, key)?;
         let service = self.branch_partition_service(&subject)?;
-        let owner = self.branch_partition_owner(&subject)?;
-        let view = service.view.load();
-        if view.owner.as_ref() != Some(&owner) {
+        let view = service.view.load_full();
+        if view.owner.as_ref() != Some(&service.scheduled_owner) {
             return Err(Report::new(BranchOwnershipError::Unavailable));
         }
-        Ok(match view.entry(key) {
-            Some(entry) if entry.is_living() => Some(entry.incarnation),
-            _ => None,
-        })
+        Ok(view)
     }
 
     /// Count input an entry point accepted for `key`'s living branch. `None` when the partition's
@@ -1421,13 +1486,11 @@ impl Runtime {
         parametrizer: &ParametrizerName,
         key: &BranchKey,
     ) -> error_stack::Result<Option<BranchHold>, BranchOwnershipError> {
-        let Some(incarnation) = self.entrypoint_branch_incarnation(domain, parametrizer, key)?
-        else {
+        let view = self.owners_view(domain, parametrizer, key)?;
+        let Some(branch) = view.living(key) else {
             return Ok(None);
         };
-        Ok(self
-            .branch_work(domain, parametrizer, key, incarnation)
-            .and_then(|branch| branch.start(WorkOrigin::Accepted)))
+        Ok(branch.start(WorkOrigin::Accepted))
     }
 
     /// Wait until `key`'s branch, if it drains, is removed or lives again. A draining branch takes
@@ -1438,23 +1501,19 @@ impl Runtime {
         parametrizer: &ParametrizerName,
         key: &BranchKey,
     ) {
-        let draining = self
-            .branch_partition_subject(domain, parametrizer, key)
-            .and_then(|subject| self.branch_partition_service(&subject))
-            .ok()
-            .and_then(|service| match service.view.load().branches.get(key)? {
-                BranchViewEntry::Decided { decision, work }
-                    if decision.standing == BranchTableStanding::Draining =>
-                {
-                    Some(work.clone())
-                }
-                BranchViewEntry::Decided { .. } | BranchViewEntry::Awaited(_) => None,
-            });
-        if let Some(branch) = draining {
-            nervix_primitives::select! {
-                () = branch.ends() => {},
-                () = branch.lives() => {},
-            }
+        let Ok(subject) = self.branch_partition_subject(domain, parametrizer, key) else {
+            return;
+        };
+        let Ok(service) = self.branch_partition_service(&subject) else {
+            return;
+        };
+        let draining = service.view.load().draining(key).cloned();
+        let Some(branch) = draining else {
+            return;
+        };
+        nervix_primitives::select! {
+            () = branch.ends() => {},
+            () = branch.lives() => {},
         }
     }
 
@@ -1467,13 +1526,7 @@ impl Runtime {
         parametrizer: &ParametrizerName,
         key: &BranchKey,
     ) -> error_stack::Result<Option<u64>, BranchOwnershipError> {
-        let subject = self.branch_partition_subject(domain, parametrizer, key)?;
-        let service = self.branch_partition_service(&subject)?;
-        let owner = self.branch_partition_owner(&subject)?;
-        let view = service.view.load();
-        if view.owner.as_ref() != Some(&owner) {
-            return Err(Report::new(BranchOwnershipError::Unavailable));
-        }
+        let view = self.owners_view(domain, parametrizer, key)?;
         Ok(view.entry(key).map(|entry| entry.incarnation))
     }
 
@@ -1501,17 +1554,12 @@ impl Runtime {
             }
             // Whichever epoch is installed for the unit holds the counts of the ones before it.
             let unit = DomainNodeUnitRef::new(own.entity.clone(), unit);
-            if let Some(former) = nervix_primitives::expect_lint!(
-                nervix::sync_acquisition,
-                "one short lookup per unit of the previous partition count reads its published \
-                 view, only while that count's keys can still move",
-                self.inner.parametrizer_partitions.get(&unit),
-            ) {
+            if let Some(former) = self.inner.parametrizer_partitions.get(&unit) {
                 views.push(former.view.load_full());
             }
         }
-        for former in self.inner.previous_parametrizer_partitions.iter() {
-            if former.key().0 == own {
+        for ((unit, _), former) in self.inner.previous_parametrizer_partitions.all().iter() {
+            if *unit == own {
                 views.push(former.view.load_full());
             }
         }
@@ -1540,10 +1588,21 @@ impl Runtime {
             .branch_partition_subject(domain, parametrizer, key)
             .ok()?;
         let service = self.branch_partition_service(&subject).ok()?;
+        self.work_in_partition(&service, key, incarnation)
+    }
+
+    /// The count of `key`'s branch of `incarnation`, as the view of `service` knows it, or one of
+    /// the views the key was in before.
+    fn work_in_partition(
+        &self,
+        service: &ParametrizerPartitionService,
+        key: &BranchKey,
+        incarnation: u64,
+    ) -> Option<BranchWork> {
         if let Some(work) = service.view.load().work(key, incarnation) {
             return Some(work.clone());
         }
-        self.former_views(&service).work(key, incarnation).cloned()
+        self.former_views(service).work(key, incarnation).cloned()
     }
 
     /// The count of what `key`'s living branch has in motion on this node, for a part that makes
@@ -1554,10 +1613,8 @@ impl Runtime {
         parametrizer: &ParametrizerName,
         key: &BranchKey,
     ) -> Option<BranchWork> {
-        let incarnation = self
-            .entrypoint_branch_incarnation(domain, parametrizer, key)
-            .ok()??;
-        self.branch_work(domain, parametrizer, key, incarnation)
+        let view = self.owners_view(domain, parametrizer, key).ok()?;
+        view.living(key).cloned()
     }
 
     /// The count of a branch whose part this node builds or restores. The part takes it once, when
@@ -1580,6 +1637,9 @@ impl Runtime {
     /// The count of the branch that rows received from another node belong to: `key`'s branch of
     /// `incarnation`, as the sender knew it. `None` once that lifetime is over.
     ///
+    /// The rows name the partition `unit` they are addressed to, so a known branch is found in two
+    /// published tables, the installed partitions and the partition's view.
+    ///
     /// The first rows of a branch can overtake the partition's decision to create it. The owner's
     /// table is read then, and when the owner cannot be reached the rows count in a branch whose
     /// table entry this node still waits for.
@@ -1587,9 +1647,21 @@ impl Runtime {
         &self,
         domain: &DomainName,
         parametrizer: &ParametrizerName,
+        unit: Unit,
         key: &BranchKey,
         incarnation: u64,
     ) -> Option<BranchWork> {
+        let addressed =
+            self.inner
+                .parametrizer_partitions
+                .get(&unit_key(domain, parametrizer, unit));
+        if let Some(service) = addressed
+            && let Some(work) = self.work_in_partition(&service, key, incarnation)
+        {
+            return Some(work);
+        }
+        // The sender can have addressed the rows by a partition count this node has left already,
+        // or has yet to install.
         if let Some(work) = self.branch_work(domain, parametrizer, key, incarnation) {
             return Some(work);
         }
@@ -1643,23 +1715,12 @@ impl Runtime {
         parametrizer: &ParametrizerName,
         unit: Unit,
     ) -> error_stack::Result<StdArc<BranchTableView>, BranchOwnershipError> {
-        let key = DomainNodeUnitRef::new(
-            DomainNodeRef::node_in(
-                domain.clone(),
-                ModelKind::Parametrizer,
-                ModelName::from(parametrizer),
-            ),
-            unit,
-        );
-        let service = {
-            let Some(service) = nervix_primitives::expect_lint!(
-                nervix::sync_acquisition,
-                "one short lookup finds the partition's published view and releases the map guard",
-                self.inner.parametrizer_partitions.get(&key),
-            ) else {
-                return Err(Report::new(BranchOwnershipError::Unavailable));
-            };
-            service.value().clone()
+        let Some(service) =
+            self.inner
+                .parametrizer_partitions
+                .get(&unit_key(domain, parametrizer, unit))
+        else {
+            return Err(Report::new(BranchOwnershipError::Unavailable));
         };
         let view = service.view.load_full();
         if view.owner.as_ref() != Some(&service.scheduled_owner) {
@@ -1718,29 +1779,22 @@ impl Runtime {
         subject: &BranchPartitionSubject,
     ) -> error_stack::Result<Arc<ParametrizerPartitionService>, BranchOwnershipError> {
         let key = partition_key(subject);
-        if let Some(service) = nervix_primitives::expect_lint!(
-            nervix::sync_acquisition,
-            "one short lookup reads the installed service for this exact partition and releases \
-             its guard before any owner request",
-            self.inner.parametrizer_partitions.get(&key),
-        ) && service.subject == *subject
+        if let Some(service) = self.inner.parametrizer_partitions.get(&key)
+            && service.subject == *subject
         {
-            return Ok(service.value().clone());
+            return Ok(service);
         }
         // During cluster preparation, the previous epoch remains live on peers whose old
         // entry points have not switched yet. Its owner and table remain authoritative for
         // those old requests until activation retires them together.
-        let previous = nervix_primitives::expect_lint!(
-            nervix::sync_acquisition,
-            "one short lookup reads the previous installed epoch while preparation is in flight",
-            self.inner
-                .previous_parametrizer_partitions
-                .get(&(key, subject.epoch)),
-        );
+        let previous = self
+            .inner
+            .previous_parametrizer_partitions
+            .get(&(key, subject.epoch));
         if let Some(service) = previous
             && service.subject == *subject
         {
-            return Ok(service.value().clone());
+            return Ok(service);
         }
         Err(Report::new(BranchOwnershipError::Unavailable))
     }
@@ -1902,9 +1956,12 @@ impl Runtime {
         let incarnation = self
             .place_entrypoint_branch(domain, parametrizer, key, accepted_at, request)
             .await?;
-        self.branch_work(domain, parametrizer, key, incarnation)
-            .and_then(|branch| branch.start(WorkOrigin::Accepted))
-            .ok_or_else(|| Report::new(BranchOwnershipError::Ended))
+        if let Some(branch) = self.branch_work(domain, parametrizer, key, incarnation)
+            && let Some(hold) = branch.start(WorkOrigin::Accepted)
+        {
+            return Ok(hold);
+        }
+        Err(Report::new(BranchOwnershipError::Ended))
     }
 
     /// Called at the entry point while it holds the one source record and its acknowledgement.
@@ -2027,7 +2084,7 @@ impl Runtime {
         )
     )]
     async fn retire_parametrizer_partition_service(&self, key: &DomainNodeUnitRef, persist: bool) {
-        let Some((_, service)) = self.inner.parametrizer_partitions.remove(key) else {
+        let Some(service) = self.inner.parametrizer_partitions.remove(key) else {
             return;
         };
         self.retire_parametrizer_partition_service_handle(service, persist)
@@ -2083,9 +2140,10 @@ impl Runtime {
         let keys = self
             .inner
             .parametrizer_partitions
-            .iter()
-            .filter(|service| &service.key().entity.domain == domain)
-            .map(|service| service.key().clone())
+            .all()
+            .keys()
+            .filter(|key| &key.entity.domain == domain)
+            .cloned()
             .collect::<Vec<_>>();
         for key in keys {
             self.retire_parametrizer_partition_service(&key, true).await;
@@ -2105,9 +2163,10 @@ impl Runtime {
         let keys = self
             .inner
             .parametrizer_partitions
-            .iter()
-            .filter(|service| &service.key().entity.domain == domain)
-            .map(|service| service.key().clone())
+            .all()
+            .keys()
+            .filter(|key| &key.entity.domain == domain)
+            .cloned()
             .collect::<Vec<_>>();
         for key in keys {
             self.retire_parametrizer_partition_service(&key, false)
@@ -2131,12 +2190,13 @@ impl Runtime {
         let keys = self
             .inner
             .previous_parametrizer_partitions
-            .iter()
-            .filter(|service| domain.is_none_or(|domain| &service.key().0.entity.domain == domain))
-            .map(|service| service.key().clone())
+            .all()
+            .keys()
+            .filter(|(key, _)| domain.is_none_or(|domain| &key.entity.domain == domain))
+            .cloned()
             .collect::<Vec<_>>();
         for key in keys {
-            if let Some((_, service)) = self.inner.previous_parametrizer_partitions.remove(&key) {
+            if let Some(service) = self.inner.previous_parametrizer_partitions.remove(&key) {
                 self.retire_parametrizer_partition_service_handle(service, false)
                     .await;
             }
@@ -2156,9 +2216,10 @@ impl Runtime {
     ) -> Vec<(DomainNodeUnitRef, Arc<ParametrizerPartitionService>)> {
         self.inner
             .parametrizer_partitions
+            .all()
             .iter()
-            .filter(|service| &service.key().entity.domain == domain)
-            .map(|service| (service.key().clone(), service.value().clone()))
+            .filter(|(key, _)| &key.entity.domain == domain)
+            .map(|(key, service)| (key.clone(), service.clone()))
             .collect()
     }
 
@@ -2665,10 +2726,7 @@ impl TestBranchPartition {
 }
 
 #[cfg(test)]
-fn test_table(
-    version: u64,
-    branches: impl IntoIterator<Item = (BranchKey, u64)>,
-) -> BranchTable {
+fn test_table(version: u64, branches: impl IntoIterator<Item = (BranchKey, u64)>) -> BranchTable {
     BranchTable::from_wire(
         version,
         branches
@@ -2686,7 +2744,10 @@ fn test_table(
 #[cfg(test)]
 impl BranchTableView {
     /// The view of a node that follows `owner`'s table of `entries`, at version 1.
-    pub(super) fn of_test_table(owner: ClusterNodeName, entries: Vec<BranchTableEntryWire>) -> Self {
+    pub(super) fn of_test_table(
+        owner: ClusterNodeName,
+        entries: Vec<BranchTableEntryWire>,
+    ) -> Self {
         let table = BranchTable::from_wire(1, entries).expect("the test table holds valid keys");
         let former = FormerViews::default();
         let clock = DomainClockLifecycle::new(

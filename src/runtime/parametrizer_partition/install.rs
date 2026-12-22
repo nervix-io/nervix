@@ -70,14 +70,13 @@ impl Runtime {
         let stale = self
             .inner
             .parametrizer_partitions
-            .iter()
-            .filter(|service| {
-                &service.key().entity.domain == domain && !expected.contains(service.key())
-            })
-            .map(|service| service.key().clone())
+            .all()
+            .keys()
+            .filter(|key| &key.entity.domain == domain && !expected.contains(key))
+            .cloned()
             .collect::<Vec<_>>();
         for key in stale {
-            if let Some((_, service)) = self.inner.parametrizer_partitions.remove(&key) {
+            if let Some(service) = self.inner.parametrizer_partitions.remove(&key) {
                 self.inner
                     .previous_parametrizer_partitions
                     .insert((key, service.subject.epoch), service);
@@ -233,11 +232,7 @@ impl Runtime {
                 };
                 let service_key = partition_key(&subject);
                 expected.push(service_key.clone());
-                let existing = self
-                    .inner
-                    .parametrizer_partitions
-                    .get(&service_key)
-                    .map(|service| service.value().clone());
+                let existing = self.inner.parametrizer_partitions.get(&service_key);
                 let mut retained = None;
                 if let Some(existing) = &existing {
                     let mut current = existing.owner.lock().await;

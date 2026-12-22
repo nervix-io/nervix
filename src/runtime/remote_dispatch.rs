@@ -1950,8 +1950,14 @@ impl Runtime {
         key: Option<&BranchKey>,
     ) -> Option<BranchWork> {
         let incarnation = remote.branch?.incarnation;
-        self.received_branch_work(&remote.domain, parametrizer?, key?, incarnation)
-            .await
+        self.received_branch_work(
+            &remote.domain,
+            parametrizer?,
+            remote.unit,
+            key?,
+            incarnation,
+        )
+        .await
     }
 
     async fn handle_remote_stream_payload_with_admission(

@@ -244,9 +244,7 @@ fn an_inherited_key_keeps_its_lifetime_when_its_external_shard_changes() {
 
     let origin = |partition, epoch| InheritedPartitionOrigin {
         partition: ExternalPartition::new(partition),
-        epoch: PartitionEpochNumber::new(
-            std::num::NonZeroU64::new(epoch).expect("positive epoch"),
-        ),
+        epoch: PartitionEpochNumber::new(std::num::NonZeroU64::new(epoch).expect("positive epoch")),
         unit: Unit::SINGLE,
     };
     let key = |partition, epoch| {

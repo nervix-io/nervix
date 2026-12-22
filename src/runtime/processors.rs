@@ -35,13 +35,13 @@ use sorted_vec::SortedSet;
 use super::{
     BranchBufferDeadline, BranchBufferTimer, BranchBufferTimingResult, BranchHold, BranchRuntime,
     BranchScope, BranchWork, CompiledDeduplicatorKeyProgram,
-    CompiledProgramWithMaterializedInterest, CorrelatorBranchState,
-    DeduplicatorKeyspace, DomainClock, DomainExecutionSnapshot, HeldReordererBatch,
-    HeldRowsJournal, HeldRowsSnapshot, KeyPartErrors, PendingMaterializedBatch,
-    RelayBoundaryServices, RelayMessage, RelayRecordBatch, ReplicatedWasmProcessorState,
-    ReplicatedWindowProcessorState, RowAcks, RuntimeFlushPolicy, RuntimeInputCollectPolicy,
-    RuntimeInputCollector, SharedRemoteAckTiming, WasmGuestStateResetFence, WasmLiveInstance,
-    WindowAccumulatorPlan, WindowProcessorState, WorkOrigin,
+    CompiledProgramWithMaterializedInterest, CorrelatorBranchState, DeduplicatorKeyspace,
+    DomainClock, DomainExecutionSnapshot, HeldReordererBatch, HeldRowsJournal, HeldRowsSnapshot,
+    KeyPartErrors, PendingMaterializedBatch, RelayBoundaryServices, RelayMessage, RelayRecordBatch,
+    ReplicatedWasmProcessorState, ReplicatedWindowProcessorState, RowAcks, RuntimeFlushPolicy,
+    RuntimeInputCollectPolicy, RuntimeInputCollector, SharedRemoteAckTiming,
+    WasmGuestStateResetFence, WasmLiveInstance, WindowAccumulatorPlan, WindowProcessorState,
+    WorkOrigin,
     inferencer::{InferenceSession, PreparedInference},
 };
 use crate::{
@@ -1619,6 +1619,10 @@ pub(super) struct PlannedGeneralFailure {
 }
 
 impl PlannedGeneralFailure {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the batch's acknowledgements become its rows' without waiting")
+    )]
     pub(super) fn new(error: Report<PlannedGeneralError>, acks: impl Into<RowAcks>) -> Self {
         Self {
             error,

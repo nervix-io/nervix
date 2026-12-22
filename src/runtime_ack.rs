@@ -962,26 +962,17 @@ impl AckSet {
 
     pub fn root() -> (Self, AckCompletion) {
         let (handle, completion) = AckHandle::root();
-        (
-            Self::of_handle(handle),
-            completion,
-        )
+        (Self::of_handle(handle), completion)
     }
 
     pub fn tracked_root(tracker: Arc<AckRootTracker>) -> (Self, AckCompletion) {
         let (handle, completion) = AckHandle::tracked_root(tracker);
-        (
-            Self::of_handle(handle),
-            completion,
-        )
+        (Self::of_handle(handle), completion)
     }
 
     pub fn tracked_roots(trackers: Vec<Arc<AckRootTracker>>) -> (Self, AckCompletion) {
         let (handle, completion) = AckHandle::tracked_roots(trackers, TrackerRelease::AtResolution);
-        (
-            Self::of_handle(handle),
-            completion,
-        )
+        (Self::of_handle(handle), completion)
     }
 
     /// A root counted against `trackers` whose owner confirms its outcome outside the tree.
@@ -993,10 +984,7 @@ impl AckSet {
     pub fn confirmed_roots(trackers: Vec<Arc<AckRootTracker>>) -> (Self, AckCompletion) {
         let (handle, completion) =
             AckHandle::tracked_roots(trackers, TrackerRelease::AfterConfirmation);
-        (
-            Self::of_handle(handle),
-            completion,
-        )
+        (Self::of_handle(handle), completion)
     }
 
     pub fn is_empty(&self) -> bool {

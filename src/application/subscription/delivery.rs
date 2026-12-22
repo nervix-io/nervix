@@ -748,7 +748,10 @@ mod tests {
         let (mut sender, mut frames, _outbound) = sender(SubscriptionDeliveryBehavior::Blocking);
         sender.count_dropped(2);
         sender
-            .report_end(SubscriptionEndReason::RelayRemoved, "the relay is gone".to_string())
+            .report_end(
+                SubscriptionEndReason::RelayRemoved,
+                "the relay is gone".to_string(),
+            )
             .await
             .assured("the lane has room");
         let ServerEvent::SubscriptionDeliveryLost(lost) = next_event(&mut frames).await else {

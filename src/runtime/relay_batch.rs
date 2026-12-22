@@ -306,6 +306,10 @@ impl RelayRecordBatch {
         })
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the batch's acknowledgements become its rows' without waiting")
+    )]
     pub(super) fn from_runtime_batch(
         schema: Arc<CompiledSchema>,
         key: Option<BranchKey>,
@@ -350,6 +354,10 @@ impl RelayRecordBatch {
         })
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the batch's acknowledgements become its rows' without waiting")
+    )]
     pub(super) fn from_filtered_parts(
         key: Option<BranchKey>,
         batch: RuntimeRecordBatch,

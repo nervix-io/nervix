@@ -67,9 +67,6 @@ pub(crate) struct DecidingView(pub(crate) u64);
 ///
 /// The branch owns it: the node's view of the partition's table holds it in the branch's entry, and
 /// every task that moves the branch's messages keeps the handle it resolved when it was bound.
-#[derive(Clone)]
-pub(crate) struct BranchWork(Arc<CountedBranch>);
-
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -81,6 +78,9 @@ pub(crate) struct BranchWork(Arc<CountedBranch>);
                  never crosses an await and no other lock is taken under it"
     )
 )]
+#[derive(Clone)]
+pub(crate) struct BranchWork(Arc<CountedBranch>);
+
 struct CountedBranch {
     key: BranchKey,
     incarnation: u64,

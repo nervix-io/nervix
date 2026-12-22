@@ -2221,9 +2221,9 @@ impl PrometheusMetrics {
         let window_dropped_rows_total = IntCounterVec::new(
             Opts::new(
                 WINDOW_DROPPED_ROWS_TOTAL,
-                "Total rows that rested in a window on this node when their branch was removed, by \
-                 its TTL or by the limit of branches. The window had confirmed them, and no result \
-                 will include them.",
+                "Total rows that rested in a window on this node when their branch was removed, \
+                 by its TTL or by the limit of branches. The window had confirmed them, and no \
+                 result will include them.",
             )
             .namespace("nervix"),
             WINDOW_PROMETHEUS_LABELS,

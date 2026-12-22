@@ -1456,13 +1456,10 @@ impl BranchExecutionRuntime {
             nervix_primitives::task::consume_budget().await;
             let key = message.batch.key.clone();
             // The route counted the batch in its branch, whose lifetime takes it, draining or not.
-            let counted = message
-                .batch
-                .acks
-                .work()
-                .map(BranchHold::branch)
-                .filter(|branch| !branch.is_removed())
-                .map(BranchWork::incarnation);
+            let counted = match message.batch.acks.work() {
+                Some(hold) if !hold.branch().is_removed() => Some(hold.branch().incarnation()),
+                Some(_) | None => None,
+            };
             let owned_incarnation = match (template.parametrizer.as_ref(), key.as_ref()) {
                 (Some(_), Some(_)) if counted.is_some() => counted,
                 (Some(parametrizer), Some(branch_key)) => {
