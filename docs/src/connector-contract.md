@@ -5942,8 +5942,8 @@ intact. The owner reports the attempt and its duration under `destination:`.
 
 Each entity's vocabulary declaration names its native payload format; codec formats and their
 batch container selection remain with the codec Model. Inspection projects the emitter and codec
-from one registry storage snapshot or schedule publication, so an ALTER cannot combine unrelated
-versions of the policy and container.
+from one registry view of an admitted revision or one schedule publication, so an ALTER cannot
+combine unrelated versions of the policy and container.
 
 Payload preparation uses those same retained children. The host observes codec, HTTP, client IPC
 and prepared row-request content; a native row connector reports its already measured request or
