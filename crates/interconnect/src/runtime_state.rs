@@ -3,8 +3,10 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** The runtime state kinds and their storage-key tags, the placement and snapshot
-//!   envelopes, the synchronization, acknowledgement and checkpoint messages built from them, and
-//!   the listing through which a replica learns which branch checkpoints of an entity changed.
+//!   envelopes, the synchronization, acknowledgement and checkpoint messages built from them, the
+//!   listing through which a replica learns which branch checkpoints of an entity changed, and the
+//!   held request through which a node learns that the branches holding a row in a materialized
+//!   relay unit another node owns changed.
 //! - **Depends on.** The vocabulary a placement names and the typed request contract.
 //! - **Must not know.** How a runtime encodes, stores, fences or restores the state it names.
 
@@ -25,7 +27,7 @@ use strum::{FromRepr, IntoStaticStr};
 
 use crate::{
     InterconnectRequest, InterconnectStreamRequest, PoolClass, RemoteOperationFailure,
-    RequestSubquota,
+    RequestAnswer, RequestSubquota,
 };
 
 macro_rules! declare_runtime_state_kinds {
@@ -433,6 +435,70 @@ impl InterconnectRequest for StateSyncRequest {
 
     const NAME: &'static str = "state_sync";
     const CLASS: PoolClass = PoolClass::Replication;
+}
+
+/// Which branches hold a row in the state of one materialized relay unit on the answering node.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum MaterializedUnitBranches {
+    /// The node holds no state of the unit.
+    Absent,
+    /// The node holds the state it numbers `instance`, whose branches are those of its branch
+    /// generation `branch_generation`. A branch's first row, its removal and a snapshot of a newer
+    /// branch lifecycle each advance the generation.
+    Held {
+        instance: u64,
+        branch_generation: u64,
+    },
+}
+
+/// One materialized relay unit a [`MaterializedUnitsAwaitedRequest`] names, with what the asking
+/// node last learned of its branches.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
+pub struct AwaitedMaterializedUnit {
+    /// The unit's relay-owned state.
+    pub placement: StatePlacementEnvelope,
+    /// What the asking node learned of the unit; absent when it learned nothing yet, which the
+    /// owner answers at once.
+    pub known: Option<MaterializedUnitBranches>,
+}
+
+/// Asks the addressed node to answer once the branches holding a row in one of `units` differ
+/// from what the asking node learned of them, at once when they do now.
+///
+/// A node whose `REQUIRED WAIT` reads park on a materialized relay unit another node owns keeps at
+/// most one such request outstanding to that node, naming every such unit, so the waits hold one
+/// shared command slot per pair of nodes however many messages wait. The request has no deadline
+/// of its own: like every typed request it ends with its answer, with the asking node that
+/// withdraws it, or when liveness or membership end the peer.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
+pub struct MaterializedUnitsAwaitedRequest {
+    pub units: Vec<AwaitedMaterializedUnit>,
+}
+
+/// One unit of a [`MaterializedUnitsAwaitedRequest`] whose branches differ from what the request
+/// named, as the answering node holds them.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
+pub struct ChangedMaterializedUnit {
+    pub placement: StatePlacementEnvelope,
+    pub branches: MaterializedUnitBranches,
+}
+
+/// The units of a [`MaterializedUnitsAwaitedRequest`] whose branches changed. It is never empty:
+/// the node answers only once one of them changed.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
+pub struct MaterializedUnitsAwaitedResponse {
+    pub changed: Vec<ChangedMaterializedUnit>,
+}
+
+impl InterconnectRequest for MaterializedUnitsAwaitedRequest {
+    type Response = MaterializedUnitsAwaitedResponse;
+
+    const NAME: &'static str = "materialized_units_awaited";
+    const CLASS: PoolClass = PoolClass::Commands;
+    // The answer waits for as long as the awaited branches do not change, so it takes a shared
+    // slot and never one kept for a short exchange.
+    const SUBQUOTA: RequestSubquota = RequestSubquota::Shared;
+    const ANSWER: RequestAnswer = RequestAnswer::Held;
 }
 
 impl InterconnectStreamRequest for FetchStateCheckpoint {

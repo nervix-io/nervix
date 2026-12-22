@@ -29,7 +29,7 @@ use nervix_models::ClusterNodeName;
 use nervix_primitives::{
     publication::{ArcSwap, ArcSwapOption},
     sync::{
-        Arc, StdArc,
+        Arc, Notify, StdArc,
         atomic::{AtomicU64, Ordering},
         watch,
     },
@@ -169,6 +169,14 @@ pub(super) struct ReplicatedMaterializedRelayState {
     /// Announces each raise of the persisted revision to the claims of rows this unit took from
     /// other units, whose holders forget a row once its revision is persisted here.
     persisted: watch::Sender<u64>,
+    /// Wakes, once it is published with its branch generation, each change of which branches hold
+    /// a row here: a branch's first row, its removal, a rebound origin or an installed snapshot of
+    /// a newer branch generation. A message that `REQUIRED WAIT` parks for a row of this unit waits
+    /// for it, so a newer row of a branch that already holds one wakes nobody and costs nothing. A
+    /// branch's first row still wakes the messages parked for this unit's other branches, until
+    /// each branch keeps its row in its own part and the wake moves there with it:
+    /// <https://app.clickup.com/t/86bd1z3bd>.
+    held_branch_changes: Notify,
     /// The most recent generation sealed here, retained so that a requester already holding this
     /// revision, or a second requester arriving for it, is answered without scanning or encoding
     /// the state again. Exactly one generation is retained, so no build pins unbounded history;
@@ -207,6 +215,16 @@ impl PublishedMaterializedRow {
     pub(super) fn same_publication(&self, other: &Self) -> bool {
         StdArc::ptr_eq(&self.row, &other.row) && BranchKey::same_origin(&self.branch, &other.branch)
     }
+}
+
+/// Which branches one materialized relay state holds a row for, as one comparable value: the
+/// state it was read from, by its instance on this node, and that state's branch generation. The
+/// value changes whenever a branch's first row or its removal is published there, and two equal
+/// values describe the same branches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct MaterializedHeldBranches {
+    pub(super) instance: u64,
+    pub(super) branch_generation: u64,
 }
 
 /// Authoritative materialization access for one concrete assignment generation.
@@ -366,6 +384,7 @@ impl ReplicatedMaterializedRelayState {
             current_lsm: LsmSequence::restored(0),
             last_persisted_lsm: AtomicU64::new(0),
             persisted: watch::Sender::new(0),
+            held_branch_changes: Notify::new(),
             sealed: nervix_primitives::sync::blocking::Mutex::new(None),
             build: nervix_primitives::sync::Mutex::new(()),
             replication: CheckpointReplication::new(),
@@ -503,6 +522,44 @@ impl MaterializedRelayStateRead {
     /// subscribes before it reads [`Self::persisted_lsm`].
     pub(super) fn persisted_revisions(&self) -> watch::Receiver<u64> {
         self.state.persisted.subscribe()
+    }
+
+    /// Whether `other` reads the same state.
+    pub(super) fn is_same_state(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+
+    /// The branch generation of this state: it advances once every change of which branches hold
+    /// a row here is published. A waiter takes it before it reads the rows it waits for and waits
+    /// with [`Self::held_branches_changed_since`].
+    pub(super) fn held_branch_generation(&self) -> u64 {
+        self.state.branch_generation.load(Ordering::SeqCst)
+    }
+
+    /// Resolves once which branches hold a row here changed after the branch generation `seen`
+    /// was taken, at once when it has already.
+    ///
+    /// The notification is taken before the generation is read again. A change published before
+    /// that read is in the generation it reads, and one published after it wakes the notification:
+    /// the writer advances the generation after it publishes the change and notifies after that.
+    pub(super) async fn held_branches_changed_since(&self, seen: u64) {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let changed = self.state.held_branch_changes.notified();
+            if self.held_branch_generation() != seen {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    /// Which branches hold a row here, as one value that changes whenever a branch's first row or
+    /// its removal is published, or a snapshot of a newer branch lifecycle is installed.
+    pub(super) fn held_branches(&self) -> MaterializedHeldBranches {
+        MaterializedHeldBranches {
+            instance: self.state.inspection_instance,
+            branch_generation: self.state.branch_generation.load(Ordering::SeqCst),
+        }
     }
 
     pub(super) fn primary_node(&self) -> Option<ClusterNodeName> {
@@ -854,21 +911,30 @@ impl MaterializedRelayStateOriginator {
         key: &Option<BranchKey>,
     ) -> Result<(), Report<super::StateAuthorityError>> {
         let state = &self.read.state;
-        state
-            .assignment
-            .authorize_exclusive(self.assignment, StateCapability::Originate, || {
+        let rebound = state.assignment.authorize_exclusive(
+            self.assignment,
+            StateCapability::Originate,
+            || {
                 let Some((previous, branch)) = self.branches.remove_entry(key) else {
-                    return;
+                    return false;
                 };
                 #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "materialized or emitter state groups its data by branch; move it to the branch in https://app.clickup.com/t/86bd1z3bd"))]
                 let mut entries = (**state.publications.entries.load()).clone();
                 entries.remove(&previous);
                 entries.insert(key.clone(), branch.published.clone());
                 self.branches.insert(key.clone(), branch);
-                state.advance_branch_generation();
                 state.publications.entries.store(StdArc::new(entries));
+                // Advanced once the change is published, so a waiter that reads the new generation
+                // reads the change too.
+                state.advance_branch_generation();
                 state.advance_revision();
-            })
+                true
+            },
+        )?;
+        if rebound {
+            state.announce_held_branches();
+        }
+        Ok(())
     }
 
     #[cfg_attr(
@@ -912,18 +978,26 @@ impl MaterializedRelayStateOriginator {
                     }
                 });
         }
-        state
-            .assignment
-            .authorize_exclusive(self.assignment, StateCapability::Originate, || {
+        let first_row = state.assignment.authorize_exclusive(
+            self.assignment,
+            StateCapability::Originate,
+            || {
                 let branch = MaterializedBranchRecord::new(record, key, state.held_state.as_ref());
                 #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "materialized or emitter state groups its data by branch; move it to the branch in https://app.clickup.com/t/86bd1z3bd"))]
                 let mut entries = (**state.publications.entries.load()).clone();
                 entries.insert(key.clone(), branch.published.clone());
                 self.branches.insert(key.clone(), branch);
-                state.advance_branch_generation();
                 state.publications.entries.store(StdArc::new(entries));
-                Some(state.advance_revision())
-            })
+                // Advanced once the change is published, so a waiter that reads the new generation
+                // reads the change too.
+                state.advance_branch_generation();
+                state.advance_revision()
+            },
+        )?;
+        // A branch's first row changes which branches hold one, so it wakes the messages that
+        // `REQUIRED WAIT` parked for this unit; a newer row of a branch that holds one does not.
+        state.announce_held_branches();
+        Ok(Some(first_row))
     }
 
     #[cfg_attr(
@@ -939,9 +1013,10 @@ impl MaterializedRelayStateOriginator {
         key: &Option<BranchKey>,
     ) -> Result<Option<u64>, Report<super::StateAuthorityError>> {
         let state = &self.read.state;
-        state
-            .assignment
-            .authorize_exclusive(self.assignment, StateCapability::Originate, || {
+        let removed = state.assignment.authorize_exclusive(
+            self.assignment,
+            StateCapability::Originate,
+            || {
                 let branch = self.branches.remove(key)?;
                 branch.published.store(None);
                 #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "materialized or emitter state groups its data by branch; move it to the branch in https://app.clickup.com/t/86bd1z3bd"))]
@@ -950,7 +1025,12 @@ impl MaterializedRelayStateOriginator {
                 state.publications.entries.store(StdArc::new(entries));
                 state.advance_branch_generation();
                 Some(state.advance_revision())
-            })
+            },
+        )?;
+        if removed.is_some() {
+            state.announce_held_branches();
+        }
+        Ok(removed)
     }
 }
 
@@ -976,6 +1056,13 @@ impl ReplicatedMaterializedRelayState {
     fn advance_branch_generation(&self) {
         self.branch_generation
             .checked_advance("one process cannot apply 2^64 branch lifecycle changes to one relay");
+    }
+
+    /// Wakes the waiters of a change of which branches hold a row here. It is called once the
+    /// changed membership and its branch generation are published, so a waiter that the
+    /// notification wakes reads the change.
+    fn announce_held_branches(&self) {
+        self.held_branch_changes.notify_waiters();
     }
 }
 
@@ -1075,7 +1162,8 @@ impl MaterializedRelaySnapshotInstaller {
                     published.store(None);
                 }
                 self.read.state.publications.entries.store(StdArc::new(entries));
-                self.read
+                let previous_branch_generation = self
+                    .read
                     .state
                     .branch_generation
                     .fetch_max(restored.branch_generation, Ordering::SeqCst);
@@ -1085,10 +1173,16 @@ impl MaterializedRelaySnapshotInstaller {
                     .fetch_max(restored.fence, Ordering::SeqCst);
                 self.read.state.current_lsm.adopt(restored.revision);
                 *self.read.state.sealed.lock() = None;
-                Ok(())
+                Ok(restored.branch_generation > previous_branch_generation)
             },
         );
-        installation.change_context(RuntimeStateOperationError::Authority)?
+        let held_branches_changed =
+            installation.change_context(RuntimeStateOperationError::Authority)??;
+        // A snapshot of a newer branch lifecycle may hold other branches than the one it replaced.
+        if held_branches_changed {
+            self.read.state.announce_held_branches();
+        }
+        Ok(())
     }
 }
 

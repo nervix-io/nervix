@@ -1613,6 +1613,19 @@ impl RelayBoundaryServices {
                 .is_some_and(|gate| gate.is_engaged())
     }
 
+    /// The gates of [`Self::dispatch_is_fenced`] that fence `unit` now: a dependency read of the
+    /// unit's materialized state stays parked until each of them opens.
+    pub(super) fn engaged_dispatch_gates(&self, unit: Unit) -> Vec<Arc<RelayDispatchGate>> {
+        [
+            Some(self.fanout.dispatch_gate()),
+            self.unit_dispatch_gate(unit).cloned(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|gate| gate.is_engaged())
+        .collect()
+    }
+
     /// Whether `node_id` owns `unit`. Only a standalone runtime owns an unplaced unit.
     pub(super) fn is_owned_by(&self, node_id: Option<&ClusterNodeName>, unit: Unit) -> bool {
         let owners = self.owners.load();

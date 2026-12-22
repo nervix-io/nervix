@@ -14,8 +14,8 @@
     nervix_lint,
     nervix::context(
         recurring,
-        reason = "a replica task's catch-up round runs every replication poll interval and on \
-                  every announcement that wakes the task"
+        reason = "a replica task's catch-up round runs when the task starts and on every owner \
+                  announcement that wakes it"
     )
 )]
 

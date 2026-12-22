@@ -28,7 +28,7 @@ use nervix_models::DiscardedWorkKind;
 use super::{
     capacity_attempt::{CapacityAttempt, DetachedAttempt},
     entity_drop,
-    materialized_read::MaterializedStateWait,
+    materialized_wait::MaterializedStateWait,
     processor_branch_events::{BranchCommands, beside_commands},
     processor_partition_moves::{
         ClaimProgress, ClaimProgressOutcome, HolderKeyRequest, HolderStepStart,
@@ -522,6 +522,15 @@ enum UnitItem {
     Input(ProcessorBranchInput),
     Inputs(VecDeque<ProcessorBranchInput>),
     Command(ProcessorNodeCommand),
+}
+
+/// Resolves once what a pending restore's failed attempt waits for arrived, so its next attempt is
+/// due; never while it has nothing to wait for.
+async fn until_restore_due(restore: &mut Option<PendingProcessorBranchRestore>) {
+    match restore {
+        Some(restore) => restore.until_due().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Waits until the restore attempt in progress no longer waits for capacity; pending while no
@@ -1455,8 +1464,8 @@ async fn run_processor_branch_task(
         )
     );
     let domain_clock = branch.domain_clock.clone();
-    let mut materialized_wait =
-        MaterializedStateWait::new(&runtime_handle.inner.materialized_state_changed);
+    // Made once a message parks on a required row, and kept while messages stay parked.
+    let mut materialized_wait = None::<MaterializedStateWait>;
     quiesce_gauges.observe(&branch, &processor);
     let stop_mode;
     let mut handoff_execution_snapshot = None;
@@ -1534,6 +1543,27 @@ async fn run_processor_branch_task(
         };
         let has_buffer_deadlines = !buffer_deadlines.is_empty();
         let has_pending_materialized = branch.processor_has_pending_materialized(&processor);
+        // Parked messages wait only under a registration made before the reads that parked them,
+        // on every input those reads consulted. Otherwise the task registers and reads them again
+        // at once.
+        let retry_parked_now = if has_pending_materialized && !ownership_frozen {
+            let scope = branch.parked_materialized_scope(&processor);
+            match materialized_wait.as_ref() {
+                Some(registered) if registered.covers(&scope) => false,
+                _ => {
+                    materialized_wait = Some(MaterializedStateWait::register(
+                        &runtime_handle,
+                        &domain,
+                        scope,
+                    ));
+                    true
+                }
+            }
+        } else {
+            // Nothing waits: the task keeps no registration, and asks no other node about its units.
+            materialized_wait = None;
+            false
+        };
         nervix_primitives::select! {
             biased;
             command = commands.recv() => {
@@ -1616,13 +1646,16 @@ async fn run_processor_branch_task(
                     }
                 }
             }
-            _ = async {
-                nervix_primitives::select! {
-                    () = materialized_wait.changed() => {}
-                    _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "REQUIRED WAIT recheck in a branch task (hybrid). https://app.clickup.com/t/86bd9guq8", sleep(runtime_handle.inner.state_replication_poll_interval)) => {}
+            () = async {
+                if let Some(registered) = materialized_wait.as_mut()
+                    && !retry_parked_now
+                {
+                    registered.changed().await;
                 }
             }, if has_pending_materialized && !ownership_frozen => {
-                materialized_wait.register_again();
+                if let Some(registered) = materialized_wait.as_mut() {
+                    registered.arm();
+                }
                 beside_commands!(commands, branch, events, now, |node| {
                     branch.retry_processor_parked(node)
                 });
@@ -1649,8 +1682,10 @@ async fn run_processor_branch_task(
                 // A generation releases everything the branch can release now, including parked
                 // messages whose materialized dependency arrived after they were parked, which the
                 // flush retries first.
-                if branch.processor_has_pending_materialized(&processor) {
-                    materialized_wait.register_again();
+                if branch.processor_has_pending_materialized(&processor)
+                    && let Some(registered) = materialized_wait.as_mut()
+                {
+                    registered.arm();
                 }
                 let now = flush_snapshot.now();
                 let flushed = beside_commands!(commands, branch, events, now, |node| {

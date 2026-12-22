@@ -534,33 +534,18 @@ impl Runtime {
                     next_holdings_recheck = Instant::now() + holdings_recheck_interval;
                     continue;
                 }
-                if let Some(moves) = run.moves.as_mut()
-                    && moves
-                        .next_wake()
-                        .is_some_and(|wake_at| Instant::now() >= wake_at)
-                {
-                    moves.wake(&run.runtime);
-                    continue;
-                }
                 // A frozen unit rechecks nothing. Its freeze's change wakes it to look again.
-                let recheck = (!frozen && rechecks_holdings).then_some(next_holdings_recheck);
-                let sleep = run
-                    .moves
-                    .as_ref()
-                    .and_then(|moves| moves.next_wake())
-                    .into_iter()
-                    .chain(recheck)
-                    .min()
-                    .map(|wake_at| {
-                        wake_at
-                            .checked_duration_since(Instant::now())
-                            .unwrap_or(Duration::ZERO)
-                    });
+                let sleep = (!frozen && rechecks_holdings).then(|| {
+                    next_holdings_recheck
+                        .checked_duration_since(Instant::now())
+                        .unwrap_or(Duration::ZERO)
+                });
                 let mut wake = RuntimeWake::never();
                 if let Some(sleep) = sleep {
-                    match nervix_primitives::expect_lint!(
-                        nervix::undeclared_timer,
-                        "Rechecks partition claims and persisted revisions alongside the branch expiry scan. https://app.clickup.com/t/86bd9guq8",
+                    match nervix_primitives::declare_timer!(
+                        deadline,
+                        "Wakes the unit for its branch expiry scan while its parametrizer's keys \
+                         move between units",
                         RuntimeWake::after(sleep)
                     ) {
                         Ok(scheduled) => wake = scheduled,

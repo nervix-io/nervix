@@ -109,16 +109,11 @@ fn publish_current_assignment(runtime: &Runtime, placement: &RuntimeStatePlaceme
 
 #[nervix_primitives::test(start_paused = true)]
 async fn branch_lifecycle_confirmation_keeps_its_replica_minimum_and_generation() {
-    let mut settings = RuntimeSettings::default();
-    settings.data_plane =
-        nervix_models::DataPlaneSettings::resolve(nervix_models::DataPlaneSettingOverrides {
-            replication_poll: Some(Duration::from_secs(5)),
-            ..Default::default()
-        })
-        .assured("the replication poll override is valid");
-    let runtime =
-        Runtime::with_environment(RuntimeEnvironment::transient(Executor::default()), settings)
-            .assured("the transient runtime starts");
+    let runtime = Runtime::with_environment(
+        RuntimeEnvironment::transient(Executor::default()),
+        RuntimeSettings::default(),
+    )
+    .assured("the transient runtime starts");
     let local = named::<ClusterNodeName>("node-1");
     let first_replica = named::<ClusterNodeName>("node-2");
     let second_replica = named::<ClusterNodeName>("node-3");

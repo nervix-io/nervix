@@ -66,6 +66,8 @@ enum Message {
     ForcedDiscard(crate::DiscardForcedOwnershipRecoveryRequest),
     KafkaStart(crate::KafkaStartRequest),
     KafkaStartResponse(Result<crate::KafkaStartResponse, RemoteOperationFailure>),
+    UnitsAwaited(MaterializedUnitsAwaitedRequest),
+    UnitsChanged(MaterializedUnitsAwaitedResponse),
 }
 
 struct Messages<'a> {
@@ -110,6 +112,17 @@ impl<'a> Messages<'a> {
 
     fn number(&mut self) -> u64 {
         self.arbitrary.entropy().any_u64()
+    }
+
+    fn unit_branches(&mut self) -> MaterializedUnitBranches {
+        if self.arbitrary.entropy().flag() {
+            MaterializedUnitBranches::Held {
+                instance: self.number(),
+                branch_generation: self.number(),
+            }
+        } else {
+            MaterializedUnitBranches::Absent
+        }
     }
 
     fn digest(&mut self) -> [u8; 32] {
@@ -587,6 +600,33 @@ impl<'a> Messages<'a> {
                 };
                 Message::ForcedPrepared(response)
             }
+            19 => {
+                let count = self.arbitrary.entropy().count(4);
+                let mut units = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let known = if self.arbitrary.entropy().flag() {
+                        Some(self.unit_branches())
+                    } else {
+                        None
+                    };
+                    units.push(AwaitedMaterializedUnit {
+                        placement: self.placement(),
+                        known,
+                    });
+                }
+                Message::UnitsAwaited(MaterializedUnitsAwaitedRequest { units })
+            }
+            20 => {
+                let count = self.arbitrary.entropy().count(4);
+                let mut changed = Vec::with_capacity(count);
+                for _ in 0..count {
+                    changed.push(ChangedMaterializedUnit {
+                        placement: self.placement(),
+                        branches: self.unit_branches(),
+                    });
+                }
+                Message::UnitsChanged(MaterializedUnitsAwaitedResponse { changed })
+            }
             _ => {
                 let nanos = self
                     .arbitrary
@@ -772,6 +812,24 @@ impl Message {
                     assert_checkpoint_keys(actual, expected);
                 }
             }
+            Self::UnitsAwaited(m) => {
+                let decoded = round_trip(executor, MaterializedUnitsAwaitedRequest::CLASS, m).await;
+                for (actual, expected) in decoded.units.iter().zip(&m.units) {
+                    assert_remote_keys_eq(
+                        &actual.placement.branch_key,
+                        &expected.placement.branch_key,
+                    );
+                }
+            }
+            Self::UnitsChanged(m) => {
+                let decoded = round_trip(executor, MaterializedUnitsAwaitedRequest::CLASS, m).await;
+                for (actual, expected) in decoded.changed.iter().zip(&m.changed) {
+                    assert_remote_keys_eq(
+                        &actual.placement.branch_key,
+                        &expected.placement.branch_key,
+                    );
+                }
+            }
         }
     }
 
@@ -809,6 +867,8 @@ impl Message {
             }
             Self::Confirm(m) => damaged!(m, ConfirmOwnershipHandoffStateRequest::CLASS),
             Self::CaptureResponse(m) => damaged!(m, CaptureOwnershipHandoffStateRequest::CLASS),
+            Self::UnitsAwaited(m) => damaged!(m, MaterializedUnitsAwaitedRequest::CLASS),
+            Self::UnitsChanged(m) => damaged!(m, MaterializedUnitsAwaitedRequest::CLASS),
         }
     }
 }

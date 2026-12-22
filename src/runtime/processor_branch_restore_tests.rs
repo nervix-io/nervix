@@ -2513,7 +2513,7 @@ async fn a_handoff_during_restore_processes_queued_input_in_the_restored_branche
 
 /// Handed-over branches resume only under the lifecycle they belong to. Without that lifecycle,
 /// or when a branch began after the lifecycle revision this node holds, the restore installs
-/// nothing and keeps every handed-over branch for a later attempt.
+/// nothing and keeps every handed-over branch for the attempt that the lifecycle's arrival starts.
 #[nervix_primitives::test]
 async fn handed_over_branches_resume_only_under_the_lifecycle_they_belong_to() {
     let fixture = OpenWindowFixture::new();
@@ -2530,11 +2530,7 @@ async fn handed_over_branches_resume_only_under_the_lifecycle_they_belong_to() {
         pending_materialized: VecDeque::new(),
     };
 
-    let mut without_lifecycle = PendingProcessorBranchRestore::new(
-        vec![handoff()],
-        nervix_models::DataPlaneSettings::default(),
-        nervix_connector::RetryBackoffSettings::default(),
-    );
+    let mut without_lifecycle = PendingProcessorBranchRestore::new(vec![handoff()]);
     let unavailable = attempt_once(
         &mut without_lifecycle,
         &context,
@@ -2549,8 +2545,8 @@ async fn handed_over_branches_resume_only_under_the_lifecycle_they_belong_to() {
         ProcessorBranchTaskError::HandedOffLifecycleUnavailable
     ));
     assert!(
-        without_lifecycle.retry_at() > Instant::now(),
-        "a failed attempt waits for its backoff"
+        !without_lifecycle.attempt_due() && !without_lifecycle.has_failed(),
+        "a restore whose lifecycle has not arrived waits for the lifecycle, with no timer"
     );
     assert_eq!(without_lifecycle.into_handoffs().len(), 1);
 
@@ -2566,11 +2562,7 @@ async fn handed_over_branches_resume_only_under_the_lifecycle_they_belong_to() {
             }],
         )
         .await;
-    let mut after_lifecycle = PendingProcessorBranchRestore::new(
-        vec![handoff()],
-        nervix_models::DataPlaneSettings::default(),
-        nervix_connector::RetryBackoffSettings::default(),
-    );
+    let mut after_lifecycle = PendingProcessorBranchRestore::new(vec![handoff()]);
     let after = attempt_once(
         &mut after_lifecycle,
         &context,
@@ -2601,6 +2593,73 @@ async fn handed_over_branches_resume_only_under_the_lifecycle_they_belong_to() {
     );
 }
 
+/// A handed-over restore whose lifecycle has not arrived waits for it with no timer: nothing else
+/// makes its next attempt due, and a lifecycle this node installs while the failed attempt still
+/// runs makes it due at once.
+#[nervix_primitives::test]
+async fn a_handed_over_restore_continues_once_a_lifecycle_is_installed() {
+    use futures_util::FutureExt as _;
+
+    let fixture = OpenWindowFixture::new();
+    let directory = tempfile::tempdir().expect("the state directory opens");
+    let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
+    let context = ProcessorRuntimeContext::new(runtime.clone(), domain.clone());
+    let mut instances = ProcessorBranches::new();
+    let mut last_persisted_lru_lsm = 0;
+    let mut restore = PendingProcessorBranchRestore::new(vec![ProcessorBranchHandoff {
+        key: string_branch_key("tenant", "alpha"),
+        restored_at: Timestamp::from_unix_nanos(2_000),
+        incarnation: 6,
+        pending_materialized: VecDeque::new(),
+    }]);
+
+    let mut attempt = restore.begin(&context, &fixture.template);
+    while let AttemptProgress::Waiting = attempt.run_until_waiting().await {
+        attempt.until_no_longer_waiting().await;
+    }
+    let unavailable = restore
+        .finish(
+            attempt,
+            &context,
+            &fixture.template,
+            &mut instances,
+            &mut last_persisted_lru_lsm,
+        )
+        .expect_err("handed-over branches need the lifecycle they belong to");
+    assert!(matches!(
+        unavailable.current_context(),
+        ProcessorBranchTaskError::HandedOffLifecycleUnavailable
+    ));
+    assert!(
+        restore.until_due().now_or_never().is_none(),
+        "nothing but a lifecycle's installation makes the next attempt due"
+    );
+
+    let mut attempt = restore.begin(&context, &fixture.template);
+    // The lifecycle arrives after the attempt read the node's lifecycles and before it ends.
+    runtime.announce_branch_lifecycles();
+    while let AttemptProgress::Waiting = attempt.run_until_waiting().await {
+        attempt.until_no_longer_waiting().await;
+    }
+    let unavailable = restore
+        .finish(
+            attempt,
+            &context,
+            &fixture.template,
+            &mut instances,
+            &mut last_persisted_lru_lsm,
+        )
+        .expect_err("the attempt read the node before the lifecycle arrived");
+    assert!(matches!(
+        unavailable.current_context(),
+        ProcessorBranchTaskError::HandedOffLifecycleUnavailable
+    ));
+    timeout(WAIT, restore.until_due())
+        .await
+        .expect("a lifecycle installed while the attempt ran makes the next attempt due");
+    assert!(restore.attempt_due() && !restore.has_failed());
+}
+
 /// A processor whose lifecycle checkpoint names no branch, because every branch it had was removed,
 /// restores at once: the attempt has nothing to build or wait for, installs nothing, and takes the
 /// lifecycle's revision so that the task does not write the same lifecycle again.
@@ -2613,11 +2672,7 @@ async fn a_lifecycle_that_names_no_branch_restores_at_once_and_installs_nothing(
     let context = ProcessorRuntimeContext::new(runtime.clone(), domain.clone());
     let mut instances = ProcessorBranches::new();
     let mut last_persisted_lru_lsm = 0;
-    let mut restore = PendingProcessorBranchRestore::new(
-        Vec::new(),
-        nervix_models::DataPlaneSettings::default(),
-        nervix_connector::RetryBackoffSettings::default(),
-    );
+    let mut restore = PendingProcessorBranchRestore::new(Vec::new());
 
     let mut attempt = restore.begin(&context, &fixture.template);
     let progress = attempt.run_until_waiting().await;
@@ -2974,4 +3029,65 @@ async fn a_processor_offers_its_branches_once_an_assignment_gives_it_a_replica()
         .stop(TaskStopWait::Finish { report_after: WAIT })
         .await
         .expect("the fixture relay owner stops");
+}
+
+#[cfg(feature = "shuttle")]
+mod shuttle_checks {
+    use nervix_model_harness::shuttle::check_interleavings;
+    use nervix_primitives::{
+        sync::atomic::{AtomicBool, Ordering},
+        task,
+    };
+
+    use super::*;
+
+    /// A handed-over restore whose lifecycle is installed while its attempt runs. The installer
+    /// makes the lifecycle readable and then announces it; the attempt subscribes before it reads
+    /// the node's lifecycles. In every interleaving the attempt either reads the installed
+    /// lifecycle, or fails and waits for an announcement the installation has still to make, so the
+    /// restore never waits for what already arrived.
+    fn a_lifecycle_installed_beside_a_running_attempt() {
+        shuttle::future::block_on(async {
+            let runtime = Runtime::default();
+            let installed = Arc::new(AtomicBool::new(false));
+            let installer = task::spawn({
+                let runtime = runtime.clone();
+                let installed = installed.clone();
+                async move {
+                    installed.store(true, Ordering::SeqCst);
+                    runtime.announce_branch_lifecycles();
+                }
+            });
+            let mut restore = PendingProcessorBranchRestore::new(vec![ProcessorBranchHandoff {
+                key: string_branch_key("tenant", "alpha"),
+                restored_at: Timestamp::from_unix_nanos(2_000),
+                incarnation: 6,
+                pending_materialized: VecDeque::new(),
+            }]);
+            loop {
+                restore.subscribe(&runtime);
+                // The attempt reads the node's lifecycles once it subscribed.
+                if installed.load(Ordering::SeqCst) {
+                    break;
+                }
+                restore.failed(&Report::new(
+                    ProcessorBranchTaskError::HandedOffLifecycleUnavailable,
+                ));
+                assert!(
+                    !restore.has_failed(),
+                    "a lifecycle that has not arrived is waited for"
+                );
+                restore.until_due().await;
+                assert!(restore.attempt_due());
+            }
+            installer
+                .await
+                .assured("Shuttle fails the whole execution when a model task panics");
+        });
+    }
+
+    #[test]
+    fn shuttle_a_handed_over_restore_waits_for_a_lifecycle_installed_beside_its_attempt() {
+        check_interleavings(a_lifecycle_installed_beside_a_running_attempt);
+    }
 }
