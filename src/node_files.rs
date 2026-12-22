@@ -125,6 +125,13 @@ const STORAGE_FAULTS: &[i32] = &[
 
 /// The storage fault `error` reports, looking through the errors that wrap an operating-system
 /// error, such as the path a temporary-file library attaches.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "walks the source chain of an error that a failed storage call returned; a \
+                  source accessor only borrows its wrapped cause"
+    )
+)]
 fn storage_fault_code(error: &io::Error) -> Option<i32> {
     let mut next: Option<&(dyn Error + 'static)> = Some(error);
     while let Some(current) = next {
@@ -183,6 +190,13 @@ impl NodeFiles {
 
     /// Run one storage `operation` on a node-owned `file`. A storage fault reaches the owner
     /// before the error returns to the caller.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "runs the one storage call its owner passes, in that owner's own blocking \
+                      job or reader, exactly once"
+        )
+    )]
     pub fn attempt<T>(
         &self,
         file: NodeFile,
@@ -214,6 +228,11 @@ impl NodeFiles {
         }
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "hands a storage fault to the node's fatal decision, which \
+                                   records it and may never return; ordinary errors call nothing")
+    )]
     fn observe(&self, file: NodeFile, operation: NodeFileOperation, error: io::Error) -> io::Error {
         if let Some(code) = storage_fault_code(&error)
             && let Some(owner) = &self.owner
@@ -289,6 +308,13 @@ impl<W: Write> Write for NodeFileWriter<W> {
 }
 
 #[cfg(feature = "testing")]
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        outside,
+        reason = "the testing harness arms injected storage faults; they are not product state"
+    )
+)]
 mod injection {
     use std::io;
 
@@ -315,7 +341,12 @@ mod injection {
             file: NodeFile,
             operation: NodeFileOperation,
         ) -> Option<io::Error> {
-            let mut armed = self.armed.lock();
+            let mut armed = nervix_primitives::expect_lint!(
+                nervix::sync_acquisition,
+                "a testing build checks the faults a scenario armed once per storage call; the \
+                 short list is held only to find and remove one entry",
+                self.armed.lock(),
+            );
             let position = armed.iter().position(|fault| *fault == (file, operation))?;
             armed.swap_remove(position);
             Some(io::Error::from_raw_os_error(libc::EIO))
