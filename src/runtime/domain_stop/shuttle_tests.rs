@@ -258,7 +258,7 @@ fn shuttle_a_held_stop_report_answers_once_the_teardown_ends() {
             let teardown = nervix_primitives::task::spawn(async move {
                 tearing.record_stop_cuts(&torn, TEARDOWN);
                 nervix_primitives::task::yield_now().await;
-                tearing.complete_stop_ledger(&torn, TEARDOWN);
+                tearing.complete_stop_ledger(&torn, TEARDOWN, &StopCuts::default());
             });
             teardown.await.assured(CHECK_TASK_JOINS);
             let answer = question.await.assured(CHECK_TASK_JOINS);

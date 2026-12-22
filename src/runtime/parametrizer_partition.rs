@@ -54,8 +54,8 @@ use nervix_recovery::Reported as _;
 
 use self::{followers::PartitionFollowers, transition::OwnerTransition};
 use super::{
-    BranchKey, BranchRegistry, BranchSnapshotEntry, NodeSave, PersistedRuntimeStateEntry,
-    RelayPartitioning, Runtime,
+    BranchKey, BranchRegistry, BranchSnapshotEntry, PersistedRuntimeStateEntry, RelayPartitioning,
+    Runtime,
     partition_claims::{PartitionClaimError, UnitPartitionTransition},
     partition_holdings::HoldingsTracker,
 };

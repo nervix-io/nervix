@@ -25,7 +25,7 @@ use crate::{
     sync::{
         AtomicWaker, Notify,
         atomic::{AtomicBool, Ordering},
-        watch,
+        broadcast, watch,
     },
     thread,
 };
@@ -251,6 +251,94 @@ fn shuttle_reaches_a_send_between_a_read_and_marking_the_value_seen() {
 #[test]
 fn shuttle_marking_the_value_seen_before_reading_never_misses_a_send() {
     shuttle::check_dfs(mark_seen_then_read, None);
+}
+
+/// A state whose publisher announces its change to every receiver.
+struct Announced {
+    done: AtomicBool,
+    changes: broadcast::Sender<u8>,
+    /// Keeps the channel from refusing an announcement nobody else subscribed for yet.
+    _observer: broadcast::Receiver<u8>,
+}
+
+impl Announced {
+    fn new() -> Arc<Self> {
+        let (changes, observer) = broadcast::channel(1);
+        Arc::new(Self {
+            done: AtomicBool::new(false),
+            changes,
+            _observer: observer,
+        })
+    }
+
+    fn start_publisher(self: &Arc<Self>) -> thread::JoinHandle<()> {
+        let announced = Arc::clone(self);
+        thread::spawn(move || {
+            announced.done.store(true, Ordering::SeqCst);
+            announced
+                .changes
+                .send(1)
+                .assured("the state holds a receiver of its own");
+        })
+    }
+}
+
+fn read_then_subscribe_to_the_announcement() {
+    let announced = Announced::new();
+    let publisher = announced.start_publisher();
+    block_on(async {
+        let done = announced.done.load(Ordering::SeqCst);
+        let mut changes = announced.changes.subscribe();
+        if !done {
+            let change = changes.recv().await;
+            assert_eq!(change, Ok(1));
+        }
+    });
+    publisher.join().assured(PUBLISHER_JOINS);
+}
+
+fn subscribe_to_the_announcement_then_read() {
+    let announced = Announced::new();
+    let publisher = announced.start_publisher();
+    block_on(async {
+        let mut changes = announced.changes.subscribe();
+        let done = announced.done.load(Ordering::SeqCst);
+        if !done {
+            let change = changes.recv().await;
+            assert_eq!(change, Ok(1));
+        }
+    });
+    publisher.join().assured(PUBLISHER_JOINS);
+}
+
+#[test]
+fn shuttle_reaches_an_announcement_between_a_read_and_the_subscription() {
+    assert!(
+        some_schedule_deadlocks(read_then_subscribe_to_the_announcement),
+        "a receiver that subscribes after it reads must miss an announcement in some schedule"
+    );
+}
+
+#[test]
+fn shuttle_subscribing_before_reading_never_misses_an_announcement() {
+    shuttle::check_dfs(subscribe_to_the_announcement_then_read, None);
+}
+
+/// The last sender is dropped while a receiver waits for a value. In every order the wait ends: the
+/// receiver registers before it looks at the channel, so a drop between the two still wakes it.
+fn the_last_sender_is_dropped_while_a_receiver_waits() {
+    let (sender, mut receiver) = broadcast::channel::<u8>(1);
+    let dropper = thread::spawn(move || drop(sender));
+    let ended = block_on(receiver.recv());
+    assert_eq!(ended, Err(broadcast::error::RecvError::Closed));
+    dropper
+        .join()
+        .assured("the dropper only drops a sender, which cannot panic");
+}
+
+#[test]
+fn shuttle_a_receiver_never_misses_the_last_senders_drop() {
+    shuttle::check_dfs(the_last_sender_is_dropped_while_a_receiver_waits, None);
 }
 
 /// The state a waiting task reads, and the waker registration its publisher wakes after changing

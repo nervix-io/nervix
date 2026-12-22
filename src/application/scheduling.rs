@@ -58,6 +58,7 @@ use crate::{
     runtime::OwnershipHandoffError,
 };
 
+mod domains_elsewhere;
 mod settings;
 pub use settings::{ReplicaCount, SchedulingSettings};
 
@@ -1487,7 +1488,7 @@ impl SessionServiceImpl {
             .runtime_admission
             .begin_installation(&self.inner.drain_support_shutdown)
             .await;
-        let report = self.inner.runtime.save_local_node().await;
+        let report = self.save_beside_other_nodes().await;
         drop(installation_turn);
         for (domain, cuts) in &report.cuts {
             for cut in cuts.list() {

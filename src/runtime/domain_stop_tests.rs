@@ -225,19 +225,87 @@ async fn a_node_reports_what_its_stop_cut_only_once_its_teardown_ended() {
          snapshot"
     );
     assert!(futures_util::poll!(answer.as_mut()).is_pending());
-    runtime.complete_stop_ledger(&domain, teardown);
+    // The domain's emitters answer what they still held only as the teardown ends them.
+    let mut held_by_emitters = nervix_models::StopCuts::default();
+    held_by_emitters.add(
+        NodeRef::new(
+            nervix_models::ModelKind::Emitter,
+            named::<nervix_models::EmitterName>("published"),
+        ),
+        nervix_models::StopCutKind::EmitterUndelivered,
+        3,
+    );
+    runtime.complete_stop_ledger(&domain, teardown, &held_by_emitters);
     assert_eq!(
         runtime.stop_report(&domain, 1),
-        Some(StopReportAnswer::Reported(
-            nervix_models::StopCuts::default()
-        ))
+        Some(StopReportAnswer::Reported(held_by_emitters.clone()))
     );
     assert_eq!(
         futures_util::poll!(answer.as_mut()),
-        std::task::Poll::Ready(StopReportAnswer::Reported(
-            nervix_models::StopCuts::default()
-        )),
+        std::task::Poll::Ready(StopReportAnswer::Reported(held_by_emitters)),
         "the teardown's end answers the held report at once"
+    );
+}
+
+/// An emitter's answer joins what the node recorded as the teardown began, and an emitter that runs
+/// as several units has one count of each kind.
+#[nervix_primitives::test]
+async fn a_completed_stop_reports_what_it_recorded_and_what_its_emitters_answered() {
+    use nervix_models::{EmitterName, JunctionName, ModelKind, StopCut, StopCutKind, StopCuts};
+
+    use super::super::{NodeQuiesceWorkGuard, emitter_task::cut_report::EmitterCut};
+
+    let runtime = Runtime::default();
+    let domain = domain(DOMAIN);
+    apply(&runtime, 1, state(DomainStatus::Running, None)).await;
+    let teardown = StopTeardown {
+        start_version: 1,
+        enforced: false,
+    };
+    let junction = NodeRef::new(ModelKind::Junction, named::<JunctionName>("forwarding"));
+    let counters = runtime.node_quiesce_counters(&domain, junction.clone());
+    let step = NodeQuiesceWorkGuard::begin(counters);
+    runtime.begin_stop_ledger(&domain, teardown);
+    runtime.record_stop_cuts(&domain, teardown);
+    // The step ends after the node recorded it, which changes nothing of what it recorded.
+    drop(step);
+
+    let emitter = NodeRef::new(ModelKind::Emitter, named::<EmitterName>("published"));
+    let mut held_by_emitters = StopCuts::default();
+    for unit in [
+        EmitterCut {
+            undelivered: 3,
+            in_hand: 0,
+            on_the_wire: false,
+        },
+        EmitterCut {
+            undelivered: 4,
+            in_hand: 1,
+            on_the_wire: true,
+        },
+    ] {
+        unit.list(&emitter, &mut held_by_emitters);
+    }
+    runtime.complete_stop_ledger(&domain, teardown, &held_by_emitters);
+
+    let Some(StopReportAnswer::Reported(reported)) = runtime.stop_report(&domain, 1) else {
+        panic!("the ended teardown reports what it cut");
+    };
+    let expected = [
+        (&emitter, StopCutKind::NodeBatches, 1),
+        (&emitter, StopCutKind::EmitterUndelivered, 7),
+        (&emitter, StopCutKind::PublishOnTheWire, 1),
+        (&junction, StopCutKind::NodeBatches, 1),
+    ]
+    .map(|(entity, kind, items)| StopCut {
+        entity: entity.clone(),
+        kind,
+        items,
+    });
+    assert_eq!(
+        reported,
+        StopCuts::from(expected.to_vec()),
+        "the report names each entity's work once"
     );
 }
 
@@ -361,25 +429,40 @@ fn a_teardown_cuts_each_kind_of_work_by_how_its_stop_ended() {
             Some(StopCutKind::NodeBatches),
             Some(StopCutKind::NodeWorkInMotion),
         ),
-        case(
-            StopWaitKind::EmitterBuffer,
-            ModelKind::Emitter,
-            Some(StopCutKind::EmitterUndelivered),
-            Some(StopCutKind::EmitterRecordsInMotion),
-        ),
-        // A publish on the wire and a relay admitting a batch are in motion as the teardown reads
-        // them, so each is cut under its own name either way.
+        // A relay admitting a batch is in motion as the teardown reads it, so it is cut under its
+        // own name either way.
         case(
             StopWaitKind::AdmittingRelay,
             ModelKind::Relay,
             Some(StopCutKind::RelayAdmitting),
             Some(StopCutKind::RelayAdmitting),
         ),
+        // The emitters of a completed stop go on until its teardown ends them, and then answer for
+        // themselves, so the view it reads before that counts none of their work. An enforced stop
+        // ends them wherever they are, and the view is all it knows.
+        case(
+            StopWaitKind::NodeWork,
+            ModelKind::Emitter,
+            None,
+            Some(StopCutKind::NodeWorkInMotion),
+        ),
+        case(
+            StopWaitKind::EmitterBuffer,
+            ModelKind::Emitter,
+            None,
+            Some(StopCutKind::EmitterRecordsInMotion),
+        ),
         case(
             StopWaitKind::PublishOnTheWire,
             ModelKind::Emitter,
+            None,
             Some(StopCutKind::PublishOnTheWire),
-            Some(StopCutKind::PublishOnTheWire),
+        ),
+        case(
+            StopWaitKind::EmitterRetry,
+            ModelKind::Emitter,
+            None,
+            Some(StopCutKind::EmitterUndelivered),
         ),
         // Held work keeps its own kind either way.
         case(
@@ -387,12 +470,6 @@ fn a_teardown_cuts_each_kind_of_work_by_how_its_stop_ended() {
             ModelKind::Junction,
             Some(StopCutKind::RequiredWaitMessages),
             Some(StopCutKind::RequiredWaitMessages),
-        ),
-        case(
-            StopWaitKind::EmitterRetry,
-            ModelKind::Emitter,
-            Some(StopCutKind::EmitterUndelivered),
-            Some(StopCutKind::EmitterUndelivered),
         ),
         case(
             StopWaitKind::RelayBatchesHeld,
@@ -541,19 +618,15 @@ async fn an_entity_has_one_count_of_each_kind_across_its_units() {
         kind,
         items,
     };
-    let teardown = |enforced| StopTeardown {
+    let enforced = StopTeardown {
         start_version: 1,
-        enforced,
+        enforced: true,
     };
 
-    // A completed stop's drain rested before either moved, so both are undelivered records, and
-    // they are different records: they add up.
-    let completed = runtime.teardown_cuts(&domain(DOMAIN), teardown(false));
-    assert_eq!(completed.list(), [cut(StopCutKind::EmitterUndelivered, 7)]);
     // An enforced stop names the records still to publish apart from the ones a retry holds.
-    let enforced = runtime.teardown_cuts(&domain(DOMAIN), teardown(true));
+    let cuts = runtime.teardown_cuts(&domain(DOMAIN), enforced);
     assert_eq!(
-        enforced.list(),
+        cuts.list(),
         [
             cut(StopCutKind::EmitterRecordsInMotion, 4),
             cut(StopCutKind::EmitterUndelivered, 3),
@@ -562,9 +635,9 @@ async fn an_entity_has_one_count_of_each_kind_across_its_units() {
 }
 
 /// A record its connector confirmed is no record the emitter holds, whatever else of its batch is
-/// left: neither ending of a stop counts it as cut.
+/// left, so an enforced stop does not count it as cut.
 #[nervix_primitives::test]
-async fn a_stop_counts_only_the_records_an_emitter_has_not_delivered() {
+async fn an_enforced_stop_counts_only_the_records_an_emitter_has_not_delivered() {
     use nervix_models::{EmitterName, StopCut, StopCutKind};
 
     use super::super::emitter_supervision::EmitterRetryKind;
@@ -581,12 +654,12 @@ async fn a_stop_counts_only_the_records_an_emitter_has_not_delivered() {
         kind,
         items: 2,
     };
-    let teardown = |enforced| StopTeardown {
+    let enforced = StopTeardown {
         start_version: 1,
-        enforced,
+        enforced: true,
     };
 
-    let moving = runtime.teardown_cuts(&domain(DOMAIN), teardown(true));
+    let moving = runtime.teardown_cuts(&domain(DOMAIN), enforced);
     assert_eq!(moving.list(), [cut(StopCutKind::EmitterRecordsInMotion)]);
 
     runtime.record_emitter_retry_with_backoff(
@@ -596,10 +669,8 @@ async fn a_stop_counts_only_the_records_an_emitter_has_not_delivered() {
         std::time::Duration::from_secs(60),
         EmitterRetryKind::Infrastructure,
     );
-    for enforced in [false, true] {
-        let held = runtime.teardown_cuts(&domain(DOMAIN), teardown(enforced));
-        assert_eq!(held.list(), [cut(StopCutKind::EmitterUndelivered)]);
-    }
+    let held = runtime.teardown_cuts(&domain(DOMAIN), enforced);
+    assert_eq!(held.list(), [cut(StopCutKind::EmitterUndelivered)]);
 }
 
 /// An emitter whose batch has no undelivered record left still has to finish it. Until then it

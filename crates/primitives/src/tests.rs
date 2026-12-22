@@ -10,6 +10,8 @@
 //! that the tracked locks keep the contracts of the locks they replace.
 
 #[cfg(all(feature = "native", not(feature = "loom")))]
+mod broadcast_channel;
+#[cfg(all(feature = "native", not(feature = "loom")))]
 mod families;
 mod findings;
 #[cfg(all(feature = "native", not(feature = "loom")))]
@@ -442,6 +444,12 @@ mod ordinary {
 
     #[cfg(feature = "native")]
     #[test]
+    fn the_broadcast_channel_keeps_its_contract() {
+        super::broadcast_channel::keeps_the_channel_contract();
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
     fn the_other_native_families_keep_their_contracts() {
         #[cfg(feature = "deloxide")]
         super::tracked_locks::detector_installed();
@@ -656,6 +664,12 @@ mod shuttle_mode {
     #[test]
     fn the_watch_channel_keeps_its_contract_under_shuttle() {
         shuttle::check_random(super::watch_channel::keeps_the_channel_contract, 1);
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn the_broadcast_channel_keeps_its_contract_under_shuttle() {
+        shuttle::check_random(super::broadcast_channel::keeps_the_channel_contract, 1);
     }
 
     #[cfg(feature = "native")]

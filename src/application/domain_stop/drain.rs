@@ -322,9 +322,8 @@ enum StepOutcome {
     Moved,
 }
 
-/// Whether a round rests: every node's settled view is quiet with every obligation complete, the
-/// same nodes answered both steps, and each node's motion stands where its confirming view counted
-/// it.
+/// Whether a round rests: the same nodes answered both steps, and each rests in its settled view
+/// since its confirming one.
 fn rested(
     confirming: &BTreeMap<ClusterNodeName, StopDrainStatus>,
     settled: &BTreeMap<ClusterNodeName, StopDrainStatus>,
@@ -336,7 +335,7 @@ fn rested(
         let Some(confirmed) = confirming.get(node) else {
             return false;
         };
-        if view.moving() || view.flush_obligations != 0 || view.motion != confirmed.motion {
+        if !view.rests_since(confirmed) {
             return false;
         }
     }

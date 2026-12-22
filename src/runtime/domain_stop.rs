@@ -17,9 +17,11 @@
 //! a node has in hand or queued, collected and route-buffered work a flush releases, batches a
 //! relay still delivers, records an emitter's next flush publishes, and a publish on the wire. It
 //! does not wait for held work, which only a timer or further input could move: messages a
-//! `REQUIRED WAIT` retains and records an emitter holds for a retry. Every observation reads the
-//! domain's relay admission sequences before and after everything else, as the local drain's does,
-//! so work that entered a relay while the view read shows as a relay admitting.
+//! `REQUIRED WAIT` retains and records an emitter holds for a retry. An emitter whose domain stops
+//! takes in what its relays deliver even while it holds records for a retry, so the records that
+//! wait behind a destination that is down come to rest in the emitter too. Every observation reads
+//! the domain's relay admission sequences before and after everything else, as the local drain's
+//! does, so work that entered a relay while the view read shows as a relay admitting.
 //!
 //! A node holds each step of the stop's drain registered with every owner of the domain's work, as
 //! a held domain question is, so it reads its view again only when work left an owner or an owner
@@ -65,9 +67,9 @@ pub(crate) struct StopLedgerEntry {
 enum StopLedgerProgress {
     /// The teardown began; what it cuts is not recorded yet.
     Begun,
-    /// What the teardown cuts is recorded while the domain's tasks still run. The tasks are still
-    /// ending: each emitter finishes what its client holds, and the final snapshot is being
-    /// written.
+    /// What the teardown cuts is recorded while the domain's tasks still run, apart from what a
+    /// completed stop's emitters answer as they end. The tasks are still ending: each emitter
+    /// finishes what its client holds, and the final snapshot is being written.
     Recorded(StopCuts),
     /// The teardown ended: every task ended and the final snapshot is written. Only now does the
     /// node report what it cut, so a stop answers once every node's teardown ended.
@@ -75,10 +77,13 @@ enum StopLedgerProgress {
 }
 
 impl StopLedgerProgress {
-    /// The progress once the teardown ended. A teardown that recorded nothing reports nothing.
-    fn torn_down(&mut self) {
+    /// The progress once the teardown ended, with what the domain's emitters answered they still
+    /// held as it ended them. A teardown that recorded nothing reports nothing.
+    fn torn_down(&mut self, held_by_emitters: &StopCuts) {
         if let Self::Recorded(cuts) = self {
-            *self = Self::TornDown(std::mem::take(cuts));
+            let mut cuts = std::mem::take(cuts);
+            cuts.extend(held_by_emitters.list());
+            *self = Self::TornDown(cuts);
         }
     }
 }
@@ -159,12 +164,18 @@ impl StopTeardown {
     /// The cut a teardown of this ending reports for one entry of the view it took as it began.
     /// Each state of motion an enforced stop ends is cut under its own name. Work in motion appears
     /// in a completed stop's view only when it moved after its drain rested. It is then cut as the
-    /// held work it has become, apart from a publish on the wire and a relay admitting a batch,
-    /// which are still in motion as the teardown reads them and are cut under their own names
-    /// either way. Held work keeps its own kind. A count of the whole domain names no entity and is
-    /// no cut.
+    /// held work it has become, apart from a relay admitting a batch, which is still in motion as
+    /// the teardown reads it and is cut under its own name either way. Held work keeps its own kind.
+    /// A count of the whole domain names no entity and is no cut.
+    ///
+    /// The view says nothing of a completed stop's emitters. They go on until the teardown ends
+    /// them, so a destination that returns can still take what the view lists, and each answers for
+    /// itself at its end what it still held.
     fn cut_of(self, entry: &StopWaitEntry) -> Option<StopCut> {
         let entity = entry.entity.as_ref()?;
+        if !self.enforced && entity.kind == ModelKind::Emitter {
+            return None;
+        }
         let kind = match entry.kind {
             StopWaitKind::AdmittingIngestor | StopWaitKind::ActiveGenerator => return None,
             StopWaitKind::PublishOnTheWire => StopCutKind::PublishOnTheWire,
@@ -451,8 +462,8 @@ impl Runtime {
     /// the domain's tasks still run: the committed revision that carries the ending also installs
     /// the stopped domain clock, which ends a processor's branch on its own and with it the count
     /// of what the branch held. A completed stop's teardown first lets a publish on the wire run to
-    /// its outcome. A domain this node runs no execution of, or whose teardown it already recorded,
-    /// needs nothing.
+    /// its outcome, and asks the domain's emitters only as it ends them what they still held. A
+    /// domain this node runs no execution of, or whose teardown it already recorded, needs nothing.
     pub(in crate::runtime) async fn capture_stop_teardowns(
         &self,
         domains: &BTreeMap<DomainName, DomainState>,
@@ -481,6 +492,12 @@ impl Runtime {
             self.begin_stop_ledger(domain, teardown);
             if !teardown.enforced {
                 Box::pin(self.finish_publishes_on_the_wire(domain)).await;
+            }
+            if !teardown.enforced
+                && let Some(execution) = self.inner.executions.get(domain)
+            {
+                // The list below leaves the emitters out, so from here on each keeps what fails.
+                execution.keep_emitter_failures();
             }
             self.record_stop_cuts(domain, teardown);
         }
@@ -564,8 +581,21 @@ impl Runtime {
     /// What the teardown of `domain` is about to cut: every entry of the domain's view as the
     /// teardown begins, as `teardown` reports it, and every payload an ingestor's quiesce buffer
     /// still retains. Units of one entity count what each holds, so the entity has one count for
-    /// each kind.
+    /// each kind. What a completed stop's emitters hold is not part of it: each answers for itself
+    /// as the teardown ends it.
     pub(in crate::runtime) fn teardown_cuts(
+        &self,
+        domain: &DomainName,
+        teardown: StopTeardown,
+    ) -> StopCuts {
+        let mut cuts = self.teardown_graph_cuts(domain, teardown);
+        cuts.extend(self.teardown_intake_cuts(domain, teardown).list());
+        cuts
+    }
+
+    /// The part of [`Self::teardown_cuts`] that the domain's ingestors hold, which a teardown reads
+    /// before it ends them.
+    pub(in crate::runtime) fn teardown_intake_cuts(
         &self,
         domain: &DomainName,
         teardown: StopTeardown,
@@ -573,7 +603,9 @@ impl Runtime {
         let view = self.observe_stopping_domain(domain);
         let mut cuts = StopCuts::default();
         for entry in &view.entries {
-            if let Some(cut) = teardown.cut_of(entry) {
+            if let Some(cut) = teardown.cut_of(entry)
+                && cut.entity.kind == ModelKind::Ingestor
+            {
                 cuts.add(cut.entity, cut.kind, cut.items);
             }
         }
@@ -591,17 +623,37 @@ impl Runtime {
         cuts
     }
 
+    /// The part of [`Self::teardown_cuts`] that everything behind the domain's ingestors holds.
+    pub(in crate::runtime) fn teardown_graph_cuts(
+        &self,
+        domain: &DomainName,
+        teardown: StopTeardown,
+    ) -> StopCuts {
+        let view = self.observe_stopping_domain(domain);
+        let mut cuts = StopCuts::default();
+        for entry in &view.entries {
+            if let Some(cut) = teardown.cut_of(entry)
+                && cut.entity.kind != ModelKind::Ingestor
+            {
+                cuts.add(cut.entity, cut.kind, cut.items);
+            }
+        }
+        cuts
+    }
+
     /// Records that the teardown of `domain` for the stop `teardown` serves ended: every task
     /// ended, each emitter finished what its client held and the final snapshot is written.
+    /// `held_by_emitters` is what the emitters the teardown asked still held at their end.
     pub(in crate::runtime) fn complete_stop_ledger(
         &self,
         domain: &DomainName,
         teardown: StopTeardown,
+        held_by_emitters: &StopCuts,
     ) {
         if let Some(mut entry) = self.inner.stop_ledgers.get_mut(domain)
             && entry.start_version == teardown.start_version
         {
-            entry.progress.torn_down();
+            entry.progress.torn_down(held_by_emitters);
         }
         self.inner.stop_ledgers_changed.notify_waiters();
     }

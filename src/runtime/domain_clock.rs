@@ -44,11 +44,11 @@ use thiserror::Error;
 
 #[cfg(test)]
 use super::VmExecutionContext;
-use super::{ObservedDomainTick, Runtime, local_save::NodeSave};
+use super::{ObservedDomainTick, Runtime};
 
 #[path = "domain_lifecycle.rs"]
 mod lifecycle;
-pub(super) use lifecycle::DomainTaskState;
+pub(super) use lifecycle::{DomainStopping, DomainTaskState};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub(crate) enum DomainClockAccessError {
@@ -292,9 +292,9 @@ impl DomainClockReadWatermark {
 #[derive(Debug)]
 struct DomainClockPublication {
     task_state: Option<DomainTaskState>,
-    /// Whether the node this clock runs on still serves, or saves what it holds to stop. A saving
-    /// node never serves again, so every replacement keeps a saving mark.
-    node: NodeSave,
+    /// Where the domain stops on account of the save of the node this clock runs on: nowhere while
+    /// that node serves. A saving node never serves again, so every replacement keeps the mark.
+    node_save: DomainStopping,
     installation: DomainClockInstallation,
     /// Shared with a replacement only when that replacement keeps the same generation installed,
     /// so reads of that generation cannot decrease even when they race the replacement. Every
@@ -307,7 +307,7 @@ impl DomainClockPublication {
     fn new(installation: DomainClockInstallation) -> Self {
         Self {
             task_state: None,
-            node: NodeSave::Serving,
+            node_save: DomainStopping::Nowhere,
             installation,
             watermark: Arc::new(DomainClockReadWatermark::new()),
         }
@@ -328,26 +328,27 @@ impl DomainClockPublication {
         {
             return Some(Self {
                 task_state: task_state.clone(),
-                node: self.node,
+                node_save: self.node_save,
                 installation: installation.clone(),
                 watermark: self.watermark.clone(),
             });
         }
         let mut successor = Self::new(installation.clone());
         successor.task_state = task_state.clone();
-        successor.node = self.node;
+        successor.node_save = self.node_save;
         Some(successor)
     }
 
-    /// The publication that marks this one's node as saving what it holds, or `None` when this
-    /// publication already carries the mark. It keeps the installation, so it shares the watermark.
-    fn saving(&self) -> Option<Self> {
-        if self.node == NodeSave::Saving {
+    /// The publication that says where the domain stops on account of its node's save, or `None`
+    /// when this publication already says so. It keeps the installation, so it shares the
+    /// watermark.
+    fn saving(&self, node_save: DomainStopping) -> Option<Self> {
+        if self.node_save == node_save {
             return None;
         }
         Some(Self {
             task_state: self.task_state.clone(),
-            node: NodeSave::Saving,
+            node_save,
             installation: self.installation.clone(),
             watermark: self.watermark.clone(),
         })
@@ -360,6 +361,10 @@ struct DomainClockInner {
     published: ArcSwap<DomainClockPublication>,
     /// Wakes logical waiters after every published replacement.
     changes: watch::Sender<()>,
+    /// Where the domain stops as the newest publication reads, for the tasks that follow it. A
+    /// stop, its cancellation and a node's save replace no installation, so `changes` says nothing
+    /// of them.
+    stopping: watch::Sender<DomainStopping>,
 }
 
 /// The lifecycle owner for one domain clock on one runtime node.
@@ -375,6 +380,7 @@ pub(crate) struct DomainClockLifecycle {
 impl DomainClockLifecycle {
     pub(in crate::runtime) fn new(domain: DomainName) -> Self {
         let (changes, _) = watch::channel(());
+        let (stopping, _) = watch::channel(DomainStopping::Nowhere);
         let published = ArcSwap::from_pointee(DomainClockPublication::new(
             DomainClockInstallation::Missing,
         ));
@@ -383,6 +389,7 @@ impl DomainClockLifecycle {
                 domain,
                 published,
                 changes,
+                stopping,
             }),
         }
     }
@@ -490,13 +497,13 @@ impl DomainClockLifecycle {
         self.replace_with_task_state(DomainClockInstallation::Missing, None);
     }
 
-    /// Marks this clock as running on a node that saves what it holds to stop. From now on the
-    /// domain reads as stopping on this node, whatever its committed status, and no later
-    /// replacement withdraws the mark.
-    pub(in crate::runtime) fn mark_node_saving(&self) {
+    /// Marks where the domain stops on account of this node's save, whatever its committed status:
+    /// nowhere while the node serves. No later replacement withdraws the mark. A node that saves
+    /// what it holds marks its clocks again when other nodes take the domain up or let it go.
+    pub(in crate::runtime) fn mark_node_saving(&self, stopping: DomainStopping) {
         loop {
             let current = self.inner.published.load();
-            let Some(successor) = current.saving() else {
+            let Some(successor) = current.saving(stopping) else {
                 return;
             };
             let previous = self
@@ -504,9 +511,26 @@ impl DomainClockLifecycle {
                 .published
                 .compare_and_swap(&*current, StdArc::new(successor));
             if StdArc::ptr_eq(&*previous, &*current) {
-                return;
+                break;
             }
         }
+        self.announce_stopping();
+    }
+
+    /// Tells the tasks that follow it where the domain stops, as this node's clock reads now.
+    ///
+    /// Every announcement reads the publication while it holds the channel's lock. So whichever of
+    /// two racing replacements announces last announces the newer publication, and the followers end
+    /// with what the clock reads.
+    fn announce_stopping(&self) {
+        self.inner.stopping.send_if_modified(|announced| {
+            let stopping = self.inner.published.load().stopping();
+            if *announced == stopping {
+                return false;
+            }
+            *announced = stopping;
+            true
+        });
     }
 
     pub(in crate::runtime) fn bind(&self) -> DomainClockAccessResult<DomainClock> {
@@ -601,6 +625,7 @@ impl DomainClockLifecycle {
         if installation_changed {
             self.inner.changes.send_replace(());
         }
+        self.announce_stopping();
     }
 }
 

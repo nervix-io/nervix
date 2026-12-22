@@ -313,7 +313,7 @@ impl Runtime {
             let mut next_expiration_scan = Instant::now() + scan_interval;
             let mut next_snapshot = Instant::now() + snapshot_interval;
             loop {
-                if *node_save.borrow() == NodeSave::Saving {
+                if node_save.borrow().is_saving() {
                     break;
                 }
                 nervix_primitives::select! {
@@ -324,7 +324,7 @@ impl Runtime {
                     ) => {},
                     _ = node_save.changed() => {},
                 }
-                if *node_save.borrow() == NodeSave::Saving {
+                if node_save.borrow().is_saving() {
                     break;
                 }
                 let Ok(service) = runtime.branch_partition_service(&subject) else {

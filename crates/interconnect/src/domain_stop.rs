@@ -134,6 +134,13 @@ impl StopDrainStatus {
     pub fn moving(&self) -> bool {
         self.entries.iter().any(|entry| entry.kind.in_motion())
     }
+
+    /// Whether the node rests in this settled view of a round, whose confirming view was
+    /// `confirming`: it holds no work in motion, every obligation of the confirming generation is
+    /// complete, and its relays moved no batch between the two views.
+    pub fn rests_since(&self, confirming: &Self) -> bool {
+        !self.moving() && self.flush_obligations == 0 && self.motion == confirming.motion
+    }
 }
 
 /// The step of a stopping domain's drain the leader's stop owner asks a node to hold, which the
