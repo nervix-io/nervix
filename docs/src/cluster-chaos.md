@@ -84,8 +84,8 @@ Bolero obligation, and none of those discharges a suite.
 | `label-probe.sh` | The [label probe](#the-label-probe) of the restart, recovery and follower-partition scenarios: its owners, edits, reads through every node and verdict |
 | `node-faults.sh`, `network-faults.sh`, `link-degradation.sh`, `link-ping-helper.sh`, `link-rate-helper.sh` | The fault primitives: process faults through Pumba and Docker, and one netem effect on a container's egress toward chosen addresses; partition plans, rules, effect matrices, preflight and healing; link degradation and its ICMP and transfer probes |
 | `mixed-plan.sh`, `mixed-plan.jq` | Seeded plan generation, plan validation and default coverage |
-| `verify-*.sh` | The external verifiers: ledgers, the strict delivery verdict, load pacing, Docker events, and crash, pause, partition, degraded-link, recovery, restart, drain, state, repartition, state inspection, clock, mixed, endpoint, lifetimes, graceful-stop, correlator-comparison, outward TLS, node-settings and diagnostic evidence |
-| `cluster-status-units.jq`, `ingestor-units.jq` | The units `SHOW CLUSTER STATUS` reports, with their owners, replicas and ownership transitions, and the units `DESCRIBE INGESTOR` reports, with their nodes, readiness and transient errors, as the [repartition](#repartition) scenario and its verifier read them |
+| `verify-*.sh` | The external verifiers: ledgers, the strict delivery verdict, load pacing, Docker events, and crash, pause, partition, degraded-link, recovery, restart, drain, state, repartition, state inspection, clock, mixed, endpoint, lifetimes, graceful-stop, correlator-comparison, correlator-takeover, outward TLS, node-settings and diagnostic evidence |
+| `cluster-status-units.jq`, `ingestor-units.jq` | The units `SHOW CLUSTER STATUS` reports, with their owners, replicas and ownership transitions, and the units `DESCRIBE INGESTOR` reports, with their nodes, readiness and transient errors, as the [repartition](#repartition) scenario and its verifier and the [correlator-takeover](#correlator-takeover) scenario read them |
 | `state-inspection.sh`, `state-inspection-observation.jq` | The stateful scenario's [state inspection](#state-inspection-during-failover): the statement families it reads, its batches, its four read phases and the observation each typed answer becomes |
 | `burst-load.sh`, `negative-outcomes.sh`, `message-errors.sh`, `events-observer.sh`, `observe-events.sh`, `expected-failure.sh`, `expected-pairs.sh` | The shared harness of [correctness reproductions](#correctness-reproductions): the burst load and its accepted-input ledger, the negative-outcome and message-error counters, the error-event observers that run inside containers of the image, the expected failure of a red run, and the expected pairs of a correlation |
 | `outward-tls.sh`, `tls-probe.py`, `tls-probe-openssl.cnf` | The three-node leader crash's outward TLS observations, the restricted TLS probe that runs inside the pinned Python image, and the probe's OpenSSL configuration |
@@ -233,6 +233,7 @@ reference to one repository digest before shards start. A run builds and install
 | `fixtures/paced.plexus`, `fixtures/generate-paced.jq` | The paced domain's graph and its two interleaved branches |
 | `fixtures/graceful-stop.plexus`, `fixtures/generate-graceful-stop.jq` | The [graceful-stop](#graceful-stop) domain's graph and its burst payloads: one JSON array of records per lane and source, on two interleaved branches |
 | `fixtures/correlator-comparison.plexus`, `fixtures/generate-correlator-comparison.jq` | The [correlator-comparison](#correlator-comparison) domain's graph and its burst records: orders on two interleaved branches from a source that acknowledges and one without acknowledgements, and one payment for each order with a payment of zero units ahead of every fifth order's |
+| `fixtures/correlator-takeover.plexus`, `fixtures/generate-correlator-takeover.jq` | The [correlator-takeover](#correlator-takeover) domain's graph and its burst records on two interleaved branches: orders from a source that acknowledges and one without acknowledgements, orders that nobody pays, and two installments for every other order |
 | `fixtures/window-terminal.plexus`, `fixtures/generate-window-terminal.jq` | The [window-terminal](#window-terminal) domain's graph and its burst readings: two interleaved branches per source, an acknowledged and an unacknowledged one, five bursts that leave one uncounted reading in every window between two of them, and a zero-sum first window on each acknowledged branch |
 | `fixtures/returning-branch.plexus`, `fixtures/generate-returning-branch.jq` | The [returning-branch](#returning-branch) domain's graph and its records: a window under a parametrizer that holds two branches, and the readings and the touch of three keys, each record naming its step, its key's lifetime and its sequence |
 | `fixtures/relocated-chain.plexus`, `fixtures/generate-relocated-chain.jq` | The [relocated-chain](#relocated-chain) domain's graph and its burst readings: a collecting junction that feeds a window from an acknowledged and an unacknowledged source, a second window with an unacknowledged source of its own, and six interleaved branches per source |
@@ -466,7 +467,7 @@ take.
 | `--max-backlog N`, `--min-throughput-pct N` | `degraded-links` | 1 to 1,000, default 200; 1 to 100, default 50 |
 | `--max-recovery-backlog N`, `--max-memory-bytes N`, `--max-pending N` | `degraded-links`, `mixed-instability` | 0 to `--max-backlog`, default 20; at least 1 MiB, default 1 GiB; at least 1, default 128 |
 | `--seed N`, `--duration D`, `--policy POLICY`, `--coverage LIST`, `--plan FILE` | `mixed-instability` | See [Mixed Instability](#mixed-instability) |
-| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `inferencer-errors`, `window-result`, `window-terminal`, `returning-branch`, `relocated-chain` and `observed-handoff` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
+| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `correlator-takeover`, `inferencer-errors`, `window-result`, `window-terminal`, `returning-branch`, `relocated-chain` and `observed-handoff` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
 
 The focused checks run parts of the runner on their own:
 
@@ -499,6 +500,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-credential-renewal` | The option rules of [credential-renewal](#credential-renewal), its in-place replacement of a mounted file, its certificate probe against local TLS 1.3 servers that ask for a client certificate, and its verdict over passing evidence, each symptom and evidence that cannot be judged |
 | `just test-chaos-graceful-stop` | The option rules of [graceful-stop](#graceful-stop), its fixture generator, and the verdict of its `STOP` answer on a plain answer, one saying nothing was cut, a silent cut, a reported cut, an enforced stop and a refused one |
 | `just test-chaos-correlator-comparison` | The option rules of [correlator-comparison](#correlator-comparison), its fixture generator and the split of its orders between their two sources, the [expected pairs](#expected-pairs) of its sides, earliest first among twin orders, the strict verdict of pairs with the correlator's reports as expected error events, and its verdict over the reported key failures: every failure reported once, none, more than failed, and evidence that cannot be judged |
+| `just test-chaos-correlator-takeover` | The option rules of [correlator-takeover](#correlator-takeover), its fixture generator and its verdict: an exact output, second matches of orders that were sent again, more of them than that, an order that waited twice without being sent again, lost orders, a pair that formed twice, a reminder in another branch, and evidence that cannot be judged |
 | `just test-chaos-window-terminal` | The option rules of [window-terminal](#window-terminal), its burst generator, the results it expects from accepted readings, three at a time per branch with an incomplete window left out, and its verdict on an exact ledger, a result produced twice, a result whose total differs from its readings and negative outcomes before the restart |
 | `just test-chaos-returning-branch` | The option rules of [returning-branch](#returning-branch), its record generator, the results it expects from accepted records, three readings at a time per lifetime of each branch with the touch and the windows of an ended lifetime left out, and its verdict on an exact ledger, a lost returning reading, a result produced twice and a result whose total differs from its readings |
 | `just test-chaos-relocated-chain` | The option rules of [relocated-chain](#relocated-chain), its burst generator, the results it expects from accepted readings, three at a time per branch with an incomplete window left out, and its verdict on exact ledgers, readings either window passed over, a last result that is missing, a result produced twice, a window without results, negative outcomes and a refused move |
@@ -1009,6 +1011,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `acknowledgements` | 3 | Separate Kafka sources feed a small row and an oversized row into one junction collector; node 1 refuses the oversized row, which exceeds the receive bound node 2 announced, after the junction has handed the small row to its relay | 1 s, plus two scenario records | 24 baseline records, 900 s |
 | `key-failures` | 3 | None; a deduplicator and a reorderer whose keys cannot be computed for every third record of the source without acknowledgements | 1 s, and one burst load per source | 1,000, 1,800 s |
 | `correlator-comparison` | 1 or 3 | None; a correlator holds 60 orders while 72 payments arrive, 12 of whose keys cannot be computed | 1 s, and one burst load per source | 1,000, 1,800 s |
+| `correlator-takeover` | 1 or 3 | SIGKILL of the node that runs two correlators while they hold 220 orders, whose payments arrive once another node, or the restarted one, runs them | 1 s, and one burst load per source | 1,000, 1,800 s |
 | `window-terminal` | 3 | `RELOCATE`, `DRAIN NODE`, a graceful restart and a quiesced backup and restore of an attached window, and results that fail downstream | 1 s, and five burst loads per source | 180, 1,800 s |
 | `returning-branch` | 1 or 3 | SIGKILL of every node after a branch returned and its window saved a reading, while each processor's list of branches still names the key's former branch | 1 s, raised to 1 h and lowered again, and five burst steps of one source | 180, 1,200 s |
 | `relocated-chain` | 3 | Four rounds of `RELOCATE` while readings cross a slow link on their way to a window: a collecting junction together with the window it feeds, from two nodes, and a window alone | 1 s, and burst loads of one acknowledged and two unacknowledged sources | 180, 1,800 s |
@@ -3694,6 +3697,88 @@ observers' transcripts, `delivery.json` and `verdict.json`.
 symptoms an expected failure matches. `just test-chaos-correlator-comparison` runs the scenario's
 option checks, its fixture generator, its expected pairs and its verdict without Docker.
 
+### Correlator Takeover
+
+```bash
+just chaos run correlator-takeover --image nervix:al2023 --nodes 3
+just chaos run correlator-takeover --image <image of the base revision> --nodes 3 \
+    --expect-failure missing-records
+```
+
+This scenario is the chaos reproduction of [State Replication
+04](https://app.clickup.com/t/1k5v1m77hfz): the records a correlator holds while they wait for a
+partner outlive the node that held them. Orders wait in a correlator, its node is killed, and the
+payments arrive once another node runs the correlator. A [strict verdict](#the-strict-verdict)
+then judges every pair, and every order that nobody pays. The baseline path keeps its own traffic
+in its own domain.
+
+**The graph.** `fixtures/correlator-takeover.plexus` runs in its own domain, `chaos_takeover`, on
+the branches `alpha` and `beta`. Four Kafka ingestors each read their own topic: orders from a
+source that acknowledges, orders from a source in `MODE NO ACK`, orders that nobody pays, and
+payments, the last two in `MODE NO ACK` as well.
+
+- The correlator `chaos_takeover_settle` pairs the orders of the first two sources with their
+  payments by `order_id`. It matches `EARLIEST`, with a `MAX TIME` of 30 minutes that no record
+  reaches.
+- The correlator `chaos_takeover_remind` holds the orders that nobody pays. Its `MAX TIME` is three
+  minutes, and its `ON CORRELATION TIMEOUT SEND TO` action forwards each order, unchanged, as a
+  reminder.
+
+One emitter writes the pairs and another the reminders, both to `chaos_takeover_output`.
+
+**The placement.** On three nodes the ingestors, relays and emitters run on the leader and both
+correlators on one follower, moved there with `RELOCATE` before `START`. Killing that follower
+takes the correlators' node and nothing else, so what the verdict finds missing was lost with the
+waiting records. `RUNTIME_STATE_REPLICA_COUNT` is 1 and `RUNTIME_STATE_SNAPSHOT_INTERVAL` ten minutes, so no
+periodic save falls into the run, and the node that takes over has only what the owner published to
+it. With `--nodes 1` the one node is killed and starts again from its own volume, and the interval
+is one second.
+
+**The sequence.**
+
+1. 100 orders per branch, half from each of the two order sources, are produced as a [burst
+   load](#burst-loads), and `START` follows. Once the correlator received them all, ten more per
+   branch follow that nobody pays. The run goes on once both correlators received every order, and
+   the sources without acknowledgements confirmed every position they read, so that they never read
+   an order again.
+2. The run holds for ten seconds, ten times the interval at which an owner publishes what its
+   correlator holds.
+3. The correlators' node is killed. Within 180 seconds another node must own both correlators and
+   answer what they hold.
+4. Two installments for every order arrive as a burst, all the first ones before any second one.
+   Within 300 seconds every source must have confirmed every position it read, and the output must
+   stand still for three observations five seconds apart.
+5. The run waits for the reminders, at most a minute longer than the last one is due.
+6. The killed node starts again and rejoins, and the output must stand still once more.
+
+**The verdict.** `verify-correlator-takeover.sh` runs the strict verdict with one source for each
+promise: `acked-pairs` and `unacked-pairs`, every order with its first installment, and
+`unpaid-orders`, a reminder of every order that nobody pays. The crash itself fails acknowledgements
+and raises error events, so neither joins this verdict.
+
+The source that acknowledges reads its unconfirmed orders again after the crash. Such an order can
+wait twice, as the record the correlator kept and as the one that was sent again, and the second
+one meets the second installment. These second matches are the one tolerance of the verdict. They
+are counted, and judged as the source `second-matches`, so none may repeat or change. An order whose
+source never sends again has no second record, so its second installment must meet nothing. One more
+symptom joins the strict verdict's:
+
+| Symptom | When |
+| --- | --- |
+| `unexplained-second-matches` | There are more second matches than orders the source read again, by its `nervix_messages_total` |
+
+An image that keeps the waiting records in their owner's memory alone loses all of them. The
+source that acknowledges hides that, since it sends its orders again. The red run therefore expects
+`missing-records`, the pairs of the orders without acknowledgements and the reminders.
+
+**Evidence.** `correlator-takeover/` holds the placement, the observations of the waiting orders, the
+takeover with how each correlator's state came through it, the correlators' descriptions before the
+crash, after the takeover and at the end, the settle observations, the crash evidence, the expected
+pairs of each source, `verdict-delivery.json` and `verdict.json`.
+`results/correlator-takeover-progress.json` summarizes them, and `results/symptoms.json` names the
+symptoms an expected failure matches. `just test-chaos-correlator-takeover` runs the scenario's
+option checks, its fixture generator and its verdict without Docker.
+
 ## Correctness Reproductions
 
 A correctness fix removes a way for Nervix to lose, repeat, reorder or change data it accepted. Its
@@ -4519,7 +4604,7 @@ shards:
 
 | Shard | Entries, with budgets in minutes |
 | ---: | --- |
-| 1 | `mixed-seed-42` (seed 42, `preserve-quorum`, 30 minutes) 60; `baseline-1` 3; `baseline-3` 4; `cluster-restart-1` 6; `cluster-restart-3` 7 |
+| 1 | `mixed-seed-42` (seed 42, `preserve-quorum`, 30 minutes) 60; `baseline-1` 3; `baseline-3` 4; `cluster-restart-1` 6; `cluster-restart-3` 7; `correlator-takeover` 15 |
 | 2 | `mixed-seed-45` (seed 45, `temporary-quorum-loss`) 60; `relocated-chain` 15; `leader-crash-1` 6; `leader-crash-3` 7; `follower-crash` 5; `observed-handoff` 12 |
 | 3 | `mixed-seed-136` (seed 136, `temporary-quorum-loss`) 60; `ingestor-owner-crash` 6; `ingestor-instances-owner-crash` 7; `emitter-owner-crash` 5; `stale-follower` 4; `former-owner-restart` 10 |
 | 4 | `mixed-rotating-preserve` 60; `rolling-restart-1` 5; `rolling-restart-3` 7; `backup-1` 4; `backup-3` 4; `paused-endpoint-1` 12 |
@@ -4563,6 +4648,10 @@ A few soak entries need explanation:
   image of the base revision took under ten, more than five of them the wait for sources that never
   settle there, so the budget holds either image. The first runs on the CI worker against the image
   of the fix measure it again.
+- **`correlator-takeover`.** The chaos reproduction of [State Replication
+  04](https://app.clickup.com/t/1k5v1m77hfz), so a correlator that loses its waiting records with
+  its node cannot return unnoticed. It joins the lightest shard with 15 minutes. The first runs on
+  the CI worker against the image of the fix measure it again.
 - **`relocated-chain`.** The chaos reproduction of [Keep every row when one RELOCATE moves two graph
   nodes that feed each other](https://app.clickup.com/t/1k5v1m78y2z), so a planned move that leaves
   rows behind cannot return unnoticed. It joins the lightest shard with 15 minutes. On a developer

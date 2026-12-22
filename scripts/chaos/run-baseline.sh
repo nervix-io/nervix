@@ -146,6 +146,8 @@ declare -A scenario_verdict_symptoms=(
         negative-acknowledgements emitter-failures error-events'
     [correlator-comparison]='duplicate-records missing-records changed-records unexpected-records
         negative-acknowledgements emitter-failures error-events unreported-failures unexpected-message-errors'
+    [correlator-takeover]='duplicate-records missing-records changed-records unexpected-records
+        unexplained-second-matches'
     [window-result]='window-totals window-ratios window-error-records
         negative-acknowledgements emitter-failures source-replay source-unread'
     [window-terminal]='window-results negative-acknowledgements emitter-failures'
@@ -285,7 +287,8 @@ while [[ "$#" -gt 0 ]]; do
                 record_count=1000
                 overall_timeout=2700
             elif [[ "${scenario}" == graceful-stop || "${scenario}" == alteration-handover \
-                || "${scenario}" == key-failures || "${scenario}" == correlator-comparison ]]; then
+                || "${scenario}" == key-failures || "${scenario}" == correlator-comparison \
+                || "${scenario}" == correlator-takeover ]]; then
                 record_count=1000
                 overall_timeout=1800
             elif [[ "${scenario}" == window-result || "${scenario}" == inferencer-errors ]]; then
@@ -596,7 +599,7 @@ if [[ "${scenario}" == binding-endpoints && -z "${binding_image_ref}" ]]; then
 fi
 case "${scenario}" in
     baseline | rolling-restart | leader-crash | follower-crash | ingestor-owner-crash | ingestor-instances-owner-crash | emitter-owner-crash | pause-resume | partition-recovery | degraded-links | backup | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | graceful-stop | alteration-handover | key-failures) ;;
-    correlator-comparison | window-result | window-terminal | returning-branch | observed-handoff | relocated-chain | paused-endpoint | acknowledgements | inferencer-errors) ;;
+    correlator-comparison | correlator-takeover | window-result | window-terminal | returning-branch | observed-handoff | relocated-chain | paused-endpoint | acknowledgements | inferencer-errors) ;;
     capability-roll | parameter-return | parameter-live | prerequisite-refusal | repartition | credential-renewal) ;;
     *) setup_error "unknown scenario: ${scenario}" ;;
 esac
@@ -679,7 +682,7 @@ case "${repartition_state_replicas}" in
 esac
 case "${scenario}" in
     stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures) recovery_scenario=true ;;
-    correlator-comparison | window-result | window-terminal | returning-branch | observed-handoff | relocated-chain | paused-endpoint | acknowledgements | inferencer-errors) recovery_scenario=true ;;
+    correlator-comparison | correlator-takeover | window-result | window-terminal | returning-branch | observed-handoff | relocated-chain | paused-endpoint | acknowledgements | inferencer-errors) recovery_scenario=true ;;
     repartition | credential-renewal) recovery_scenario=true ;;
 esac
 if [[ "${node_settings_scenario}" == true ]]; then
@@ -713,7 +716,7 @@ uses_pumba=true
 case "${scenario}" in
     baseline | backup | backup-cycles | restore-fresh-cluster | restore-volume | alteration-handover | key-failures | correlator-comparison | window-result | paused-endpoint | parameter-live | acknowledgements | inferencer-errors | credential-renewal) uses_pumba=false ;;
 esac
-if [[ "${scenario}" != baseline && "${scenario}" != backup && "${scenario}" != backup-cycles && "${scenario}" != rolling-restart && "${scenario}" != leader-crash && "${scenario}" != cluster-restart && "${scenario}" != stateful && "${scenario}" != endpoints && "${scenario}" != binding-endpoints && "${scenario}" != lifetimes && "${scenario}" != domain-time && "${scenario}" != alteration-handover && "${scenario}" != correlator-comparison && "${scenario}" != returning-branch && "${scenario}" != paused-endpoint && "${node_count}" != 3 ]]; then
+if [[ "${scenario}" != baseline && "${scenario}" != backup && "${scenario}" != backup-cycles && "${scenario}" != rolling-restart && "${scenario}" != leader-crash && "${scenario}" != cluster-restart && "${scenario}" != stateful && "${scenario}" != endpoints && "${scenario}" != binding-endpoints && "${scenario}" != lifetimes && "${scenario}" != domain-time && "${scenario}" != alteration-handover && "${scenario}" != correlator-comparison && "${scenario}" != correlator-takeover && "${scenario}" != returning-branch && "${scenario}" != paused-endpoint && "${node_count}" != 3 ]]; then
     setup_error "${scenario} requires --nodes 3"
 fi
 case "${scenario}" in
@@ -1030,7 +1033,7 @@ case "${scenario}" in
         # One record every two seconds keeps the bounded fixture flowing through all four cases.
         load_interval_ms=2000
         ;;
-    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | repartition | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | observed-handoff | relocated-chain | paused-endpoint | inferencer-errors | capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal)
+    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | repartition | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | correlator-takeover | window-result | window-terminal | returning-branch | observed-handoff | relocated-chain | paused-endpoint | inferencer-errors | capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal)
         # One record a second keeps the bounded fixture flowing through the slowest case.
         load_interval_ms=1000
         ;;
@@ -1057,6 +1060,17 @@ if [[ "${scenario}" == stateful || "${scenario}" == lifetimes ]]; then
     export CHAOS_STATE_SNAPSHOT_INTERVAL=1s
     if [[ "${node_count}" == 3 ]]; then
         export CHAOS_REPLICA_COUNT=1
+    fi
+fi
+if [[ "${scenario}" == correlator-takeover ]]; then
+    if [[ "${node_count}" == 3 ]]; then
+        # One state replica takes over from the killed owner, and a ten-minute snapshot interval
+        # keeps every periodic save out of the run, so the replica holds what the owner published.
+        export CHAOS_REPLICA_COUNT=1
+        export CHAOS_STATE_SNAPSHOT_INTERVAL=10m
+    else
+        # A single node starts again from its own saves, which it makes several times in the hold.
+        export CHAOS_STATE_SNAPSHOT_INTERVAL=1s
     fi
 fi
 if [[ "${scenario}" == returning-branch ]]; then
@@ -1935,6 +1949,7 @@ finish() {
                 reproducer+="$(printf ' --outage-seconds %q' "${outage_seconds}")"
             fi
         elif [[ "${scenario}" == alteration-handover || "${scenario}" == correlator-comparison \
+            || "${scenario}" == correlator-takeover \
             || "${scenario}" == window-result || "${scenario}" == window-terminal || "${scenario}" == returning-branch \
             || "${scenario}" == relocated-chain || "${scenario}" == paused-endpoint || "${scenario}" == inferencer-errors ]]; then
             # These runs take no option beyond their records and what an alteration replaces;
@@ -2121,7 +2136,7 @@ finish() {
             done
             local case_directory
             for case_directory in stale former-owner restart stateful repartition endpoints lifetimes domain-time mixed graceful-stop \
-                alteration-handover key-failures correlator-comparison window-result window-terminal returning-branch observed-handoff relocated-chain paused-endpoint inferencer-errors capability-roll parameter-return \
+                alteration-handover key-failures correlator-comparison correlator-takeover window-result window-terminal returning-branch observed-handoff relocated-chain paused-endpoint inferencer-errors capability-roll parameter-return \
                 parameter-live prerequisite-refusal credential-renewal; do
                 [[ -d "${artifact_dir}/${case_directory}" ]] || continue
                 while IFS= read -r evidence_path; do
@@ -2944,6 +2959,9 @@ elif [[ "${scenario}" == key-failures ]]; then
 elif [[ "${scenario}" == correlator-comparison ]]; then
     scenario_topics=(chaos_correlate_orders_input chaos_correlate_unacked_orders_input chaos_correlate_payments_input
         chaos_correlate_output)
+elif [[ "${scenario}" == correlator-takeover ]]; then
+    scenario_topics=(chaos_takeover_orders_input chaos_takeover_unacked_orders_input
+        chaos_takeover_unpaid_orders_input chaos_takeover_payments_input chaos_takeover_output)
 elif [[ "${scenario}" == window-result ]]; then
     scenario_topics=(chaos_window_ack_input chaos_window_no_ack_input chaos_window_totals
         chaos_window_ratios chaos_window_failures)
@@ -3395,6 +3413,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=correlator-comparison-scenario.sh
         source "${script_dir}/correlator-comparison-scenario.sh"
         run_correlator_comparison
+    elif [[ "${scenario}" == correlator-takeover ]]; then
+        # shellcheck source=correlator-takeover-scenario.sh
+        source "${script_dir}/correlator-takeover-scenario.sh"
+        run_correlator_takeover
     elif [[ "${scenario}" == window-result ]]; then
         # shellcheck source=window-result-scenario.sh
         source "${script_dir}/window-result-scenario.sh"

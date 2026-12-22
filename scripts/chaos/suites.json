@@ -235,6 +235,13 @@
           "run": ["cluster-restart", "--nodes", "3"]
         },
         {
+          "id": "correlator-takeover",
+          "shard": 1,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of State Replication 04",
+          "run": ["correlator-takeover", "--nodes", "3"]
+        },
+        {
           "id": "mixed-seed-45",
           "shard": 2,
           "budget_minutes": 60,

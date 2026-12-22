@@ -6080,6 +6080,11 @@ test-chaos-acknowledgements:
 test-chaos-correlator-comparison:
     exec bash scripts/chaos/tests/correlator-comparison-self-test.sh
 
+# Run the correlator-takeover option checks, its fixture generator and its strict verdict over the
+# records a killed node's correlators held, without the other external harness checks.
+test-chaos-correlator-takeover:
+    exec bash scripts/chaos/tests/correlator-takeover-self-test.sh
+
 # Run the graceful-stop option checks, its fixture generator and its STOP answer verdict without the
 # other external harness checks.
 test-chaos-graceful-stop:

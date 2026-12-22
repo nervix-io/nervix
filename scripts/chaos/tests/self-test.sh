@@ -999,6 +999,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/acknowledgements-self-test.sh"
 "${script_dir}/key-failures-self-test.sh"
 "${script_dir}/correlator-comparison-self-test.sh"
+"${script_dir}/correlator-takeover-self-test.sh"
 "${script_dir}/window-terminal-self-test.sh"
 "${script_dir}/returning-branch-self-test.sh"
 "${script_dir}/relocated-chain-self-test.sh"
