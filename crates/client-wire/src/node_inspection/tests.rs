@@ -132,7 +132,10 @@ fn the_projection_names_every_holder_of_held_memory_with_its_bytes() {
         r#"{"holder":"Deliveries","bytes":4},"#,
         r#"{"holder":"Emitters","bytes":5},"#,
         r#"{"holder":"Generators","bytes":6},"#,
-        r#"{"holder":"State","bytes":7}]}}"#,
+        r#"{"holder":"State","bytes":7},"#,
+        r#"{"holder":"Sessions","bytes":8},"#,
+        r#"{"holder":"Runs","bytes":9},"#,
+        r#"{"holder":"Guests","bytes":10}]}}"#,
     );
     assert!(projection.contains(expected), "{projection}");
 }

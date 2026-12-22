@@ -408,6 +408,16 @@ impl InferencerStateMetrics {
     /// Count, for as long as the returned use lives, that one of the unit's branches runs the
     /// loaded session whose count is `count`. The unit counts the session once however many of its
     /// branches run it, and reads what the session holds whenever its figures are read.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "a branch counts the session it binds once, when its first batch binds it, \
+                      and keeps the use for every later batch",
+            key = "one loaded model session in one unit's figures",
+            bound = "one keyed entry; no guard survives the call"
+        )
+    )]
     pub(crate) fn use_session(
         &self,
         count: &StdArc<InferencerSessionCount>,

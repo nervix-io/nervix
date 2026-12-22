@@ -114,6 +114,23 @@ impl<K: Eq + Hash + Clone, T> SharedLoads<K, T> {
     }
 
     /// Looks `key` up once, placing a load in its slot when it has no live copy.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "a branch's first batch, or a guest's instantiation, takes its key's copy \
+                      once and keeps the handle for every later batch",
+            key = "one loaded model session or one WASM unit's guest tally on the node",
+            bound = "one keyed entry, whose guard ends before any wait"
+        )
+    )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the key's `Clone` copies a value identity, a model file with its working \
+                      memory or a WASM unit, and acquires nothing"
+        )
+    )]
     fn step(&self, key: &K) -> Step<K, T> {
         match self.slots.entry(key.clone()) {
             Entry::Occupied(mut slot) => match slot.get() {
@@ -135,6 +152,13 @@ impl<K: Eq + Hash + Clone, T> SharedLoads<K, T> {
         }
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the key's `Clone` copies a value identity, a model file with its working \
+                      memory or a WASM unit, and acquires nothing"
+        )
+    )]
     fn loading(
         &self,
         key: &K,
@@ -150,6 +174,13 @@ impl<K: Eq + Hash + Clone, T> SharedLoads<K, T> {
     }
 
     /// The live copy of `key`, without loading one.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            observer,
+            reason = "a description reads a unit's live guest tally and loads nothing"
+        )
+    )]
     pub(crate) fn loaded(&self, key: &K) -> Option<StdArc<Shared<K, T>>> {
         match self.slots.get(key).as_deref() {
             Some(Slot::Loaded(copy)) => copy.upgrade(),
@@ -160,6 +191,22 @@ impl<K: Eq + Hash + Clone, T> SharedLoads<K, T> {
 
 impl<K: Eq + Hash + Clone, T> Loading<K, T> {
     /// Publishes `value` as the key's copy and wakes every use that waits for it.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the one load of a key publishes its copy once",
+            key = "one loaded model session or one WASM unit's guest tally on the node",
+            bound = "one keyed insertion, whose guard ends before the waiters wake"
+        )
+    )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the key's `Clone` copies a value identity, a model file with its working \
+                      memory or a WASM unit, and acquires nothing"
+        )
+    )]
     pub(crate) fn complete(mut self, value: T) -> StdArc<Shared<K, T>> {
         let copy = StdArc::new(Shared {
             value,
@@ -175,6 +222,16 @@ impl<K: Eq + Hash + Clone, T> Loading<K, T> {
 }
 
 impl<K: Eq + Hash, T> Drop for Loading<K, T> {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "a load that ended without a copy, failed or withdrawn, removes its own slot \
+                      once",
+            key = "one loaded model session or one WASM unit's guest tally on the node",
+            bound = "one keyed removal; no guard survives the call"
+        )
+    )]
     fn drop(&mut self) {
         if self.sender.is_some() {
             // The load ended without a copy: its slot goes, unless a later load replaced it, and
@@ -195,6 +252,16 @@ impl<K: Eq + Hash, T> Shared<K, T> {
 }
 
 impl<K: Eq + Hash, T> Drop for Shared<K, T> {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the last user of a copy, a branch's end or a guest's, removes the copy's \
+                      entry once",
+            key = "one loaded model session or one WASM unit's guest tally on the node",
+            bound = "one keyed removal; no guard survives the call"
+        )
+    )]
     fn drop(&mut self) {
         let Some(slots) = self.slots.upgrade() else {
             return;
