@@ -27,10 +27,7 @@ Feature: Coordinated WASM processor state reset
       state reset reason: TRANSACTION
       state reset readiness: READY
       """
-    And within "10s" SHOW WASM PROCESSOR "counting_guest" STATE on the leader node contains
-      """
-      stage=REPLICA_CONFIRMED required_replicas=<replica_count> confirmed_replicas=<replica_count>
-      """
+    And within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have their newest revision on disk and on <replica_count> replicas
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":2}
@@ -62,10 +59,7 @@ Feature: Coordinated WASM processor state reset
       state reset reason: TRANSACTION
       state reset readiness: READY
       """
-    And within "10s" SHOW WASM PROCESSOR "counting_guest" STATE on the leader node contains
-      """
-      stage=REPLICA_CONFIRMED required_replicas=<replica_count> confirmed_replicas=<replica_count>
-      """
+    And within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have their newest revision on disk and on <replica_count> replicas
 
     Examples:
       | cluster_size | replica_count |
@@ -1108,7 +1102,7 @@ Feature: Coordinated WASM processor state reset
       key={"tenant":"alpha"} | "tenant":"alpha" | "note":"even"
       """
 
-  Scenario: A committed reset retries its initial checkpoint without starting another lifetime
+  Scenario: A committed reset that did not become ready is retried without starting another lifetime
     Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
     And a 3 node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
@@ -1118,33 +1112,7 @@ Feature: Coordinated WASM processor state reset
       {"tenant":"alpha","sequence":1}
       """
     Then the relay subscription does not receive a payload within "1500ms"
-    When WASM guest-state checkpoints fail to reach stable storage on every node
-    And WASM processor "counting_guest" state reset for branch fails
-      """
-      {"tenant":"alpha"}
-      """
-    Then the last command error contains
-      """
-      reset was committed but its new lifetime is not usable
-      """
-    And within "10s" DESCRIBE WASM PROCESSOR "counting_guest" on the leader node contains
-      """
-      state reset: PUBLISHING, branch, generation 2
-      """
-    And within "10s" DESCRIBE WASM PROCESSOR "counting_guest" on the leader node contains
-      """
-      state reset readiness: RESETTING
-      """
-    When WASM processor "counting_guest" state reset for branch with a different request fails
-      """
-      {"tenant":"alpha"}
-      """
-    Then the last command error contains
-      """
-      conflicts with the reset already publishing for WASM processor 'counting_guest'
-      """
-    When WASM guest-state checkpoints reach stable storage again on every node
-    And the next schedule publication for domain "{{domain}}" fails
+    When the next WASM reset readiness publication for domain "{{domain}}" fails
     And WASM processor "counting_guest" state reset for branch fails
       """
       {"tenant":"alpha"}
@@ -1161,6 +1129,14 @@ Feature: Coordinated WASM processor state reset
       """
       state reset readiness: AWAITING_USABLE_EXECUTION
       """
+    When WASM processor "counting_guest" state reset for branch with a different request fails
+      """
+      {"tenant":"alpha"}
+      """
+    Then the last command error contains
+      """
+      conflicts with the reset already publishing for WASM processor 'counting_guest'
+      """
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":2}
@@ -1170,7 +1146,11 @@ Feature: Coordinated WASM processor state reset
       """
       {"tenant":"alpha"}
       """
-    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+    Then within "10s" DESCRIBE WASM PROCESSOR "counting_guest" on the leader node contains
+      """
+      state reset: READY, branch, generation 2
+      """
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":3}
       """
@@ -1179,7 +1159,118 @@ Feature: Coordinated WASM processor state reset
       """
       {"tenant":"alpha","sequence":4}
       """
-    Then within "10s" the relay subscription receives payloads containing all fragments
+    Then within "10s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"alpha"} | "tenant":"alpha" | "note":"even"
+      """
+
+  # Only the owner's memory holds the fresh guest's first state when the reset finishes, and the
+  # copies the disk and the replica still have belong to the lifetime it replaced.
+  Scenario Outline: A reset is ready while neither a disk nor a replica takes its first state on <cluster_size> nodes
+    Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
+    And a parametrized state-counting WASM reset graph is running
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":1}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":1}
+      """
+    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have revision 1 on disk and on <replica_count> replicas
+    When runtime state snapshots fail to reach stable storage on every node
+    And runtime state replica installations fail on every node
+    And these Plexus commands begin executing in the background
+      """
+      RESET WASM PROCESSOR counting_guest STATE FOR BRANCH KEY { tenant = 'alpha' };
+      """
+    Then within "10s" the background Plexus execution reaches a successful outcome
+    And within "10s" DESCRIBE WASM PROCESSOR "counting_guest" on the leader node contains
+      """
+      state reset: READY, branch, generation 2
+      """
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":2}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":2}
+      """
+    Then within "10s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"beta"} | "tenant":"beta" | "note":"even"
+      """
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":3}
+      """
+    Then within "10s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"alpha"} | "tenant":"alpha" | "note":"even"
+      """
+
+    Examples:
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 1             |
+
+  # The replica takes no copy from the reset until the owner is gone, so the only guest state it
+  # holds for alpha belongs to the lifetime the reset replaced.
+  Scenario: A reset whose owner is lost before its first copy starts the new lifetime empty
+    Given runtime replication is configured with replica count 1 and snapshot interval "10m"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
+    And a non-node-1-owned parametrized state-counting WASM reset graph is running
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CLUSTER STATUS;
+      """
+    Then the last cluster status owner for scheduled "wasm_processor" "counting_guest" is saved as placeholder "lost_owner"
+    And the first replica for scheduled "wasm_processor" "counting_guest" in the last cluster status is saved as placeholder "promoted_replica"
+    When http payload is posted to node "{{lost_owner}}" with host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":1}
+      """
+    And http payload is posted to node "{{lost_owner}}" with host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":1}
+      """
+    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have revision 1 on disk and on 1 replicas
+    When runtime state replica installations fail on every node
+    And these Plexus commands begin executing in the background
+      """
+      RESET WASM PROCESSOR counting_guest STATE FOR BRANCH KEY { tenant = 'alpha' };
+      """
+    Then within "10s" the background Plexus execution reaches a successful outcome
+    And within "10s" DESCRIBE WASM PROCESSOR "counting_guest" on the leader node contains
+      """
+      state reset: READY, branch, generation 2
+      """
+    When node "{{lost_owner}}" is stopped
+    Then node "{{promoted_replica}}" eventually observes a stable leader
+    And within "60s" node "{{promoted_replica}}" eventually reports scheduled "wasm_processor" "counting_guest" owner equals placeholder "promoted_replica"
+    When runtime state replica installations succeed again on every node
+    And http payload is posted to node "{{promoted_replica}}" with host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":2}
+      """
+    And http payload is posted to node "{{promoted_replica}}" with host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":2}
+      """
+    Then within "10s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"beta"} | "tenant":"beta" | "note":"even"
+      """
+    When http payload is posted to node "{{promoted_replica}}" with host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":3}
+      """
+    Then within "10s" the relay subscription receives exactly one payload for each fragment set
       """
       key={"tenant":"alpha"} | "tenant":"alpha" | "note":"even"
       """
@@ -1217,7 +1308,8 @@ Feature: Coordinated WASM processor state reset
       """
       {"tenant":"alpha"}
       """
-    And node "{{former_owner}}" is stopped
+    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have their newest revision on disk and on 1 replicas
+    When node "{{former_owner}}" is stopped
     Then node "{{promoted_replica}}" eventually observes a stable leader
     And within "60s" node "{{promoted_replica}}" eventually reports scheduled "wasm_processor" "counting_guest" owner equals placeholder "promoted_replica"
     When http payload is posted to node "{{promoted_replica}}" with host "wasm-reset-{{test_id}}.example.com" path "/events"

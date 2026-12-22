@@ -869,7 +869,7 @@ impl SessionServiceImpl {
             if self
                 .inner
                 .runtime
-                .take_armed_schedule_publication_fault(domain)
+                .take_wasm_reset_readiness_publication_failure(domain)
             {
                 return Err(Report::new(WasmStateResetError::CommittedNotUsable {
                     processor: processor.clone(),

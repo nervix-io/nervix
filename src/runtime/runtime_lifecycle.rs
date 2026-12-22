@@ -563,6 +563,16 @@ impl Runtime {
     }
 
     #[cfg(feature = "testing")]
+    pub(crate) fn take_wasm_reset_readiness_publication_failure(
+        &self,
+        domain: &DomainName,
+    ) -> bool {
+        self.inner
+            .fault_injection
+            .take_wasm_reset_readiness_publication_failure(domain)
+    }
+
+    #[cfg(feature = "testing")]
     pub(crate) fn take_armed_transaction_binding_drop(&self, node_id: &ClusterNodeName) -> bool {
         self.inner
             .fault_injection

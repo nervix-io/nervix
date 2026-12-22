@@ -308,6 +308,9 @@ struct FaultInjectionState {
     wasm_reset_publication_authority_losses:
         DashMap<DomainName, WasmResetPublicationAuthorityLoss, RandomState>,
     failed_wasm_reset_publications: DashMap<DomainName, WasmResetPublicationFailure, RandomState>,
+    /// One-shot, domain-scoped failures of the next publication that makes a committed WASM reset
+    /// ready.
+    failed_wasm_reset_readiness_publications: DashMap<DomainName, (), RandomState>,
     /// One-shot, domain-scoped rejections consumed before any entity gate engages.
     failed_entity_gate_engagements: DashMap<DomainName, (), RandomState>,
     /// One-shot, domain-scoped transport failures of the next ownership-handoff gate engagement
@@ -714,6 +717,7 @@ impl Default for FaultInjection {
                 refused_clock_attachments: DashMap::default(),
                 wasm_reset_publication_authority_losses: DashMap::default(),
                 failed_wasm_reset_publications: DashMap::default(),
+                failed_wasm_reset_readiness_publications: DashMap::default(),
                 failed_entity_gate_engagements: DashMap::default(),
                 handoff_engagement_transport_failures: DashMap::default(),
                 lost_handoff_gate_engagements: DashMap::default(),

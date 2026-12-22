@@ -2,7 +2,7 @@ Feature: Guest saves above the bulk budget
   A public backup stages complete guest saves within every owner's bulk budget.
 
   @restore_installation @deloxide_stress_restore @long_running
-  Scenario Outline: Guest saves above the bulk budget stream, retry and resume on <cluster_size> nodes
+  Scenario Outline: Guest saves above the bulk budget stream, retry and resume on <cluster_size> nodes with <replicas> replicas
     Given Kafka is running
     And runtime replication is configured with replica count 1 and snapshot interval "10m"
     And the production sticky scheduler is configured
@@ -64,13 +64,12 @@ Feature: Guest saves above the bulk budget
     When round 2 of Kafka messages for 2 restore tenants is published to topic "backup_guest_in_{{test_id}}"
     Then within "300s" DESCRIBE DOMAIN section "input_output" metric "messages_total" "sent" relay "raw_metrics" across physical nodes totals 4
     And within "300s" the restore subscription receives one isolated even row for each of 2 tenants
-    When round 3 of Kafka messages for 2 restore tenants is published to topic "backup_guest_in_{{test_id}}"
+    # The third round's saves reach no disk, so a cut can take them only from the owners' memory.
+    When runtime state snapshots fail to reach stable storage on every node
+    And round 3 of Kafka messages for 2 restore tenants is published to topic "backup_guest_in_{{test_id}}"
     Then within "300s" DESCRIBE DOMAIN section "input_output" metric "messages_total" "sent" relay "raw_metrics" across physical nodes totals 6
-    And within "300s" the 2 branches of WASM PROCESSOR "filter_even_rows" have committed revision 3 with <replicas> confirmed replicas
-    # A cut archives the guest saves its branches' last callbacks committed: none of these cuts
-    # asks a guest to save again, so a guest checkpoint held before its save stalls none of them.
-    Given the next guest-state checkpoint of WASM processor "filter_even_rows" pauses before_capture
-    Then the current leader node is saved as placeholder "leader"
+    And within "300s" the 2 branches of WASM PROCESSOR "filter_even_rows" have published revision 3
+    And the current leader node is saved as placeholder "leader"
     When the CLI backs up "domain {{domain}} --timeout 120s" from node "{{leader}}" into "guest-first.nvxb" reporting JSON with memory measurements
     Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
     And the measured backup kept every node within its bulk budget without a bulk refusal
@@ -83,7 +82,9 @@ Feature: Guest saves above the bulk budget
     Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
     And the measured backup kept every node within its bulk budget without a bulk refusal
     And backup archives "guest-first.nvxb" and "guest-retry.nvxb" have identical guest saves above 32 MiB
-    When every held WASM guest-state checkpoint is released
+    # A cut that asked a guest to save again would have published another revision.
+    And within "30s" the 2 branches of WASM PROCESSOR "filter_even_rows" have published revision 3
+    When runtime state snapshots reach stable storage again on every node
     Given the active domain is saved as placeholder "source_domain"
     And the cluster is replaced by a fresh <cluster_size> node cluster whose nodes are named "restored"
     Then the current leader node is saved as placeholder "leader"
