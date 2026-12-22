@@ -621,7 +621,8 @@ costs the save one generation rather than one for every look. Such an arrival co
 only while a drain observes it, so a save that registers afresh, as a newly applied revision or an
 emitter task that comes or goes makes it, flushes again while a domain holds work. A batch an ingestor's route hands to its branch execution
 stays counted until the root relay holds it, so the save never reads a node as resting while such a
-batch is on its way. Once the work rests, the save waits for every ingestor to finish
+batch is on its way. The rows an ingestor decoded in `MODE NO ACK` count the same way until a flush
+handed them to their routes. Once the work rests, the save waits for every ingestor to finish
 confirming on its transport the positions its graph acknowledged, registered with the count of
 those confirmations, so the last one ending wakes it.
 

@@ -253,7 +253,10 @@ pub(super) async fn run_paced_ingestor<C, H, D>(
                 continue;
             }
             Ok(false) => {}
-            Err(error) => host.report_error(format!("{error:#}")),
+            Err(error) => {
+                host.report_error(format!("{error:#}"));
+                flush_paced_ingestor(&mut host).await;
+            }
         }
 
         let due_at = nervix_primitives::select! {
@@ -366,7 +369,11 @@ pub(super) async fn run_paced_ingestor<C, H, D>(
             // The ingestor stopped while the poll waited, which is no failure; the loop sees the
             // stop at its next turn.
             Err(error) if error.current_context().stopped() => {}
-            Err(error) => host.report_error(format!("{error:#}")),
+            Err(error) => {
+                host.report_error(format!("{error:#}"));
+                // What the poll delivered before it failed does not wait for the next one.
+                flush_paced_ingestor(&mut host).await;
+            }
         }
     }
 

@@ -570,14 +570,14 @@ impl RedisPoolLifetimes {
 
 impl RedisCommandPoolError {
     /// Attach what an ingestor of the same client shows of `error`, for the emitter to show: a TLS
-    /// file the node could not read with the reason, and the deepest cause of any other failure.
+    /// file the node cannot use with the reason, and the deepest cause of any other failure.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(reason = "the cause is formatted through its context's Display contract")
     )]
     fn described(error: Report<Self>) -> Report<Self> {
-        if let Some(unreadable) = ClientConfigError::unreadable_tls_file(&error) {
-            return error.attach_printable(unreadable);
+        if let Some(unusable) = ClientConfigError::unusable_tls_file(&error) {
+            return error.attach_printable(unusable);
         }
         let mut deepest = None;
         for frame in error.frames() {

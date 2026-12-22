@@ -1,0 +1,62 @@
+BEGIN;
+
+CREATE SCHEMA chaos_intake_record (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  content STRING
+);
+
+CREATE JAQ JSON CODEC chaos_intake_unfold
+  TO SCHEMA chaos_intake_record
+  WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+
+CREATE WIRE JSON SCHEMA chaos_intake_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  content STRING
+);
+
+CREATE WIRE JSON CODEC chaos_intake_json
+  FROM WIRE SCHEMA chaos_intake_wire
+  TO SCHEMA chaos_intake_record;
+
+CREATE SCHEMA chaos_intake_branch_key (
+  branch_name STRING
+);
+
+CREATE PARAMETRIZER chaos_intake_branch SCHEMA chaos_intake_branch_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
+
+CREATE RELAY chaos_intake_records SCHEMA chaos_intake_record PARAMETRIZED BY chaos_intake_branch CAPACITY 64;
+
+CREATE KAFKA CLIENT chaos_intake_origin
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092'
+  };
+
+CREATE KAFKA CLIENT chaos_intake_destination
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092',
+    'enable.idempotence' = 'true'
+  };
+
+CREATE KAFKA TOPIC INGESTOR chaos_intake_source
+  FROM chaos_intake_origin TOPIC 'chaos_intake_input' OFFSET BY CONSUMER GROUP 'chaos_intake' START AT EARLIEST MODE NO ACK ON QUIESCE SUSPEND
+  DECODE USING chaos_intake_unfold
+  TO chaos_intake_records
+    INHERIT ALL
+    WHERE NOT is_null(regexp_extract(repeat(content, 80), '^(.*[a-z0-9-]{800}.*)$', 1))
+    PARAMETRIZED BY chaos_intake_branch SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC EMITTER chaos_intake_publisher
+  FROM chaos_intake_records
+  ATTACHED
+  TO chaos_intake_destination TOPIC 'chaos_intake_output'
+    MODE ACK PARALLEL MAX 1024 ACK TIMEOUT 2m RETRY POLICY BACKOFF 200ms MAX 5s
+    ENCODE USING chaos_intake_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+COMMIT;

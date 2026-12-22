@@ -1383,7 +1383,7 @@ mod tests {
 
     /// How many bytes each value is drawn from: enough that the first steps of a transaction of
     /// three operations are built before the bytes run out.
-    const BYTES: usize = 8192;
+    const BYTES: usize = 16384;
 
     /// Every variant, family and shape the generators promise to reach, as [`Walk`] names them.
     const EXPECTED: [&str; 101] = [

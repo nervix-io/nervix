@@ -722,9 +722,9 @@ expression-only SQS FIFO groups. A deduplicator Model carries its named key sche
 construction, an inferencer Model its state schema, `INITIALIZE` and `SAVE` records and the
 `INPUTS` bindings that read a state field, and a call of `SUM`, `AVG`, `sum` or `mean` and a
 `JSON_VALUE` or `TRY_JSON_VALUE` read the result type it wrote, if any. The dedicated database
-owns exactly four current keyspaces: `raft_8ab8261d7a589a0f_logs`,
-`raft_8ab8261d7a589a0f_meta`, `raft_8ab8261d7a589a0f_state` and
-`raft_8ab8261d7a589a0f_snapshots`, named by the stored-shape marker `8ab8261d7a589a0f` ([Keyspace
+owns exactly four current keyspaces: `raft_23f7911e7cfc5e69_logs`,
+`raft_23f7911e7cfc5e69_meta`, `raft_23f7911e7cfc5e69_state` and
+`raft_23f7911e7cfc5e69_snapshots`, named by the stored-shape marker `23f7911e7cfc5e69` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -748,7 +748,7 @@ writes beside its publishing mode, its retained-publication flag and MQTT 5 prop
 `REDIS PUBSUB` ingestor's `CHANNEL` or `PATTERN` subscription, the ordered `RATE LIMIT` clauses
 an ingestor body writes, an emitter's `INSTANCES` declaration, the error arms each route and emitter
 writes, the `DURATION` type with the duration literals expressions, subscription bindings and branch
-selections hold,
+selections hold, the `DECIMAL` type with the precision and scale each declaration writes,
 whether a polled HTTP request's header holds a literal or names a client secret, the endpoint kind
 whose signaling data exists only on its WebSockets variant, the parametrizer partition count every
 resolved parametrization of the committed Models carries, and the partition epoch the
@@ -770,7 +770,7 @@ the record of each of its units](#domain-schedule-records). Record-family tag `M
 MQTT session retirements a write of its Models left owed: each owing ingestor instance with the
 generation of the Models write the debt arose at, which a `PayMqttSessionRetirement` command naming
 that generation clears. Its state metadata
-requires the current `ClusterState` encoding, 107. It retains the ordered `ON RESPONSE` arms of HTTP
+requires the current `ClusterState` encoding, 110. It retains the ordered `ON RESPONSE` arms of HTTP
 poll ingestors and emitters, each with its `WHERE JAQ` condition and `CODE JAQ` program, the
 `RESPONSE FORMAT` and `MAX RESPONSE SIZE` they read a body in, and the required `ANY` action. Stored
 expressions carry the conversion function
@@ -782,7 +782,7 @@ choice, domain, resource and user labels, placement node rules, the label edit a
 parameters, the durable restore installation gate and the committed schedule, in which a relay of a
 partitioned parametrizer is scheduled as one unit per partition.
 The current shape also requires inferencer state bindings and their initial expressions, each inferencer's working memory,
-the `DURATION` type with the duration literals its Models hold,
+the `DURATION` type with the duration literals its Models hold, the `DECIMAL` type with its digits,
 typed ingestor and emitter instancing, exact-unit placement-group members
 and entity-versus-unit transaction gate targets. Placement Models carry corridor or domain-wide
 coverage; domain records carry pace, and relocation statements retain exact partition or instance

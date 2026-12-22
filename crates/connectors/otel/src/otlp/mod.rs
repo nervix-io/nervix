@@ -35,7 +35,7 @@
     )
 )]
 
-use std::{ops::Range, str::FromStr, time::Duration};
+use std::{ops::Range, path::PathBuf, str::FromStr, time::Duration};
 
 use ahash::{HashMap, HashMapExt as _};
 use arrow_array::{
@@ -49,13 +49,13 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
 use nervix_connector::{
-    BackoffHint, ClientConfigError, ConfiguredDeadline, EmitterFinish, EmitterFinishResult,
-    EmitterHost, EmitterOpenError, EmitterRecordPosition, EmitterRowRequest, EmitterStartResult,
-    EmitterWriteError, EmitterWriteResult, HeldLine, Http2Windows, HttpClientConfig,
-    MappedEmitterCarrier, MappedEmitterRows, MeasuredRequest, PreparedRowRequest,
+    BackoffHint, ClientConfigError, ClientConfigResult, ConfiguredDeadline, EmitterFinish,
+    EmitterFinishResult, EmitterHost, EmitterOpenError, EmitterRecordPosition, EmitterRowRequest,
+    EmitterStartResult, EmitterWriteError, EmitterWriteResult, HeldLine, Http2Windows,
+    HttpClientConfig, MappedEmitterCarrier, MappedEmitterRows, MeasuredRequest, PreparedRowRequest,
     RejectedEmitterMember, RowRequest, RowRequestLimits, RowRequestOutcome, RowRequestPreparation,
-    UnavailableRowRequest, client_config_value, client_tls_paths, optional_client_config_value,
-    read_tls_file,
+    TlsFile, UnavailableRowRequest, client_config_value, client_tls_paths,
+    optional_client_config_value,
 };
 use nervix_models::{
     ClientConfigEntry, ConnectorKind, EmitterBatchPolicy, HeaderPair, MappedValueType,
@@ -693,16 +693,16 @@ impl OtlpEncoder {
                     let mut tls_config = ClientTlsConfig::new()
                         .with_webpki_roots()
                         .domain_name(host.to_string());
-                    if let Some(ca_file) = tls.ca_file.as_ref() {
-                        let ca = read_tls_file(ca_file, "OTEL TLS CA certificate")
+                    if let Some(ca_file) = tls.ca_file {
+                        let ca = Self::certificates(ca_file, "OTEL TLS CA certificate")
                             .map_err(Self::invalid_configuration)?;
                         tls_config = tls_config.ca_certificate(Certificate::from_pem(ca));
                     }
-                    match (&tls.cert_file, &tls.key_file) {
+                    match (tls.cert_file, tls.key_file) {
                         (Some(cert_file), Some(key_file)) => {
-                            let cert = read_tls_file(cert_file, "OTEL TLS certificate")
+                            let cert = Self::certificates(cert_file, "OTEL TLS certificate")
                                 .map_err(Self::invalid_configuration)?;
-                            let key = read_tls_file(key_file, "OTEL TLS private key")
+                            let key = Self::private_key(key_file, "OTEL TLS private key")
                                 .map_err(Self::invalid_configuration)?;
                             tls_config = tls_config.identity(Identity::from_pem(cert, key));
                         }
@@ -750,6 +750,22 @@ impl OtlpEncoder {
                 })
             }
         }
+    }
+
+    /// The PEM text of the certificates at `path`, which the client uses as its `label`. Tonic
+    /// parses the text again and refuses a damaged one without naming the file.
+    fn certificates(path: PathBuf, label: &'static str) -> ClientConfigResult<Vec<u8>> {
+        let file = TlsFile::read(path, label)?;
+        file.certificates()?;
+        Ok(file.into_pem())
+    }
+
+    /// The PEM text of the private key at `path`, which the client uses as its `label`, checked as
+    /// [`Self::certificates`] checks its file.
+    fn private_key(path: PathBuf, label: &'static str) -> ClientConfigResult<Vec<u8>> {
+        let file = TlsFile::read(path, label)?;
+        file.required_private_key()?;
+        Ok(file.into_pem())
     }
 
     fn grpc_metadata(headers: &[HeaderPair]) -> EmitterStartResult<MetadataMap> {

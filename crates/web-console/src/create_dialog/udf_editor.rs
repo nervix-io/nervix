@@ -13,7 +13,7 @@
 )]
 
 use leptos::prelude::*;
-use nervix_models::{ParseAsType, UdfLanguage};
+use nervix_models::{ScalarKind, UdfLanguage};
 
 use super::{
     CreateSignals, event_target_checked, event_target_textarea_value, event_target_value,
@@ -46,6 +46,18 @@ impl TypeTarget {
     }
 }
 
+/// The scalar kinds a UDF signature names: every kind but `DECIMAL`, which no UDF column bridge
+/// reads or writes.
+fn udf_scalar_kinds() -> Vec<ScalarKind> {
+    let mut kinds = Vec::with_capacity(ScalarKind::ALL.len());
+    for kind in ScalarKind::ALL {
+        if kind.parameterless().is_some() {
+            kinds.push(kind);
+        }
+    }
+    kinds
+}
+
 fn change_type(
     signals: CreateSignals,
     target: TypeTarget,
@@ -70,16 +82,15 @@ fn UdfTypeEditor(
         <fieldset class=format!("create-field-type {class_name}")>
             <legend>"Type"</legend>
             <div class="create-type-options">
-                <For each=move || ParseAsType::scalar_variants().to_vec()
-                    key=|ty| ty.to_string()
-                    children=move |ty| {
-                        let label = ty.to_string();
-                        let selected = ty.clone();
+                <For each=udf_scalar_kinds
+                    key=|kind| kind.to_string()
+                    children=move |kind| {
+                        let label = kind.to_string();
                         view! {
                             <button type="button" data-type=label.clone()
-                                class:active=move || target.of(&signals.udf.get()).is_some_and(|draft| draft.scalar.as_ref() == Some(&selected))
+                                class:active=move || target.of(&signals.udf.get()).is_some_and(|draft| draft.scalar == Some(kind))
                                 disabled=pending
-                                on:click=move |_| change_type(signals, target, |draft| draft.scalar = Some(ty.clone()))>
+                                on:click=move |_| change_type(signals, target, |draft| draft.scalar = Some(kind))>
                                 {label.clone()}
                             </button>
                         }
@@ -297,9 +308,9 @@ pub(super) fn UdfEditor(
 #[cfg(test)]
 mod tests {
     use leptos::prelude::*;
-    use nervix_models::ParseAsType;
+    use nervix_models::ScalarKind;
 
-    use super::{TypeTarget, change_type};
+    use super::{TypeTarget, change_type, udf_scalar_kinds};
     use crate::create_dialog::{CreateSignals, udf_draft::UdfArgumentDraft};
 
     #[test]
@@ -310,18 +321,25 @@ mod tests {
                 .udf
                 .update(|draft| draft.arguments.push(UdfArgumentDraft::default()));
             change_type(signals, TypeTarget::Argument(0), |ty| {
-                ty.scalar = Some(ParseAsType::I64);
+                ty.scalar = Some(ScalarKind::I64);
             });
             change_type(signals, TypeTarget::Return, |ty| {
-                ty.scalar = Some(ParseAsType::String);
+                ty.scalar = Some(ScalarKind::String);
             });
             change_type(signals, TypeTarget::Argument(1), |ty| {
-                ty.scalar = Some(ParseAsType::Bool);
+                ty.scalar = Some(ScalarKind::Bool);
             });
             let draft = signals.udf.get_untracked();
-            assert_eq!(draft.arguments[0].ty.scalar, Some(ParseAsType::I64));
-            assert_eq!(draft.returns.scalar, Some(ParseAsType::String));
+            assert_eq!(draft.arguments[0].ty.scalar, Some(ScalarKind::I64));
+            assert_eq!(draft.returns.scalar, Some(ScalarKind::String));
             assert_eq!(draft.arguments.len(), 1);
         });
+    }
+
+    #[test]
+    fn a_udf_signature_offers_every_scalar_kind_but_decimal() {
+        let kinds = udf_scalar_kinds();
+        assert!(!kinds.contains(&ScalarKind::Decimal));
+        assert_eq!(kinds.len(), ScalarKind::ALL.len() - 1);
     }
 }
