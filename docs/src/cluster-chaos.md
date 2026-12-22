@@ -238,7 +238,7 @@ reference to one repository digest before shards start. A run builds and install
 | `fixtures/returning-branch.plexus`, `fixtures/generate-returning-branch.jq` | The [returning-branch](#returning-branch) domain's graph and its records: a window under a parametrizer that holds two branches, and the readings and the touch of three keys, each record naming its step, its key's lifetime and its sequence |
 | `fixtures/relocated-chain.plexus`, `fixtures/generate-relocated-chain.jq` | The [relocated-chain](#relocated-chain) domain's graph and its burst readings: a collecting junction that feeds a window from an acknowledged and an unacknowledged source, a second window with an unacknowledged source of its own, and six interleaved branches per source |
 | `fixtures/observed-handoff.plexus`, `fixtures/generate-observed-handoff.jq` | The [observed-handoff](#observed-handoff) domain's graph and its burst records: a Kafka reader with one instance for each of its topic's 32 partitions, and one record for every partition in each burst |
-| `fixtures/state-defaults.plexus`, `state-defaults-expected.jq` | The [state-defaults](#state-defaults) domain's graph, whose junction takes the default of a materialized state no record reaches, and the result each accepted reading must make |
+| `fixtures/state-defaults.plexus`, `state-defaults-expected.jq` | The [state-defaults](#state-defaults) domain's graph, whose two junctions take the defaults of a materialized state no record reaches, and the two results each accepted reading must make |
 | `fixtures/wasm/processors/branch-counter.wat` | The stateful scenario's prebuilt WASM guest, in WebAssembly text |
 | `fixtures/restore-state.plexus` | The restore scenarios' padded guest: a Kafka ingestor with domain-owned offsets and a detached, parametrized WASM processor |
 | `fixtures/wasm/padded-state-wat.sh` | Writes the padded guest in WebAssembly text for a save size: each branch saves exactly that many pseudo-random bytes, restores only a save of that size, and emits nothing |
@@ -505,7 +505,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-returning-branch` | The option rules of [returning-branch](#returning-branch), its record generator, the results it expects from accepted records, three readings at a time per lifetime of each branch with the touch and the windows of an ended lifetime left out, and its verdict on an exact ledger, a lost returning reading, a result produced twice and a result whose total differs from its readings |
 | `just test-chaos-relocated-chain` | The option rules of [relocated-chain](#relocated-chain), its burst generator, the results it expects from accepted readings, three at a time per branch with an incomplete window left out, and its verdict on exact ledgers, readings either window passed over, a last result that is missing, a result produced twice, a window without results, negative outcomes and a refused move |
 | `just test-chaos-observed-handoff` | The option rules of [observed-handoff](#observed-handoff), its record generator, the transaction it makes, the changes that count as exercised, and its verdict on an exact ledger, a stalled reader whose change was reported as failed, a record delivered twice, a committed change reported as failed although its records arrived, and a change refused before its commit |
-| `just test-chaos-state-defaults` | The option rules of [state-defaults](#state-defaults), the results it expects from accepted readings, and its verdict on an exact ledger, on a graph that refused every batch, on a default that lost its number and on a result delivered twice |
+| `just test-chaos-state-defaults` | The option rules of [state-defaults](#state-defaults), the results it expects from accepted readings, and its verdict on an exact ledger, on a graph that refused every batch or only those of one default, on a default that lost its number and on a result delivered twice |
 | `just verify-chaos-clock ARGS` | The clock verifier over retained observer transcripts |
 | `just coverage-chaos-*` | The same controls under kcov, keeping their shell coverage under `target/chaos-*-coverage/` |
 | `just coverage-chaos-baseline IMAGE [NODES] [TIMEOUT] [RUN_ID]` | The complete baseline controller under kcov against a prebuilt image; use a fresh run ID for each collection |
@@ -1017,7 +1017,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `relocated-chain` | 3 | Four rounds of `RELOCATE` while readings cross a slow link on their way to a window: a collecting junction together with the window it feeds, from two nodes, and a window alone | 1 s, and burst loads of one acknowledged and two unacknowledged sources | 180, 1,800 s |
 | `observed-handoff` | 3 | None; 25 ms on every link between two nodes while one transaction moves a Kafka reader's 32 instances and makes the leader observe their topic again, three times | 1 s, and a burst of one record per partition before and after every change | 180, 1,200 s |
 | `paused-endpoint` | 1 or 3 | None; thirty statements, one at a time, that each pause the domain of an HTTP endpoint and rebuild it | 1 s, and HTTP posts at about 200 a second, each sent once | 180, 1,200 s |
-| `state-defaults` | 3 | None; a junction whose materialized-state default fills a `U8` and an `F32` field and leaves a null, while no record of that state arrives | 1 s, and one burst load per source | 180, 1,200 s |
+| `state-defaults` | 3 | None; two junctions whose materialized-state defaults fill a `U8` and an `F32` field and leave a null, while no record of that state arrives | 1 s, and one burst load per source | 1,000, 1,200 s |
 
 A fixture runs out when the load has produced its last record, so its size bounds how long faults
 can be observed:
@@ -4121,26 +4121,31 @@ and then refused every batch that needed the default.
 **The graph.** `fixtures/state-defaults.plexus` runs in its own domain, `chaos_defaults`. An
 acknowledged Kafka source, in `MODE ACK PARALLEL`, and one [without
 acknowledgements](#sources-without-acknowledgements) each read their own topic into one relay on
-three branches. A junction joins the state of the relay `chaos_defaults_profiles` to every reading.
-No record ever reaches that relay, so every reading takes the junction's default:
+three branches. Two junctions read that relay and join the state of the relay
+`chaos_defaults_profiles` to every reading. No record ever reaches that relay, so every reading takes
+the default of each junction:
 
-| Default | Field it fills | What the result holds |
-| --- | --- | --- |
-| `level = 5` | `U8 OPTIONAL` | 5 |
-| `ratio = -0.5` | `F32 OPTIONAL` | -0.5 |
-| `unread = TRY_PARSE('not a number')` | `I64 OPTIONAL` | -1, which the route writes for the null this leaves |
-| `label = 'none'` | `STRING` | `none` |
+| Junction | Default | Field it fills | What its result holds |
+| --- | --- | --- | --- |
+| `chaos_defaults_numbers` | `level = 5` | `U8 OPTIONAL` | 5 |
+| `chaos_defaults_numbers` | `ratio = -0.5` | `F32 OPTIONAL` | -0.5 |
+| `chaos_defaults_nothing` | `unread = TRY_PARSE('not a number')` | `I64 OPTIONAL` | -1, which the route writes for the null this leaves |
+
+Each kind of default has a junction of its own, because a node that refuses a batch reports only the
+first field it could not fill. In one junction, one kind would hide the other. A junction ends the
+`event_id` of its results with `-numbers` or `-nothing`, which tells the two results of a reading
+apart.
 
 **The sequence.** The [error-event observers](#error-events) attach and the graph is installed. Each
-source then receives one [burst](#burst-loads) of 48 records before `START`, so the default has to
+source then receives one [burst](#burst-loads) of 48 records before `START`, so the defaults have to
 fill whole batches. After `START` the run waits, for at most 180 seconds, until both sources have
 confirmed their whole backlog and the output has stood still for three observations at least five
-seconds apart.
+seconds apart. The baseline's load outlasts that wait, which an image with the defect uses up.
 
-**The verdict.** `state-defaults-expected.jq` makes the one result each accepted reading owes: the
-reading with the default's values. The [strict verdict](#the-strict-verdict) requires each of them
-exactly once, no increase of a negative-outcome counter and no error event, so any of its symptoms
-can appear.
+**The verdict.** `state-defaults-expected.jq` makes the two results each accepted reading owes, one
+from each junction: the reading with that junction's default values. The [strict
+verdict](#the-strict-verdict) requires each of them exactly once, no increase of a negative-outcome
+counter and no error event, so any of its symptoms can appear.
 
 **Evidence.** `state-defaults/` keeps the accepted, expected and observed records, the settle
 observations, the counters before and after the run, the observers' transcripts and `verdict.json`.

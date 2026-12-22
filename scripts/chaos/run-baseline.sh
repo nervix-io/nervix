@@ -297,8 +297,13 @@ while [[ "$#" -gt 0 ]]; do
                 record_count=180
                 overall_timeout=1800
             elif [[ "${scenario}" == returning-branch || "${scenario}" == observed-handoff \
-                || "${scenario}" == paused-endpoint || "${scenario}" == state-defaults ]]; then
+                || "${scenario}" == paused-endpoint ]]; then
                 record_count=180
+                overall_timeout=1200
+            elif [[ "${scenario}" == state-defaults ]]; then
+                # The load, one record a second, outlasts the settle bound, which an image that
+                # refuses the default uses up. The final boundary ends the load early.
+                record_count=1000
                 overall_timeout=1200
             elif [[ "${scenario}" == capability-roll || "${scenario}" == parameter-return \
                 || "${scenario}" == parameter-live || "${scenario}" == prerequisite-refusal \

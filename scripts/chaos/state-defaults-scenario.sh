@@ -1,23 +1,24 @@
 #!/usr/bin/env bash
 # Sourced by run-baseline.sh after the external cluster and the baseline graph are ready. Owns the
-# state-defaults scenario: a junction that joins a profile from materialized state to every reading
-# while no profile has arrived, so every reading takes the DEFAULT the junction declares. The
+# state-defaults scenario: two junctions that join a profile from materialized state to every reading
+# while no profile has arrived, so every reading takes the DEFAULT each junction declares. The
 # baseline path keeps its own traffic and exact ledger in its domain.
 #
 # The domain chaos_defaults installs fixtures/state-defaults.plexus. An acknowledged Kafka source, in
 # MODE ACK PARALLEL, and one without acknowledgements, in MODE NO ACK, each read their own topic into
-# one relay on three branches. The junction reads the materialized state of a relay that no record
-# ever reaches. Its DEFAULT writes a whole number into a U8 field, a fraction into an F32 field and,
-# into an optional I64 field, text that is no number read with TRY_PARSE, which is null. Each source
-# receives one burst load, a backlog produced before START and read at once, so the default fills
-# whole batches.
+# one relay on three branches. Both junctions read that relay and the materialized state of a relay
+# that no record ever reaches. The DEFAULT of one writes a whole number into a U8 field and a fraction
+# into an F32 field. The DEFAULT of the other reads text that is no number with TRY_PARSE into an
+# optional I64 field, which is null. Each default has a junction of its own, because an image that
+# refuses a batch reports only the first field it could not fill. Each source receives one burst
+# load, a backlog produced before START and read at once, so the defaults fill whole batches.
 #
 # An image that takes a default's type from the default alone, and not from the field it fills,
-# accepts this graph and then refuses every batch that needs the default. The source without
+# accepts this graph and then refuses every batch that needs either default. The source without
 # acknowledgements loses its readings, and the acknowledged source sends its own again without end.
 #
-# The verdict is strict (verify-strict-delivery.sh) over the results the accepted readings make
-# (state-defaults-expected.jq): each result exactly once with the default's values, no duplicate of
+# The verdict is strict (verify-strict-delivery.sh) over the two results each accepted reading makes
+# (state-defaults-expected.jq): each result exactly once with its default's values, no duplicate of
 # any kind, no missing, changed or other record, no increase of a negative-outcome counter and no
 # error event. A failing verdict names its symptoms in results/symptoms.json, which an expected
 # failure (--expect-failure) matches.

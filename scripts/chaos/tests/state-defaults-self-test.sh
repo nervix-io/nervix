@@ -2,8 +2,9 @@
 set -euo pipefail
 
 # Self-test of the state-defaults scenario: its option checks, the results it expects from the
-# accepted readings, and its strict verdict on the ledger a correct image writes, on the ledger an
-# image leaves that refuses every batch needing the default, and on one whose default lost a value.
+# accepted readings, and its strict verdict on the ledger a correct image writes, on the ledgers an
+# image leaves that refuses the batches needing both defaults or one of them, and on one whose
+# default lost a value.
 # The shared harness it uses has its own controls in correctness-harness-self-test.sh. Every check
 # runs without Docker or a product image.
 
@@ -48,12 +49,15 @@ for source in acked unacked; do
         >"${tmp_dir}/expected-${source}.ndjson"
 done
 jq -e -s '
-    map([.event_id, .branch_name, .sequence]) == [["run-acked-0", "alpha", 0], ["run-acked-1", "beta", 1],
-                                                  ["run-acked-2", "gamma", 2]]
+    map([.event_id, .branch_name, .sequence]) == [
+        ["run-acked-0-numbers", "alpha", 0], ["run-acked-0-nothing", "alpha", 0],
+        ["run-acked-1-numbers", "beta", 1], ["run-acked-1-nothing", "beta", 1],
+        ["run-acked-2-numbers", "gamma", 2], ["run-acked-2-nothing", "gamma", 2]]
     and all(.content == "chaos-baseline-payload-\(.sequence)")
-    and all([.label, .level, .ratio, .unread] == ["none", 5, -0.5, -1])
+    and (map(select(.label == "numbers")) | length == 3 and all([.level, .ratio, .unread] == [5, -0.5, -1]))
+    and (map(select(.label == "nothing")) | length == 3 and all([.level, .ratio, .unread] == [0, 0, -1]))
 ' "${tmp_dir}/expected-acked.ndjson" >/dev/null \
-    || fail "a result is not its accepted reading with the default's values: $(cat "${tmp_dir}/expected-acked.ndjson")"
+    || fail "the results are not the accepted readings with each default's values: $(cat "${tmp_dir}/expected-acked.ndjson")"
 
 # --- The verdict ---------------------------------------------------------------------------------
 
@@ -113,16 +117,26 @@ expect_verdict() {
 cat "${tmp_dir}"/expected-{acked,unacked}.ndjson >"${tmp_dir}/complete.ndjson"
 expect_verdict 'every result delivered once' "${tmp_dir}/complete.ndjson" 0 quiet '["pass", []]'
 
-# An image that refuses every batch needing the default writes nothing: the source without
+# An image that refuses every batch needing a default writes nothing: the source without
 # acknowledgements lost its readings, and the acknowledged one keeps sending its own again.
 : >"${tmp_dir}/nothing.ndjson"
 expect_verdict 'every batch refused' "${tmp_dir}/nothing.ndjson" 7 refused \
     '["fail", ["missing-records", "negative-acknowledgements", "error-events"]]'
-jq -e '.symptoms[0].sources == [{source: "acked", count: 3}, {source: "unacked", count: 3}]' \
+jq -e '.symptoms[0].sources == [{source: "acked", count: 6}, {source: "unacked", count: 6}]' \
     "${tmp_dir}/verdict.json" >/dev/null || fail 'the refused batches of both sources are not missing records'
 
-# A default that arrives as null where it declared a number changed the result.
-jq -c 'if .sequence == 1 then .level = null else . end' "${tmp_dir}/complete.ndjson" >"${tmp_dir}/changed.ndjson"
+# An image that refuses one of the two defaults cannot hide behind the results of the other.
+for label in numbers nothing; do
+    jq -c --arg label "${label}" 'select(.label != $label)' "${tmp_dir}/complete.ndjson" >"${tmp_dir}/half.ndjson"
+    expect_verdict "the default with ${label} refused" "${tmp_dir}/half.ndjson" 7 refused \
+        '["fail", ["missing-records", "negative-acknowledgements", "error-events"]]'
+    jq -e '.symptoms[0].sources == [{source: "acked", count: 3}, {source: "unacked", count: 3}]' \
+        "${tmp_dir}/verdict.json" >/dev/null || fail "the results the default with ${label} owes are not missing records"
+done
+
+# A default that arrives as null where it declared a number changed the result: the route writes 0.
+jq -c 'if .event_id == "run-acked-1-numbers" then .level = 0 else . end' "${tmp_dir}/complete.ndjson" \
+    >"${tmp_dir}/changed.ndjson"
 expect_verdict 'a default that lost its number' "${tmp_dir}/changed.ndjson" 0 quiet '["fail", ["changed-records"]]'
 
 { cat "${tmp_dir}/complete.ndjson"; head -n 1 "${tmp_dir}/complete.ndjson"; } >"${tmp_dir}/repeated.ndjson"

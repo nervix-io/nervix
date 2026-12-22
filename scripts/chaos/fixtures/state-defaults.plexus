@@ -20,8 +20,8 @@ CREATE SCHEMA chaos_defaults_enriched_reading (
   sequence I64,
   content STRING,
   label STRING,
-  level U8 OPTIONAL,
-  ratio F32 OPTIONAL,
+  level U8,
+  ratio F32,
   unread I64
 );
 
@@ -38,8 +38,8 @@ CREATE WIRE JSON SCHEMA chaos_defaults_enriched_wire MODE STRICT (
   sequence INTEGER,
   content STRING,
   label STRING,
-  level INTEGER OPTIONAL,
-  ratio NUMBER OPTIONAL,
+  level INTEGER,
+  ratio NUMBER,
   unread INTEGER
 );
 
@@ -88,16 +88,31 @@ CREATE KAFKA TOPIC INGESTOR chaos_defaults_unacked
     PARAMETRIZED BY chaos_defaults_branch SET branch_name = message.branch_name
     FLUSH IMMEDIATE;
 
-CREATE JUNCTION chaos_defaults_enrich
+CREATE JUNCTION chaos_defaults_numbers
   FROM chaos_defaults_readings
   ATTACHED
   PARAMETRIZED BY chaos_defaults_branch
-  USING MATERIALIZED STATE chaos_defaults_profiles DEFAULT { label = 'none', level = 5, ratio = -0.5, unread = TRY_PARSE('not a number') }
+  USING MATERIALIZED STATE chaos_defaults_profiles DEFAULT { label = 'numbers', level = 5, ratio = -0.5 }
   TO chaos_defaults_enriched
-    INHERIT ALL
-    SET label = relay_state.chaos_defaults_profiles.label,
-        level = relay_state.chaos_defaults_profiles.level,
-        ratio = relay_state.chaos_defaults_profiles.ratio,
+    INHERIT ALL EXCEPT event_id
+    SET event_id = concat(input.event_id, '-numbers'),
+        label = relay_state.chaos_defaults_profiles.label,
+        level = coalesce(relay_state.chaos_defaults_profiles.level, 0),
+        ratio = coalesce(relay_state.chaos_defaults_profiles.ratio, 0.0),
+        unread = coalesce(relay_state.chaos_defaults_profiles.unread, -1)
+    FLUSH IMMEDIATE;
+
+CREATE JUNCTION chaos_defaults_nothing
+  FROM chaos_defaults_readings
+  ATTACHED
+  PARAMETRIZED BY chaos_defaults_branch
+  USING MATERIALIZED STATE chaos_defaults_profiles DEFAULT { label = 'nothing', unread = TRY_PARSE('not a number') }
+  TO chaos_defaults_enriched
+    INHERIT ALL EXCEPT event_id
+    SET event_id = concat(input.event_id, '-nothing'),
+        label = relay_state.chaos_defaults_profiles.label,
+        level = coalesce(relay_state.chaos_defaults_profiles.level, 0),
+        ratio = coalesce(relay_state.chaos_defaults_profiles.ratio, 0.0),
         unread = coalesce(relay_state.chaos_defaults_profiles.unread, -1)
     FLUSH IMMEDIATE;
 

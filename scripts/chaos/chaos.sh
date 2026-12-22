@@ -212,11 +212,11 @@ window-result  A failed window calculation beside a good result, with exact outp
                and source replay checks for acknowledged and unacknowledged Kafka input (three-node)
 inferencer-errors  Good and invalid model inputs from two Kafka sources on three nodes.
                    Both score destinations and the inferencer's own error ledger are exact.
-state-defaults  Readings from an acknowledged and an unacknowledged Kafka source that take a
-                junction's materialized-state default, whose numbers fill U8 and F32 fields and whose
-                unreadable text leaves a null, judged strictly: every reading delivered exactly once
-                with the default's values, no negative acknowledgement and no error event
-                (three-node)
+state-defaults  Readings from an acknowledged and an unacknowledged Kafka source that take the
+                defaults two junctions declare for a materialized state: numbers that fill U8 and F32
+                fields, and unreadable text that leaves a null, judged strictly: both results of
+                every reading delivered exactly once with the default's values, no negative
+                acknowledgement and no error event (three-node)
 window-terminal  Burst loads from an acknowledged and an unacknowledged Kafka source into an
                  attached window through RELOCATE, DRAIN NODE, a graceful restart, a quiesced
                  backup and restore, and failing results, judged by an exact result ledger
