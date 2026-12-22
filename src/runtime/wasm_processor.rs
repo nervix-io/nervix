@@ -205,6 +205,8 @@ impl WasmInstanceError {
 pub(crate) struct WasmBranchModule {
     pub(super) processor: ModelName,
     pub(super) branch: Option<BranchKey>,
+    /// The lifetime of the branch the guest serves, which every save it makes names.
+    pub(super) lifetime: nervix_branches::BranchLifetime,
     pub(super) resource: ResourceId,
     pub(super) file: String,
 }
@@ -475,6 +477,7 @@ pub(super) async fn flush_branch_wasm_processor(
         limits,
         rejected_state_policy,
         replicated_state,
+        lifetime,
         result_roots,
         execution_now,
     } = context;
@@ -574,6 +577,7 @@ pub(super) async fn flush_branch_wasm_processor(
             input_schema: &input_schema,
             output_schemas: &output_schemas,
             replicated_state,
+            lifetime,
             execution_now,
         },
         compiled,
@@ -739,6 +743,7 @@ pub(super) struct WasmInstanceContext<'a> {
     pub(super) input_schema: &'a Arc<CompiledSchema>,
     pub(super) output_schemas: &'a [(RelayName, Arc<CompiledSchema>)],
     pub(super) replicated_state: &'a ReplicatedWasmProcessorState,
+    pub(super) lifetime: nervix_branches::BranchLifetime,
     pub(super) execution_now: Timestamp,
 }
 
@@ -903,6 +908,7 @@ pub(super) async fn ensure_wasm_processor_instance(
         input_schema,
         output_schemas,
         replicated_state,
+        lifetime,
         execution_now,
     } = context;
     let compiled_module = match compiled.as_ref() {
@@ -931,11 +937,16 @@ pub(super) async fn ensure_wasm_processor_instance(
         let module = WasmBranchModule {
             processor: processor.clone(),
             branch: branch.key.clone(),
+            lifetime,
             resource: ResourceId::new(branch.domain.clone(), resource.clone(), resource_version),
             file: file.to_string(),
         };
         let init = module.branch_init(guest_input_relay, input_schema, output_schemas);
         let saved = replicated_state.restore_guest_state();
+        // A guest continues only from a save its own branch lifetime made. A save of an ended
+        // lifetime, which a copy kept after its branch was removed, or of a later one, is not this
+        // branch's, so the guest starts empty and its first save replaces it.
+        let opening = lifetime.opening(saved.lifetime());
         let instantiation = compiled_module
             .instantiate_branch(
                 branch.runtime.executor(),
@@ -943,7 +954,7 @@ pub(super) async fn ensure_wasm_processor_instance(
                 limits,
                 init,
                 execution_now,
-                saved.restorable(),
+                saved.restorable(opening),
             )
             .await;
         let live = match instantiation {
@@ -1054,6 +1065,7 @@ mod tests {
     fn sessionizer_module(branch: Option<BranchKey>) -> WasmBranchModule {
         WasmBranchModule {
             processor: ModelName::parse("sessionizer").expect("valid identifier"),
+            lifetime: nervix_branches::BranchLifetime::new(branch.as_ref().map(|_| 1)),
             branch,
             resource: ResourceId::new(
                 DomainName::parse("events").expect("valid domain"),

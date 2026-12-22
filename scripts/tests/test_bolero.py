@@ -441,6 +441,8 @@ class InventoryTests(unittest.TestCase):
             "udf-duration-columns",
             "wasm-stored-checkpoints",
             "wasm-stored-checkpoints-malformed",
+            "wasm-guest-saves",
+            "wasm-guest-saves-malformed",
             "restore-native-lifecycle",
             "restore-native-kafka",
             "backup-native-lifecycle",

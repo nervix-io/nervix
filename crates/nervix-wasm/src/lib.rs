@@ -327,6 +327,10 @@ pub enum WasmGuestCallError {
     InvalidGlobalErrorText(#[source] std::string::FromUtf8Error),
     #[error("guest buffer size {size} exceeds configured limit {limit}")]
     GuestBufferTooLarge { size: usize, limit: usize },
+    #[error(
+        "guest buffer size {size} and {spare} bytes of spare capacity exceed the address space"
+    )]
+    SpareCapacityOverflow { size: usize, spare: usize },
 }
 
 impl WasmGuestCallError {
@@ -425,7 +429,8 @@ impl WasmGuestCallError {
             | Self::InvalidSize(_)
             | Self::InvalidBufferRange { .. }
             | Self::InvalidGlobalErrorText(_)
-            | Self::GuestBufferTooLarge { .. } => None,
+            | Self::GuestBufferTooLarge { .. }
+            | Self::SpareCapacityOverflow { .. } => None,
         }
     }
 }
@@ -2555,6 +2560,7 @@ impl BranchWasmGuest {
     async fn save_state(
         &mut self,
         context: WasmExecutionContext,
+        spare_capacity: usize,
     ) -> StackResult<Vec<u8>, WasmGuestError> {
         let snapshot = INVOCATION_NOW
             .scope(context.now(), async {
@@ -2574,7 +2580,8 @@ impl BranchWasmGuest {
                         code: size,
                     }));
                 }
-                self.read_guest_buffer(size).await
+                self.read_guest_buffer_with_spare_capacity(size, spare_capacity)
+                    .await
             })
             .await;
         snapshot.map_err(|cause| WasmGuestError::failed(WasmGuestOperation::StateSnapshot, cause))
@@ -2584,7 +2591,18 @@ impl BranchWasmGuest {
         &mut self,
         context: WasmExecutionContext,
     ) -> StackResult<Vec<u8>, WasmGuestError> {
-        self.save_state(context).await
+        self.save_state(context, 0).await
+    }
+
+    /// Asks the guest to serialize its state, and returns the bytes in a buffer with at least
+    /// `spare_capacity` bytes of capacity free after them, so a host that completes a record of
+    /// its own around the bytes in place does not move them.
+    pub async fn save_state_with_spare_capacity(
+        &mut self,
+        context: WasmExecutionContext,
+        spare_capacity: usize,
+    ) -> StackResult<Vec<u8>, WasmGuestError> {
+        self.save_state(context, spare_capacity).await
     }
 
     /// Hands the guest the state saved last. A rejection code is the guest's verdict on that
@@ -2942,6 +2960,16 @@ impl BranchWasmGuest {
     }
 
     async fn read_guest_buffer(&mut self, size: i32) -> StackResult<Vec<u8>, WasmGuestCallError> {
+        self.read_guest_buffer_with_spare_capacity(size, 0).await
+    }
+
+    /// [`Self::read_guest_buffer`], into a buffer with `spare_capacity` bytes of capacity free
+    /// after the bytes it reads.
+    async fn read_guest_buffer_with_spare_capacity(
+        &mut self,
+        size: i32,
+        spare_capacity: usize,
+    ) -> StackResult<Vec<u8>, WasmGuestCallError> {
         let size = usize::try_from(size)
             .map_err(|_| Report::new(WasmGuestCallError::InvalidSize(size)))?;
         if size > self.max_guest_buffer_bytes {
@@ -2957,7 +2985,14 @@ impl BranchWasmGuest {
             .map_err(|source| WasmGuestCallError::call(self.limits, "nervix_buffer_ptr", source))?;
         let ptr = usize::try_from(ptr)
             .map_err(|_| Report::new(WasmGuestCallError::InvalidOffset(ptr)))?;
-        let mut out = vec![0; size];
+        let capacity = size.checked_add(spare_capacity).ok_or_else(|| {
+            Report::new(WasmGuestCallError::SpareCapacityOverflow {
+                size,
+                spare: spare_capacity,
+            })
+        })?;
+        let mut out = Vec::with_capacity(capacity);
+        out.resize(size, 0);
         self.memory
             .read(&mut self.store, ptr, &mut out)
             .map_err(|source| Report::new(WasmGuestCallError::MemoryRead(source)))?;
@@ -5157,7 +5192,7 @@ mod tests {
             "the flush releases the buffered batch, whose only row has the odd ordinal 1"
         );
         let snapshot = owner
-            .save_state(test_execution_context())
+            .save_state(test_execution_context(), 0)
             .await
             .expect("a flushed guest must save its state");
 
@@ -5398,7 +5433,7 @@ mod tests {
             "the guest buffers this batch instead of emitting it"
         );
         let snapshot = owner
-            .save_state(test_execution_context())
+            .save_state(test_execution_context(), 0)
             .await
             .expect("a guest that buffers input must save its state");
 
@@ -5468,7 +5503,7 @@ mod tests {
             .expect("the guest accepts the batch that leaves it unable to serialize its state");
 
         let failure = branch
-            .save_state(test_execution_context())
+            .save_state(test_execution_context(), 0)
             .await
             .expect_err("a guest that cannot serialize its state must not look saved");
 
@@ -5527,7 +5562,7 @@ mod tests {
                 if reason == "guest error state for value -300"
         ));
         let snapshot = owner
-            .save_state(test_execution_context())
+            .save_state(test_execution_context(), 0)
             .await
             .expect("a guest in error state still saves its application state");
 
@@ -5586,7 +5621,7 @@ mod tests {
             .await
             .expect("input must process");
         let snapshot = owner
-            .save_state(test_execution_context())
+            .save_state(test_execution_context(), 0)
             .await
             .expect("guest state must save");
         let mut other_branch = init();

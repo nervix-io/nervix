@@ -24,6 +24,7 @@
 )]
 
 use error_stack::ResultExt as _;
+use nervix_branches::BranchLifetime;
 
 use super::{
     parametrizer_partition::BranchTableView,
@@ -221,6 +222,8 @@ pub(super) struct ResetPreparationRequest {
 /// no branch for the key yet.
 pub(super) struct ResetTarget {
     key: Option<BranchKey>,
+    /// The lifetime of the branch, which the reset keeps: its fresh guest's first save names it.
+    lifetime: BranchLifetime,
     running: Option<Arc<ProcessorBranchSlot>>,
 }
 
@@ -394,10 +397,33 @@ impl ProcessorWasmStateResetContext<'_> {
                 },
                 None => None,
             };
+            let incarnation = match &key {
+                None => None,
+                Some(branch) => match parts.incarnation_of(&key) {
+                    Some(incarnation) => Some(incarnation),
+                    None => published_view
+                        .as_deref()
+                        .and_then(|view| view.entry(branch))
+                        .map(|entry| entry.incarnation),
+                },
+            };
+            let incarnation = match (&key, incarnation) {
+                (Some(_), None) => {
+                    let error = Report::new(WasmStateResetRuntimeError::BranchUnavailable {
+                        processor: processor.clone(),
+                    });
+                    return PreparationStart::Ended(PreparationEnd::of(then, Err(error), fence));
+                }
+                (_, incarnation) => incarnation,
+            };
             if running.is_some() {
                 parts.replace_slot(&key, Arc::new(ProcessorBranchSlot::Changing));
             }
-            reached.push(ResetTarget { key, running });
+            reached.push(ResetTarget {
+                key,
+                lifetime: BranchLifetime::new(incarnation),
+                running,
+            });
         }
         let WasmStateResetPreparation {
             request,
@@ -633,7 +659,7 @@ async fn prepare_reset_targets(
             nervix::lifecycle_call,
             "the state-generation reset constructs its one fresh guest before publishing the \
              replacement save",
-            template.prepare_fresh_wasm_state(runtime, domain, target.key.clone())
+            template.prepare_fresh_wasm_state(runtime, domain, target.key.clone(), target.lifetime)
         )
         .await;
         match initial_state {
@@ -696,7 +722,8 @@ pub(super) async fn abort_processor_wasm_state_reset(
 /// generation.
 struct InitialSave {
     key: Option<BranchKey>,
-    state: Vec<u8>,
+    /// The fresh guest's save, sealed with its branch's lifetime.
+    stored: Vec<u8>,
 }
 
 /// What a reset's commit reports once its confirmations have ended.
@@ -906,7 +933,7 @@ impl ProcessorWasmStateResetContext<'_> {
             };
             saves.push(InitialSave {
                 key: branch.key.clone(),
-                state: initial_state.clone(),
+                stored: initial_state.clone(),
             });
         }
         Ok(ResetConfirmation {
@@ -990,11 +1017,11 @@ async fn confirm_reset(
     let mut committed = 0_usize;
     for save in saves {
         nervix_primitives::task::consume_budget().await;
-        let InitialSave { key, state } = save;
+        let InitialSave { key, stored } = save;
         let saved = nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
             "the state-generation reset installs and commits its one initial replacement save",
-            runtime.commit_wasm_state_reset_checkpoint(domain, processor, unit, key, state)
+            runtime.commit_wasm_state_reset_checkpoint(domain, processor, unit, key, stored)
         )
         .await;
         if let Err(error) = saved {

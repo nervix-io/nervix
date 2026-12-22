@@ -566,6 +566,25 @@ impl RelayProcessorNode {
         }
     }
 
+    /// End the guest state of a WASM branch the partition removed, once the branch and its
+    /// guest have ended: as [`BranchLifetime::removal`] decides for the newest save the branch's
+    /// state holds, the save ends with the branch, unless a later lifetime of the key made it.
+    pub(super) fn retire_removed_wasm_state(
+        &self,
+        runtime: &Runtime,
+    ) -> error_stack::Result<(), super::RuntimePersistenceError> {
+        let RelayProcessorOperationNode::WasmProcessor {
+            replicated_state,
+            lifetime,
+            ..
+        } = &self.operation
+        else {
+            return Ok(());
+        };
+        let newest = replicated_state.newest_save_lifetime();
+        runtime.retire_removed_wasm_guest_state(replicated_state, lifetime.removal(newest))
+    }
+
     pub(super) fn evict_inferencer_state(&mut self) {
         if let RelayProcessorOperationNode::Inferencer { session, .. } = &self.operation
             && let Some(carried) = session.carried()
@@ -1743,6 +1762,7 @@ impl RelayProcessorNode {
                     compiled,
                     instance,
                     replicated_state,
+                    lifetime,
                     ack_map,
                     next_ack_token,
                     pending,
@@ -1763,6 +1783,7 @@ impl RelayProcessorNode {
                             limits: *limits,
                             rejected_state_policy: *rejected_state_policy,
                             replicated_state,
+                            lifetime: *lifetime,
                             result_roots,
                             execution_now,
                         },

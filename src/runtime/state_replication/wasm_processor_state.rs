@@ -78,7 +78,8 @@ impl WasmRestoreProof<'_> {
                 .await
                 .change_context_lazy(restore)?;
             let (snapshot, _charge) = read_copy().await.change_context_lazy(restore)?;
-            let saved = RestorableGuestState::of_snapshot(&snapshot);
+            let saved =
+                RestorableGuestState::of_snapshot(&snapshot).change_context_lazy(restore)?;
             let proved = compiled
                 .instantiate_branch(
                     &allowance,
@@ -325,6 +326,8 @@ impl Runtime {
             let module = WasmBranchModule {
                 processor: scheduled.identifier.clone(),
                 branch: placement.branch_key.clone(),
+                // A proof restores the copy into a guest it then discards, and makes no save.
+                lifetime: nervix_branches::BranchLifetime::new(None),
                 resource: pinned.clone(),
                 file: file.clone(),
             };
@@ -479,6 +482,41 @@ impl Runtime {
         self.resumed_wasm_processor_state(placement, None)
     }
 
+    /// End the guest state of a branch its partition removed, as `removal` decided for the save
+    /// the branch's state holds ([`nervix_branches::BranchLifetime::removal`]). A save the branch's
+    /// own lifetime, or one that has ended, made ends with it: this node withdraws the state it
+    /// keeps for the branch and its replication route, and removes the save from its storage. A
+    /// replica removes its copy once the branch lifecycle it holds no longer names the branch. A
+    /// save of a later lifetime of the key lives on with that lifetime, and is left as it is.
+    ///
+    /// The unit begins no later lifetime of the key before this branch has ended, so nothing
+    /// saves under the placement while its save is removed.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a removed branch's guest state ends once, as its branch task ends"
+        )
+    )]
+    pub(in crate::runtime) fn retire_removed_wasm_guest_state(
+        &self,
+        state: &Arc<ReplicatedWasmProcessorState>,
+        removal: nervix_branches::StateRemoval,
+    ) -> error_stack::Result<(), RuntimePersistenceError> {
+        if let nervix_branches::StateRemoval::Leave = removal {
+            return Ok(());
+        }
+        let placement = &state.placement;
+        self.inner.state_replication_routing.retire(placement);
+        self.inner
+            .replicated_wasm_processor_states
+            .remove_if(placement, |_, held| Arc::ptr_eq(held, state));
+        match self.inner.state_store.as_ref() {
+            Some(store) => store.remove_wasm_guest_state(placement),
+            None => Ok(()),
+        }
+    }
+
     /// [`Self::replicated_wasm_processor_state`] for the unit starting on this node, from
     /// `resumed`, the copy a transfer left that the unit read with `read_transferred_copy`.
     #[cfg_attr(
@@ -508,6 +546,7 @@ impl Runtime {
         let assignment = self.state_assignment_for_unit(&placement.unit_ref());
         let state = Arc::new(
             ReplicatedWasmProcessorState::new(placement.clone(), initial, assignment)
+                .change_context(RuntimePersistenceError::DecodeState)?
                 .cataloged(&catalog),
         );
         self.inner
@@ -576,6 +615,7 @@ mod tests {
             module: WasmBranchModule {
                 processor: ModelName::parse("counting_guest").assured("a literal name"),
                 branch: None,
+                lifetime: nervix_branches::BranchLifetime::new(None),
                 resource: ResourceId::new(
                     DomainName::parse("events").assured("a literal domain"),
                     ResourceName::parse("counting_guest").assured("a literal name"),
@@ -606,7 +646,11 @@ mod tests {
     fn saved_copy() -> PersistedRuntimeStateEntry {
         PersistedRuntimeStateEntry {
             lsm: 3,
-            payload: b"saved counters".to_vec(),
+            payload: crate::runtime::wasm_guest_save::GuestSave::new(
+                nervix_branches::BranchLifetime::new(None),
+                b"saved counters".to_vec(),
+            )
+            .encode(),
         }
     }
 

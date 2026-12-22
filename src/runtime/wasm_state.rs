@@ -19,6 +19,7 @@
 use std::{collections::BTreeSet, num::NonZeroU64};
 
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_branches::{BranchLifetime, StateOpening};
 use nervix_checkpoint_replication::CheckpointReplication;
 use nervix_interconnect::RuntimeState;
 use nervix_models::{
@@ -34,6 +35,7 @@ use super::{
     PersistedRuntimeStateEntry, RuntimeStatePlacement, SharedStateAssignment,
     branch_checkpoint_catalog::{BranchCheckpointCatalog, CatalogRegistration},
     lsm_sequence::LsmSequence,
+    wasm_guest_save::{GuestSave, GuestSaveError, OpenedGuestSave},
     wasm_guest_state_reset::OutstandingWasmRequest,
 };
 
@@ -74,12 +76,13 @@ pub(super) struct ReplicatedWasmProcessorState {
     catalog: Option<CatalogRegistration>,
 }
 
-/// The bytes a WASM processor guest returned when its state was saved, and the revision of that
-/// save.
+/// One save of a WASM processor branch's guest state and its revision: the stored record of the
+/// bytes the guest returned and the lifetime of the branch that saved them, kept exactly as it is
+/// written, replicated and transferred. A branch that has saved nothing holds no record.
 #[derive(Debug)]
 pub(super) struct WasmGuestState {
     revision: u64,
-    bytes: Vec<u8>,
+    stored: Vec<u8>,
 }
 
 /// Saved guest state a new guest instance restores, and the revision it was saved at.
@@ -241,45 +244,96 @@ impl LocallyDurableWasmCheckpoint {
 }
 
 impl<'a> RestorableGuestState<'a> {
-    /// The guest state a transferred snapshot carries, or `None` when the guest had saved nothing.
-    pub(super) fn of_snapshot(snapshot: &'a PersistedRuntimeStateEntry) -> Option<Self> {
+    /// The guest state a transferred snapshot carries, whichever lifetime saved it, for a proof
+    /// that it restores at all: `None` when the guest had saved nothing.
+    pub(super) fn of_snapshot(
+        snapshot: &'a PersistedRuntimeStateEntry,
+    ) -> error_stack::Result<Option<Self>, GuestSaveError> {
         if snapshot.payload.is_empty() {
-            return None;
+            return Ok(None);
         }
-        Some(Self {
-            revision: snapshot.lsm,
-            bytes: &snapshot.payload,
-        })
+        let opened = GuestSave::open(&snapshot.payload)?;
+        Ok(Self::opened(snapshot.lsm, opened, StateOpening::Continue))
+    }
+
+    /// The guest state of the save `opened` at `revision`, when `opening` continues from it and
+    /// the guest saved anything.
+    fn opened(revision: u64, opened: OpenedGuestSave<'a>, opening: StateOpening) -> Option<Self> {
+        match opening {
+            StateOpening::Continue if !opened.guest.is_empty() => Some(Self {
+                revision,
+                bytes: opened.guest,
+            }),
+            StateOpening::Continue | StateOpening::Leave | StateOpening::Withdraw => None,
+        }
     }
 }
 
 impl WasmGuestState {
+    /// The save stored at `revision` as `stored`, read back from this node's storage or a
+    /// transfer. Stored bytes that are not a save are refused here, so every later read of them
+    /// opens.
+    pub(super) fn stored_at(
+        revision: u64,
+        stored: Vec<u8>,
+    ) -> error_stack::Result<Self, GuestSaveError> {
+        if !stored.is_empty() {
+            GuestSave::open(&stored)?;
+        }
+        Ok(Self { revision, stored })
+    }
+
     pub(super) fn revision(&self) -> u64 {
         self.revision
     }
 
-    pub(super) fn bytes(&self) -> &[u8] {
-        &self.bytes
+    /// The save exactly as it is written to storage, replicated and transferred.
+    pub(super) fn stored(&self) -> &[u8] {
+        &self.stored
     }
 
-    /// The state a new guest instance restores from, or `None` while the guest has saved nothing.
-    pub(super) fn restorable(&self) -> Option<RestorableGuestState<'_>> {
-        if self.bytes.is_empty() {
+    /// The save read in place, or `None` while the branch has saved nothing.
+    fn opened(&self) -> Option<OpenedGuestSave<'_>> {
+        if self.stored.is_empty() {
             return None;
         }
-        Some(RestorableGuestState {
-            revision: self.revision,
-            bytes: &self.bytes,
-        })
+        Some(GuestSave::open(&self.stored).verified(
+            "a guest state opens its save as it is built, and a sealed save always opens",
+        ))
+    }
+
+    /// The lifetime of the branch that made this save. A branch that has saved nothing names
+    /// none.
+    pub(super) fn lifetime(&self) -> BranchLifetime {
+        match self.opened() {
+            Some(opened) => opened.lifetime,
+            None => BranchLifetime::new(None),
+        }
+    }
+
+    /// The state a new guest instance of a branch of `lifetime` restores from, as `opening`
+    /// decides for it: `None` while the guest has saved nothing, or when the save is not the
+    /// branch's own.
+    pub(super) fn restorable(&self, opening: StateOpening) -> Option<RestorableGuestState<'_>> {
+        RestorableGuestState::opened(self.revision, self.opened()?, opening)
+    }
+
+    /// The guest's saved bytes, whichever lifetime saved them, for a reader that describes the
+    /// state rather than restores it into a branch.
+    pub(super) fn saved_guest_bytes(&self) -> Option<RestorableGuestState<'_>> {
+        RestorableGuestState::opened(self.revision, self.opened()?, StateOpening::Continue)
     }
 }
 
 #[cfg(test)]
 impl WasmGuestState {
-    /// The guest state saved at `revision`, which an owner test restores without a checkpoint
-    /// lifecycle around it.
-    pub(super) fn saved_at(revision: u64, bytes: Vec<u8>) -> Self {
-        Self { revision, bytes }
+    /// The guest state `guest` saved at `revision` by a branch of `lifetime`, which an owner test
+    /// restores without a checkpoint lifecycle around it.
+    pub(super) fn saved_at(revision: u64, lifetime: BranchLifetime, guest: Vec<u8>) -> Self {
+        Self {
+            revision,
+            stored: GuestSave::new(lifetime, guest).encode(),
+        }
     }
 }
 
@@ -291,19 +345,16 @@ impl ReplicatedWasmProcessorState {
         placement: RuntimeStatePlacement,
         initial: Option<PersistedRuntimeStateEntry>,
         assignment: SharedStateAssignment,
-    ) -> Self {
-        let mut committed = WasmGuestState {
-            revision: 0,
-            bytes: Vec::new(),
+    ) -> error_stack::Result<Self, GuestSaveError> {
+        let committed = match initial {
+            Some(initial) => WasmGuestState::stored_at(initial.lsm, initial.payload)?,
+            None => WasmGuestState {
+                revision: 0,
+                stored: Vec::new(),
+            },
         };
-        if let Some(initial) = initial {
-            committed = WasmGuestState {
-                revision: initial.lsm,
-                bytes: initial.payload,
-            };
-        }
         let committed = StdArc::new(committed);
-        Self {
+        Ok(Self {
             placement,
             assignment,
             current_lsm: LsmSequence::restored(committed.revision),
@@ -314,7 +365,7 @@ impl ReplicatedWasmProcessorState {
             latest: ArcSwapOption::empty(),
             replication: CheckpointReplication::new(),
             catalog: None,
-        }
+        })
     }
 
     /// These checkpoints as those of a branch this node owns, with every checkpoint that reaches
@@ -327,6 +378,11 @@ impl ReplicatedWasmProcessorState {
             revision,
         ));
         self
+    }
+
+    /// The lifetime of the branch that made the newest save on this node's stable storage.
+    pub(super) fn newest_save_lifetime(&self) -> BranchLifetime {
+        self.published.load().lifetime()
     }
 
     /// The committed checkpoint, which a new guest instance restores from.
@@ -446,16 +502,30 @@ impl ReplicatedWasmProcessorState {
         }
     }
 
-    /// Stamp `bytes`, what the guest returned from a save, with the next revision. Keeping the
-    /// capture is one pointer, not a copy of the guest buffer.
+    /// Stamp `guest`, what the guest of a branch of `lifetime` returned from a save, with the next
+    /// revision. The save is sealed where the guest's bytes lie, in the spare capacity
+    /// [`GuestSave::SEAL_CAPACITY`] names, and keeping the capture is one pointer, not a copy of the
+    /// guest buffer.
     pub(super) fn capture(
         &self,
-        bytes: Vec<u8>,
+        guest: Vec<u8>,
+        lifetime: BranchLifetime,
+        boundary: WasmCheckpointBoundary,
+    ) -> CapturedWasmCheckpoint {
+        let stored = GuestSave::seal(guest, lifetime)
+            .assured("sealing writes one fixed root into a growable buffer, which cannot fail");
+        self.capture_sealed(stored, boundary)
+    }
+
+    /// Stamp `stored`, a save [`GuestSave::seal`] sealed on this node, with the next revision.
+    pub(super) fn capture_sealed(
+        &self,
+        stored: Vec<u8>,
         boundary: WasmCheckpointBoundary,
     ) -> CapturedWasmCheckpoint {
         let saved = StdArc::new(WasmGuestState {
             revision: self.current_lsm.advance(),
-            bytes,
+            stored,
         });
         let revision = NonZeroU64::new(saved.revision)
             .assured("a captured checkpoint advances the revision beyond zero");
@@ -590,6 +660,10 @@ mod tests {
         }
     }
 
+    fn lifetime() -> BranchLifetime {
+        BranchLifetime::new(Some(1))
+    }
+
     fn node(name: &str) -> ClusterNodeName {
         ClusterNodeName::parse(name).expect("valid name")
     }
@@ -608,10 +682,12 @@ mod tests {
     #[test]
     fn a_checkpoint_waits_for_every_replica_it_names() {
         let state =
-            ReplicatedWasmProcessorState::new(placement(), None, Arc::new(ArcSwapOption::empty()));
+            ReplicatedWasmProcessorState::new(placement(), None, Arc::new(ArcSwapOption::empty()))
+                .expect("a branch without a save opens");
         let replicas = replica_set(&["node-2", "node-3"]);
         let captured = state.capture(
             vec![1, 2, 3],
+            lifetime(),
             WasmCheckpointBoundary::Replicas(replicas.clone()),
         );
         let lsm = captured.revision();
@@ -639,23 +715,65 @@ mod tests {
     }
 
     #[test]
-    fn a_checkpoint_restores_raw_guest_bytes() {
+    fn a_checkpoint_restores_the_guest_bytes_its_own_lifetime_saved() {
         let initial = PersistedRuntimeStateEntry {
             lsm: 7,
-            payload: vec![9, 8, 7],
+            payload: GuestSave::new(lifetime(), vec![9, 8, 7]).encode(),
         };
         let state = ReplicatedWasmProcessorState::new(
             placement(),
             Some(initial),
             Arc::new(ArcSwapOption::empty()),
-        );
+        )
+        .expect("a stored save opens");
 
         let saved = state.restore_guest_state();
+        assert_eq!(saved.lifetime(), lifetime());
         let restorable = saved
-            .restorable()
+            .restorable(lifetime().opening(saved.lifetime()))
             .expect("a persisted payload must be restorable");
         assert_eq!(restorable.bytes, [9_u8, 8, 7].as_slice());
         assert_eq!(restorable.revision, 7);
+    }
+
+    /// A save of an ended lifetime of the key, which a node kept after its branch was removed, or
+    /// of a later one, is not restored into a branch of another lifetime.
+    #[test]
+    fn a_save_of_another_lifetime_is_not_restored() {
+        let initial = PersistedRuntimeStateEntry {
+            lsm: 7,
+            payload: GuestSave::new(BranchLifetime::new(Some(2)), vec![9, 8, 7]).encode(),
+        };
+        let state = ReplicatedWasmProcessorState::new(
+            placement(),
+            Some(initial),
+            Arc::new(ArcSwapOption::empty()),
+        )
+        .expect("a stored save opens");
+        let saved = state.restore_guest_state();
+        for branch in [Some(1), Some(3), None] {
+            let branch = BranchLifetime::new(branch);
+            assert!(
+                saved.restorable(branch.opening(saved.lifetime())).is_none(),
+                "a branch of {branch:?} restored a save of another lifetime"
+            );
+        }
+    }
+
+    #[test]
+    fn stored_bytes_that_are_not_a_save_are_refused_as_the_branch_opens() {
+        let initial = PersistedRuntimeStateEntry {
+            lsm: 7,
+            payload: vec![9, 8, 7],
+        };
+        assert!(
+            ReplicatedWasmProcessorState::new(
+                placement(),
+                Some(initial),
+                Arc::new(ArcSwapOption::empty()),
+            )
+            .is_err()
+        );
     }
 
     /// Guest state is saved after every callback. Keeping it for persistence, replication and the
@@ -663,12 +781,18 @@ mod tests {
     #[test]
     fn a_capture_keeps_the_saved_buffer_without_copying_it() {
         let state =
-            ReplicatedWasmProcessorState::new(placement(), None, Arc::new(ArcSwapOption::empty()));
-        let guest_state = vec![7_u8; 4_096];
+            ReplicatedWasmProcessorState::new(placement(), None, Arc::new(ArcSwapOption::empty()))
+                .expect("a branch without a save opens");
+        let mut guest_state = Vec::with_capacity(4_096 + GuestSave::SEAL_CAPACITY);
+        guest_state.resize(4_096, 7_u8);
         let saved_buffer = guest_state.as_ptr();
-        let captured = state.capture(guest_state, WasmCheckpointBoundary::LocalStorage);
+        let captured = state.capture(
+            guest_state,
+            lifetime(),
+            WasmCheckpointBoundary::LocalStorage,
+        );
         assert_eq!(
-            captured.saved().bytes().as_ptr(),
+            captured.saved().stored().as_ptr(),
             saved_buffer,
             "capturing guest state copied the whole guest buffer"
         );
@@ -676,7 +800,7 @@ mod tests {
         let durable = state.record_locally_durable(captured);
         state.commit(durable.completed());
         assert_eq!(
-            state.restore_guest_state().bytes().as_ptr(),
+            state.restore_guest_state().stored().as_ptr(),
             saved_buffer,
             "committing guest state copied the whole guest buffer"
         );
@@ -688,9 +812,10 @@ mod tests {
     #[test]
     fn only_a_completed_checkpoint_becomes_the_committed_checkpoint() {
         let state =
-            ReplicatedWasmProcessorState::new(placement(), None, Arc::new(ArcSwapOption::empty()));
+            ReplicatedWasmProcessorState::new(placement(), None, Arc::new(ArcSwapOption::empty()))
+                .expect("a branch without a save opens");
         assert_eq!(state.inspection().state.stage, WasmCheckpointStage::Empty);
-        let first = state.capture(vec![1], WasmCheckpointBoundary::LocalStorage);
+        let first = state.capture(vec![1], lifetime(), WasmCheckpointBoundary::LocalStorage);
         assert_eq!(state.progress(), WasmCheckpointProgress::Captured);
         let captured = state.inspection().state;
         assert_eq!(captured.stage, WasmCheckpointStage::Captured);
@@ -711,7 +836,7 @@ mod tests {
         );
         assert_eq!(state.committed_revision(), 1);
 
-        let failed = state.capture(vec![2], replicas(&["node-2"]));
+        let failed = state.capture(vec![2], lifetime(), replicas(&["node-2"]));
         let failed = state.record_locally_durable(failed);
         let awaiting = state.inspection().state;
         assert_eq!(awaiting.stage, WasmCheckpointStage::LocallyDurable);
@@ -724,7 +849,13 @@ mod tests {
         assert_eq!(failed_inspection.stage, WasmCheckpointStage::Failed);
         assert_eq!(failed_inspection.committed_revision, NonZeroU64::new(1));
         assert_eq!(state.committed_revision(), 1);
-        assert_eq!(state.restore_guest_state().bytes(), [1_u8].as_slice());
+        assert_eq!(
+            state
+                .restore_guest_state()
+                .restorable(StateOpening::Continue)
+                .map(|restorable| restorable.bytes),
+            Some([1_u8].as_slice())
+        );
         assert_eq!(
             state
                 .published_save_after(Some(1))
@@ -734,14 +865,15 @@ mod tests {
         );
         assert_eq!(state.latest_save().revision(), 1);
 
-        let retried = state.capture(vec![3], WasmCheckpointBoundary::LocalStorage);
+        let retried = state.capture(vec![3], lifetime(), WasmCheckpointBoundary::LocalStorage);
         assert_eq!(retried.revision(), 3);
     }
 
     #[test]
     fn failure_before_capture_keeps_the_committed_revision_without_claiming_a_new_one() {
         let state =
-            ReplicatedWasmProcessorState::new(placement(), None, Arc::new(ArcSwapOption::empty()));
+            ReplicatedWasmProcessorState::new(placement(), None, Arc::new(ArcSwapOption::empty()))
+                .expect("a branch without a save opens");
         state.record_failed();
         let failed = state.inspection().state;
         assert_eq!(failed.stage, WasmCheckpointStage::Failed);
@@ -749,7 +881,7 @@ mod tests {
         assert_eq!(failed.latest_revision, None);
         assert_eq!(failed.required_replicas, None);
 
-        let captured = state.capture(vec![1], WasmCheckpointBoundary::LocalStorage);
+        let captured = state.capture(vec![1], lifetime(), WasmCheckpointBoundary::LocalStorage);
         let durable = state.record_locally_durable(captured);
         state.commit(durable.completed());
         state.record_failed();
@@ -758,7 +890,7 @@ mod tests {
         assert_eq!(failed.committed_revision, NonZeroU64::new(1));
         assert_eq!(failed.latest_revision, None);
 
-        state.capture(vec![2], WasmCheckpointBoundary::LocalStorage);
+        state.capture(vec![2], lifetime(), WasmCheckpointBoundary::LocalStorage);
         state.record_failed();
         let failed_capture = state.inspection().state;
         assert_eq!(failed_capture.stage, WasmCheckpointStage::Failed);
@@ -769,8 +901,9 @@ mod tests {
     #[test]
     fn inspection_counts_only_replica_reports_for_the_current_revision() {
         let state =
-            ReplicatedWasmProcessorState::new(placement(), None, Arc::new(ArcSwapOption::empty()));
-        let captured = state.capture(vec![1], replicas(&["node-2", "node-3"]));
+            ReplicatedWasmProcessorState::new(placement(), None, Arc::new(ArcSwapOption::empty()))
+                .expect("a branch without a save opens");
+        let captured = state.capture(vec![1], lifetime(), replicas(&["node-2", "node-3"]));
         let durable = state.record_locally_durable(captured);
         state.replication().record(&node("node-2"), 1);
         let inspection = state.inspection().state;
@@ -784,7 +917,7 @@ mod tests {
             WasmCheckpointStage::ReplicaConfirmed
         );
 
-        let next = state.capture(vec![2], replicas(&["node-2", "node-3"]));
+        let next = state.capture(vec![2], lifetime(), replicas(&["node-2", "node-3"]));
         assert_eq!(state.inspection().state.confirmed_replicas, Some(0));
         state.record_locally_durable(next);
         assert_eq!(

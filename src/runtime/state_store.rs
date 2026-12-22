@@ -1091,6 +1091,34 @@ impl LatestSnapshotWriter {
         })
     }
 
+    /// Remove the checkpoint `placement` selects, with its revision index entry and its chunk set,
+    /// so the placement holds no state. A placement that holds none is left as it is.
+    fn remove_latest_snapshot(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) -> error_stack::Result<(), RuntimePersistenceError> {
+        self.with_installation(|| {
+            let view = self.db.snapshot();
+            let namespace =
+                backup::active_namespace(&view, &self.restore_publications, &placement.domain)?;
+            let placement_key = namespace.key(placement)?;
+            let current = self.selected(&view, &placement_key)?;
+            let Some(lsm) = current.lsm else {
+                return Ok(());
+            };
+            let mut batch = self.db.batch();
+            batch.remove(&self.latest, placement_key.clone());
+            batch.remove(&self.lsm_index, index_key(&placement_key, lsm));
+            batch
+                .commit()
+                .change_context(RuntimePersistenceError::WriteValue)?;
+            if let Some(chunks) = current.chunks {
+                self.release_chunks(&placement_key, &chunks)?;
+            }
+            Ok(())
+        })
+    }
+
     /// What `view` selects for `placement_key`: the selected revision, and the chunk set it
     /// selects when it is stored in pieces. Neither reads an inline payload.
     fn selected(
@@ -2106,6 +2134,17 @@ impl RuntimeStateStore {
             .change_context(RuntimePersistenceError::StorageExecution)?
     }
 
+    /// Remove the guest state a WASM processor branch saved under `placement`, once the branch
+    /// ended and its state with it, and return once the removal is on stable storage.
+    pub(in crate::runtime) fn remove_wasm_guest_state(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) -> error_stack::Result<(), RuntimePersistenceError> {
+        let writer = self.latest_snapshot_writer();
+        writer.remove_latest_snapshot(placement)?;
+        writer.persist(PersistMode::Buffer)
+    }
+
     /// Write the guest state a WASM processor branch checkpointed under `placement`, and return
     /// once it is on stable storage.
     ///
@@ -2127,7 +2166,7 @@ impl RuntimeStateStore {
             .change_context(RuntimePersistenceError::StorageAdmission)?;
         self.executor
             .run_blocking(reservation, move |_charge, _cancellation| {
-                writer.write_latest_snapshot(&placement, saved.revision(), saved.bytes())
+                writer.write_latest_snapshot(&placement, saved.revision(), saved.stored())
             })
             .await
             .change_context(RuntimePersistenceError::StorageExecution)??;

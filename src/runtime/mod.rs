@@ -858,6 +858,13 @@ pub mod wasm_checkpoint_benchmark;
 #[cfg(feature = "benchmarks")]
 #[doc(hidden)]
 pub use state_replication::benchmark::{ReplicaCatchUpBenchmark, StateReplicationBenchmark};
+mod wasm_guest_save;
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod wasm_guest_save_properties;
 mod wasm_guest_state_reset;
 mod wasm_output;
 mod wasm_processor;

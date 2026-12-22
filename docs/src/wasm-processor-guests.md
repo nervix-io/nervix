@@ -582,9 +582,10 @@ the instance it is handed to. The Rust SDK's snapshot envelope permits a restore
 change if the domain type, branch key, and input and output schemas match. Guests with their own
 snapshot format decide whether a domain name change is valid for their application state.
 
-A branch evicted for its `TTL` or the branch limit stops without a quiesce flush, but its
-checkpoint stays: when the same branch key appears again, its new instance restores the last
-checkpoint that branch committed.
+A branch evicted for its `TTL` or the branch limit stops without a quiesce flush, and its guest
+state ends with it: when the same branch key appears again, it begins a new branch whose instance
+starts without a `nervix_load_state` call, as a branch seen for the first time does. See [WASM State
+And Recovery](wasm-state.md).
 
 A zero-length `nervix_dump_state` result saves no state at all: the next instance is initialized
 without a `nervix_load_state` call. A guest whose computation state can be empty therefore wraps it

@@ -1656,6 +1656,23 @@ async fn run_processor_branch_task(
                      retirement",
                     node.retire_evicted_inferencer_state(&branch.runtime)
                 );
+                let retired = nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "the removed branch and its guest have ended before its guest state ends",
+                    node.retire_removed_wasm_state(&branch.runtime)
+                );
+                if let Err(error) = retired {
+                    // The save names the lifetime that made it, so no later lifetime of the key
+                    // restores it; it stays on this node's storage until the key's state is
+                    // replaced or the processor is dropped.
+                    warn!(
+                        domain = domain.as_str(),
+                        processor = processor.as_str(),
+                        scope = %BranchScope::from(&branch.key),
+                        error = %format_args!("{error:#}"),
+                        "failed to remove a removed WASM branch's guest state"
+                    );
+                }
             }
         }
         Some(ProcessorBranchStopMode::Handoff(response)) => {

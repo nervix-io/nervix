@@ -226,6 +226,8 @@ impl WasmDescriptionPlan {
         WasmBranchModule {
             processor: self.processor.clone(),
             branch: source.branch.clone(),
+            // Describing a save makes none, so the guest serves the lifetime that saved it.
+            lifetime: source.committed.lifetime(),
             resource: ResourceId::new(
                 self.domain.clone(),
                 self.resource.clone(),
@@ -411,7 +413,7 @@ impl WasmRenderJob {
         cancellation: &Cancellation,
     ) -> Result<Vec<WasmGuestStateSection>, WasmRenderFailure> {
         let context = WasmExecutionContext::new(self.execution_now);
-        let restored = self.committed.restorable();
+        let restored = self.committed.saved_guest_bytes();
         let mut restored_revision = None;
         if let Some(restored) = &restored {
             restored_revision = Some(restored.revision);
@@ -693,7 +695,7 @@ impl Runtime {
     ) -> Result<Vec<WasmGuestStateSection>, WasmRenderFailure> {
         let module = plan.module(source);
         let mut restored_revision = None;
-        if let Some(restored) = source.committed.restorable() {
+        if let Some(restored) = source.committed.saved_guest_bytes() {
             restored_revision = Some(restored.revision);
         }
         let instantiation_failure = |report: Report<WasmInstanceError>| WasmRenderFailure {
@@ -733,7 +735,7 @@ impl Runtime {
         let compiled = compiled.compiled;
         // The render copies the committed checkpoint into the scratch instance, which is the data
         // it processes, so the checkpoint's size is what it charges, and at least one byte.
-        let restored_bytes = u64::try_from(source.committed.bytes().len())
+        let restored_bytes = u64::try_from(source.committed.stored().len())
             .assured("a checkpoint held in memory has a length that fits u64")
             .max(1);
         let admission_failure = |error: Report<AdmissionError>| {
@@ -1067,6 +1069,7 @@ mod tests {
         WasmBranchModule {
             processor: ModelName::parse("counting_guest").assured("a literal name"),
             branch: None,
+            lifetime: nervix_branches::BranchLifetime::new(None),
             resource: ResourceId::new(
                 DomainName::parse("events").assured("a literal domain"),
                 ResourceName::parse("counting_guest").assured("a literal name"),
@@ -1168,14 +1171,19 @@ mod tests {
             .await
             .assured("the fixture module compiles");
         let compiled = Arc::new(compiled);
-        let mut state = WasmGuestState::saved_at(0, Vec::new());
+        let mut state =
+            WasmGuestState::saved_at(0, nervix_branches::BranchLifetime::new(None), Vec::new());
         let mut revision = None;
         if let Some((saved_revision, bytes)) = committed {
-            state = WasmGuestState::saved_at(saved_revision, bytes);
+            state = WasmGuestState::saved_at(
+                saved_revision,
+                nervix_branches::BranchLifetime::new(None),
+                bytes,
+            );
             revision = Some(saved_revision);
         }
         let state = StdArc::new(state);
-        let restored_bytes = u64::try_from(state.bytes().len())
+        let restored_bytes = u64::try_from(state.stored().len())
             .assured("a fixture checkpoint's length fits u64")
             .max(1);
         let share = WasmRenderShare::of(&compiled, restored_bytes);

@@ -239,7 +239,10 @@ pub(super) async fn checkpoint_wasm_instance(
     };
     let saved = live
         .guest
-        .save_state_in_context(nervix_wasm::WasmExecutionContext::new(execution_now))
+        .save_state_with_spare_capacity(
+            nervix_wasm::WasmExecutionContext::new(execution_now),
+            super::wasm_guest_save::GuestSave::SEAL_CAPACITY,
+        )
         .await;
     let bytes = match saved {
         Ok(bytes) => bytes,
@@ -248,7 +251,7 @@ pub(super) async fn checkpoint_wasm_instance(
             return Err(live.module.guest_failure(error, None));
         }
     };
-    let captured = state.capture(bytes, boundary);
+    let captured = state.capture(bytes, live.module.lifetime, boundary);
     let revision = captured.revision();
     #[cfg(feature = "testing")]
     hold_checkpoint_at(runtime, state, crate::WasmCheckpointWindow::AfterCapture).await;
