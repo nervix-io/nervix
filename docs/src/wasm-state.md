@@ -605,7 +605,9 @@ request reference with a different scope or reason is rejected.
 
 1. **Gate.** The leader engages the reset's branch-selective gate on every live node for each input
    relay of the processor, bound to its coordination identity and scope, and waits for dispatches
-   already admitted to that scope.
+   already admitted to that scope. It asks the nodes one after another, a node that sends batches
+   into such a relay owned by another node before that owner
+   ([Data-Plane Concurrency](data-plane-concurrency.md#dispatch-gate-engagement)).
 2. **Prepare.** The owner stops each selected branch at its callback boundary through the
    processor's command lane. Accepted input drains first, and completed callbacks with their
    buffered output are finalized once through the ordinary output, checkpoint, and acknowledgement

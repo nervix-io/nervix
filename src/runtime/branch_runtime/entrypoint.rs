@@ -549,6 +549,13 @@ impl IngestorRouteTask {
         }
     }
 
+    /// Whether a route buffer holds a batch no flush has published yet.
+    fn holds_output(&self) -> bool {
+        self.pending
+            .values()
+            .any(|pending| !pending.batches.is_empty())
+    }
+
     pub(super) fn flush_deadlines(&self) -> Vec<BranchBufferDeadline> {
         self.pending
             .values()
@@ -606,6 +613,11 @@ impl IngestorRouteTask {
             let ownership_frozen = freeze.is_frozen();
             let flush_deadlines = self.flush_deadlines();
             let has_flush_deadlines = !flush_deadlines.is_empty();
+            // A planned move freezes an ingestor's unit only once its routes hold nothing, so a
+            // frozen route that has nothing buffered and nothing handed to it answers a force flush
+            // at once, releasing nothing. A later step of the same move can need the domain's next
+            // flush, which starts only once every participant answered this one.
+            let answers_flush_frozen = ownership_frozen && input.is_empty() && !self.holds_output();
             nervix_primitives::select! {
                 biased;
                 changed = stop_rx.changed() => {
@@ -621,7 +633,7 @@ impl IngestorRouteTask {
                     self.end(stop, &mut input, &domain_clock).await;
                     break;
                 }
-                completion = force_flush.changed(), if !ownership_frozen => {
+                completion = force_flush.changed(), if !ownership_frozen || answers_flush_frozen => {
                     let Ok(completion) = completion else {
                         // The domain's coordinator is gone, so this domain is being torn down and
                         // no later generation can arrive. Release everything this route holds
@@ -629,6 +641,15 @@ impl IngestorRouteTask {
                         self.drain_and_flush(&mut input, &domain_clock).await;
                         break;
                     };
+                    if ownership_frozen {
+                        // A message handed over since the loop looked makes the route answer once
+                        // it thawed, as a flush takes in what the channel holds first. Dropping the
+                        // completion gives the generation's claim back.
+                        if input.is_empty() {
+                            completion.complete();
+                        }
+                        continue;
+                    }
                     if !self.force_flush(&mut input, &domain_clock, &mut stop_rx).await {
                         self.end(RouteStop::Now, &mut input, &domain_clock).await;
                         break;
@@ -640,9 +661,9 @@ impl IngestorRouteTask {
                         break;
                     }
                 }
-                // A frozen entity keeps its obligation outstanding rather than publishing into a
-                // branch runtime whose state is being captured. Waking on the freeze change is
-                // what re-enables the arm above.
+                // A frozen entity that still holds output keeps its obligation outstanding rather
+                // than publishing into a branch runtime whose state is being captured. Waking on
+                // the freeze change is what re-enables the arm above.
                 _ = freeze.changed(), if ownership_frozen => {}
                 result = wait_for_branch_buffer_deadlines(&domain_clock, flush_deadlines),
                     if has_flush_deadlines =>

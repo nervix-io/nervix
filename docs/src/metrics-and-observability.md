@@ -340,6 +340,16 @@ stream admission is observed by the gauge, without claiming a decision was commi
 provides and how its checks went, with fixed label sets and no key name.
 [Storage Keys](storage-keys.md#what-a-node-reports) owns their meaning.
 
+## Node File Reloads
+
+A node file reload has no metric of its own. Each attempt's outcome is a line of the node's log, and
+what a node uses is read from the node, as [Verifying What A Node
+Uses](node-file-reload.md#verifying-what-a-node-uses) describes. Its effects show in the families of
+what it changed: the storage key metrics above, and
+`nervix_interconnect_connections_established_total`, which counts the connections a node dials
+again, and its peers dial to it, after it applied renewed interconnect credentials. A reload that
+found no change dials nothing.
+
 ## Client Ingestors
 
 The six client-ingestor families describe the node that executes the ingestor and use `domain` and

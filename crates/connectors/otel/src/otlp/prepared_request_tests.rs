@@ -5,8 +5,8 @@ use std::{collections::VecDeque, num::NonZeroUsize};
 
 use async_trait::async_trait;
 use nervix_connector::{
-    EmitterConnector as _, EmitterRecordId, PerRecordOutcomeParts, RowRequestDivision,
-    RowRequestOutcomeParts, RowRequestWriteEnd,
+    BackoffHintSource, EmitterConnector as _, EmitterRecordId, PerRecordOutcomeParts,
+    RowRequestDivision, RowRequestOutcomeParts, RowRequestWriteEnd,
 };
 use nervix_models::{
     ConnectorOutcome, ExternalErrorCode, FailedErrorClass, MessageErrorOperation,
@@ -17,8 +17,15 @@ use reqwest::StatusCode;
 use tonic::{
     Code as GrpcCode, Request as GrpcRequest, Status as GrpcStatus, codec::CompressionEncoding,
 };
+use tonic_types::StatusExt as _;
 
-use super::{grpc_response::CollectorStatus, refusal::OtlpStatus, transport::HttpAnswerError, *};
+use super::{
+    failure_report_tests::description,
+    grpc_response::CollectorStatus,
+    refusal::{OtlpAnswerError, OtlpStatus},
+    transport::{HttpAnswerError, OtelExportError},
+    *,
+};
 
 fn config(entries: &[(&str, &str)]) -> Vec<ClientConfigEntry> {
     entries
@@ -40,17 +47,25 @@ async fn logs_emitter(
     compression: Option<&str>,
     batch: EmitterBatchPolicy,
 ) -> OtlpEncoder {
+    OtlpEncoder::new(
+        logs_emitter_config(endpoint, protocol, compression, batch),
+        resolving_host().await,
+    )
+    .unwrap_or_else(|error| panic!("the test logs emitter configuration is valid: {error:?}"))
+}
+
+/// What [`logs_emitter`] opens with.
+fn logs_emitter_config(
+    endpoint: &str,
+    protocol: &str,
+    compression: Option<&str>,
+    batch: EmitterBatchPolicy,
+) -> OtlpEncoderConfig {
     let mut entries = vec![("endpoint", endpoint), ("protocol", protocol)];
     if let Some(compression) = compression {
         entries.push(("compression", compression));
     }
     entries.push(("timeout_ms", "5000"));
-    let dns = nervix_dns::DnsResolver::load(
-        nervix_dns::DnsConfiguration::system(),
-        nervix_dns::DnsSettings::default(),
-    )
-    .await
-    .assured("the host resolver configuration loads in tests");
     let mapped_schema = StdArc::new(arrow_schema::Schema::new(vec![
         arrow_schema::Field::new(
             "time",
@@ -59,28 +74,136 @@ async fn logs_emitter(
         ),
         arrow_schema::Field::new("body", DataType::Utf8, true),
     ]));
-    OtlpEncoder::new(
-        OtlpEncoderConfig {
-            config: config(&entries),
-            signal: OtlpSignal::Logs,
-            batch,
-            values: MAPPED_COLUMNS.map(String::from).to_vec(),
-            attributes: Vec::new(),
-            resource: vec![OtelResourceAttribute {
-                key: "service.name".to_string(),
-                value: OtelLiteral::String("checkout".to_string()),
-            }],
-            scope: Some(OtelScope {
-                name: "nervix/test".to_string(),
-                version: Some("1.0".to_string()),
-            }),
-            mapped_schema,
-        },
-        nervix_connector_fake::FakeEmitterHost::default()
-            .with_dns(dns)
-            .host(),
+    OtlpEncoderConfig {
+        config: config(&entries),
+        signal: OtlpSignal::Logs,
+        batch,
+        values: MAPPED_COLUMNS.map(String::from).to_vec(),
+        attributes: Vec::new(),
+        resource: vec![OtelResourceAttribute {
+            key: "service.name".to_string(),
+            value: OtelLiteral::String("checkout".to_string()),
+        }],
+        scope: Some(OtelScope {
+            name: "nervix/test".to_string(),
+            version: Some("1.0".to_string()),
+        }),
+        mapped_schema,
+    }
+}
+
+/// An emitter host whose node resolves names through the host's resolver configuration.
+async fn resolving_host() -> EmitterHost {
+    let dns = nervix_dns::DnsResolver::load(
+        nervix_dns::DnsConfiguration::system(),
+        nervix_dns::DnsSettings::default(),
     )
-    .unwrap_or_else(|error| panic!("the test logs emitter configuration is valid: {error:?}"))
+    .await
+    .assured("the host resolver configuration loads in tests");
+    nervix_connector_fake::FakeEmitterHost::default()
+        .with_dns(dns)
+        .host()
+}
+
+/// A `RESOURCE` attribute whose value OTLP cannot carry refuses the emitter's configuration: the
+/// value's typed failure stays beneath the refusal, and its description names the attribute.
+#[nervix_primitives::test]
+async fn a_resource_attribute_otlp_cannot_carry_refuses_the_configuration_naming_its_key() {
+    let mut config = logs_emitter_config(
+        "http://127.0.0.1:4318",
+        "http/protobuf",
+        None,
+        batch_limits(1, 1024 * 1024),
+    );
+    config.resource = vec![OtelResourceAttribute {
+        key: "deployment.tags".to_string(),
+        value: OtelLiteral::Array(vec![
+            OtelLiteral::String("blue".to_string()),
+            OtelLiteral::Null,
+        ]),
+    }];
+
+    let Err(error) = OtlpEncoder::new(config, resolving_host().await) else {
+        panic!("a resource array with a null element cannot be exported");
+    };
+
+    assert_eq!(
+        error.current_context(),
+        &EmitterOpenError::InvalidConfiguration {
+            connector: ConnectorKind::Otel.keyword()
+        }
+    );
+    assert!(
+        matches!(
+            error.downcast_ref::<OtelClientConfigError>(),
+            Some(OtelClientConfigError::ResourceAttribute { key }) if key == "deployment.tags"
+        ),
+        "{error:?}"
+    );
+    assert!(
+        matches!(
+            error.downcast_ref::<OtelValueError>(),
+            Some(OtelValueError::NullResourceArrayElement)
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        description(&error).as_deref(),
+        Some(
+            "invalid OTEL RESOURCE attribute 'deployment.tags': OTEL RESOURCE arrays do not \
+             support NULL elements"
+        )
+    );
+}
+
+/// An answer with a success status whose body is no Export response says nothing about the export:
+/// the write fails for the host's retry, keeping the decoder's error beneath it.
+#[nervix_primitives::test]
+async fn an_http_export_answer_that_is_no_export_response_keeps_the_decode_error() {
+    let (endpoint, _written) = scripted_http_receiver(vec![ScriptedHttpBody::Exact {
+        bytes: vec![0xff],
+        encoding: None,
+    }])
+    .await;
+    let mut connector = logs_emitter(
+        &endpoint,
+        "http/protobuf",
+        None,
+        batch_limits(1, 1024 * 1024),
+    )
+    .await;
+    let preparation = prepare_all(
+        &mut connector,
+        &mapped_logs(&[Some("answered with no export response")]),
+    )
+    .await;
+
+    let outcome = undivided(connector.publish(handed_over(&preparation)).await);
+
+    assert!(outcome.delivered.is_empty());
+    assert!(outcome.rejected.is_empty());
+    let failure = outcome
+        .infrastructure_error
+        .expect("an undecodable answer leaves the export unanswered for a retry");
+    assert_eq!(
+        failure.current_context(),
+        &EmitterWriteError::Publish {
+            connector: ConnectorKind::Otel.keyword()
+        }
+    );
+    assert!(
+        matches!(
+            failure.downcast_ref::<OtelExportError>(),
+            Some(OtelExportError::HttpResponse)
+        ),
+        "{failure:?}"
+    );
+    assert!(failure.contains::<otel_prost::DecodeError>(), "{failure:?}");
+    let description = description(&failure).assured("an export failure describes itself");
+    assert!(
+        description.starts_with("failed to decode OTEL HTTP protobuf response: "),
+        "{description}"
+    );
 }
 
 /// The mapped columns of one batch: a time for every row and the given bodies, where `None` is a
@@ -667,12 +790,26 @@ async fn publish_sends_each_prepared_request_unchanged_over_http_and_answers_for
         .expect("a 503 leaves the request and the ones after it unanswered");
     assert_eq!(
         failure.current_context(),
-        &EmitterWriteError::Publish { connector: OTEL }
+        &EmitterWriteError::Publish {
+            connector: ConnectorKind::Otel.keyword()
+        }
     );
     assert_eq!(
         failure.downcast_ref::<ExternalErrorCode>(),
         ExternalErrorCode::new("503").as_ref(),
         "the retried request keeps the HTTP status the receiver answered"
+    );
+    assert!(
+        matches!(
+            failure.downcast_ref::<OtlpAnswerError>(),
+            Some(OtlpAnswerError::HttpRetry { status })
+                if *status == StatusCode::SERVICE_UNAVAILABLE
+        ),
+        "{failure:?}"
+    );
+    assert_eq!(
+        description(&failure).as_deref(),
+        Some("OTEL HTTP export returned status 503 Service Unavailable")
     );
     let received = received.lock();
     assert_eq!(received.len(), 3, "the request after the 503 is never sent");
@@ -779,7 +916,9 @@ async fn publish_sends_each_prepared_request_unchanged_over_grpc_and_answers_for
             .expect("UNAVAILABLE leaves the request and the ones after it unanswered");
         assert_eq!(
             failure.current_context(),
-            &EmitterWriteError::Publish { connector: OTEL }
+            &EmitterWriteError::Publish {
+                connector: ConnectorKind::Otel.keyword()
+            }
         );
         let received = received.lock();
         assert_eq!(
@@ -1238,7 +1377,9 @@ async fn an_http_export_response_that_cannot_be_read_leaves_its_export_for_a_ret
         .expect("an unreadable answer leaves the export unanswered for a retry");
     assert_eq!(
         failure.current_context(),
-        &EmitterWriteError::Publish { connector: OTEL }
+        &EmitterWriteError::Publish {
+            connector: ConnectorKind::Otel.keyword()
+        }
     );
     assert!(
         matches!(
@@ -1255,6 +1396,55 @@ async fn an_http_export_response_that_cannot_be_read_leaves_its_export_for_a_ret
         *written.lock(),
         [WrittenAnswer::Whole, WrittenAnswer::Whole],
         "the export is sent again once, and its second answer is read"
+    );
+}
+
+/// A transient answer that asks for a wait keeps it: the failure carries the receiver's `RetryInfo`
+/// as its back-off hint, beside the typed answer that names the status.
+#[nervix_primitives::test]
+async fn a_transient_answer_keeps_the_wait_its_receiver_asked_for() {
+    let (endpoint, _received) = grpc_receiver(vec![Err(GrpcStatus::with_error_details(
+        GrpcCode::Unavailable,
+        "slow down",
+        tonic_types::ErrorDetails::with_retry_info(Some(Duration::from_secs(2))),
+    ))])
+    .await;
+    let mut connector = logs_emitter(&endpoint, "grpc", None, batch_limits(1, 1024 * 1024)).await;
+    let preparation = prepare_all(
+        &mut connector,
+        &mapped_logs(&[Some("send again once the receiver's wait has passed")]),
+    )
+    .await;
+
+    let outcome = undivided(connector.publish(handed_over(&preparation)).await);
+
+    let failure = outcome
+        .infrastructure_error
+        .expect("an UNAVAILABLE answer leaves the export for a retry");
+    assert_eq!(
+        failure.current_context(),
+        &EmitterWriteError::Publish {
+            connector: ConnectorKind::Otel.keyword()
+        }
+    );
+    assert!(
+        matches!(
+            failure.downcast_ref::<OtlpAnswerError>(),
+            Some(OtlpAnswerError::GrpcRetry { code }) if *code == GrpcCode::Unavailable
+        ),
+        "{failure:?}"
+    );
+    let hint = failure
+        .downcast_ref::<BackoffHint>()
+        .expect("the receiver's RetryInfo is the export's back-off hint");
+    assert_eq!(hint.delay(), Duration::from_secs(2));
+    assert_eq!(hint.source(), BackoffHintSource::GrpcRetryInfo);
+    assert_eq!(
+        description(&failure),
+        Some(format!(
+            "OTEL gRPC export failed with {}",
+            GrpcCode::Unavailable
+        ))
     );
 }
 
@@ -1423,16 +1613,24 @@ async fn a_413_for_a_request_of_several_records_misconfigures_the_emitter_by_its
             .expect("a 413 for several records leaves them unanswered");
         assert_eq!(
             failure.current_context(),
-            &EmitterWriteError::Misconfigured { connector: OTEL }
+            &EmitterWriteError::Misconfigured {
+                connector: ConnectorKind::Otel.keyword()
+            }
         );
         assert_eq!(
             failure.downcast_ref::<ExternalErrorCode>(),
             ExternalErrorCode::new("413").as_ref()
         );
+        assert!(
+            matches!(
+                failure.downcast_ref::<OtlpAnswerError>(),
+                Some(OtlpAnswerError::TooLarge { members, .. }) if members.get() == 2
+            ),
+            "{failure:?}"
+        );
         // The reason is the failure's printable attachment, which the host shows as the
         // misconfiguration.
-        let rendered = format!("{failure:?}");
-        assert!(rendered.contains(reason), "{rendered}");
+        assert_eq!(description(&failure).as_deref(), Some(reason));
         assert_eq!(received.lock().len(), 1);
     }
 }
@@ -1461,16 +1659,24 @@ async fn refused_credentials_misconfigure_the_emitter_and_leave_every_request_un
         .expect("a refused credential leaves the requests unanswered");
     assert_eq!(
         failure.current_context(),
-        &EmitterWriteError::Misconfigured { connector: OTEL }
+        &EmitterWriteError::Misconfigured {
+            connector: ConnectorKind::Otel.keyword()
+        }
     );
     assert_eq!(
         failure.downcast_ref::<ExternalErrorCode>(),
         ExternalErrorCode::new("401").as_ref()
     );
-    let rendered = format!("{failure:?}");
     assert!(
-        rendered.contains("OTEL HTTP export returned non-retryable status 401 Unauthorized"),
-        "{rendered}"
+        matches!(
+            failure.downcast_ref::<OtlpAnswerError>(),
+            Some(OtlpAnswerError::HttpRefused { status }) if *status == StatusCode::UNAUTHORIZED
+        ),
+        "{failure:?}"
+    );
+    assert_eq!(
+        description(&failure).as_deref(),
+        Some("OTEL HTTP export returned non-retryable status 401 Unauthorized")
     );
     assert_eq!(
         received.lock().len(),
@@ -1492,16 +1698,27 @@ async fn refused_credentials_misconfigure_the_emitter_and_leave_every_request_un
         .expect("a refused credential leaves the requests unanswered");
     assert_eq!(
         failure.current_context(),
-        &EmitterWriteError::Misconfigured { connector: OTEL }
+        &EmitterWriteError::Misconfigured {
+            connector: ConnectorKind::Otel.keyword()
+        }
     );
     assert_eq!(
         failure.downcast_ref::<ExternalErrorCode>(),
         ExternalErrorCode::new("16").as_ref()
     );
-    let rendered = format!("{failure:?}");
     assert!(
-        rendered.contains("OTEL gRPC export failed with non-retryable"),
-        "{rendered}"
+        matches!(
+            failure.downcast_ref::<OtlpAnswerError>(),
+            Some(OtlpAnswerError::GrpcRefused { code }) if *code == GrpcCode::Unauthenticated
+        ),
+        "{failure:?}"
+    );
+    assert_eq!(
+        description(&failure),
+        Some(format!(
+            "OTEL gRPC export failed with non-retryable {}",
+            GrpcCode::Unauthenticated
+        ))
     );
     assert_eq!(
         received.lock().len(),
@@ -1617,7 +1834,9 @@ fn a_grpc_export_without_an_answer_is_retried_whatever_code_tonic_reports() {
         };
         assert_eq!(
             error.current_context(),
-            &EmitterWriteError::Publish { connector: OTEL }
+            &EmitterWriteError::Publish {
+                connector: ConnectorKind::Otel.keyword()
+            }
         );
     }
 }
@@ -1824,7 +2043,9 @@ fn assert_names_the_missing_resolver<Emitter>(opened: EmitterStartResult<Emitter
     // The failure is the node's, not the configuration's, so the host opens the emitter again.
     assert_eq!(
         *error.current_context(),
-        EmitterOpenError::Initialize { connector: OTEL }
+        EmitterOpenError::Initialize {
+            connector: ConnectorKind::Otel.keyword()
+        }
     );
     assert_eq!(
         error
