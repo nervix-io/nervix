@@ -885,15 +885,16 @@ nothing on its transport any more, so the node that takes the ingestor over can 
 again, as it does any record whose acknowledgement was open when the save ended.
 
 Each participant closes intake and boundary gates, requests a force flush and confirms its
-admission hold. The coordinator asks all participants at once when their part of the hold drains.
-Each participant tracks its own admitted work and keeps flushing it as it moves. It publishes its
-capture freeze under the retained hold when it answers that the hold has drained. Capture verifies
-both the held operation and its exact freeze identity, so a pending flush cannot make mutable state
-ready for capture.
+admission hold. The coordinator asks all participants at once to drain their part of the hold. Where
+rows can pass between nodes it asks twice: first until every participant handed on what it held, then
+until what arrived meanwhile has settled. Each participant tracks its own admitted work and keeps
+flushing it as it moves. It publishes its capture freeze under the retained hold when it answers the
+last question. Capture verifies both the held operation and its exact freeze identity, so a pending
+flush cannot make mutable state ready for capture.
 Frozen owners retain state until capture and activation finish. Preparation retains its original
 deadline, which bounds neither the hold nor the activation. A pending-drain timeout reports its node
-and counts,
-releases every attempted hold, and leaves independent schedule units available for later moves.
+and counts, releases every attempted hold, and leaves independent schedule units available for later
+moves.
 Engagement and the drain wait share the gate's deadline. A live participant that drains slowly
 costs the unit latency. If the connection breaks, a replacement stream can carry outstanding drain
 questions with their original coordination identities within the preparation deadline.
