@@ -18868,6 +18868,66 @@ async fn when_payload_decoding_hold_is_released(world: &mut ScenarioWorld, codec
     world.fault_injection.release_payload_decoding_hold(&codec);
 }
 
+/// The node and the domain a scenario names for a hold of that domain's teardown on that node.
+fn scenario_domain_teardown(
+    world: &ScenarioWorld,
+    domain: &str,
+    node_id: &str,
+) -> (nervix_models::ClusterNodeName, nervix_models::DomainName) {
+    let domain = expand_placeholders(world, domain);
+    let domain = nervix_models::DomainName::try_from(domain.as_str())
+        .assured("the scenario uses an identifier-shaped domain name");
+    let node_id = expand_placeholders(world, node_id);
+    (crate::common::cluster::node_name(&node_id), domain)
+}
+
+/// Holds the next rebuild of the domain that the node begins once the rebuild has stopped the
+/// domain's ingestors and taken its execution out of the node, before it ends the execution's
+/// tasks.
+#[given(expr = "the teardown of domain {string} on node {string} holds")]
+#[when(expr = "the teardown of domain {string} on node {string} holds")]
+async fn given_domain_teardown_hold_on_node(
+    world: &mut ScenarioWorld,
+    domain: String,
+    node_id: String,
+) {
+    let (node, domain) = scenario_domain_teardown(world, &domain, &node_id);
+    world.fault_injection.pause_domain_teardown_on(node, domain);
+}
+
+#[then(expr = "the teardown of domain {string} on node {string} reaches its hold")]
+async fn then_domain_teardown_hold_is_reached_on_node(
+    world: &mut ScenarioWorld,
+    domain: String,
+    node_id: String,
+) {
+    let (node, domain) = scenario_domain_teardown(world, &domain, &node_id);
+    let reached = nervix_primitives::time::timeout(
+        Duration::from_secs(60),
+        world
+            .fault_injection
+            .wait_for_domain_teardown_pause_on(&node, &domain),
+    )
+    .await;
+    assert!(
+        reached.is_ok(),
+        "the rebuild of domain {domain} on node {node} did not reach its armed teardown hold \
+         within sixty seconds"
+    );
+}
+
+#[when(expr = "the teardown of domain {string} on node {string} leaves its hold")]
+async fn when_domain_teardown_hold_is_released_on_node(
+    world: &mut ScenarioWorld,
+    domain: String,
+    node_id: String,
+) {
+    let (node, domain) = scenario_domain_teardown(world, &domain, &node_id);
+    world
+        .fault_injection
+        .release_domain_teardown_pause_on(&node, &domain);
+}
+
 #[given(
     expr = "the entity gate response from node {string} for domain {string} pauses after \
             engagement"

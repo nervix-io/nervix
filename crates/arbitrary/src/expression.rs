@@ -251,12 +251,12 @@ impl Arbitrary<'_> {
             ExpressionForm::JsonValue => Expression::JsonValue {
                 document: Box::new(self.expression_within(below)),
                 path: self.json_path(),
-                target: self.declared_type(),
+                target: self.written_type(),
             },
             ExpressionForm::TryJsonValue => Expression::TryJsonValue {
                 document: Box::new(self.expression_within(below)),
                 path: self.json_path(),
-                target: self.declared_type(),
+                target: self.written_type(),
             },
             ExpressionForm::JsonExists => Expression::JsonExists {
                 document: Box::new(self.expression_within(below)),
@@ -267,15 +267,21 @@ impl Arbitrary<'_> {
 
     fn conversion(&mut self, function: ConversionFunction, depth: u8) -> Expression {
         let expression = Box::new(self.expression_within(depth));
-        let target = if self.entropy.flag() {
-            Some(self.declared_type())
-        } else {
-            None
-        };
+        let target = self.written_type();
         Expression::Conversion {
             expression,
             function,
             target,
+        }
+    }
+
+    /// The type argument a conversion or a JSON value read writes, or none, where a declared
+    /// assignment supplies the type.
+    fn written_type(&mut self) -> Option<ParseAsType> {
+        if self.entropy.flag() {
+            Some(self.declared_type())
+        } else {
+            None
         }
     }
 

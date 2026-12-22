@@ -6118,6 +6118,11 @@ test-chaos-credential-renewal:
 test-chaos-observed-handoff:
     exec bash scripts/chaos/tests/observed-handoff-self-test.sh
 
+# Run the paused-endpoint option checks, its record generator, its client's posts mode and its verdict
+# without the other external harness checks.
+test-chaos-paused-endpoint:
+    exec bash scripts/chaos/tests/paused-endpoint-self-test.sh
+
 # Retain shell coverage of the lifetimes verifier controls.
 coverage-chaos-lifetimes-verifiers:
     #!/usr/bin/env bash

@@ -398,8 +398,8 @@ async fn a_client_without_its_address_or_timeout_fails_the_start_naming_the_miss
 }
 
 /// A TLS file the client cannot read fails the start beneath the emitter's invalid configuration,
-/// with the TLS cause and the unread file beneath it in their order, and the start is described by
-/// the TLS cause.
+/// with the TLS cause, the unread file and the filesystem's reason beneath it in their order, and
+/// the start is described by the TLS cause.
 #[nervix_primitives::test]
 async fn an_unreadable_tls_file_fails_the_start_with_its_typed_causes_beneath() {
     let files = tempfile::tempdir().expect("a temporary directory can be created");
@@ -431,7 +431,10 @@ async fn an_unreadable_tls_file_fails_the_start_with_its_typed_causes_beneath() 
     let cause = format!("failed to read TLS CA certificate '{path}'");
     assert_eq!(
         format!("{error:#}"),
-        format!("invalid CLICKHOUSE emitter configuration: {cause}: {cause}")
+        format!(
+            "invalid CLICKHOUSE emitter configuration: {cause}: {cause}: No such file or \
+             directory (os error 2)"
+        )
     );
     assert_eq!(message_of(&error), Some(cause.as_str()));
 }
