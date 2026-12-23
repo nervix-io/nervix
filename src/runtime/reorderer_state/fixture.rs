@@ -105,7 +105,7 @@ impl HeldRowsFixture {
         let mut fields = Vec::with_capacity(key.len());
         for (name, ty) in key {
             fields.push(OptionalTestField {
-                name: *name,
+                name,
                 ty: ty.clone(),
                 optional: true,
             });
