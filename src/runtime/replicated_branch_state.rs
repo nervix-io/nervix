@@ -96,6 +96,11 @@ impl<C: BranchSnapshotCodec> ReplicatedBranchState<C> {
     }
 
     /// Retain the codec's initial publication under its exact placement.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "builds the codec's own initial value once, as its branch's \
+                                   state is installed")
+    )]
     pub(super) fn from_generations(
         placement: RuntimeStatePlacement,
         generations: PublishedGenerations<C::Published>,

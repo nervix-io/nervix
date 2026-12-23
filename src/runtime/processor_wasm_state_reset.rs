@@ -123,7 +123,7 @@ async fn restore_processor_wasm_state_reset_branches(
     domain: &DomainName,
     template: &BranchTemplate,
     instances: &mut ProcessorBranches,
-    branches: impl IntoIterator<Item = PreparedWasmStateResetBranch>,
+    branches: VecDeque<PreparedWasmStateResetBranch>,
 ) -> error_stack::Result<(), WasmStateResetRuntimeError> {
     let processor = ModelName::from(&template.owner.node.identifier);
     for branch in branches {
@@ -526,7 +526,7 @@ impl ProcessorWasmStateResetContext<'_> {
             self.domain,
             self.template,
             instances,
-            stopped,
+            stopped.into(),
         )
         .await;
         if let Some(ended) = ended {
@@ -791,7 +791,12 @@ impl ProcessorWasmStateResetContext<'_> {
             // The branch runs, so nothing of the lifetime it replaces is needed any more.
             current.unstarted.pop_front();
         }
-        template.offer_appeared_lifecycle(runtime, domain, instances);
+        nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "one published reset offers the lifecycle of the fresh branches it just installed, \
+             once for all of them",
+            template.offer_appeared_lifecycle(runtime, domain, instances)
+        );
         Ok(())
     }
 }

@@ -27,6 +27,11 @@ impl RuntimeStateStore {
     /// takes a fixed allowance of bulk memory whatever the payload's size. `payload` lives until
     /// the write ended, also when the caller left before that, so whatever it keeps for the length
     /// of the write covers the write. A caller that leaves ends the write at the next chunk.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "borrows the bytes of the immutable payload the caller \
+                                   shares; the write itself remains analyzed")
+    )]
     pub(in crate::runtime) async fn persist_shared_snapshot(
         &self,
         placement: &RuntimeStatePlacement,
