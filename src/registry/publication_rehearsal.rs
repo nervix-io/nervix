@@ -4,8 +4,8 @@
 //! Layer: decisions.
 //!
 //! - **Owns.** Which graph nodes hold the work a publication's gates drain, which saved state its
-//!   handoff copies on which cluster nodes and in which order, and which cluster nodes that handoff
-//!   cannot do without.
+//!   handoff copies on which cluster nodes and in which order, which units each cluster node takes
+//!   over, and which cluster nodes the handoff cannot do without.
 //! - **Depends on.** The schedule a domain runs, the one it is to run next, and the gate plans of
 //!   the change between them.
 //! - **Must not know.** How a node finishes its work or copies its state, how long either takes, or
@@ -33,7 +33,8 @@ use super::{entity_gate::EntityGatePlan, record_carriers::RecordCarriers};
 pub(crate) struct UnitCopy {
     pub(crate) unit: NodeUnitRef,
     pub(crate) owner: ClusterNodeName,
-    /// How many units of the next schedule read the state at the same time.
+    /// How many units of the next schedule read the state at the same time, each to write its
+    /// share of it.
     pub(crate) readers: NonZeroU32,
 }
 
@@ -52,11 +53,13 @@ pub(crate) struct CopyPhase {
 }
 
 /// What one publication waits for: first for everything its gates drain, then for the saved state
-/// its handoff copies.
+/// its handoff copies, and then for the record of every unit a cluster node takes over.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PublicationRehearsal {
     drained_work: RecordCarriers,
     copies: [CopyPhase; 3],
+    taken_over: BTreeMap<ClusterNodeName, BTreeSet<NodeUnitRef>>,
+    handed_over: BTreeSet<NodeRef>,
     handoff_nodes: BTreeSet<ClusterNodeName>,
 }
 
@@ -95,6 +98,8 @@ impl PublicationRehearsal {
         let mut freeze = CopyPhase::default();
         let mut capture = CopyPhase::default();
         let mut take_over = CopyPhase::default();
+        let mut taken_over = BTreeMap::<ClusterNodeName, BTreeSet<NodeUnitRef>>::new();
+        let mut handed_over = BTreeSet::new();
         let mut handoff_nodes = BTreeSet::new();
         for (graph_node, units) in moved_by_node {
             let (Some(before), Some(after)) = (running.node(&graph_node), next.node(&graph_node))
@@ -102,12 +107,18 @@ impl PublicationRehearsal {
                 // A graph node that only one of the schedules runs hands nothing over.
                 continue;
             };
+            handed_over.insert(graph_node);
             if regroups_its_units(before, after) {
                 let regrouping = Regrouping::of(before, after, &units);
                 freeze.chains.push(regrouping.saves());
                 capture.chains.push(regrouping.reads());
                 take_over.chains.push(regrouping.transfers());
                 handoff_nodes.extend(regrouping.participants());
+                for Recipients { unit, nodes } in regrouping.recipients {
+                    for node in nodes {
+                        taken_over.entry(node).or_default().insert(unit.clone());
+                    }
+                }
                 continue;
             }
             for unit in units {
@@ -118,6 +129,10 @@ impl PublicationRehearsal {
                     continue;
                 };
                 handoff_nodes.extend([owner.clone(), destination.clone()]);
+                taken_over
+                    .entry(destination.clone())
+                    .or_default()
+                    .insert(unit.clone());
                 let copy = CopyChain {
                     steps: vec![vec![UnitCopy {
                         unit,
@@ -132,6 +147,8 @@ impl PublicationRehearsal {
         Self {
             drained_work: RecordCarriers::of_drained_work(running, &held, &closed),
             copies: [freeze, capture, take_over],
+            taken_over,
+            handed_over,
             handoff_nodes,
         }
     }
@@ -141,9 +158,30 @@ impl PublicationRehearsal {
         &self.drained_work
     }
 
+    /// The graph nodes `cluster_node` is asked about: those whose work the gates drain there, and
+    /// on a cluster node of the handoff everything handed over. A planned move that never came to
+    /// its end can still hold a graph node on a cluster node that runs no unit of it, and that
+    /// cluster node takes none over meanwhile.
+    pub(crate) fn asked_on(&self, cluster_node: &ClusterNodeName) -> BTreeSet<NodeRef> {
+        let mut graph_nodes = match self.drained_work.on(cluster_node) {
+            Some(working) => working.clone(),
+            None => BTreeSet::new(),
+        };
+        if self.handoff_nodes.contains(cluster_node) {
+            graph_nodes.extend(self.handed_over.iter().cloned());
+        }
+        graph_nodes
+    }
+
     /// The copies in the order the handoff makes them, one phase after another.
     pub(crate) fn copies(&self) -> &[CopyPhase] {
         &self.copies
+    }
+
+    /// The units each cluster node takes over, as their owner or as one of their replicas. The
+    /// handoff has it write a record of every one of them, each on stable storage of its own.
+    pub(crate) fn taken_over(&self) -> &BTreeMap<ClusterNodeName, BTreeSet<NodeUnitRef>> {
+        &self.taken_over
     }
 
     /// Every cluster node that hands state over or takes it over. The handoff is refused while one
@@ -167,8 +205,13 @@ fn regroups_its_units(before: PlacedNode<'_>, after: PlacedNode<'_>) -> bool {
 struct Regrouping {
     /// The state of each running unit, read by all next units at the same time.
     sources: Vec<UnitCopy>,
-    /// The cluster nodes that take over the state of each next unit: its owner and its replicas.
-    recipients: Vec<BTreeSet<ClusterNodeName>>,
+    recipients: Vec<Recipients>,
+}
+
+/// The cluster nodes that take over the state of one next unit: its owner and its replicas.
+struct Recipients {
+    unit: NodeUnitRef,
+    nodes: BTreeSet<ClusterNodeName>,
 }
 
 impl Regrouping {
@@ -192,7 +235,10 @@ impl Regrouping {
         let mut recipients = Vec::with_capacity(next_units.len());
         for unit in next_units {
             if let Some(placed) = after.placement.unit(unit.unit) {
-                recipients.push(placed.nodes());
+                recipients.push(Recipients {
+                    unit: unit.clone(),
+                    nodes: placed.nodes(),
+                });
             }
         }
         Self {
@@ -207,7 +253,7 @@ impl Regrouping {
             participants.insert(source.owner.clone());
         }
         for recipients in &self.recipients {
-            participants.extend(recipients.iter().cloned());
+            participants.extend(recipients.nodes.iter().cloned());
         }
         participants
     }
@@ -221,7 +267,8 @@ impl Regrouping {
         CopyChain { steps: vec![saves] }
     }
 
-    /// Every next unit reads the running units one after another, all of them in the same order.
+    /// Every next unit takes its share of the running units one after another, all of them in the
+    /// same order.
     fn reads(&self) -> CopyChain {
         let mut steps = Vec::with_capacity(self.sources.len());
         for source in &self.sources {
@@ -234,7 +281,12 @@ impl Regrouping {
     /// all running units at the same time.
     fn transfers(&self) -> CopyChain {
         let mut steps = Vec::new();
-        if let Some(most) = self.recipients.iter().map(BTreeSet::len).max() {
+        let most = self
+            .recipients
+            .iter()
+            .map(|recipients| recipients.nodes.len())
+            .max();
+        if let Some(most) = most {
             steps.resize(most, self.sources.clone());
         }
         CopyChain { steps }

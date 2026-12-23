@@ -27,6 +27,8 @@ struct Round {
     records: Duration,
     /// How long each single copy takes.
     copy: Duration,
+    /// How long the nodes take to record the units they take over.
+    recording: Duration,
     /// Whether the leader can still commit once the copies are made.
     commits_after: bool,
 }
@@ -37,6 +39,7 @@ const FITTING: Round = Round {
     deadline: Duration::from_secs(10),
     records: Duration::from_secs(1),
     copy: Duration::from_secs(1),
+    recording: Duration::ZERO,
     commits_after: true,
 };
 
@@ -62,6 +65,7 @@ fn copied(partition: u32, from: u64, to: u64) -> Asked {
 }
 
 struct ScriptedCluster {
+    domain: DomainName,
     rounds: Vec<Round>,
     /// How many rounds began.
     begun: AtomicUsize,
@@ -84,6 +88,10 @@ impl ScriptedCluster {
 }
 
 impl RehearsalStage for ScriptedCluster {
+    fn domain(&self) -> &DomainName {
+        &self.domain
+    }
+
     fn deadline(&self) -> Duration {
         self.round().deadline
     }
@@ -113,6 +121,10 @@ impl RehearsalStage for ScriptedCluster {
             from,
             to: self.seconds(Instant::now()),
         });
+    }
+
+    async fn record_units(&self) {
+        sleep(self.round().recording).await;
     }
 }
 
@@ -148,6 +160,7 @@ async fn rehearse(rounds: Vec<Round>, copies: &[CopyPhase]) -> (Vec<Asked>, u64)
     let scripted = rounds.len();
     let (asked, mut asking) = mpsc::unbounded_channel();
     let cluster = ScriptedCluster {
+        domain: DomainName::parse("rehearsed").expect("the test name is valid"),
         rounds,
         begun: AtomicUsize::new(0),
         start: Instant::now(),
@@ -218,6 +231,31 @@ async fn copies_that_take_too_long_together_do_not_fit() {
         "the second round begins as the last copy of the first ends"
     );
     assert_eq!(took, 17);
+}
+
+/// The publication records the units it hands over within the deadline of their copies, so the
+/// records count with the copies. The next round then begins once they are written.
+#[nervix_primitives::test(start_paused = true)]
+async fn copies_and_the_records_after_them_share_a_deadline() {
+    let slow = Round {
+        copy: Duration::from_secs(4),
+        recording: Duration::from_secs(8),
+        ..FITTING
+    };
+    let copies = [phase(vec![chain(&[&[0]])])];
+
+    let (asked, took) = rehearse(vec![slow, FITTING], &copies).await;
+
+    assert_eq!(
+        asked,
+        [
+            records(0, 10),
+            copied(0, 1, 5),
+            records(13, 23),
+            copied(0, 14, 15),
+        ]
+    );
+    assert_eq!(took, 15);
 }
 
 /// The next copies of a chain begin once those before them ended, the chains of a phase do not wait

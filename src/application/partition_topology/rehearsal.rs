@@ -12,9 +12,14 @@
 //!
 //! A publication closes its gates and then waits twice, each time for at most the entity gate
 //! deadline: until the held graph nodes finished their work, and until the state of the moved units
-//! is copied. A rehearsal waits for the same things in the same order and closes nothing. The leader
-//! measures the whole of each part, because the copies follow each other across nodes: every node
-//! could fit the deadline alone while their sum does not.
+//! is copied and every node that takes one over recorded it. A rehearsal waits for the same things
+//! in the same order and closes nothing. The leader measures the whole of each part, because the
+//! copies follow each other across nodes: every node could fit the deadline alone while their sum
+//! does not.
+//!
+//! A round that fits permits a single try, so a round has to take at least as long as the same work
+//! takes in the publication. It therefore makes every copy before a node writes its first record,
+//! although the publication records a unit as soon as the copies of that unit are made.
 //!
 //! A node takes over no unit that another planned move still holds, so a publication fails when it
 //! meets one. The first part therefore also waits until each such move let go.
@@ -61,6 +66,9 @@ pub(super) struct RehearsedPublication {
 
 /// The cluster as a rehearsal goes through it.
 trait RehearsalStage: Sync {
+    /// The domain whose publication is rehearsed.
+    fn domain(&self) -> &DomainName;
+
     /// How long each part of a publication may take.
     fn deadline(&self) -> Duration;
 
@@ -77,6 +85,9 @@ trait RehearsalStage: Sync {
 
     /// Resolves once `copy` is made on the node that owns the state.
     fn copy_state(&self, copy: &UnitCopy) -> impl Future<Output = ()> + Send;
+
+    /// Resolves once every node wrote a record of each unit it would take over.
+    fn record_units(&self) -> impl Future<Output = ()> + Send;
 }
 
 /// Goes through what a publication waits for, round after round, and resolves after the first
@@ -91,6 +102,7 @@ async fn until_a_round_fits(stage: &impl RehearsalStage, copies: &[CopyPhase]) {
         let records = began.elapsed();
         if records > deadline {
             debug!(
+                domain = stage.domain().as_str(),
                 ?records,
                 ?deadline,
                 "the records of a rehearsed publication take too long"
@@ -102,9 +114,11 @@ async fn until_a_round_fits(stage: &impl RehearsalStage, copies: &[CopyPhase]) {
             nervix_primitives::task::consume_budget().await;
             copy_phase(stage, phase).await;
         }
+        stage.record_units().await;
         let state = began.elapsed();
         if state > deadline {
             debug!(
+                domain = stage.domain().as_str(),
                 ?state,
                 ?deadline,
                 "the state of a rehearsed publication takes too long"
@@ -113,6 +127,7 @@ async fn until_a_round_fits(stage: &impl RehearsalStage, copies: &[CopyPhase]) {
         }
         if stage.commits_now() {
             debug!(
+                domain = stage.domain().as_str(),
                 ?records,
                 ?state,
                 ?deadline,
@@ -155,6 +170,10 @@ struct ClusterStage<'a> {
 }
 
 impl RehearsalStage for ClusterStage<'_> {
+    fn domain(&self) -> &DomainName {
+        &self.publication.domain
+    }
+
     fn deadline(&self) -> Duration {
         self.service.inner.runtime.entity_gate_deadline()
     }
@@ -188,12 +207,9 @@ impl RehearsalStage for ClusterStage<'_> {
         nodes.insert(self.service.inner.consensus.local_node_id().clone());
         let mut finishing = FuturesUnordered::new();
         for node in &nodes {
-            let graph_nodes = match self.publication.waits.drained_work().on(node) {
-                Some(graph_nodes) => graph_nodes.iter().cloned().collect(),
-                None => Vec::new(),
-            };
+            let asked = self.publication.waits.asked_on(node);
             let step = PublicationRehearsalStep::FinishRecords {
-                graph_nodes,
+                graph_nodes: asked.into_iter().collect(),
                 parked: self.publication.parked,
             };
             finishing.push(self.step_on(node, step));
@@ -215,6 +231,19 @@ impl RehearsalStage for ClusterStage<'_> {
             readers: copy.readers,
         };
         self.step_on(&copy.owner, step).await;
+    }
+
+    async fn record_units(&self) {
+        let mut recording = FuturesUnordered::new();
+        for (node, units) in self.publication.waits.taken_over() {
+            let step = PublicationRehearsalStep::RecordUnits {
+                units: units.iter().cloned().collect(),
+            };
+            recording.push(self.step_on(node, step));
+        }
+        while let Some(()) = recording.next().await {
+            nervix_primitives::task::consume_budget().await;
+        }
     }
 }
 
@@ -367,6 +396,9 @@ impl SessionServiceImpl {
             }
             PublicationRehearsalStep::CopyState { unit, readers } => {
                 runtime.rehearse_state_copy(domain, &unit, readers).await;
+            }
+            PublicationRehearsalStep::RecordUnits { units } => {
+                runtime.rehearse_unit_records(domain, &units).await;
             }
         }
     }

@@ -1,6 +1,8 @@
 //! The wait for everything a node holds, explored beside the owners that release it and the ones
 //! that take more in.
 
+use std::future::Future;
+
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_model_harness::shuttle::{check_pct, check_random};
 use nervix_primitives::{
@@ -32,14 +34,11 @@ impl Held {
 
     /// Lets one item go in a task of its own. The item counts as gone just before `release` runs, so
     /// a wait that ends after the last release finds none left.
-    fn release<F>(&self, release: F) -> JoinHandle<()>
-    where
-        F: FnOnce() + Send + 'static,
-    {
+    fn release(&self, release: impl Future<Output = ()> + Send + 'static) -> JoinHandle<()> {
         let held = self.0.clone();
         spawn(async move {
             held.fetch_sub(1, Ordering::AcqRel);
-            release();
+            release.await;
         })
     }
 
@@ -70,12 +69,12 @@ fn shuttle_the_wait_ends_with_the_last_of_what_the_node_held_while_it_keeps_newe
             fanout.consumers().begin_owner_admission().accept();
             let held = Held::of(3);
             let releases = [
-                held.release(move || older.ack_success()),
+                held.release(async move { older.ack_success() }),
                 held.release({
                     let fanout = fanout.clone();
-                    move || drop(fanout.consumers().begin_owner_batch_completion())
+                    async move { drop(fanout.consumers().begin_owner_batch_completion()) }
                 }),
-                held.release(move || messages.drain_count().subtract(1)),
+                held.release(async move { messages.drain_count().subtract(1) }),
             ];
 
             let mut wait = std::pin::pin!(node.finish());
@@ -112,19 +111,19 @@ fn shuttle_the_wait_outlasts_every_planned_move_and_what_it_paused() {
             node.ask(&events);
             let (paused, _completion) = roots.tracked_root();
             let held = Held::of(3);
-            let reader_let_go = node.hold_for_a_planned_move(&reader);
-            let reader_released = held.release(reader_let_go);
+            let moves_the_reader = node.hold_for_a_planned_move(&reader).await;
+            let moves_the_relay = node.hold_for_a_planned_move(&events).await;
+            let reader_released = held.release(moves_the_reader.let_go());
             let resumed = {
                 let held = held.clone();
                 spawn(async move {
                     reader_released.await.assured(JOINED);
-                    held.release(move || paused.ack_success())
+                    held.release(async move { paused.ack_success() })
                         .await
                         .assured(JOINED);
                 })
             };
-            let events_let_go = node.hold_for_a_planned_move(&events);
-            let events_released = held.release(events_let_go);
+            let events_released = held.release(moves_the_relay.let_go());
 
             node.finish().await;
             held.assert_none_is_left();
@@ -155,9 +154,9 @@ fn shuttle_a_failed_publish_holds_the_wait_up_from_the_flush_to_the_end_of_the_r
                 spawn(async move {
                     let flush = flushes.changed().await.assured(FLUSHES_OPEN);
                     failed_publish();
-                    let finished = held.release(move || assert!(flush.complete()));
+                    let finished = held.release(async move { assert!(flush.complete()) });
                     finished.await.assured(JOINED);
-                    let recovered = held.release(move || status.clear());
+                    let recovered = held.release(async move { status.clear() });
                     recovered.await.assured(JOINED);
                     // A participant that ends counts as flushed, so it stays until the check ends.
                     flushes

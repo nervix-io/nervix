@@ -210,6 +210,13 @@ impl RuntimeStateStore {
             .await
     }
 
+    /// How many synchronizations this store has run, for owner tests that count what an operation
+    /// waits for.
+    #[cfg(test)]
+    pub(in crate::runtime) fn synchronizations(&self) -> u64 {
+        self.durability.rounds()
+    }
+
     /// Synchronize the database in an ordinary blocking call as `round`, which the storage job owns
     /// and records its outcome in, also when the caller stops waiting for it.
     async fn synchronize_storage(

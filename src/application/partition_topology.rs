@@ -6,7 +6,8 @@
 //!   watchers as the committed schedule, the leadership and each watcher's own end announce.
 //! - **Depends on.** Pure source/grouping plans, connector partition inspectors with the host handle
 //!   it builds for them from the node's executor and outward TLS policy, consensus, and its own
-//!   parts that rehearse a failed publication and decide when it is tried again.
+//!   parts that compare the inputs of two tries, order the publications of several watchers, rehearse
+//!   a failed publication and decide when it is tried again.
 //! - **Must not know.** Record routing, broker offset ownership, branch actors or key state.
 
 #![cfg_attr(
@@ -18,7 +19,7 @@
 )]
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     future::{Future, pending},
     num::NonZeroU32,
     time::Duration,
@@ -35,8 +36,9 @@ use nervix_consensus::{
 };
 use nervix_interconnect::EntityGatePurpose;
 use nervix_models::{
-    ClusterNodeName, ClusterSchedule, DomainName, ExternalPartitionSet, IngestorName, NodeUnitRef,
-    ParametrizerName, PartitionTopology, ScheduledDomain, SourcePartitionObservation,
+    ClusterNodeName, ClusterSchedule, DomainName, DomainNodeRef, ExternalPartitionSet,
+    IngestorName, NodeUnitRef, ParametrizerName, PartitionTopology, ScheduledDomain,
+    SourcePartitionObservation,
 };
 use nervix_primitives::{
     sync::{Arc, CancellationToken, watch},
@@ -46,11 +48,10 @@ use thiserror::Error;
 use tracing::{debug, info};
 
 use self::{
+    inputs::{ClusterInputChanges, ClusterInputs},
     rehearsal::RehearsedPublication,
-    retry::{
-        ClusterInputChanges, ClusterInputs, Failure, Observation, PassEnd, PublicationRetry,
-        TryInputs, Watch, follow,
-    },
+    retry::{Failure, Observation, PassEnd, PublicationRetry, TryInputs, Watch, follow},
+    turns::PublicationTurns,
 };
 use super::{
     background_task::BackgroundTask,
@@ -71,8 +72,10 @@ use crate::{
     task_shutdown::JoinShutdown as _,
 };
 
+mod inputs;
 mod rehearsal;
 mod retry;
+mod turns;
 
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "partition_topology_shuttle_tests.rs"]
@@ -155,6 +158,9 @@ enum ObservationPublication {
 /// How one try to publish an observed topology ended.
 enum PublicationTry {
     Ended(ObservationPublication),
+    /// The try held nothing yet. Another watcher's publication hands over one of these graph nodes,
+    /// which are those of the try, and goes first.
+    WaitsForTurn(BTreeSet<DomainNodeRef>),
     Failed(FailedTry),
 }
 
@@ -181,6 +187,8 @@ struct ReadyPublication<'a> {
     next: ScheduledDomain,
     change: DomainChange,
     gate: Option<PublicationGate>,
+    /// The graph nodes with a unit that the handoff moves or regroups.
+    handed_over: BTreeSet<DomainNodeRef>,
 }
 
 /// What a publication holds on every node until its change is applied.
@@ -219,6 +227,8 @@ struct ObservedTopics {
 struct TopologyWatch<'a> {
     spec: &'a WatcherSpec,
     service: &'a SessionServiceImpl,
+    /// Shared with every other watcher of this node.
+    turns: PublicationTurns,
     /// How long the brokers are left alone between two looks at the topics.
     poll_interval: Duration,
     connected: BTreeMap<IngestorName, ConnectedSource>,
@@ -401,8 +411,13 @@ impl SessionServiceImpl {
         Ok(Some(gate))
     }
 
-    /// Makes one try to publish the topology of `inputs`.
-    async fn try_to_publish(&self, inputs: &TryInputs<ClusterInputs>) -> PublicationTry {
+    /// Makes one try to publish the topology of `inputs`, unless one of the other `turns` under way
+    /// hands over the same graph node.
+    async fn try_to_publish(
+        &self,
+        inputs: &TryInputs<ClusterInputs>,
+        turns: &PublicationTurns,
+    ) -> PublicationTry {
         let planned = match self.plan_observed_partition_update(inputs).await {
             Ok(planned) => planned,
             Err(error) => {
@@ -425,6 +440,9 @@ impl SessionServiceImpl {
                 publication,
                 rehearsal,
             } => (publication, rehearsal),
+        };
+        let Some(_turn) = turns.begin(&publication.handed_over) else {
+            return PublicationTry::WaitsForTurn(publication.handed_over);
         };
         let published = self
             .publish_observed_partition_update(inputs.cluster.tenure.clone(), *publication)
@@ -501,8 +519,14 @@ impl SessionServiceImpl {
             return Ok(PlannedPublication::Unchanged);
         }
         let gate = PublicationGate::between(existing, &next);
+        let mut moved_units = Vec::new();
+        let mut handed_over = BTreeSet::new();
+        for moved in planned_ownership_moves(Some(existing), Some(&next)) {
+            handed_over.insert(moved.entity.in_domain(domain));
+            moved_units.push(NodeUnitRef::new(moved.entity, moved.unit));
+        }
         let rehearsal = self
-            .rehearsed_publication(existing, &next, gate.as_ref())
+            .rehearsed_publication(existing, &next, gate.as_ref(), moved_units)
             .await;
         // The handoff refuses such a node too, but only once the gates have closed and drained.
         for node in rehearsal.handoff_nodes() {
@@ -520,21 +544,21 @@ impl SessionServiceImpl {
                 next,
                 change,
                 gate,
+                handed_over,
             }),
             rehearsal,
         })
     }
 
-    /// What the publication from `existing` to `next` waits for behind `gate` and its handoff.
+    /// What the publication from `existing` to `next` waits for behind `gate` and the handoff of
+    /// `moved_units`.
     async fn rehearsed_publication(
         &self,
         existing: &ScheduledDomain,
         next: &ScheduledDomain,
         gate: Option<&PublicationGate>,
+        moved_units: Vec<NodeUnitRef>,
     ) -> RehearsedPublication {
-        let moved_units = planned_ownership_moves(Some(existing), Some(next))
-            .into_iter()
-            .map(|moved| NodeUnitRef::new(moved.entity, moved.unit));
         let (plan, purpose) = match gate {
             Some(gate) => (Some(&gate.plan), gate.purpose),
             None => (None, EntityGatePurpose::OwnershipHandoff),
@@ -573,6 +597,7 @@ impl SessionServiceImpl {
             next,
             change,
             gate,
+            handed_over: _,
         } = publication;
         let domain = next.domain().clone();
         let context = || ObservationError::Publication {
@@ -661,10 +686,16 @@ impl SessionServiceImpl {
 impl WatcherSpec {
     /// Watches the topics of this spec and publishes the topology they decide, until `cancel`, the
     /// stop of the node or the end of what the watcher was started for.
-    async fn run(self, service: SessionServiceImpl, cancel: CancellationToken) {
+    async fn run(
+        self,
+        service: SessionServiceImpl,
+        turns: PublicationTurns,
+        cancel: CancellationToken,
+    ) {
         let mut watch = TopologyWatch {
             spec: &self,
             service: &service,
+            turns,
             poll_interval: self.poll_interval(&service),
             connected: BTreeMap::new(),
         };
@@ -779,9 +810,16 @@ impl Watch for TopologyWatch<'_> {
         let Some(allowed) = retry.allow_try(&inputs, observation) else {
             return PassEnd::Watching;
         };
-        match service.try_to_publish(&inputs).await {
+        match service.try_to_publish(&inputs, &self.turns).await {
             PublicationTry::Ended(ObservationPublication::WaitingForTransaction) => {
-                return PassEnd::TransactionFirst;
+                if !consensus.wait_for_partition_topology_turn(domain).await {
+                    return PassEnd::Outdated;
+                }
+                return PassEnd::Again;
+            }
+            PublicationTry::WaitsForTurn(handed_over) => {
+                self.turns.until_free(&handed_over).await;
+                return PassEnd::Again;
             }
             PublicationTry::Ended(ObservationPublication::Unchanged) => retry.settle(),
             PublicationTry::Ended(ObservationPublication::Published) => {
@@ -810,14 +848,6 @@ impl Watch for TopologyWatch<'_> {
             }
         }
         PassEnd::Watching
-    }
-
-    async fn transaction_turn(&self) -> bool {
-        self.service
-            .inner
-            .consensus
-            .wait_for_partition_topology_turn(&self.spec.key.domain)
-            .await
     }
 
     async fn poll_due(&self) {
@@ -1001,6 +1031,7 @@ pub(in crate::application) async fn run_partition_topology_watchers(
     let local = consensus.local_node_id().clone();
     let mut schedule_rx = consensus.subscribe_schedule();
     let mut topology = consensus.subscribe_topology();
+    let turns = PublicationTurns::new();
     let mut watchers = BTreeMap::<WatcherKey, Watcher>::new();
     // Watchers that ended by themselves, with the inputs they ended under.
     let mut ended = BTreeMap::<WatcherKey, SupervisorInputs>::new();
@@ -1050,9 +1081,11 @@ pub(in crate::application) async fn run_partition_topology_watchers(
                         "starts a partition topology watcher"
                     );
                     let cancel = CancellationToken::new();
-                    let handle = nervix_primitives::task::spawn(
-                        spec.clone().run(service.clone(), cancel.clone()),
-                    );
+                    let handle = nervix_primitives::task::spawn(spec.clone().run(
+                        service.clone(),
+                        turns.clone(),
+                        cancel.clone(),
+                    ));
                     watchers.insert(
                         key,
                         Watcher {

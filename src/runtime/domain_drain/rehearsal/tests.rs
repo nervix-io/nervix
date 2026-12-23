@@ -1,10 +1,14 @@
 //! What holds up the wait for everything a node holds, and what does not, one owner at a time.
 
-use nervix_models::{CoordinationIdentity, EmitterName, IngestorName};
+use nervix_models::{CoordinationIdentity, EmitterName, EntityGateTargets, IngestorName};
+use nervix_primitives::sync::atomic::AtomicU64;
 use nonzero_ext::nonzero;
 
 use super::*;
-use crate::runtime::force_flush::DomainForceFlushParticipant;
+use crate::runtime::{
+    entity_gate::{EntityGateLease, EntityGateOperationError},
+    force_flush::DomainForceFlushParticipant,
+};
 
 const FLUSHES_OPEN: &str = "the domain's flush coordinator stays open while the test runs";
 
@@ -13,6 +17,61 @@ pub(super) struct RunningNode {
     pub(super) runtime: Runtime,
     domain: DomainName,
     asked: BTreeSet<NodeRef>,
+    /// How many planned moves were begun.
+    moves: AtomicU64,
+}
+
+/// A planned move of one unit, as this node takes part in it.
+pub(super) struct PlannedMove {
+    runtime: Runtime,
+    domain: DomainName,
+    coordination: CoordinationIdentity,
+    unit: NodeUnitRef,
+}
+
+impl PlannedMove {
+    /// Closes the gate of the move, with `relays` fenced for it.
+    async fn engage(
+        &self,
+        relays: &[RelayName],
+        within: Duration,
+    ) -> Result<(), Report<EntityGateOperationError>> {
+        self.runtime
+            .engage_entity_gate_operation(
+                &self.coordination,
+                &self.domain,
+                relays,
+                &EntityGateTargets::Units(vec![self.unit.clone()]),
+                EntityGatePurpose::OwnershipHandoff,
+                EntityGateLease {
+                    deadline: Instant::now() + within,
+                    reason: "a planned move",
+                },
+            )
+            .await
+    }
+
+    /// Has the move find its unit drained, which freezes the unit for it.
+    fn freeze(&self) {
+        let drained = self
+            .runtime
+            .entity_gate_operation_drain_status(
+                &self.coordination,
+                &self.domain,
+                &[],
+                &EntityGateTargets::Units(vec![self.unit.clone()]),
+                EntityGatePurpose::OwnershipHandoff,
+            )
+            .assured("the move holds its gate");
+        assert!(drained.is_drained(), "the unit holds nothing");
+    }
+
+    pub(super) async fn let_go(self) {
+        self.runtime
+            .release_entity_gate_operation(&self.coordination, &self.domain)
+            .await
+            .assured("the node releases the hold while its runtime runs");
+    }
 }
 
 impl RunningNode {
@@ -21,6 +80,7 @@ impl RunningNode {
             runtime: Runtime::default(),
             domain: domain("grows"),
             asked: BTreeSet::new(),
+            moves: AtomicU64::new(0),
         }
     }
 
@@ -116,18 +176,24 @@ impl RunningNode {
         failing
     }
 
-    /// Holds the unit of `node` as a planned move does once it drained, until the answer is called.
-    pub(super) fn hold_for_a_planned_move(&self, node: &NodeRef) -> impl FnOnce() + Send + use<> {
-        let freeze = self
-            .runtime
-            .inner
-            .frozen_ownership_handoff_entities
-            .entry(self.unit(node))
-            .or_default()
-            .clone();
-        let planned_move = CoordinationIdentity::new(named("coordinator"), 1, 1);
-        freeze.insert(planned_move.clone());
-        move || freeze.remove(&planned_move)
+    fn plan_a_move(&self, node: &NodeRef) -> PlannedMove {
+        let operation = self.moves.fetch_add(1, Ordering::Relaxed);
+        PlannedMove {
+            runtime: self.runtime.clone(),
+            domain: self.domain.clone(),
+            coordination: CoordinationIdentity::new(named("coordinator"), 1, operation),
+            unit: NodeUnitRef::new(node.clone(), Unit::SINGLE),
+        }
+    }
+
+    /// Has a planned move hold the unit of `node`, which it has not found drained yet.
+    pub(super) async fn hold_for_a_planned_move(&self, node: &NodeRef) -> PlannedMove {
+        let planned = self.plan_a_move(node);
+        planned
+            .engage(&[], Duration::from_secs(60))
+            .await
+            .assured("nothing on this node stands against the hold");
+        planned
     }
 
     pub(super) async fn finish(&self) {
@@ -265,21 +331,57 @@ async fn a_unit_that_a_planned_move_holds_is_waited_for_until_the_move_lets_go()
     let mut node = RunningNode::new();
     let (reader, roots) = node.ingestor("reader");
     node.ask(&reader);
-    let let_go = node.hold_for_a_planned_move(&reader);
+    let planned = node.hold_for_a_planned_move(&reader).await;
     let mut wait = std::pin::pin!(node.finish());
+    assert!(
+        futures_util::poll!(wait.as_mut()).is_pending(),
+        "the move is still finding out whether the unit is drained"
+    );
+    planned.freeze();
     assert!(
         futures_util::poll!(wait.as_mut()).is_pending(),
         "the unit holds nothing, but no other move could take it over"
     );
 
     let (paused, _completion) = roots.tracked_root();
-    let_go();
+    planned.let_go().await;
     assert!(
         futures_util::poll!(wait.as_mut()).is_pending(),
         "the record the move paused is unfinished"
     );
     paused.ack_success();
     wait.await;
+}
+
+/// A gate closes only once every batch on its way into a fenced relay arrived. One that cannot
+/// close in time never held the unit, and nothing releases it later.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_planned_move_that_never_came_to_hold_its_unit_ends_the_wait() {
+    let mut node = RunningNode::new();
+    let (reader, _roots) = node.ingestor("reader");
+    let (_events, fanout) = node.relay("events");
+    node.ask(&reader);
+    let entering = fanout.dispatch_gate().acquire_dispatch().await;
+    let planned = node.plan_a_move(&reader);
+    let events = [named::<RelayName>("events")];
+    let mut engaging = std::pin::pin!(planned.engage(&events, Duration::from_secs(10)));
+    assert!(futures_util::poll!(engaging.as_mut()).is_pending());
+    let mut wait = std::pin::pin!(node.finish());
+    assert!(
+        futures_util::poll!(wait.as_mut()).is_pending(),
+        "the move may still come to hold the unit"
+    );
+
+    let refused = engaging
+        .await
+        .err()
+        .assured("a batch still enters the relay at the deadline");
+    assert!(matches!(
+        refused.current_context(),
+        EntityGateOperationError::RelayFenceDeadline { .. }
+    ));
+    wait.await;
+    drop(entering);
 }
 
 #[nervix_primitives::test]
@@ -291,10 +393,11 @@ async fn a_graph_node_the_question_does_not_name_holds_nothing_up() {
     let (_record, _completion) = roots.tracked_root();
     let (_stuck, fanout) = node.relay("stuck");
     fanout.consumers().begin_owner_admission().accept();
+    let (moving, _moving_roots) = node.ingestor("moving");
+    // The gate of a move asks the whole domain for a flush as it closes, so it closes first.
+    let _planned = node.hold_for_a_planned_move(&moving).await;
     let (_collecting, mut flushes) = node.junction("collecting");
     let (_down, _messages) = node.failing_emitter("down", 1);
-    let (moving, _moving_roots) = node.ingestor("moving");
-    let _let_go = node.hold_for_a_planned_move(&moving);
 
     node.finish().await;
 

@@ -2,25 +2,28 @@
 //!
 //! Layer: control plane.
 //! - **Owns.** What a failed try stood on, which event allows the next one, and the loop of a
-//!   watcher, which waits for that event beside everything on this node that announces a change of
-//!   a try's inputs.
-//! - **Depends on.** The committed planning inputs, the leadership, the member runs placement counts
-//!   on, and what announces a change of each.
-//! - **Must not know.** The topics and their brokers, how a publication closes its gates, or what a
-//!   rehearsal asks the cluster.
+//!   watcher, which waits for that event beside the announcements of a change.
+//! - **Depends on.** The topology a try publishes, and its other inputs as values that say whether
+//!   two of them decide the same.
+//! - **Must not know.** The topics and their brokers, what the other inputs hold, how a publication
+//!   closes its gates, or what a rehearsal asks the cluster.
 //!
 //! Every try pauses the ingestors of the change, so a try is made only when it could end otherwise
 //! than the one before it:
 //!
-//! - An input of the failed try changed, under the try or after it. The next try is made at once.
+//! - An input changed so that it decides otherwise, under the failed try or after it. The next try
+//!   is made at once.
+//! - A commit landed under the try and changed something the try had read, but nothing that decides,
+//!   such as a label or the state of a WASM guest. That is over when the try fails. The next one is
+//!   made with the next look at the topics.
 //! - A try that failed behind its gates ran into something no input shows, such as a slow disk or a
 //!   planned move that still held a unit. The cluster rehearses it with the ingestors running, and
 //!   one more try follows once the rehearsal fits the deadline. When that try fails too, only a
 //!   changed input allows another.
 //! - A try that its own inputs refuse closed no gate. Only a changed input allows another.
 //!
-//! At most two tries therefore pause the ingestors for the same inputs, however long the failure
-//! lasts, and no timer starts any.
+//! However long a failure lasts, the same inputs therefore get two tries at most. Only a commit that
+//! gets ahead of a try adds one, and each needs such a commit of its own.
 
 #![cfg_attr(
     nervix_lint,
@@ -32,52 +35,22 @@
 
 use std::future::{Future, pending};
 
-use nervix_consensus::{DomainPlanningInputs, LeaderTenure, RaftTopologyWatcher};
-use nervix_interconnect::RunProbes;
-use nervix_models::{DomainName, PartitionTopology};
-use nervix_primitives::{
-    sync::watch,
-    task::{AbortOnDropHandle, JoinHandle},
-    time::Instant,
-};
+use nervix_models::PartitionTopology;
+use nervix_primitives::task::{AbortOnDropHandle, JoinHandle};
 
-use crate::{
-    application::{
-        maintenance::PassInputs, member_runs::MemberRuns, node_loss::until_silence_transition,
-        session_service::SessionServiceImpl,
-    },
-    cluster::{ClusterHandle, LiveNodeWatcher},
-    task_shutdown::JoinShutdown as _,
-};
+use crate::task_shutdown::JoinShutdown as _;
 
 /// How a report names the task of a rehearsal that ended by a panic.
 const REHEARSAL_TASK: &str = "partition topology rehearsal";
 
-/// What a try reads on this node beside the topics: the leadership it commits under, the committed
-/// inputs its plan is made from, and the member runs that plan counts on.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ClusterInputs {
-    pub(super) tenure: LeaderTenure,
-    pub(super) committed: DomainPlanningInputs,
-    pub(super) runs: MemberRuns,
+/// What a try reads beside the topics.
+pub(super) trait DecidingInputs {
+    /// Whether a try on these inputs meets the same decisions as one on `other`.
+    fn decide_as(&self, other: &Self) -> bool;
 }
 
-impl ClusterInputs {
-    /// The inputs a try in `domain` would read now, or `None` while this node knows no leader.
-    pub(super) async fn read(service: &SessionServiceImpl, domain: &DomainName) -> Option<Self> {
-        let tenure = service.inner.consensus.current_leader_tenure()?;
-        let committed = service.inner.consensus.domain_planning_inputs(domain).await;
-        let runs = service.member_runs().await;
-        Some(Self {
-            tenure,
-            committed,
-            runs,
-        })
-    }
-}
-
-/// Everything one try stands on. A try that stands on the same meets the same decisions.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Everything one try stands on.
+#[derive(Debug, Clone)]
 pub(super) struct TryInputs<Cluster> {
     pub(super) cluster: Cluster,
     /// The topology the try publishes, as the observed topics decided it.
@@ -117,15 +90,12 @@ pub(super) enum Failure<Rehearsal> {
     BehindGates(Rehearsal),
 }
 
-/// What allows a try on the inputs of the failed one.
+/// What allows a try on inputs that decide as those of the failed one.
 enum NextTry {
-    /// The next change that is announced: an input changed under the failed try, and may read by
-    /// now as it did before.
-    OnceAnnounced,
+    /// Nothing is left to wait for. The next pass may make this try.
+    AtNextPass(AllowedTry),
     /// The end of this rehearsal, which ends once it fitted the deadline.
     OnceRehearsed(AbortOnDropHandle<()>),
-    /// The rehearsal fitted.
-    Rehearsed,
     /// Nothing. Only a changed input allows a try.
     Refused,
 }
@@ -145,8 +115,9 @@ pub(super) struct PublicationRetry<Cluster> {
 pub(super) enum PassEnd {
     /// The watcher goes on: with its next poll, or with the event a failed publication waits for.
     Watching,
-    /// An admitted step of a transaction commits before the topology is published.
-    TransactionFirst,
+    /// The publication had to let something else go first, and the pass waited until that was over.
+    /// What it read may have changed since, so the watcher looks again at once.
+    Again,
     /// What the watcher was started for no longer holds.
     Outdated,
 }
@@ -154,17 +125,13 @@ pub(super) enum PassEnd {
 /// A watcher as its loop drives it: what it does in a pass, and what it waits for between two.
 pub(super) trait Watch {
     /// What a try reads beside the topics.
-    type Cluster: PartialEq;
+    type Cluster: DecidingInputs;
 
     /// Observes the topics and publishes the topology they decide, if `retry` allows the try.
     fn pass(
         &mut self,
         retry: &mut PublicationRetry<Self::Cluster>,
     ) -> impl Future<Output = PassEnd> + Send;
-
-    /// Resolves once no admitted step of a transaction goes first any more, or with `false` once
-    /// nothing will tell.
-    fn transaction_turn(&self) -> impl Future<Output = bool> + Send;
 
     /// Resolves when the topics are due for another look.
     fn poll_due(&self) -> impl Future<Output = ()> + Send;
@@ -186,14 +153,7 @@ pub(super) async fn follow<W: Watch>(
         changes.mark_seen();
         match watch.pass(retry).await {
             PassEnd::Watching => {}
-            PassEnd::TransactionFirst => {
-                if !watch.transaction_turn().await {
-                    return;
-                }
-                // The transaction may have changed what the pass read, so the topics are read
-                // again against what holds now.
-                continue;
-            }
+            PassEnd::Again => continue,
             PassEnd::Outdated => return,
         }
         nervix_primitives::select! {
@@ -212,7 +172,7 @@ pub(super) trait InputChanges {
     fn changed(&mut self) -> impl Future<Output = ()> + Send + '_;
 }
 
-impl<Cluster: PartialEq> PublicationRetry<Cluster> {
+impl<Cluster: DecidingInputs> PublicationRetry<Cluster> {
     /// A watcher that owes nothing.
     pub(super) const fn new() -> Self {
         Self { failed: None }
@@ -233,7 +193,7 @@ impl<Cluster: PartialEq> PublicationRetry<Cluster> {
         rehearse: impl FnOnce(Rehearsal) -> JoinHandle<()>,
     ) {
         let next = match (failure, made) {
-            (Failure::InputsChanged, _) => NextTry::OnceAnnounced,
+            (Failure::InputsChanged, _) => NextTry::AtNextPass(AllowedTry::First),
             (Failure::RefusedByInputs, _) => NextTry::Refused,
             (Failure::BehindGates(rehearsal), AllowedTry::First) => {
                 NextTry::OnceRehearsed(AbortOnDropHandle::new(rehearse(rehearsal)))
@@ -250,9 +210,8 @@ impl<Cluster: PartialEq> PublicationRetry<Cluster> {
             return "none";
         };
         match failed.next {
-            NextTry::OnceAnnounced => "the changed inputs",
+            NextTry::AtNextPass(_) => "the next look at the topics, or a changed input",
             NextTry::OnceRehearsed(_) => "a rehearsal that fits the deadline, or a changed input",
-            NextTry::Rehearsed => "the next look at the topics",
             NextTry::Refused => "a changed input",
         }
     }
@@ -267,7 +226,7 @@ impl<Cluster: PartialEq> PublicationRetry<Cluster> {
         let Some(failed) = &self.failed else {
             return Some(AllowedTry::First);
         };
-        let allowed = if failed.inputs.cluster != inputs.cluster {
+        let allowed = if !inputs.cluster.decide_as(&failed.inputs.cluster) {
             AllowedTry::First
         } else if failed.inputs.topology != inputs.topology {
             match observation {
@@ -277,8 +236,7 @@ impl<Cluster: PartialEq> PublicationRetry<Cluster> {
             }
         } else {
             match failed.next {
-                NextTry::OnceAnnounced => AllowedTry::First,
-                NextTry::Rehearsed => AllowedTry::Rehearsed,
+                NextTry::AtNextPass(allowed) => allowed,
                 NextTry::OnceRehearsed(_) | NextTry::Refused => return None,
             }
         };
@@ -288,11 +246,11 @@ impl<Cluster: PartialEq> PublicationRetry<Cluster> {
         Some(allowed)
     }
 
-    /// Resolves once a try may be allowed that was not allowed when `changes` were last marked
-    /// seen: the rehearsal ended, or an input beside the topics is another than the failed try
-    /// stood on. Never resolves while nothing is owed.
+    /// Resolves once a try need not wait for the next look at the topics: the rehearsal ended, or
+    /// the inputs beside the topics decide otherwise than those the failed try stood on. Never
+    /// resolves while nothing is owed.
     ///
-    /// A change that `read` does not find in the inputs, such as another domain's, ends no wait.
+    /// A change that decides nothing, such as one of another domain, ends no wait.
     async fn next_try_allowed<Reading>(
         &mut self,
         changes: &mut impl InputChanges,
@@ -310,14 +268,14 @@ impl<Cluster: PartialEq> PublicationRetry<Cluster> {
                 () = changes.changed() => false,
             };
             if rehearsed {
-                failed.next = NextTry::Rehearsed;
-                return;
-            }
-            if matches!(failed.next, NextTry::OnceAnnounced) {
+                failed.next = NextTry::AtNextPass(AllowedTry::Rehearsed);
                 return;
             }
             changes.mark_seen();
-            if read().await.as_ref() != Some(&failed.inputs.cluster) {
+            let Some(inputs) = read().await else {
+                return;
+            };
+            if !inputs.decide_as(&failed.inputs.cluster) {
                 return;
             }
         }
@@ -342,65 +300,7 @@ impl NextTry {
             Self::OnceRehearsed(rehearsal) => {
                 rehearsal.join_after_shutdown(REHEARSAL_TASK).await;
             }
-            Self::OnceAnnounced | Self::Rehearsed | Self::Refused => pending().await,
-        }
-    }
-}
-
-/// The announcements of every input in [`ClusterInputs`].
-pub(super) struct ClusterInputChanges<'a> {
-    cluster: &'a ClusterHandle,
-    committed: PassInputs,
-    leadership: RaftTopologyWatcher,
-    probes: watch::Receiver<RunProbes>,
-    advertised: LiveNodeWatcher,
-    /// When the standing of a run next changes by silence alone, as the changes were last marked
-    /// seen.
-    silence: Option<Instant>,
-}
-
-impl<'a> ClusterInputChanges<'a> {
-    pub(super) async fn subscribe(service: &'a SessionServiceImpl) -> Self {
-        let consensus = &service.inner.consensus;
-        let cluster = &*service.inner.cluster;
-        Self {
-            cluster,
-            committed: PassInputs::new(vec![
-                consensus.subscribe_schedule(),
-                consensus.subscribe_domains(),
-                consensus.subscribe_resources(),
-                consensus.subscribe_cluster_parameters(),
-                consensus.subscribe_membership_inputs(),
-                consensus.subscribe_placement_inputs(),
-            ]),
-            leadership: consensus.subscribe_topology(),
-            probes: cluster.subscribe_run_probes(),
-            advertised: cluster.watch_live_nodes().await,
-            silence: cluster.next_run_transition(),
-        }
-    }
-}
-
-impl InputChanges for ClusterInputChanges<'_> {
-    fn mark_seen(&mut self) {
-        self.committed.mark_seen();
-        self.leadership.mark_seen();
-        self.probes.mark_unchanged();
-        self.advertised.mark_seen();
-        self.silence = self.cluster.next_run_transition();
-    }
-
-    async fn changed(&mut self) {
-        let open = nervix_primitives::select! {
-            () = self.committed.changed() => true,
-            open = self.leadership.changed() => open,
-            probed = self.probes.changed() => probed.is_ok(),
-            open = self.advertised.changed() => open,
-            () = until_silence_transition(self.silence) => true,
-        };
-        if !open {
-            // The owner of this input stops with the node, which ends the watcher too.
-            pending::<()>().await;
+            Self::AtNextPass(_) | Self::Refused => pending().await,
         }
     }
 }

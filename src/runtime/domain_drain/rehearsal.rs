@@ -3,11 +3,10 @@
 //! Layer: data plane.
 //! - **Owns.** The wait for everything the named graph nodes hold on this node as it begins: the
 //!   records their ingestors read, the batches their relays took in, the rows their units buffer
-//!   and the messages their emitters failed to publish. Before it, the wait for the planned moves
-//!   that still hold a unit of them.
-//! - **Depends on.** The freeze a planned move keeps on a unit, the wait for an ingestor's older
-//!   acknowledgement roots, the force flush of single units, the relays' admitted and handed-on
-//!   totals, and the emitters' retries.
+//!   and the messages their emitters failed to publish.
+//! - **Depends on.** The wait for the planned moves that hold a unit here, the wait for an
+//!   ingestor's older acknowledgement roots, the force flush of single units, the relays' admitted
+//!   and handed-on totals, and the emitters' retries.
 //! - **Must not know.** Who asks, what the answer decides, or how long the wait may take.
 //!
 //! The drain behind a closed gate reads counts that fall to zero, because nothing new arrives. Here
@@ -34,10 +33,7 @@ use futures_util::stream::FuturesUnordered;
 use nervix_interconnect::RehearsedParkedRecords;
 
 use super::{
-    super::{
-        emitter_buffer::EmitterHeldMessages, entity_gate::OwnershipHandoffFreezeWatch,
-        task_status::TaskStatus, *,
-    },
+    super::{emitter_buffer::EmitterHeldMessages, task_status::TaskStatus, *},
     DomainDrainOwners, DrainReach,
 };
 use crate::runtime_ack::older_roots::{self, ParkedRoots};
@@ -124,35 +120,6 @@ impl Runtime {
             owners.hand_on_held_batches(),
             rows,
         );
-    }
-
-    /// Resolves once each unit of `graph_nodes` that a planned move held on this node as this wait
-    /// begins was let go.
-    ///
-    /// A node refuses to prepare a unit for one move while another holds it, and no committed input
-    /// tells when a hold ends: the move that keeps it can have committed long before.
-    async fn let_planned_moves_end(&self, domain: &DomainName, graph_nodes: &BTreeSet<NodeRef>) {
-        let mut held = Vec::new();
-        for freeze in self.inner.frozen_ownership_handoff_entities.iter() {
-            let entity = &freeze.key().entity;
-            if &entity.domain == domain
-                && graph_nodes.contains(&entity.node)
-                && freeze.value().is_frozen()
-            {
-                held.push(freeze.key().clone());
-            }
-        }
-        for unit in held {
-            let freeze = OwnershipHandoffFreezeWatch::for_unit(self, unit);
-            loop {
-                nervix_primitives::task::consume_budget().await;
-                let observed = freeze.observe();
-                if !observed.is_frozen() {
-                    break;
-                }
-                observed.changed().await;
-            }
-        }
     }
 
     /// Resolves once every record that the ingestors among `graph_nodes` had read on this node as

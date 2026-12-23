@@ -352,19 +352,22 @@ How a try failed decides what starts the next one:
 | What happened | What starts the next try |
 | --- | --- |
 | Something the publication depends on changed during the try or after it | The change, at once |
+| Another commit in the domain overtook the try and changed nothing the publication depends on, such as an edit of a label | The next look at the topics |
 | The new layout cannot be planned, or a node that hands units over or takes them over is unavailable. The leader finds this before it pauses a reader | A change |
 | The try paused the readers and then failed: the drain or the transfer ran out of time, another handoff still held the units, or the commit was refused | A rehearsal that fits the deadline, or a change |
 | The try after that rehearsal failed too | A change |
 
-A publication depends on the partitions of the topics, the domain's schedule and configuration, the
-cluster parameters, the nodes and their runs, and the leadership.
+A publication depends on the partitions of the topics, the domain's schedule and what its graph
+nodes execute, the cluster parameters, the nodes and their runs, and the leadership.
 
 A _rehearsal_ goes through what the failed try waited for while every reader keeps running:
 
 1. On each node, the graph nodes a try would pause finish the work they hold when they are asked. If
-   another handoff still holds one of their units, the node first waits until it lets the unit go.
-2. The nodes then read the saved state the transfer would copy, in the transfer's own order, and
-   write it once, as the nodes that take the units over would. That copy leaves nothing behind.
+   another handoff still holds one of them, or one the node is to take over, the node first waits
+   until that handoff lets it go.
+2. The nodes then do what the transfer would ask of their disks, in the transfer's own order. They
+   read the saved state of every unit, write it as often as the transfer would, and have each write
+   on stable storage before the next one. They keep none of these copies.
 
 The leader measures how long each of the two parts takes across all nodes. The rehearsal fits when
 each part ends within the entity gate deadline and the leader can commit. Otherwise it starts over.
@@ -376,18 +379,27 @@ paused. Once the disk is fast again, a rehearsal fits, and the next try publishe
 partitions.
 
 At most two tries therefore pause the readers for the same inputs, however long the failure lasts.
-A try ends with the leadership of the node that makes it, and the next leader starts with a first
-try of its own. Each failed try is reported once, as `partition topology could not be published for
-domain '…'` with its cause, and the leader's log names what the next try waits for. After the second
-one the new transport partitions stay unread until something the publication depends on changes. An
-operator who has repaired the cause can start the next try by setting another
-`ENTITY_GATE_DEADLINE`.
+Only another commit in the domain that overtakes a try can add one. A try ends with the leadership
+of the node that makes it, and the next leader starts with a first try of its own. Each failed try
+is reported once, as `partition topology could not be published for domain '…'` with its cause, and
+the leader's log names what the next try waits for. After the second one the new transport
+partitions stay unread until something the publication depends on changes. An operator who has
+repaired the cause can start the next try by setting another `ENTITY_GATE_DEADLINE`.
+
+A reader can feed several inherited parametrizers, and the leader watches its topics for each of
+them. When such a topic grows, each of these watchers has the same units to hand over, so they take
+turns. One of them publishes, and the others wait until it has ended and then find their topology
+published. If it fails, each of them makes tries of its own, up to two for each parametrizer.
 
 A rehearsal tests what can be tested without pausing a reader:
 
-- It does not measure the network between the nodes, the closing of the gates, or the disk of a node
-  that takes units over and owns none of them today. If one of these is the slow part, a rehearsal
+- It does not measure the network between the nodes, the closing of the gates, or how fast a node
+  takes in large state that another node owns today. If one of these is the slow part, a rehearsal
   can fit too early, and the leader stops after the second failed try.
+- The readers go on during a rehearsal, so a newer record can release an older one that a try would
+  wait for in vain: one a correlator keeps until its partner arrives, or one a WASM guest keeps back
+  when it is asked to flush. A rehearsal then fits although no try can succeed. For a correlator,
+  set `ENTITY_GATE_DEADLINE` above its `MAX TIME`, which also starts the next try.
 - It follows the records an ingestor read by their acknowledgements. Records read in `MODE NO ACK`
   have none, so it follows them through the relays, buffers and emitters that hold them, and it can
   miss a batch that a graph node has already taken from its relay.
@@ -597,8 +609,8 @@ gives the protocol and its bounds.
 - **Disagreeing sources.** Co-producing topics whose counts disagree suspend their readers, which
   keep their offsets and lifecycles until the counts agree.
 - **Failed publications.** A topology publication that fails leaves the readers running on the
-  previous layout. At most two tries pause them for the same inputs, however long the failure
-  lasts. See [A Publication That Fails](#a-publication-that-fails).
+  previous layout. For each parametrizer at most two tries pause them for the same inputs, however
+  long the failure lasts. See [A Publication That Fails](#a-publication-that-fails).
 - **Backup and restore.** A restore places each direct key in the partition its fingerprint selects
   under the restored count and begins the first partition epoch with no keys pending. An inherited
   parametrizer restores its captured topology and epochs, and each key's origin places its state.

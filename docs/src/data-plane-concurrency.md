@@ -1325,46 +1325,72 @@ topic's partitions, publishes a topology in one try. A try goes through these st
 
 1. It plans the new schedule. When the planner refuses it, or a cluster node that hands state over
    or takes it over is not available, the try fails here and no ingestor was paused.
-2. It closes the entity gates of every graph node the change replaces, on every available cluster
+2. It takes its turn. While the publication of another watcher hands over a graph node that this one
+   would hand over too, no try is made: the pass waits until the other one ended and plans again.
+3. It closes the entity gates of every graph node the change replaces, on every available cluster
    node, and waits until they drained. Closing and draining share one entity gate deadline.
-3. It hands over the units the new layout regroups: they drain, the nodes that own them capture
+4. It hands over the units the new layout regroups: they drain, the nodes that own them capture
    their state, and the nodes that take them over prepare it. The whole handoff has an entity gate
    deadline of its own.
-4. It commits the topology, provided that everything the plan read still holds.
-5. It applies the new schedule, activates the prepared units and releases the gates.
+5. It commits the topology, provided that everything the plan read still holds.
+6. It applies the new schedule, activates the prepared units and releases the gates.
 
-A try that fails in steps 2 to 4 aborts its handoff and releases its gates, and the ingestors go on
+A try that fails in steps 3 to 5 aborts its handoff and releases its gates, and the ingestors go on
 under the previous layout. Every step after the commit only applies what was committed.
+
+The turns matter to an ingestor that feeds several inherited parametrizers. Each of them has a
+watcher, and a grown topic gives all of these watchers the same units to hand over. A cluster node
+refuses to prepare a unit that another handoff holds, so two tries made at once could each win one
+unit and lose another, and both would fail on a healthy cluster. A turn ends with its try, however
+that ended. Publications that hand over no common graph node go on beside each other.
 
 One failed try leaves one of three things behind, and the watcher keeps it until a topology is
 published, until none is left to publish, or until a changed input starts afresh:
 
-- *An input changed under the try.* The next pass makes another first try, and an announced change
-  starts that pass at once.
+- *An input changed under the try.* The next pass makes another first try. A change that decides
+  starts that pass at once. A commit can also overtake a try and decide nothing, and then the next
+  poll of the topics starts the pass.
 - *The inputs refuse the try* (step 1). Only a changed input starts one.
 - *The try failed behind its gates.* A rehearsal task runs. When it ends, one more try follows. When
   that one fails behind its gates too, only a changed input starts another.
 
 The inputs are the observed topology, the leader's tenure, the committed records the plan reads and
 the member runs placement counts on. The watcher compares them by value, because an announcement can
-concern another domain. It marks every announcement seen before it reads the inputs, so a change
-that lands under a pass, or between a reading and the wait after it, ends that wait. The poll of the
+concern another domain. It compares only what can decide a try: what a graph node executes and not
+its labels, where a unit runs and not which generation of a WASM guest's state it holds, and no
+resource of the domain. An edit of the rest would otherwise start a try that fails like the one
+before it. The watcher marks every announcement seen before it reads the inputs, so a change that
+lands under a pass, or between a reading and the wait after it, ends that wait. The poll of the
 topics goes on beside all this. A pass it starts makes a try only if one of these events allowed it.
 
 The rehearsal runs in rounds. The leader waits until it can commit, asks every node to finish what
-the change's graph nodes hold there, and then has the saved state read and written in the order of
-the handoff: what follows one another there follows one another here. It measures the two parts
-against the deadline as it stands when the round begins, and the rehearsal ends with the first
+the change's graph nodes hold there, and then has the nodes do the disk work of the handoff in the
+order of the handoff: what follows one another there follows one another here. It measures the two
+parts against the deadline as it stands when the round begins, and the rehearsal ends with the first
 round whose parts both fitted while the leader could commit. No timer ends a round. A round that is
 too slow ends when the slow part does, and the next one begins at once. The rehearsal is a task the
-watcher owns: a first try on new inputs aborts it, and the watcher waits for its end before it ends
-itself.
+watcher owns. A first try on new inputs withdraws it and does not wait for its end, and a watcher
+that ends waits until its rehearsal ended.
+
+On a slow disk a handoff takes as long as the writes it waits for, whatever their size. Every unit of
+the new layout has a share of every old unit's checkpoints on stable storage, one checkpoint after
+another, and a node that takes a unit over then writes one record for it that no other write shares.
+A rehearsal therefore writes the same number of shares and records, those of empty state included. A
+round has to take at least as long as the handoff, because only one try follows the round that fits.
+
+What a rehearsal cannot show is work that ends only while records keep coming. A correlator's record
+leaves when its partner arrives or its `MAX TIME` is over, and a flush moves neither it nor what a
+WASM guest keeps back from one. Where the change keeps the partition count, its drain also waits for
+the rows that `REQUIRED WAIT` parked. Behind closed gates no newer record comes. When such work does
+not end within the deadline, both tries fail and the topology waits for a changed input.
 
 `shuttle_a_changed_input_allows_the_next_try_whenever_it_arrives` and
 `shuttle_a_fitting_rehearsal_allows_one_more_try_and_other_announcements_none` explore the
 production loop with a watcher whose poll never comes due, so an event the loop missed leaves it
-waiting and fails the check. The waits are asynchronous and stay outside tracked blocking-lock
-detection.
+waiting and fails the check.
+`shuttle_publications_of_a_common_graph_node_take_turns_and_each_gets_one` explores the turns of
+three publications, one of which ends beside the wait of the others. The waits are asynchronous and
+stay outside tracked blocking-lock detection.
 
 ### Domain drain questions
 
@@ -1431,8 +1457,11 @@ finished. The leader asks it when it [rehearses a topology
 publication](#topology-publication-and-its-retry). Nothing is closed for it, so the counts of a busy
 unit may never fall to zero, and each part tells what was there first in its own way:
 
-- *Planned moves.* The node first waits until every unit of those graph nodes that a planned move
-  holds there was let go. It observes the unit's freeze, registered before each look.
+- *Planned moves.* The node first waits until every planned move that holds one of those graph nodes
+  there let go of it. It takes the holds as they are registered when the question arrives, those that
+  still close or drain their gates included, and waits for the end of each. A cluster node of the
+  handoff is asked about every graph node handed over, also about one it runs no unit of yet, because
+  it takes no unit over while an earlier move holds the graph node there.
 - *Records the ingestors read.* It waits for the older roots of each ingestor unit
   ([Acknowledgement state](#acknowledgement-state)), which cover the records' rows on every node.
   Records read in `MODE NO ACK` begin no root. Only the parts below follow them, and those can miss a
@@ -4827,7 +4856,8 @@ A family of names means each member runs independently through the recipe.
 | Execution budgets and blocking jobs (`crates/execution/src/tests.rs` and `crates/execution/src/cpu_semaphore_checks.rs`) | `shuttle_saturated_class_keeps_live_reservations_within_each_class_capacity` keeps live reservations within each class capacity, including optional state-read retention while the live relay class is full; `shuttle_occupied_connector_leaves_ordinary_blocking_and_consensus_execution_untouched` keeps a held connector call from holding back an ordinary blocking call or the consensus lane; `shuttle_a_job_that_finds_every_permit_held_waits_until_one_frees` holds every job that finds its semaphore's permits held, however many already wait, until one frees; `shuttle_a_waiting_job_takes_the_freed_permit_ahead_of_a_later_job` grants the freed permit to the job that waited for it before a job that asks after it; `shuttle_a_withdrawn_waiting_job_gives_its_place_and_charge_to_the_job_after_it` returns a withdrawn waiter's charge, holding no permit, and hands its place to the job waiting after it; `shuttle_a_running_job_observes_cancellation_and_keeps_its_charge_and_permit_until_exit` balances a running job's charge and permit across cancellation; `shuttle_a_withdrawn_carrying_job_racing_its_permit_runs_or_hands_its_state_back` requires a carrying job whose caller withdraws it as a permit frees either to run, taking its state with it, or to hand its state back, never both and never neither; `shuttle_an_owner_sees_its_job_begin_and_end_waiting_for_a_permit` checks the owner's wait count; `shuttle_every_held_permit_of_one_semaphore_leaves_the_others_running` keeps each semaphore's permits independent; `shuttle_a_growing_job_that_ran_short_waits_for_its_charge_holding_nothing` grants a charge queued behind a growing job the room the job gave back before it waits for its larger charge; `shuttle_connector_admission_is_fifo_and_withdraws_a_cancelled_waiter` checks arrival order and withdrawal from the node-wide connector semaphore; `shuttle_consensus_storage_preserves_admission_order_and_returns_every_permit` checks ordered consensus admissions and permit return; `shuttle_submission_racing_worker_exit_never_strands_an_admitted_job` explores the consensus lane's submit/drain boundary. |
 | Force-flush obligations (`src/runtime/force_flush.rs`) | `shuttle_two_participant_generation_waits_for_every_obligation` prevents completion before all participants live at publication complete and redelivers a dropped, unhandled completion; `shuttle_stale_completions_never_clear_a_newer_generation` prevents an old completion from clearing new work; `shuttle_published_generation_wakes_a_waiting_participant` catches a lost publication wakeup; `shuttle_participant_lifecycle_balances_obligations_through_close` balances `pending()` across subscribe, request, participant drop, and close. |
 | What a running node held (`src/runtime/domain_drain/rehearsal.rs` and `src/runtime/domain_drain/rehearsal/shuttle_tests.rs`) | `shuttle_the_wait_ends_with_the_last_of_what_the_node_held_while_it_keeps_newer_work` releases a record, a relay's batch and an emitter's message around the wait's registrations and readings while a newer record and batch stay: the wait ends once all three left and never before. `shuttle_the_wait_outlasts_every_planned_move_and_what_it_paused` lets two planned moves go of their units at any moment, one of which had paused a record: the wait outlasts both and the record. `shuttle_a_failed_publish_holds_the_wait_up_from_the_flush_to_the_end_of_the_retry` has the flush the wait asks an emitter for find its destination down, and lets the destination come back at any moment after that: the wait ends once the retry is over and never before, and asks each unit for one flush. |
-| Topology publication retry (`src/application/partition_topology/retry.rs` and `src/application/partition_topology/retry/shuttle_tests.rs`) | Both checks run the watcher's production loop with a poll that never comes due, so a lost event leaves the loop waiting and fails the check. `shuttle_a_changed_input_allows_the_next_try_whenever_it_arrives` changes the inputs twice and lets a rehearsal fit, each at any moment: the loop reaches the inputs that can be published and tries the others at most twice each. `shuttle_a_fitting_rehearsal_allows_one_more_try_and_other_announcements_none` announces another domain's changes beside a rehearsal that fits: the rehearsal allows exactly one more try, and the announcements none. |
+| Topology publication retry (`src/application/partition_topology/retry.rs` and `src/application/partition_topology/retry/shuttle_tests.rs`) | Both checks run the watcher's production loop with a poll that never comes due, so a lost event leaves the loop waiting and fails the check. `shuttle_a_changed_input_allows_the_next_try_whenever_it_arrives` changes the inputs twice and lets a rehearsal fit, each at any moment: the loop reaches the inputs that can be published and tries the others at most twice each. `shuttle_a_fitting_rehearsal_allows_one_more_try_and_other_announcements_none` announces another domain's changes beside a rehearsal that fits, and once more right before the change that decides: the rehearsal allows exactly one more try, the announcements none, and the change is not missed behind them. |
+| Topology publication turns (`src/application/partition_topology/turns.rs` and `src/application/partition_topology/turns/shuttle_tests.rs`) | `shuttle_publications_of_a_common_graph_node_take_turns_and_each_gets_one` lets three watchers publish that share graph nodes in a chain: no two that share one publish at once, each one comes to its turn, and every turn ends. A turn whose end wakes nobody leaves a watcher waiting and fails the check. |
 | Ingestor intake (`src/runtime/ingestors/connector_shuttle_tests.rs`; `src/runtime/ingestor_quiesce.rs`) | `shuttle_broker_ingestor_observes_engagement_during_dispatch`, `shuttle_paced_ingestor_observes_engagement_during_dispatch`, and `shuttle_request_ingestor_observes_engagement_during_dispatch` exercise host-loop engagement for memory pressure, entity gate, handoff, and shutdown: after engagement returns, no further payload dispatches, and a change during dispatch is observed. `shuttle_an_open_control_answers_intake_without_waiting_on_retained_payloads` keeps the open decision independent of a retained-payload lock. `shuttle_a_new_quiesce_ends_a_delivery_waiting_for_a_data_path_permit` and `shuttle_a_shutdown_ends_a_delivery_waiting_for_a_data_path_permit` race the engagement or the stop against a retained payload's delivery waiting for a data-path permit that never frees: the waiter registers before it reads, so the delivery always ends, and its payload is back at the front of the buffer counted as it was. `shuttle_a_new_quiesce_decides_again_on_a_live_payload_waiting_for_a_data_path_permit` and `shuttle_a_stop_ends_a_live_payload_waiting_for_a_data_path_permit` race a `BUFFER` engagement or the stop against a live payload waiting for such a permit: the wait always ends, a new decision becomes the one the payload is decided under next and its buffer retains it, counted with its bytes, and a stop leaves nothing retained. `shuttle_a_payload_racing_the_stop_of_a_paused_buffering_ingestor_is_retained_for_the_cut_or_dispatched` races a domain stop's intake engagement against a payload a paused `BUFFER` ingestor receives: a payload decided under the pause is retained and stays counted for the stop's teardown to discard and report, one decided once the stop holds dispatches and is never retained, nothing retained replays while the stop holds, polling ends and endpoint admission refuses, and a stop called off replays everything the pause retained. |
 | Broker ingestor confirmation (`src/runtime/ingestors/connector_shuttle_tests.rs`; `src/runtime/ingestors/connector.rs`, `src/runtime/ingestors/connector_acknowledgement.rs`, `src/runtime_ack.rs`) | `shuttle_a_drain_waits_for_the_transport_to_confirm_a_resolved_batch` lets a drain read the domain's ownership-handoff count at any point while the graph resolves the two confirmed roots of one batch in either order and the ingestor's transport takes a round trip to confirm the batch. Whenever the drain reads no outstanding work, every batch whose roots resolved has been confirmed, and the count returns to zero once it is. The check fails under a batch acknowledgement that releases the last root before the loop drops it, and under a root released as it resolves. |
 | Refused payload confirmation (`src/runtime/ingestors/connector_shuttle_tests.rs`; `src/runtime/ingestors/connector.rs`, `src/runtime/ingestors/connector_acknowledgement.rs`, `src/runtime_ack.rs`) | `shuttle_a_drain_waits_for_the_transport_to_confirm_a_batch_with_a_refused_payload` hands the broker loop a batch of one payload its codec refused, and a batch whose refused payload a dispatched one follows. The host consumes the refused payload through the production `BatchRoots`, which resolves its confirmed root at once, while the graph resolves the dispatched root, the ingestor's transport takes a round trip to confirm the batch, and a drain reads the domain's ownership-handoff count at any point. Whenever the drain reads no outstanding work, every batch whose roots resolved has been confirmed; the batch is confirmed and never rejected, and the count returns to zero once it is. The check fails under a consumed root whose completion is released as it resolves. |

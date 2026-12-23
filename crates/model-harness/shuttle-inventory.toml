@@ -187,6 +187,7 @@ checks = [
   "application::partition_topology::shuttle_tests::shuttle_an_election_racing_the_supervisor_pass_ends_its_wait",
   "application::partition_topology::retry::shuttle_tests::shuttle_a_changed_input_allows_the_next_try_whenever_it_arrives",
   "application::partition_topology::retry::shuttle_tests::shuttle_a_fitting_rehearsal_allows_one_more_try_and_other_announcements_none",
+  "application::partition_topology::turns::shuttle_tests::shuttle_publications_of_a_common_graph_node_take_turns_and_each_gets_one",
   "application::partition_transition::retirement::shuttle_tests::shuttle_a_burst_of_commits_and_an_answer_costs_one_more_retirement_pass",
   "application::partition_transition::retirement::shuttle_tests::shuttle_a_commit_end_racing_a_retirement_that_waits_for_it_ends_its_wait",
   "application::partition_transition::retirement::shuttle_tests::shuttle_a_guard_release_racing_a_retirement_that_waits_for_it_ends_its_wait",

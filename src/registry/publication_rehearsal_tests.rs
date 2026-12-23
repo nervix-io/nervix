@@ -96,6 +96,17 @@ fn chain(steps: &[&[UnitCopy]]) -> CopyChain {
     }
 }
 
+/// The units each cluster node takes over, by cluster node.
+fn taken_over(
+    nodes: &[(&str, &[NodeUnitRef])],
+) -> BTreeMap<ClusterNodeName, BTreeSet<NodeUnitRef>> {
+    let mut taken_over = BTreeMap::new();
+    for (name, units) in nodes {
+        taken_over.insert(cluster_node(name), units.iter().cloned().collect());
+    }
+    taken_over
+}
+
 fn phase(chains: &[CopyChain]) -> CopyPhase {
     CopyPhase {
         chains: chains.to_vec(),
@@ -104,7 +115,7 @@ fn phase(chains: &[CopyChain]) -> CopyPhase {
 
 /// The handoff saves every running unit at once, has each next unit read them one after another, and
 /// then has the owner and the replicas of a next unit take its state over in turn. Three next units
-/// read each running one at the same time.
+/// read each running one at the same time. The owner and every replica record a unit they take over.
 #[test]
 fn a_regrouped_ingestor_is_saved_then_read_then_taken_over() {
     let running = domain(&[&["node-1", "node-4"], &["node-2"]], "node-1");
@@ -139,6 +150,16 @@ fn a_regrouped_ingestor_is_saved_then_read_then_taken_over() {
         rehearsal.handoff_nodes(),
         &cluster_nodes(&["node-1", "node-2", "node-3", "node-4"])
     );
+    let first_and_last = [reader_unit(0), reader_unit(2)];
+    assert_eq!(
+        rehearsal.taken_over(),
+        &taken_over(&[
+            ("node-1", &first_and_last),
+            ("node-2", &[reader_unit(1)]),
+            ("node-3", &[reader_unit(2)]),
+            ("node-4", &first_and_last),
+        ])
+    );
 }
 
 /// Only the units that get an owner take state over, so one the scheduler left unplaced reads
@@ -163,10 +184,14 @@ fn a_next_unit_without_an_owner_takes_nothing_over() {
         rehearsal.handoff_nodes(),
         &cluster_nodes(&["node-1", "node-2"])
     );
+    assert_eq!(
+        rehearsal.taken_over(),
+        &taken_over(&[("node-1", &[reader_unit(0)]), ("node-2", &[reader_unit(1)])])
+    );
 }
 
 /// Any other moved unit takes its own state elsewhere: its owner saves it, and the new owner copies
-/// it. The replicas of such a unit follow later and hold nothing up.
+/// and records it. The replicas of such a unit follow later and hold nothing up.
 #[test]
 fn a_unit_that_only_changes_its_owner_is_saved_and_copied_once() {
     let running = domain(&[&["node-1"], &["node-2"]], "node-1");
@@ -187,6 +212,10 @@ fn a_unit_that_only_changes_its_owner_is_saved_and_copied_once() {
     assert_eq!(
         rehearsal.handoff_nodes(),
         &cluster_nodes(&["node-1", "node-2", "node-3"])
+    );
+    assert_eq!(
+        rehearsal.taken_over(),
+        &taken_over(&[("node-2", &[route_unit()]), ("node-3", &[reader_unit(1)])])
     );
 }
 
@@ -219,6 +248,7 @@ fn a_graph_node_that_ends_hands_nothing_over() {
             .all(|phase| phase.chains.is_empty())
     );
     assert!(rehearsal.handoff_nodes().is_empty());
+    assert!(rehearsal.taken_over().is_empty());
 }
 
 /// An instance without an owner has nobody to hand its state over, so the handoff regroups nothing
@@ -244,6 +274,45 @@ fn an_ingestor_with_an_unowned_instance_is_not_regrouped() {
         rehearsal.handoff_nodes(),
         &cluster_nodes(&["node-1", "node-3"])
     );
+    assert_eq!(
+        rehearsal.taken_over(),
+        &taken_over(&[("node-3", &[reader_unit(0)])])
+    );
+}
+
+/// A cluster node that is to take a unit over refuses it while an earlier planned move still holds
+/// the graph node there, so it is asked before it runs any unit of it. The others are asked about
+/// the work the gates drain on them.
+#[test]
+fn a_cluster_node_is_asked_about_what_it_takes_over() {
+    let running = domain(&[&["node-1"], &["node-2"]], "node-4");
+    let next = domain(&[&["node-1"], &["node-2"], &["node-3"]], "node-4");
+    let reader = graph_node(ModelKind::Ingestor, "reader");
+
+    let rehearsal = PublicationRehearsal::of(&running, &next, None, [0, 1, 2].map(reader_unit));
+
+    assert_eq!(
+        rehearsal.drained_work().on(&cluster_node("node-3")),
+        None,
+        "nothing runs there yet"
+    );
+    assert_eq!(
+        rehearsal.asked_on(&cluster_node("node-3")),
+        BTreeSet::from([reader.clone()])
+    );
+    for name in ["node-1", "node-2", "node-4"] {
+        let drained = rehearsal
+            .drained_work()
+            .on(&cluster_node(name))
+            .verified("a unit of the ingestor, or what its records pass, runs there");
+        assert_eq!(&rehearsal.asked_on(&cluster_node(name)), drained, "{name}");
+    }
+    assert!(
+        !rehearsal
+            .asked_on(&cluster_node("node-4"))
+            .contains(&reader)
+    );
+    assert!(rehearsal.asked_on(&cluster_node("node-5")).is_empty());
 }
 
 /// A publication drains behind two gates: the one of its change and the one of its handoff. Without

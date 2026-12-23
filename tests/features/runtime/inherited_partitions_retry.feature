@@ -1,22 +1,23 @@
 @inherited_partitions
 Feature: Readers keep running while the cluster cannot publish their grown partitions
 
-  # Every scenario grows two topics that feed one inherited parametrizer from 12 to 16 partitions
-  # while something keeps the leader from publishing the grown layout. A try pauses every reader of
-  # both topics, so the leader may try again only when a try could end differently. It is held while
-  # both topics grow, because it stops the readers when it sees only one of them grown.
+  # Topics that feed an inherited parametrizer grow from 12 to 16 partitions while something keeps
+  # the leader from publishing the grown layout. A try pauses every reader of these topics, so the
+  # leader may try again only when a try could end differently. Where two topics feed one
+  # parametrizer, the leader is held while both grow, because it stops the readers when it sees only
+  # one of them grown.
   # Each step that waits for a failed try names the cause its scenario forces: the first publication
   # of a domain can also fail once, harmlessly, while the domain itself is still starting.
 
   # Every checkpoint read of a handoff takes 2 s, so regrouping the readers from 12 units into 16
-  # needs more than the 10 s entity gate deadline. The first try pauses the readers and fails. From
+  # needs more than the 20 s entity gate deadline. The first try pauses the readers and fails. From
   # then on the nodes read the same state while the readers run, and the leader tries again only
   # once those reads fit the deadline.
   Scenario Outline: Kafka readers keep delivering while their state is too slow to hand over
     Given Kafka is running
     And runtime replication is configured with replica count <replicas> and snapshot interval "100ms"
     And the production sticky scheduler is configured
-    And entity gate deadline is configured as "10s"
+    And entity gate deadline is configured as "20s"
     And a <cluster_size> node nervix cluster is started
     And Kafka topic "slow_first_{{test_id}}" exists with 12 partitions
     And Kafka topic "slow_second_{{test_id}}" exists with 12 partitions
@@ -306,13 +307,13 @@ Feature: Readers keep running while the cluster cannot publish their grown parti
     And the observed broker does not receive a payload within "500ms"
 
   # The destination takes nothing, so what the emitter holds never leaves it and no gate can drain
-  # within the 10 s entity gate deadline. The leader tries again once the destination has taken what
+  # within the 20 s entity gate deadline. The leader tries again once the destination has taken what
   # the emitter held.
   Scenario Outline: Kafka readers are not paused again while a failing destination holds up every drain
     Given Kafka is running
     And runtime replication is configured with replica count <replicas> and snapshot interval "100ms"
     And the production sticky scheduler is configured
-    And entity gate deadline is configured as "10s"
+    And entity gate deadline is configured as "20s"
     And a <cluster_size> node nervix cluster is started
     And Kafka topic "held_first_{{test_id}}" exists with 12 partitions
     And Kafka topic "held_second_{{test_id}}" exists with 12 partitions
@@ -643,3 +644,125 @@ Feature: Readers keep running while the cluster cannot publish their grown parti
       | {"tenant":"gamma","seq":1}   | none       | 2         |
       | {"tenant":"epsilon","seq":1} | none       | 14        |
     And the observed broker does not receive a payload within "500ms"
+
+  # One ingestor feeds two inherited parametrizers, and the leader watches its topic for each of
+  # them. Every checkpoint read of a handoff takes 500 ms, so the publication of the grown topic
+  # runs for several seconds, and the watcher of the other parametrizer finds the topic grown
+  # meanwhile. Its publication would hand over the same readers, so it waits until the running one
+  # ended and then finds nothing left to publish.
+  Scenario Outline: An ingestor that feeds two inherited parametrizers is paused once for its grown topic
+    Given Kafka is running
+    And runtime replication is configured with replica count <replicas> and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And entity gate deadline is configured as "30s"
+    And a <cluster_size> node nervix cluster is started
+    And Kafka topic "shared_input_{{test_id}}" exists with 12 partitions
+    And Kafka topic "shared_output_{{test_id}}" exists with 16 partitions
+    And Kafka topic "shared_output_{{test_id}}" is observed
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      BEGIN;
+      CREATE SCHEMA event ( tenant STRING, region STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, region string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA regional ( region STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA regional_wire MODE STRICT ( region string, seq integer );
+      CREATE WIRE JSON CODEC regional_codec FROM WIRE SCHEMA regional_wire TO SCHEMA regional;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE SCHEMA region_key ( region STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
+      CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY tenant_events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY region_events SCHEMA regional PARAMETRIZED BY by_region;
+      CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR shared_reader
+        FROM broker TOPIC 'shared_input_{{test_id}}'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO tenant_events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE
+        TO region_events SET region = input.region, seq = input.seq
+        PARAMETRIZED BY by_region SET region = message.region
+        FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC EMITTER tenant_writer FROM tenant_events INSTANCES PER PARTITION
+        TO broker TOPIC 'shared_output_{{test_id}}'
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ENCODE USING event_codec PARTITION FROM BRANCH INHERIT ALL
+        FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC EMITTER region_writer FROM region_events INSTANCES PER PARTITION
+        TO broker TOPIC 'shared_output_{{test_id}}'
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ENCODE USING regional_codec PARTITION FROM BRANCH INHERIT ALL
+        FLUSH IMMEDIATE;
+      COMMIT;
+      START;
+      """
+    Then within "60s" every instance of ingestor "shared_reader" reports running and ready on its scheduled owner
+    And within "60s" every instance of emitter "tenant_writer" reports running on its scheduled owner
+    And within "60s" every instance of emitter "region_writer" reports running on its scheduled owner
+    When Kafka message is published to topic "shared_input_{{test_id}}" partition 7
+      """
+      {"tenant":"alpha","region":"north","seq":1}
+      """
+    And Kafka message is published to topic "shared_input_{{test_id}}" partition 2
+      """
+      {"tenant":"beta","region":"south","seq":1}
+      """
+    Then within "30s" the observed broker receives exactly these partitioned messages
+      | payload                                     | key base64 | partition |
+      | {"tenant":"alpha","region":"north","seq":1} | none       | 7         |
+      | {"region":"north","seq":1}                  | none       | 7         |
+      | {"tenant":"beta","region":"south","seq":1}  | none       | 2         |
+      | {"region":"south","seq":1}                  | none       | 2         |
+    And each node's ingestor quiesce cycles in domain "{{domain}}" are saved as "before_growth"
+    Given every ownership handoff checkpoint read in domain "{{domain}}" takes "500ms"
+    # The statement runs in a session of its own, which holds no error from before the topic grew.
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CLUSTER STATUS;
+      """
+    And Kafka topic "shared_input_{{test_id}}" partition count is changed to 16
+    Then the current leader node is saved as placeholder "topology_reader"
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{topology_reader}}" contains
+      """
+      partitions: 16
+      external partitions: 16
+      partition epoch: 2
+      """
+    And within "60s" DESCRIBE PARAMETRIZER "by_region" on node "{{topology_reader}}" contains
+      """
+      partitions: 16
+      external partitions: 16
+      partition epoch: 2
+      """
+    And within "60s" every instance of ingestor "shared_reader" reports running and ready on its scheduled owner
+    And within "60s" every instance of emitter "tenant_writer" reports running on its scheduled owner
+    And within "60s" every instance of emitter "region_writer" reports running on its scheduled owner
+    And the active session observes no server error containing "partition topology could not be published" within "3s"
+    # Each of the 12 readers was paused once.
+    And the nodes added 12 ingestor quiesce cycles in domain "{{domain}}" to those saved as "before_growth"
+    When Kafka message is published to topic "shared_input_{{test_id}}" partition 7
+      """
+      {"tenant":"alpha","region":"north","seq":2}
+      """
+    And Kafka message is published to topic "shared_input_{{test_id}}" partition 14
+      """
+      {"tenant":"gamma","region":"west","seq":1}
+      """
+    Then within "30s" the observed broker receives exactly these partitioned messages
+      | payload                                     | key base64 | partition |
+      | {"tenant":"alpha","region":"north","seq":2} | none       | 7         |
+      | {"region":"north","seq":2}                  | none       | 7         |
+      | {"tenant":"gamma","region":"west","seq":1}  | none       | 14        |
+      | {"region":"west","seq":1}                   | none       | 14        |
+    And the observed broker does not receive a payload within "500ms"
+
+    Examples:
+      | cluster_size | replicas |
+      | 1            | 0        |
+      | 3            | 1        |

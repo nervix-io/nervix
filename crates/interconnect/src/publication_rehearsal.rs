@@ -6,8 +6,8 @@
 //!   publication waits for behind its closed gates.
 //! - **Depends on.** The vocabulary that names a domain's graph nodes and units, and the
 //!   coordination identity every drain question carries.
-//! - **Must not know.** How a node tells that its records are finished or reads its saved state, in
-//!   which order the leader asks the steps, or what it concludes from the time they took.
+//! - **Must not know.** How a node tells that its records are finished or copies its saved state,
+//!   in which order the leader asks the steps, or what it concludes from the time they took.
 //!
 //! A node carries a step out while everything on it keeps running: a rehearsal closes no gate and
 //! pauses no ingestor. The answer says only that the step is done. The leader measures how long the
@@ -50,12 +50,16 @@ pub enum PublicationRehearsalStep {
         graph_nodes: Vec<NodeRef>,
         parked: RehearsedParkedRecords,
     },
-    /// The node read the state it saved for `unit` `readers` times at the same time, and wrote it
-    /// to its store once.
+    /// `readers` units divided the state that the node saved for `unit` among them, all at the same
+    /// time. Each read one checkpoint after another and had its share of it on stable storage before
+    /// it read the next.
     CopyState {
         unit: NodeUnitRef,
         readers: NonZeroU32,
     },
+    /// The node wrote one record for each of `units`, the units it would take over, and each record
+    /// was on stable storage before the node wrote the next.
+    RecordUnits { units: Vec<NodeUnitRef> },
 }
 
 /// Asks a node to carry out one step of a rehearsal, once it runs the domain as `revision` or a

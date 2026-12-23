@@ -1939,15 +1939,19 @@ impl TransportError {
     }
 
     /// Whether this is a stream opening the peer refused in a way a later send of the same opening
-    /// may avoid: it has not registered the stream's handler yet, or its memory budget or execution
-    /// pool closed as it stops. Such a refusal, and only such a refusal, answers 503 Service
-    /// Unavailable, as [`RemoteRequestFailure`] declares.
+    /// may avoid: it has not registered the stream's handler yet, its memory budget or execution
+    /// pool closed as it stops, or its connection carries as many streams as it has places for. The
+    /// first two, and no other refusal it answers, answer 503 Service Unavailable, as
+    /// [`RemoteRequestFailure`] declares. A full connection resets the stream with `REFUSED_STREAM`
+    /// before it takes anything of the opening.
     pub fn refused_until_later(&self) -> bool {
-        matches!(
-            self,
-            Self::RemoteRejected { status, .. }
-                if *status == http::StatusCode::SERVICE_UNAVAILABLE.as_u16()
-        )
+        match self {
+            Self::RemoteRejected { status, .. } => {
+                *status == http::StatusCode::SERVICE_UNAVAILABLE.as_u16()
+            }
+            Self::Http2(error) => error.reason() == Some(h2::Reason::REFUSED_STREAM),
+            _ => false,
+        }
     }
 
     /// Preserve a typed cause while retaining the transport's existing failure wording.

@@ -16,7 +16,7 @@ use nervix_primitives::{
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
-        oneshot,
+        oneshot, watch,
     },
     task::{spawn, yield_now},
 };
@@ -97,10 +97,6 @@ impl Watch for ModeledWatch {
         PassEnd::Watching
     }
 
-    async fn transaction_turn(&self) -> bool {
-        true
-    }
-
     async fn poll_due(&self) {
         pending().await
     }
@@ -173,7 +169,8 @@ fn shuttle_a_changed_input_allows_the_next_try_whenever_it_arrives() {
 
 /// Two changes of another domain are announced and a rehearsal fits, each at any moment. The
 /// rehearsal allows one more try and the announcements none. Only once that try failed as well do
-/// the inputs change, which allows the one that publishes.
+/// the inputs change, right behind one more change of another domain, so the loop may still be
+/// reading the inputs for that one. This allows the try that publishes.
 #[test]
 fn shuttle_a_fitting_rehearsal_allows_one_more_try_and_other_announcements_none() {
     explore(|| {
@@ -194,6 +191,7 @@ fn shuttle_a_fitting_rehearsal_allows_one_more_try_and_other_announcements_none(
                     announce.send_replace(());
                 }
                 second_failure.await.expect(JOINED);
+                announce.send_replace(());
                 cluster.store(PUBLISHABLE, Ordering::SeqCst);
                 announce.send_replace(());
                 announce

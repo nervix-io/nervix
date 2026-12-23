@@ -106,6 +106,41 @@ async fn save_quiesce_cycles(world: &mut ScenarioWorld, domain: String, name: St
     }
 }
 
+/// The cycles every running node saved as `name`.
+fn saved_quiesce_cycles(world: &ScenarioWorld, name: &str) -> BTreeMap<String, f64> {
+    let mut saved = BTreeMap::new();
+    for node in world.cluster().node_ids() {
+        let cycles: f64 = world.placeholders[&format!("{name}.{node}")]
+            .parse()
+            .assured("the step that saved the cycles wrote a number");
+        saved.insert(node, cycles);
+    }
+    saved
+}
+
+/// A publication pauses every instance it replaces once, wherever the instance runs, so the nodes
+/// are counted together.
+#[then(
+    expr = "the nodes added {int} ingestor quiesce cycles in domain {string} to those saved as \
+            {string}"
+)]
+async fn quiesce_cycles_grew_by(
+    world: &mut ScenarioWorld,
+    added: u32,
+    domain: String,
+    name: String,
+) {
+    let domain = scenario_domain(world, &domain);
+    let saved = saved_quiesce_cycles(world, &name);
+    let current = quiesce_cycles(world, &domain).await;
+    let expected = saved.values().sum::<f64>() + f64::from(added);
+    assert_eq!(
+        current.values().sum::<f64>(),
+        expected,
+        "the nodes add {added} cycles together; by node before: {saved:?}, now: {current:?}"
+    );
+}
+
 /// Reads every node's quiesce cycles throughout `duration`, from now, and requires that no node
 /// adds one to those it saved as `name`. A cycle that appears is still read to the window's end, so
 /// the failure states how far the count went.
@@ -121,14 +156,7 @@ async fn quiesce_cycles_stay(
 ) {
     let window = parse_duration_text(&duration).expect("step duration must be a valid duration");
     let domain = scenario_domain(world, &domain);
-    let mut saved = BTreeMap::new();
-    for node in world.cluster().node_ids() {
-        nervix_primitives::task::consume_budget().await;
-        let cycles: f64 = world.placeholders[&format!("{name}.{node}")]
-            .parse()
-            .assured("the step that saved the cycles wrote a number");
-        saved.insert(node, cycles);
-    }
+    let saved = saved_quiesce_cycles(world, &name);
     let started = Instant::now();
     let mut first_added = None;
     loop {

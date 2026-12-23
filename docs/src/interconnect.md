@@ -1252,17 +1252,19 @@ withdraws it:
   ingestor's own node, as [Planned Ownership Handoffs And
   Failover](./control-plane.md#planned-ownership-handoffs-and-failover) describes.
 - **Publication rehearsal.** One step of going through a partition topology publication that failed,
-  while every ingestor keeps running. Both steps settle, and the node carries neither out before it
-  applied the runtime revision the question names. The records step settles once no planned move
-  that held a unit of the graph nodes it names still holds it, every record their ingestors on the
-  node had read is finished wherever its rows went, and the batches, the buffered rows and the
+  while every ingestor keeps running. Every step settles, and the node carries none out before it
+  applied the runtime revision the question names. The records step settles once every planned move
+  that held one of the graph nodes it names on the node let go of it, every record their ingestors on
+  the node had read is finished wherever its rows went, and the batches, the buffered rows and the
   failed publishes those graph nodes held on the node have left. What reaches them later holds it
-  up nowhere. The copy step settles once the node read the state it saved for one unit, as often as
-  the publication's handoff would read it, and wrote it to its store once. The answer carries no
-  reading: the leader measures how long the steps took, because no node can tell from its own part
-  whether all of them fit one deadline. A rehearsal has no operation ceiling. The leader withdraws
-  its questions once an input of the publication changed or its leadership ended. [A Publication
-  That Fails](./partitioned-branches.md#a-publication-that-fails) describes when it rehearses.
+  up nowhere. The copy step settles once as many units as the publication's handoff divides one
+  unit's state among each read what the node saved of it and had a share of every checkpoint on
+  stable storage. The recording step settles once the node wrote one record for each unit it would
+  take over, each on stable storage before the next. The answer carries no reading: the leader
+  measures how long the steps took, because no node can tell from its own part whether all of them
+  fit one deadline. A rehearsal has no operation ceiling. The leader withdraws its questions once an
+  input of the publication changed or its leadership ended. [A Publication That
+  Fails](./partitioned-branches.md#a-publication-that-fails) describes when it rehearses.
 
 The node holds each question registered with the owners of what it reads before it reads them, so
 the state changing between its read and its wait still wakes it, and it streams each new reading as
@@ -1389,7 +1391,10 @@ says which. A joining node's clock probe, a subscription's interest check and a 
 progress delivery are sent again this way, and `Transport::retry_duplex` opens a duplex stream again
 the same way, as the [drain exchange](#drain-exchange) does. A stream opening carries no typed
 failure, so a peer answers exactly the refusals a later send may avoid with 503 Service Unavailable,
-and its opener reads that status, never the refusal's text.
+and its opener reads that status, never the refusal's text. A connection whose stream places are all
+taken resets the opening with `REFUSED_STREAM` before it reads any of it, so that opening goes again
+as well. When a stream ends while its opener or a sender of frames still writes, the failure names
+what ended it, the peer's answer, its reset or the lost connection, because that decides what follows.
 
 An envelope another node needs and that has no answer, a record acknowledgement, a progress report,
 a relay admission outcome or a replica's acknowledgement of a checkpoint, is sent again the same way
@@ -1406,6 +1411,7 @@ peer will take it.
 | The connection under the request failed, closed or was reset (`RequestError::Transport` over a transient transport error) | Yes | A connection to the member that can carry the request, which the link announces; while the connection that failed stays, the retry back-off |
 | The peer sent a GOAWAY, so its connection refuses new requests until it closes | Yes | That connection closing and a new one, which the link announces; until it closes, the retry back-off |
 | A full pool on this node (`ConnectionCapacityExhausted`) or a full queue the peer reports | Yes | Room in the pool or the queue, which nothing announces to the sender: the retry back-off |
+| A stream opening that a connection without a free stream place refused (`REFUSED_STREAM`) | Yes | A free place on the connection, which nothing announces to the sender: the retry back-off |
 | A peer that has not registered the request's handler yet, or that is stopping (`HandlerNotRegistered`, `MemoryBudgetClosed`, `ExecutionPoolClosed`, or a stream opening it refused with 503) | Yes | The handler's registration, which nothing announces: the retry back-off; a stopping peer's connection then closes, which the link announces |
 | No connection to the member | Not a failure | The request waits for a stream inside the transport until a connection exists |
 | The member left (`TargetLeft`) | No | Membership ends the retries of a request that requires a live target |

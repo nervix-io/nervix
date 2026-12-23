@@ -13,16 +13,23 @@ use nervix_models::IngestorName;
 use nervix_primitives::{
     sync::{
         Arc, Notify,
-        atomic::{AtomicBool, AtomicU32, Ordering},
-        oneshot,
+        atomic::{AtomicU32, Ordering},
+        oneshot, watch,
     },
     task::{spawn, yield_now},
-    time::sleep,
+    time::{Instant, sleep},
 };
 
 use super::*;
 
 type Retry = PublicationRetry<u32>;
+
+/// The cluster's inputs as a number, all of which decides.
+impl DecidingInputs for u32 {
+    fn decide_as(&self, other: &Self) -> bool {
+        self == other
+    }
+}
 
 /// The inputs of a try: the cluster's, as a number, and one of two topologies.
 fn inputs(cluster: u32, topology: PartitionTopology) -> TryInputs<u32> {
@@ -186,36 +193,25 @@ async fn a_try_refused_by_its_inputs_is_not_repeated_for_them() {
     assert_eq!(retry.allow_try(&refused, Observation::Complete), None);
 }
 
-/// The inputs may read again as the failed try read them, such as a run that missed one probe. The
-/// change under that try still means it says nothing about them.
+/// The change was announced while the try ran, so the wait after it ends at once.
 #[nervix_primitives::test]
-async fn a_try_whose_inputs_changed_under_it_is_repeated_at_the_announcement() {
+async fn inputs_that_changed_under_a_try_allow_the_next_one_at_once() {
     let mut retry = Retry::new();
-    let same = inputs(1, grown());
+    let (sender, mut changes) = announcements();
+    sender.send_replace(());
     retry.record_failure(
         AllowedTry::First,
-        same.clone(),
+        inputs(1, grown()),
         Failure::InputsChanged,
         no_rehearsal,
     );
-    let (sender, mut changes) = announcements();
-    sender.send_replace(());
 
-    let inputs_were_read = AtomicBool::new(false);
     retry
-        .next_try_allowed(&mut changes, || async {
-            inputs_were_read.store(true, Ordering::SeqCst);
-            Some(1)
-        })
+        .next_try_allowed(&mut changes, || async { Some(2) })
         .await;
 
-    assert!(
-        !inputs_were_read.load(Ordering::SeqCst),
-        "the announcement alone allows the try"
-    );
-
     assert_eq!(
-        retry.allow_try(&same, Observation::Complete),
+        retry.allow_try(&inputs(2, grown()), Observation::Complete),
         Some(AllowedTry::First)
     );
 }
@@ -247,10 +243,10 @@ async fn an_unobserved_topic_does_not_pass_for_a_changed_topology() {
     );
 }
 
-/// Another domain's schedule is announced by the same watch. It is read, found the same, and
-/// waited past.
+/// Another domain's schedule is announced by the same watch. It is read, found to decide the same,
+/// and waited past.
 #[nervix_primitives::test]
-async fn an_announcement_that_changes_no_input_ends_no_wait() {
+async fn an_announcement_that_changes_no_decision_ends_no_wait() {
     let mut retry = Retry::new();
     retry.record_failure(
         AllowedTry::First,
@@ -335,12 +331,40 @@ const PUBLISHABLE: u32 = 2;
 /// A watcher that looks at its topics every second and always finds the same grown one.
 struct SteadyWatch {
     cluster: Arc<AtomicU32>,
+    announce: watch::Sender<()>,
+    /// How many of its tries a commit overtakes that decides nothing. Those behind them fail behind
+    /// their gates.
+    overtaken: usize,
     /// How long a rehearsal takes until it fits.
     rehearsal: Duration,
     start: Instant,
     looks: usize,
     /// Each try, with the tenth of a second it was made in.
     tries: Vec<(AllowedTry, u128)>,
+}
+
+impl SteadyWatch {
+    fn new(announce: watch::Sender<()>, overtaken: usize) -> Self {
+        Self {
+            cluster: Arc::new(AtomicU32::new(FAILING)),
+            announce,
+            overtaken,
+            rehearsal: Duration::from_millis(600_400),
+            start: Instant::now(),
+            looks: 0,
+            tries: Vec::new(),
+        }
+    }
+
+    /// Makes the topology publishable after `failing`, and says so.
+    fn recover_after(&self, failing: Duration) -> JoinHandle<()> {
+        let (cluster, announce) = (self.cluster.clone(), self.announce.clone());
+        spawn(async move {
+            sleep(failing).await;
+            cluster.store(PUBLISHABLE, Ordering::SeqCst);
+            announce.send_replace(());
+        })
+    }
 }
 
 impl Watch for SteadyWatch {
@@ -358,13 +382,15 @@ impl Watch for SteadyWatch {
             retry.settle();
             return PassEnd::Outdated;
         }
-        let rehearsal = Failure::BehindGates(self.rehearsal);
-        retry.record_failure(allowed, read, rehearsal, |takes| spawn(sleep(takes)));
+        let failure = if self.overtaken > 0 {
+            self.overtaken -= 1;
+            self.announce.send_replace(());
+            Failure::InputsChanged
+        } else {
+            Failure::BehindGates(self.rehearsal)
+        };
+        retry.record_failure(allowed, read, failure, |takes| spawn(sleep(takes)));
         PassEnd::Watching
-    }
-
-    async fn transaction_turn(&self) -> bool {
-        true
     }
 
     async fn poll_due(&self) {
@@ -381,19 +407,8 @@ impl Watch for SteadyWatch {
 #[nervix_primitives::test(start_paused = true)]
 async fn an_hour_of_looks_at_the_topics_adds_no_try() {
     let (sender, mut changes) = announcements();
-    let cluster = Arc::new(AtomicU32::new(FAILING));
-    let mut watch = SteadyWatch {
-        cluster: cluster.clone(),
-        rehearsal: Duration::from_millis(600_400),
-        start: Instant::now(),
-        looks: 0,
-        tries: Vec::new(),
-    };
-    let recovering = spawn(async move {
-        sleep(Duration::from_millis(3_600_900)).await;
-        cluster.store(PUBLISHABLE, Ordering::SeqCst);
-        sender.send_replace(());
-    });
+    let mut watch = SteadyWatch::new(sender, 0);
+    let recovering = watch.recover_after(Duration::from_millis(3_600_900));
 
     follow(&mut watch, &mut Retry::new(), &mut changes).await;
 
@@ -411,4 +426,77 @@ async fn an_hour_of_looks_at_the_topics_adds_no_try() {
         "the watcher looked at its topics every second, {} times",
         watch.looks
     );
+}
+
+/// A label edited under a try gets its commit refused, and is over by then. It says nothing about
+/// what the try waited for, so nothing is rehearsed. The edit was announced, yet the next try waits
+/// for the next look at the topics: were the announcement enough, a guest whose state a try's own
+/// flush resets would get one try after another without a pause.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_try_that_a_commit_got_ahead_of_is_made_again_at_the_next_look() {
+    let (sender, mut changes) = announcements();
+    let mut watch = SteadyWatch::new(sender, 2);
+    let recovering = watch.recover_after(Duration::from_millis(5_500));
+
+    follow(&mut watch, &mut Retry::new(), &mut changes).await;
+
+    recovering.await.expect("the input changes once");
+    assert_eq!(
+        watch.tries,
+        [
+            (AllowedTry::First, 0),
+            (AllowedTry::First, 10),
+            (AllowedTry::First, 20),
+            (AllowedTry::First, 55),
+        ],
+        "the third try failed behind its gates, so the looks after it add none"
+    );
+}
+
+/// A watcher whose passes end as they are told.
+struct ScriptedWatch {
+    ends: std::vec::IntoIter<PassEnd>,
+    start: Instant,
+    /// The tenth of a second each pass was made in.
+    passes: Vec<u128>,
+}
+
+impl Watch for ScriptedWatch {
+    type Cluster = u32;
+
+    async fn pass(&mut self, _retry: &mut Retry) -> PassEnd {
+        self.passes.push(self.start.elapsed().as_millis() / 100);
+        self.ends
+            .next()
+            .expect("the last pass finds the watcher outdated")
+    }
+
+    async fn poll_due(&self) {
+        sleep(Duration::from_secs(1)).await;
+    }
+
+    async fn cluster_inputs(&self) -> Option<u32> {
+        Some(FAILING)
+    }
+}
+
+/// What the publication let go first may have changed the topology it is made from.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_publication_that_let_another_go_first_is_planned_again_at_once() {
+    let (_sender, mut changes) = announcements();
+    let ends = vec![
+        PassEnd::Again,
+        PassEnd::Again,
+        PassEnd::Watching,
+        PassEnd::Outdated,
+    ];
+    let mut watch = ScriptedWatch {
+        ends: ends.into_iter(),
+        start: Instant::now(),
+        passes: Vec::new(),
+    };
+
+    follow(&mut watch, &mut Retry::new(), &mut changes).await;
+
+    assert_eq!(watch.passes, [0, 0, 0, 10]);
 }

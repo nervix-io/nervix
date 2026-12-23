@@ -400,7 +400,7 @@ impl RuntimeStateStore {
             pending: Vec::new(),
             written: 0,
             hasher: Box::new(blake3::Hasher::new()),
-            _charge: charge,
+            charge,
         })
     }
 
@@ -558,6 +558,36 @@ impl RuntimeStateStore {
         }
         Ok(selected)
     }
+
+    /// Store `snapshot`, a received copy of `placement` that fits one chunk, whole as the
+    /// placement's checkpoint as `when` says, and return once that is on stable storage. `charge`
+    /// covers the copy until it is written. Returns whether it was stored.
+    async fn store_whole_copy(
+        &self,
+        placement: &RuntimeStatePlacement,
+        snapshot: PersistedRuntimeStateEntry,
+        charge: Reservation,
+        when: CopySelection,
+    ) -> error_stack::Result<bool, RuntimePersistenceError> {
+        let writer = self.latest_snapshot_writer();
+        let placement = placement.clone();
+        let stored = self
+            .executor
+            .run_blocking(charge, move |_charge, _cancellation| match when {
+                CopySelection::Newer => writer
+                    .install_replica_if_newer(&placement, snapshot)
+                    .map(|installed| installed.is_some()),
+                CopySelection::Replace => writer
+                    .replace_latest_snapshot(&placement, &snapshot)
+                    .map(|()| true),
+            })
+            .await
+            .change_context(RuntimePersistenceError::StorageExecution)??;
+        if stored {
+            self.synchronize().await?;
+        }
+        Ok(stored)
+    }
 }
 
 /// A copy being received, at most one chunk of which is in memory at a time.
@@ -572,7 +602,7 @@ pub(in crate::runtime) struct CopyReceiver {
     /// Non-security BLAKE3: checks the received bytes against the copy's description.
     hasher: Box<blake3::Hasher>,
     /// Covers `pending`.
-    _charge: Reservation,
+    charge: Reservation,
 }
 
 impl CopyReceiver {
@@ -683,7 +713,7 @@ impl CopyReceiver {
             held: self.held,
             prefix: self.prefix,
             whole,
-            _charge: self._charge,
+            charge: self.charge,
         })
     }
 }
@@ -700,6 +730,10 @@ pub(in crate::runtime) enum CopyReceiveError {
 }
 
 /// A received copy whose length and digest match its description, still held.
+///
+/// It keeps the charge of its receive until its last bytes are written. Whatever it becomes waits
+/// for memory of the same class to synchronize the store, and a copy that waited while it still held
+/// some could stand in line behind a request that waits for exactly that.
 pub(in crate::runtime) struct ReceivedCopy {
     store: Arc<RuntimeStateStore>,
     placement: RuntimeStatePlacement,
@@ -707,7 +741,8 @@ pub(in crate::runtime) struct ReceivedCopy {
     prefix: Vec<u8>,
     /// The whole copy, when it fits one chunk and was never written.
     whole: Option<Vec<u8>>,
-    _charge: Reservation,
+    /// Covers `whole`.
+    charge: Reservation,
 }
 
 impl std::fmt::Debug for ReceivedCopy {
@@ -734,25 +769,7 @@ impl ReceivedCopy {
     ) -> error_stack::Result<Option<nervix_models::CheckpointRevision>, RuntimePersistenceError>
     {
         let revision = self.held.metadata.revision();
-        let installed = match self.whole {
-            Some(payload) => self
-                .store
-                .persist_replica_snapshot_if_newer(
-                    &self.placement,
-                    PersistedRuntimeStateEntry {
-                        lineage: revision.lineage,
-                        lsm: revision.lsm,
-                        payload,
-                    },
-                )
-                .await?
-                .is_some(),
-            None => {
-                self.store
-                    .select_held_copy(&self.placement, &self.held, CopySelection::Newer)
-                    .await?
-            }
-        };
+        let installed = self.install(CopySelection::Newer).await?;
         Ok(installed.then_some(revision))
     }
 
@@ -762,25 +779,40 @@ impl ReceivedCopy {
     pub(in crate::runtime) async fn install_replacing(
         self,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
-        let revision = self.held.metadata.revision();
-        match self.whole {
+        self.install(CopySelection::Replace).await.map(|_| ())
+    }
+
+    /// Select the copy as its placement's checkpoint as `when` says, and return once that is on
+    /// stable storage. Returns whether it was selected.
+    async fn install(
+        self,
+        when: CopySelection,
+    ) -> error_stack::Result<bool, RuntimePersistenceError> {
+        let Self {
+            store,
+            placement,
+            held,
+            prefix: _,
+            whole,
+            charge,
+        } = self;
+        match whole {
             Some(payload) => {
-                self.store
-                    .install_moved_snapshot(
-                        &self.placement,
-                        PersistedRuntimeStateEntry {
-                            lineage: revision.lineage,
-                            lsm: revision.lsm,
-                            payload,
-                        },
-                    )
+                let revision = held.metadata.revision();
+                let snapshot = PersistedRuntimeStateEntry {
+                    lineage: revision.lineage,
+                    lsm: revision.lsm,
+                    payload,
+                };
+                store
+                    .store_whole_copy(&placement, snapshot, charge, when)
                     .await
             }
-            None => self
-                .store
-                .select_held_copy(&self.placement, &self.held, CopySelection::Replace)
-                .await
-                .map(|_| ()),
+            None => {
+                // Every byte of the copy is written.
+                drop(charge);
+                store.select_held_copy(&placement, &held, when).await
+            }
         }
     }
 
@@ -789,24 +821,32 @@ impl ReceivedCopy {
     pub(in crate::runtime) async fn into_held(
         self,
     ) -> error_stack::Result<HeldCopy, RuntimePersistenceError> {
-        if let Some(payload) = self.whole {
-            let chunks = self.store.checkpoint_chunks.clone();
-            let held = self.held.clone();
-            let prefix = self.prefix.clone();
-            self.store
-                .executor
-                .run_blocking(
-                    self.store.executor.charge_nothing(MemoryClass::Bulk),
-                    move |_charge, _cancellation| {
-                        let _held = held;
+        let Self {
+            store,
+            placement: _,
+            held,
+            prefix,
+            whole,
+            charge,
+        } = self;
+        match whole {
+            Some(payload) => {
+                let chunks = store.checkpoint_chunks.clone();
+                let written = held.clone();
+                store
+                    .executor
+                    .run_blocking(charge, move |_charge, _cancellation| {
+                        let _written = written;
                         write_chunks(&chunks, &prefix, &payload)
-                    },
-                )
-                .await
-                .change_context(RuntimePersistenceError::StorageExecution)??;
+                    })
+                    .await
+                    .change_context(RuntimePersistenceError::StorageExecution)??;
+            }
+            // Every byte of the copy is written.
+            None => drop(charge),
         }
-        self.store.synchronize().await?;
-        Ok(self.held)
+        store.synchronize().await?;
+        Ok(held)
     }
 }
 
@@ -1080,6 +1120,88 @@ mod tests {
                 );
             }
         });
+    }
+
+    /// What becomes of a received copy.
+    #[derive(Debug, Clone, Copy)]
+    enum CopyEnd {
+        Held,
+        InstalledIfNewer,
+        InstalledReplacing,
+    }
+
+    impl CopyEnd {
+        async fn of(self, received: ReceivedCopy) {
+            match self {
+                Self::Held => {
+                    let held = received.into_held().await.assured("the copy is held");
+                    drop(held);
+                }
+                Self::InstalledIfNewer => {
+                    let installed = received
+                        .install_if_newer()
+                        .await
+                        .assured("the copy installs");
+                    assert!(installed.is_some(), "the placement held no checkpoint");
+                }
+                Self::InstalledReplacing => received
+                    .install_replacing()
+                    .await
+                    .assured("the copy installs"),
+            }
+        }
+    }
+
+    /// A copy synchronizes the store as it ends, which takes memory of the class its receive was
+    /// charged to, behind every request that already waits for the class. One for the whole class
+    /// is served only once the copy gave its own charge back, so a copy that kept it would wait for
+    /// ever. The paused clock reaches the limit as soon as nothing can go on.
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_received_copy_ends_behind_a_request_for_all_the_memory_it_holds_some_of() {
+        for end in [
+            CopyEnd::Held,
+            CopyEnd::InstalledIfNewer,
+            CopyEnd::InstalledReplacing,
+        ] {
+            for (stored, bytes) in [("whole", payload(0, 513)), ("in pieces", payload(2, 513))] {
+                let directory = tempfile::tempdir().assured("the test directory opens");
+                let store = store(directory.path());
+                let placement = placement();
+                let mut receiver =
+                    RuntimeStateStore::receive_copy(&store, &placement, metadata(4, &bytes))
+                        .await
+                        .assured("the receive begins");
+                receiver.write(&bytes).await.assured("every byte arrives");
+                let received = receiver
+                    .finish()
+                    .await
+                    .assured("the complete copy verifies");
+                let executor = store.executor.clone();
+                let request = nervix_primitives::task::spawn(async move {
+                    let all = executor.snapshot().bulk_memory.capacity_bytes;
+                    drop(
+                        executor
+                            .reserve(MemoryClass::Bulk, all)
+                            .await
+                            .assured("the class can hold all of itself"),
+                    );
+                });
+                nervix_primitives::task::yield_now().await;
+                assert!(!request.is_finished(), "the copy holds some of the class");
+
+                let ended = nervix_primitives::time::timeout(
+                    std::time::Duration::from_secs(60),
+                    end.of(received),
+                )
+                .await;
+
+                assert!(
+                    ended.is_ok(),
+                    "a copy stored {stored} waits for ever before it is {end:?}"
+                );
+                request.await.assured("the request is served");
+            }
+        }
     }
 
     /// Selecting a newer checkpoint in pieces removes the chunks of the one it replaces, unless a
