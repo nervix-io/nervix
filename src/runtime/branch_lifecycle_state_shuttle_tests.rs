@@ -15,7 +15,7 @@
 use meticulous::ResultExt as _;
 use nervix_interconnect::RuntimeState;
 use nervix_model_harness::shuttle::check_interleavings;
-use nervix_models::SchemaFingerprint;
+use nervix_models::{CheckpointLineage, CheckpointRevision, SchemaFingerprint};
 use nervix_primitives::sync::StdArc;
 
 use super::{AnnouncedCheckpoint, ReplicatedBranchLifecycle};
@@ -29,7 +29,7 @@ fn announced(lsm: u64) -> AnnouncedCheckpoint {
         state: RuntimeState::Deduplicator {
             schema: SchemaFingerprint::from_digest([7; 32]),
         },
-        lsm,
+        revision: CheckpointRevision::new(CheckpointLineage::new(0), lsm),
     }
 }
 
@@ -48,7 +48,7 @@ fn an_announced_branch_racing_the_replica_round() {
                 loop {
                     let taken = lifecycle.take_announcements();
                     if let Some(checkpoint) = taken.branches.get(&branch) {
-                        return checkpoint.lsm;
+                        return checkpoint.revision.lsm;
                     }
                     lifecycle.replication().next_announcement().await;
                 }
@@ -91,9 +91,9 @@ fn announcements_of_one_branch_in_either_order() {
             let taken = lifecycle.take_announcements();
             if let Some(checkpoint) = taken.branches.get(&branch) {
                 if newest_taken == 2 {
-                    taken_after_newest.push(checkpoint.lsm);
+                    taken_after_newest.push(checkpoint.revision.lsm);
                 }
-                newest_taken = newest_taken.max(checkpoint.lsm);
+                newest_taken = newest_taken.max(checkpoint.revision.lsm);
             }
             nervix_primitives::task::yield_now().await;
         }
@@ -101,7 +101,7 @@ fn announcements_of_one_branch_in_either_order() {
         newer.await.assured(MODEL_TASK_JOINS);
         let taken = lifecycle.take_announcements();
         if let Some(checkpoint) = taken.branches.get(&branch) {
-            newest_taken = newest_taken.max(checkpoint.lsm);
+            newest_taken = newest_taken.max(checkpoint.revision.lsm);
         }
         assert_eq!(newest_taken, 2, "the newest announcement was lost");
         for lsm in taken_after_newest {

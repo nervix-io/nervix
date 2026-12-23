@@ -136,6 +136,12 @@ reads as a 64-bit integer. Text views, the CLI and the web console write it in i
 such as `"1h 30m"`. A subscription binds a `DURATION` branch key field with a duration literal
 written as in an expression, `WHERE (window = 5m)`; a quoted string or a number does not bind one.
 
+A `DECIMAL` field travels in a `DecimalCell` as its unscaled integer, 16 bytes up to 38 digits and 32
+above, and its field's type names the precision and scale it is read under. Text views, the CLI and
+the web console write it in its canonical form, every digit of its scale, such as `"19.90"`. No
+literal writes a decimal, so a subscription's `WHERE` compares a decimal field only with another
+decimal; `DESCRIBE RELAY … WHERE (price = '19.9')` names one branch of a decimal key from its text.
+
 Persistent administrative commands carry a stable execution reference. The cluster binds that
 reference to the authenticated owner, selected domain, and semantic command, continues admitted
 work after the session disconnects, and retains one terminal result for the command retry

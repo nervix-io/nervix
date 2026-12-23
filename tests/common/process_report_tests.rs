@@ -46,7 +46,7 @@ fn a_report_names_its_outermost_context_without_its_emphasis() {
 fn the_last_report_a_launch_wrote_is_the_one_read() {
     let log = format!(
         "{}{TRACING_LINE}\n{}",
-        written_report(&Report::new(AppError::OpenRegistry)),
+        written_report(&Report::new(AppError::OpenNodeDatabase)),
         written_report(&lost_bind_report(AppError::BindGrpcListenAddress))
     );
 
@@ -69,7 +69,7 @@ fn a_log_without_a_report_names_no_context() {
 fn control_sequences_are_removed_and_the_text_between_them_is_kept() {
     let emphasised = "Error: \u{1b}[1mfailed to bind\u{1b}[22m the \u{1b}[3;1maddress\u{1b}[0m\n";
     let lone_escape = "Error: lone \u{1b}escape\n";
-    let plain = "Error: failed to open registry\n";
+    let plain = "Error: failed to open the node database\n";
 
     assert_eq!(
         reported_context(emphasised),
@@ -81,7 +81,7 @@ fn control_sequences_are_removed_and_the_text_between_them_is_kept() {
     );
     assert_eq!(
         reported_context(plain),
-        Some("failed to open registry".to_string())
+        Some("failed to open the node database".to_string())
     );
 }
 
@@ -120,7 +120,7 @@ fn a_report_of_a_lost_bind_names_the_listener_the_next_launch_moves() {
 #[test]
 fn a_report_of_any_other_failure_names_no_listener() {
     for error in [
-        AppError::OpenRegistry,
+        AppError::OpenNodeDatabase,
         AppError::LoadInterconnectTls,
         AppError::ParseWebConsoleListenAddress,
     ] {

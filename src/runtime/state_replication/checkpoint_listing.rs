@@ -78,6 +78,7 @@ impl CheckpointPage {
         let mut revised = Vec::with_capacity(self.revised.len());
         for checkpoint in &self.revised {
             revised.push(BranchCheckpointRevision {
+                lineage: checkpoint.lineage,
                 branch_key: BranchKey::to_remote_key(&checkpoint.branch),
                 state: checkpoint.state,
                 lsm: checkpoint.lsm,
@@ -107,6 +108,7 @@ impl CheckpointPage {
             revised.push(CatalogedCheckpoint {
                 branch,
                 state: checkpoint.state,
+                lineage: checkpoint.lineage,
                 lsm: checkpoint.lsm,
             });
         }

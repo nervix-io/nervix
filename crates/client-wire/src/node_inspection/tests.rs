@@ -22,6 +22,10 @@ use crate::{
     },
 };
 
+/// What the first row holds, one figure for each kind of holder in the report's order. The length is
+/// the number of kinds, so a new kind does not compile until the sample gives it a figure.
+const HELD_BYTES: [u64; HeldMemoryHolder::ALL.len()] = [0, 1, u64::MAX, 3, 4, 5, 6, 7, 8, 9, 10];
+
 pub(crate) fn example() -> NodeInspection {
     let text =
         |value: &str| PropertyText::new(value).assured("the fixture holds valid property text");
@@ -68,7 +72,7 @@ pub(crate) fn example() -> NodeInspection {
                     total_bytes: u64::MAX,
                     lines: HeldMemoryHolder::ALL
                         .into_iter()
-                        .zip([0, 1, u64::MAX, 3, 4, 5, 6])
+                        .zip(HELD_BYTES)
                         .map(|(holder, bytes)| HeldMemoryLine { holder, bytes })
                         .collect(),
                 })),
@@ -114,6 +118,26 @@ fn round_trip(inspection: NodeInspection, message: String) {
         body: ReplyBody::Command(Box::new(outcome)),
     };
     assert_eq!(round_trip_reply(&reply), reply);
+}
+
+#[test]
+fn the_projection_names_every_holder_of_held_memory_with_its_bytes() {
+    let projection = node_inspection_json(&example());
+    let expected = concat!(
+        r#""held_memory":{"Reported":{"total_bytes":18446744073709551615,"lines":["#,
+        r#"{"holder":"Ingest","bytes":0},"#,
+        r#"{"holder":"Buffers","bytes":1},"#,
+        r#"{"holder":"Relays","bytes":18446744073709551615},"#,
+        r#"{"holder":"WaitingForRoom","bytes":3},"#,
+        r#"{"holder":"Deliveries","bytes":4},"#,
+        r#"{"holder":"Emitters","bytes":5},"#,
+        r#"{"holder":"Generators","bytes":6},"#,
+        r#"{"holder":"State","bytes":7},"#,
+        r#"{"holder":"Sessions","bytes":8},"#,
+        r#"{"holder":"Runs","bytes":9},"#,
+        r#"{"holder":"Guests","bytes":10}]}}"#,
+    );
+    assert!(projection.contains(expected), "{projection}");
 }
 
 #[test]

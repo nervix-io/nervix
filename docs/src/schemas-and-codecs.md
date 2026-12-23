@@ -36,6 +36,7 @@ subscription matching and processor logic:
 | `BYTES` | Arbitrary octets |
 | `DATETIME` | A UTC instant with nanosecond precision |
 | `DURATION` | A signed length of time with nanosecond precision, described under [Durations](#durations) |
+| `DECIMAL<p, s>` | An exact decimal number of `p` digits, `s` of them after the point, described under [Decimals](#decimals) |
 | `ARRAY<T, D1, ..., Dn>` | A fixed rectangular array |
 | `VEC<T>` | A variable-length sequence |
 
@@ -143,6 +144,75 @@ A length of time that is a fixed part of a clause, such as `FLUSH EACH 100ms`, `
 `DELAY 5s`, is not a `DURATION` value: no expression computes it, and it is never negative. It is
 written in the wider [clause form](domains-and-time.md#duration-literals), which also reads
 spellings such as `5min`.
+
+### Decimals
+
+A `DECIMAL<p, s>` holds a number exactly: `p` digits in all, from 1 to 76, and `s` of them after
+the point, from 0 to `p`. Both are written. A price of up to eight digits before the point and two
+after it is a `DECIMAL<10, 2>`; `19.99` stays `19.99` through every relay, key, state and client,
+where an `F64` would hold only the nearest binary fraction. A decimal has no NaN and no infinity.
+A decimal of up to 38 digits is carried in an Arrow `Decimal128` column and one of more in a
+`Decimal256` column; Arrow's narrower decimals are not used.
+
+```plexus
+CREATE SCHEMA quote (
+  id STRING,
+  price DECIMAL<10, 2>,
+  notional DECIMAL<40, 4>,
+  fees VEC<DECIMAL<10, 2>> OPTIONAL
+);
+```
+
+Each pair of digits is a type of its own: `DECIMAL<10, 2>` and `DECIMAL<12, 2>` are different
+types, so a field, a list element and the result of `CASE` hold one exact decimal type. A pair
+outside the bounds is refused where it is written, naming the bound: `invalid DECIMAL precision
+'77': precision 77 is outside 1 to 76, the digits a decimal holds`, or `invalid DECIMAL scale
+'11': scale 11 is above precision 10: no more digits come after the point than the decimal holds
+in total`.
+
+- **Writing one.** A decimal enters a graph from a [client ingestor](ingestors.md#client-ingestors)
+  as an Arrow decimal column of its field's digits. A value whose unscaled integer holds more
+  digits than the precision is refused with the batch, before any row of it is read, wherever such
+  a column enters a node: a client's batch, a peer's stream, a stored checkpoint or a restored
+  archive. A route copies, compares and selects decimals; no expression writes a decimal literal,
+  so a subscription's `WHERE` predicate compares a decimal only with another decimal.
+  [`DESCRIBE RELAY`](sessions.md) names the branch of a decimal key field with its text, read
+  exactly as the field's digits hold it, `WHERE (price = '19.9')`, which names the same branch as
+  `'19.90'`; text with more digits than the field holds is refused rather than rounded. A state
+  read's branch selection takes no decimal key field yet, as it takes no `DATETIME`.
+- **Reading one.** Text, the CLI, the web console, `SHOW … STATE` and the JSON text of a row show
+  a decimal in its canonical form: every digit of its scale written, no exponent, a leading `-`
+  below zero and no negative zero, so `DECIMAL<10, 2>` values read `19.90`, `-0.05` and `0.00`.
+- **Comparing.** `=`, `!=`, `<`, `<=`, `>`, `>=`, `IS [NOT] DISTINCT FROM`, `BETWEEN` and `IN`
+  compare decimals of any digits by their numbers, so `19.9` of a `DECIMAL<10, 1>` equals `19.90`
+  of a `DECIMAL<40, 4>`, across both storage widths. `CASE`, `IF`, `coalesce`, `nullif`,
+  `greatest`, `least` and `clamp` take one exact decimal type. A decimal and a number of another
+  kind are refused: `input.price > input.amount` with an `F64` `amount` does not compile.
+- **Lists.** An `ARRAY` or `VEC` of decimals takes the list functions that take any element type,
+  `contains`, `min`, `max`, `first`, `last` and `count` among them.
+- **Not yet.** A decimal takes no arithmetic operator or numeric function, no conversion to or from
+  another type or other digits, no aggregate and no list arithmetic: each is refused when its
+  statement is created, naming the decimal.
+- **Keys and state.** A decimal may be a branch key field, a deduplication or reordering key, a
+  value a correlator's condition compares, and an element of an `ARRAY` or `VEC`. One number of one
+  decimal type has one stored form, so equal decimals are equal keys, and decimal keys of one type
+  order as their numbers do. A hash map takes none yet, since its resource is read through a codec. A decimal keeps its exact value through relays and between nodes, in processor and
+  materialized state, and through backup and restore.
+
+A `DECIMAL` crosses each edge of Nervix in one declared form, or is refused when the statement is
+created, with the field named:
+
+| Edge | A `DECIMAL` there |
+| --- | --- |
+| Client sessions: subscription rows, state reads and branch keys | Its unscaled integer, 16 bytes up to 38 digits and 32 above, in its own cell, the field's type naming its digits ([Client Session Protocol](client-session-protocol.md)); every [client library](client-libraries.md) reads its host's exact decimal |
+| Client ingestors and client emitters | An Arrow `Decimal128` or `Decimal256` column of the field's digits |
+| `WIRE JSON`, `WIRE CBOR`, `WIRE AVRO`, `JAQ` and `PROTOBUF` codecs | Refused: `codec '…' cannot carry DECIMAL field 'price': no codec reads or writes a DECIMAL` |
+| WASM processors | Refused, in an input or output schema: `cannot pass DECIMAL field 'price' to its guest` |
+| Roto UDFs | Refused, as an argument or a result, alone and as a list element |
+| `VALUES` of database and Iceberg emitters | Refused, alone and as a list element: each store declares it rejected ([Emitters](emitters.md#direct-emitter-values)) |
+| OTEL fields and attributes, header writes, and the envelope expressions and properties of an emitter | Refused: each takes its own exact type, and none takes a `DECIMAL` |
+| Inferencer tensors | Refused: a tensor takes `F32` values |
+| A state read's branch selection, `FOR BRANCH KEY { … }` | Refused, as a `DATETIME` key field is |
 
 ## Wire Schemas
 

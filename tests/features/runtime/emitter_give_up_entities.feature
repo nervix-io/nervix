@@ -41,6 +41,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
         'addr' = 'mqtt://127.0.0.1:1', 'client_id' = 'give-up-{{test_id}}'
       };
       CREATE NATS CLIENT nats_down CONFIG { 'addr' = 'nats://127.0.0.1:1', 'max_message_size' = 1048576, 'timeout_ms' = '1000' };
+      CREATE NATS CLIENT nats_stream_down CONFIG { 'addr' = 'nats://127.0.0.1:1', 'max_message_size' = 1048576 };
       CREATE REDIS CLIENT redis_down POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = 'redis://127.0.0.1:1', 'connect_timeout_ms' = '1000'
       };
@@ -126,7 +127,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
         ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation;
       CREATE NATS STREAM EMITTER nats_stream_stranded FROM events
-        TO nats_down STREAM 'stranded_{{test_id}}' SUBJECT 'stranded_stream_{{test_id}}'
+        TO nats_stream_down STREAM 'stranded_{{test_id}}' SUBJECT 'stranded_stream_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 1s RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s
           ENCODE USING event_codec
         INHERIT ALL FLUSH IMMEDIATE

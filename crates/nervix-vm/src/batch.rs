@@ -1,14 +1,15 @@
 use arch_into::ArchInto as _;
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, DurationNanosecondArray, Float32Array,
-    Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, RecordBatch, RecordBatchOptions,
-    StringArray, TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
-    new_null_array,
+    Array, ArrayRef, BinaryArray, BooleanArray, Decimal128Array, Decimal256Array,
+    DurationNanosecondArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
+    Int64Array, RecordBatch, RecordBatchOptions, StringArray, TimestampNanosecondArray, UInt8Array,
+    UInt16Array, UInt32Array, UInt64Array, new_null_array,
 };
 use arrow_buffer::BooleanBuffer;
 use arrow_schema::{DataType, Schema, TimeUnit};
 use error_stack::Report;
 use meticulous::OptionExt as _;
+use nervix_models::DecimalType;
 use nervix_primitives::sync::StdArc;
 
 use crate::{RowErrors, RuntimeError};
@@ -19,6 +20,10 @@ macro_rules! declare_typed_arrays {
         pub enum TypedArray {
             $($Variant($Array),)+
             Datetime(TimestampNanosecondArray),
+            /// A `DECIMAL` of up to 38 digits, which carries its precision and scale.
+            Decimal128(Decimal128Array),
+            /// A `DECIMAL` of 39 to 76 digits, which carries its precision and scale.
+            Decimal256(Decimal256Array),
             Generic(ArrayRef),
             Uninitialized { data_type: DataType, len: usize },
         }
@@ -28,6 +33,8 @@ macro_rules! declare_typed_arrays {
                 match self {
                     $(Self::$Variant(array) => array.len(),)+
                     Self::Datetime(array) => array.len(),
+                    Self::Decimal128(array) => array.len(),
+                    Self::Decimal256(array) => array.len(),
                     Self::Generic(array) => array.len(),
                     Self::Uninitialized { len, .. } => *len,
                 }
@@ -43,6 +50,8 @@ macro_rules! declare_typed_arrays {
                     Self::Datetime(_) => {
                         DataType::Timestamp(TimeUnit::Nanosecond, Some("+00:00".into()))
                     }
+                    Self::Decimal128(array) => array.data_type().clone(),
+                    Self::Decimal256(array) => array.data_type().clone(),
                     Self::Generic(array) => array.data_type().clone(),
                     Self::Uninitialized { data_type, .. } => data_type.clone(),
                 }
@@ -62,10 +71,26 @@ macro_rules! declare_typed_arrays {
                 }
             }
 
+            pub fn as_decimal128(&self) -> Option<&Decimal128Array> {
+                match self {
+                    Self::Decimal128(array) => Some(array),
+                    _ => None,
+                }
+            }
+
+            pub fn as_decimal256(&self) -> Option<&Decimal256Array> {
+                match self {
+                    Self::Decimal256(array) => Some(array),
+                    _ => None,
+                }
+            }
+
             pub fn to_array_ref(&self) -> ArrayRef {
                 match self {
                     $(Self::$Variant(array) => StdArc::new(array.clone()),)+
                     Self::Datetime(array) => StdArc::new(array.clone()),
+                    Self::Decimal128(array) => StdArc::new(array.clone()),
+                    Self::Decimal256(array) => StdArc::new(array.clone()),
                     Self::Generic(array) => array.clone(),
                     Self::Uninitialized { data_type, len } => new_null_array(data_type, *len),
                 }
@@ -85,6 +110,8 @@ macro_rules! declare_typed_arrays {
                 match self {
                     $(Self::$Variant(array) => array,)+
                     Self::Datetime(array) => array,
+                    Self::Decimal128(array) => array,
+                    Self::Decimal256(array) => array,
                     Self::Generic(array) => array.as_ref(),
                     Self::Uninitialized { .. } => {
                         unreachable!(
@@ -98,6 +125,8 @@ macro_rules! declare_typed_arrays {
                 match self {
                     $(Self::$Variant(array) => StdArc::new(array),)+
                     Self::Datetime(array) => StdArc::new(array),
+                    Self::Decimal128(array) => StdArc::new(array),
+                    Self::Decimal256(array) => StdArc::new(array),
                     Self::Generic(array) => array,
                     Self::Uninitialized { data_type, len } => new_null_array(&data_type, len),
                 }
@@ -113,6 +142,17 @@ macro_rules! declare_typed_arrays {
                         .as_any()
                         .downcast_ref::<TimestampNanosecondArray>()
                         .map(|array| Self::Datetime(array.clone())),
+                    // Only the decimal types a Nervix type takes: Arrow's 128-bit decimal of up to
+                    // 38 digits and its 256-bit decimal of 39 to 76, with a scale from 0 to the
+                    // precision.
+                    DataType::Decimal128(_, _) if DecimalType::of_arrow(array.data_type()).is_some() => array
+                        .as_any()
+                        .downcast_ref::<Decimal128Array>()
+                        .map(|array| Self::Decimal128(array.clone())),
+                    DataType::Decimal256(_, _) if DecimalType::of_arrow(array.data_type()).is_some() => array
+                        .as_any()
+                        .downcast_ref::<Decimal256Array>()
+                        .map(|array| Self::Decimal256(array.clone())),
                     DataType::List(_) | DataType::FixedSizeList(_, _) => {
                         Some(Self::Generic(array.clone()))
                     }
@@ -135,6 +175,8 @@ macro_rules! declare_typed_arrays {
                 match self {
                     $(Self::$Variant(array) => array.null_count(),)+
                     Self::Datetime(array) => array.null_count(),
+                    Self::Decimal128(array) => array.null_count(),
+                    Self::Decimal256(array) => array.null_count(),
                     Self::Generic(array) => array.null_count(),
                     Self::Uninitialized { len, .. } => *len,
                 }
@@ -158,6 +200,18 @@ macro_rules! declare_typed_array_conversions {
 }
 
 with_typed_registers!(declare_typed_array_conversions);
+
+impl From<Decimal128Array> for TypedArray {
+    fn from(array: Decimal128Array) -> Self {
+        Self::Decimal128(array)
+    }
+}
+
+impl From<Decimal256Array> for TypedArray {
+    fn from(array: Decimal256Array) -> Self {
+        Self::Decimal256(array)
+    }
+}
 
 /// One columnar batch a program runs over: the schema of its fields and one array per field.
 ///

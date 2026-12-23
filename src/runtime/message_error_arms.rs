@@ -516,6 +516,7 @@ impl Runtime {
         let delivery = MessageErrorDelivery {
             batch,
             source_acks: vec![share],
+            work: None,
         };
         match &route.delivery {
             Some(worker) => {

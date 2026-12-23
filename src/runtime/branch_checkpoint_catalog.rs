@@ -112,6 +112,7 @@ pub(super) struct CatalogedCheckpoint {
     /// The state the checkpoint belongs to, which names the lifetime of guest state for a WASM
     /// processor branch.
     pub(super) state: RuntimeState,
+    pub(super) lineage: nervix_models::CheckpointLineage,
     pub(super) lsm: u64,
 }
 
@@ -161,6 +162,7 @@ struct CatalogState {
 struct CatalogEntry {
     registration: NonZeroU64,
     state: RuntimeState,
+    lineage: nervix_models::CheckpointLineage,
     lsm: u64,
     changed_at: u64,
 }
@@ -204,10 +206,21 @@ impl BranchCheckpointCatalog {
     /// publishes and removes the entry when it is dropped. A state registered earlier for the same
     /// branch no longer changes the entry.
     #[must_use = "dropping the registration removes the branch state from the catalog"]
+    #[cfg(test)]
     pub(super) fn register(
         &self,
         branch: Option<BranchKey>,
         state: RuntimeState,
+        lsm: u64,
+    ) -> CatalogRegistration {
+        self.register_in_line(branch, state, nervix_models::CheckpointLineage::new(0), lsm)
+    }
+
+    pub(super) fn register_in_line(
+        &self,
+        branch: Option<BranchKey>,
+        state: RuntimeState,
+        lineage: nervix_models::CheckpointLineage,
         lsm: u64,
     ) -> CatalogRegistration {
         let previous = self.shared.published.rcu(|current| {
@@ -217,6 +230,7 @@ impl BranchCheckpointCatalog {
             let entry = CatalogEntry {
                 registration,
                 state,
+                lineage,
                 lsm,
                 changed_at,
             };
@@ -237,6 +251,36 @@ impl BranchCheckpointCatalog {
             catalog: self.clone(),
             branch,
             registration,
+        }
+    }
+
+    /// Reannounce every retained branch under a newly committed owner history. Even an idle
+    /// branch must be visible to a replica whose old copy has a greater local number.
+    pub(super) fn advance_lineage(&self, lineage: nervix_models::CheckpointLineage) {
+        let mut changed = false;
+        self.shared.published.rcu(|current| {
+            changed = false;
+            let mut next = CatalogState::clone(current);
+            for (branch, previous) in &current.entries {
+                if previous.lineage == lineage {
+                    continue;
+                }
+                let mut entry = previous.clone();
+                next.revisions.remove(&entry.changed_at);
+                entry.lineage = lineage;
+                entry.changed_at = next.next_sequence();
+                next.revisions.insert(entry.changed_at, branch.clone());
+                next.entries.insert(branch.clone(), entry);
+                changed = true;
+            }
+            if changed {
+                StdArc::new(next)
+            } else {
+                StdArc::clone(current)
+            }
+        });
+        if changed {
+            self.shared.changed.notify_one();
         }
     }
 
@@ -345,19 +389,27 @@ impl CatalogRegistration {
 
     /// Record that the branch state published revision `lsm` for its replicas. A revision that is
     /// not newer than the one recorded last changes nothing.
-    pub(super) fn record(&self, lsm: u64) {
+    pub(super) fn record_in_line(&self, lineage: nervix_models::CheckpointLineage, lsm: u64) {
         self.catalog.update_entry(self, |next, mut entry| {
-            if entry.lsm >= lsm {
+            if nervix_models::CheckpointRevision::new(entry.lineage, entry.lsm)
+                >= nervix_models::CheckpointRevision::new(lineage, lsm)
+            {
                 return false;
             }
             next.revisions.remove(&entry.changed_at);
             let changed_at = next.next_sequence();
             entry.lsm = lsm;
+            entry.lineage = lineage;
             entry.changed_at = changed_at;
             next.entries.insert(self.branch.clone(), entry);
             next.revisions.insert(changed_at, self.branch.clone());
             true
         });
+    }
+
+    #[cfg(test)]
+    pub(super) fn record(&self, lsm: u64) {
+        self.record_in_line(nervix_models::CheckpointLineage::new(0), lsm);
     }
 }
 
@@ -525,6 +577,7 @@ impl CatalogState {
         CatalogedCheckpoint {
             branch: branch.clone(),
             state: entry.state,
+            lineage: entry.lineage,
             lsm: entry.lsm,
         }
     }

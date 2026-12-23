@@ -4823,7 +4823,7 @@ mod tests {
             },
             LaunchBehavior::ApplicationError(AppError::BindHttpListenAddress),
             LaunchBehavior::ListenError {
-                application: AppError::OpenRegistry,
+                application: AppError::OpenNodeDatabase,
                 kind: io::ErrorKind::AddrInUse,
             },
             LaunchBehavior::ListenError {
@@ -5015,7 +5015,7 @@ mod tests {
     async fn an_application_error_ends_the_startup_without_another_launch() {
         let mut node = StandInStartupNode::new(
             "node-registry",
-            [LaunchBehavior::ApplicationError(AppError::OpenRegistry)],
+            [LaunchBehavior::ApplicationError(AppError::OpenNodeDatabase)],
         );
 
         let error = node
@@ -5028,7 +5028,11 @@ mod tests {
         assert_eq!(attempt_retries(exhausted), vec![StartupRetry::Terminal]);
         assert_eq!(node.launches, 1);
         assert_eq!(node.ports_moved, 0);
-        assert!(error.to_string().contains("failed to open registry"));
+        assert!(
+            error
+                .to_string()
+                .contains("failed to open the node database")
+        );
     }
 
     #[nervix_primitives::test(start_paused = true)]
@@ -5103,7 +5107,7 @@ mod tests {
             "node-initialization-failure",
             [
                 LaunchBehavior::NeverReadyThenFails {
-                    error: AppError::OpenRegistry,
+                    error: AppError::OpenNodeDatabase,
                 },
                 LaunchBehavior::Ready,
             ],
@@ -5129,7 +5133,10 @@ mod tests {
         let NodeTaskTerminalOutcome::ApplicationError(cause) = outcome.as_ref() else {
             panic!("the joined task retains its application error");
         };
-        assert!(matches!(cause.current_context(), AppError::OpenRegistry));
+        assert!(matches!(
+            cause.current_context(),
+            AppError::OpenNodeDatabase
+        ));
     }
 
     #[nervix_primitives::test(start_paused = true)]

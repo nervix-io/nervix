@@ -169,7 +169,7 @@ fn lifecycle_values(
 }
 
 fn scalar(arbitrary: &mut Arbitrary<'_>) -> StateValue {
-    match arbitrary.entropy().byte() % 14 {
+    match arbitrary.entropy().byte() % 15 {
         0 => StateValue::U8(arbitrary.entropy().byte()),
         1 => StateValue::I8(i8::from_le_bytes([arbitrary.entropy().byte()])),
         2 => StateValue::U16(
@@ -216,7 +216,12 @@ fn scalar(arbitrary: &mut Arbitrary<'_>) -> StateValue {
                 bits & 0xffef_ffff_ffff_ffff
             })
         }
-        _ => StateValue::Duration(arbitrary.entropy().any_i64()),
+        13 => StateValue::Duration(arbitrary.entropy().any_i64()),
+        _ => {
+            let decimal = arbitrary.decimal_type();
+            let value = arbitrary.decimal_value(decimal);
+            StateValue::Decimal(Box::new(nervix_models::RemoteDecimal::of(value)))
+        }
     }
 }
 

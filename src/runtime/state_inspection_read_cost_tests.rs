@@ -67,6 +67,7 @@ async fn measure() {
     publish_state_identity(&runtime, &domain, ModelKind::Relay, relay.clone());
     let schema = test_schema(&[("payload", nervix_models::ParseAsType::String)]);
     let placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain.clone(),
         state: RuntimeState::MaterializedRelay {
             schema: SchemaFingerprint::from_digest([7; 32]),
@@ -292,6 +293,7 @@ async fn measure_filtered() {
         ("payload", ParseAsType::String),
     ]);
     let placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain.clone(),
         state: RuntimeState::MaterializedRelay {
             schema: SchemaFingerprint::from_digest([7; 32]),

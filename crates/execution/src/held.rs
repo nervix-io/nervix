@@ -124,10 +124,20 @@ impl HeldLine {
         self.held(bytes, true)
     }
 
-    /// Bytes of a batch whose buffers the total counts through their claim: they count in the line
-    /// alone until the guard is dropped.
+    /// Bytes whose memory the total counts through another holder, such as a batch's buffers
+    /// through their claim: they count in the line alone until the guard is dropped.
     pub fn hold_shared(&self, bytes: u64) -> HeldBytes {
         self.held(bytes, false)
+    }
+
+    /// Bytes a holder that only grows holds alone, such as a memory pool that never gives memory
+    /// back, starting from none: any thread that learns how far it grew raises the count, in the
+    /// line and in the total, until the guard is dropped.
+    pub fn hold_growing(&self) -> HeldGrowth {
+        HeldGrowth {
+            line: self.clone(),
+            bytes: AtomicU64::new(0),
+        }
     }
 
     fn held(&self, bytes: u64, in_total: bool) -> HeldBytes {
@@ -217,6 +227,47 @@ impl Drop for HeldBytes {
 impl Clone for HeldBytes {
     fn clone(&self) -> Self {
         self.line.held(self.bytes, self.in_total)
+    }
+}
+
+/// Bytes a holder that only grows holds, counted in its line and in the total until the guard is
+/// dropped.
+///
+/// Several threads may each learn a new size of the holder and raise the count to it, in any
+/// order: the count keeps the largest size raised, and each raise adds to the line and the total
+/// only what it raised the count by, so the line and the total settle on that largest size however
+/// the raises interleave.
+#[derive(Debug)]
+pub struct HeldGrowth {
+    line: HeldLine,
+    bytes: AtomicU64,
+}
+
+impl HeldGrowth {
+    pub fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    /// Count `bytes` from now on when the holder holds more than the guard counts, and return how
+    /// far that raised the count: nothing when the guard already counts as much.
+    pub fn raise_to(&self, bytes: u64) -> u64 {
+        let before = self.bytes.fetch_max(bytes, Ordering::Relaxed);
+        let Some(raised) = bytes.checked_sub(before) else {
+            return 0;
+        };
+        let counts = &self.line.counts;
+        shift(counts.line(self.line.holder), 0, raised);
+        shift(&counts.total, 0, raised);
+        raised
+    }
+}
+
+impl Drop for HeldGrowth {
+    fn drop(&mut self) {
+        let bytes = self.bytes.load(Ordering::Relaxed);
+        let counts = &self.line.counts;
+        shift(counts.line(self.line.holder), bytes, 0);
+        shift(&counts.total, bytes, 0);
     }
 }
 
@@ -337,5 +388,63 @@ mod tests {
         drop(claim);
         assert_eq!(memory.report().total_bytes, 0);
         assert_eq!(line_bytes(&memory, HeldMemoryHolder::Emitters), 0);
+    }
+
+    #[test]
+    fn a_growing_holder_counts_the_largest_size_raised_until_dropped() {
+        let memory = HeldMemory::new();
+        let growth = memory.line(HeldMemoryHolder::Deliveries).hold_growing();
+        assert_eq!(growth.bytes(), 0);
+        assert_eq!(growth.raise_to(70), 70);
+        assert_eq!(growth.raise_to(40), 0, "a smaller size raises nothing");
+        assert_eq!(growth.raise_to(70), 0);
+        assert_eq!(growth.raise_to(100), 30);
+        assert_eq!(growth.bytes(), 100);
+        assert_eq!(memory.report().total_bytes, 100);
+        assert_eq!(line_bytes(&memory, HeldMemoryHolder::Deliveries), 100);
+        drop(growth);
+        assert_eq!(memory.report().total_bytes, 0);
+        assert_eq!(line_bytes(&memory, HeldMemoryHolder::Deliveries), 0);
+    }
+}
+
+#[cfg(all(test, feature = "shuttle"))]
+mod shuttle_checks {
+    use meticulous::ResultExt as _;
+    use nervix_model_harness::shuttle::check_random_and_pct;
+    use nervix_primitives::sync::Arc;
+
+    use super::*;
+
+    /// Raises of one growing holder from several tasks, in any interleaving, leave its line and the
+    /// total at the largest size raised, which the raises' returns add up to, and its drop takes
+    /// all of it back.
+    #[test]
+    fn shuttle_raises_racing_from_several_tasks_count_the_largest_size_once() {
+        check_random_and_pct(|| {
+            shuttle::future::block_on(async {
+                let memory = HeldMemory::new();
+                let growth = Arc::new(memory.line(HeldMemoryHolder::Sessions).hold_growing());
+                let raisers: Vec<_> = [30_u64, 90, 60]
+                    .into_iter()
+                    .map(|bytes| {
+                        let growth = Arc::clone(&growth);
+                        nervix_primitives::task::spawn(async move { growth.raise_to(bytes) })
+                    })
+                    .collect();
+                let mut raised = 0_u64;
+                for raiser in raisers {
+                    raised += raiser.await.assured("a raise never panics");
+                }
+                let report = memory.report();
+                assert_eq!(raised, 90, "the raises add up to the largest size");
+                assert_eq!(report.total_bytes, 90);
+                assert_eq!(report.bytes_of(HeldMemoryHolder::Sessions), Some(90));
+                drop(growth);
+                let report = memory.report();
+                assert_eq!(report.total_bytes, 0);
+                assert_eq!(report.bytes_of(HeldMemoryHolder::Sessions), Some(0));
+            });
+        });
     }
 }

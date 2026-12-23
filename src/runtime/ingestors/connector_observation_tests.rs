@@ -2,9 +2,10 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** Checks that the production host records every observation into its unit's retained
-//!   children, reports a failed and a timed-out tree as distinct events, and projects its transient
-//!   status only while it lives.
-//! - **Depends on.** The production runtime ingestor host and the data-path domain fixture.
+//!   children, reports a failed and a timed-out tree as distinct events, projects its transient
+//!   status only while it lives, and names in that status the TLS file its client cannot use.
+//! - **Depends on.** The production runtime ingestor host, the data-path domain fixture and the
+//!   contract's typed failure of a TLS file.
 //! - **Must not know.** Broker drivers, the ingestor loops or the metric registry's internals.
 
 #![cfg_attr(
@@ -56,6 +57,39 @@ async fn next_error(events: &mut broadcast::Receiver<RuntimeEvent>) -> String {
         .expect("the bus keeps every event of this check");
     let RuntimeEvent::Error(event) = event;
     event.message
+}
+
+/// An ingestor whose client names a TLS file the node cannot use shows that file with the reason it
+/// cannot be read, which alone names no file, or with its damage.
+#[test]
+fn an_ingestor_names_the_tls_file_its_client_cannot_use_and_why() {
+    let directory = tempfile::tempdir().assured("a temporary directory can be created");
+    let shown = |unusable: Report<nervix_connector::ClientConfigError>| {
+        let failure = unusable.change_context(IngestorError::Resume { connector: "fake" });
+        ingestor_failure_reason(&failure)
+    };
+    let missing = directory.path().join("missing.pem");
+    let unread = nervix_connector::read_tls_file(&missing, "TLS CA certificate")
+        .expect_err("nothing was written to the fixture's path");
+    assert_eq!(
+        shown(unread),
+        format!(
+            "failed to read TLS CA certificate '{}': No such file or directory (os error 2)",
+            missing.display()
+        )
+    );
+    let key = directory.path().join("client.key");
+    let on_one_line = "-----BEGIN PRIVATE KEY-----MadeUp-----END PRIVATE KEY-----";
+    std::fs::write(&key, on_one_line).assured("the fixture is writable");
+    let damaged = nervix_connector::TlsFile::read(key.clone(), "TLS private key")
+        .assured("the fixture was just written")
+        .required_private_key()
+        .expect_err("a key on one line is a section without an end");
+    let named = format!(
+        "TLS private key '{}' has a PEM section without an end",
+        key.display()
+    );
+    assert_eq!(shown(damaged), named);
 }
 
 #[nervix_primitives::test]

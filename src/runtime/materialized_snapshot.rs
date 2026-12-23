@@ -321,6 +321,7 @@ pub(in crate::runtime) struct SealedMaterializedSnapshot {
 pub(in crate::runtime) struct SealedSnapshotDescriptor {
     pub(in crate::runtime) length: u64,
     pub(in crate::runtime) digest: [u8; 32],
+    pub(in crate::runtime) lineage: nervix_models::CheckpointLineage,
     pub(in crate::runtime) revision: u64,
     pub(in crate::runtime) fence: u64,
     pub(in crate::runtime) branch_generation: u64,
@@ -531,6 +532,7 @@ impl SealedMaterializedSnapshot {
             payload.extend_from_slice(&chunk);
         }
         Ok(super::PersistedRuntimeStateEntry {
+            lineage: self.descriptor.lineage,
             lsm: self.descriptor.revision,
             payload,
         })
@@ -619,6 +621,7 @@ impl MaterializedGeneration {
             descriptor: SealedSnapshotDescriptor {
                 length: artifact.length(),
                 digest: artifact.digest(),
+                lineage: nervix_models::CheckpointLineage::new(0),
                 revision: self.revision,
                 fence: self.fence,
                 branch_generation: self.branch_generation,
@@ -1194,6 +1197,7 @@ pub(in crate::runtime) struct RestoredMaterializedRecord {
 /// generation they belong to.
 #[derive(Debug, Clone)]
 pub(in crate::runtime) struct RestoredMaterializedSnapshot {
+    pub(in crate::runtime) lineage: nervix_models::CheckpointLineage,
     pub(in crate::runtime) revision: u64,
     pub(in crate::runtime) fence: u64,
     pub(in crate::runtime) branch_generation: u64,
@@ -1259,6 +1263,7 @@ impl RestoredMaterializedSnapshot {
             )
             .assured("a bounded test generation is admitted");
         Self {
+            lineage: nervix_models::CheckpointLineage::new(0),
             revision: generation.revision,
             fence: generation.fence,
             branch_generation: generation.branch_generation,
@@ -1617,6 +1622,7 @@ impl RestoredMaterializedSnapshot {
         // What the share held beyond the snapshot's own charges goes back to the class now.
         drop(retained);
         Ok(OpenAttempt::Opened(Self {
+            lineage: nervix_models::CheckpointLineage::new(0),
             revision: header.revision,
             fence: header.fence,
             branch_generation: header.branch_generation,

@@ -1,7 +1,8 @@
 //! Typed values and borrowed bytes at the Ruby boundary.
 //!
 //! Layer: edges.
-//! - **Owns.** Exact scalar/list projection, binary strings and immutable owner-retaining views.
+//! - **Owns.** Exact scalar/list projection, a decimal as a `BigDecimal`, binary strings and
+//!   immutable owner-retaining views.
 //! - **Depends on.** Ruby's IO::Buffer, Arrow's typed arrays and verified client wire cells.
 //! - **Must not know.** Sessions, schema admission, routing or recovery.
 
@@ -13,7 +14,7 @@ use magnus::{
 };
 use meticulous::OptionExt as _;
 use nervix_client_core::wire::CellView;
-use nervix_models::ParseAsType;
+use nervix_models::{DecimalType, DecimalValue, ParseAsType};
 
 // Ruby's flags are a C bitmask. rb-sys emits a Rust enum that cannot represent their union;
 // the C shim combines them in C without ever constructing an invalid Rust discriminant.
@@ -86,7 +87,20 @@ pub(crate) unsafe fn buffer(owner: Value, bytes: &[u8]) -> Result<Value, Error> 
     Ok(value)
 }
 
-pub(crate) fn cell(ruby: &Ruby, value: CellView<'_>) -> Result<Value, Error> {
+/// The `BigDecimal` of `value`, read from its canonical text, which `Kernel#BigDecimal` reads
+/// exactly.
+pub(crate) fn decimal(ruby: &Ruby, value: DecimalValue) -> Result<Value, Error> {
+    ruby.module_kernel()
+        .funcall("BigDecimal", (value.to_string(),))
+}
+
+/// The Ruby value of a cell, a `DECIMAL` one a `BigDecimal` read under `decimal`, its field's
+/// decimal type at any list depth.
+pub(crate) fn cell(
+    ruby: &Ruby,
+    value: CellView<'_>,
+    decimal: Option<DecimalType>,
+) -> Result<Value, Error> {
     let value = match value {
         CellView::Null => ruby.qnil().as_value(),
         CellView::Redacted => ruby.to_symbol("redacted").as_value(),
@@ -105,10 +119,23 @@ pub(crate) fn cell(ruby: &Ruby, value: CellView<'_>) -> Result<Value, Error> {
         CellView::Bytes(value) => ruby.str_from_slice(value).as_value(),
         CellView::Datetime(value) => value.unix_nanos().into_value_with(ruby),
         CellView::Duration(value) => value.nanoseconds().into_value_with(ruby),
+        CellView::Decimal(value) => {
+            // A batch held to its schema has every decimal cell in a DECIMAL field of its digits.
+            let Some(ty) = decimal else {
+                return Err(Error::new(
+                    ruby.exception_type_error(),
+                    "a DECIMAL cell belongs to a field of another type",
+                ));
+            };
+            let value = value.value(ty).map_err(|refusal| {
+                Error::new(ruby.exception_arg_error(), format!("{refusal:#}"))
+            })?;
+            self::decimal(ruby, value)?
+        }
         CellView::List(items) => {
             let array = ruby.ary_new_capa(items.len());
             for item in items.iter() {
-                array.push(cell(ruby, item)?)?;
+                array.push(cell(ruby, item, decimal)?)?;
             }
             array.as_value()
         }
@@ -197,6 +224,24 @@ pub(crate) fn arrow(
             .assured(TYPED)
             .value(row)
             .into_value_with(ruby),
+        ParseAsType::Decimal(ty) => {
+            let unscaled = match ty.width() {
+                nervix_models::DecimalWidth::Bits128 => nervix_models::i256::from_i128(
+                    array
+                        .as_primitive_opt::<types::Decimal128Type>()
+                        .assured(TYPED)
+                        .value(row),
+                ),
+                nervix_models::DecimalWidth::Bits256 => array
+                    .as_primitive_opt::<types::Decimal256Type>()
+                    .assured(TYPED)
+                    .value(row),
+            };
+            // A batch's decimal columns were held to their digits where they were built or read.
+            let value = DecimalValue::new(unscaled, ty.digits())
+                .map_err(|refusal| Error::new(ruby.exception_arg_error(), refusal.to_string()))?;
+            decimal(ruby, value)?
+        }
         ParseAsType::String => ruby
             .str_new(array.as_string_opt::<i32>().assured(TYPED).value(row))
             .as_value(),

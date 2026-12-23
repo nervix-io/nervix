@@ -62,8 +62,8 @@ use super::{
 };
 use crate::{
     registry::{
-        EntityGatePlan, EntityHoldPhase, OwnershipFingerprints, RecordCarriers,
-        ownership_handoff_gate_participants,
+        EntityGateEngagementOrder, EntityGatePlan, EntityHoldPhase, OwnershipFingerprints,
+        RecordCarriers, ownership_handoff_gate_participants,
     },
     runtime::{
         OwnershipHandoffActivationFailure, OwnershipHandoffError, OwnershipHandoffResult, Runtime,
@@ -140,6 +140,8 @@ struct LaterHoldScopes<'a> {
     former_owners: &'a [ClusterNodeName],
     /// Where the records of the move's ingestors can wait to be finished.
     carriers: &'a RecordCarriers,
+    /// The order in which the participants of each scope engage.
+    engagement_order: &'a EntityGateEngagementOrder,
     preparation_deadline: nervix_primitives::time::Instant,
     handoff: &'a mut PlannedOwnershipHandoff,
 }
@@ -1651,6 +1653,7 @@ impl SessionServiceImpl {
             scopes,
             former_owners,
             carriers,
+            engagement_order,
             preparation_deadline,
             handoff,
         } = later;
@@ -1679,6 +1682,7 @@ impl SessionServiceImpl {
                                 &scope_participants,
                             ),
                             carriers,
+                            engagement_order,
                         },
                         preparation_deadline,
                     ),
@@ -1697,6 +1701,7 @@ impl SessionServiceImpl {
                     }));
                 }
             }
+            handoff.gate.drains_as(scope.drain());
             self.wait_for_cluster_entity_drain(
                 &handoff.gate,
                 scope.relays(),
@@ -1872,6 +1877,9 @@ impl SessionServiceImpl {
         // The hold waits until the records of every moved ingestor are finished, and a node that
         // takes no other part in the move can hold them.
         let carriers = gate_plan.record_carriers(Some(current));
+        // A node that hands batches to the owner of a relay the hold fences engages before that
+        // owner, so that the batches it still sends enter the relay.
+        let engagement_order = gate_plan.engagement_order(Some(current));
         let engagement = nervix_primitives::declare_timer!(
             deadline,
             "Bounds the wait by the operation's deadline",
@@ -1886,6 +1894,7 @@ impl SessionServiceImpl {
                         holder: GateHolder::Move(&step),
                         participants: EntityGateParticipants::AvailableAmong(&first_participants),
                         carriers: &carriers,
+                        engagement_order: &engagement_order,
                     },
                     preparation_deadline,
                     impact.clone(),
@@ -1945,6 +1954,7 @@ impl SessionServiceImpl {
             },
             run,
         };
+        handoff.gate.drains_as(first_scope.drain());
         if let Err(error) = self
             .wait_for_cluster_entity_drain(
                 &handoff.gate,
@@ -1972,6 +1982,7 @@ impl SessionServiceImpl {
                 scopes: later_scopes,
                 former_owners: &former_owners,
                 carriers: &carriers,
+                engagement_order: &engagement_order,
                 preparation_deadline,
                 handoff: &mut handoff,
             })

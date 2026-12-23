@@ -221,6 +221,7 @@ start_server() {
     local suites="$2"
     local groups="$3"
     local log="${tmp_dir}/server-${name}.log"
+    : >"${log}"
     # -www answers from the server itself; without it s_server ends a connection when its closed
     # standard input does, before the handshake can complete or fail.
     timeout 60 openssl s_server -www -accept 127.0.0.1:0 -naccept 1 -tls1_3 \

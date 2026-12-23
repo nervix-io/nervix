@@ -5,10 +5,16 @@ use std::time::Duration;
 use bytes::Bytes;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::ClientConfigError;
+use nervix_connector_fake::DamagedKeyFile;
 use nervix_models::{ClientConfigEntry, MqttClientConfigError};
 use rumqttc::{ConnectAuth, TlsConfiguration, Transport as DriverTransport};
 
 use super::{MqttClientOptions, MqttClientOptionsError};
+
+/// PEM texts the driver can parse, each told from the others by its one byte.
+const CA_PEM: &str = "-----BEGIN CERTIFICATE-----\nAQ==\n-----END CERTIFICATE-----\n";
+const CERTIFICATE_PEM: &str = "-----BEGIN CERTIFICATE-----\nAg==\n-----END CERTIFICATE-----\n";
+const PRIVATE_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\nAw==\n-----END PRIVATE KEY-----\n";
 
 fn config(entries: &[(&str, &str)]) -> Vec<ClientConfigEntry> {
     entries
@@ -98,10 +104,9 @@ fn a_tls_address_carries_its_trust_root_and_the_identity_it_presents() {
     let ca = files.path().join("ca.pem");
     let certificate = files.path().join("client.pem");
     let private_key = files.path().join("client.key");
-    std::fs::write(&ca, b"test CA").assured("the CA fixture can be written");
-    std::fs::write(&certificate, b"test certificate")
-        .assured("the certificate fixture can be written");
-    std::fs::write(&private_key, b"test key").assured("the key fixture can be written");
+    std::fs::write(&ca, CA_PEM).assured("the CA fixture can be written");
+    std::fs::write(&certificate, CERTIFICATE_PEM).assured("the certificate fixture can be written");
+    std::fs::write(&private_key, PRIVATE_KEY_PEM).assured("the key fixture can be written");
     let ca = ca.to_str().assured("a temporary path is UTF-8");
     let certificate = certificate.to_str().assured("a temporary path is UTF-8");
     let private_key = private_key.to_str().assured("a temporary path is UTF-8");
@@ -121,11 +126,14 @@ fn a_tls_address_carries_its_trust_root_and_the_identity_it_presents() {
     else {
         panic!("an mqtts address connects through TLS");
     };
-    assert_eq!(trust_root, b"test CA".to_vec());
+    assert_eq!(trust_root, CA_PEM.as_bytes());
     assert_eq!(alpn, None);
     assert_eq!(
         client_auth,
-        Some((b"test certificate".to_vec(), b"test key".to_vec()))
+        Some((
+            CERTIFICATE_PEM.as_bytes().to_vec(),
+            PRIVATE_KEY_PEM.as_bytes().to_vec()
+        ))
     );
 
     let trusting = options(&[
@@ -140,7 +148,7 @@ fn a_tls_address_carries_its_trust_root_and_the_identity_it_presents() {
     else {
         panic!("an mqtts address connects through TLS");
     };
-    assert_eq!(trust_root, b"test CA".to_vec());
+    assert_eq!(trust_root, CA_PEM.as_bytes());
     assert_eq!(client_auth, None);
 }
 
@@ -165,6 +173,44 @@ fn an_unreadable_tls_file_is_refused_with_the_file_and_its_cause() {
         refused.downcast_ref::<ClientConfigError>(),
         Some(ClientConfigError::ReadTlsFile { .. })
     ));
+}
+
+/// Every TLS file a client names is checked before the driver has it, so a damaged one is refused by
+/// its name and its damage, and the refusal shows nothing the file holds.
+#[test]
+fn a_damaged_tls_file_is_refused_by_its_damage_and_never_shown() {
+    let files = tempfile::tempdir().assured("a temporary directory can be created");
+    let certificate = files.path().join("client.pem");
+    let private_key = files.path().join("client.key");
+    let damaged_file = files.path().join("damaged.pem");
+    std::fs::write(&certificate, CERTIFICATE_PEM).assured("the certificate fixture can be written");
+    std::fs::write(&private_key, PRIVATE_KEY_PEM).assured("the key fixture can be written");
+    let certificate = certificate.to_str().assured("a temporary path is UTF-8");
+    let private_key = private_key.to_str().assured("a temporary path is UTF-8");
+    let path = damaged_file.to_str().assured("a temporary path is UTF-8");
+    for damaged in DamagedKeyFile::ALL {
+        std::fs::write(&damaged_file, damaged.content())
+            .assured("the damaged fixture can be written");
+        for (label, ca, presented, key) in [
+            ("TLS CA certificate", path, certificate, private_key),
+            ("TLS certificate", certificate, path, private_key),
+            ("TLS private key", certificate, certificate, path),
+        ] {
+            let client = config(&[
+                ("addr", "mqtts://127.0.0.1:8883"),
+                ("tls_ca_file", ca),
+                ("tls_cert_file", presented),
+                ("tls_key_file", key),
+            ]);
+            let Err(refused) = MqttClientOptions::from_config(&client, "sales~orders") else {
+                panic!("{damaged:?}: a damaged {label} reached the driver");
+            };
+            damaged.assert_withheld_by(&refused);
+            let named = format!("{label} '{path}' {}", damaged.damage());
+            let shown = format!("{refused:#}");
+            assert!(shown.ends_with(&named), "{shown} does not end with {named}");
+        }
+    }
 }
 
 #[test]

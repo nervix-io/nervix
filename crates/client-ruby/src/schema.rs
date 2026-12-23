@@ -117,6 +117,20 @@ impl Level {
             _ => 0,
         }
     }
+    /// The digits a `DECIMAL` level holds in all, or `nil` for any other level.
+    fn precision(&self) -> Option<u8> {
+        match self.ty() {
+            ParseAsType::Decimal(decimal) => Some(decimal.precision()),
+            _ => None,
+        }
+    }
+    /// The digits after the point a `DECIMAL` level holds, or `nil` for any other level.
+    fn scale(&self) -> Option<u8> {
+        match self.ty() {
+            ParseAsType::Decimal(decimal) => Some(decimal.scale()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(DataTypeFunctions, TypedData)]
@@ -183,6 +197,43 @@ impl Fields {
             .map_err(errors::raise)
     }
 
+    /// Adds a field of a `DECIMAL` of `precision` digits, `scale` of them after the point.
+    fn add_decimal(&self, args: &[Value]) -> Result<(), Error> {
+        let args = scan_args::<(String, u8, u8), (), (), (), _, ()>(args)?;
+        let (name, precision, scale) = args.required;
+        let kwargs = get_kwargs::<_, (), (Option<bool>, Option<bool>), ()>(
+            args.keywords,
+            &[],
+            &["nullable", "sensitive"],
+        )?;
+        let (nullable, sensitive) = kwargs.optional;
+        let mut fields = self
+            .fields
+            .try_borrow_mut()
+            .map_err(|_| errors::borrowed("field list"))?;
+        Arc::make_mut(&mut fields)
+            .add_decimal(
+                &name,
+                precision,
+                scale,
+                nullable.unwrap_or(false),
+                sensitive.unwrap_or(false),
+            )
+            .map_err(errors::raise)
+    }
+
+    /// Adds a `DECIMAL` of `precision` digits, `scale` of them after the point, as the element of
+    /// the innermost list of the last field.
+    fn element_decimal(&self, precision: u8, scale: u8) -> Result<(), Error> {
+        let mut fields = self
+            .fields
+            .try_borrow_mut()
+            .map_err(|_| errors::borrowed("field list"))?;
+        Arc::make_mut(&mut fields)
+            .element_decimal(precision, scale)
+            .map_err(errors::raise)
+    }
+
     fn schema(&self) -> Result<Schema, Error> {
         let fields = self.snapshot()?.schema_fields().map_err(errors::raise)?;
         Ok(Schema::new(host::Schema::of_fields(fields)))
@@ -203,10 +254,14 @@ pub(crate) fn register(ruby: &Ruby, module: RModule) -> Result<(), Error> {
     let level = crate::class(ruby, module, "Level")?;
     level.define_method("type", method!(Level::kind, 0))?;
     level.define_method("length", method!(Level::length, 0))?;
+    level.define_method("precision", method!(Level::precision, 0))?;
+    level.define_method("scale", method!(Level::scale, 0))?;
     let fields = crate::class(ruby, module, "Fields")?;
     fields.define_singleton_method("new", function!(Fields::new, 0))?;
     fields.define_method("add", method!(Fields::add, -1))?;
     fields.define_method("element", method!(Fields::element, -1))?;
+    fields.define_method("add_decimal", method!(Fields::add_decimal, -1))?;
+    fields.define_method("element_decimal", method!(Fields::element_decimal, 2))?;
     fields.define_method("schema", method!(Fields::schema, 0))?;
     Ok(())
 }

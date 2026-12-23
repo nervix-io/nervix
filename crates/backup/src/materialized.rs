@@ -167,7 +167,7 @@ impl ArchiveRecord for MaterializedIdentitiesRecord {
                       shape"
         )
     )]
-    const VERSION: u16 = 5;
+    const VERSION: u16 = 6;
 
     fn encode(&self) -> Result<Vec<u8>, Report<ArchiveWriteError>> {
         let bytes = encode_record(

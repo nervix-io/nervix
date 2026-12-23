@@ -39,10 +39,10 @@ use tonic::{
 use tonic_types::StatusExt;
 
 use super::{
-    OTEL, OtelClient, OtelCompression, OtelExportService, OtelPartialSuccess, OtelProtocol,
-    OtelTransport, OtelTransportOutcome,
+    OtelClient, OtelCompression, OtelExportService, OtelPartialSuccess, OtelProtocol,
+    OtelTransport, OtelTransportOutcome, OtlpEncoder,
     grpc_response::{CollectorStatus, ExportChannel},
-    http_retry_after, publish_failure,
+    http_retry_after,
     refusal::{OtlpAnswer, OtlpStatus},
 };
 
@@ -58,6 +58,43 @@ pub(super) enum HttpAnswerError {
     /// The connection failed, or the body could not be decompressed, before the body ended.
     #[error("the OTLP/HTTP Export response could not be read")]
     Read,
+}
+
+/// Why an OTEL export ended without an answer that settles it: its request could not be compressed
+/// or sent, or the receiver's answer could not be decoded. The library's error stays beneath each.
+#[derive(Debug, Error)]
+pub(super) enum OtelExportError {
+    /// Tonic's status, which says the receiver never answered, is beneath.
+    #[error("OTEL gRPC export ended without an answer from the receiver")]
+    GrpcUnanswered,
+    /// Reqwest's error, without the request's URL, is beneath.
+    #[error("OTEL HTTP export request failed")]
+    HttpRequest,
+    /// Prost's decode error is beneath.
+    #[error("failed to decode OTEL HTTP protobuf response")]
+    HttpResponse,
+    #[error("failed to gzip OTEL HTTP request")]
+    Gzip,
+    #[error("failed to finish OTEL HTTP gzip request")]
+    GzipFinish,
+}
+
+impl OtelExportError {
+    /// The failure the host retries on its declared backoff. `failure` stays beneath it, and its
+    /// rendering is the description the host shows as the emitter's transient error.
+    fn retried(failure: Report<Self>) -> Report<EmitterWriteError> {
+        let description = format!("{failure:#}");
+        Self::retried_as(failure, description)
+    }
+
+    /// The failure [`Self::retried`] gives, described as `description`.
+    fn retried_as(failure: Report<Self>, description: String) -> Report<EmitterWriteError> {
+        failure
+            .change_context(EmitterWriteError::Publish {
+                connector: OtlpEncoder::connector_name(),
+            })
+            .attach_printable(description)
+    }
 }
 
 /// Shared transport views keep the original request allocation and its charge alive together.
@@ -187,11 +224,16 @@ impl OtelTransport {
             };
         }
         if source.is_some() && !from_collector {
-            return OtelTransportOutcome::Failed(publish_failure(format!(
-                "OTEL gRPC export ended without an answer from the receiver: {} ({})",
+            // Tonic renders a status's source in its debug form, so the description names the
+            // status by its code and message; the status itself stays beneath, typed.
+            let description = format!(
+                "{}: {} ({})",
+                OtelExportError::GrpcUnanswered,
                 status.code(),
                 status.message()
-            )));
+            );
+            let failure = Report::new(status).change_context(OtelExportError::GrpcUnanswered);
+            return OtelTransportOutcome::Failed(OtelExportError::retried_as(failure, description));
         }
         let retry_delay = status
             .get_details_retry_info()
@@ -232,9 +274,10 @@ impl OtelTransport {
         let response = match request.body(body).send().await {
             Ok(response) => response,
             Err(error) => {
-                return OtelTransportOutcome::Failed(publish_failure(format!(
-                    "OTEL HTTP export request failed: {error}"
-                )));
+                // The URL can carry credentials, so the request's error keeps none.
+                let failure =
+                    Report::new(error.without_url()).change_context(OtelExportError::HttpRequest);
+                return OtelTransportOutcome::Failed(OtelExportError::retried(failure));
             }
         };
         let status = response.status();
@@ -250,9 +293,10 @@ impl OtelTransport {
         };
         match service.decode_response(answer.bytes()) {
             Ok(partial) => OtelTransportOutcome::Accepted(partial),
-            Err(error) => OtelTransportOutcome::Failed(publish_failure(format!(
-                "failed to decode OTEL HTTP protobuf response: {error}"
-            ))),
+            Err(error) => {
+                let failure = Report::new(error).change_context(OtelExportError::HttpResponse);
+                OtelTransportOutcome::Failed(OtelExportError::retried(failure))
+            }
         }
     }
 
@@ -306,9 +350,11 @@ impl OtelTransport {
             HttpAnswerError::Oversized { .. } => OtelTransportOutcome::OversizedResponse {
                 protocol: OtelProtocol::HttpProtobuf,
             },
-            HttpAnswerError::Read => OtelTransportOutcome::Failed(
-                error.change_context(EmitterWriteError::Publish { connector: OTEL }),
-            ),
+            HttpAnswerError::Read => {
+                OtelTransportOutcome::Failed(error.change_context(EmitterWriteError::Publish {
+                    connector: OtlpEncoder::connector_name(),
+                }))
+            }
         }
     }
 
@@ -322,10 +368,10 @@ impl OtelTransport {
         }
         let mut encoder = GzEncoder::new(Vec::new(), GzipLevel::default());
         encoder.write_all(&body).map_err(|error| {
-            publish_failure(format!("failed to gzip OTEL HTTP request: {error}"))
+            OtelExportError::retried(Report::new(error).change_context(OtelExportError::Gzip))
         })?;
         let compressed = encoder.finish().map_err(|error| {
-            publish_failure(format!("failed to finish OTEL HTTP gzip request: {error}"))
+            OtelExportError::retried(Report::new(error).change_context(OtelExportError::GzipFinish))
         })?;
         let bytes = u64::try_from(compressed.capacity())
             .assured("the compressed request allocation fits u64");

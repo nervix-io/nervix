@@ -8,7 +8,7 @@
 //!   Transit mount, token file and CA file), the Vault addresses and paths it accepts, and the
 //!   Vault authority: its record and its wrapping, opening and generation through Transit.
 //! - **Depends on.** The Transit client beside it, the outward network an operation shares, the
-//!   crate's bounded file reads, rustls's PEM reading and `url`.
+//!   crate's bounded file reads, the shared reader of PEM texts, rustls's root store and `url`.
 //! - **Must not know.** Documents on disk, command lines, nodes or runtime policy.
 //!
 //! The authority keeps Transit's wrapped form, the whole opaque `vault:vN:…` text, as the wrapped
@@ -22,8 +22,8 @@ use std::path::{Path, PathBuf};
 
 use error_stack::{Report, Result};
 use nervix_crypto::secret::SecretBytes;
+use nervix_tls::{PemDamage, PemText};
 use rustls::RootCertStore;
-use rustls_pki_types::{CertificateDer, pem::PemObject as _};
 use thiserror::Error;
 use url::Url;
 
@@ -261,6 +261,12 @@ impl VaultAuthority {
     }
 }
 
+/// How the text of a CA file is damaged, or that it holds no certificate. It says nothing the file
+/// holds, which is a private key when an operator names the wrong file.
+#[derive(Debug, Error)]
+#[error("the file {0}")]
+struct DamagedCaFile(PemDamage);
+
 /// The certificate authorities the CA file holds, every one of them PEM.
 async fn trust(path: &Path) -> Result<RootCertStore, VaultSetupError> {
     let refused = |class| VaultSetupError::Trust {
@@ -281,23 +287,18 @@ async fn trust(path: &Path) -> Result<RootCertStore, VaultSetupError> {
                 .attach_printable(format!("the file holds {length} bytes, more than {limit}")));
         }
     };
+    let certificates = match PemText::new(&bytes).required_certificates() {
+        Ok(certificates) => certificates,
+        Err(damage) => {
+            return Err(Report::new(DamagedCaFile(damage))
+                .change_context(refused(Unavailability::InvalidMaterial)));
+        }
+    };
     let mut roots = RootCertStore::empty();
-    for certificate in CertificateDer::pem_slice_iter(&bytes) {
-        let certificate = match certificate {
-            Ok(certificate) => certificate,
-            Err(error) => {
-                return Err(
-                    Report::new(error).change_context(refused(Unavailability::InvalidMaterial))
-                );
-            }
-        };
+    for certificate in certificates {
         if let Err(error) = roots.add(certificate) {
             return Err(Report::new(error).change_context(refused(Unavailability::InvalidMaterial)));
         }
-    }
-    if roots.is_empty() {
-        return Err(Report::new(refused(Unavailability::InvalidMaterial))
-            .attach_printable("the file holds no PEM certificate"));
     }
     Ok(roots)
 }

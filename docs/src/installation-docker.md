@@ -28,7 +28,7 @@ every node. The leaf certificate must cover that advertised hostname or IP addre
 verify it against their configured CA, as shown in [Native Session TLS](installation-cargo.md#native-session-tls).
 The server validates and loads the files at startup. To rotate them, replace the files in the
 mounted directory and send the container SIGHUP, for example `docker kill --signal HUP <container>`:
-the node [reloads its files](node-settings.md#reloading-node-files) and presents the new
+the node [reloads its files](node-file-reload.md) and presents the new
 certificate without a restart. Mount the directory rather than each file, or replace each file in
 place, since a bind mount of a single file keeps the file it was given when the container started.
 
@@ -260,8 +260,9 @@ lists every parameter.
 Each node advertises its container name, such as `nervix-1:47395`, and finds its peers by those
 names through Docker's embedded DNS, which Docker names in the container's `/etc/resolv.conf`. A
 node resolves peer names, and the hosts its connectors reach, with its own asynchronous resolver
-from that file and `/etc/hosts`, read once at startup; [Name Resolution](name-resolution.md)
-describes the options that point it at other files or name servers, and what it does not support.
+from that file and `/etc/hosts`, read at startup and again only when SIGHUP asks the node to
+[reload its files](node-file-reload.md); [Name Resolution](name-resolution.md) describes the
+options that point it at other files or name servers, and what it does not support.
 
 `docker stop` sends each node `SIGTERM`, which starts graceful shutdown, and kills a container only
 if its node is still running when the stop timeout ends. A stopping node saves what it holds, moves

@@ -4,15 +4,12 @@
 //!
 //! - **Owns.** Compiling a typed signaling plan, the compiled wire format and ordered jaq clauses,
 //!   handshake state and timeout, frame encoding and matching, the bound a caller sets on the
-//!   messages a session sends, accepted-data delivery through the caller's connector, and typed
+//!   messages a session sends, accepted-data delivery through the session host, and typed
 //!   peer-Close and stream-end outcomes with the peer's status and reason retained.
 //! - **Depends on.** The connector contract, typed signaling plans and host services, vocabulary
 //!   values, jaq, protobuf reflection, execution primitives, WebSocket transport, and contextual errors.
 //! - **Must not know.** Configuration Models, Plexus, registry or resource-store state, graph
 //!   routing, relays, collectors, endpoint selection, or host intake and retry policy.
-//!
-//! Current boundary violation: the module defines `SignalingDataEmitter`. The accepted-data host
-//! service belongs to the shared connector contract, not an interface owned by this integration.
 
 #![cfg_attr(
     nervix_lint,
@@ -25,11 +22,19 @@
     nervix_lint,
     nervix::input(plans, reason = "the host supplies a decided signaling plan")
 )]
+#![cfg_attr(
+    nervix_lint,
+    nervix::host_services(
+        signaling,
+        reason = "delivers accepted frames through the host of this signaling session"
+    )
+)]
 
-use std::{fmt, future::Future, time::Duration};
+use std::{fmt, time::Duration};
 
 use error_stack::{Report, ResultExt as _};
 use futures_util::{SinkExt, StreamExt};
+use nervix_connector::{WebsocketDataFrame, WebsocketSignalingDelivery, WebsocketSignalingHost};
 use nervix_jaq::{JaqNativeFormat, StatefulJaqProgram};
 use nervix_models::SignalingProtocolName;
 use nervix_primitives::{sync::Arc, time};
@@ -611,15 +616,18 @@ impl SessionState {
     async fn stream<S, D>(
         &self,
         frame: WebsocketDataFrame,
-        connector: &D,
+        host: &WebsocketSignalingHost<'_, D>,
         websocket: &mut WebsocketSessionSocket<'_, S>,
     ) -> error_stack::Result<(), WebsocketSignalingError>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
-        D: SignalingDataEmitter,
+        D: for<'socket> WebsocketSignalingDelivery<
+                WebsocketSessionSocket<'socket, S>,
+                WebsocketSignalingError,
+            >,
     {
         if self.accepting {
-            connector.deliver_data(frame, websocket).await?;
+            host.deliver_data(frame, websocket).await?;
         }
         Ok(())
     }
@@ -676,72 +684,6 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> WebsocketSessionSocket<'a, S> {
     }
 }
 
-/// Receives payload frames as the handshake streams them to the relay.
-///
-/// A trait rather than a closure: the returned future borrows the connector under one concrete
-/// lifetime, which keeps it `Send` inside the spawned connection tasks that drive signaling.
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        recurring,
-        reason = "the selected connector accepts each admitted signaling payload"
-    )
-)]
-pub trait SignalingDataEmitter {
-    fn accept(&self, frame: WebsocketDataFrame) -> impl Future<Output = ()> + Send;
-    /// A request-scoped intake can answer an accepted data frame during signaling. Other emitters
-    /// keep their ordinary one-way delivery.
-    fn accept_and_reply(
-        &self,
-        frame: WebsocketDataFrame,
-    ) -> impl Future<Output = Option<Message>> + Send {
-        let accepted = self.accept(frame);
-        async move {
-            accepted.await;
-            None
-        }
-    }
-
-    /// Delivers one data message. A request-scoped endpoint can keep serving the socket while
-    /// its data wait is paused. Other transports simply write their optional response.
-    fn deliver_data<S: AsyncRead + AsyncWrite + Unpin + Send>(
-        &self,
-        frame: WebsocketDataFrame,
-        websocket: &mut WebsocketSessionSocket<'_, S>,
-    ) -> impl Future<Output = error_stack::Result<(), WebsocketSignalingError>> + Send {
-        let accepted = self.accept_and_reply(frame);
-        async move {
-            if let Some(reply) = accepted.await {
-                websocket.send(reply).await?;
-            }
-            Ok(())
-        }
-    }
-}
-
-/// One accepted data frame. Text owns UTF-8 text by construction; binary retains arbitrary bytes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WebsocketDataFrame {
-    Text(String),
-    Binary(Vec<u8>),
-}
-
-impl WebsocketDataFrame {
-    pub fn payload(&self) -> &[u8] {
-        match self {
-            Self::Text(text) => text.as_bytes(),
-            Self::Binary(bytes) => bytes,
-        }
-    }
-
-    pub fn frame_type(&self) -> nervix_models::WebsocketsFrameType {
-        match self {
-            Self::Text(_) => nervix_models::WebsocketsFrameType::Text,
-            Self::Binary(_) => nervix_models::WebsocketsFrameType::Binary,
-        }
-    }
-}
-
 pub struct WebsocketSignalingSession {
     protocol: Arc<CompiledSignalingProtocol>,
     /// The largest message this side sends, where its transport is sized for no larger one. A
@@ -790,7 +732,7 @@ impl WebsocketSignalingSession {
         Ok(())
     }
 
-    /// Run the handshake, streaming payload frames to `connector` once `ACCEPT DATA` opens the relay.
+    /// Run the handshake, delivering payload frames to `host` once `ACCEPT DATA` opens the relay.
     ///
     /// Steps run strictly in order. Frames that arrive before the relay is open are not payload
     /// yet and are dropped, so nothing accumulates in memory and nothing reaches the relay from a
@@ -798,24 +740,30 @@ impl WebsocketSignalingSession {
     pub async fn run<S, D>(
         &self,
         websocket: &mut WebSocketStream<S>,
-        connector: &D,
+        host: &WebsocketSignalingHost<'_, D>,
     ) -> error_stack::Result<(), WebsocketSignalingError>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
-        D: SignalingDataEmitter,
+        D: for<'socket> WebsocketSignalingDelivery<
+                WebsocketSessionSocket<'socket, S>,
+                WebsocketSignalingError,
+            >,
     {
-        self.run_on_socket(&mut WebsocketSessionSocket::new(websocket), connector)
+        self.run_on_socket(&mut WebsocketSessionSocket::new(websocket), host)
             .await
     }
 
     pub async fn run_on_socket<S, D>(
         &self,
         websocket: &mut WebsocketSessionSocket<'_, S>,
-        connector: &D,
+        host: &WebsocketSignalingHost<'_, D>,
     ) -> error_stack::Result<(), WebsocketSignalingError>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
-        D: SignalingDataEmitter,
+        D: for<'socket> WebsocketSignalingDelivery<
+                WebsocketSessionSocket<'socket, S>,
+                WebsocketSignalingError,
+            >,
     {
         // Outlives the timed future so a timeout can name what the current step was waiting on.
         let mut pending: Vec<&Arc<StatefulJaqProgram>> = Vec::new();
@@ -828,7 +776,7 @@ impl WebsocketSignalingSession {
             "Bounds the wait by the operation's deadline",
             time::timeout(
                 self.protocol.timeout,
-                self.run_steps(websocket, &mut pending, &mut session, connector),
+                self.run_steps(websocket, &mut pending, &mut session, host),
             )
         )
         .await;
@@ -850,11 +798,14 @@ impl WebsocketSignalingSession {
         websocket: &mut WebsocketSessionSocket<'_, S>,
         pending: &mut Vec<&'a Arc<StatefulJaqProgram>>,
         session: &mut SessionState,
-        connector: &D,
+        host: &WebsocketSignalingHost<'_, D>,
     ) -> error_stack::Result<(), WebsocketSignalingError>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
-        D: SignalingDataEmitter,
+        D: for<'socket> WebsocketSignalingDelivery<
+                WebsocketSessionSocket<'socket, S>,
+                WebsocketSignalingError,
+            >,
     {
         let mut sent = 0usize;
 
@@ -879,7 +830,7 @@ impl WebsocketSignalingSession {
                 CompiledSignalingStep::Wait(wait) => {
                     pending.clear();
                     pending.extend(wait.matchers.iter());
-                    self.wait_for_step(websocket, wait, pending, session, connector)
+                    self.wait_for_step(websocket, wait, pending, session, host)
                         .await?;
                     // Completing a marked step means the peer is streaming: open the relay so
                     // later frames flow while the remaining steps continue.
@@ -899,11 +850,14 @@ impl WebsocketSignalingSession {
         step: &'a CompiledWaitStep,
         pending: &mut Vec<&'a Arc<StatefulJaqProgram>>,
         session: &mut SessionState,
-        connector: &D,
+        host: &WebsocketSignalingHost<'_, D>,
     ) -> error_stack::Result<(), WebsocketSignalingError>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
-        D: SignalingDataEmitter,
+        D: for<'socket> WebsocketSignalingDelivery<
+                WebsocketSessionSocket<'socket, S>,
+                WebsocketSignalingError,
+            >,
     {
         while !pending.is_empty() {
             nervix_primitives::task::consume_budget().await;
@@ -934,7 +888,7 @@ impl WebsocketSignalingSession {
 
             let is_text = frame.frame_type() == nervix_models::WebsocketsFrameType::Text;
             let Some(value) = self.protocol.decode_frame(frame.payload(), is_text) else {
-                session.stream(frame, connector, websocket).await?;
+                session.stream(frame, host, websocket).await?;
                 continue;
             };
 
@@ -951,7 +905,7 @@ impl WebsocketSignalingSession {
                 .iter()
                 .position(|matcher| matcher_is_satisfied(matcher, &value, &session.state))
             else {
-                session.stream(frame, connector, websocket).await?;
+                session.stream(frame, host, websocket).await?;
                 continue;
             };
 
@@ -1048,6 +1002,7 @@ mod representation_tests;
 )]
 mod tests {
     use error_stack::FrameKind;
+    use nervix_connector_fake::FakeWebsocketSignalingHost;
     use nervix_primitives::{
         sync::{StdArc, blocking::Mutex},
         time::error::Elapsed,
@@ -1092,28 +1047,6 @@ mod tests {
 
     fn programs(texts: &[&str]) -> Vec<String> {
         texts.iter().map(|program| program.to_string()).collect()
-    }
-
-    /// Records what reached ingestion, and when relative to the handshake finishing.
-    #[derive(Default)]
-    struct RecordingEmitter {
-        accepted: StdArc<Mutex<Vec<WebsocketDataFrame>>>,
-    }
-
-    impl RecordingEmitter {
-        fn accepted(&self) -> Vec<Vec<u8>> {
-            self.accepted
-                .lock()
-                .iter()
-                .map(|frame| frame.payload().to_vec())
-                .collect()
-        }
-    }
-
-    impl SignalingDataEmitter for RecordingEmitter {
-        async fn accept(&self, frame: WebsocketDataFrame) {
-            self.accepted.lock().push(frame);
-        }
     }
 
     /// What a step waits for when it waits for `matchers` alone.
@@ -1601,17 +1534,16 @@ mod tests {
     async fn run_against_peer(
         plan: SignalingPlan,
         steps: Vec<PeerStep>,
-    ) -> error_stack::Result<Vec<Vec<u8>>, WebsocketSignalingError> {
-        let connector = RecordingEmitter::default();
-        run_against_peer_with(plan, steps, &connector)
-            .await
-            .map(|()| connector.accepted())
+    ) -> error_stack::Result<Vec<WebsocketDataFrame>, WebsocketSignalingError> {
+        let host = FakeWebsocketSignalingHost::default();
+        run_against_peer_with(plan, steps, &host).await?;
+        Ok(host.accepted_frames())
     }
 
     async fn run_against_peer_with(
         plan: SignalingPlan,
         steps: Vec<PeerStep>,
-        connector: &RecordingEmitter,
+        host: &FakeWebsocketSignalingHost,
     ) -> error_stack::Result<(), WebsocketSignalingError> {
         let (server_io, client_io) = tokio::io::duplex(8 * 1024);
         let compiled = CompiledSignalingProtocol::compile(plan)
@@ -1653,7 +1585,7 @@ mod tests {
 
         let mut websocket = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
         let result = WebsocketSignalingSession::new(compiled)
-            .run(&mut websocket, connector)
+            .run(&mut websocket, &host.host())
             .await;
         peer.abort();
         if let Some(failure) = failure.lock().clone() {
@@ -1785,7 +1717,7 @@ mod tests {
 
     #[nervix_primitives::test]
     async fn accept_data_opens_the_relay_mid_handshake() {
-        let connector = RecordingEmitter::default();
+        let host = FakeWebsocketSignalingHost::default();
         let error = run_against_peer_with(
             SignalingPlan {
                 accept_data: false,
@@ -1808,7 +1740,7 @@ mod tests {
                 // Arrives after the relay opens, so it streams even though the handshake goes on.
                 PeerStep::Send(Message::Text(r#"{"seq":2}"#.to_string())),
             ],
-            &connector,
+            &host,
         )
         .await
         .expect_err("the second subscription is never acknowledged");
@@ -1821,16 +1753,16 @@ mod tests {
             "unexpected error: {error}"
         );
         // Only the frame that arrived after the relay opened reached it.
-        assert_eq!(connector.accepted(), vec![br#"{"seq":2}"#.to_vec()]);
         assert_eq!(
-            *connector.accepted.lock(),
+            host.accepted_frames(),
             vec![WebsocketDataFrame::Text(r#"{"seq":2}"#.to_string())]
         );
     }
 
     #[nervix_primitives::test]
     async fn accept_data_on_connect_streams_from_the_first_frame() {
-        let connector = RecordingEmitter::default();
+        let host = FakeWebsocketSignalingHost::default();
+        let opaque_payload = vec![0, 255];
         let error = run_against_peer_with(
             SignalingPlan {
                 // The relay is open before anything is negotiated.
@@ -1843,8 +1775,9 @@ mod tests {
             vec![
                 PeerStep::Expect(r#"{"op": "subscribe"}"#.to_string()),
                 PeerStep::Send(Message::Binary(br#"{"seq":1}"#.to_vec())),
+                PeerStep::Send(Message::Binary(opaque_payload.clone())),
             ],
-            &connector,
+            &host,
         )
         .await
         .expect_err("the subscription is never acknowledged");
@@ -1856,10 +1789,12 @@ mod tests {
             ),
             "unexpected error: {error}"
         );
-        assert_eq!(connector.accepted(), vec![br#"{"seq":1}"#.to_vec()]);
         assert_eq!(
-            *connector.accepted.lock(),
-            vec![WebsocketDataFrame::Binary(br#"{"seq":1}"#.to_vec())]
+            host.accepted_frames(),
+            vec![
+                WebsocketDataFrame::Binary(br#"{"seq":1}"#.to_vec()),
+                WebsocketDataFrame::Binary(opaque_payload),
+            ]
         );
     }
 
@@ -1898,7 +1833,7 @@ mod tests {
 
     #[nervix_primitives::test]
     async fn payload_is_dropped_when_the_opening_step_is_never_satisfied() {
-        let connector = RecordingEmitter::default();
+        let host = FakeWebsocketSignalingHost::default();
         let error = run_against_peer_with(
             SignalingPlan {
                 accept_data: false,
@@ -1915,7 +1850,7 @@ mod tests {
                 // The marked matcher is never satisfied, so ingestion never opens.
                 PeerStep::Send(Message::Text(r#"{"seq":1}"#.to_string())),
             ],
-            &connector,
+            &host,
         )
         .await
         .expect_err("the first subscription is never acknowledged");
@@ -1928,7 +1863,7 @@ mod tests {
             "unexpected error: {error}"
         );
         assert!(
-            connector.accepted().is_empty(),
+            host.accepted_frames().is_empty(),
             "payload must not reach the relay before a step opens it"
         );
     }

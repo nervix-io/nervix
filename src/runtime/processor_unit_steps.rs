@@ -412,6 +412,7 @@ fn checkpointed_lifecycle(
     let payload = encode_branch_lru_snapshot(&instances.snapshot_entries())
         .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?;
     Ok(PersistedRuntimeStateEntry {
+        lineage: nervix_models::CheckpointLineage::new(0),
         lsm: instances.version(),
         payload,
     })

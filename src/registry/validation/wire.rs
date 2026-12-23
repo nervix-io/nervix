@@ -252,6 +252,7 @@ pub(in crate::registry) fn ensure_codec_schema_compatibility(
     schema: &CreateSchema,
     encoding_rules: &[CodecEncodingRule],
 ) -> Result<(), Report<RegistryError>> {
+    ensure_codec_carries_no_decimal(domain, identifier, schema)?;
     let field_encodings = if let ResolvedCodecWireFormat::Syslog = wire_format {
         if !encoding_rules.is_empty() {
             return Err(Report::new(RegistryError::InvalidModel {
@@ -315,6 +316,25 @@ pub(in crate::registry) fn ensure_codec_schema_compatibility(
             }
         }
     }
+}
+
+/// Refuses a codec whose internal schema holds a `DECIMAL`, alone or as a list element, naming the
+/// first such field: no wire schema binds a decimal, and no JAQ or protobuf view shows one.
+fn ensure_codec_carries_no_decimal(
+    domain: &DomainName,
+    identifier: &ModelName,
+    schema: &CreateSchema,
+) -> Result<(), Report<RegistryError>> {
+    for field in &schema.fields {
+        if field.ty.holds_decimal() {
+            return Err(Report::new(RegistryError::CodecDecimalField {
+                domain: domain.clone(),
+                codec: identifier.clone(),
+                field: field.name.clone(),
+            }));
+        }
+    }
+    Ok(())
 }
 
 fn ensure_codec_jaq_programs(
@@ -814,7 +834,6 @@ fn ty_is_integer(ty: &ParseAsType) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
 
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_models::{
@@ -825,13 +844,12 @@ mod tests {
 
     use super::*;
     use crate::registry::{
-        storage::Registry,
         test_fixtures::{
             avro_codec, avro_wire_schema_with_type, client_model, codec, emitter, ingestor,
             jaq_native_codec, json_wire_schema_with_type, named, protobuf_codec, relay,
-            rfc3339_json_codec_for_field, schema, syslog_client, syslog_codec, temp_db_path,
-            wire_schema,
+            rfc3339_json_codec_for_field, schema, syslog_client, syslog_codec, wire_schema,
         },
+        view::Registry,
     };
     #[derive(Debug)]
     enum CodecTypeCase {
@@ -1027,8 +1045,7 @@ mod tests {
 
     #[test]
     fn ingestor_rejects_codec_without_decode_capability() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         let error = registry
@@ -1051,14 +1068,11 @@ mod tests {
             ),
             "unexpected error: {error:#}"
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn emitter_rejects_codec_without_encode_capability() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         let error = registry
@@ -1081,14 +1095,11 @@ mod tests {
             ),
             "unexpected error: {error:#}"
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn apply_batch_rejects_incompatible_codec_schema() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         let err = registry
@@ -1115,14 +1126,11 @@ mod tests {
             err.current_context(),
             RegistryError::IncompatibleSchema { .. }
         ));
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn syslog_codec_accepts_an_exact_subset_of_its_field_contract() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         registry
@@ -1157,8 +1165,6 @@ mod tests {
                 ],
             )
             .expect("an exact SYSLOG field subset should be accepted");
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
@@ -1192,8 +1198,7 @@ mod tests {
                 "SYSLOG schema field 'payload' is outside the fixed field contract",
             ),
         ] {
-            let path = temp_db_path();
-            let registry = Registry::open(&path).expect("registry should open");
+            let registry = Registry::new();
             let domain = DomainName::parse("default").expect("valid domain");
             let error = registry
                 .apply_batch(
@@ -1212,14 +1217,12 @@ mod tests {
                 format!("{error:#}").contains(expected_reason),
                 "unexpected error: {error:#}"
             );
-            let _ = fs::remove_dir_all(path);
         }
     }
 
     #[test]
     fn syslog_emitter_requires_priority_and_message_fields() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
         let Model::Emitter(mut emitter) = emitter("emit", "events", "syslog_codec", "syslog_out")
         else {
@@ -1267,8 +1270,6 @@ mod tests {
             rendered.contains("missing required fields facility, severity"),
             "{rendered}"
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     /// One wire field type of any declared format.
@@ -1491,7 +1492,8 @@ mod tests {
                 counts.clone(),
             ),
         ];
-        let mut types = ParseAsType::scalar_variants().to_vec();
+        // Every scalar kind, a DECIMAL among them, which no codec binds by any wire type or rule.
+        let mut types = every_scalar_type();
         types.extend(lists);
         let wires = [
             Json(JsonType::String),
@@ -1677,7 +1679,7 @@ mod tests {
             Some(CodecEncoding::Base64),
         ];
         for item in AvroType::scalar_variants() {
-            for element in ParseAsType::scalar_variants() {
+            for element in &every_scalar_type() {
                 for encoding in encodings {
                     let scalar = CodecBindingCase::new(
                         WireCase::Avro(item.clone()),
@@ -1700,6 +1702,40 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// One type of every scalar kind, a `DECIMAL` of ten digits, two after the point, for its kind.
+    fn every_scalar_type() -> Vec<ParseAsType> {
+        let decimal =
+            nervix_models::DecimalType::new(10, 2).assured("ten digits, two after the point");
+        nervix_models::ScalarKind::ALL
+            .into_iter()
+            .map(|kind| kind.with_decimal(decimal))
+            .collect()
+    }
+
+    #[test]
+    fn a_codec_whose_schema_holds_a_decimal_at_any_depth_is_refused_naming_the_field() {
+        let decimal = ParseAsType::Decimal(
+            nervix_models::DecimalType::new(40, 4).assured("forty digits, four after the point"),
+        );
+        for internal in [
+            decimal.clone(),
+            ParseAsType::Vec {
+                element: Box::new(decimal),
+            },
+        ] {
+            let error = CodecBindingCase::new(WireCase::Json(JsonType::String), internal, None)
+                .validate()
+                .expect_err("no codec carries a DECIMAL");
+            assert!(
+                matches!(
+                    error.current_context(),
+                    RegistryError::CodecDecimalField { field, .. } if field.as_str() == "value"
+                ),
+                "{error:#}"
+            );
         }
     }
 
@@ -2052,8 +2088,7 @@ mod tests {
         #[case] expected: CodecTypeExpectation,
     ) {
         let case = format!("{codec_type:?}");
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
         let result = registry.apply_batch(&domain, codec_type.models());
 
@@ -2079,14 +2114,11 @@ mod tests {
                 );
             }
         }
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn apply_batch_rejects_wire_and_internal_optionality_mismatch() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         let err = registry
@@ -2122,14 +2154,11 @@ mod tests {
             format!("{err:#}").contains("optionality mismatch"),
             "unexpected error: {err:#}"
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn ingestor_rejects_protobuf_codec_without_decode_capability() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         let error = registry
@@ -2152,14 +2181,11 @@ mod tests {
             ),
             "unexpected error: {error:#}"
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn emitter_rejects_protobuf_codec_without_encode_capability() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         let error = registry
@@ -2182,8 +2208,6 @@ mod tests {
             ),
             "unexpected error: {error:#}"
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     /// Every codec the schemaful codec properties generate is one this validation accepts, so the

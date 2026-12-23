@@ -74,8 +74,8 @@ impl OnnxSessionOptions {
     )]
     const INSPECTION_WORKING_MEMORY: InferencerWorkingMemory = InferencerWorkingMemory::Released;
 
-    /// A builder for the session one branch runs its model in, keeping the working memory
-    /// its inferencer states.
+    /// A builder for the session a node runs a model in for every branch that runs it, keeping the
+    /// working memory their inferencers state.
     pub(crate) fn inference(
         environment: &Environment,
         working_memory: InferencerWorkingMemory,
@@ -90,7 +90,9 @@ impl OnnxSessionOptions {
         Self::builder(environment, Self::INSPECTION_WORKING_MEMORY)
     }
 
-    /// A session builder in `environment` with every option above.
+    /// A session builder with every option above, for a session in `environment`: `ort` creates
+    /// every session in the environment the process committed, which a node's startup load did, so
+    /// a caller shows that load happened by handing over its environment.
     ///
     /// The working memory sets two of ONNX Runtime's options together. `Retained` keeps the CPU
     /// memory arena, the pool a session takes intermediate tensors from and never shrinks, and
@@ -103,26 +105,18 @@ impl OnnxSessionOptions {
     /// refusal is then an error here, where registering it through `with_execution_providers`
     /// would only log the refusal and leave the arena on, and log every success at info level.
     fn builder(
-        environment: &Environment,
+        _environment: &Environment,
         working_memory: InferencerWorkingMemory,
     ) -> error_stack::Result<SessionBuilder, ort::Error> {
         let keeps_working_memory = match working_memory {
             InferencerWorkingMemory::Released => false,
             InferencerWorkingMemory::Retained => true,
         };
-        let builder = Session::builder(environment)?;
-        let builder = builder
-            .with_intra_threads(Self::THREADS)
-            .map_err(ort::Error::<()>::from)?;
-        let builder = builder
-            .with_inter_threads(Self::THREADS)
-            .map_err(ort::Error::<()>::from)?;
-        let builder = builder
-            .with_optimization_level(Self::GRAPH_OPTIMIZATION)
-            .map_err(ort::Error::<()>::from)?;
-        let mut builder = builder
-            .with_memory_pattern(keeps_working_memory)
-            .map_err(ort::Error::<()>::from)?;
+        let mut builder = Session::builder()?;
+        builder.with_intra_threads(Self::THREADS)?;
+        builder.with_inter_threads(Self::THREADS)?;
+        builder.with_optimization_level(Self::GRAPH_OPTIMIZATION)?;
+        builder.with_memory_pattern(keeps_working_memory)?;
         CPU::default()
             .with_arena_allocator(keeps_working_memory)
             .register(&mut builder)?;

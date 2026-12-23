@@ -76,6 +76,7 @@ impl<'a> Listings<'a> {
         let mut revised = Vec::with_capacity(count);
         for _ in 0..count {
             revised.push(BranchCheckpointRevision {
+                lineage: nervix_models::CheckpointLineage::new(0),
                 branch_key: self.arbitrary.remote_branch_key(),
                 state: self.state(),
                 lsm: self.number(),
@@ -134,6 +135,7 @@ impl<'a> Listings<'a> {
                 .push(nervix_models::RemoteBranchKey::Direct(key.into()));
         } else {
             page.revised.push(BranchCheckpointRevision {
+                lineage: nervix_models::CheckpointLineage::new(0),
                 branch_key: nervix_models::RemoteBranchKey::Direct((key).into()),
                 state: self.state(),
                 lsm: self.number(),
@@ -274,6 +276,7 @@ fn owner_listing_value_and_cursor_boundaries() {
             removed: vec![nervix_models::RemoteBranchKey::Unparametrized, key.clone()],
             revised: vec![
                 BranchCheckpointRevision {
+                    lineage: nervix_models::CheckpointLineage::new(0),
                     branch_key: key.clone(),
                     state: RuntimeState::WasmProcessor {
                         schema: SchemaFingerprint::from_digest([u8::MAX; 32]),
@@ -283,6 +286,7 @@ fn owner_listing_value_and_cursor_boundaries() {
                     lsm: u64::MAX,
                 },
                 BranchCheckpointRevision {
+                    lineage: nervix_models::CheckpointLineage::new(0),
                     branch_key: nervix_models::RemoteBranchKey::Unparametrized,
                     state: RuntimeState::WindowProcessor {
                         schema: SchemaFingerprint::from_digest([0; 32]),

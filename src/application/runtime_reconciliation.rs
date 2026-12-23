@@ -71,6 +71,7 @@ pub(in crate::application) struct RuntimeReconciliation {
     retry_interval: Duration,
     schedules: watch::Receiver<u64>,
     domains: watch::Receiver<u64>,
+    placements: watch::Receiver<u64>,
     shutdown: CancellationToken,
 }
 
@@ -78,6 +79,7 @@ impl RuntimeReconciliation {
     pub(in crate::application) fn new(
         schedules: watch::Receiver<u64>,
         domains: watch::Receiver<u64>,
+        placements: watch::Receiver<u64>,
         shutdown: CancellationToken,
         retry_interval: Duration,
     ) -> Self {
@@ -85,12 +87,13 @@ impl RuntimeReconciliation {
             retry_interval,
             schedules,
             domains,
+            placements,
             shutdown,
         }
     }
 
-    /// Applies current admitted state initially and after either committed input changes. The
-    /// caller reads committed inputs afresh and owns cancellation during an installation. Each
+    /// Applies current admitted state initially and after a schedule, domain or placement change.
+    /// The caller reads committed inputs afresh and owns cancellation during an installation. Each
     /// attempt takes and returns its local observation state, including after a refusal.
     pub(in crate::application) async fn run<State, Apply, Applying>(
         mut self,
@@ -116,6 +119,7 @@ impl RuntimeReconciliation {
             // application is pending must still wake the next attempt, even if this one succeeds.
             drop(self.schedules.borrow_and_update());
             drop(self.domains.borrow_and_update());
+            drop(self.placements.borrow_and_update());
             let (updated_state, outcome) = apply(state).await;
             state = updated_state;
             let refusal = outcome.err();
@@ -134,6 +138,11 @@ impl RuntimeReconciliation {
                     }
                 }
                 changed = self.domains.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                changed = self.placements.changed() => {
                     if changed.is_err() {
                         return;
                     }
@@ -183,6 +192,7 @@ mod tests {
     async fn failure_retries_on_the_admission_cadence_and_success_waits_for_an_update() {
         let (_schedules, schedule_rx) = watch::channel(0);
         let (_domains, domain_rx) = watch::channel(0);
+        let (_placements, placement_rx) = watch::channel(0);
         let shutdown = CancellationToken::new();
         let task_shutdown = shutdown.clone();
         let (attempts, mut observed) = mpsc::channel(4);
@@ -190,6 +200,7 @@ mod tests {
             RuntimeReconciliation::new(
                 schedule_rx,
                 domain_rx,
+                placement_rx,
                 task_shutdown,
                 nervix_models::NodeOperationalCapabilities::default()
                     .control_plane
@@ -231,11 +242,13 @@ mod tests {
     }
 
     #[nervix_primitives::test(start_paused = true)]
-    async fn schedule_and_domain_updates_preempt_the_retry_with_current_inputs() {
+    async fn schedule_domain_and_placement_updates_preempt_the_retry_with_current_inputs() {
         let (schedules, schedule_rx) = watch::channel(0);
         let (domains, domain_rx) = watch::channel(0);
+        let (placements, placement_rx) = watch::channel(0);
         let current_schedule = schedule_rx.clone();
         let current_domain = domain_rx.clone();
+        let current_placement = placement_rx.clone();
         let shutdown = CancellationToken::new();
         let task_shutdown = shutdown.clone();
         let (attempts, mut observed) = mpsc::channel(4);
@@ -244,13 +257,18 @@ mod tests {
             RuntimeReconciliation::new(
                 schedule_rx,
                 domain_rx,
+                placement_rx,
                 task_shutdown,
                 nervix_models::NodeOperationalCapabilities::default()
                     .control_plane
                     .runtime_state_retry_interval(),
             )
             .run(None, (), move |()| {
-                let inputs = (*current_schedule.borrow(), *current_domain.borrow());
+                let inputs = (
+                    *current_schedule.borrow(),
+                    *current_domain.borrow(),
+                    *current_placement.borrow(),
+                );
                 let attempts = attempts.clone();
                 async move {
                     attempts.send(inputs).await.assured(
@@ -262,15 +280,19 @@ mod tests {
             .await;
         });
 
-        assert_eq!(observed.recv().await, Some((0, 0)));
+        assert_eq!(observed.recv().await, Some((0, 0, 0)));
         schedules
             .send(1)
             .assured("the supervisor and callback retain schedule receivers until shutdown");
-        assert_eq!(observed.recv().await, Some((1, 0)));
+        assert_eq!(observed.recv().await, Some((1, 0, 0)));
         domains
             .send(2)
             .assured("the supervisor and callback retain domain receivers until shutdown");
-        assert_eq!(observed.recv().await, Some((1, 2)));
+        assert_eq!(observed.recv().await, Some((1, 2, 0)));
+        placements
+            .send(3)
+            .assured("the supervisor and callback retain placement receivers until shutdown");
+        assert_eq!(observed.recv().await, Some((1, 2, 3)));
         assert_eq!(started.elapsed(), Duration::ZERO);
         shutdown.cancel();
         task.await
@@ -281,8 +303,10 @@ mod tests {
     async fn updates_during_an_installation_are_not_lost_when_it_succeeds() {
         let (schedules, schedule_rx) = watch::channel(0);
         let (domains, domain_rx) = watch::channel(0);
+        let (placements, placement_rx) = watch::channel(0);
         let current_schedule = schedule_rx.clone();
         let current_domain = domain_rx.clone();
+        let current_placement = placement_rx.clone();
         let shutdown = CancellationToken::new();
         let task_shutdown = shutdown.clone();
         let (attempts, mut observed) = mpsc::channel(4);
@@ -293,13 +317,18 @@ mod tests {
             RuntimeReconciliation::new(
                 schedule_rx,
                 domain_rx,
+                placement_rx,
                 task_shutdown,
                 nervix_models::NodeOperationalCapabilities::default()
                     .control_plane
                     .runtime_state_retry_interval(),
             )
             .run(None, (), move |()| {
-                let inputs = (*current_schedule.borrow(), *current_domain.borrow());
+                let inputs = (
+                    *current_schedule.borrow(),
+                    *current_domain.borrow(),
+                    *current_placement.borrow(),
+                );
                 let attempts = attempts.clone();
                 let released = released.take();
                 async move {
@@ -317,17 +346,20 @@ mod tests {
             .await;
         });
 
-        assert_eq!(observed.recv().await, Some((0, 0)));
+        assert_eq!(observed.recv().await, Some((0, 0, 0)));
         schedules
             .send(1)
             .assured("the supervisor and callback retain schedule receivers until shutdown");
         domains
             .send(2)
             .assured("the supervisor and callback retain domain receivers until shutdown");
+        placements
+            .send(3)
+            .assured("the supervisor and callback retain placement receivers until shutdown");
         release
             .send(())
             .assured("the first installation retains its release receiver until this send");
-        assert_eq!(observed.recv().await, Some((1, 2)));
+        assert_eq!(observed.recv().await, Some((1, 2, 3)));
         assert_eq!(started.elapsed(), Duration::ZERO);
         nervix_primitives::task::yield_now().await;
         assert!(observed.try_recv().is_err());
@@ -340,6 +372,7 @@ mod tests {
     async fn shutdown_ends_a_failed_attempts_wait_without_another_attempt() {
         let (_schedules, schedule_rx) = watch::channel(0);
         let (_domains, domain_rx) = watch::channel(0);
+        let (_placements, placement_rx) = watch::channel(0);
         let shutdown = CancellationToken::new();
         let task_shutdown = shutdown.clone();
         let (attempts, mut observed) = mpsc::channel(4);
@@ -348,6 +381,7 @@ mod tests {
             RuntimeReconciliation::new(
                 schedule_rx,
                 domain_rx,
+                placement_rx,
                 task_shutdown,
                 nervix_models::NodeOperationalCapabilities::default()
                     .control_plane
@@ -375,15 +409,17 @@ mod tests {
 
     #[nervix_primitives::test(start_paused = true)]
     async fn closed_committed_inputs_end_the_supervisor() {
-        for close_schedule in [true, false] {
+        for close_input in 0..3 {
             nervix_primitives::task::consume_budget().await;
             let (schedules, schedule_rx) = watch::channel(0);
             let (domains, domain_rx) = watch::channel(0);
+            let (placements, placement_rx) = watch::channel(0);
             let shutdown = CancellationToken::new();
             let task = nervix_primitives::task::spawn(async move {
                 RuntimeReconciliation::new(
                     schedule_rx,
                     domain_rx,
+                    placement_rx,
                     shutdown,
                     nervix_models::NodeOperationalCapabilities::default()
                         .control_plane
@@ -392,10 +428,10 @@ mod tests {
                 .run(None, (), |()| async { ((), Ok(())) })
                 .await;
             });
-            if close_schedule {
-                drop(schedules);
-            } else {
-                drop(domains);
+            match close_input {
+                0 => drop(schedules),
+                1 => drop(domains),
+                _ => drop(placements),
             }
             task.await.assured(
                 "the controlled callbacks only use channel endpoints retained by this test",

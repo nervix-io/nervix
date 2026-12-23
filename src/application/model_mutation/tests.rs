@@ -145,7 +145,6 @@ async fn process_command_create_if_not_exists_returns_already_existed_for_models
             &DomainName::parse("default").expect("valid domain"),
             named::<ModelName>("notification"),
         )
-        .expect("registry get should succeed")
         .expect("schema should exist");
     assert_eq!(schema.fields.len(), 1);
     assert_eq!(schema.fields[0].name.as_str(), "user_id");
@@ -223,7 +222,6 @@ async fn process_command_rejects_implicit_semicolon_batch() {
                 &DomainName::parse("prod").expect("valid domain"),
                 named::<ModelName>("notification"),
             )
-            .expect("registry get should succeed")
             .is_none(),
         "implicit batch must not create later models"
     );
@@ -266,7 +264,6 @@ async fn process_command_batch_returns_prior_successes_before_error() {
                 &DomainName::parse("prod").expect("valid domain"),
                 named::<ModelName>("duplicated"),
             )
-            .expect("registry get should succeed")
             .is_none(),
         "queue preflight failure must not execute the admitted prefix"
     );
@@ -314,13 +311,9 @@ async fn process_command_model_create_batch_is_atomic_on_registry_failure() {
     ));
 
     let domain = DomainName::parse("prod").expect("valid domain");
-    let relay = registry
-        .get::<CreateRelay>(&domain, named::<ModelName>("notifications"))
-        .expect("registry get should succeed");
+    let relay = registry.get::<CreateRelay>(&domain, named::<ModelName>("notifications"));
     assert!(relay.is_none(), "failed model batch must not persist relay");
-    let schema = registry
-        .get::<CreateSchema>(&domain, named::<ModelName>("notification"))
-        .expect("registry get should succeed");
+    let schema = registry.get::<CreateSchema>(&domain, named::<ModelName>("notification"));
     assert!(
         schema.is_none(),
         "failed model batch must not persist schema"
@@ -375,14 +368,12 @@ async fn process_command_preserves_detached_deduplicator_and_emitter_modes() {
             &DomainName::parse("default").expect("valid domain"),
             ModelName::parse("passthrough").expect("valid model name"),
         )
-        .expect("registry get should succeed")
         .expect("deduplicator should exist");
     let emitter = registry
         .get::<CreateEmitter>(
             &DomainName::parse("default").expect("valid domain"),
             ModelName::parse("kafka_forward").expect("valid model name"),
         )
-        .expect("registry get should succeed")
         .expect("emitter should exist");
 
     assert_eq!(deduplicator.mode, AckMode::Detached);
@@ -436,7 +427,6 @@ async fn process_command_creates_junction_model() {
             &DomainName::parse("default").expect("valid domain"),
             ModelName::parse("join_streams").expect("valid model name"),
         )
-        .expect("registry get should succeed")
         .expect("junction should exist");
     assert_eq!(junction.from.relays().len(), 2);
     assert_eq!(
@@ -495,7 +485,6 @@ async fn process_command_creates_deduplicator_model() {
             &DomainName::parse("default").expect("valid domain"),
             ModelName::parse("dedup_txns").expect("valid model name"),
         )
-        .expect("registry get should succeed")
         .expect("deduplicator should exist");
     assert_eq!(
         deduplicator

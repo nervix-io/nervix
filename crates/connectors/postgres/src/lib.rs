@@ -1,10 +1,11 @@
 //! Postgres table emitter and its SQLx pooled client.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** The driver's pool configuration and connection policy, plus the table emitter's
-//!   statement preparation, row bindings, insert outcomes and typed driver errors.
-//! - **Depends on.** The connector contract, the validated table plan and client options, and
-//!   SQLx. The emitter receives a pool lease through its host handle.
+//! - **Owns.** The driver's pool configuration and connection policy, what is wrong with the TLS
+//!   files the driver refused, plus the table emitter's statement preparation, row bindings, insert
+//!   outcomes and typed driver errors.
+//! - **Depends on.** The connector contract, the validated table plan and client options, the
+//!   node's bounded executor and SQLx. The emitter receives a pool lease through its host handle.
 //! - **Must not know.** Graph routing, registry state, placement, pool sharing across emitters,
 //!   or the host's flush and retry policy.
 

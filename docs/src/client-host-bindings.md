@@ -195,9 +195,10 @@ and acknowledgement boundaries.
 
 PyCapsules share Arrow array buffers across the language boundary; this does not remove IPC encoding
 or transport copies. Ruby and Java bulk arrays copy, while their retained native buffer views
-borrow. Widths, float bits, signed DATETIME and DURATION nanoseconds, embedded NULs and non-UTF-8
-bytes survive their declared mappings; Java uses a `long`'s bits for unsigned 64-bit values. No
-binding introduces row-map payloads, implicit numeric conversions or per-cell callbacks from Rust.
+borrow. Widths, float bits, signed DATETIME and DURATION nanoseconds, every digit of a DECIMAL,
+embedded NULs and non-UTF-8 bytes survive their declared mappings; Java uses a `long`'s bits for
+unsigned 64-bit values. No binding introduces row-map payloads, implicit numeric conversions or
+per-cell callbacks from Rust.
 
 ## Typed Inspection
 
@@ -210,6 +211,13 @@ Absent variant fields remain absent, and zero-valued revisions or positions rema
 Pointer/length accessors preserve empty values and embedded NUL bytes. No binding derives this
 typed result from the display message. The registered host suites exercise exact values, staged
 inspection and revert, and views retained after their outcome is released.
+
+`Outcome::node_inspection()` supplies an independently retained `NodeInspection` for `SHOW NODES`:
+the node names in order and the lossless JSON of the verified envelope, the one projection of a
+node's held memory. Each held-memory line names its holder there by its schema name, such as
+`"State"`. No binding derives a figure from the display message. The registered host suites hold every
+node's `State` line to the figure the text of the same reply shows, after a materialized relay keeps
+a row.
 
 `Outcome::drop_report()` and `Outcome::stop_report()` supply independently retained views of the
 typed reports a `DROP` and a `STOP` return beside their text. Every native binding exposes the same

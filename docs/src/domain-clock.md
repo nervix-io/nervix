@@ -127,8 +127,10 @@ under a later generation, both as `domain stopped`; a producer never carries bat
 generation into the next.
 
 The internal pause used while altering a running model does not establish a generation. It keeps
-the mapping and authority active while ingestion and generators are withheld, so logical time and
-already-armed deadlines continue through the quiesce cycle.
+the mapping and authority active while new intake and generators are withheld, so logical time and
+already-armed deadlines continue through the quiesce cycle. Work an ingestor took in before its
+quiesce engaged takes its ingestion time from that running mapping as it reaches the graph; the
+clock never refuses it.
 
 ## Authority Selection And Reconciliation
 
@@ -337,8 +339,8 @@ handles bound to its domain and lifecycle generation. Control-plane synchronizat
 installation change into that allocation by atomically replacing the complete installation, then
 notifies logical waiters. This makes a lifecycle change visible to every existing handle and gives
 logical waiters one notification source to observe. The same immutable publication contains its
-pause state, lifecycle generation and last start point. Ingest groups read pause/admission and time
-from one publication. Kafka domain-offset polls and filtered subscriptions retain the lifecycle
+pause state, lifecycle generation and last start point. Ingest groups read admission and time from
+one publication, and a pause refuses neither: each ingestor's quiesce holds its new intake. Kafka domain-offset polls and filtered subscriptions retain the lifecycle
 allocation; a subscription reads its current installed generation even when it opened before
 START. Generators, processors and materialized relay tasks retain their generation-bound clock. These
 reads do not resolve the runtime's domain or execution registry again. A paused paced domain keeps
@@ -352,8 +354,8 @@ state travels with native checkpoints and backups, independently of clock author
 [Kafka ingestion](./ingestors.md#kafka) owns its acknowledgement and recovery contract.
 
 A pause-only publication does not notify installation observers when it keeps the installed
-mapping unchanged; intake sees pause through the lifecycle publication while execution keeps its
-existing logical waiters and mapping.
+mapping unchanged; generators see pause through the lifecycle publication, and ingestors through
+their quiesce, while execution keeps its existing logical waiters and mapping.
 
 The local installation states have explicit meanings:
 

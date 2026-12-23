@@ -43,11 +43,6 @@ impl From<&DomainState> for DomainTaskState {
     }
 }
 
-pub(in crate::runtime) enum DomainIngestionRead {
-    Paused,
-    Available(DomainIngestionSnapshot),
-}
-
 impl DomainClockLifecycle {
     /// Subscriptions outlive a START and read the generation currently installed in this owner.
     pub(crate) fn execution_snapshot(&self) -> DomainClockAccessResult<DomainExecutionSnapshot> {
@@ -65,25 +60,24 @@ impl DomainClockLifecycle {
         clock.observe(source, &published.watermark)
     }
 
+    /// The ingestion time of the generation this owner has installed. A pause does not refuse it:
+    /// the pause holds new intake through each ingestor's quiesce and keeps the generation
+    /// installed, and the work an ingestor took in before its quiesce engaged takes its time from
+    /// that generation as it reaches the graph.
     pub(in crate::runtime) fn ingestion_read(
         &self,
-    ) -> DomainClockAccessResult<DomainIngestionRead> {
+    ) -> DomainClockAccessResult<DomainIngestionSnapshot> {
         let published = self.inner.published.load();
         let state = published.task_state.as_ref().ok_or_else(|| {
             Report::new(DomainClockAccessError::Missing {
                 domain: self.inner.domain.clone(),
             })
         })?;
-        if state.status == nervix_models::DomainStatus::Paused {
-            return Ok(DomainIngestionRead::Paused);
-        }
         let clock = DomainClock {
             inner: self.inner.clone(),
             generation: state.generation,
         };
-        Ok(DomainIngestionRead::Available(
-            clock.ingestion_snapshot_from(&published)?,
-        ))
+        clock.ingestion_snapshot_from(&published)
     }
 }
 
@@ -156,7 +150,7 @@ mod tests {
     use nervix_models::{DomainStatus, Timestamp};
 
     use super::*;
-    use crate::runtime::{domain, paced_domain_state};
+    use crate::runtime::{domain, named, paced_domain_state};
 
     #[test]
     fn a_retained_subscription_clock_follows_start_pause_restart_and_stop() {
@@ -202,12 +196,11 @@ mod tests {
                 .generation(),
             1
         );
-        assert!(matches!(
-            lifecycle
-                .ingestion_read()
-                .assured("the same publication suspends intake"),
-            DomainIngestionRead::Paused
-        ));
+        // The pause holds new intake through the ingestors' quiesce, not through the clock: work
+        // they admitted before it still takes its ingestion time from the same publication.
+        lifecycle
+            .ingestion_time(&domain, &named("source"))
+            .assured("an alteration pause keeps ingestion time for admitted work");
 
         state.status = DomainStatus::Running;
         state.start_version = 2;

@@ -142,6 +142,7 @@ start_server() {
     local stem="$2"
     local protocol="$3"
     local log="${tmp_dir}/server-${name}.log"
+    : >"${log}"
     timeout 60 openssl s_server -www -accept 127.0.0.1:0 -naccept 1 "${protocol}" -Verify 1 \
         -CAfile "${pki}/ca.pem" -cert "${pki}/${stem}.pem" -key "${pki}/${stem}-key.pem" \
         >"${log}" 2>&1 </dev/null &

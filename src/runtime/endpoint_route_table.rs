@@ -49,6 +49,14 @@ struct EndpointBindingLifetime<T> {
     intake: ArcSwapOption<T>,
     handoffs: TaskTracker,
     interrupted: CancellationToken,
+    /// Whether this lifetime stands in for an ingestor whose source stopped while the ingestor's
+    /// quiesce was engaged. It admits requests only into that quiesce, and the ingestor's next
+    /// source replaces it on every route when it binds.
+    stands_in: bool,
+    /// The stand-in this lifetime handed over to when its source stopped while its ingestor's
+    /// quiesce was engaged. Set before this lifetime ends, and never cleared, so a request that
+    /// still holds it reaches the stand-in.
+    successor: ArcSwapOption<EndpointBinding<T>>,
 }
 
 impl<T> Clone for EndpointBinding<T> {
@@ -86,25 +94,40 @@ impl<T> EndpointBinding<T> {
         &self.inner.identity
     }
 
-    /// Looks at the published intake for readiness and request metadata.
+    /// Looks at the published intake for readiness and request metadata: this lifetime's own while
+    /// its source runs, the stand-in's once the source stopped inside its ingestor's quiesce, and
+    /// none once it ended any other way.
     pub(super) fn intake(&self) -> Guard<Option<StdArc<T>>> {
-        self.inner.intake.load()
+        let intake = self.inner.intake.load();
+        if intake.is_some() {
+            return intake;
+        }
+        match &*self.inner.successor.load() {
+            Some(stand_in) => stand_in.intake(),
+            None => intake,
+        }
     }
 
     /// Borrows the intake until this request finishes its handoff. The tracker counts the token
-    /// before checking its closed bit, so a close either counts this handoff or refuses it.
+    /// before checking its closed bit, so a close either counts this handoff or refuses it. A
+    /// lifetime that handed over to a stand-in names it before it closes, so a request this
+    /// lifetime refuses then borrows from the stand-in, which never hands over in its turn.
     pub(super) fn borrow_for_handoff(
         &self,
     ) -> Option<(Guard<Option<StdArc<T>>>, TaskTrackerToken)> {
-        let intake = self.intake();
-        if intake.is_none() {
-            return None;
+        let intake = self.inner.intake.load();
+        if intake.is_some() {
+            let handoff = self.inner.handoffs.token();
+            if !self.inner.handoffs.is_closed() {
+                return Some((intake, handoff));
+            }
         }
-        let handoff = self.inner.handoffs.token();
-        if self.inner.handoffs.is_closed() {
-            return None;
-        }
-        Some((intake, handoff))
+        self.inner.successor.load().as_ref()?.borrow_for_handoff()
+    }
+
+    /// Whether this lifetime stands in for an ingestor whose source stopped inside its quiesce.
+    fn stands_in(&self) -> bool {
+        self.inner.stands_in
     }
 
     fn close_admission(&self) {
@@ -126,6 +149,18 @@ impl<T> EndpointBinding<T> {
     /// Whether this source lifetime ended, after which no route publishes it again.
     fn has_ended(&self) -> bool {
         self.inner.intake.load().is_none()
+    }
+
+    /// Whether this is a stand-in of `identity`.
+    fn stands_in_for(&self, identity: &DomainNodeRef) -> bool {
+        self.stands_in() && self.identity() == identity
+    }
+
+    /// Whether this is a source of the same identity as `binding`, other than `binding` itself.
+    fn is_other_source_of(&self, binding: &Self) -> bool {
+        !self.stands_in()
+            && self.identity() == binding.identity()
+            && !Arc::ptr_eq(&self.inner, &binding.inner)
     }
 
     /// Resolves if an enforced end interrupts this exact lifetime.
@@ -386,6 +421,91 @@ impl<T> EndpointRouteTable<T> {
         }
     }
 
+    /// Whether a route or the withdrawn routes hold a stand-in of `identity`. The scan visits every
+    /// route once, as the cold writers that derive a replacement table do.
+    fn has_stand_in(&self, identity: &DomainNodeRef) -> bool {
+        self.hosts.values().any(|paths| {
+            paths.values().any(|route| {
+                route
+                    .bindings
+                    .iter()
+                    .any(|binding| binding.stands_in_for(identity))
+            })
+        }) || self
+            .withdrawn
+            .get(&identity.domain)
+            .is_some_and(|withdrawn| {
+                withdrawn
+                    .bindings
+                    .iter()
+                    .any(|withdrawn_binding| withdrawn_binding.binding.stands_in_for(identity))
+            })
+    }
+
+    /// Takes every stand-in of `identity` off the routes and out of the withdrawn routes, and
+    /// returns them without ending them.
+    fn take_stand_ins(&mut self, identity: &DomainNodeRef) -> Vec<EndpointBinding<T>> {
+        let mut taken = Vec::new();
+        for paths in self.hosts.values_mut() {
+            for route in paths.values_mut() {
+                if !route
+                    .bindings
+                    .iter()
+                    .any(|binding| binding.stands_in_for(identity))
+                {
+                    continue;
+                }
+                Arc::make_mut(route).bindings.retain(|binding| {
+                    if binding.stands_in_for(identity) {
+                        taken.push(binding.clone());
+                        return false;
+                    }
+                    true
+                });
+            }
+        }
+        if let Some(withdrawn) = self.withdrawn.get_mut(&identity.domain) {
+            withdrawn.bindings.retain(|withdrawn_binding| {
+                if withdrawn_binding.binding.stands_in_for(identity) {
+                    taken.push(withdrawn_binding.binding.clone());
+                    return false;
+                }
+                true
+            });
+        }
+        taken
+    }
+
+    /// Takes every stand-in of `domain`'s ingestors off the routes, with the route each was on.
+    fn take_domain_stand_ins(
+        &mut self,
+        domain: &DomainName,
+    ) -> Vec<(HttpRouteKey, EndpointBinding<T>)> {
+        let mut taken = Vec::new();
+        for (host, paths) in &mut self.hosts {
+            for (path, route) in paths.iter_mut() {
+                let stands_in = |binding: &EndpointBinding<T>| {
+                    binding.stands_in() && &binding.identity().domain == domain
+                };
+                if !route.bindings.iter().any(stands_in) {
+                    continue;
+                }
+                let key = HttpRouteKey {
+                    host: host.clone(),
+                    path: path.clone(),
+                };
+                Arc::make_mut(route).bindings.retain(|binding| {
+                    if stands_in(binding) {
+                        taken.push((key.clone(), binding.clone()));
+                        return false;
+                    }
+                    true
+                });
+            }
+        }
+        taken
+    }
+
     fn remove_domain(&mut self, domain: &DomainName) {
         // A domain whose stop withdrew its routes ends them with every lifetime bound to them.
         if let Some(withdrawn) = self.withdrawn.remove(domain) {
@@ -466,6 +586,10 @@ impl<T> EndpointIntakeRoutes<T> {
         });
     }
 
+    /// Replaces every definition `domain` publishes with `definitions` and ends the lifetimes bound
+    /// to its routes. A stand-in of one of its ingestors stays on a route the domain still
+    /// publishes, so a request keeps following that ingestor's quiesce until its next source binds;
+    /// one whose route the domain no longer publishes ends.
     pub(super) fn replace_domain(
         &self,
         domain: &DomainName,
@@ -473,9 +597,22 @@ impl<T> EndpointIntakeRoutes<T> {
     ) {
         self.current.rcu(|current| {
             let mut next = current.as_ref().clone();
+            let stand_ins = next.take_domain_stand_ins(domain);
             next.remove_domain(domain);
             for (key, definition) in &definitions {
                 next.insert_definition(domain, key, definition);
+            }
+            for (key, stand_in) in stand_ins {
+                match next
+                    .hosts
+                    .get_mut(&key.host)
+                    .and_then(|paths| paths.get_mut(&key.path))
+                {
+                    Some(route) if route.definitions.contains_key(domain) => {
+                        Arc::make_mut(route).bindings.insert(stand_in);
+                    }
+                    Some(_) | None => stand_in.interrupt(),
+                }
             }
             next
         });
@@ -517,23 +654,34 @@ impl<T> EndpointIntakeRoutes<T> {
         });
     }
 
-    pub(super) fn bind(
-        &self,
-        identity: DomainNodeRef,
-        intake: T,
-        keys: &[HttpRouteKey],
-    ) -> EndpointBinding<T> {
-        let binding = EndpointBinding {
+    /// A new lifetime of `identity` that admits through `intake`.
+    fn lifetime(&self, identity: DomainNodeRef, intake: T, stands_in: bool) -> EndpointBinding<T> {
+        EndpointBinding {
             inner: Arc::new(EndpointBindingLifetime {
                 identity,
                 sequence: self.next_binding.fetch_add(1, Ordering::Relaxed),
                 intake: ArcSwapOption::from(Some(StdArc::new(intake))),
                 handoffs: TaskTracker::new(),
                 interrupted: CancellationToken::new(),
+                stands_in,
+                successor: ArcSwapOption::empty(),
             }),
-        };
+        }
+    }
+
+    /// Binds `intake` of `identity` to every route of `keys` its domain publishes. A source binding
+    /// replaces every stand-in of its identity, without ending them: a request that still holds
+    /// one keeps reaching the quiesce, whose payloads this source's replay delivers.
+    pub(super) fn bind(
+        &self,
+        identity: DomainNodeRef,
+        intake: T,
+        keys: &[HttpRouteKey],
+    ) -> EndpointBinding<T> {
+        let binding = self.lifetime(identity, intake, false);
         self.current.rcu(|current| {
             let mut next = current.as_ref().clone();
+            next.take_stand_ins(binding.identity());
             // A binding of a domain whose stop withdrew its routes waits with them, and is published
             // with them if the stop is called off.
             if let Some(withdrawn) = next.withdrawn.get_mut(&binding.identity().domain) {
@@ -561,6 +709,92 @@ impl<T> EndpointIntakeRoutes<T> {
             next
         });
         binding
+    }
+
+    /// Ends `binding`, whose source stops while its ingestor's quiesce is engaged, and puts a
+    /// stand-in that admits through `stand_in` in its place on every route of `keys` it was bound
+    /// to, and among its domain's withdrawn routes, in one publication, and returns the stand-in.
+    /// The stand-in is named as `binding`'s successor before `binding` closes, so a request that
+    /// still holds `binding` reaches it.
+    pub(super) fn hand_over(
+        &self,
+        binding: &EndpointBinding<T>,
+        stand_in: T,
+        keys: &[HttpRouteKey],
+    ) -> EndpointBinding<T> {
+        let stand_in = self.lifetime(binding.identity().clone(), stand_in, true);
+        binding
+            .inner
+            .successor
+            .store(Some(StdArc::new(stand_in.clone())));
+        binding.close_admission();
+        self.current.rcu(|current| {
+            let mut next = current.as_ref().clone();
+            for key in keys {
+                let Some(route) = next
+                    .hosts
+                    .get_mut(&key.host)
+                    .and_then(|paths| paths.get_mut(&key.path))
+                else {
+                    continue;
+                };
+                if !route
+                    .bindings
+                    .iter()
+                    .any(|candidate| Arc::ptr_eq(&candidate.inner, &binding.inner))
+                {
+                    continue;
+                }
+                // A newer source of the same ingestor that bound first keeps the route to itself,
+                // so no request reaches both; a request that still holds `binding` reaches the
+                // stand-in, whose quiesce that source replays.
+                let newer = route
+                    .bindings
+                    .iter()
+                    .any(|candidate| candidate.is_other_source_of(binding));
+                let route = Arc::make_mut(route);
+                route
+                    .bindings
+                    .retain(|candidate| !Arc::ptr_eq(&candidate.inner, &binding.inner));
+                if !newer {
+                    route.bindings.insert(stand_in.clone());
+                }
+            }
+            if let Some(withdrawn) = next.withdrawn.get_mut(&binding.identity().domain) {
+                let newer: Vec<HttpRouteKey> = withdrawn
+                    .bindings
+                    .iter()
+                    .filter(|withdrawn_binding| {
+                        withdrawn_binding.binding.is_other_source_of(binding)
+                    })
+                    .map(|withdrawn_binding| withdrawn_binding.key.clone())
+                    .collect();
+                withdrawn.bindings.retain_mut(|withdrawn_binding| {
+                    if !Arc::ptr_eq(&withdrawn_binding.binding.inner, &binding.inner) {
+                        return true;
+                    }
+                    withdrawn_binding.binding = stand_in.clone();
+                    !newer.contains(&withdrawn_binding.key)
+                });
+            }
+            next
+        });
+        stand_in
+    }
+
+    /// Ends every stand-in of `identity` and withdraws it, once the ingestor's quiesce they admit
+    /// into is gone.
+    pub(super) fn end_stand_ins(&self, identity: &DomainNodeRef) {
+        if !self.current.load().has_stand_in(identity) {
+            return;
+        }
+        self.current.rcu(|current| {
+            let mut next = current.as_ref().clone();
+            for stand_in in next.take_stand_ins(identity) {
+                stand_in.interrupt();
+            }
+            next
+        });
     }
 
     pub(super) fn unbind(&self, binding: &EndpointBinding<T>, keys: &[HttpRouteKey]) {

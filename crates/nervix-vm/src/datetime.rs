@@ -285,6 +285,8 @@ impl<'a> UnitCounts<'a> {
             | TypedArray::Binary(_)
             | TypedArray::Datetime(_)
             | TypedArray::Duration(_)
+            | TypedArray::Decimal128(_)
+            | TypedArray::Decimal256(_)
             | TypedArray::Generic(_)
             | TypedArray::Uninitialized { .. } => None,
         }

@@ -15,6 +15,7 @@
 use ahash::HashMap;
 use meticulous::OptionExt as _;
 use nervix_interconnect::{BranchCheckpointCursor, RuntimeState};
+use nervix_models::CheckpointRevision;
 
 use super::super::{
     BranchKey,
@@ -66,7 +67,7 @@ pub(super) struct ReplicaBranchCheckpoints {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct OwnerCheckpoint {
     state: RuntimeState,
-    lsm: u64,
+    revision: CheckpointRevision,
 }
 
 /// What this node holds of one branch.
@@ -75,7 +76,7 @@ pub(super) enum Held {
     /// This node holds no checkpoint of the branch.
     Nothing,
     /// This node holds the checkpoint at this revision.
-    Revision(u64),
+    Revision(CheckpointRevision),
 }
 
 /// Why a branch waits to be looked at.
@@ -96,7 +97,7 @@ pub(super) struct BranchStep {
     /// from this node's own copy first.
     pub(super) held: Option<Held>,
     /// The newest revision the owner catalogued or announced for the branch.
-    pub(super) target: u64,
+    pub(super) target: CheckpointRevision,
     /// Whether the owner announced `target` and waits for this node to acknowledge it, which this
     /// node does even when it already holds it.
     pub(super) acknowledge: bool,
@@ -118,18 +119,18 @@ pub(super) enum StepOutcome {
 
 impl Held {
     /// The revision a request for a newer checkpoint names, nothing when this node holds none.
-    pub(super) fn after_lsm(self) -> Option<u64> {
+    pub(super) fn after_revision(self) -> Option<CheckpointRevision> {
         match self {
             Self::Nothing => None,
-            Self::Revision(lsm) => Some(lsm),
+            Self::Revision(revision) => Some(revision),
         }
     }
 
-    /// Whether this is revision `lsm` or a newer one.
-    pub(super) fn covers(self, lsm: u64) -> bool {
+    /// Whether this is `revision` or a newer checkpoint.
+    pub(super) fn covers(self, revision: CheckpointRevision) -> bool {
         match self {
             Self::Nothing => false,
-            Self::Revision(held) => held >= lsm,
+            Self::Revision(held) => held >= revision,
         }
     }
 }
@@ -166,9 +167,20 @@ impl ReplicaBranchCheckpoints {
         for branch in removed {
             self.owner.remove(&branch);
         }
-        for CatalogedCheckpoint { branch, state, lsm } in revised {
-            self.owner
-                .insert(branch.clone(), OwnerCheckpoint { state, lsm });
+        for CatalogedCheckpoint {
+            branch,
+            state,
+            lineage,
+            lsm,
+        } in revised
+        {
+            self.owner.insert(
+                branch.clone(),
+                OwnerCheckpoint {
+                    state,
+                    revision: CheckpointRevision::new(lineage, lsm),
+                },
+            );
             self.waiting(branch);
         }
         self.cursor = Some(cursor);
@@ -184,11 +196,11 @@ impl ReplicaBranchCheckpoints {
         for (branch, checkpoint) in announced {
             let announcement = OwnerCheckpoint {
                 state: checkpoint.state,
-                lsm: checkpoint.lsm,
+                revision: checkpoint.revision,
             };
             let pending = self.waiting(branch);
             let newer = match pending.announced {
-                Some(earlier) => earlier.lsm < announcement.lsm,
+                Some(earlier) => earlier.revision < announcement.revision,
                 None => true,
             };
             if newer {
@@ -247,7 +259,8 @@ impl ReplicaBranchCheckpoints {
             // an announcement until it is acknowledged.
             let newest = match (catalogued, pending.announced) {
                 (Some(catalogued), Some(announced))
-                    if announced.state == catalogued.state && announced.lsm > catalogued.lsm =>
+                    if announced.state == catalogued.state
+                        && announced.revision > catalogued.revision =>
                 {
                     announced
                 }
@@ -258,7 +271,7 @@ impl ReplicaBranchCheckpoints {
             let held = self.held.get(&branch).copied();
             let acknowledge = pending.announced.is_some();
             if let Some(held) = held
-                && held.covers(newest.lsm)
+                && held.covers(newest.revision)
                 && !acknowledge
             {
                 continue;
@@ -267,7 +280,7 @@ impl ReplicaBranchCheckpoints {
                 branch,
                 state: newest.state,
                 held,
-                target: newest.lsm,
+                target: newest.revision,
                 acknowledge,
             });
         }
@@ -290,7 +303,7 @@ impl ReplicaBranchCheckpoints {
         let acknowledge = step.acknowledge;
         let announced = OwnerCheckpoint {
             state: step.state,
-            lsm: step.target,
+            revision: step.target,
         };
         let pending = self.waiting(step.branch);
         if acknowledge && pending.announced.is_none() {

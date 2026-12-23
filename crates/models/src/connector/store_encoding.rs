@@ -45,6 +45,7 @@ pub enum StoreScalar {
     Bytes,
     Datetime,
     Duration,
+    Decimal,
 }
 
 impl StoreScalar {
@@ -53,11 +54,11 @@ impl StoreScalar {
         nervix_lint,
         nervix::constant(
             fixed,
-            reason = "StoreScalar has exactly fifteen variants, which ALL lists once each at this \
+            reason = "StoreScalar has exactly sixteen variants, which ALL lists once each at this \
                       length"
         )
     )]
-    pub const COUNT: usize = 15;
+    pub const COUNT: usize = 16;
 
     /// Every scalar type, in the order a declaration lists them.
     pub const ALL: [Self; Self::COUNT] = [
@@ -76,6 +77,7 @@ impl StoreScalar {
         Self::Bytes,
         Self::Datetime,
         Self::Duration,
+        Self::Decimal,
     ];
 
     /// The position of this type in [`Self::ALL`].
@@ -96,6 +98,7 @@ impl StoreScalar {
             Self::Bytes => 12,
             Self::Datetime => 13,
             Self::Duration => 14,
+            Self::Decimal => 15,
         }
     }
 
@@ -125,6 +128,7 @@ impl StoreScalar {
                 ParseAsType::Bytes => Self::Bytes,
                 ParseAsType::Datetime => Self::Datetime,
                 ParseAsType::Duration => Self::Duration,
+                ParseAsType::Decimal(_) => Self::Decimal,
             };
             return StoreTypePosition { scalar, nested };
         }
@@ -158,6 +162,10 @@ impl StoreScalar {
                 DataType::Binary => Self::Bytes,
                 DataType::Timestamp(TimeUnit::Nanosecond, _) => Self::Datetime,
                 DataType::Duration(TimeUnit::Nanosecond) => Self::Duration,
+                DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => {
+                    crate::DecimalType::of_arrow(current)?;
+                    Self::Decimal
+                }
                 _ => return None,
             };
             return Some(StoreTypePosition { scalar, nested });
@@ -382,7 +390,7 @@ impl StoreEncodings {
 /// How a list written as JSON text holds its elements, as every store that writes a list as one
 /// JSON value does: JSON numbers hold every integer exactly and every finite float, but no NaN or
 /// infinity; octets travel as padded base64 strings and instants as RFC 3339 strings. No JSON value
-/// is a `DURATION`.
+/// is a `DURATION`, and no `DECIMAL` is written as one.
 pub const JSON_TEXT_ELEMENTS: [ScalarEncoding; StoreScalar::COUNT] = {
     use StoreEncoding as E;
     use StoreScalar as S;
@@ -412,6 +420,12 @@ pub const JSON_TEXT_ELEMENTS: [ScalarEncoding; StoreScalar::COUNT] = {
             S::Duration,
             E::Rejected {
                 reason: "no JSON value holds a DURATION losslessly",
+            },
+        ),
+        ScalarEncoding::new(
+            S::Decimal,
+            E::Rejected {
+                reason: "no DECIMAL is written as a JSON value",
             },
         ),
     ]

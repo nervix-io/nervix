@@ -29,6 +29,7 @@ use std::{
 use arrow_array::{Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use nervix_connector::{ClientConfigError, MappedEmitterCarrier, TlsClientConfigError};
+use nervix_connector_fake::DamagedKeyFile;
 use nervix_dns::{DnsConfiguration, DnsLookupFailure, NameServers};
 use nervix_primitives::{
     net::{TcpListener, TcpStream},
@@ -398,8 +399,8 @@ async fn a_client_without_its_address_or_timeout_fails_the_start_naming_the_miss
 }
 
 /// A TLS file the client cannot read fails the start beneath the emitter's invalid configuration,
-/// with the TLS cause and the unread file beneath it in their order, and the start is described by
-/// the TLS cause.
+/// with the TLS cause, the unread file and the filesystem's reason beneath it in their order, and
+/// the start is described by the file and that reason.
 #[nervix_primitives::test]
 async fn an_unreadable_tls_file_fails_the_start_with_its_typed_causes_beneath() {
     let files = tempfile::tempdir().expect("a temporary directory can be created");
@@ -431,14 +432,19 @@ async fn an_unreadable_tls_file_fails_the_start_with_its_typed_causes_beneath() 
     let cause = format!("failed to read TLS CA certificate '{path}'");
     assert_eq!(
         format!("{error:#}"),
-        format!("invalid CLICKHOUSE emitter configuration: {cause}: {cause}")
+        format!(
+            "invalid CLICKHOUSE emitter configuration: {cause}: {cause}: No such file or \
+             directory (os error 2)"
+        )
     );
-    assert_eq!(message_of(&error), Some(cause.as_str()));
+    let described = format!("{cause}: No such file or directory (os error 2)");
+    assert_eq!(message_of(&error), Some(described.as_str()));
 }
 
 /// A TLS file that holds no certificate the client can parse fails the start beneath the emitter's
-/// invalid configuration, with the TLS cause beneath it, and neither the rendered failure, its
-/// description nor any part of the report shows what the file holds.
+/// invalid configuration, with the TLS cause and the file with the kind of its damage beneath it.
+/// Neither the rendered failure, its description nor any part of the report shows what the file
+/// holds.
 #[nervix_primitives::test]
 async fn an_invalid_tls_file_fails_the_start_without_showing_what_it_holds() {
     let files = tempfile::tempdir().expect("a temporary directory can be created");
@@ -461,20 +467,49 @@ async fn an_invalid_tls_file_fails_the_start_without_showing_what_it_holds() {
     assert!(
         matches!(
             error.downcast_ref::<TlsClientConfigError>(),
-            Some(TlsClientConfigError::ParseCaCertificate { path: unparsed }) if *unparsed == invalid
+            Some(TlsClientConfigError::ParseCaCertificate)
         ),
         "{error:?}"
     );
-    let cause = format!("failed to parse TLS CA certificate '{path}'");
+    let described = format!("TLS CA certificate '{path}' has a PEM section with invalid base64");
     assert_eq!(
         format!("{error:#}"),
-        format!("invalid CLICKHOUSE emitter configuration: {cause}")
+        format!(
+            "invalid CLICKHOUSE emitter configuration: failed to parse TLS CA certificate: \
+             {described}"
+        )
     );
-    assert_eq!(message_of(&error), Some(cause.as_str()));
+    assert_eq!(message_of(&error), Some(described.as_str()));
     assert!(
         !format!("{error:?}").contains("secret-material"),
         "the report never quotes the file: {error:?}"
     );
+}
+
+/// A private key file a copy mistake damaged is what describes the start, by its name and the kind
+/// of its damage, and nothing of the key is shown.
+#[nervix_primitives::test]
+async fn a_damaged_key_file_describes_the_start_and_is_never_shown() {
+    let files = tempfile::tempdir().expect("a temporary directory can be created");
+    let certificate = files.path().join("client.pem");
+    let damaged_key = files.path().join("damaged-key.pem");
+    std::fs::write(
+        &certificate,
+        "-----BEGIN CERTIFICATE-----\nAQ==\n-----END CERTIFICATE-----\n",
+    )
+    .expect("the certificate file can be written");
+    let certificate = certificate.to_str().expect("the temporary path is UTF-8");
+    let path = damaged_key.to_str().expect("the temporary path is UTF-8");
+    for damaged in DamagedKeyFile::ALL {
+        std::fs::write(&damaged_key, damaged.content()).expect("the key file can be written");
+
+        let client = usable_client_with(&[("tls_cert_file", certificate), ("tls_key_file", path)]);
+        let error = refused_start(&client).await;
+
+        damaged.assert_withheld_by(&error);
+        let described = format!("TLS private key '{path}' {}", damaged.damage());
+        assert_eq!(message_of(&error), Some(described.as_str()));
+    }
 }
 
 #[nervix_primitives::test]

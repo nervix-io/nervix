@@ -47,6 +47,7 @@ mod cancel;
 mod clock_event;
 mod command_reports;
 mod consumer;
+mod decimal;
 mod delivery;
 mod domain_clock;
 mod endpoint;
@@ -76,6 +77,7 @@ pub use batch_builder::BatchBuilder;
 pub use cancel::Cancel;
 pub use clock_event::{ClockEndReason, ClockEvent, ClockEventKind, ClockState};
 pub use consumer::Consumer;
+pub use decimal::HostDecimal;
 pub use delivery::{Delivery, Settlement};
 pub use domain_clock::DomainClock;
 pub use endpoint::{

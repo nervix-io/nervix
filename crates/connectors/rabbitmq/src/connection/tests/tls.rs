@@ -12,6 +12,7 @@
 //! answers with bytes that are not AMQP, so each connection ends in the AMQP handshake once the
 //! listener has seen which certificates the client presented.
 
+use nervix_connector_fake::DamagedKeyFile;
 use nervix_primitives::sync::StdArc;
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
@@ -417,6 +418,113 @@ async fn client_identity_files_that_cannot_be_presented_are_configuration_failur
             !reported.contains("PRIVATE KEY"),
             "{what} repeats key material: {reported}"
         );
+    }
+}
+
+/// A key file a copy mistake damaged is named with its damage, whether the client names it as its
+/// key or, having swapped the two, as its certificate, and the failure shows nothing it holds.
+#[nervix_primitives::test]
+async fn a_damaged_identity_file_is_named_with_its_damage_and_never_shown() {
+    let fixture = Fixture::start(IpAddr::V4(Ipv4Addr::LOCALHOST)).await;
+    let authority = Authority::issue();
+    let address = amqps_address(5671);
+    const DAMAGED: &str = "damaged-key.pem";
+    let as_key = IdentityFiles {
+        certificate: CLIENT_IDENTITY.certificate,
+        key: DAMAGED,
+    };
+    let as_certificate = IdentityFiles {
+        certificate: DAMAGED,
+        key: CLIENT_IDENTITY.key,
+    };
+    for damaged in DamagedKeyFile::ALL {
+        std::fs::write(authority.files.path().join(DAMAGED), damaged.content())
+            .assured("the damaged fixture can be written");
+        for (label, identity) in [
+            ("TLS private key", as_key),
+            ("TLS certificate", as_certificate),
+        ] {
+            let entries = authority.entries(&address, Some(identity));
+            let Err(report) = RabbitMqBroker::from_config(&entries, fixture.dns.clone()) else {
+                panic!("{damaged:?}: a damaged {label} must not describe a broker");
+            };
+            damaged.assert_withheld_by(&report);
+            assert!(report.current_context().is_configuration(), "{report:?}");
+            let named = format!("{label} '{}' {}", authority.file(DAMAGED), damaged.damage());
+            let shown = format!("{report:#}");
+            assert!(shown.ends_with(&named), "{shown} does not end with {named}");
+        }
+    }
+}
+
+/// A CA file the driver cannot parse fails the client's configuration rather than the handshake it
+/// keeps from starting, and is named with its damage and none of what it holds.
+#[nervix_primitives::test]
+async fn a_damaged_ca_file_is_named_with_its_damage_and_never_shown() {
+    nervix_crypto::tls::install_default_provider();
+    const HELD: &str = "MadeUpAuthorityNobodyMayRead";
+    let fixture = Fixture::start(IpAddr::V4(Ipv4Addr::LOCALHOST)).await;
+    let authority = Authority::issue();
+    let listener = loopback_listener(broker_address()).await;
+    let port = listener
+        .local_addr()
+        .assured("a bound listener has an address")
+        .port();
+    let entries = authority.entries(&amqps_address(port), None);
+    for (content, damage) in [
+        (
+            format!("-----BEGIN CERTIFICATE-----{HELD}-----END CERTIFICATE-----"),
+            "has a PEM section without an end",
+        ),
+        (
+            format!("-----BEGIN CERTIFICATE-----{HELD}-----END CERTIFICATE----"),
+            "has a PEM section with a malformed start",
+        ),
+        (
+            format!("-----BEGIN CERTIFICATE-----\n!{HELD}\n-----END CERTIFICATE-----\n"),
+            "has a PEM section with invalid base64",
+        ),
+    ] {
+        std::fs::write(authority.files.path().join("ca.pem"), content)
+            .assured("the damaged fixture can be written");
+        let broker = RabbitMqBroker::from_config(&entries, fixture.dns.clone())
+            .assured("the driver judges the CA file when it connects");
+        let connected = broker
+            .connect_within(connect_deadline(GENEROUS_BUDGET), None)
+            .await;
+        let Err(report) = connected else {
+            panic!("a CA file that {damage} must not secure a connection");
+        };
+        assert!(report.current_context().is_configuration(), "{report:?}");
+        let named = format!("TLS CA certificate '{}' {damage}", authority.file("ca.pem"));
+        let shown = format!("{report:#}");
+        assert!(shown.ends_with(&named), "{shown} does not end with {named}");
+        assert!(!format!("{report:?}").contains(HELD), "{report:?}");
+    }
+}
+
+/// A CA file that is not text at all, as a key pasted in front of other bytes, is refused by its
+/// name, and the failure shows neither its text nor its bytes.
+#[nervix_primitives::test]
+async fn a_ca_file_that_is_not_text_is_named_and_never_shown() {
+    let fixture = Fixture::start(IpAddr::V4(Ipv4Addr::LOCALHOST)).await;
+    let authority = Authority::issue();
+    let entries = authority.entries(&amqps_address(5671), None);
+    for damaged in DamagedKeyFile::ALL {
+        let mut content = damaged.content().into_bytes();
+        content.push(0xff);
+        std::fs::write(authority.files.path().join("ca.pem"), content)
+            .assured("the damaged fixture can be written");
+        let Err(report) = RabbitMqBroker::from_config(&entries, fixture.dns.clone()) else {
+            panic!("{damaged:?}: a CA file that is not text must not describe a broker");
+        };
+        damaged.assert_withheld_by(&report);
+        let named = format!(
+            "TLS CA certificate '{}' is not valid PEM",
+            authority.file("ca.pem")
+        );
+        let shown = format!("{report:#}");
+        assert!(shown.contains(&named), "{shown} does not name the file");
     }
 }
 

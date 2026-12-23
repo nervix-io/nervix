@@ -70,6 +70,10 @@ pub enum ClientBatchError {
     TooManyRows { rows: u64, limit: usize },
     #[error("the batch's columns are invalid: {reason}")]
     InvalidData { reason: String },
+    /// A decimal column holds a value with more digits than the field's precision, which Arrow
+    /// does not check when it decodes the column.
+    #[error("field '{field}' holds a DECIMAL value with more digits than its type declares")]
+    DecimalOutsideDigits { field: String },
 }
 
 impl ClientBatchError {
@@ -85,7 +89,9 @@ impl ClientBatchError {
             Self::SchemaMismatch { .. } => Some(ClientBatchDefect::SchemaMismatch),
             Self::NotOneBatch { .. } => Some(ClientBatchDefect::NotOneBatch),
             Self::TooManyRows { .. } => Some(ClientBatchDefect::TooManyRows),
-            Self::InvalidData { .. } => Some(ClientBatchDefect::InvalidData),
+            Self::InvalidData { .. } | Self::DecimalOutsideDigits { .. } => {
+                Some(ClientBatchDefect::InvalidData)
+            }
         }
     }
 
@@ -344,6 +350,11 @@ impl RuntimeRecordBatch {
             return Err(Report::new(ClientBatchError::NotOneBatch { batches: 0 }));
         };
         let batch = batch.map_err(ClientBatchError::invalid_data)?;
+        if let Some(field) = super::decimal_digits::field_beyond_decimal_digits(&batch) {
+            return Err(Report::new(ClientBatchError::DecimalOutsideDigits {
+                field,
+            }));
+        }
         let decoded = batch_payload_bytes(&batch);
         if decoded > decoded_limit {
             return Err(Report::new(ClientBatchError::TooLarge {

@@ -198,9 +198,16 @@ pub struct StatePlacementEnvelope {
 /// the receiving node verifies their length and digest before installing them.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StateSnapshotEnvelope {
+    pub lineage: nervix_models::CheckpointLineage,
     pub lsm: u64,
     pub length: u64,
     pub digest: [u8; 32],
+}
+
+impl StateSnapshotEnvelope {
+    pub fn revision(&self) -> nervix_models::CheckpointRevision {
+        nervix_models::CheckpointRevision::new(self.lineage, self.lsm)
+    }
 }
 
 /// Fetch the checkpoint selected by a preceding state-sync or handoff description. An owner
@@ -226,6 +233,7 @@ pub enum StateCheckpointRead {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub struct FetchStateCheckpoint {
     pub placement: StatePlacementEnvelope,
+    pub lineage: nervix_models::CheckpointLineage,
     pub lsm: u64,
     pub read: StateCheckpointRead,
 }
@@ -236,7 +244,7 @@ pub struct FetchStateCheckpoint {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub struct SyncKafkaOffsets {
     pub placement: StatePlacementEnvelope,
-    pub after_lsm: Option<u64>,
+    pub after: Option<nervix_models::CheckpointRevision>,
 }
 
 /// A typed admission and revision check precedes the bulk transfer. An unchanged checkpoint
@@ -245,13 +253,13 @@ pub struct SyncKafkaOffsets {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub struct DescribeKafkaOffsets {
     pub placement: StatePlacementEnvelope,
-    pub after_lsm: u64,
+    pub after: nervix_models::CheckpointRevision,
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub enum KafkaOffsetRevision {
     Current,
-    Advanced(u64),
+    Advanced(nervix_models::CheckpointRevision),
 }
 
 impl InterconnectRequest for DescribeKafkaOffsets {
@@ -269,7 +277,7 @@ impl InterconnectStreamRequest for SyncKafkaOffsets {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub struct StateSyncRequest {
     pub placement: StatePlacementEnvelope,
-    pub after_lsm: Option<u64>,
+    pub after: Option<nervix_models::CheckpointRevision>,
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
@@ -280,6 +288,7 @@ pub struct StateSyncResponse {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub struct StateReplicationAck {
     pub placement: StatePlacementEnvelope,
+    pub lineage: nervix_models::CheckpointLineage,
     pub lsm: u64,
 }
 
@@ -296,7 +305,7 @@ pub struct StateCheckpointAvailable {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub enum OfferedCheckpoint {
     /// The revision of the checkpoint, which the replica describes before it fetches it.
-    Revision(u64),
+    Revision(nervix_models::CheckpointRevision),
     /// The stored checkpoint whole: its revision, length and digest, which the replica fetches
     /// without describing it first.
     Described(StateSnapshotEnvelope),
@@ -306,8 +315,17 @@ impl OfferedCheckpoint {
     /// The revision of the checkpoint offered.
     pub fn lsm(&self) -> u64 {
         match self {
-            Self::Revision(lsm) => *lsm,
+            Self::Revision(revision) => revision.lsm,
             Self::Described(snapshot) => snapshot.lsm,
+        }
+    }
+
+    pub fn revision(&self) -> nervix_models::CheckpointRevision {
+        match self {
+            Self::Revision(revision) => *revision,
+            Self::Described(snapshot) => {
+                nervix_models::CheckpointRevision::new(snapshot.lineage, snapshot.lsm)
+            }
         }
     }
 }
@@ -322,6 +340,7 @@ pub struct BranchCheckpointsChanged {
     pub lifecycle: StatePlacementEnvelope,
     /// The newest lifecycle revision the owner holds, or nothing before it holds one.
     pub lifecycle_lsm: Option<u64>,
+    pub lifecycle_lineage: nervix_models::CheckpointLineage,
     /// How far the owner's catalog reached.
     pub catalog: BranchCheckpointCursor,
 }
@@ -418,6 +437,7 @@ pub struct BranchCheckpointPage {
 pub struct BranchCheckpointRevision {
     pub branch_key: nervix_models::RemoteBranchKey,
     pub state: RuntimeState,
+    pub lineage: nervix_models::CheckpointLineage,
     pub lsm: u64,
 }
 
@@ -462,6 +482,7 @@ mod wire_properties {
 
     #[derive(Debug, bolero::TypeGenerator)]
     struct CheckpointDescriptionCase {
+        lineage: u64,
         lsm: u64,
         length: u32,
         digest: [u8; 32],
@@ -483,6 +504,7 @@ mod wire_properties {
                     let executor = Executor::default();
                     let response = StateSyncResponse {
                         result: Ok(case.present.then_some(StateSnapshotEnvelope {
+                            lineage: nervix_models::CheckpointLineage::new(case.lineage),
                             lsm: case.lsm,
                             length: u64::from(case.length),
                             digest: case.digest,

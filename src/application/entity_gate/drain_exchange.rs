@@ -742,15 +742,16 @@ struct IncomingExchange {
 }
 
 impl IncomingExchange {
-    /// Whether the peer may ask `watch`: its identity belongs to the peer's coordinator process,
-    /// and a question about a recorded move's hold comes from that move's leader, as every other
-    /// request about the hold does.
+    /// Whether the peer may ask `watch`: its identity, and that of the hold it asks about, belong to
+    /// the peer's coordinator process, and a question about a recorded move's hold comes from that
+    /// move's leader, as every other request about the hold does.
     fn may_ask(&self, watch: &DrainWatch) -> bool {
         if !self.context.authenticates(watch.coordination()) {
             return false;
         }
-        match watch.move_step() {
-            Some(step) => &step.leader == self.context.peer_node_id(),
+        match watch.operation() {
+            Some(GateOperation::Coordination(gate)) => self.context.authenticates(gate),
+            Some(GateOperation::Move(step)) => &step.leader == self.context.peer_node_id(),
             None => true,
         }
     }
@@ -1003,8 +1004,6 @@ mod tests {
             node_work_items: 2,
             outstanding_acks: 3,
             emitter_publishing: Vec::new(),
-            admitting_relays: 4,
-            frozen: true,
         };
         let paused = DomainDrainStatusEnvelope {
             active_ingestors: 1,

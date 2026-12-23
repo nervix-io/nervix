@@ -37,8 +37,8 @@ use crate::{
 
 type Span = SimpleSpan<usize>;
 
-/// The head of a call that takes a written type, a conversion or a total, whose punctuation and
-/// declared-type expectations stay visible in a statement.
+/// The head of a call that takes a written type, a conversion, a JSON value read or a total, whose
+/// punctuation and declared-type expectations stay visible in a statement.
 pub(crate) const TYPED_CALL_HEAD: &str = "typed_call_head";
 
 /// A plain word an expression reads where a keyword may also stand: any word but a keyword the
@@ -357,6 +357,19 @@ pub(crate) fn type_argument<'src>()
         .then_ignore(tok(Token::Gt))
 }
 
+/// The head of a call that may write its result type: `name`, an optional `::<type>`, then the `(`
+/// that opens its arguments. Conversions and JSON value reads share it, so completion offers `(` and
+/// `::<` after each of their names and the declared types after `::<`.
+fn typed_call_head<'src, T>(
+    name: impl Parser<'src, &'src [Token], T, extra::Err<ParseError<'src>>> + Clone,
+) -> impl Parser<'src, &'src [Token], (T, Option<ParseAsType>), extra::Err<ParseError<'src>>> + Clone
+{
+    name.then(type_argument().or_not())
+        .then_ignore(tok(Token::LParen))
+        .labelled(TYPED_CALL_HEAD)
+        .as_context()
+}
+
 /// The prefix, arithmetic, comparison and logical operators, from the tightest binding to the
 /// loosest. `set` reads the set of an `IN` test.
 fn operator_ladder<'src>(
@@ -526,12 +539,7 @@ fn expression<'src>()
             });
         // `SUM`, `AVG` and `mean` choose their result type: the type written after the name as
         // `::<TYPE>`, or the type of the declared field the whole call fills.
-        let total_call = total_name()
-            .labelled("ref:expression_function")
-            .then(type_argument().or_not())
-            .then_ignore(tok(Token::LParen))
-            .labelled(TYPED_CALL_HEAD)
-            .as_context()
+        let total_call = typed_call_head(total_name().labelled("ref:expression_function"))
             .then(
                 expression
                     .clone()
@@ -592,50 +600,45 @@ fn expression<'src>()
                 then_result: Box::new(then_result),
                 else_result: Box::new(else_result),
             });
-        let conversion = choice((
+        let conversion = typed_call_head(choice((
             kw(Identifier::Cast).to(ConversionFunction::Cast),
             kw(Identifier::TryCast).to(ConversionFunction::TryCast),
             kw(Identifier::Parse).to(ConversionFunction::Parse),
             kw(Identifier::TryParse).to(ConversionFunction::TryParse),
-        ))
-        .then(type_argument().or_not())
-        .then_ignore(tok(Token::LParen))
-        .labelled(TYPED_CALL_HEAD)
-        .as_context()
+        )))
         .then(expression.clone().then_ignore(tok(Token::RParen)))
         .map(|((function, target), expression)| Expression::Conversion {
             expression: Box::new(expression),
             function,
             target,
         });
-        // `JSON_VALUE(<document>, '<path>' AS <type>)` and its tolerant form read one value
-        // of a declared type, and `JSON_EXISTS(<document>, '<path>')` tests for one.
-        let json_source = tok(Token::LParen)
-            .ignore_then(expression.clone())
-            .then_ignore(tok(Token::Comma))
-            .then(json_path());
-        let json_read = json_source
+        // `JSON_VALUE[::<type>](<document>, '<path>')` and its tolerant form read one value, of the
+        // type written or of the field the read fills, and `JSON_EXISTS(<document>, '<path>')` tests
+        // for one.
+        let json_arguments = expression
             .clone()
-            .then_ignore(kw(Identifier::As))
-            .then(declared_type())
+            .then_ignore(tok(Token::Comma))
+            .then(json_path())
             .then_ignore(tok(Token::RParen));
-        let json_value = kw(Identifier::JsonValue)
-            .ignore_then(json_read.clone())
-            .map(|((document, path), target)| Expression::JsonValue {
+        let json_value = typed_call_head(kw(Identifier::JsonValue))
+            .then(json_arguments.clone())
+            .map(|(((), target), (document, path))| Expression::JsonValue {
                 document: Box::new(document),
                 path,
                 target,
             });
-        let try_json_value = kw(Identifier::TryJsonValue).ignore_then(json_read).map(
-            |((document, path), target)| Expression::TryJsonValue {
-                document: Box::new(document),
-                path,
-                target,
-            },
-        );
+        let try_json_value = typed_call_head(kw(Identifier::TryJsonValue))
+            .then(json_arguments.clone())
+            .map(
+                |(((), target), (document, path))| Expression::TryJsonValue {
+                    document: Box::new(document),
+                    path,
+                    target,
+                },
+            );
         let json_exists = kw(Identifier::JsonExists)
-            .ignore_then(json_source)
-            .then_ignore(tok(Token::RParen))
+            .ignore_then(tok(Token::LParen))
+            .ignore_then(json_arguments)
             .map(|(document, path)| Expression::JsonExists {
                 document: Box::new(document),
                 path,
@@ -1764,7 +1767,7 @@ mod tests {
         JsonPath::parse(text).expect("test paths are valid")
     }
 
-    fn json_value(document: Expression, path: &str, target: ParseAsType) -> Expression {
+    fn json_value(document: Expression, path: &str, target: Option<ParseAsType>) -> Expression {
         Expression::JsonValue {
             document: Box::new(document),
             path: json_path(path),
@@ -1773,47 +1776,59 @@ mod tests {
     }
 
     #[test]
-    fn parses_json_extractions_of_declared_scalar_and_collection_types() {
+    fn parses_json_extractions_with_and_without_a_written_type() {
         assert_eq!(
-            parsed("JSON_VALUE(input.doc, '$.count' AS I64)"),
-            json_value(field("doc"), "$.count", ParseAsType::I64)
+            parsed("JSON_VALUE(input.doc, '$.count')"),
+            json_value(field("doc"), "$.count", None)
         );
         assert_eq!(
-            parsed("json_value(input.doc, '$.tags' as vec<string>)"),
+            parsed("JSON_VALUE::<I64>(input.doc, '$.count')"),
+            json_value(field("doc"), "$.count", Some(ParseAsType::I64))
+        );
+        assert_eq!(
+            parsed("json_value :: < vec<string> > (input.doc, '$.tags')"),
             json_value(
                 field("doc"),
                 "$.tags",
-                ParseAsType::Vec {
+                Some(ParseAsType::Vec {
                     element: Box::new(ParseAsType::String),
-                },
+                }),
             )
         );
         assert_eq!(
             parsed(
-                r#"TRY_JSON_VALUE(CAST::<STRING>(input.doc), '$["odd key"][0]' AS VEC<VEC<INT32>>)"#
+                r#"TRY_JSON_VALUE::<VEC<VEC<INT32>>>(CAST::<STRING>(input.doc), '$["odd key"][0]')"#
             ),
             Expression::TryJsonValue {
                 document: Box::new(cast(field("doc"), ParseAsType::String)),
                 path: json_path(r#"$["odd key"][0]"#),
-                target: ParseAsType::Vec {
+                target: Some(ParseAsType::Vec {
                     element: Box::new(ParseAsType::Vec {
                         element: Box::new(ParseAsType::I32),
                     }),
-                },
+                }),
             }
         );
         assert_eq!(
-            parsed("JSON_VALUE(input.doc, '$.m' AS ARRAY<F32, 2, 3>)"),
+            parsed(r#"try_json_value(input.doc, '$["odd key"][0]')"#),
+            Expression::TryJsonValue {
+                document: Box::new(field("doc")),
+                path: json_path(r#"$["odd key"][0]"#),
+                target: None,
+            }
+        );
+        assert_eq!(
+            parsed("JSON_VALUE::<ARRAY<F32, 2, 3>>(input.doc, '$.m')"),
             json_value(
                 field("doc"),
                 "$.m",
-                ParseAsType::Array {
+                Some(ParseAsType::Array {
                     element: Box::new(ParseAsType::Array {
                         element: Box::new(ParseAsType::F32),
                         len: std::num::NonZeroU32::new(3).expect("three is positive"),
                     }),
                     len: std::num::NonZeroU32::new(2).expect("two is positive"),
-                },
+                }),
             )
         );
         assert_eq!(
@@ -1834,30 +1849,32 @@ mod tests {
             }
         );
         assert_eq!(
-            parsed("CAST::<STRING>(JSON_VALUE(input.doc, '$.n' AS I64))"),
+            parsed("CAST::<STRING>(JSON_VALUE::<I64>(input.doc, '$.n'))"),
             cast(
-                json_value(field("doc"), "$.n", ParseAsType::I64),
+                json_value(field("doc"), "$.n", Some(ParseAsType::I64)),
                 ParseAsType::String
             )
         );
     }
 
     #[test]
-    fn rejects_json_extractions_without_their_path_or_declared_type() {
+    fn rejects_json_extractions_without_their_path_or_with_a_malformed_type() {
         for source in [
             "JSON_VALUE(input.doc)",
-            "JSON_VALUE(input.doc, '$.a')",
-            "JSON_VALUE(input.doc, input.path AS I64)",
-            "JSON_VALUE(input.doc '$.a' AS I64)",
-            "JSON_VALUE(input.doc, '$.a' AS VEC<I64)",
-            "JSON_VALUE(input.doc, '$.a' AS VEC)",
-            "JSON_VALUE(input.doc, '$.a' AS ARRAY<I64>)",
-            "JSON_VALUE(input.doc, '$.a' AS ARRAY<I64, 0>)",
-            "JSON_VALUE(input.doc, '$.a' AS ARRAY<I64, 2147483648>)",
-            "JSON_VALUE(input.doc, '$.a' AS I64",
-            "TRY_JSON_VALUE(input.doc, '$.a')",
+            "JSON_VALUE::<I64>(input.doc)",
+            "JSON_VALUE(input.doc, input.path)",
+            "JSON_VALUE(input.doc '$.a')",
+            "JSON_VALUE::<VEC<I64>(input.doc, '$.a')",
+            "JSON_VALUE::<VEC>(input.doc, '$.a')",
+            "JSON_VALUE::<ARRAY<I64>>(input.doc, '$.a')",
+            "JSON_VALUE::<ARRAY<I64, 0>>(input.doc, '$.a')",
+            "JSON_VALUE::<ARRAY<I64, 2147483648>>(input.doc, '$.a')",
+            "JSON_VALUE::<>(input.doc, '$.a')",
+            "JSON_VALUE::<I64>",
+            "JSON_VALUE(input.doc, '$.a'",
+            "TRY_JSON_VALUE::<I64>(input.doc)",
             "JSON_EXISTS(input.doc)",
-            "JSON_EXISTS(input.doc, '$.a' AS BOOL)",
+            "JSON_EXISTS::<BOOL>(input.doc, '$.a')",
             "JSON_EXISTS input.doc, '$.a'",
         ] {
             assert!(
@@ -1865,7 +1882,7 @@ mod tests {
                 "`{source}` must be rejected"
             );
         }
-        let error = parse_expression("JSON_VALUE(input.doc, '$.a[-1]' AS I64)")
+        let error = parse_expression("JSON_VALUE(input.doc, '$.a[-1]')")
             .expect_err("a malformed path must be rejected");
         assert!(
             error
@@ -1873,7 +1890,7 @@ mod tests {
                 .contains("invalid JSON path '$.a[-1]': expected an array index"),
             "{error}"
         );
-        let error = parse_expression("JSON_VALUE(input.doc, '$.a' AS ARRAY<I64, 0>)")
+        let error = parse_expression("JSON_VALUE::<ARRAY<I64, 0>>(input.doc, '$.a')")
             .expect_err("a zero-length array must be rejected");
         assert!(
             error
@@ -1899,9 +1916,11 @@ mod tests {
     #[test]
     fn a_rendered_json_extraction_reparses_to_the_same_expression() {
         for source in [
-            "JSON_VALUE(input.doc, '$.count' AS I64)",
-            r#"TRY_JSON_VALUE(input.doc, $path$$["it's"]$path$ AS VEC<ARRAY<F64, 2>>)"#,
-            r#"CAST::<STRING>(JSON_VALUE(input.doc, '$["odd key"].y[3]' AS ARRAY<U8, 2, 2>))"#,
+            "JSON_VALUE(input.doc, '$.count')",
+            "JSON_VALUE::<I64>(input.doc, '$.count')",
+            r#"TRY_JSON_VALUE::<VEC<ARRAY<F64, 2>>>(input.doc, $path$$["it's"]$path$)"#,
+            r#"TRY_JSON_VALUE(input.doc, $path$$["it's"]$path$)"#,
+            r#"CAST::<STRING>(JSON_VALUE::<ARRAY<U8, 2, 2>>(input.doc, '$["odd key"].y[3]'))"#,
             "JSON_EXISTS(coalesce(input.doc, '{}'), '$.a.b')",
             "NOT JSON_EXISTS(input.doc, '$')",
         ] {
@@ -2180,8 +2199,8 @@ mod tests {
             "case when input.a then 1 end > 0",
             "if input.flag then 1 else 2 end > 0",
             "TRY_PARSE::<I64>(input.raw) IN (1, 2) AND input.c NOT IN ()",
-            "JSON_EXISTS(input.doc, '$.a') AND json_value(input.doc, '$.n' AS I64) > \
-             Try_Json_Value(input.doc, '$.m' AS VEC<I64>) IS NOT DISTINCT FROM NULL",
+            "JSON_EXISTS(input.doc, '$.a') AND json_value::<i64>(input.doc, '$.n') > \
+             Try_Json_Value::<VEC<I64>>(input.doc, '$.m') IS NOT DISTINCT FROM NULL",
             "udf::mask(input.a) = input.b",
         ] {
             assert!(
@@ -2231,7 +2250,6 @@ mod tests {
             "leak",
             "sensitive",
             "invoke",
-            "as",
             "cast",
             "try_cast",
             "parse",
@@ -2285,6 +2303,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn as_names_a_field_wherever_an_expression_writes_a_name() {
+        assert_eq!(
+            read_at_every_entry_point("as = 1"),
+            Some(binary(BinaryOperator::Equal, bare_field("as"), integer(1)))
+        );
+        assert_eq!(
+            read_at_every_entry_point("input.as = 1"),
+            Some(binary(BinaryOperator::Equal, field("as"), integer(1)))
+        );
     }
 
     fn duration(nanoseconds: i64) -> Expression {

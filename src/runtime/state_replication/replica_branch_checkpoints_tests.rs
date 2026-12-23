@@ -41,6 +41,10 @@ fn named(branches: &[Option<BranchKey>]) -> NamedBranches {
     NamedBranches::from_keys(branches.iter().cloned())
 }
 
+fn rev(lsm: u64) -> CheckpointRevision {
+    CheckpointRevision::new(nervix_models::CheckpointLineage::new(0), lsm)
+}
+
 /// `listing` as a replica receives it: converted to the interconnect envelope, encoded, decoded and
 /// converted back, which leaves every page, branch, state and revision of it as the owner listed it.
 fn through_the_wire(listing: CheckpointListing) -> CheckpointListing {
@@ -78,7 +82,7 @@ fn step(branch: &Option<BranchKey>, held: Option<Held>, target: u64) -> BranchSt
         branch: branch.clone(),
         state: state(),
         held,
-        target,
+        target: rev(target),
         acknowledge: false,
     }
 }
@@ -98,7 +102,7 @@ fn a_round_plans_a_step_only_for_branches_that_changed() {
     let first = replica.plan(&lifecycle);
     assert_eq!(first.len(), 2);
     for planned in first {
-        replica.settle(planned, StepOutcome::Settled(Held::Revision(1)));
+        replica.settle(planned, StepOutcome::Settled(Held::Revision(rev(1))));
     }
 
     read_catalog(&mut replica, &catalog);
@@ -108,7 +112,7 @@ fn a_round_plans_a_step_only_for_branches_that_changed() {
     read_catalog(&mut replica, &catalog);
     assert_eq!(
         replica.plan(&lifecycle),
-        vec![step(&acme, Some(Held::Revision(1)), 2)]
+        vec![step(&acme, Some(Held::Revision(rev(1))), 2)]
     );
 }
 
@@ -141,12 +145,12 @@ fn unparametrized_work_is_caught_up_whatever_the_lifecycle_names() {
     let planned = replica.plan(&lifecycle);
     assert_eq!(planned, vec![step(&None, None, 3)]);
     for held in planned {
-        replica.settle(held, StepOutcome::Settled(Held::Revision(3)));
+        replica.settle(held, StepOutcome::Settled(Held::Revision(rev(3))));
     }
     replica.follow_lifecycle(Some(&lifecycle), &lifecycle);
     assert_eq!(
         replica.held.get(&None),
-        Some(&Held::Revision(3)),
+        Some(&Held::Revision(rev(3))),
         "a lifecycle that does not name unparametrized work never drops what this node holds of it"
     );
 }
@@ -164,12 +168,12 @@ fn a_failed_step_is_planned_again_with_what_was_learned() {
     let planned = replica.plan(&lifecycle);
     assert_eq!(planned, vec![step(&acme, None, 4)]);
     for failed in planned {
-        replica.settle(failed, StepOutcome::Failed(Some(Held::Revision(2))));
+        replica.settle(failed, StepOutcome::Failed(Some(Held::Revision(rev(2)))));
     }
 
     assert_eq!(
         replica.plan(&lifecycle),
-        vec![step(&acme, Some(Held::Revision(2)), 4)]
+        vec![step(&acme, Some(Held::Revision(rev(2))), 4)]
     );
 }
 
@@ -211,7 +215,7 @@ fn an_announcement_of_another_state_never_hides_the_catalogued_checkpoint() {
         acme.clone(),
         AnnouncedCheckpoint {
             state: replaced,
-            lsm: 40,
+            revision: rev(40),
         },
     )]));
 
@@ -231,14 +235,14 @@ fn an_announced_revision_is_acknowledged_even_when_already_held() {
     let mut replica = ReplicaBranchCheckpoints::default();
     replica.settle(
         step(&acme, None, 5),
-        StepOutcome::Settled(Held::Revision(5)),
+        StepOutcome::Settled(Held::Revision(rev(5))),
     );
 
     replica.take_announced(HashMap::from_iter([(
         acme.clone(),
         AnnouncedCheckpoint {
             state: state(),
-            lsm: 5,
+            revision: rev(5),
         },
     )]));
 
@@ -246,7 +250,7 @@ fn an_announced_revision_is_acknowledged_even_when_already_held() {
         replica.plan(&lifecycle),
         vec![BranchStep {
             acknowledge: true,
-            ..step(&acme, Some(Held::Revision(5)), 5)
+            ..step(&acme, Some(Held::Revision(rev(5))), 5)
         }]
     );
 }
@@ -262,7 +266,7 @@ fn a_restarted_listing_replaces_what_the_replica_knew_of_the_owner() {
     replica.follow_lifecycle(None, &lifecycle);
     read_catalog(&mut replica, &first_owner);
     for planned in replica.plan(&lifecycle) {
-        replica.settle(planned, StepOutcome::Settled(Held::Revision(2)));
+        replica.settle(planned, StepOutcome::Settled(Held::Revision(rev(2))));
     }
 
     let second_owner = BranchCheckpointCatalog::with_epoch(2);
@@ -270,6 +274,56 @@ fn a_restarted_listing_replaces_what_the_replica_knew_of_the_owner() {
     read_catalog(&mut replica, &second_owner);
 
     assert_eq!(replica.plan(&lifecycle), vec![step(&beta, None, 1)]);
+}
+
+#[test]
+fn a_returning_owner_with_a_lower_number_replaces_a_copy_from_the_previous_run() {
+    let acme = tenant("acme");
+    let lifecycle = named(std::slice::from_ref(&acme));
+    let first_run = BranchCheckpointCatalog::with_epoch(1);
+    let _old = first_run.register_in_line(
+        acme.clone(),
+        state(),
+        nervix_models::CheckpointLineage::new(10),
+        5,
+    );
+    let mut replica = ReplicaBranchCheckpoints::default();
+    replica.follow_lifecycle(None, &lifecycle);
+    read_catalog(&mut replica, &first_run);
+    for planned in replica.plan(&lifecycle) {
+        replica.settle(
+            planned,
+            StepOutcome::Settled(Held::Revision(CheckpointRevision::new(
+                nervix_models::CheckpointLineage::new(10),
+                5,
+            ))),
+        );
+    }
+
+    let second_run = BranchCheckpointCatalog::with_epoch(2);
+    let _current = second_run.register_in_line(
+        acme.clone(),
+        state(),
+        nervix_models::CheckpointLineage::new(11),
+        3,
+    );
+    read_catalog(&mut replica, &second_run);
+
+    assert_eq!(
+        replica.plan(&lifecycle),
+        vec![BranchStep {
+            target: CheckpointRevision::new(nervix_models::CheckpointLineage::new(11), 3),
+            ..step(
+                &acme,
+                Some(Held::Revision(CheckpointRevision::new(
+                    nervix_models::CheckpointLineage::new(10),
+                    5
+                ))),
+                3
+            )
+        }],
+        "a checkpoint from another owner run is not current because its local number is higher"
+    );
 }
 
 #[test]
@@ -283,7 +337,7 @@ fn a_dropped_branch_is_read_again_from_this_nodes_copy_once_named_again() {
     replica.follow_lifecycle(None, &with_acme);
     read_catalog(&mut replica, &catalog);
     for planned in replica.plan(&with_acme) {
-        replica.settle(planned, StepOutcome::Settled(Held::Revision(2)));
+        replica.settle(planned, StepOutcome::Settled(Held::Revision(rev(2))));
     }
 
     replica.follow_lifecycle(Some(&with_acme), &without_acme);
@@ -526,7 +580,7 @@ impl CatchUpProperty {
                 self.branches[branch].clone(),
                 AnnouncedCheckpoint {
                     state: state(),
-                    lsm,
+                    revision: rev(lsm),
                 },
             );
         }
@@ -547,7 +601,7 @@ impl CatchUpProperty {
         let held = match planned.held {
             Some(held) => held,
             None => match self.replica_store.get(&branch) {
-                Some(lsm) => Held::Revision(*lsm),
+                Some(lsm) => Held::Revision(rev(*lsm)),
                 None => Held::Nothing,
             },
         };
@@ -560,11 +614,11 @@ impl CatchUpProperty {
         let Some(owned) = self.live.get(&branch) else {
             return StepOutcome::Settled(held);
         };
-        if held.covers(owned.lsm) {
+        if held.covers(rev(owned.lsm)) {
             return StepOutcome::Settled(held);
         }
         self.replica_store.insert(branch, owned.lsm);
-        StepOutcome::Settled(Held::Revision(owned.lsm))
+        StepOutcome::Settled(Held::Revision(rev(owned.lsm)))
     }
 
     /// What the replica records as held never differs from what its storage holds.
@@ -572,7 +626,7 @@ impl CatchUpProperty {
         for (branch, held) in &self.replica.held {
             let index = self.index_of(branch);
             let stored = match self.replica_store.get(&index) {
-                Some(lsm) => Held::Revision(*lsm),
+                Some(lsm) => Held::Revision(rev(*lsm)),
                 None => Held::Nothing,
             };
             assert_eq!(

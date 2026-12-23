@@ -103,6 +103,7 @@ impl Runtime {
         unit: Unit,
     ) {
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             state: RuntimeState::BranchAggregated,
             kind: ModelKind::Ingestor,
@@ -416,6 +417,7 @@ impl Runtime {
         }
 
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             state: RuntimeState::BranchAggregated,
             kind: ModelKind::Ingestor,

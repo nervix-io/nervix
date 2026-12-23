@@ -176,6 +176,7 @@ fn end_vital_service(world: &mut ScenarioWorld, service: String, node: String) {
             service trigger"
 )]
 async fn verify_exit(world: &mut ScenarioWorld, node: String, minimum: String, maximum: String) {
+    let node = crate::expand_placeholders(world, &node);
     let minimum = parse_duration_text(&minimum).expect("the minimum is a duration");
     let maximum = parse_duration_text(&maximum).expect("the maximum is a duration");
     let start = world
@@ -203,6 +204,7 @@ async fn verify_exit(world: &mut ScenarioWorld, node: String, minimum: String, m
 
 #[then(expr = "the fatal shutdown log of process node {string} contains {string}")]
 fn verify_record(world: &mut ScenarioWorld, node: String, fragment: String) {
+    let node = crate::expand_placeholders(world, &node);
     let cluster = world
         .server_process_cluster
         .as_ref()

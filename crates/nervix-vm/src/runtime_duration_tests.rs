@@ -942,11 +942,11 @@ fn json_value_reads_no_duration() {
     let input = StdArc::new(Schema::new(vec![field("document", DataType::Utf8)]));
     for (source, output) in [
         (
-            "SET out = JSON_VALUE(input.document, '$.wait' AS DURATION)",
+            "SET out = JSON_VALUE::<DURATION>(input.document, '$.wait')",
             duration(),
         ),
         (
-            "SET out = TRY_JSON_VALUE(input.document, '$.waits' AS VEC<DURATION>)",
+            "SET out = TRY_JSON_VALUE::<VEC<DURATION>>(input.document, '$.waits')",
             durations(),
         ),
     ] {

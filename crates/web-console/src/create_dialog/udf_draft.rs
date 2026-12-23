@@ -145,7 +145,7 @@ pub(super) enum UdfDraftError {
 )]
 mod tests {
     use meticulous::ResultExt as _;
-    use nervix_models::{CreateStatement, Model, ParseAsType, Statement};
+    use nervix_models::{CreateStatement, Model, ScalarKind, Statement};
     use nervix_plexus::client_statement::{ClientStatement, parse_client_statement};
 
     use super::{UdfArgumentDraft, UdfDraft, UdfDraftError};
@@ -173,9 +173,9 @@ mod tests {
             optional: true,
             ..UdfArgumentDraft::default()
         };
-        argument.ty.scalar = Some(ParseAsType::String);
+        argument.ty.scalar = Some(ScalarKind::String);
         draft.arguments.push(argument);
-        draft.returns.scalar = Some(ParseAsType::String);
+        draft.returns.scalar = Some(ScalarKind::String);
         let udf = draft.build().assured("complete UDF signature");
         assert_eq!(udf.code, code);
         assert!(udf.has_valid_code_hash());
@@ -202,10 +202,10 @@ mod tests {
                 name: name.to_string(),
                 ..UdfArgumentDraft::default()
             };
-            argument.ty.scalar = Some(ParseAsType::I64);
+            argument.ty.scalar = Some(ScalarKind::I64);
             draft.arguments.push(argument);
         }
-        draft.returns.scalar = Some(ParseAsType::I64);
+        draft.returns.scalar = Some(ScalarKind::I64);
         draft.move_argument_up(1);
         let reordered = draft.build().assured("both arguments remain typed");
         assert_eq!(reordered.arguments[0].name.as_str(), "second");

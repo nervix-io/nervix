@@ -51,6 +51,9 @@ wire_enum!(NODE_HELD_MEMORY_HOLDERS: HeldMemoryHolder => wire::NodeHeldMemoryHol
     Emitters,
     Generators,
     State,
+    Sessions,
+    Runs,
+    Guests,
 });
 
 /// The lossless JSON projection shared by the server and native bindings.

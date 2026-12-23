@@ -6,11 +6,7 @@
 //! - **Depends on.** The production registry decisions, the Plexus parser and record fixtures.
 //! - **Must not know.** Liveness capture, consensus or the control plane that reports a refusal.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    path::PathBuf,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use meticulous::ResultExt as _;
 use nervix_models::{
@@ -22,8 +18,8 @@ use super::*;
 use crate::registry::{
     graph::ActiveGraph,
     scheduler::{committed_record, uniform_capabilities},
-    storage::Registry,
-    test_fixtures::{example_graph_models, named, node_placement, temp_db_path},
+    test_fixtures::{example_graph_models, named, node_placement},
+    view::Registry,
 };
 
 /// Two junctions in a line, `scorer` then `archiver`, joined through `rule_middle`.
@@ -39,10 +35,9 @@ CREATE JUNCTION archiver FROM rule_middle UNPARAMETRIZED
   TO rule_output INHERIT ALL FLUSH IMMEDIATE;
 ";
 
-/// A registry holding [`GRAPH`] and `rules`, removed when dropped.
+/// A registry holding [`GRAPH`] and `rules`.
 struct Fixture {
-    path: PathBuf,
-    registry: Option<Registry>,
+    registry: Registry,
     domain: DomainName,
 }
 
@@ -58,32 +53,20 @@ impl Fixture {
     }
 
     fn empty() -> Self {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).assured("a fresh registry opens");
         Self {
-            path,
-            registry: Some(registry),
+            registry: Registry::new(),
             domain: named("rules"),
         }
     }
 
     fn registry(&self) -> &Registry {
-        self.registry
-            .as_ref()
-            .verified("the registry stays open until the fixture drops")
+        &self.registry
     }
 
     fn graph(&self) -> ActiveGraph {
         self.registry()
             .active_graph(&self.domain)
             .verified("the fixture installs its graph")
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        drop(self.registry.take());
-        let _ = fs::remove_dir_all(&self.path);
     }
 }
 

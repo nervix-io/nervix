@@ -1353,6 +1353,118 @@ async fn ingest_collector_flush_reports_missing_route_dependencies() {
     ));
 }
 
+/// A flush whose open group cannot execute hands on the rows the collector had routed before it, and
+/// returns that group's failure. Taking the group ended its idle close, so no later flush would be
+/// due for those rows, and a stop would wait for them for good.
+#[nervix_primitives::test]
+async fn ingest_collector_flush_hands_on_what_it_routed_before_its_open_group_failed() {
+    let runtime = Runtime::default();
+    let test_domain = domain("default");
+    install_unpaced_test_domain(&runtime, &test_domain);
+    let ingestor: IngestorName = named("grouped_event_ingestor");
+    let relay: RelayName = named("grouped_events");
+    runtime
+        .inner
+        .domain_routings
+        .get(&test_domain)
+        .expect("the test domain routing must remain installed")
+        .store(StdArc::new(DomainRoutingSnapshot {
+            relay_schemas: [(relay.clone(), grouped_event_schema())]
+                .into_iter()
+                .collect(),
+            ..DomainRoutingSnapshot::default()
+        }));
+    let (entrypoint, mut handed_on) = mpsc::channel(1);
+    let mut senders = HashMap::default();
+    senders.insert(relay.clone(), entrypoint);
+    let mut collector = IngestRouteCollector::new(
+        IngestMetadataProjection::none(),
+        8,
+        grouped_event_ingestor_metrics(),
+        nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
+    );
+    let counters = Arc::new(NodeQuiesceCounters::default());
+
+    // One row is routed, a second one waits decoded in the open group, and the input counts.
+    collector.push(
+        &relay,
+        RelayMessage {
+            key: None,
+            record: test_runtime_row([("user_id".to_string(), RuntimeValue::I64(1))]),
+            acks: AckSet::empty(),
+        },
+    );
+    let events = decode_batch(
+        &runtime,
+        &mut collector,
+        &grouped_event_codec(),
+        &[br#"{"user_id":2}"#],
+    )
+    .await;
+    assert_eq!(decoded_runs(&events), [(0, 1)]);
+    let handles = runtime
+        .ingest_task_handles(&test_domain, &ingestor, nervix_models::Unit::SINGLE)
+        .expect("a running domain hands an ingestor its clock");
+    collector
+        .collect(IngestGroupContribution {
+            handles: &handles,
+            domain: &test_domain,
+            ingestor: &ingestor,
+            timestamp_source: None,
+            output_routes: &Arc::new(BoundIngestorRoutes {
+                routes: Vec::new(),
+                metadata: IngestMetadataProjection::none(),
+            }),
+            filter_where: None,
+            runs: vec![IngestRun {
+                metadata: IngestMetadataRow::headers(
+                    &NoIngestHeaders,
+                    &nervix_connector::NoIngestMetadata(0),
+                ),
+                acks: AckSet::empty(),
+                messages: 1,
+            }],
+            ingested_at: Timestamp::from_unix_nanos(1),
+        })
+        .expect("the decoded run is accepted");
+    collector.count_until_flushed(NodeQuiesceWorkGuard::begin(counters.clone()));
+    assert_eq!(counters.admitted_work(), 1);
+
+    // The domain's clock ends before the flush, so the open group has no time to execute at.
+    runtime
+        .domain_clock_lifecycle(&test_domain)
+        .expect("the installed domain keeps its clock")
+        .stop(unpaced_domain_state(test_domain.as_str()).start_version);
+    let failure = expect_failure(
+        runtime
+            .flush_ingest_collector(&test_domain, &ingestor, &senders, &mut collector)
+            .await,
+        "the open group needs its domain's time to execute",
+    );
+
+    assert!(
+        matches!(
+            failure.current_context(),
+            IngestGroupError::IngestionTime { .. }
+        ),
+        "{failure:?}"
+    );
+    let routed = handed_on
+        .try_recv()
+        .expect("the row routed before the failure goes on to its relay");
+    assert_eq!(routed.batch.batch().num_rows(), 1);
+    assert_eq!(
+        routed.batch.value(0, "user_id").expect("readable"),
+        Some(RuntimeValue::I64(1))
+    );
+    assert!(collector.is_empty());
+    assert_eq!(
+        counters.admitted_work(),
+        0,
+        "nothing the input brought in waits here any more"
+    );
+}
+
 #[test]
 fn parametrized_entrypoint_batch_reports_structural_input_errors() {
     let empty = expect_failure(

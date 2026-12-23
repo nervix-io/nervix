@@ -11,7 +11,7 @@
 
 use meticulous::OptionExt as _;
 use nervix_client_core::RowSchema;
-use nervix_models::{ParseAsType, SchemaField};
+use nervix_models::{DecimalType, ParseAsType, SchemaField};
 use nervix_primitives::sync::Arc;
 
 use crate::failure::{Failure, FailureKind};
@@ -38,6 +38,10 @@ pub enum FieldType {
     List = 16,
     /// A signed count of nanoseconds, the value of a `DURATION` field.
     Duration = 17,
+    /// An exact decimal: each value is its unscaled integer, the value times ten to its scale, in
+    /// native byte order, 16 bytes for a precision up to 38 and 32 above it. The level that holds
+    /// it names its precision and scale.
+    Decimal = 18,
 }
 
 impl From<&ParseAsType> for FieldType {
@@ -58,15 +62,18 @@ impl From<&ParseAsType> for FieldType {
             ParseAsType::Bytes => Self::Bytes,
             ParseAsType::Datetime => Self::Datetime,
             ParseAsType::Duration => Self::Duration,
+            ParseAsType::Decimal(_) => Self::Decimal,
             ParseAsType::Array { .. } => Self::FixedList,
             ParseAsType::Vec { .. } => Self::List,
         }
     }
 }
 
-/// What a field type names: a scalar, or one of the two kinds of list.
+/// What a field type names: a scalar, a decimal, whose digits a host names beside it, or one of
+/// the two kinds of list.
 pub enum TypeKind {
     Scalar(ParseAsType),
+    Decimal,
     List,
     FixedList,
 }
@@ -90,20 +97,31 @@ impl FieldType {
             Self::Bytes => TypeKind::Scalar(ParseAsType::Bytes),
             Self::Datetime => TypeKind::Scalar(ParseAsType::Datetime),
             Self::Duration => TypeKind::Scalar(ParseAsType::Duration),
+            Self::Decimal => TypeKind::Decimal,
             Self::List => TypeKind::List,
             Self::FixedList => TypeKind::FixedList,
         }
     }
 
-    /// The bytes one value of a fixed-width type takes in a copied column.
+    /// The bytes one value of a fixed-width type takes in a copied column. A decimal's width
+    /// depends on its precision, which [`FieldType::width_of`] reads from its level.
     pub fn fixed_width(self) -> Option<usize> {
         match self {
             Self::U8 | Self::I8 | Self::Bool => Some(1),
             Self::U16 | Self::I16 => Some(2),
             Self::U32 | Self::I32 | Self::F32 => Some(4),
             Self::U64 | Self::I64 | Self::F64 | Self::Datetime | Self::Duration => Some(8),
-            Self::String | Self::Bytes | Self::FixedList | Self::List => None,
+            Self::String | Self::Bytes | Self::Decimal | Self::FixedList | Self::List => None,
         }
+    }
+
+    /// The bytes one value of a level of type `ty` takes in a copied column: its field type's
+    /// width, or a decimal's unscaled integer, 16 bytes up to 38 digits and 32 above.
+    pub fn width_of(ty: &ParseAsType) -> Option<usize> {
+        if let ParseAsType::Decimal(decimal) = ty {
+            return Some(decimal.width().bytes());
+        }
+        Self::from(ty).fixed_width()
     }
 }
 
@@ -141,6 +159,21 @@ impl<'a> TypeLevels<'a> {
             };
         }
         Some(ty)
+    }
+
+    /// The precision and scale of the decimal at `level`, refused as a host argument past the
+    /// innermost element and as a type failure at a level that holds no decimal.
+    pub fn decimal(self, level: usize) -> Result<DecimalType, Failure> {
+        match self.level(level)? {
+            ParseAsType::Decimal(decimal) => Ok(*decimal),
+            other => Err(Failure::new(
+                FailureKind::Type,
+                format!(
+                    "level {level} holds {:?}, not a DECIMAL",
+                    FieldType::from(other)
+                ),
+            )),
+        }
     }
 
     /// The type at `level`, refused as a host argument past the innermost element.

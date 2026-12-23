@@ -268,6 +268,7 @@ names:
 | `BYTES` | `Binary` |
 | `DATETIME` | `Datetime`, or `Timestamp(Nanosecond, Some("+00:00"))` |
 | `DURATION` | `Duration`, or `Duration(Nanosecond)` |
+| `DECIMAL<p, s>` | `DECIMAL<p, s>`, or `Decimal128(p, s)` up to 38 digits and `Decimal256(p, s)` above |
 | `ARRAY`, `VEC` | `FixedSizeList(...)`, `List(...)`, or `Generic` |
 
 ## Literals
@@ -343,7 +344,7 @@ arguments of a call, the elements of an `IN` set, and the elements of `[...]`.
 ### Reserved Words
 
 These words are reserved in expressions: `WHERE`, `SET`, `INHERIT`, `ALL`, `EXCEPT`, `LEAK`,
-`SENSITIVE`, `INVOKE`, `AS`, `CAST`, `TRY_CAST`, `PARSE`, `TRY_PARSE`, `JSON_VALUE`, `TRY_JSON_VALUE`, `JSON_EXISTS`, `AND`, `OR`,
+`SENSITIVE`, `INVOKE`, `CAST`, `TRY_CAST`, `PARSE`, `TRY_PARSE`, `JSON_VALUE`, `TRY_JSON_VALUE`, `JSON_EXISTS`, `AND`, `OR`,
 `NOT`, `TRUE`, `FALSE`, `NULL`, `IF`, `CASE`, `WHEN`, `THEN`, `ELSE`, `END`, `IN`, `BETWEEN`, `IS`,
 `DISTINCT`, `FROM`, and `UDF`. Wherever a keyword could stand, a reserved word reads as that
 keyword, so a bare field, a call, or a `SET`, `DEFAULT` or `INHERIT` field named with one is written
@@ -475,8 +476,14 @@ A simple `CASE`, `IN`, and `nullif(a, b)` use the same equality rule. Use the
 [array and vector functions](#array-and-vector-functions) to compare elements of `ARRAY` and `VEC`.
 
 The ordering comparisons `<`, `<=`, `>`, and `>=` accept two numeric, `STRING`, `DATETIME`, or
-`DURATION` operands of the same exact type. A shorter duration orders before a longer one.
-An ordering comparison with a null operand returns null.
+`DURATION` operands of the same exact type, or two `DECIMAL` operands of any digits. A shorter
+duration orders before a longer one. An ordering comparison with a null operand returns null.
+
+Decimals are the one exception to the exact-type rule of comparisons: `=`, `!=`, `<`, `<=`, `>`,
+`>=` and `IS [NOT] DISTINCT FROM` compare two decimals of any digits by their numbers, exactly, so
+`19.9` of a `DECIMAL<10, 1>` equals `19.90` of a `DECIMAL<40, 4>`. A decimal and a number of
+another kind, a float or an integer, are refused with `binary operator '…' requires matching
+operand types`. See [Decimals](schemas-and-codecs.md#decimals).
 
 - `BYTES` values compare octet by octet. `STRING` values compare by Unicode code point,
   which is also the order of their UTF-8 bytes. String comparison is case-sensitive.
@@ -513,8 +520,11 @@ produced by a tolerant conversion is a valid member. A failing conversion such a
 `CAST::<U8>(300)` refuses the statement. To test a value against other fields, compare it
 with `=` and combine the comparisons with `OR`.
 
-The operand may be a bare `NULL` or have any numeric type, `BOOL`, `STRING`, `DATETIME`, or
-`DURATION`. The operand and every element with a declared type must share that exact type.
+The operand may be a bare `NULL` or have any numeric type, `BOOL`, `STRING`, `DATETIME`,
+`DURATION`, or `DECIMAL`. The operand and every element with a declared type must share that exact
+type, except that a decimal operand takes decimal elements of any digits, each compared by its
+number; no literal writes a decimal, so a decimal set holds only `NULL` until a constant decimal
+can be written.
 Integer literals are `I64` and float literals `F64`, so a set tested against an `I32` or `F32` value
 casts each numeric element, as in `input.priority IN (CAST::<I32>(1), CAST::<I32>(2), NULL)`.
 
@@ -532,8 +542,9 @@ elements still costs each message one lookup.
 
 `x BETWEEN low AND high` is `x >= low AND x <= high` with `x` computed once, so an operand that fails
 reports its error once. The operand and both bounds must have one exact type: any numeric type,
-`STRING`, `DATETIME`, or `DURATION`, the types `<` orders. Both bounds are inclusive, and a range whose low bound
-is above its high bound holds no value; the bounds are never swapped.
+`STRING`, `DATETIME`, or `DURATION`, the types `<` orders, or decimals of any digits, which compare
+by their numbers. Both bounds are inclusive, and a range whose low bound is above its high bound
+holds no value; the bounds are never swapped.
 
 Nulls follow `AND`: a null operand makes the result null, and a null bound makes it null unless the
 comparison with the other bound is false, which makes it false. NaN lies in no range, so `BETWEEN`
@@ -552,7 +563,11 @@ result null. Integer literals are `I64`, so `input.count + 1` over a `U32` field
 `binary operator Add requires matching operand types, found UInt32 and Int64`; write
 `input.count + CAST::<U32>(1)`. `+` does not join text, which [`concat`](#string-functions) does. A
 `DURATION` and a `DATETIME` take only the operators [Duration And Datetime
-Arithmetic](#duration-and-datetime-arithmetic) lists.
+Arithmetic](#duration-and-datetime-arithmetic) lists. A `DECIMAL` takes comparisons only: an
+arithmetic operator, a numeric or rounding function, an aggregate, or a list arithmetic function
+over a decimal is refused, an operator with `operator Add is not valid for Decimal128(10, 2) and
+Decimal128(10, 2): a DECIMAL takes comparisons only` and a function with its numeric-input
+refusal.
 
 Arithmetic is checked. An operation whose result its type cannot hold reports a per-message error
 and yields null for that message, instead of wrapping, saturating, or producing NaN or an infinity.
@@ -688,7 +703,11 @@ use `PARSE`. Parsing a value that already has a type other than `STRING` asks yo
 Conversions between `BOOL` and `DATETIME`, and `PARSE` with a `STRING` result, are refused.
 A `BYTES` value only converts to itself. Use the bytes functions to read or write an encoding.
 A `DURATION` only converts to itself. [Durations As Whole Units](#durations-as-whole-units)
-describes the functions that convert between a duration and a count of units.
+describes the functions that convert between a duration and a count of units. A `DECIMAL` only
+converts to its own exact type, digits included: every other `CAST`, `TRY_CAST`, `PARSE` or
+`TRY_PARSE` with a decimal value or target, a list's elements included, is refused with `a DECIMAL
+converts to no other type and to no DECIMAL of other digits, and no other type converts to a
+DECIMAL`.
 
 ### Where The Type Comes From
 
@@ -908,8 +927,8 @@ each naming a path to one value in the document:
 
 | Form | Result | A document or value that cannot be read |
 | --- | --- | --- |
-| `JSON_VALUE(<document>, '<path>' AS <type>)` | Optional `<type>` | Reports a per-message error that names the defect and yields null for that message, which takes the [error handling](#errors) of its context |
-| `TRY_JSON_VALUE(<document>, '<path>' AS <type>)` | Optional `<type>` | Yields a typed null, and the message continues without an error |
+| `JSON_VALUE[::<type>](<document>, '<path>')` | Optional `<type>` | Reports a per-message error that names the defect and yields null for that message, which takes the [error handling](#errors) of its context |
+| `TRY_JSON_VALUE[::<type>](<document>, '<path>')` | Optional `<type>` | Yields a typed null, and the message continues without an error |
 | `JSON_EXISTS(<document>, '<path>')` | `BOOL`, optional exactly when `<document>` is | Reports a per-message error, as `JSON_VALUE` does |
 
 `<document>` is any `STRING` expression; any other type rejects the statement when it is applied,
@@ -918,11 +937,23 @@ in all three forms and reports nothing. `<path>` is a string literal in single o
 parsed and checked when the statement is parsed, so a malformed path rejects the statement; see
 [Paths](#paths). `JSON_VALUE`, `TRY_JSON_VALUE`, and `JSON_EXISTS` are [reserved](#reserved-words).
 
+`JSON_VALUE` and `TRY_JSON_VALUE` take the `<type>` they read the way a conversion takes its type
+([Where The Type Comes From](#where-the-type-comes-from)). When the read is the whole value
+assigned to a declared field, or a whole result arm of an `IF` or `CASE` in that position, the
+field supplies its type. Write the type as `::<TYPE>` after the name whenever the read is in a
+filter, a function argument, an operator operand, an `IN` set, or an emitter's `VALUES`; you can
+also write it for a whole assignment, and the result must then match the field's declared type
+exactly. A read whose type is neither written nor supplied rejects the statement when it is
+applied, with `JSON_VALUE needs a result type here. Write JSON_VALUE::<I64>(...) with the intended
+type`. Completion offers `(` and `::<` after `JSON_VALUE` and `TRY_JSON_VALUE` and the declared
+types after `::<`, and `SHOW CREATE` preserves whether you wrote a type.
+
 ```plexus,ignore
-SET customer_id = JSON_VALUE(input.payload, '$.customer.id' AS I64),
-    tags = JSON_VALUE(input.payload, '$.tags' AS VEC<STRING>),
-    first_quantity = TRY_JSON_VALUE(input.payload, '$.items[0].qty' AS U32),
+SET customer_id = JSON_VALUE(input.payload, '$.customer.id'),
+    tags = JSON_VALUE(input.payload, '$.tags'),
+    first_quantity = TRY_JSON_VALUE(input.payload, '$.items[0].qty'),
     has_note = JSON_EXISTS(input.payload, '$.note')
+WHERE JSON_VALUE::<I64>(input.payload, '$.customer.id') > 0
 ```
 
 A value read from a document keeps the document's sensitivity, as every function result does.
@@ -963,17 +994,19 @@ otherwise, so `$["plain"]` appears as `$.plain`.
 
 ### Declared Types
 
-`<type>` is a scalar type written with the same spellings as in [Conversions](#conversions), or a
-`VEC<...>` or `ARRAY<..., n>` of declared types written as a schema field declares them, nested to
-any depth, such as `VEC<VEC<I32>>` or `ARRAY<F32, 2, 3>`, where `ARRAY<F32, 2, 3>` is two arrays of
-three and every fixed length is from 1 to 2,147,483,647. JSON has no date or byte type, so
-`DATETIME` and `BYTES`, including as elements, reject the statement with an error such as
+`<type>`, whether written or the type of the field the read fills, is a scalar type written with the
+same spellings as in [Conversions](#conversions), or a `VEC<...>` or `ARRAY<..., n>` of declared
+types written as a schema field declares them, nested to any depth, such as `VEC<VEC<I32>>` or
+`ARRAY<F32, 2, 3>`, where `ARRAY<F32, 2, 3>` is two arrays of three and every fixed length is from 1
+to 2,147,483,647. JSON has no date or byte type, so `DATETIME` and `BYTES`, including as elements,
+reject the statement with an error such as
 `JSON_VALUE cannot read DATETIME, which no JSON value is; read the text as STRING and convert it
 explicitly`; read the text as a `STRING` and convert it with [`parse_datetime`](#reading-text) or
 [`base64_decode`](#bytes-encodings-and-hashes). JSON has no duration either, and no function reads
 one from text, so `DURATION`, including as an element, rejects the statement with `JSON_VALUE cannot
-read DURATION, which no JSON value is`. A value is never converted between kinds: a number is
-not read as text, and text is not read as a number.
+read DURATION, which no JSON value is`. A `DECIMAL`, including as an element, rejects the
+statement with `DECIMAL<p, s>, which a JSON read does not produce`. A value is never converted
+between kinds: a number is not read as text, and text is not read as a number.
 
 | Declared type | Reads | Fails for |
 | --- | --- | --- |
@@ -1021,11 +1054,11 @@ JSON null; `JSON_EXISTS` tells the two apart. Test the forms together to classif
 failing the message:
 
 ```plexus,ignore
-SET amount = TRY_JSON_VALUE(input.payload, '$.amount' AS F64),
+SET amount = TRY_JSON_VALUE(input.payload, '$.amount'),
     amount_state = CASE
       WHEN is_null(input.payload) THEN 'no document'
-      WHEN NOT is_null(TRY_JSON_VALUE(input.payload, '$.amount' AS F64)) THEN 'read'
-      WHEN NOT is_null(TRY_JSON_VALUE(input.payload, '$.amount' AS STRING)) THEN 'text'
+      WHEN NOT is_null(TRY_JSON_VALUE::<F64>(input.payload, '$.amount')) THEN 'read'
+      WHEN NOT is_null(TRY_JSON_VALUE::<STRING>(input.payload, '$.amount')) THEN 'text'
       ELSE 'missing, null, or unreadable'
     END
 ```
@@ -1035,7 +1068,7 @@ To tell a malformed document from a missing value, route the message through `JS
 
 As with `TRY_CAST`, the result of `TRY_JSON_VALUE` and `JSON_VALUE` is optional, so it initializes a
 required field only through an expression that is never null, such as
-`coalesce(TRY_JSON_VALUE(input.payload, '$.qty' AS U32), CAST::<U32>(0))`, and a statement that assigns
+`coalesce(TRY_JSON_VALUE::<U32>(input.payload, '$.qty'), CAST::<U32>(0))`, and a statement that assigns
 it to a required field directly is rejected when it is applied. `TRY_JSON_VALUE` suppresses only the
 failures of reading its document: a failure of its document expression still fails the message.
 
@@ -2534,7 +2567,7 @@ errors. `T` is the argument's type, and a list is an `ARRAY` or a `VEC`.
 | `[NOT] BETWEEN ... AND ...` | `BOOL` | [Ranges](#ranges) |
 | `IF ... END`, `CASE ... END` | the result type | [Conditional Expressions](#conditional-expressions) |
 | `CAST[::<type>](value)`, `TRY_CAST[::<type>](value)`, `PARSE[::<type>](text)`, `TRY_PARSE[::<type>](text)` | Declared or written type | [Conversions](#conversions) |
-| `JSON_VALUE`, `TRY_JSON_VALUE` | optional declared type | [JSON Documents](#json-documents) |
+| `JSON_VALUE[::<type>](document, path)`, `TRY_JSON_VALUE[::<type>](document, path)` | Optional declared or written type | [JSON Documents](#json-documents) |
 | `JSON_EXISTS` | `BOOL` | [JSON Documents](#json-documents) |
 | `coalesce`, `nullif` | `T` | [Null Handling](#null-handling) |
 | `is_null` | `BOOL`, never null | [Null Handling](#null-handling) |
@@ -2697,8 +2730,8 @@ CREATE JUNCTION describe_access
         internal = ip_in_network(ip_unmap(output.client_address), '10.0.0.0/8'),
         host = url_host(input.url),
         campaign = url_query_value(input.url, 'utm_campaign'),
-        customer_id = TRY_JSON_VALUE(input.payload, '$.customer.id' AS I64),
-        tags = JSON_VALUE(input.payload, '$.tags' AS VEC<STRING>),
+        customer_id = TRY_JSON_VALUE(input.payload, '$.customer.id'),
+        tags = JSON_VALUE(input.payload, '$.tags'),
         logged_at = parse_datetime('%d/%b/%Y:%H:%M:%S %z', input.logged),
         local_hour = date_part('hour', output.logged_at, 'Europe/Berlin'),
         latency_band = CASE

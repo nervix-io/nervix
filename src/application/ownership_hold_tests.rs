@@ -39,7 +39,7 @@ use super::super::{
     test_fixtures::{TestService, build_test_service, named, test_execution_reference},
 };
 use crate::{
-    registry::{RecordCarriers, Registry},
+    registry::{EntityGateEngagementOrder, RecordCarriers, Registry},
     runtime::EntityGateLease,
 };
 
@@ -197,7 +197,7 @@ impl HeldJunction {
                 &[],
                 &self.targets,
                 EntityGatePurpose::OwnershipHandoff,
-                nervix_interconnect::EntityDrainStep::Freeze,
+                nervix_interconnect::EntityDrainStep::Settle,
             )
             .map(|_| ())
     }
@@ -610,6 +610,7 @@ async fn a_dropped_gate_of_a_recorded_move_leaves_its_holds_to_the_moves_record(
                     &std::collections::BTreeSet::from([local]),
                 ),
                 carriers: &RecordCarriers::default(),
+                engagement_order: &EntityGateEngagementOrder::default(),
             },
             Instant::now() + SERVICE_STEP,
             None,

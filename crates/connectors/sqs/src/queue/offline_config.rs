@@ -41,14 +41,11 @@ pub fn validate_client_configuration(
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use nervix_connector::{ClientConfigError, TlsClientConfigError};
+    use nervix_connector::{ClientConfigError, PemDamage, TlsClientConfigError};
     use tempfile::TempDir;
 
     use super::*;
-    use crate::queue::{
-        connection::{EmptyCaFile, InvalidSqsClientKey},
-        connection_tests::ca_certificate_pem,
-    };
+    use crate::queue::{connection::InvalidSqsClientKey, connection_tests::ca_certificate_pem};
 
     fn entry(key: &str, value: &str) -> ClientConfigEntry {
         ClientConfigEntry {
@@ -108,15 +105,17 @@ mod tests {
         }
 
         fn is_the_cause_of(self, refusal: &error_stack::Report<OfflineClientConfigError>) -> bool {
-            let parse = refusal.downcast_ref::<TlsClientConfigError>();
+            let damage = match refusal.downcast_ref::<ClientConfigError>() {
+                Some(ClientConfigError::DamagedTlsFile { damage, .. }) => Some(*damage),
+                _ => None,
+            };
             match self {
-                Self::Unparsed => {
-                    matches!(parse, Some(TlsClientConfigError::ParseCaCertificate { .. }))
-                }
-                Self::Unanchored => {
-                    matches!(parse, Some(TlsClientConfigError::AddCaCertificate { .. }))
-                }
-                Self::Empty => refusal.downcast_ref::<EmptyCaFile>().is_some(),
+                Self::Unparsed => damage == Some(PemDamage::InvalidBase64),
+                Self::Unanchored => matches!(
+                    refusal.downcast_ref::<TlsClientConfigError>(),
+                    Some(TlsClientConfigError::AddCaCertificate { .. })
+                ),
+                Self::Empty => damage == Some(PemDamage::NoCertificate),
             }
         }
     }

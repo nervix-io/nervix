@@ -623,6 +623,7 @@ impl Runtime {
                 authority,
                 &placement,
                 CheckpointMetadata {
+                    lineage: nervix_models::CheckpointLineage::new(0),
                     lsm: checkpoint.revision,
                     length: checkpoint.length,
                     digest: checkpoint.digest,
@@ -824,7 +825,7 @@ impl Runtime {
                 .latest_snapshot()
                 .change_context(BackupStateCaptureError::Storage)?;
             store
-                .publish_sealed_snapshot(placement, snapshot.lsm, &snapshot.payload)
+                .publish_captured_snapshot(placement, &snapshot)
                 .change_context(BackupStateCaptureError::Storage)?;
         }
         for state in self.inner.replicated_branch_lifecycles.iter() {
@@ -843,7 +844,7 @@ impl Runtime {
             };
             let snapshot = checkpoint.snapshot();
             store
-                .publish_sealed_snapshot(placement, snapshot.lsm, &snapshot.payload)
+                .publish_captured_snapshot(placement, snapshot)
                 .change_context(BackupStateCaptureError::Storage)?;
         }
         let kinds = Self::backup_stored_kinds(status);
@@ -1532,6 +1533,7 @@ fn restored_placement(
         None
     };
     Some(RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain.clone(),
         state: stored.state,
         kind: stored.kind,
@@ -1619,6 +1621,7 @@ mod tests {
         runtime.publish_state_assignment(
             nervix_models::DomainNodeRef::node_in(domain.clone(), kind, entity.clone()),
             super::super::ScheduledStateAssignment {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
                 identity: super::super::ScheduledStateIdentity {
                     inferencer_model: None,
                     schema_fingerprint: SchemaFingerprint::from_digest([4; 32]),
@@ -1643,6 +1646,7 @@ mod tests {
         entity: &ModelName,
     ) -> RuntimeStatePlacement {
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             kind,
             identifier: entity.clone(),
@@ -1656,6 +1660,7 @@ mod tests {
 
     fn guest_of(lifecycle: &RuntimeStatePlacement, tenant: &str) -> RuntimeStatePlacement {
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             state: RuntimeState::WasmProcessor {
                 schema: SchemaFingerprint::from_digest([4; 32]),
                 generation: WasmStateGeneration::FIRST,
@@ -1715,6 +1720,7 @@ mod tests {
                 )
                 .assured("lifecycle persists");
             let placement = RuntimeStatePlacement {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
                 state: checkpoint.state,
                 unit: nervix_models::Unit::SINGLE,
                 branch_key: super::super::string_branch_key("tenant", "alpha"),
@@ -1836,6 +1842,7 @@ mod tests {
                 )
                 .assured("lifecycle persists");
             let placement = RuntimeStatePlacement {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
                 state: RuntimeState::Deduplicator { schema },
                 unit: nervix_models::Unit::SINGLE,
                 branch_key: super::super::string_branch_key("tenant", "alpha"),
@@ -1922,6 +1929,7 @@ mod tests {
         runtime.publish_state_assignment(
             nervix_models::DomainNodeRef::node_in(domain.clone(), kind, entity.clone()),
             super::super::ScheduledStateAssignment {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
                 identity: super::super::ScheduledStateIdentity {
                     inferencer_model: None,
                     schema_fingerprint: SchemaFingerprint::from_digest([4; 32]),
@@ -1936,6 +1944,7 @@ mod tests {
         );
         let lifecycle = lifecycle_of(&domain, kind, &entity);
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             state: RuntimeState::WindowProcessor {
                 schema: SchemaFingerprint::from_digest([4; 32]),
             },
@@ -2321,6 +2330,7 @@ mod tests {
     /// A deduplicator placement of `domain`, as one of its branch tasks registers it.
     fn deduplicator_of(domain: &DomainName) -> RuntimeStatePlacement {
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             kind: ModelKind::Deduplicator,
             identifier: ModelName::parse("unique_orders").assured("deduplicator is valid"),
@@ -2335,6 +2345,7 @@ mod tests {
     /// A window placement of `domain`, as one of its branch tasks registers it.
     fn window_of(domain: &DomainName) -> RuntimeStatePlacement {
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             kind: ModelKind::WindowProcessor,
             identifier: ModelName::parse("order_totals").assured("window is valid"),

@@ -835,6 +835,8 @@ pub trait IngestorLoopServices: Send + 'static {
 
     async fn flush(&mut self) -> IngestorIntakeResult<()>;
     async fn replay_buffered(&mut self) -> IngestorIntakeResult<bool>;
+    /// When the open ingest group is due for a flush, absent while it holds no row. A quiesced host
+    /// answers with the present instant, because what quiesced it waits for the group's rows.
     fn next_flush(&self) -> Option<Instant>;
     fn should_suspend_intake(&self) -> bool;
     async fn wait_for_quiesce_change(&mut self);

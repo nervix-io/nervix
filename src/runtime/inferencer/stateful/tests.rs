@@ -78,6 +78,7 @@ fn shuttle_a_forced_inferencer_publication_holds_every_row_acknowledged_before_t
         let tensors = tensors.clone();
         shuttle::future::block_on(async move {
             let placement = RuntimeStatePlacement {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
                 domain: nervix_models::DomainName::parse("inference").assured("a valid domain"),
                 state: RuntimeState::Inferencer {
                     schema: nervix_models::SchemaFingerprint::from_digest([7; 32]),
@@ -304,6 +305,7 @@ fn shuttle_inferencer_publication_keeps_captured_tensors_stable_through_handoff_
         let second = second.clone();
         shuttle::future::block_on(async move {
             let placement = RuntimeStatePlacement {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
                 domain: nervix_models::DomainName::parse("inference").expect("valid domain"),
                 state: RuntimeState::Inferencer {
                     schema: SchemaFingerprint::from_digest([7; 32]),
@@ -477,6 +479,7 @@ async fn a_released_branch_its_partition_removes_leaves_no_tensors() {
             unit,
         ),
         ScheduledStateAssignment {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
             identity: ScheduledStateIdentity {
                 schema_fingerprint: schema,
                 inferencer_model: Some(model),
@@ -486,6 +489,7 @@ async fn a_released_branch_its_partition_removes_leaves_no_tensors() {
         },
     );
     let placed = |key: &str| RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain.clone(),
         state: RuntimeState::Inferencer { schema, model },
         kind: nervix_models::ModelKind::Inferencer,
@@ -601,6 +605,7 @@ fn prepared_state(plan: InferencerStatePlan, line: &HeldLine) -> PreparedState {
 /// Where the branch of `key` keeps the tensors of the test inferencer.
 fn carried_placement(key: &str) -> RuntimeStatePlacement {
     RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: nervix_models::DomainName::parse("inference").expect("a valid domain"),
         state: RuntimeState::Inferencer {
             schema: nervix_models::SchemaFingerprint::from_digest([7; 32]),

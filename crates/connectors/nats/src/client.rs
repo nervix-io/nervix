@@ -6,10 +6,11 @@
 //!   with the driver's own parser, the one authentication the entries name (a `token`, a user
 //!   `nkey_seed` or a mounted `credentials_file`), requiring TLS for a `tls://` address, the CA and
 //!   identity files the driver trusts and presents, and keeping every header pair in wire order.
-//!   Why a client's options could not be prepared.
+//!   Why a client's options could not be prepared, and what is wrong with a TLS file the driver
+//!   refused.
 //! - **Depends on.** The connector contract's readers of client entries and TLS files, the node's
-//!   bounded executor, the vocabulary's client schema, the authentication and credentials modules
-//!   beneath it, `error-stack`, and `async-nats`' connection options and server address.
+//!   bounded executor, the vocabulary's client schema, the authentication, credentials and TLS file
+//!   modules beneath it, `error-stack`, and `async-nats`' connection options and server address.
 //! - **Must not know.** How a connection is opened or reported lost, subscriptions, publishing,
 //!   placement, or the host's retry policy.
 //!
@@ -43,6 +44,9 @@ use thiserror::Error;
 
 mod authentication;
 mod credentials;
+mod tls_files;
+
+pub(crate) use tls_files::NatsTlsFiles;
 
 #[derive(Clone, Copy, Debug, Error)]
 pub(crate) enum NatsClientOptionsError {
@@ -66,6 +70,8 @@ pub(crate) enum NatsClientOptionsError {
 pub(crate) struct NatsClientOptions {
     pub(crate) address: ServerAddr,
     pub(crate) options: ConnectOptions,
+    /// The files the driver reads for every connection these options open over TLS.
+    pub(crate) tls_files: NatsTlsFiles,
     max_message_size: NonZeroUsize,
 }
 
@@ -100,6 +106,7 @@ impl NatsClientOptions {
             .ordered_headers()
             .require_tls(address.tls_required());
         let tls = client_tls_paths(config);
+        let tls_files = NatsTlsFiles::new(tls.clone(), executor.clone());
         if let Some(ca_file) = tls.ca_file {
             options = options.add_root_certificates(ca_file);
         }
@@ -110,6 +117,7 @@ impl NatsClientOptions {
         Ok(Self {
             address,
             options,
+            tls_files,
             max_message_size,
         })
     }

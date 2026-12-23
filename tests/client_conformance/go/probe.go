@@ -366,6 +366,12 @@ func typeName(fieldType *session.FieldType) (string, error) {
 			return "", err
 		}
 		return "LIST<" + element + ">", nil
+	case session.FieldTypeShapeDecimalFieldType:
+		decimal := new(session.DecimalFieldType)
+		if err := union(fieldType.Shape, decimal); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("DECIMAL<%d,%d>", decimal.Precision(), decimal.Scale()), nil
 	}
 	return "", fmt.Errorf("undeclared field type shape %d", fieldType.ShapeType())
 }
@@ -471,6 +477,10 @@ func renderValue(cell *session.Cell) (string, error) {
 		value := new(session.DurationCell)
 		value.Init(bytes, pos)
 		return fmt.Sprintf("duration:%d", value.Nanoseconds()), nil
+	case session.CellValueDecimalCell:
+		value := new(session.DecimalCell)
+		value.Init(bytes, pos)
+		return "decimal:" + hex.EncodeToString(value.UnscaledBytes()), nil
 	case session.CellValueListCell:
 		list := new(session.ListCell)
 		list.Init(bytes, pos)

@@ -242,7 +242,6 @@ capability_group! {
         scheduling_interval: SchedulingReconcileInterval => ("control-plane-scheduling-interval", Duration, Duration::from_secs(1)),
         resource_replication_retry_interval: ResourceReplicationRetryInterval => ("control-plane-resource-replication-retry-interval", Duration, Duration::from_secs(1)),
         health_probe_interval: HealthProbeInterval => ("control-plane-health-probe-interval", Duration, Duration::from_secs(1)),
-        leadership_sync_retry: LeadershipSyncRetry => ("control-plane-leadership-sync-retry", Duration, Duration::from_millis(250)),
         runtime_state_retry_interval: RuntimeStateRetryInterval => ("control-plane-runtime-state-retry-interval", Duration, Duration::from_millis(500)),
         restore_staging_memory_retry_interval: RestoreStagingMemoryRetryInterval => ("control-plane-restore-staging-memory-retry-interval", Duration, Duration::from_secs(1)),
         transaction_recovery_concurrency: TransactionRecoveryConcurrency => ("control-plane-transaction-recovery-concurrency", Count, 8),

@@ -23,7 +23,9 @@ use crate::{ScenarioWorld, client_connect_options, client_domain, docstring, exp
 mod continuation_secret;
 mod sealed_continuations;
 
-pub(crate) fn table_cell_json(cell: CellView<'_>) -> Value {
+/// A cell of a state-table column as JSON. A decimal cell is read under the digits of `ty`, its
+/// column's type, at any list depth, and written as its canonical text.
+pub(crate) fn table_cell_json(cell: CellView<'_>, ty: &ParseAsType) -> Value {
     match cell {
         CellView::Null => Value::Null,
         CellView::Redacted => Value::String("<masked>".to_owned()),
@@ -53,7 +55,18 @@ pub(crate) fn table_cell_json(cell: CellView<'_>) -> Value {
         }
         CellView::Datetime(value) => Value::String(value.as_datetime().to_rfc3339()),
         CellView::Duration(value) => Value::String(value.to_string()),
-        CellView::List(items) => Value::Array(items.iter().map(table_cell_json).collect()),
+        CellView::Decimal(cell) => {
+            let decimal = ty
+                .innermost_decimal()
+                .assured("the client held the frame to its table's columns, a decimal to DECIMAL");
+            let value = cell
+                .value(decimal)
+                .assured("the client held every decimal of the frame to its column's digits");
+            Value::String(value.to_string())
+        }
+        CellView::List(items) => {
+            Value::Array(items.iter().map(|item| table_cell_json(item, ty)).collect())
+        }
     }
 }
 
@@ -265,7 +278,10 @@ fn observed_rows(state: &StateInspection) -> Vec<Value> {
                     if let Some(cell) = row.get(index)
                         && !matches!(cell, CellView::Null)
                     {
-                        map.insert(name.to_owned(), table_cell_json(cell));
+                        map.insert(
+                            name.to_owned(),
+                            table_cell_json(cell, &table.columns[index].field.ty),
+                        );
                     }
                 }
                 Value::Object(map)
@@ -275,11 +291,20 @@ fn observed_rows(state: &StateInspection) -> Vec<Value> {
                 if let Some(cell) = row.get(index)
                     && !matches!(cell, CellView::Null)
                 {
-                    fields.insert(name.to_owned(), table_cell_json(cell));
+                    fields.insert(
+                        name.to_owned(),
+                        table_cell_json(cell, &table.columns[index].field.ty),
+                    );
                 }
             }
-            let low = table_cell_json(row.get(low_index).assured("low watermark cell"));
-            let high = table_cell_json(row.get(high_index).assured("high watermark cell"));
+            let low = table_cell_json(
+                row.get(low_index).assured("low watermark cell"),
+                &ParseAsType::Datetime,
+            );
+            let high = table_cell_json(
+                row.get(high_index).assured("high watermark cell"),
+                &ParseAsType::Datetime,
+            );
             rows.push(serde_json::json!({
                 "partition": partition,
                 "branch": branch,

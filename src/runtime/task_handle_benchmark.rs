@@ -115,6 +115,7 @@ impl TaskHandleBenchmark {
         runtime.sync_committed_domains(1, &domains, &BTreeMap::from([(domain.clone(), authority)]));
         let entity = DomainNodeRef::node_in(domain.clone(), ModelKind::Ingestor, ingestor.clone());
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             state: RuntimeState::BranchAggregated,
             kind: ModelKind::Ingestor,
@@ -123,7 +124,7 @@ impl TaskHandleBenchmark {
             branch_key: None,
         };
         runtime
-            .replicated_branch_aggregated_state(placement, None)
+            .replicated_branch_aggregated_state(placement, None, false)
             .assured("empty metric state is valid");
         let ingest = runtime
             .ingest_task_handles(&domain, &ingestor, nervix_models::Unit::SINGLE)
@@ -139,6 +140,7 @@ impl TaskHandleBenchmark {
         runtime.publish_state_assignment(
             DomainNodeRef::node_in(domain.clone(), ModelKind::WasmProcessor, wasm_node.clone()),
             ScheduledStateAssignment {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
                 identity: ScheduledStateIdentity {
                     inferencer_model: None,
                     schema_fingerprint: schema,
@@ -149,6 +151,7 @@ impl TaskHandleBenchmark {
         );
         let wasm = runtime
             .replicated_wasm_processor_state(RuntimeStatePlacement {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
                 domain: domain.clone(),
                 kind: ModelKind::WasmProcessor,
                 identifier: wasm_node,

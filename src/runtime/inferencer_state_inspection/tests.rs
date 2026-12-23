@@ -88,13 +88,21 @@ async fn branch(
                 }
                 .encode(snapshot_bytes, cancellation)
                 .assured("current fixture encodes");
-                (PersistedRuntimeStateEntry { lsm: 42, payload }, memory)
+                (
+                    PersistedRuntimeStateEntry {
+                        lineage: nervix_models::CheckpointLineage::new(0),
+                        lsm: 42,
+                        payload,
+                    },
+                    memory,
+                )
             },
         )
         .await
         .assured("bounded fixture encoding");
     let state = ReplicatedInferencerState::new(
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: named("inference"),
             kind: ModelKind::Inferencer,
             identifier: named("running"),
@@ -451,13 +459,21 @@ async fn wide_branch(
                 }
                 .encode(snapshot_bytes, cancellation)
                 .assured("current fixture encodes");
-                (PersistedRuntimeStateEntry { lsm: 42, payload }, memory)
+                (
+                    PersistedRuntimeStateEntry {
+                        lineage: nervix_models::CheckpointLineage::new(0),
+                        lsm: 42,
+                        payload,
+                    },
+                    memory,
+                )
             },
         )
         .await
         .assured("bounded fixture encoding");
     let state = ReplicatedInferencerState::new(
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: named("inference"),
             kind: ModelKind::Inferencer,
             identifier: named("running"),
@@ -716,13 +732,21 @@ async fn record_branch(
                 }
                 .encode(snapshot_bytes, cancellation)
                 .assured("current fixture encodes");
-                (PersistedRuntimeStateEntry { lsm: 42, payload }, memory)
+                (
+                    PersistedRuntimeStateEntry {
+                        lineage: nervix_models::CheckpointLineage::new(0),
+                        lsm: 42,
+                        payload,
+                    },
+                    memory,
+                )
             },
         )
         .await
         .assured("bounded fixture encoding");
     let state = ReplicatedInferencerState::new(
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: named("inference"),
             kind: ModelKind::Inferencer,
             identifier: named("running"),

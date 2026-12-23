@@ -27,6 +27,8 @@ use crate::runtime_drain_count::DrainCountObserver;
 struct DrainOwners {
     counters: Vec<Arc<NodeQuiesceCounters>>,
     roots: Vec<Arc<AckRootTracker>>,
+    /// What the relays hold in transit on this node, and the relays whose readers free room.
+    transits: Vec<Arc<RelayTransit>>,
     relays: Vec<RelayBoundaryFanout>,
 }
 
@@ -69,8 +71,8 @@ impl DrainOwners {
         for roots in &self.roots {
             counts.push(roots.drain_count(purpose.keeps_parked_work()).observe());
         }
-        for relay in &self.relays {
-            counts.push(relay.transit().drain_count().observe());
+        for transit in &self.transits {
+            counts.push(transit.drain_count().observe());
         }
         counts
     }
@@ -90,9 +92,9 @@ impl DrainOwners {
             ),
             acknowledgements: status.outstanding_acks,
             relay_transit: self
-                .relays
+                .transits
                 .iter()
-                .map(|relay| relay.transit().drain_progress())
+                .map(|transit| transit.drain_progress())
                 .collect(),
             buffered_admissions: self
                 .counters
@@ -109,11 +111,12 @@ impl Runtime {
         &self,
         request: &EntityDrainRequest,
     ) -> Result<HeldEntityDrain, RemoteOperationFailure> {
+        // The question's own identity ends with the exchange that carried it here.
         let EntityDrainRequest {
+            coordination: _,
             operation: held_for,
             domain,
             step,
-            ..
         } = request;
         let operation = {
             let Some(hold) = self.inner.entity_gate_holds.get(held_for) else {
@@ -140,11 +143,9 @@ impl Runtime {
         })
     }
 
-    /// Answers one step of a registered gate's drain. [`EntityDrainStep::Drain`] drives the gate
-    /// until it drains or its owner ends the hold, and the later steps of a planned move answer
-    /// with one reading. Dropping this future removes all registrations immediately. It does not
-    /// end the gate itself. The caller supplies its existing authority check before each
-    /// observation.
+    /// Drives a registered gate until its drain reached the asked step or its owner ends the hold.
+    /// Dropping this future removes all registrations immediately. It does not end the gate itself.
+    /// The caller supplies its existing authority check before each observation.
     pub(crate) async fn drain_held_entity_gate(
         &self,
         hold: HeldEntityDrain,
@@ -162,18 +163,13 @@ impl Runtime {
         } = &hold;
         let scope = operation.scope();
         let domain = &scope.domain;
+        let remote_failure = |error: EntityGateOperationError| {
+            error.as_remote_failure(RemoteOperationSubject::Domain {
+                domain: domain.clone(),
+            })
+        };
         let purpose = scope.purpose;
         require_authority(purpose, held_for, domain)?;
-        match step {
-            EntityDrainStep::Drain => {
-                if purpose == EntityGatePurpose::OwnershipHandoff {
-                    self.lift_ownership_freeze(held_for, operation);
-                }
-            }
-            EntityDrainStep::Freeze | EntityDrainStep::Confirm => {
-                return self.read_registered_entity_gate(&hold);
-            }
-        }
         let mut installed = self.inner.applied_runtime_revisions.subscribe();
         let mut previous = None;
         loop {
@@ -225,9 +221,22 @@ impl Runtime {
                 for releases in &consumer_releases {
                     releases.synchronize();
                 }
-                let status = self.read_registered_entity_gate(&hold)?;
+                let status = {
+                    let current = self.inner.entity_gate_holds.get(held_for);
+                    let Some(current) = current.filter(|entry| {
+                        Arc::ptr_eq(entry.value(), operation) && !entry.has_ended()
+                    }) else {
+                        return Err(remote_failure(EntityGateOperationError::LeaseEnded {
+                            held_for: held_for.clone(),
+                        }));
+                    };
+                    // Holding the registry entry joins the drained observation to the freeze
+                    // and take-up of this exact lease while its release waits for the entry.
+                    self.read_held_entity_gate(held_for, current.value(), *step)
+                        .map_err(|error| remote_failure(error.current_context().clone()))?
+                };
                 if status.is_drained() {
-                    tracing::trace!(%domain, %held_for, "entity gate drained");
+                    tracing::trace!(%domain, %held_for, ?step, "entity gate drained");
                     return Ok(status);
                 }
                 let motion = owners.motion(&status);
@@ -266,56 +275,35 @@ impl Runtime {
         }
     }
 
-    /// Reads the held operation's step once, while the operation stays the one registered for it.
-    fn read_registered_entity_gate(
-        &self,
-        hold: &HeldEntityDrain,
-    ) -> Result<EntityDrainStatus, RemoteOperationFailure> {
-        let HeldEntityDrain {
-            held_for,
-            operation,
-            step,
-        } = hold;
-        let remote_failure = |error: &EntityGateOperationError| {
-            error.as_remote_failure(RemoteOperationSubject::Domain {
-                domain: operation.scope().domain.clone(),
-            })
-        };
-        let current = self.inner.entity_gate_holds.get(held_for);
-        let Some(current) =
-            current.filter(|entry| Arc::ptr_eq(entry.value(), operation) && !entry.has_ended())
-        else {
-            return Err(remote_failure(&EntityGateOperationError::LeaseEnded {
-                held_for: held_for.clone(),
-            }));
-        };
-        // Holding the registry entry joins the drained observation to the freeze and take-up of
-        // this exact lease while its release waits for the entry.
-        self.read_held_entity_gate(held_for, current.value(), *step)
-            .map_err(|error| remote_failure(error.current_context()))
-    }
-
-    /// The owners whose changes can change a reading of `scope`: its relays and units on this
-    /// node. A planned move's reading also counts every relay its units read, those only moved
-    /// units write among them, which the hold leaves open so the work in them can drain.
     fn entity_drain_owners(&self, scope: &EntityGateScope) -> DrainOwners {
         let mut owners = DrainOwners::default();
-        let relays = if scope.purpose == EntityGatePurpose::OwnershipHandoff {
-            self.ownership_drain_relays(&scope.domain, &scope.relays, &scope.targets)
+        if scope.purpose == EntityGatePurpose::OwnershipHandoff {
+            let revision = self
+                .inner
+                .executions
+                .get(&scope.domain)
+                .map(|execution| execution.revision.clone());
+            self.move_relays(
+                &scope.domain,
+                &scope.relays,
+                &scope.targets,
+                revision.as_deref(),
+            )
+            .observe_with(&mut owners.transits, &mut owners.relays);
         } else {
-            scope.relays.to_vec()
-        };
-        for relay in &relays {
-            let key = DomainNodeRef::node_in(scope.domain.clone(), ModelKind::Relay, relay.clone());
-            if let Some(fanout) = self.inner.relay_boundary_fanouts.get(&key) {
-                owners.relays.push(fanout.value().clone());
+            for relay in scope.relays.iter() {
+                let key =
+                    DomainNodeRef::node_in(scope.domain.clone(), ModelKind::Relay, relay.clone());
+                if let Some(fanout) = self.inner.relay_boundary_fanouts.get(&key) {
+                    owners.transits.push(fanout.value().transit().clone());
+                    owners.relays.push(fanout.value().clone());
+                }
             }
         }
-        for unit in self.entity_gate_units(&scope.domain, &scope.targets) {
+        let units = self.entity_gate_units(&scope.domain, &scope.targets);
+        owners.counters = self.quiesce_counters_of(&scope.domain, &units);
+        for unit in units {
             let key = DomainNodeUnitRef::new(unit.node.in_domain(&scope.domain), unit.unit);
-            if let Some(counters) = self.inner.node_quiesce_counters.get(&key) {
-                owners.counters.push(counters.value().clone());
-            }
             if unit.node.kind == ModelKind::Ingestor
                 && let Some(roots) = self.inner.in_flight_by_ingestor.get(&key)
             {

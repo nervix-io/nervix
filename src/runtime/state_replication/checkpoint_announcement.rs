@@ -121,9 +121,15 @@ impl Runtime {
             let AnnouncerStep::Offer { revision, lagging } = announcer.next(&replicas) else {
                 return;
             };
+            let Some(lineage) = announcer.lineage() else {
+                return;
+            };
+            if route.checkpoint_lineage() != Some(lineage) {
+                return;
+            }
             let checkpoint = nervix_interconnect::StateCheckpointAvailable {
                 placement: route.placement().to_remote(),
-                checkpoint: self.offered_checkpoint(route.placement(), revision),
+                checkpoint: self.offered_checkpoint(route.placement(), lineage, revision),
             };
             for replica in lagging {
                 nervix_primitives::task::consume_budget().await;
@@ -205,27 +211,29 @@ impl Runtime {
     fn offered_checkpoint(
         &self,
         placement: &RuntimeStatePlacement,
+        lineage: nervix_models::CheckpointLineage,
         lsm: u64,
     ) -> nervix_interconnect::OfferedCheckpoint {
+        let revision = nervix_models::CheckpointRevision::new(lineage, lsm);
         if placement.state.kind() != RuntimeStateKind::BranchAggregated {
-            return nervix_interconnect::OfferedCheckpoint::Revision(lsm);
+            return nervix_interconnect::OfferedCheckpoint::Revision(revision);
         }
         let Some(store) = self.inner.state_store.as_ref() else {
-            return nervix_interconnect::OfferedCheckpoint::Revision(lsm);
+            return nervix_interconnect::OfferedCheckpoint::Revision(revision);
         };
         match store.selected_copy(placement) {
-            Ok(Some(copy)) if copy.metadata.lsm == lsm => {
+            Ok(Some(copy)) if copy.metadata.revision() == revision => {
                 nervix_interconnect::OfferedCheckpoint::Described(
                     crate::runtime::state_checkpoint_transfer::envelope_of(copy.metadata),
                 )
             }
-            Ok(_) => nervix_interconnect::OfferedCheckpoint::Revision(lsm),
+            Ok(_) => nervix_interconnect::OfferedCheckpoint::Revision(revision),
             Err(error) => {
                 warn!(
                     error = %format_args!("{error:#}"),
                     "failed to read the stored checkpoint an offer describes"
                 );
-                nervix_interconnect::OfferedCheckpoint::Revision(lsm)
+                nervix_interconnect::OfferedCheckpoint::Revision(revision)
             }
         }
     }
@@ -255,7 +263,7 @@ impl Runtime {
     ) {
         self.inner
             .state_replication_routing
-            .acknowledge(&ack.placement, node_id, ack.lsm);
+            .acknowledge(&ack.placement, node_id, ack.revision);
     }
 
     /// Act on `source`'s offer of a newer checkpoint of a placement this node replicates.
@@ -297,7 +305,7 @@ impl Runtime {
         let taken = match placement.state.kind() {
             RuntimeStateKind::BranchLru => match self.branch_lifecycle(&placement) {
                 Some(lifecycle) => {
-                    lifecycle.announce_lifecycle(offered.lsm());
+                    lifecycle.announce_lifecycle(offered.revision());
                     true
                 }
                 None => false,
@@ -315,7 +323,7 @@ impl Runtime {
                             placement.branch_key.clone(),
                             AnnouncedCheckpoint {
                                 state: placement.state,
-                                lsm: offered.lsm(),
+                                revision: offered.revision(),
                             },
                         );
                         true
@@ -383,7 +391,12 @@ impl Runtime {
             self.say_not_ready(source, &lifecycle_placement);
             return;
         };
-        lifecycle.announce_branches_changed(changed.lifecycle_lsm, changed.catalog);
+        lifecycle.announce_branches_changed(
+            changed
+                .lifecycle_lsm
+                .map(|lsm| nervix_models::CheckpointRevision::new(changed.lifecycle_lineage, lsm)),
+            changed.catalog,
+        );
     }
 
     /// Record what `source`, a replica of a placement this node owns, said about taking the

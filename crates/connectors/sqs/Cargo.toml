@@ -36,7 +36,6 @@ nervix-primitives = { workspace = true, features = ["native"] }
 nervix-simd-kernels = { workspace = true }
 # Parses a CA file the same way Smithy's TLS context will, before Smithy reads it.
 rustls = { workspace = true }
-rustls-pki-types = { workspace = true }
 shuttle = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }

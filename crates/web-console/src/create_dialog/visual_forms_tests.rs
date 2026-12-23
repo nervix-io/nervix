@@ -16,9 +16,9 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::{ChoiceTarget, ChoiceValue};
 use nervix_models::{
     DomainName, FieldName, HttpIngestorEntity, KafkaIngestorEntity, ModelKind, ModelName,
-    MqttIngestorEntity, NatsIngestorEntity, NodeRef, ParseAsType, PrometheusIngestorEntity,
+    MqttIngestorEntity, NatsIngestorEntity, NodeRef, PrometheusIngestorEntity,
     PulsarIngestorEntity, RabbitMqIngestorEntity, RedisIngestorEntity, RequestedResourceVersion,
-    ResourceName, SqsIngestorEntity, SyslogIngestorEntity, WebsocketsIngestorEntity,
+    ResourceName, ScalarKind, SqsIngestorEntity, SyslogIngestorEntity, WebsocketsIngestorEntity,
     ZeroMqIngestorEntity,
 };
 
@@ -105,9 +105,9 @@ fn hash_map_and_roto_udf_forms_render_current_model_controls() {
                 name: "value".to_string(),
                 ..UdfArgumentDraft::default()
             };
-            argument.ty.scalar = Some(ParseAsType::I64);
+            argument.ty.scalar = Some(ScalarKind::I64);
             draft.arguments.push(argument);
-            draft.returns.scalar = Some(ParseAsType::I64);
+            draft.returns.scalar = Some(ScalarKind::I64);
             draft.code = "fn reflect(value: I64Column) -> I64Column { value }".to_string();
         });
         let udf = render();

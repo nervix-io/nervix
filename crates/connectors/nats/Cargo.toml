@@ -43,4 +43,5 @@ nervix-arbitrary = { workspace = true }
 nervix-connector-fake = { workspace = true }
 nkeys = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["io-util"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "process"] }

@@ -99,6 +99,7 @@ impl ColumnParts {
                 | ParseAsType::String
                 | ParseAsType::Datetime
                 | ParseAsType::Duration
+                | ParseAsType::Decimal(_)
                 | ParseAsType::F32
                 | ParseAsType::F64
                 | ParseAsType::Bytes => break,
@@ -266,7 +267,7 @@ impl BatchBuilder {
     pub fn fixed(&mut self, column: usize, level: usize, values: &[u8]) -> Result<(), Failure> {
         let ty = self.leaf(column, level)?;
         let field_type = FieldType::from(ty);
-        let Some(width) = field_type.fixed_width() else {
+        let Some(width) = FieldType::width_of(ty) else {
             return Err(Failure::new(
                 FailureKind::Type,
                 format!("column {column} holds {field_type:?}, which is not fixed-width"),
@@ -430,6 +431,18 @@ impl BatchBuilder {
             }
         };
         let mut data = Self::array_data(leaf_type, count, leaf_nulls, buffers, Vec::new())?;
+        // Arrow builds a decimal level without checking its values' digits, so a value with more
+        // digits than the field's precision is refused here, before the batch is sent.
+        if let ParseAsType::Decimal(decimal) = leaf_type
+            && let Err(problem) = crate::arrow::decimal_values_fit(&data)
+        {
+            return Err(Failure::invalid_argument(
+                "values",
+                &format!(
+                    "hold a value of column {column} with more digits than {decimal}: {problem}"
+                ),
+            ));
+        }
         for level in (0..innermost).rev() {
             let level_type = levels.level(level)?;
             let level_cells = *cells

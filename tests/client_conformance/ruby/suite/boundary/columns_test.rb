@@ -30,6 +30,42 @@ module RubySuite
       assert_raises(NX::InvalidArgumentError) { fields.element(NX::FieldType::U8) }
     end
 
+    def test_fields_describe_a_decimal_by_its_digits_and_a_schema_reads_them_back
+      # ANCHOR: decimal_fields
+      fields = NX::Fields.new
+      # DECIMAL<10, 2> holds ten digits, two of them after the point.
+      fields.add_decimal('price', 10, 2)
+      fields.add_decimal('notional', 40, 4, nullable: true)
+      # VEC<DECIMAL<10, 2>> is a list, then its decimal element.
+      fields.add('fees', NX::FieldType::LIST)
+      fields.element_decimal(10, 2)
+      price = fields.schema.fields.first
+      assert_equal NX::FieldType::DECIMAL, price.type
+      digits = price.levels.first
+      assert_instance_of NX::Level, digits
+      assert_equal 10, digits.precision
+      assert_equal 2, digits.scale
+      # ANCHOR_END: decimal_fields
+      notional, fees = fields.schema.fields.drop(1)
+      assert notional.nullable
+      assert_equal [40, 4], [notional.levels.first.precision, notional.levels.first.scale]
+      assert_equal [NX::FieldType::LIST, NX::FieldType::DECIMAL], fees.levels.map(&:type)
+      assert_nil fees.levels.first.precision
+      assert_nil fees.levels.first.scale
+      assert_equal [10, 2], [fees.levels.last.precision, fees.levels.last.scale]
+    end
+
+    def test_decimal_digits_no_decimal_declares_are_refused_as_an_invalid_argument
+      fields = NX::Fields.new
+      too_many = assert_raises(NX::InvalidArgumentError) { fields.add_decimal('price', 77, 2) }
+      assert_includes too_many.message, 'precision 77 is outside 1 to 76'
+      scale_above = assert_raises(NX::InvalidArgumentError) { fields.add_decimal('price', 10, 11) }
+      assert_includes scale_above.message, 'scale 11 is above precision 10'
+      assert_raises(NX::InvalidArgumentError) { fields.add('amount', NX::FieldType::DECIMAL) }
+      fields.add('fees', NX::FieldType::LIST)
+      assert_raises(NX::InvalidArgumentError) { fields.element_decimal(5, 6) }
+    end
+
     def test_a_builder_copies_inputs_and_ipc_preserves_typed_nested_columns
       schema = input_fields.schema
       # ANCHOR: build_batch

@@ -186,6 +186,7 @@ async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
             unit,
         ),
         ScheduledStateAssignment {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
             identity: ScheduledStateIdentity {
                 schema_fingerprint: nervix_models::SchemaFingerprint::from_digest([7; 32]),
                 inferencer_model: None,

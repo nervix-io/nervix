@@ -2,7 +2,7 @@
 //!
 //! Layer: engines and infrastructure.
 //! - **Owns.** One bounded frame queue, socket backpressure while full, and retained headers.
-//! - **Depends on.** The signaling sink, ingestor messages and execution primitives.
+//! - **Depends on.** The signaling delivery contract, ingestor messages and execution primitives.
 //! - **Must not know.** Sockets, Plexus, registry state, graph admission or retry policy.
 
 #![cfg_attr(
@@ -15,10 +15,10 @@
 )]
 
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_connector::RetainedIngestHeaders;
+use nervix_connector::{RetainedIngestHeaders, WebsocketDataFrame, WebsocketSignalingDelivery};
 use nervix_primitives::sync::{Arc, mpsc};
 
-use super::{SignalingDataEmitter, WebsocketDataFrame, WebsocketsConnectionIngestorMessage};
+use super::WebsocketsConnectionIngestorMessage;
 use crate::WebsocketSignalingError;
 
 pub(super) struct HandshakeFrames {
@@ -49,11 +49,11 @@ impl HandshakeFrames {
             .verified("the queue was installed above")
     }
 
-    pub(super) fn sink(
+    pub(super) fn delivery(
         &mut self,
         headers: Arc<RetainedIngestHeaders>,
-    ) -> QueuedSignalingDataEmitter {
-        QueuedSignalingDataEmitter {
+    ) -> QueuedSignalingDelivery {
+        QueuedSignalingDelivery {
             sender: self.queue().sender.clone(),
             headers,
         }
@@ -115,19 +115,26 @@ impl HandshakeFrames {
     }
 }
 
-pub(super) struct QueuedSignalingDataEmitter {
+pub(super) struct QueuedSignalingDelivery {
     sender: mpsc::Sender<WebsocketsConnectionIngestorMessage>,
     // A handed-over message may outlive the connection that supplied these headers.
     headers: Arc<RetainedIngestHeaders>,
 }
 
-impl SignalingDataEmitter for QueuedSignalingDataEmitter {
-    async fn accept(&self, frame: WebsocketDataFrame) {
+impl<Socket: Send> WebsocketSignalingDelivery<Socket, WebsocketSignalingError>
+    for QueuedSignalingDelivery
+{
+    async fn deliver_data(
+        &self,
+        frame: WebsocketDataFrame,
+        _socket: &mut Socket,
+    ) -> error_stack::Result<(), WebsocketSignalingError> {
         let message = WebsocketsConnectionIngestorMessage::new(frame, self.headers.clone());
         self.sender
             .send(message)
             .await
             .assured("the ingestor owns the receiver throughout its signaling future");
+        Ok(())
     }
 }
 

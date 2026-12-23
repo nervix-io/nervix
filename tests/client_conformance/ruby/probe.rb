@@ -2,6 +2,7 @@
 
 # The Ruby conformance client of Nervix::Client's native gem. Report formatting belongs here;
 # sessions, recovery, typed columns, GVL release and object ownership belong to the gem.
+require 'bigdecimal'
 require 'nervix_client'
 
 module Probe
@@ -47,15 +48,56 @@ module Probe
     'DURATION' => [8, 'q', 'duration']
   }.freeze
 
-  Field = Struct.new(:name, :type, :nullable, :sensitive) do
+  LITTLE_ENDIAN = [1].pack('S') == [1].pack('S<')
+
+  # The bytes of one unscaled DECIMAL value: 16 for a precision up to 38, 32 above it.
+  def self.decimal_width(precision) = precision <= 38 ? 16 : 32
+  def self.decimal_type(precision, scale) = "DECIMAL<#{precision},#{scale}>"
+
+  # The two's complement bytes of `integer`, `width` of them from the least significant.
+  def self.little_endian(integer, width)
+    Array.new(width) { |index| (integer >> (8 * index)) & 0xff }.pack('C*')
+  end
+
+  # The unscaled words of a BigDecimal under `scale`, in native byte order, as a builder takes them.
+  def self.decimal_words(value, precision, scale)
+    bytes = little_endian((value * (10**scale)).to_i, decimal_width(precision))
+    LITTLE_ENDIAN ? bytes : bytes.reverse
+  end
+
+  # The unscaled integer of native-order words.
+  def self.decimal_integer(words)
+    bytes = LITTLE_ENDIAN ? words.bytes : words.bytes.reverse
+    value = bytes.each_with_index.sum { |byte, index| byte << (8 * index) }
+    bytes.last >= 0x80 ? value - (1 << (8 * bytes.size)) : value
+  end
+
+  # A decimal as the report spells it: the hex of its unscaled integer, two's complement from the
+  # least significant byte.
+  def self.render_decimal(words)
+    "decimal:#{little_endian(decimal_integer(words), words.bytesize).unpack1('H*')}"
+  end
+
+  # Whether a cell's BigDecimal is exactly the value its words hold under `scale`.
+  def self.same_decimal?(value, words, scale)
+    value.is_a?(BigDecimal) && (value * (10**scale)).to_i == decimal_integer(words) &&
+      (value * (10**scale)).frac.zero?
+  end
+
+  Field = Struct.new(:name, :type, :nullable, :sensitive, :precision, :scale) do
     def line(prefix)
-      "#{prefix} #{name} #{type} #{nullable ? 'nullable' : 'required'} #{sensitive ? 'sensitive' : 'public'}"
+      kind = type == 'DECIMAL' ? Probe.decimal_type(precision, scale) : type
+      "#{prefix} #{name} #{kind} #{nullable ? 'nullable' : 'required'} #{sensitive ? 'sensitive' : 'public'}"
     end
   end
 
   def self.fields(schema, part)
     selected = part == PART_ROWS ? schema.fields : schema.key_fields
-    selected.map { |field| Field.new(field.name, name(NX::FieldType, field.type), field.nullable, field.sensitive) }
+    selected.map do |field|
+      first = field.levels.first
+      Field.new(field.name, name(NX::FieldType, field.type), field.nullable, field.sensitive,
+                first.precision, first.scale)
+    end
   end
 
   class Event
@@ -70,7 +112,17 @@ module Probe
     def column(part, index, field, cells)
       states = @event.states(index, part)
       typed = @event.column(index, part)
-      values = if FIXED.key?(field.type)
+      values = if field.type == 'DECIMAL'
+                 width = Probe.decimal_width(field.precision)
+                 words = @event.fixed(index, part)
+                 Array.new(cells) do |row|
+                   cell = words.byteslice(row * width, width)
+                   if states[row] == CELL_VALUE && !Probe.same_decimal?(typed[row], cell, field.scale)
+                     raise 'a typed decimal differs from the column copied in bulk'
+                   end
+                   Probe.render_decimal(cell)
+                 end
+               elsif FIXED.key?(field.type)
                  _, directive, prefix = FIXED.fetch(field.type)
                  @event.fixed(index, part).unpack("#{directive}*").map do |value|
                    case field.type
@@ -466,7 +518,8 @@ module Probe
   end
 
   # The input schema of the probe's ingestor, in declared order: each field's name, the [type,
-  # length] of every level of its type, and whether it is nullable and sensitive.
+  # length] of every level of its type, with the precision and scale after them for a DECIMAL, and
+  # whether it is nullable and sensitive.
   INPUT_FIELDS = [
     ['id', [['U32', 0]], false, false],
     ['tenant', [['STRING', 0]], false, false],
@@ -489,7 +542,9 @@ module Probe
     ['grid', [['FIXED_LIST', 2], ['FIXED_LIST', 2], ['I16', 0]], false, false],
     ['spans', [['LIST', 0], ['FIXED_LIST', 2], ['DATETIME', 0]], true, false],
     ['secret', [['STRING', 0]], false, true],
-    ['wait', [['DURATION', 0]], false, false]
+    ['wait', [['DURATION', 0]], false, false],
+    ['price', [['DECIMAL', 0, 10, 2]], false, false],
+    ['notional', [['DECIMAL', 0, 40, 4]], true, false]
   ].freeze
   ECHO_FIELD = ['echo', [['U32', 0]], false, false].freeze
   I64_MIN = -(1 << 63)
@@ -500,7 +555,7 @@ module Probe
     { 'id' => id, 'tenant' => tenant, 'u8v' => 0, 'i8v' => 0, 'u16v' => 0, 'i16v' => 0, 'u32v' => 0,
       'i32v' => 0, 'u64v' => 0, 'i64v' => 0, 'f32v' => 0, 'f64v' => 0, 'flag' => false, 'text' => nil,
       'raw' => nil, 'at' => 0, 'maybe' => nil, 'tags' => [], 'grid' => [[0, 0], [0, 0]], 'spans' => nil,
-      'secret' => 's', 'wait' => 0 }
+      'secret' => 's', 'wait' => 0, 'price' => BigDecimal('0.00'), 'notional' => nil }
   end
 
   # The typed rows of the first batch.
@@ -512,18 +567,22 @@ module Probe
         'f64v' => 0x7fefffffffffffff, 'flag' => true, 'text' => "héllo 世界 \u{1f680}".b,
         'raw' => "\x00\xff\xfe\x80\x00".b, 'at' => I64_MAX, 'tags' => ['a', '', "héllo"],
         'grid' => [[1, -2], [32_767, -32_768]], 'spans' => [[I64_MIN, I64_MAX]], 'secret' => 's1',
-        'wait' => I64_MAX
+        'wait' => I64_MAX, 'price' => BigDecimal('99999999.99'),
+        'notional' => BigDecimal('999999999999999999999999999999999999.9999')
       ),
       plain_row(2, 'acme').merge(
         'i8v' => -128, 'i16v' => -32_768, 'i32v' => -2_147_483_648, 'i64v' => I64_MIN,
         'f32v' => 0x80000000, 'f64v' => 0x0000000000000001, 'text' => "a\x00b".b, 'raw' => ''.b,
-        'at' => I64_MIN, 'maybe' => 0, 'secret' => 's2', 'wait' => I64_MIN
+        'at' => I64_MIN, 'maybe' => 0, 'secret' => 's2', 'wait' => I64_MIN,
+        'price' => BigDecimal('-99999999.99'),
+        'notional' => BigDecimal('-999999999999999999999999999999999999.9999')
       ),
       plain_row(3, 'acme').merge(
         'u8v' => 1, 'i8v' => -1, 'u16v' => 1, 'i16v' => -1, 'u32v' => 1, 'i32v' => -1,
         'u64v' => 9_007_199_254_740_993, 'i64v' => -9_007_199_254_740_993, 'f32v' => 0x3fc00000,
         'f64v' => 0x3fb999999999999a, 'flag' => true, 'at' => 1, 'maybe' => 9_007_199_254_740_992,
-        'tags' => ['x'], 'grid' => [[-1, 1], [2, -2]], 'spans' => [], 'secret' => 's3', 'wait' => 1
+        'tags' => ['x'], 'grid' => [[-1, 1], [2, -2]], 'spans' => [], 'secret' => 's3', 'wait' => 1,
+        'price' => BigDecimal('19.99')
       )
     ]
   end
@@ -570,6 +629,11 @@ module Probe
       column[:states] = rows.map { |row| row['spans'].nil? ? CELL_NULL : CELL_VALUE }.pack('C*')
       column[:offsets] = offsets_of(rows.map { |row| (row['spans'] || []).size })
       column[:fixed] = rows.flat_map { |row| (row['spans'] || []).flatten }.pack('q*')
+    elsif name == 'price'
+      column[:fixed] = rows.map { |row| decimal_words(row['price'], 10, 2) }.join.b
+    elsif name == 'notional'
+      column[:states] = rows.map { |row| row['notional'].nil? ? CELL_NULL : CELL_VALUE }.pack('C*')
+      column[:fixed] = rows.map { |row| decimal_words(row['notional'] || BigDecimal('0'), 40, 4) }.join.b
     else
       raise "the probe holds no column named #{name}"
     end
@@ -579,16 +643,29 @@ module Probe
   def self.fields_handle(specs)
     fields = NX::Fields.new
     specs.each do |name, levels, nullable, sensitive|
-      kind, length = levels.first
-      fields.add(name, NX::FieldType.const_get(kind), length, nullable: nullable, sensitive: sensitive)
-      levels.drop(1).each { |element, size| fields.element(NX::FieldType.const_get(element), size) }
+      kind, length, precision, scale = levels.first
+      if kind == 'DECIMAL'
+        fields.add_decimal(name, precision, scale, nullable: nullable, sensitive: sensitive)
+      else
+        fields.add(name, NX::FieldType.const_get(kind), length, nullable: nullable, sensitive: sensitive)
+      end
+      levels.drop(1).each do |element, size, digits, places|
+        if element == 'DECIMAL'
+          fields.element_decimal(digits, places)
+        else
+          fields.element(NX::FieldType.const_get(element), size)
+        end
+      end
     end
     fields
   end
 
   def self.reported_fields(schema)
     schema.fields.map do |field|
-      levels = field.levels.map { |level| [name(NX::FieldType, level.type), level.length] }
+      levels = field.levels.map do |level|
+        kind = name(NX::FieldType, level.type)
+        kind == 'DECIMAL' ? [kind, level.length, level.precision, level.scale] : [kind, level.length]
+      end
       raise "a field's first level differs from its type" unless levels.first.first == name(NX::FieldType, field.type)
       { name: field.name, levels: levels, nullable: field.nullable, sensitive: field.sensitive }
     end
@@ -603,6 +680,8 @@ module Probe
       dimensions = levels.take_while { |level_kind, _| level_kind == 'FIXED_LIST' }.map(&:last)
       return "ARRAY<#{type_text(levels.drop(dimensions.size))}, #{dimensions.join(', ')}>"
     end
+    return decimal_type(levels.first[2], levels.first[3]) if kind == 'DECIMAL'
+
     kind
   end
 
@@ -658,7 +737,19 @@ module Probe
       end
       kind = levels.last.first
       count = cells(index, innermost)
-      leaves = if %w[STRING BYTES].include?(kind)
+      leaves = if kind == 'DECIMAL'
+                 _, _, precision, scale = levels.last
+                 width = Probe.decimal_width(precision)
+                 words = @native.fixed(index, innermost)
+                 typed = innermost.zero? ? @native.column(index) : nil
+                 Array.new(count) do |cell|
+                   bytes = words.byteslice(cell * width, width)
+                   if typed && states[cell] != CELL_NULL && !Probe.same_decimal?(typed[cell], bytes, scale)
+                     raise 'a typed decimal differs from the column copied in bulk'
+                   end
+                   Probe.render_decimal(bytes)
+                 end
+               elsif %w[STRING BYTES].include?(kind)
                  bounds, bytes = @native.varlen(index, innermost)
                  prefix = kind == 'STRING' ? 'str' : 'bytes'
                  Array.new(count) { |cell| "#{prefix}:#{bytes.byteslice(bounds[cell]...bounds[cell + 1]).unpack1('H*')}" }

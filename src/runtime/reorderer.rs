@@ -1,9 +1,11 @@
 use arrow_array::builder::{
-    BinaryBuilder, BooleanBuilder, DurationNanosecondBuilder, Float32Builder, Float64Builder,
-    Int8Builder, Int16Builder, Int32Builder, Int64Builder, StringBuilder,
-    TimestampNanosecondBuilder, UInt8Builder, UInt16Builder, UInt32Builder, UInt64Builder,
+    BinaryBuilder, BooleanBuilder, Decimal128Builder, Decimal256Builder, DurationNanosecondBuilder,
+    Float32Builder, Float64Builder, Int8Builder, Int16Builder, Int32Builder, Int64Builder,
+    StringBuilder, TimestampNanosecondBuilder, UInt8Builder, UInt16Builder, UInt32Builder,
+    UInt64Builder,
 };
 use arrow_schema::{DataType, TimeUnit};
+use nervix_models::i256;
 
 use super::*;
 
@@ -148,6 +150,20 @@ pub(super) fn reorder_key_part(array: &VmTypedArray, row: usize) -> ReorderKeyPa
         VmTypedArray::Duration(array) => {
             if array.is_valid(row) {
                 ReorderKeyPart::Duration(array.value(row))
+            } else {
+                ReorderKeyPart::Null
+            }
+        }
+        VmTypedArray::Decimal128(array) => {
+            if array.is_valid(row) {
+                ReorderKeyPart::Decimal(Box::new(i256::from_i128(array.value(row))))
+            } else {
+                ReorderKeyPart::Null
+            }
+        }
+        VmTypedArray::Decimal256(array) => {
+            if array.is_valid(row) {
+                ReorderKeyPart::Decimal(Box::new(array.value(row)))
             } else {
                 ReorderKeyPart::Null
             }
@@ -315,6 +331,36 @@ impl ReorderKeyPart {
                     }
                 }
                 let array: ArrayRef = StdArc::new(builder.finish());
+                Ok(array)
+            }
+            DataType::Decimal128(_, _) => {
+                let mut builder = Decimal128Builder::with_capacity(rows);
+                for part in parts {
+                    match part {
+                        ReorderKeyPart::Null => builder.append_null(),
+                        ReorderKeyPart::Decimal(value) => {
+                            // A part of a column of at most 38 digits holds a 128-bit integer.
+                            let narrowed = value.to_i128().ok_or_else(mismatch)?;
+                            builder.append_value(narrowed);
+                        }
+                        _ => return Err(mismatch()),
+                    }
+                }
+                let array = builder.finish().with_data_type(data_type.clone());
+                let array: ArrayRef = StdArc::new(array);
+                Ok(array)
+            }
+            DataType::Decimal256(_, _) => {
+                let mut builder = Decimal256Builder::with_capacity(rows);
+                for part in parts {
+                    match part {
+                        ReorderKeyPart::Null => builder.append_null(),
+                        ReorderKeyPart::Decimal(value) => builder.append_value(**value),
+                        _ => return Err(mismatch()),
+                    }
+                }
+                let array = builder.finish().with_data_type(data_type.clone());
+                let array: ArrayRef = StdArc::new(array);
                 Ok(array)
             }
             // Every other type reaches a key as a null part, so only nulls fit its column.

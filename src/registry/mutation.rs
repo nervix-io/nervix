@@ -18,9 +18,9 @@ use nervix_models::{
     AlterClient, AlterCorrelator, AlterDeduplicator, AlterEmitter, AlterGenerator, AlterInferencer,
     AlterIngestor, AlterJunction, AlterParametrizer, AlterPlacement, AlterReingestor, AlterRelay,
     AlterReorderer, AlterSchema, AlterWasmProcessor, AlterWindowProcessor, AlterWireSchema,
-    AvroType, CborType, DomainName, DomainSchedule, DropModel, JsonType, Model, ModelChangeAspect,
-    ModelIndex, ModelKind, NodeRef, QuiesceLevel, RequestedResourceVersion, ResourceName,
-    StatePurge, Statement,
+    AvroType, CborType, DomainSchedule, DropModel, JsonType, Model, ModelChangeAspect, ModelIndex,
+    ModelKind, NodeRef, QuiesceLevel, RequestedResourceVersion, ResourceName, StatePurge,
+    Statement,
 };
 use nervix_recovery::Discarded;
 use thiserror::Error;
@@ -28,7 +28,7 @@ use thiserror::Error;
 use crate::registry::{
     domain_state::DomainState,
     graph::ActiveGraph,
-    storage::{ALTERATIONS_ARE_VALIDATED_ON_THE_FINAL_MODELS, RuntimeChanges},
+    view::{ALTERATIONS_ARE_VALIDATED_ON_THE_FINAL_MODELS, RuntimeChanges},
 };
 /// One change to a domain's Models.
 ///
@@ -365,9 +365,6 @@ pub(in crate::registry) enum RegistryPersistMutation {
 
 #[derive(Debug, Clone)]
 pub(crate) struct PlannedMutations {
-    pub(in crate::registry) domain: DomainName,
-    pub(in crate::registry) batch_size: usize,
-    pub(in crate::registry) operation_name: String,
     pub(in crate::registry) base_models: ModelIndex,
     pub(in crate::registry) base_graph: ActiveGraph,
     pub(in crate::registry) domain_state: DomainState,
@@ -424,6 +421,15 @@ impl PlannedMutations {
 
     pub(crate) fn base_graph(&self) -> &ActiveGraph {
         &self.base_graph
+    }
+
+    /// The graph that publishing the domain's Models from before the batch gives it again: its base
+    /// graph, or none for a domain the batch started from no Model.
+    pub(crate) fn restored_graph(&self) -> Option<ActiveGraph> {
+        if self.base_models.is_empty() {
+            return None;
+        }
+        Some(self.base_graph.clone())
     }
 
     pub(crate) fn resulting_graph(&self) -> &ActiveGraph {

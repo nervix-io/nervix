@@ -24,6 +24,7 @@ use std::{
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_execution::{Executor, MemoryClass, Reservation};
+use nervix_models::i256;
 use nervix_primitives::sync::Arc;
 use ordered_float::OrderedFloat;
 
@@ -299,7 +300,21 @@ fn key_part_size(part: &Part, masked_width: u64) -> Option<KeyspaceSize> {
                 |size, value| size.checked_add(key_part_size(value, 8)?),
             );
         }
-        _ => {
+        Part::Decimal(value) => {
+            // A decimal's integer moves from the decoded snapshot's box into the running key's.
+            let boxes = u64::try_from(value.len().checked_add(size_of::<i256>())?).ok()?;
+            return Some(KeyspaceSize {
+                projected: ReorderKeyPart::projected_decimal_bytes(),
+                decoding: decoding.checked_add(boxes)?,
+            });
+        }
+        Part::Boolean(_)
+        | Part::Int64(_)
+        | Part::UInt64(_)
+        | Part::Float32(_)
+        | Part::Float64(_)
+        | Part::Datetime(_)
+        | Part::Duration(_) => {
             return Some(KeyspaceSize {
                 projected: 8,
                 decoding,
@@ -335,6 +350,7 @@ fn parts_equal(left: &[Part], right: &[Part]) -> bool {
                 (Part::Utf8(a), Part::Utf8(b)) => a.as_str() == b.as_str(),
                 (Part::Bytes(a), Part::Bytes(b)) => a.as_slice() == b.as_slice(),
                 (Part::List(a), Part::List(b)) => parts_equal(a.as_slice(), b.as_slice()),
+                (Part::Decimal(a), Part::Decimal(b)) => a.as_ref() == b.as_ref(),
                 _ => false,
             })
 }
@@ -362,6 +378,7 @@ fn hash_parts<H: Hasher>(parts: &[Part], state: &mut H) {
             Part::Utf8(value) => value.as_str().hash(state),
             Part::Bytes(value) => value.as_slice().hash(state),
             Part::List(values) => hash_parts(values.as_slice(), state),
+            Part::Decimal(value) => value.as_ref().hash(state),
         }
     }
 }

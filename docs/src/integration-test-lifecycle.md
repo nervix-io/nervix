@@ -143,6 +143,13 @@ control-probe budgets and their margins are recorded under
 
 ## Focused Native Command Recovery
 
+To select an example by a name containing spaces, pass the name as one quoted argument. The
+recipe preserves that argument intact for the scenario runner.
+
+```bash
+just test-scenarios --input tests/features/tools/cli_session.feature --name 'The CLI exits with the status of each outcome'
+```
+
 `just test-client-foreign-execution` runs exactly the native-client and CLI foreign-reference
 outlines on one and three nodes, and `just test-client-reply-kind` the native-client and CLI
 outlines whose command is answered with a reply of another kind, each with retries disabled. Both
@@ -1687,6 +1694,24 @@ through a fresh client under the original reference. The recovery orchestration 
 runner, so delayed step polling cannot restart the wait bound or leave the second cut held. The
 archive must retain both quiesced cuts and the measured first hold.
 
+The late-commit relocation scenario holds a planned move before its commit, to show that no deadline
+ends the move's hold while its coordinator still leads. The step that waits for the move to reach
+its commit pause records when it saw the pause. `the ownership handoff commit pause for domain … is
+still held after <n> entity gate deadlines` then waits until that many of the deadlines the scenario
+configured have passed since that instant. A move engages its hold before it reaches the pause, so
+the wait outlasts any deadline of that length on the hold, and a loaded host can only lengthen it. A
+command that ends meanwhile fails the step with its own outcome.
+
+The scenario sees the two rows it posts during the pause arrive at the hold instead of inferring it
+from a silent subscription, which a slow host would leave just as silent. `nervix_messages_total`
+counts a row as sent by the ingestor when a branch begins to hand it to the relay, and as received by
+the relay once the relay has taken it. The ingestor's count must include both rows before the pause
+is measured, and the relay's count must still exclude both after it. A move that holds nothing back
+fails at one of these readings, which names the count it found. After the release each row must
+arrive exactly once from the new owner. The rows that follow the duplicate check must arrive with
+nothing before them: a branch keeps its rows in order, so a repeated row that a slow host delivers
+after the check's five silent seconds still fails the scenario.
+
 The paced branch-buffering outline runs its domain at rate 1200 with one-minute logical input
 flush and collection, a six-second period and skew, and a five-hour branch TTL. Each of these is
 sixty times the physical time it takes, so the flush and the collection each still close 50 ms
@@ -1815,9 +1840,11 @@ The harness keeps these boundaries explicit.
   whose reply carries no transaction status, so closing an intermediate exchange cannot revert
   its transaction before recovery resolves.
 
-  A setup session that holds nothing moves to the node that answered. A held session's stateless
-  commands retain their original exchange. A transaction-binding command retains the answering
-  exchange, so BEGIN, appends, COMMIT and REVERT continue with the recovered binding. When the
+  For example, if a held session's `BEGIN` returns `OutcomeUnknown` after a leadership change,
+  the step repeats the prepared `BEGIN` under its original reference on the leader that can
+  answer. A setup session that holds nothing moves to the node that answered. A held session's
+  stateless commands retain their original exchange. A transaction-binding command retains the
+  answering exchange, so BEGIN, appends, COMMIT and REVERT continue with the recovered binding. When the
   original exchange owns subscriptions, clock observations, lifetime diagnostics, unfinished
   reply transfers, unread requests or replies, it stays
   alive and a retained command peer carries the recovered transaction. Ordinary commands use that
@@ -2148,6 +2175,20 @@ The harness keeps these boundaries explicit.
   node's other holds. Scenario cleanup releases every semaphore still held on every node before
   diagnostics and node stop, including after a failed step, so held permits never outlast the
   scenario into a node's shutdown.
+  The graceful-stop outline for a payload that waits for a data-path permit begins its `STOP` only
+  once that wait is in effect. On the ingestor's node, the read counter shows the one payload, the
+  `ingest` line of the node's held memory shows exactly the payload's bytes, which a decoded payload
+  would exceed, and a data-path job waits for a place. `within <duration> DESCRIBE DOMAIN on the
+  leader node contains` then reads what the stop waits for, which must be that one payload. The step
+  asks whichever node leads at each look, because only the leader knows what a stop waits for. The
+  permits return only after both waits were seen, so the outline never infers either from a relay
+  that stays silent, as a slow host's does before the payload reaches it.
+  Three more outlines begin their `STOP` while a row that is already decoded waits for a permit on
+  its way to its route. Their nodes start with `vm-inline-row-limit = 0`, so a route's program waits
+  for a permit however few rows it has, and their `WIRE JSON` codec decodes without one. The `ingest`
+  line tells the two waits apart, because a decoded row holds more bytes than the payload it came
+  from. The outlines cover the three ways an unacknowledged row reaches that wait: a broker's read,
+  the answer of a paced poll, and a payload that a pause retained.
 - **Cleanup.** Scenario cleanup runs after the scenario's assertions, so it spends the harness
   cleanup budget rather than waiting for a product shutdown deadline. A scenario whose subject is
   shutdown, drain, or deadline expiry stops its nodes itself, inside its body, under the product
@@ -2183,6 +2224,12 @@ The harness keeps these boundaries explicit.
   the exited process again, so a stale observation of the killed process cannot end the wait, and
   a `RELOCATE` onto the relaunched voter that follows finds it live. While a voter is killed or
   frozen, the fixture asks only the running ones which node leads.
+  A cluster started with registry view build holds can restart a killed voter with the first
+  registry view build of that start held. The fixture writes a trigger file into the member's
+  private directory, the process arms the hold from it at startup and removes the file, and the
+  step waits until the process logs that its build stopped after one domain of the admitted
+  revision, before it published a view. A `SIGKILL` then ends the process in the middle of the
+  build, and its next start builds unheld.
   The held-installation restart fixture also stops every in-process node first. It then holds the
   first runtime installation one named node begins, before that node's process-start catch-up, so
   the restarted cluster answers opens that reach the node before it has installed any committed

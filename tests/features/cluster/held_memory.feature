@@ -40,7 +40,8 @@ Feature: A node counts the batches its graphs hold and shows the total
       CREATE CLIENT CONSUMER EMITTER output FROM records
         TO SCHEMA incoming MODE ACK SEQUENTIAL ACK TIMEOUT 1m
           RETRY POLICY BACKOFF 100ms MAX 1s
-        INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;
+        INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB
+        FLUSH EACH 1h MAX BATCH SIZE 32KiB;
       START;
       RELOCATE INGESTOR input ONTO NODE node-1 IGNORE PREFERENCES;
       RELOCATE RELAY records ONTO NODE <relay_node> IGNORE PREFERENCES;
@@ -65,8 +66,13 @@ Feature: A node counts the batches its graphs hold and shows the total
     And node "node-1" eventually describes every node but "<relay_node>" holding "total" between 32768 and 40959 bytes
     And node "node-1" eventually shows every node but "<relay_node>" holding "total" between 32768 and 40959 bytes
     When the relay owner fan-out pause for domain "{{domain}}" is released
-    Then node "<emitter_node>" eventually reports held memory "emitters" between <emitters_low> and <emitters_high> bytes
-    And node "<emitter_node>" keeps reporting held memory "emitters" between <emitters_low> and <emitters_high> bytes for "2s"
+    Then within "30s" node "<emitter_node>" observability metric "nervix_client_emitter_retained_batches" with labels eventually equals 2
+      """
+      domain="{{domain}}"
+      emitter="output"
+      """
+    And node "<emitter_node>" eventually reports held memory "emitters" between 65536 and 73727 bytes
+    And node "<emitter_node>" keeps reporting held memory "emitters" between 65536 and 73727 bytes for "2s"
     And consumer "output" receives 8 interleaved rows with 4096-byte ids exactly once and acknowledges them
     And batch "held" completes
     And every node eventually reports held memory "ingest" between 0 and 0 bytes
@@ -85,13 +91,12 @@ Feature: A node counts the batches its graphs hold and shows the total
     # producer's one credit beside the relay's batch. On three, the producer is served by node-3 and
     # forwarded to node-1, which each hold their share of its credit, and node-2 holds the batch.
     #
-    # Once the relay lets the batch go, the emitter prepares one delivery per branch, about 16 KiB
-    # each, from records of about as much. On one node it takes both branches' rows at once and
-    # keeps both deliveries and their records, about 64 KiB. On three, each branch's rows reach
-    # node-3 on their own, and while the first delivery is unsettled the emitter keeps that one
-    # delivery and its records, about 32 KiB, as the other branch's rows wait among node-3's relays.
-    # A delivery counted twice would add its 16 KiB again, beyond either range.
+    # The relay can hand on the branches separately in either layout. Each branch carries about
+    # 16 KiB of records. The emitter's 32 KiB size boundary is reached once both arrive, and its
+    # one-hour interval leaves time for the size boundary to trigger the flush. That flush
+    # prepares one delivery per branch. The two deliveries and their records count for about
+    # 64 KiB together, and counting either delivery twice would exceed the expected range.
     Examples:
-      | cluster_size | relay_node | emitter_node | relay_total_low | relay_total_high | emitters_low | emitters_high |
-      | 1            | node-1     | node-1       | 65536           | 110592           | 65536        | 73727         |
-      | 3            | node-2     | node-3       | 32768           | 73728            | 32768        | 40959         |
+      | cluster_size | relay_node | emitter_node | relay_total_low | relay_total_high |
+      | 1            | node-1     | node-1       | 65536           | 110592           |
+      | 3            | node-2     | node-3       | 32768           | 73728            |

@@ -24,6 +24,10 @@ const LITERAL_FILLERS: &[(&str, &str)] = &[
     ("batch_size", "1000"),
     ("byte_size_literal", "1MiB"),
     ("completed_resource_version", "1"),
+    // A decimal's digits: drawn so the pair is declared, a scale no larger than the precision, so
+    // the walk reaches what follows the type rather than the refusal of its digits.
+    ("decimal_precision", "10"),
+    ("decimal_scale", "2"),
     ("instance_count", "2"),
     ("instance_index", "0"),
     ("integer_literal", "1"),

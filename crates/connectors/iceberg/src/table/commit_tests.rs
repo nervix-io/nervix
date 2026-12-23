@@ -652,7 +652,9 @@ async fn a_table_that_declares_an_encryption_key_refuses_the_commit_and_keeps_it
 
     assert_eq!(
         refused.current_context(),
-        &EmitterWriteError::Commit { connector: ICEBERG }
+        &EmitterWriteError::Commit {
+            connector: IcebergTableEmitter::connector_name()
+        }
     );
     assert_eq!(
         description(&refused),
@@ -732,7 +734,9 @@ async fn a_missing_table_answer_requires_verification_before_retrying_the_staged
         .expect_err("the catalog answers that the destination is missing");
     assert_eq!(
         failure.current_context(),
-        &EmitterWriteError::Misconfigured { connector: ICEBERG }
+        &EmitterWriteError::Misconfigured {
+            connector: IcebergTableEmitter::connector_name()
+        }
     );
     assert_eq!(
         failure.downcast_ref::<MissingExternalEntity>(),
@@ -806,7 +810,9 @@ async fn verification_after_table_replacement_writes_new_files_from_the_staged_r
         .expect_err("the first append fails after writing its data file");
     assert_eq!(
         failure.current_context(),
-        &EmitterWriteError::Misconfigured { connector: ICEBERG }
+        &EmitterWriteError::Misconfigured {
+            connector: IcebergTableEmitter::connector_name()
+        }
     );
     let preparation = connector
         .commit_state
@@ -868,7 +874,9 @@ async fn rows_staged_after_a_refused_append_are_written_before_they_are_acknowle
         .assured("the fixture catalog refuses the first append");
     assert_eq!(
         refused.current_context(),
-        &EmitterWriteError::Commit { connector: ICEBERG }
+        &EmitterWriteError::Commit {
+            connector: IcebergTableEmitter::connector_name()
+        }
     );
     assert_eq!(
         committed_user_ids(catalog.as_ref()).await,
@@ -963,7 +971,9 @@ async fn a_commit_that_began_seals_its_staging_file_and_later_rows_start_another
         .assured("the fixture catalog refuses the first append");
     assert_eq!(
         refused.current_context(),
-        &EmitterWriteError::Commit { connector: ICEBERG }
+        &EmitterWriteError::Commit {
+            connector: IcebergTableEmitter::connector_name()
+        }
     );
 
     // The refused commit covers the file it began with, so what the host stages before it retries

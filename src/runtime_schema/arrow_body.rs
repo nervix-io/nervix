@@ -70,6 +70,12 @@ pub enum ArrowBodyError {
     Decode { reason: String },
     #[error("the relay body's Arrow stream is misframed: {defect}")]
     Framing { defect: IpcFramingDefect },
+    /// A decimal column holds a value with more digits than its type's precision, which Arrow does
+    /// not check when it decodes the column.
+    #[error(
+        "field '{field}' of the relay body holds a DECIMAL value with more digits than its type"
+    )]
+    DecimalOutsideDigits { field: String },
 }
 
 impl ArrowBodyError {
@@ -1043,6 +1049,9 @@ fn decode_sections(
             .check()
             .change_context(ArrowBodyError::Cancelled)?;
         let batch = next.map_err(ArrowBodyError::decoding)?;
+        if let Some(field) = super::decimal_digits::field_beyond_decimal_digits(&batch) {
+            return Err(Report::new(ArrowBodyError::DecimalOutsideDigits { field }));
+        }
         let section = batch_payload_bytes(&batch);
         decoded = decoded.checked_add(section).ok_or_else(|| {
             Report::new(ArrowBodyError::DecodedTooLarge {

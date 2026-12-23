@@ -4,8 +4,9 @@
 //!
 //! - **Owns.** The collection entity with the plan it opens from, the node's shared MongoDB client
 //!   that a `MONGODB` client's emitters write through, the network-free check of a client's
-//!   configuration, the private identity file a client's TLS files become, the BSON document each
-//!   mapped row becomes, and what MongoDB's answer to a write means for each document in it.
+//!   configuration, the private identity file a client's TLS files become and what is wrong with
+//!   those files once the driver refused it, the BSON document each mapped row becomes, and what
+//!   MongoDB's answer to a write means for each document in it.
 //! - **Depends on.** The connector contract, vocabulary values, the node's bounded executor, the
 //!   primitives boundary, `async-trait`, `error-stack`, `meticulous`, `thiserror`, `strum`,
 //!   `tracing`, Arrow's arrays and data types, `chrono`, `tempfile`, and its driver stack: `mongodb`
@@ -34,5 +35,6 @@ pub mod collection;
 pub use collection::*;
 
 mod offline_config;
+mod tls_files;
 mod tls_identity;
 pub use offline_config::validate_client_configuration;

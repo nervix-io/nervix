@@ -156,6 +156,7 @@ fn retain_inferencer_branch(
     branch: &CapturedBranch,
 ) -> ReadResult<Option<RetainedBranch>> {
     let placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         branch_key: branch.key.clone(),
         ..expected.clone()
     };

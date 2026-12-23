@@ -31,6 +31,7 @@ mod clock_event;
 mod command_reports;
 mod connect_options;
 mod consumer;
+mod decimal;
 mod delivery;
 mod domain_clock;
 mod entity_labels;
@@ -74,6 +75,7 @@ pub use consumer::{
     nx_consumer_grant, nx_consumer_next, nx_consumer_policy, nx_consumer_reopen_reason,
     nx_consumer_schema, nx_consumer_state, nx_session_subscribe_emitter,
 };
+pub use decimal::{nx_decimal_text, nx_decimal_words};
 pub use delivery::{
     nx_delivery_ack, nx_delivery_batch, nx_delivery_branch_fingerprint, nx_delivery_execution_now,
     nx_delivery_identity, nx_delivery_ipc, nx_delivery_members, nx_delivery_reference,
@@ -97,7 +99,10 @@ pub use failure::{
     nx_error_execution_reference, nx_error_free, nx_error_kind_of, nx_error_message,
     nx_error_open_refusal,
 };
-pub use fields::{nx_fields_add, nx_fields_element, nx_fields_free, nx_fields_new};
+pub use fields::{
+    nx_fields_add, nx_fields_add_decimal, nx_fields_element, nx_fields_element_decimal,
+    nx_fields_free, nx_fields_new,
+};
 pub use nervix_client_host::{
     Admission, Batch, BatchBuilder, BatchDefect, Cancel, CellState, ClockEndReason, ClockEvent,
     ClockEventKind, ClockState, CompletionKind, CompletionStatus, Consumer, Delivery, Disposition,
@@ -123,8 +128,8 @@ pub use producer::{
     nx_producer_state, nx_producer_submit, nx_producer_submit_ipc, nx_session_open_ingestor,
 };
 pub use schema::{
-    nx_schema_field, nx_schema_field_count, nx_schema_field_level, nx_schema_field_levels,
-    nx_schema_free, nx_schema_parametrizer,
+    nx_schema_field, nx_schema_field_count, nx_schema_field_level, nx_schema_field_level_decimal,
+    nx_schema_field_levels, nx_schema_free, nx_schema_parametrizer,
 };
 pub use session::{
     nx_execution_free, nx_execution_reference, nx_session_connect, nx_session_domain_clock,

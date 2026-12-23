@@ -276,7 +276,6 @@ pub(in crate::registry) fn all_optional_binding_for_internal_schema(
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
 
     use nervix_models::{
         AckMode, AlterSchema, AlterSchemaOperation, CreateReingestor, FieldName, JsonType, Model,
@@ -287,18 +286,17 @@ mod tests {
     use super::*;
     use crate::registry::{
         mutation::RegistryMutation,
-        storage::Registry,
         test_fixtures::{
             branch_schema, codec, explicitly_unparametrized_relay, junction, named,
-            parametrizer_for_relay, relay, schema, temp_db_path,
-            unparametrized_transforming_outputs, wire_schema,
+            parametrizer_for_relay, relay, schema, unparametrized_transforming_outputs,
+            wire_schema,
         },
+        view::Registry,
     };
 
     #[test]
     fn apply_batch_rejects_empty_schemas() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let schema_domain = DomainName::parse("empty_schema").expect("valid domain");
         let wire_schema_domain = DomainName::parse("empty_wire_schema").expect("valid domain");
 
@@ -332,14 +330,11 @@ mod tests {
                 .current_context(),
             RegistryError::InvalidModel { .. }
         ));
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn apply_batch_rejects_sensitive_passthrough_to_non_sensitive_field() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         let err = registry
@@ -403,14 +398,11 @@ mod tests {
             message.contains("would store sensitive data in a non-sensitive output field"),
             "unexpected error: {message}"
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn apply_batch_rejects_incompatible_array_lengths() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         let err = registry
@@ -461,14 +453,11 @@ mod tests {
             err.current_context(),
             RegistryError::IncompatibleSchema { .. }
         ));
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn schema_alter_revalidates_dependent_codec() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
         registry
             .apply_batch(
@@ -500,10 +489,7 @@ mod tests {
 
         let schema = registry
             .get::<CreateSchema>(&domain, named::<ModelName>("event_schema"))
-            .expect("read should succeed")
             .expect("schema should exist");
         assert_eq!(schema.fields[0].ty, ParseAsType::String);
-
-        let _ = fs::remove_dir_all(path);
     }
 }

@@ -11,10 +11,10 @@
 //!   consumer of the connection buffers before Lapin stops reading it, keeping the broker's answer
 //!   to a step it refused beneath its owner's context, and ending a connection that does not open
 //!   within that budget.
-//! - **Depends on.** The connector contract's client configuration helpers and deadlines, the
-//!   crate's address and answer owners, `nervix-dns`, `error-stack`, the recovery classes, Rustls's
-//!   PEM and alert types, Lapin's transport hook and its async runtime, `socket2` for the second
-//!   handle on a connection's socket, and the primitives boundary's timers and bounded queue.
+//! - **Depends on.** The connector contract's client configuration helpers, TLS files and
+//!   deadlines, the crate's address and answer owners, `nervix-dns`, `error-stack`, the recovery
+//!   classes, Rustls's alert type, Lapin's transport hook and its async runtime, `socket2` for the
+//!   second handle on a connection's socket, and the primitives boundary's timers and bounded queue.
 //! - **Must not know.** Queues, consumers, publisher confirms, the host's retry policy, or Models.
 //!
 //! Current boundary violation: a client's CA file and identity files are read with blocking file I/O
@@ -97,19 +97,14 @@ use lapin::{
 };
 use meticulous::OptionExt as _;
 use nervix_connector::{
-    ConfiguredDeadline, DeadlineElapsed, client_config_value, client_tls_paths, read_tls_file,
+    ClientConfigError, ConfiguredDeadline, DeadlineElapsed, TlsFile, client_config_value,
+    client_tls_paths,
 };
 use nervix_dns::{DnsLookupFailure, DnsResolver, LookupShare, OperationBudget};
 use nervix_models::ClientConfigEntry;
 use nervix_primitives::{collections::ConcurrentQueue, time::timeout};
 use nervix_recovery::Discarded as _;
-use rustls::{
-    AlertDescription,
-    pki_types::{
-        CertificateDer, PrivateKeyDer,
-        pem::{self, PemObject as _},
-    },
-};
+use rustls::AlertDescription;
 use socket2::{SockRef, Socket};
 use thiserror::Error;
 
@@ -135,7 +130,7 @@ pub enum RabbitMqConnectError {
         connector = crate::CONNECTOR
     )]
     InvalidConnectTimeout,
-    /// The CA file an `amqps` client names could not be read or is not PEM text.
+    /// The CA file an `amqps` client names could not be read, or the driver cannot parse it.
     #[error("invalid {connector} CA certificate", connector = crate::CONNECTOR)]
     InvalidCaCertificate,
     /// The client names one of `tls_cert_file` and `tls_key_file` without the other.
@@ -221,16 +216,6 @@ impl RabbitMqConnectError {
             | Self::AmqpHandshake { .. } => false,
         }
     }
-}
-
-/// What a client identity file holds no usable PEM item of, beneath the failure that names the
-/// file's role.
-#[derive(Debug, Error)]
-enum ClientIdentityFileError {
-    #[error("'tls_cert_file' holds no PEM certificate")]
-    NoCertificate,
-    #[error("'tls_key_file' holds no PEM private key")]
-    NoPrivateKey,
 }
 
 /// Why one address of the broker host took no connection, as the failure of a connection that no
@@ -471,7 +456,7 @@ enum BrokerTransport {
     /// `amqps`: TLS over TCP, trusting the platform roots and the PEM CA chain of the client's
     /// `tls_ca_file` when it names one, and presenting the client's identity when it names one.
     Tls {
-        ca_chain: Option<String>,
+        ca: Option<TlsFile>,
         identity: Option<ClientIdentity>,
     },
 }
@@ -503,32 +488,20 @@ impl ClientIdentity {
     /// The identity in `certificate_file` and `key_file`, refused unless the first holds at least
     /// one PEM certificate and the second a PEM private key, as the TLS handshake reads them.
     fn read(certificate_file: PathBuf, key_file: PathBuf) -> RabbitMqConnectResult<Self> {
-        let certificate_chain = read_tls_file(&certificate_file, "TLS certificate")
+        let certificate_chain = TlsFile::read(certificate_file, "TLS certificate")
             .change_context(RabbitMqConnectError::InvalidClientCertificate)?;
-        let mut holds_certificate = false;
-        for certificate in CertificateDer::pem_slice_iter(&certificate_chain) {
-            certificate.change_context(RabbitMqConnectError::InvalidClientCertificate)?;
-            holds_certificate = true;
-        }
-        if !holds_certificate {
-            return Err(Report::new(ClientIdentityFileError::NoCertificate)
-                .change_context(RabbitMqConnectError::InvalidClientCertificate));
-        }
-        let private_key = read_tls_file(&key_file, "TLS private key")
+        certificate_chain
+            .required_certificates()
+            .change_context(RabbitMqConnectError::InvalidClientCertificate)?;
+        let private_key = TlsFile::read(key_file, "TLS private key")
             .change_context(RabbitMqConnectError::InvalidClientKey)?;
-        match PrivateKeyDer::from_pem_slice(&private_key) {
-            Ok(_) => Ok(Self {
-                certificate_chain,
-                private_key,
-            }),
-            Err(pem::Error::NoItemsFound) => {
-                Err(Report::new(ClientIdentityFileError::NoPrivateKey)
-                    .change_context(RabbitMqConnectError::InvalidClientKey))
-            }
-            Err(malformed) => {
-                Err(Report::new(malformed).change_context(RabbitMqConnectError::InvalidClientKey))
-            }
-        }
+        private_key
+            .required_private_key()
+            .change_context(RabbitMqConnectError::InvalidClientKey)?;
+        Ok(Self {
+            certificate_chain: certificate_chain.into_pem(),
+            private_key: private_key.into_pem(),
+        })
     }
 
     /// The identity as the TLS handshake presents it.
@@ -557,7 +530,7 @@ impl RabbitMqBroker {
         let transport = match address.scheme() {
             AMQPScheme::AMQP => BrokerTransport::Plain,
             AMQPScheme::AMQPS => BrokerTransport::Tls {
-                ca_chain: Self::ca_chain(entries)?,
+                ca: Self::ca(entries)?,
                 identity: ClientIdentity::of_config(entries)?,
             },
         };
@@ -600,18 +573,21 @@ impl RabbitMqBroker {
         properties
     }
 
-    /// The PEM CA chain of the client's `tls_ca_file`, when it names one.
-    fn ca_chain(entries: &[ClientConfigEntry]) -> RabbitMqConnectResult<Option<String>> {
-        let tls = client_tls_paths(entries);
-        let Some(ca_file) = tls.ca_file.as_ref() else {
+    /// The client's `tls_ca_file`, when it names one.
+    fn ca(entries: &[ClientConfigEntry]) -> RabbitMqConnectResult<Option<TlsFile>> {
+        let Some(ca_file) = client_tls_paths(entries).ca_file else {
             return Ok(None);
         };
-        let pem = read_tls_file(ca_file, "TLS CA certificate")
+        let ca = TlsFile::read(ca_file, "TLS CA certificate")
             .change_context(RabbitMqConnectError::InvalidCaCertificate)?;
-        let pem = String::from_utf8(pem).map_err(|error| {
-            Report::new(RabbitMqConnectError::InvalidCaCertificate).attach_printable(error)
-        })?;
-        Ok(Some(pem))
+        Self::ca_chain(&ca)?;
+        Ok(Some(ca))
+    }
+
+    /// The PEM CA chain of `ca`, as the text the TLS handshake takes.
+    fn ca_chain(ca: &TlsFile) -> RabbitMqConnectResult<&str> {
+        ca.text()
+            .change_context(RabbitMqConnectError::InvalidCaCertificate)
     }
 
     /// The host the client's address names, as it is resolved and as the broker certificate has
@@ -747,12 +723,16 @@ impl RabbitMqBroker {
         deadline: &OperationBudget,
         connect_timeout: ConfiguredDeadline,
     ) -> RabbitMqConnectResult<BrokerStream> {
-        let BrokerTransport::Tls { ca_chain, identity } = &self.transport else {
+        let BrokerTransport::Tls { ca, identity } = &self.transport else {
             return Ok(stream);
+        };
+        let cert_chain = match ca {
+            Some(ca) => Some(Self::ca_chain(ca)?),
+            None => None,
         };
         let config = TLSConfig {
             identity: identity.as_ref().map(ClientIdentity::presented),
-            cert_chain: ca_chain.as_deref(),
+            cert_chain,
         };
         let remaining = deadline.remaining();
         match nervix_primitives::declare_timer!(
@@ -773,15 +753,34 @@ impl RabbitMqBroker {
         }
     }
 
-    /// A failed TLS handshake with the broker: the broker's refusal when it ended the session with
-    /// an alert, otherwise a handshake that failed.
+    /// A failed TLS handshake with the broker: the client's CA file when the driver could not parse
+    /// it, the broker's refusal when it ended the session with an alert, otherwise a handshake that
+    /// failed.
     fn tls_failure(&self, error: io::Error) -> Report<RabbitMqConnectError> {
+        if let Some(damaged) = self.damaged_ca(&error) {
+            return damaged.change_context(RabbitMqConnectError::InvalidCaCertificate);
+        }
         let host = self.host().to_string();
         let failure = match received_alert(&error) {
             Some(alert) => RabbitMqConnectError::TlsRefused { host, alert },
             None => RabbitMqConnectError::TlsHandshake { host },
         };
         Report::new(failure).attach_printable(error)
+    }
+
+    /// How the client's CA file is damaged, when `error` is the driver's refusal of invalid data
+    /// that no TLS session ended with.
+    ///
+    /// The driver reads the file by rules of its own and says neither which file it refused nor
+    /// why, so the file is judged here only once the driver has refused.
+    fn damaged_ca(&self, error: &io::Error) -> Option<Report<ClientConfigError>> {
+        let BrokerTransport::Tls { ca: Some(ca), .. } = &self.transport else {
+            return None;
+        };
+        if error.kind() != io::ErrorKind::InvalidData || error.get_ref()?.is::<rustls::Error>() {
+            return None;
+        }
+        ca.certificates().err()
     }
 
     /// Run the AMQP handshake over `stream`, within what remains of the budget.

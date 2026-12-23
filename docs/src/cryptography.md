@@ -52,7 +52,9 @@ algorithm identities: exact names, IANA identifiers, alias membership and bounde
 selections. Models, settings and the browser console share those typed identities without a
 native TLS or runtime dependency. `nervix-tls`, in `crates/tls`, is the engine that publishes a
 node's committed outward algorithm pair and caches the connection configurations new connections
-capture; it takes every provider from `nervix-crypto`.
+capture; it takes every provider from `nervix-crypto`. It also reads the PEM text of TLS files with
+the maintained parser and says what is wrong with one by the [kind of its
+damage](./errors-and-diagnostics.md#tls-files), never by what it holds.
 
 No other Nervix crate implements cryptography or builds or installs a provider. [The
 check](#the-check-and-the-count) refuses an authored use of another implementation anywhere in

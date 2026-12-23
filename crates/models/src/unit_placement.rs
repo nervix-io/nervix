@@ -232,6 +232,9 @@ impl RecordGeneration {
 )]
 pub struct UnitRecord {
     pub generation: RecordGeneration,
+    /// Raft log index that established this unit's current owner. A replica-only placement write
+    /// retains it; removal and recreation, or a different owner, starts a later history.
+    pub owner_revision: u64,
     pub actual: ScheduledUnit,
     /// The move this unit takes part in, from the move's begin until its end. Execution plans are
     /// built from `actual` alone, so a move never reaches one.

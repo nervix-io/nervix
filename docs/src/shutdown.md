@@ -61,7 +61,7 @@ action; a diagnostic node whose deadlock diagnostics cannot start refuses to sta
 that arrives while the node is still starting is held rather than lost: it takes effect once startup
 completes.
 
-SIGHUP never stops a node. It asks the node to [reload its files](node-settings.md#reloading-node-files)
+SIGHUP never stops a node. It asks the node to [reload its files](node-file-reload.md)
 and logs `file reload signal received; reloading the node's files`. The signal thread only hands the
 request to the node's reload owner, so a reload whose file read never returns holds up neither a
 termination signal nor the forced exit a repeated one asks for. Once the node's stop was requested,
@@ -202,6 +202,47 @@ Peers recover work using the usual liveness, placement and durable state rules. 
 local output records the cause. A forced ending leaves the last trustworthy durable state for
 recovery and may interrupt work in flight.
 
+### Storage Faults In Node-Owned Files
+
+A node owns the files of its resource store, under its data directory, and of its snapshot staging
+area, under its temporary directory. These are installed resource versions with their manifests,
+archives and content; the copies it stages for an upload, a replication or a restore; and the
+backups, received snapshots and sealed checkpoints it stages. When the storage under one of them
+fails an open, read, write, sync, seek, rename, removal, listing or mapping, the node takes the
+immediate exit path. It does not start the save phase, because the save would write to the storage
+that just failed, and the thread that saw the fault waits for the watchdog instead of continuing.
+The process ends with status `1` and the record
+`fatal failure requires immediate process exit: cause=node-owned file failed: <operation> of <file>:
+<operating system error>`, for example `read of resource manifest: Input/output error (os error 5)`.
+The record names the operation and the family of file, never a path, resource or domain.
+
+The operating-system errors that count as a storage fault are an I/O error (`EIO`), a full disk or
+filesystem quota (`ENOSPC`, `EDQUOT`), a read-only filesystem (`EROFS`), a missing device or stale
+handle (`ENXIO`, `ENODEV`, `ESTALE`), a file too large for the filesystem (`EFBIG`) and, on Linux,
+a corrupted filesystem or remote I/O error (`EUCLEAN`, `EREMOTEIO`). A disk that fills during an
+actual write is a storage fault. Everything else keeps its ordinary meaning for the operation that
+saw it and the node keeps running: an absent manifest or copy, which reconciliation fetches from
+another node; an existing target; an interrupted call; a permission or per-process limit; and every
+refusal Nervix raises itself, such as a malformed or truncated archive, a checksum that does not
+match, a configured resource or staging quota reached before the write, or a cancelled transfer.
+A fault on another node's disk, seen as a failed fetch, stays a fetch failure of the node that
+asked.
+
+Recovery is a restart on healthy storage. Startup removes the staging trees the failed process
+left, as [Abandoned Preparations And Staging](#abandoned-preparations-and-staging) describes, and
+the restarted node reclaims or fetches its resource versions as
+[Resource Versions](./resource-versions.md#failure-semantics-and-recovery) describes. A node that
+shares its process with others, as in-process tests run them, records the cause without ending the
+process, and the operation returns its ordinary error.
+
+Files the operator supplies are not node-owned either: certificates and keys, the inputs of
+[storage keys](./storage-keys.md), and a configuration candidate a reload reads keep their
+configuration errors and refusals. Files a connector keeps for itself, such as an emitter's
+staging files or a client identity it writes for its driver, remain that connector's own errors.
+Loads of installed resource content by the graph's consumers, such as a lookup's file, a WASM
+module, an ONNX model, protobuf sources or a VHOST's TLS bundle, still report an ordinary
+activation or load failure. The node's local databases follow their own failure rules.
+
 ## Exit Status
 
 | Ending | Status |
@@ -209,7 +250,7 @@ recovery and may interrupt work in flight.
 | Graceful shutdown finished: every unit moved, or no other node could take the units | `0` |
 | Graceful shutdown finished, but units that could have moved did not move within the shutdown timeout, or their move failed: a cluster disruption | `1` |
 | A public listener, cluster shutdown, or storage release reported an error | `1` |
-| A controlled fatal shutdown completed, reached its deadline or required immediate exit | `1` |
+| A controlled fatal shutdown completed, reached its deadline or required immediate exit, including a [storage fault in a node-owned file](#storage-faults-in-node-owned-files) | `1` |
 | The native cryptographic generator aborted inside the provider | Terminated by signal, no exit status |
 | Termination signal handlers could not be registered at startup | `1` |
 | The [startup preflight](./node-settings.md#the-startup-preflight) refused the node before it bound a listener or opened a store | `1` |
@@ -379,8 +420,9 @@ observability, and console listeners and closes the client connections those lis
 Closing admission ends every session the listeners carry, native gRPC and console alike. Each
 session is told that the server is shutting down: it writes `SessionEnding` with reason
 `ServerShuttingDown` after the replies already queued for its client, and that ending is its last
-frame. The session reads nothing more from its client, so a native session's call ends with status
-`OK` right after the ending, and a console session's WebSocket closes normally right after it.
+frame. The native exchange then ends with gRPC status `OK`, and the console WebSocket closes
+normally. Outstanding commands still need their own outcome. A client reconnects and recovers
+them under their original execution references.
 Ending a session never waits for its client to read anything: the session stops at once, its
 subscriptions stop and release the relays they held, and every request it had not yet admitted is
 cancelled before admission and never begins an effect, so the client can send it again, with the
@@ -452,7 +494,10 @@ discards the body if it is still in the pause buffer.
 
 Endpoint ingestor close and terminal table clearing end each exact intake lifetime before withdrawing
 its binding. HTTP requests and WebSocket sessions that retained a route then see absent intake on
-later admission; a replacement ingestor does not reopen that retained lifetime. A request already
+later admission; a replacement ingestor does not reopen that retained lifetime. Only an ingestor
+whose quiesce is engaged when it closes leaves a stand-in that admits into that quiesce, and a
+node's termination engages the quiesce of every ingestor with its shutdown cause, which refuses
+whatever the mode, so the stand-in refuses too. A request already
 holding an intake lease may finish within the listeners' grace period. Endpoint definitions and
 intake leases are volatile publications and are reconstructed from the installed revision on startup.
 
@@ -543,7 +588,8 @@ costs the save one generation rather than one for every look. Such an arrival co
 only while a drain observes it, so a save that registers afresh, as a newly applied revision or an
 emitter task that comes or goes makes it, flushes again while a domain holds work. A batch an ingestor's route hands to its branch execution
 stays counted until the root relay holds it, so the save never reads a node as resting while such a
-batch is on its way. Once the work rests, the save waits for every ingestor to finish
+batch is on its way. The rows an ingestor decoded in `MODE NO ACK` count the same way until a flush
+handed them to their routes. Once the work rests, the save waits for every ingestor to finish
 confirming on its transport the positions its graph acknowledged, registered with the count of
 those confirmations, so the last one ending wakes it.
 
@@ -882,15 +928,16 @@ nothing on its transport any more, so the node that takes the ingestor over can 
 again, as it does any record whose acknowledgement was open when the save ended.
 
 Each participant closes intake and boundary gates, requests a force flush and confirms its
-admission hold. The coordinator asks all participants at once when their part of the hold drains.
-Each participant tracks its own admitted work and keeps flushing it as it moves. It publishes its
-capture freeze under the retained hold when it answers that the hold has drained. Capture verifies
-both the held operation and its exact freeze identity, so a pending flush cannot make mutable state
-ready for capture.
+admission hold. The coordinator asks all participants at once to drain their part of the hold. Where
+rows can pass between nodes it asks twice: first until every participant handed on what it held, then
+until what arrived meanwhile has settled. Each participant tracks its own admitted work and keeps
+flushing it as it moves. It publishes its capture freeze under the retained hold when it answers the
+last question. Capture verifies both the held operation and its exact freeze identity, so a pending
+flush cannot make mutable state ready for capture.
 Frozen owners retain state until capture and activation finish. Preparation retains its original
 deadline, which bounds neither the hold nor the activation. A pending-drain timeout reports its node
-and counts,
-releases every attempted hold, and leaves independent schedule units available for later moves.
+and counts, releases every attempted hold, and leaves independent schedule units available for later
+moves.
 Engagement and the drain wait share the gate's deadline. A live participant that drains slowly
 costs the unit latency. If the connection breaks, a replacement stream can carry outstanding drain
 questions with their original coordination identities within the preparation deadline.
@@ -954,6 +1001,16 @@ Unexpected owner loss is not a handoff. The failed tasks and their volatile buff
 immediately, attached work is negatively acknowledged, and the scheduler promotes a live replica or
 chooses a fresh owner without waiting for a gate.
 
+Every retained checkpoint keeps the committed owner history in which it was written, as well as its
+local revision. The history comes from the later of the unit's committed owner choice and the
+owner's committed node-run record. A write that changes only replicas keeps the same owner history. A
+restarted owner may publish revision 12 again after reopening an older
+save, while a replica still holds a different revision 12 from its previous run. The newer owner
+history wins even when its local number is equal or lower. Likewise, a former owner's high-numbered
+save cannot outrank a checkpoint from the owner that replaced it. The history orders recovery
+inputs; it does not give a returning node permission to run. That permission comes from the
+committed schedule and its admission checks.
+
 The scheduler acts on what application health and gossip report, so a forced recovery can also move
 work off a node that is still running. That node stops the moved runtime when it applies the
 published schedule. A batch a relay owner routed to it for a moved consumer, and that reaches its
@@ -986,6 +1043,12 @@ the coordinator does not publish the schedule, every replica keeps its checkpoin
 scheduling pass prepares the recovery again with a fresh budget. A replica that liveness ended, or
 that answers that it holds nothing, is skipped, and the other failed-preparation policies below
 apply.
+
+On the destination, recovery captures a live checkpoint before checking stored copies. It keeps
+the owner history of the route that published that checkpoint, even when the requested placement
+now has a newer history. This lets a replica promote state published since its last periodic disk
+snapshot without treating a returning former owner's state as new. A durable copy remains eligible
+when a restarted replica has published an empty lifecycle handle but has not loaded the copy yet.
 
 A forced recovery of a WASM processor starts a new guest-state generation for every branch in the
 same schedule publication, and activation publishes the staged checkpoints in that generation. The
@@ -1066,7 +1129,10 @@ Nervix retains OpenRaft's leader restoration on restart. Restoring the persisted
 itself establish quorum confirmation: runtime admission still requires the linearizable read to
 confirm its leadership. Under contention, a node can therefore report leadership while its
 execution revision and HTTP intake remain uninstalled until that confirmation succeeds. A final
-leader snapshot alone establishes neither election progress nor runtime readiness.
+leader snapshot alone establishes neither election progress nor runtime readiness. Until that
+confirmation, the restarted node holds no registry view either: it builds one from the admitted
+revision as its first installation, so no graph decision and no read of a graph definition uses
+what the node held before it stopped ([The Registry View](./control-plane.md#the-registry-view)).
 
 A follower requests the moves of its units, and then the release of the cordon those moves set,
 with the `stopping_node_drain` request over the
@@ -1460,7 +1526,7 @@ publication; the replica's assignment token still fences installation if ownersh
 
 Consensus stops Raft and then waits for its storage to reach an idle barrier, which proves every
 earlier durable write has returned and released the store, before its dedicated database handle is
-dropped. The registry and runtime database is released separately after the services that hold its
+dropped. The runtime database is released separately after the services that hold its
 handles. Terminal teardown does not finish until both database locks have been released, whatever
 asked the node to stop: a termination signal, the caller embedding it, a failed listener, a refused
 initialization, or the cluster refusing its join. A node whose start fails after it opened its
@@ -1858,9 +1924,19 @@ committed schedule of a running domain removes it. Until the node has applied a 
 an entity,
 it has no fingerprint for that entity's schema-bound state and does not place that state at all.
 
-Recovery also validates the current representation before decoding its counts. Registry Model
-frames and the dedicated consensus database identify their fixed-width 64-bit count shape;
-unrecognized stored state fails with an instruction to recreate it. Window checkpoints use the
+Within one placement, each checkpoint also records an owner history from the committed Raft log
+and a local revision within that history. The former changes when the owner changes, the unit is
+removed and recreated, or its owner starts a newly committed run. The latter may restart from a
+crash. Replication, acknowledgements, handoff and forced recovery compare the history first, then
+the local revision. Physical state keys remain the placement keys above, so older copies can be
+found and rejected without treating their local numbers as current.
+
+Recovery also validates the current representation before decoding its counts. The dedicated
+consensus database identifies its fixed-width 64-bit count shape; unrecognized stored state fails
+with an instruction to recreate it. The registry recovers nothing of its own: it holds no graph
+definition until the node has caught up with a majority, and then builds its whole view from the
+admitted revision, domains removed while the node was away included, so an interrupted catch-up
+leaves nothing for the next start to read. Window checkpoints use the
 current runtime-state kind and `NVXWIN64` frame signature. Native decoding of an archived count is
 checked and cannot truncate it to fit the target. Consensus recovery accepts only the records its
 state writer stores, each under its own canonical key and in a state its transitions reach, and
@@ -1960,11 +2036,11 @@ The phase records are the primary signal:
 | `warn` | `repeated termination signal received; abandoning graceful shutdown` |
 
 An interrupted stopping-node drain logs at `info` with the stopping node's `node_id` and the
-original `report`: `stopping-node drain interrupted: <observation>; remaining work can be retried
-at the observed leader`. The typed observation names an unconfirmed lease and its term, a move to
-a known leader, or a move with no leader known yet. A lease refusal says the same leader may still
-lead. The stopping node waits 25 ms and observes the leader again, which may be that same node;
-the diagnostic does not promise a retry after the stopping node's shutdown timeout.
+original `report`. The message is `stopping-node drain interrupted: <observation>; remaining
+work can be retried at the observed leader`. If the observation says the leader could not confirm
+its lease in a given term, the same node may still lead. When the observation reports a move, it
+names the new leader if known. While time remains in the shutdown budget, the stopping node waits
+25 ms and reads the current leader again before retrying the remaining drain.
 
 Other drain decisions and failures are logged beside them: `preserving operator cordon across graceful
 shutdown`, `moving this node's units to other nodes within the shutdown timeout`, `timed out reaching

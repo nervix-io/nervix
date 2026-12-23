@@ -101,19 +101,15 @@ fn overflow(
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
 
     use meticulous::ResultExt as _;
     use nervix_models::{Model, WindowBound};
-    use nervix_recovery::Reported as _;
     use nonzero_ext::nonzero;
 
     use super::*;
     use crate::registry::{
-        storage::Registry,
-        test_fixtures::{
-            TOO_LONG_DURATION_TEXT, example_graph_models, named, temp_db_path, window_processor,
-        },
+        test_fixtures::{TOO_LONG_DURATION_TEXT, example_graph_models, named, window_processor},
+        view::Registry,
     };
 
     #[test]
@@ -195,9 +191,7 @@ mod tests {
             "#
             );
             let (domain, models) = example_graph_models("sketch window state budget", &plexus);
-            let path = temp_db_path();
-            let registry = Registry::open(&path)
-                .assured("the test fixture supplies a writable temporary registry path");
+            let registry = Registry::new();
             let applied = registry.apply_batch(&domain, models);
             if let Some(expected) = expected {
                 let error = applied.expect_err("invalid sketch state plan must be rejected");
@@ -205,7 +199,6 @@ mod tests {
             } else {
                 applied.assured("the test case has sufficient budget and valid duration panes");
             }
-            fs::remove_dir_all(path).reported("remove sketch registry test directory");
         }
     }
 }

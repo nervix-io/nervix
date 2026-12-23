@@ -924,46 +924,37 @@ pub struct EntityDrainStatusEnvelope {
     pub node_work_items: u64,
     pub outstanding_acks: u64,
     pub emitter_publishing: Vec<EmitterPublishingDrainStatusEnvelope>,
-    /// Relays the reading drains that admitted a batch while the node read them, so the reading
-    /// may have missed that batch.
-    pub admitting_relays: u64,
-    /// Whether the answer to [`EntityDrainStep::Freeze`] froze the units the node holds for a
-    /// planned move, or the answer to [`EntityDrainStep::Confirm`] found them frozen since with
-    /// nothing admitted. Never set on a reading of any other step or hold.
-    pub frozen: bool,
 }
 
 impl EntityDrainStatusEnvelope {
     pub fn is_drained(&self) -> bool {
-        self.buffered_relay_batches == 0
-            && self.node_work_items == 0
-            && self.outstanding_acks == 0
-            && self.admitting_relays == 0
+        self.buffered_relay_batches == 0 && self.node_work_items == 0 && self.outstanding_acks == 0
     }
 }
 
-/// What a drain question asks of a node. A planned move takes every step in turn, and starts again
-/// with the first when a node's answer to a later one does not say its units are frozen. Any other
-/// hold takes only the first.
-#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+/// One step of the drain of an entity gate's hold, which the coordinator asks every participant.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum EntityDrainStep {
-    /// Drain the node's part of the hold, and answer once it has. The node freezes nothing, and
-    /// first lifts the freeze an earlier step of the same hold made, so work that reaches a unit
-    /// while another node still drains is taken in.
-    Drain,
-    /// Answer at once, with the units frozen when the node's part is drained now.
-    Freeze,
-    /// Answer at once whether the units stayed frozen since [`Self::Freeze`], are drained now, and
-    /// no relay the hold drains admitted a batch in between.
-    Confirm,
+    /// The relays the hold closed handed on every batch they had accepted. What the units that read
+    /// them hold does not count.
+    EmptyRelays,
+    /// The node's share of the hold handed on everything it held. The acknowledgements its ingestors
+    /// still wait for do not count, since other nodes settle them. Nothing freezes: until every
+    /// participant answered this step, another one can still hand a batch on to the share.
+    HandOn,
+    /// The share holds nothing and no acknowledgement of its ingestors is outstanding. The units a
+    /// planned move takes from the node freeze with that reading, and no deadline ends the hold from
+    /// then on.
+    Settle,
 }
 
-/// Asks a node for one step of draining its part of an entity gate's hold.
+/// Asks a participant of an entity gate's hold to drain its share of it, up to one step.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EntityDrainRequest {
-    /// The question's own identity, which its readings and its answer carry back.
+    /// This question's own identity.
     pub coordination: CoordinationIdentity,
-    /// What the hold the question asks about is kept for.
+    /// What the hold the question asks about is kept for: an operation of the same coordinator, or
+    /// a step of a recorded move, which only that step's leader asks about.
     pub operation: GateOperation,
     pub domain: DomainName,
     pub step: EntityDrainStep,
@@ -1004,7 +995,7 @@ pub struct RecordDeliveryRequest {
 /// part drained still releases work that reaches it later.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub enum DrainWatch {
-    /// Settles once the node's part of an entity gate's hold drained.
+    /// Settles once the node's part of an entity gate's hold reached the asked step of its drain.
     Entity(EntityDrainRequest),
     /// Stands: the node's part of a paused domain.
     PausedDomain(PausedDomainDrainRequest),
@@ -1024,11 +1015,10 @@ pub enum DrainWatch {
 }
 
 impl DrainWatch {
-    /// The step of a recorded move whose hold the question asks about, which only that move's
-    /// leader may ask.
-    pub fn move_step(&self) -> Option<&MoveStep> {
+    /// What the hold the question asks about is kept for, when it names one beside its own identity.
+    pub fn operation(&self) -> Option<&GateOperation> {
         match self {
-            Self::Entity(request) => request.operation.move_step(),
+            Self::Entity(request) => Some(&request.operation),
             Self::PausedDomain(_)
             | Self::BackupCut(_)
             | Self::DropReport(_)
@@ -1137,6 +1127,8 @@ pub struct DescribeMetricsResponse {
 pub struct DescribeMetricsEnvelope {
     pub metrics: Vec<String>,
     pub checkpoints: Vec<nervix_models::WasmCheckpointInspection>,
+    /// What the guests of each unit the answering node executes hold, for a WASM processor.
+    pub guests: Vec<nervix_models::WasmUnitGuests>,
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]

@@ -24,7 +24,10 @@
 use nervix_primitives::time::uuid_v7;
 
 use super::{
-    relay_channel::{RelayAudience, RelayConsumerSelection, RelayPublication, RelayTryBroadcast},
+    relay_channel::{
+        RelayAudience, RelayConsumerBacklog, RelayConsumerSelection, RelayPublication,
+        RelayTryBroadcast,
+    },
     relay_held_messages::RelayHeldMessages,
     *,
 };
@@ -1092,30 +1095,26 @@ impl RelayBoundaryFanout {
             .sum()
     }
 
-    /// Records, for a drain of selected units, the admission sequence of each of `units` that this
-    /// node keeps an audience for.
+    /// What the partitions `units` names hold in transit on this node, or the whole relay without a
+    /// selection.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
             observer,
-            reason = "a selected-unit drain observes the admission sequences of retained transits"
+            reason = "a planned move's drain observes the retained transit of the relays it \
+                      leaves open"
         )
     )]
-    pub(super) fn record_unit_admissions(
-        &self,
-        relay: &DomainNodeRef,
-        units: &BTreeSet<Unit>,
-        admissions: &mut RelayAdmissions,
-    ) {
+    pub(super) fn transits(&self, units: Option<&BTreeSet<Unit>>) -> Vec<Arc<RelayTransit>> {
+        let Some(units) = units else {
+            return vec![self.transit().clone()];
+        };
         let audiences = self.consumers().unit_audiences.lock();
-        for unit in units {
-            if let Some(audience) = audiences.get(unit) {
-                admissions.record_unit(
-                    DomainNodeUnitRef::new(relay.clone(), *unit),
-                    audience.transit.clone(),
-                );
-            }
-        }
+        units
+            .iter()
+            .filter_map(|unit| audiences.get(unit))
+            .map(|audience| audience.transit.clone())
+            .collect()
     }
 
     pub(super) fn consumers(&self) -> &RelayConsumerFanout {
@@ -1389,6 +1388,11 @@ impl RelayRuntimeFanIn {
 
     pub(super) fn pending_len(&self) -> usize {
         self.receiver.len()
+    }
+
+    /// This consumer's backlog, for the drain of the graph node that reads it.
+    pub(super) fn backlog(&self) -> RelayConsumerBacklog<RelayRecordBatch> {
+        self.receiver.backlog()
     }
 
     /// Polls one relay batch while keeping quiesce accounting continuous across dequeue.
@@ -2893,3 +2897,7 @@ mod reroute_tests;
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "relay_branch_following_shuttle_tests.rs"]
 mod branch_following_shuttle_tests;
+
+#[cfg(all(test, feature = "shuttle"))]
+#[path = "relay_boundary_hold_shuttle_tests.rs"]
+mod hold_shuttle_tests;

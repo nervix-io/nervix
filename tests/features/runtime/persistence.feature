@@ -144,7 +144,7 @@ Feature: Runtime persistence
       | 1            | 0             | node-1      |
       | 3            | 0             | node-2      |
 
-  Scenario Outline: Persisted models reload from the on-disk tables a node flushed them into
+  Scenario Outline: A cluster restarted from node databases moved into on-disk tables runs its committed graph again
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """

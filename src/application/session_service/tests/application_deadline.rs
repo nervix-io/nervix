@@ -30,6 +30,8 @@ fn runtime_admission() -> RuntimeAdmission {
         nervix_models::NodeOperationalCapabilities::default()
             .control_plane
             .runtime_state_retry_interval(),
+        nervix_primitives::sync::Arc::new(crate::registry::Registry::new()),
+        crate::ConfiguredFaultInjection::default(),
     )
 }
 

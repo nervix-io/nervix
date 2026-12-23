@@ -77,8 +77,7 @@ pub(in crate::application) enum DomainAlterError {
     #[error(
         "timed out draining domain '{domain}' for {operation}: pending_node={pending_node}, \
          relay_buffers={buffered_relay_batches}, node_work_items={node_work_items}, \
-         outstanding_acks={outstanding_acks}, \
-         admitting_relays={admitting_relays}{emitter_publishing}"
+         outstanding_acks={outstanding_acks}{emitter_publishing}"
     )]
     EntityQuiesceTimeout {
         domain: DomainName,
@@ -87,7 +86,6 @@ pub(in crate::application) enum DomainAlterError {
         buffered_relay_batches: usize,
         node_work_items: usize,
         outstanding_acks: usize,
-        admitting_relays: usize,
         emitter_publishing: String,
     },
     #[error("failed {operation} gate in domain '{domain}': {reason}")]
@@ -1258,9 +1256,10 @@ impl SessionServiceImpl {
         Ok(())
     }
 
-    /// Restores the pre-alteration models and schedule after a committed batch failed to reach the
-    /// cluster. Every quiesce level needs the restore, because the registry commit already landed;
-    /// only a domain-paused alteration additionally has to resume the domain.
+    /// Publishes the pre-alteration Models and schedule again after a planned batch failed to reach
+    /// the cluster or could not finish on it. Every quiesce level publishes them, since a
+    /// publication whose outcome this node did not observe may have committed; only a domain-paused
+    /// alteration additionally has to resume the domain.
     pub(in crate::application) async fn rollback_model_alteration(
         &self,
         domain: &DomainName,
@@ -1268,17 +1267,7 @@ impl SessionServiceImpl {
         classified_level: QuiesceLevel,
         mutation: Option<&DomainMutationLease>,
     ) -> Result<(), Report<DomainAlterError>> {
-        let runtime_changes = self
-            .inner
-            .registry
-            .rollback_committed(planned)
-            .map_err(|error| {
-                Report::new(DomainAlterError::Rollback {
-                    domain: domain.clone(),
-                    reason: format!("registry rollback failed: {error}"),
-                })
-            })?;
-        self.publish_domain_schedule(domain, runtime_changes.graph, mutation)
+        self.publish_domain_schedule(domain, planned.restored_graph(), mutation)
             .await
             .map_err(|error| {
                 Report::new(DomainAlterError::Rollback {

@@ -11,7 +11,7 @@
 
 use std::num::NonZeroU32;
 
-use nervix_models::{FieldName, ParseAsType, SchemaField};
+use nervix_models::{DecimalType, FieldName, ParseAsType, SchemaField};
 
 use crate::{
     failure::Failure,
@@ -110,6 +110,19 @@ impl Level {
                 }
                 Ok(Self::Scalar(scalar))
             }
+            TypeKind::Decimal => Err(Failure::invalid_argument(
+                "type",
+                "is DECIMAL, which names its precision and scale: add it as a decimal level",
+            )),
+        }
+    }
+
+    /// The decimal level of `precision` digits, `scale` of them after the point, refused when no
+    /// decimal declares those digits.
+    fn decimal(precision: u8, scale: u8) -> Result<Self, Failure> {
+        match DecimalType::new(u64::from(precision), u64::from(scale)) {
+            Ok(decimal) => Ok(Self::Scalar(ParseAsType::Decimal(decimal))),
+            Err(refusal) => Err(Failure::invalid_argument("digits", &refusal.to_string())),
         }
     }
 }
@@ -178,6 +191,31 @@ impl Fields {
         nullable: bool,
         sensitive: bool,
     ) -> Result<(), Failure> {
+        let level = Level::of(field_type, length)?;
+        self.start(name, level, nullable, sensitive)
+    }
+
+    /// Adds a field of a `DECIMAL` of `precision` digits, `scale` of them after the point.
+    pub fn add_decimal(
+        &mut self,
+        name: &str,
+        precision: u8,
+        scale: u8,
+        nullable: bool,
+        sensitive: bool,
+    ) -> Result<(), Failure> {
+        let level = Level::decimal(precision, scale)?;
+        self.start(name, level, nullable, sensitive)
+    }
+
+    /// Starts a field whose type begins with `level`.
+    fn start(
+        &mut self,
+        name: &str,
+        level: Level,
+        nullable: bool,
+        sensitive: bool,
+    ) -> Result<(), Failure> {
         if let Some(last) = self.fields.last()
             && last.element.is_none()
         {
@@ -200,7 +238,7 @@ impl Fields {
             lists: Vec::new(),
             element: None,
         };
-        field.place(Level::of(field_type, length)?)?;
+        field.place(level)?;
         self.fields.push(field);
         Ok(())
     }
@@ -208,6 +246,17 @@ impl Fields {
     /// Adds the element of the innermost list of the last field.
     pub fn element(&mut self, field_type: FieldType, length: u32) -> Result<(), Failure> {
         let level = Level::of(field_type, length)?;
+        self.place_element(level)
+    }
+
+    /// Adds a `DECIMAL` of `precision` digits, `scale` of them after the point, as the element of
+    /// the innermost list of the last field.
+    pub fn element_decimal(&mut self, precision: u8, scale: u8) -> Result<(), Failure> {
+        let level = Level::decimal(precision, scale)?;
+        self.place_element(level)
+    }
+
+    fn place_element(&mut self, level: Level) -> Result<(), Failure> {
         let Some(last) = self.fields.last_mut() else {
             return Err(Failure::invalid_argument(
                 "fields",

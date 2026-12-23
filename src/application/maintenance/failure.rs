@@ -40,9 +40,6 @@ pub(in crate::application) enum StepFailure {
     Leadership,
     /// The retained log is full; room in it clears the failure.
     LogRoom,
-    /// The registry could not be synchronized with the committed schedule; its declared retry or a
-    /// newly committed schedule clears the failure.
-    RegistrySync,
     /// Only a change can alter the outcome: a committed change, a new tenure or this node's
     /// application progress.
     Inputs,
@@ -85,7 +82,6 @@ impl StepFailure {
             TransactionCommitError::InvalidProgress { .. }
             | TransactionCommitError::MissingProgress { .. }
             | TransactionCommitError::TaskJoin { .. } => Self::Fatal(FatalCause::BrokenInvariant),
-            TransactionCommitError::SynchronizeRegistry { .. } => Self::RegistrySync,
             TransactionCommitError::RecoverQuiescence { .. }
                 if matches!(
                     report.downcast_ref::<DomainAlterError>(),
@@ -124,7 +120,6 @@ impl ApplyingRefusal {
             StepFailure::Fatal(cause) => Some(Self::Fatal(cause)),
             StepFailure::Refused { .. }
             | StepFailure::Leadership
-            | StepFailure::RegistrySync
             | StepFailure::Inputs
             | StepFailure::Again => None,
         }

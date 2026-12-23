@@ -1,0 +1,141 @@
+BEGIN;
+
+CREATE SCHEMA chain_reading (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  value I64
+);
+CREATE SCHEMA chain_key (
+  branch_name STRING
+);
+CREATE SCHEMA chain_total (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  content STRING,
+  samples I64,
+  total I64,
+  readings VEC<STRING>
+);
+
+CREATE WIRE JSON SCHEMA chain_reading_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  value INTEGER
+);
+CREATE WIRE JSON SCHEMA chain_total_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  content STRING,
+  samples INTEGER,
+  total INTEGER,
+  readings ARRAY
+);
+CREATE WIRE JSON CODEC chain_reading_json
+  FROM WIRE SCHEMA chain_reading_wire
+  TO SCHEMA chain_reading;
+CREATE WIRE JSON CODEC chain_total_json
+  FROM WIRE SCHEMA chain_total_wire
+  TO SCHEMA chain_total;
+
+CREATE PARAMETRIZER by_chain_key SCHEMA chain_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
+CREATE RELAY chain_input SCHEMA chain_reading PARAMETRIZED BY by_chain_key CAPACITY 16;
+CREATE RELAY chain_collected SCHEMA chain_reading PARAMETRIZED BY by_chain_key CAPACITY 16;
+CREATE RELAY direct_input SCHEMA chain_reading PARAMETRIZED BY by_chain_key CAPACITY 16;
+CREATE RELAY chain_totals SCHEMA chain_total PARAMETRIZED BY by_chain_key CAPACITY 16;
+CREATE RELAY direct_totals SCHEMA chain_total PARAMETRIZED BY by_chain_key CAPACITY 16;
+
+CREATE KAFKA CLIENT chain_source
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092'
+  };
+CREATE KAFKA CLIENT chain_destination
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092',
+    'enable.idempotence' = 'true'
+  };
+
+CREATE KAFKA TOPIC INGESTOR chain_ack
+  FROM chain_source TOPIC 'chaos_chain_ack_input' OFFSET BY CONSUMER GROUP 'chaos_chain_ack' START AT EARLIEST MODE ACK PARALLEL MAX 24 BATCH TIMEOUT 100ms ACK TIMEOUT 1h RETRY POLICY BACKOFF 200ms MAX 1s ON QUIESCE SUSPEND
+  DECODE USING chain_reading_json
+  TO chain_input
+    INHERIT ALL
+    PARAMETRIZED BY by_chain_key SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC INGESTOR chain_no_ack
+  FROM chain_source TOPIC 'chaos_chain_no_ack_input' OFFSET BY CONSUMER GROUP 'chaos_chain_no_ack' START AT EARLIEST MODE NO ACK ON QUIESCE SUSPEND
+  DECODE USING chain_reading_json
+  TO chain_input
+    INHERIT ALL
+    PARAMETRIZED BY by_chain_key SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC INGESTOR chain_direct
+  FROM chain_source TOPIC 'chaos_chain_direct_input' OFFSET BY CONSUMER GROUP 'chaos_chain_direct' START AT EARLIEST MODE NO ACK ON QUIESCE SUSPEND
+  DECODE USING chain_reading_json
+  TO direct_input
+    INHERIT ALL
+    PARAMETRIZED BY by_chain_key SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE JUNCTION chain_collect
+  FROM chain_input COLLECT FOR 10m MAX BATCH SIZE 1MiB
+  ATTACHED
+  PARAMETRIZED BY by_chain_key
+  TO chain_collected
+    INHERIT ALL
+    FLUSH IMMEDIATE;
+
+CREATE WINDOW PROCESSOR chain_window
+  FROM chain_collected
+  ATTACHED
+  WIDTH 3 MESSAGES
+  STEP 3 MESSAGES
+  PARAMETRIZED BY by_chain_key
+  TO chain_totals
+    SET event_id = last(input.event_id),
+        branch_name = last(input.branch_name),
+        sequence = last(input.sequence),
+        content = first(input.event_id),
+        samples = count(input.value),
+        total = sum(input.value),
+        readings = collect_vec(input.event_id);
+
+CREATE WINDOW PROCESSOR direct_window
+  FROM direct_input
+  ATTACHED
+  WIDTH 3 MESSAGES
+  STEP 3 MESSAGES
+  PARAMETRIZED BY by_chain_key
+  TO direct_totals
+    SET event_id = last(input.event_id),
+        branch_name = last(input.branch_name),
+        sequence = last(input.sequence),
+        content = first(input.event_id),
+        samples = count(input.value),
+        total = sum(input.value),
+        readings = collect_vec(input.event_id);
+
+CREATE KAFKA TOPIC EMITTER chain_totals_out
+  FROM chain_totals
+  ATTACHED
+  TO chain_destination TOPIC 'chaos_chain_totals'
+    MODE ACK SEQUENTIAL ACK TIMEOUT 1m RETRY POLICY BACKOFF 200ms MAX 1s
+    ENCODE USING chain_total_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC EMITTER direct_totals_out
+  FROM direct_totals
+  ATTACHED
+  TO chain_destination TOPIC 'chaos_direct_totals'
+    MODE ACK SEQUENTIAL ACK TIMEOUT 1m RETRY POLICY BACKOFF 200ms MAX 1s
+    ENCODE USING chain_total_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+COMMIT;

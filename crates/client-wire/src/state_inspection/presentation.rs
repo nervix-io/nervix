@@ -282,14 +282,12 @@ fn state_table_text(
         "table: {}\nrows: {}\n",
         table.table, table.rows
     ))?;
-    let names = table
+    let columns = table
         .columns
         .iter()
         .enumerate()
         .map(|(index, column)| {
-            let escaped = serde_json::to_string(&column.display_name())
-                .assured("serializing a column display name to JSON has no failing case");
-            (index, escaped)
+            crate::row_text::RenderedField::shown_as(index, &column.display_name(), &column.field)
         })
         .collect::<Vec<_>>();
     for frame in &table.frames {
@@ -301,7 +299,7 @@ fn state_table_text(
             })
         })?;
         for row in batch.rows() {
-            let line = crate::row_text::render_state_table_row(row, &names);
+            let line = crate::row_text::render_state_table_row(row, &columns);
             output.put(format_args!("{line}\n"))?;
         }
     }
@@ -615,6 +613,12 @@ impl Serialize for CellView<'_> {
             }
             CellView::Datetime(data) => scalar!("datetime", &data.unix_nanos()),
             CellView::Duration(data) => scalar!("duration", &data.nanoseconds()),
+            // The section's schema, beside its frames, gives the scale the unscaled integer is read
+            // under; the text projection writes the canonical text.
+            CellView::Decimal(data) => {
+                value.serialize_entry("type", "decimal")?;
+                value.serialize_entry("unscaled", &data.unscaled().to_string())?;
+            }
             CellView::List(data) => scalar!("list", data),
         }
         value.end()

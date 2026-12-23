@@ -36,12 +36,11 @@ impl AppliedOptions {
                     sink.lock().push(message.to_owned());
                 }
             });
-        let mut builder = builder
+        let mut builder = builder;
+        builder
             .with_log_level(LogLevel::Info)
-            .map_err(ort::Error::<()>::from)
             .expect("a session accepts the Info log level")
             .with_logger(logger)
-            .map_err(ort::Error::<()>::from)
             .expect("a session accepts a logger of its own");
         let model = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/onnx/matrix_identity.onnx");

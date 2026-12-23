@@ -133,8 +133,8 @@ pub enum AppError {
         "--web-console-tls-cert and --web-console-tls-key require --web-console-https-listen-addr"
     )]
     MissingWebConsoleHttpsListenAddress,
-    #[error("failed to open registry")]
-    OpenRegistry,
+    #[error("failed to open the node database")]
+    OpenNodeDatabase,
     #[error("failed to open resource store")]
     OpenResourceStore,
     #[error("failed to start consensus")]

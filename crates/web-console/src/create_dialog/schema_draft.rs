@@ -18,9 +18,9 @@ use std::{
 
 use error_stack::Report;
 use nervix_models::{
-    AvroType, CborType, CreateParametrizer, CreateSchema, CreateWireSchema, FieldName, JsonType,
-    Model, ModelKind, NodeRef, ParametrizerName, ParametrizerPartitions,
-    ParametrizerPartitionsKind, ParseAsType, SchemaField, SchemaName, WireSchemaField,
+    AvroType, CborType, CreateParametrizer, CreateSchema, CreateWireSchema, DecimalType, FieldName,
+    JsonType, Model, ModelKind, NodeRef, ParametrizerName, ParametrizerPartitions,
+    ParametrizerPartitionsKind, ParseAsType, ScalarKind, SchemaField, SchemaName, WireSchemaField,
     WireSchemaName, WireSchemaStrictness,
 };
 use thiserror::Error;
@@ -61,9 +61,36 @@ pub(super) struct SchemaFieldDraft {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct SchemaTypeDraft {
-    pub(super) scalar: Option<ParseAsType>,
+    pub(super) scalar: Option<ScalarKind>,
+    /// The digits a `DECIMAL` scalar names, as written; read only when the scalar is one.
+    pub(super) decimal: DecimalDigitsDraft,
     /// Collection layers in inside-to-outside order. Adding a layer wraps the current type.
     pub(super) layers: Vec<CollectionLayer>,
+}
+
+/// A decimal's precision and scale as an editor holds them before the type is built.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) struct DecimalDigitsDraft {
+    pub(super) precision: String,
+    pub(super) scale: String,
+}
+
+impl DecimalDigitsDraft {
+    /// The decimal type the digits name, refused naming field `field` when either is not a whole
+    /// number or no decimal declares them.
+    fn build(&self, field: usize) -> error_stack::Result<DecimalType, SchemaDraftError> {
+        let refused = || Report::new(SchemaDraftError::DecimalDigits { field });
+        let precision = self.precision.trim().parse::<u64>().map_err(|cause| {
+            Report::new(cause).change_context(SchemaDraftError::DecimalDigits { field })
+        })?;
+        let scale = self.scale.trim().parse::<u64>().map_err(|cause| {
+            Report::new(cause).change_context(SchemaDraftError::DecimalDigits { field })
+        })?;
+        match DecimalType::new(precision, scale) {
+            Ok(decimal) => Ok(decimal),
+            Err(cause) => Err(refused().attach_printable(cause.to_string())),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,8 +101,12 @@ pub(super) enum CollectionLayer {
 
 impl SchemaTypeDraft {
     pub(super) fn build(&self, field: usize) -> error_stack::Result<ParseAsType, SchemaDraftError> {
-        let Some(mut ty) = self.scalar.clone() else {
+        let Some(kind) = self.scalar else {
             return Err(Report::new(SchemaDraftError::FieldTypeRequired { field }));
+        };
+        let mut ty = match kind.parameterless() {
+            Some(ty) => ty,
+            None => ParseAsType::Decimal(self.decimal.build(field)?),
         };
         for (position, layer) in self.layers.iter().enumerate() {
             ty = match layer {
@@ -125,9 +156,21 @@ impl SchemaDraft {
         }
     }
 
-    pub(super) fn set_field_scalar(&mut self, index: usize, ty: ParseAsType) {
+    pub(super) fn set_field_scalar(&mut self, index: usize, kind: ScalarKind) {
         if let Some(field) = self.fields.get_mut(index) {
-            field.ty.scalar = Some(ty);
+            field.ty.scalar = Some(kind);
+        }
+    }
+
+    pub(super) fn set_decimal_precision(&mut self, index: usize, value: String) {
+        if let Some(field) = self.fields.get_mut(index) {
+            field.ty.decimal.precision = value;
+        }
+    }
+
+    pub(super) fn set_decimal_scale(&mut self, index: usize, value: String) {
+        if let Some(field) = self.fields.get_mut(index) {
+            field.ty.decimal.scale = value;
         }
     }
 
@@ -583,6 +626,10 @@ pub(super) enum SchemaDraftError {
     DuplicateField { name: FieldName },
     #[error("Field {field} has an invalid fixed-array length at layer {layer}")]
     ArrayLength { field: usize, layer: usize },
+    #[error(
+        "Field {field} needs a DECIMAL precision from 1 to 76 and a scale from 0 to the precision"
+    )]
+    DecimalDigits { field: usize },
     #[error("Choose STRICT or LOOSE mode")]
     WireModeRequired,
     #[error("Choose a schema for the parametrizer")]
@@ -639,11 +686,15 @@ mod tests {
     #[test]
     fn all_scalar_and_nested_types_keep_order_and_exact_modifiers() {
         let mut fields = Vec::new();
-        for (index, ty) in ParseAsType::scalar_variants().iter().enumerate() {
+        for (index, kind) in ScalarKind::ALL.into_iter().enumerate() {
             fields.push(SchemaFieldDraft {
                 name: format!("field_{index}"),
                 ty: SchemaTypeDraft {
-                    scalar: Some(ty.clone()),
+                    scalar: Some(kind),
+                    decimal: DecimalDigitsDraft {
+                        precision: "40".to_string(),
+                        scale: " 4 ".to_string(),
+                    },
                     layers: Vec::new(),
                 },
                 optional: index % 2 == 0,
@@ -653,7 +704,8 @@ mod tests {
         fields.push(SchemaFieldDraft {
             name: "nested".to_string(),
             ty: SchemaTypeDraft {
-                scalar: Some(ParseAsType::F32),
+                scalar: Some(ScalarKind::F32),
+                decimal: DecimalDigitsDraft::default(),
                 layers: vec![
                     CollectionLayer::Array {
                         length: "6".to_string(),
@@ -674,7 +726,18 @@ mod tests {
         }
         .build()
         .assured("every test field has a distinct valid name and a complete type");
-        assert_eq!(built.fields.len(), ParseAsType::scalar_variants().len() + 1);
+        assert_eq!(built.fields.len(), ScalarKind::ALL.len() + 1);
+        let decimal = built
+            .fields
+            .iter()
+            .find(|field| ScalarKind::of(&field.ty) == Some(ScalarKind::Decimal))
+            .assured("the DECIMAL kind built a field");
+        assert_eq!(
+            decimal.ty,
+            ParseAsType::Decimal(
+                DecimalType::new(40, 4).assured("forty digits, four after the point")
+            )
+        );
         assert_eq!(built.fields[0].name.as_str(), "field_0");
         assert!(built.fields[0].optional && built.fields[0].sensitive);
         assert_eq!(
@@ -1093,8 +1156,8 @@ mod tests {
             fields: vec![SchemaFieldDraft {
                 name: "same".to_string(),
                 ty: SchemaTypeDraft {
-                    scalar: Some(ParseAsType::U32),
-                    layers: Vec::new(),
+                    scalar: Some(ScalarKind::U32),
+                    ..SchemaTypeDraft::default()
                 },
                 ..SchemaFieldDraft::default()
             }],
@@ -1130,9 +1193,50 @@ mod tests {
     }
 
     #[test]
+    fn a_decimal_type_needs_digits_a_decimal_declares() {
+        let mut decimal = SchemaTypeDraft {
+            scalar: Some(ScalarKind::Decimal),
+            decimal: DecimalDigitsDraft::default(),
+            layers: vec![CollectionLayer::Vector],
+        };
+        for (precision, scale) in [
+            ("", ""),
+            ("0", "0"),
+            ("77", "0"),
+            ("10", "11"),
+            ("ten", "2"),
+        ] {
+            decimal.decimal = DecimalDigitsDraft {
+                precision: precision.to_string(),
+                scale: scale.to_string(),
+            };
+            assert_eq!(
+                draft_error(decimal.build(3)),
+                SchemaDraftError::DecimalDigits { field: 3 },
+                "DECIMAL<{precision}, {scale}>"
+            );
+        }
+        decimal.decimal = DecimalDigitsDraft {
+            precision: "76".to_string(),
+            scale: "76".to_string(),
+        };
+        assert_eq!(
+            decimal
+                .build(3)
+                .assured("76 digits, all after the point, are digits"),
+            ParseAsType::Vec {
+                element: Box::new(ParseAsType::Decimal(
+                    DecimalType::new(76, 76).assured("valid digits")
+                )),
+            }
+        );
+    }
+
+    #[test]
     fn incomplete_collection_wire_and_branch_choices_remain_explicit_errors() {
         let mut collection = SchemaTypeDraft {
-            scalar: Some(ParseAsType::U32),
+            scalar: Some(ScalarKind::U32),
+            decimal: DecimalDigitsDraft::default(),
             layers: vec![CollectionLayer::Array {
                 length: "0".to_string(),
             }],
@@ -1210,7 +1314,7 @@ mod tests {
         };
         for (index, name) in ["first", "second", "third"].into_iter().enumerate() {
             draft.set_field_name(index, name.to_string());
-            draft.set_field_scalar(index, ParseAsType::U32);
+            draft.set_field_scalar(index, ScalarKind::U32);
         }
         draft.move_field_up(2);
         draft.move_field_down(0);
@@ -1233,7 +1337,7 @@ mod tests {
         draft.move_field_down(usize::MAX);
         draft.remove_field(usize::MAX);
         draft.set_field_name(usize::MAX, "stale".to_string());
-        draft.set_field_scalar(usize::MAX, ParseAsType::String);
+        draft.set_field_scalar(usize::MAX, ScalarKind::String);
         draft.push_field_layer(usize::MAX, CollectionLayer::Vector);
         draft.set_array_length(0, 0, "99".to_string());
         draft.remove_field_layer(0, usize::MAX);

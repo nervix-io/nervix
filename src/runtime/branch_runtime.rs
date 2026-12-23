@@ -789,6 +789,17 @@ impl BranchRuntime {
         }
     }
 
+    /// Whether `processor_id` takes the domain's next force flush: always while its unit is not
+    /// frozen by a planned move, and, while it is, only once it holds no output it has not
+    /// published, since it then has nothing to release and answers the flush at once.
+    pub(super) fn processor_takes_force_flush(
+        &self,
+        processor_id: &ModelName,
+        ownership_frozen: bool,
+    ) -> bool {
+        !ownership_frozen || !self.processor_holds_unpublished_output(processor_id)
+    }
+
     /// Whether `processor_id` still holds output it accepted and has not published: input its
     /// collectors hold, or batches its routes buffer. What it holds back until its time, its
     /// partner or further input, and messages waiting on materialized state, are none of it.
@@ -2631,8 +2642,9 @@ fn checkpoint_branch_lru_snapshot<V>(
         }
     })?;
     let _publication = runtime.backup_publication(domain);
-    let snapshot = branch_lru_snapshot(instances)
+    let mut snapshot = branch_lru_snapshot(instances)
         .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?;
+    snapshot.lineage = placement.checkpoint_lineage.current();
     runtime
         .persist_branch_lru_snapshot(placement, snapshot.clone())
         .change_context(OwnershipHandoffError::Persistence)?;
@@ -2707,6 +2719,7 @@ fn branch_lru_snapshot<V>(
     instances: &BranchRegistry<Option<BranchKey>, V>,
 ) -> error_stack::Result<PersistedRuntimeStateEntry, BranchLruSnapshotError> {
     Ok(PersistedRuntimeStateEntry {
+        lineage: nervix_models::CheckpointLineage::new(0),
         lsm: instances.version(),
         payload: encode_branch_lru_snapshot(&instances.snapshot_entries())?,
     })

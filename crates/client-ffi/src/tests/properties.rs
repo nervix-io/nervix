@@ -17,13 +17,14 @@ use nervix_client_core::{
     SubscriptionEvent, SubscriptionRowsEvent,
     wire::{CellView, ServerEvent, ServerMessage, SessionLimits, SubscriptionRowsEncoder},
 };
-use nervix_models::{DurationValue, Timestamp};
+use nervix_models::{DecimalWidth, DurationValue, Timestamp};
 use nervix_primitives::sync::Arc;
 
-use super::{Shared, handle, name, schema, succeeded};
+use super::{Shared, decimal_types, handle, name, native_words, schema, succeeded};
 use crate::{Event, Part, nx_event_frame, nx_event_release, nx_event_retain};
 
-/// The test schema's `wait` field, a fixed-width DURATION after its list column.
+/// The test schema's first fixed-width column after its list column: the DURATION `wait`, which a
+/// DECIMAL of each width follows.
 const DURATION_COLUMN: usize = 16;
 
 fn check(bytes: &[u8]) {
@@ -68,6 +69,7 @@ fn check(bytes: &[u8]) {
     let raw: Vec<_> = (0..arbitrary.entropy().count(64))
         .map(|_| arbitrary.entropy().byte())
         .collect();
+    let [price, notional] = decimal_types().map(|ty| arbitrary.decimal_value(ty));
     let count = arbitrary.entropy().count(4) + 1;
     let row_schema = schema();
     let mut batch =
@@ -98,7 +100,9 @@ fn check(bytes: &[u8]) {
                 writer.push_bytes(&raw)?;
                 writer.push_redacted()?;
                 writer.push_list(|items| items.push_i64(signed))?;
-                writer.push_duration(DurationValue::from_nanoseconds(signed))
+                writer.push_duration(DurationValue::from_nanoseconds(signed))?;
+                writer.push_decimal(price)?;
+                writer.push_decimal(notional)
             })
             .assured("bounded row fits");
     }
@@ -197,7 +201,7 @@ fn check(bytes: &[u8]) {
                     .assured("exact buffers fit");
                 assert_eq!(copied, content);
                 assert_eq!(actual_offsets, offsets);
-            } else if column < 12 || column == DURATION_COLUMN {
+            } else if !(12..DURATION_COLUMN).contains(&column) {
                 let mut expected_bytes = Vec::new();
                 for cell in cells {
                     match cell {
@@ -236,6 +240,18 @@ fn check(bytes: &[u8]) {
                         CellView::Duration(value) => {
                             expected_bytes.extend_from_slice(&value.nanoseconds().to_ne_bytes())
                         }
+                        CellView::Decimal(value) => match value.width() {
+                            DecimalWidth::Bits128 => expected_bytes.extend_from_slice(
+                                &value
+                                    .unscaled()
+                                    .to_i128()
+                                    .assured("a cell of 16 bytes holds a 128-bit integer")
+                                    .to_ne_bytes(),
+                            ),
+                            DecimalWidth::Bits256 => {
+                                expected_bytes.extend_from_slice(&native_words(value.unscaled()))
+                            }
+                        },
                         _ => panic!("a fixed column has its declared exact type"),
                     }
                 }

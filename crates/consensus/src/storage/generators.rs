@@ -976,10 +976,13 @@ fn write_schedule_again(
                 units,
                 moves,
             };
-            state.schedule = state.schedule.after(domain, &writes).assured(
-                "the same Models schedule the node of every unit they scheduled before, and each \
-                 move begins on a unit that takes part in none",
-            );
+            state.schedule = state
+                .schedule
+                .after(domain, &writes, arbitrary.entropy().any_u64())
+                .assured(
+                    "the same Models schedule the node of every unit they scheduled before, and \
+                     each move begins on a unit that takes part in none",
+                );
         }
         _ => state.schedule_domain(domain, None),
     }

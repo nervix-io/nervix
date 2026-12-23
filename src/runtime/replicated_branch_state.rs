@@ -109,9 +109,10 @@ impl<C: BranchSnapshotCodec> ReplicatedBranchState<C> {
     /// Register an owned branch's current generation and every later publication with its entity.
     pub(super) fn cataloged(mut self, catalog: &BranchCheckpointCatalog) -> Self {
         let revision = self.generations.load().revision;
-        self.catalog = Some(catalog.register(
+        self.catalog = Some(catalog.register_in_line(
             self.placement.branch_key.clone(),
             self.placement.state,
+            self.placement.checkpoint_lineage.current(),
             revision,
         ));
         self
@@ -162,7 +163,7 @@ impl<C: BranchSnapshotCodec> ReplicatedBranchState<C> {
             .generations
             .publish_accounted(value, private, owner_bytes);
         if let Some(catalog) = &self.catalog {
-            catalog.record(revision);
+            catalog.record_in_line(self.placement.checkpoint_lineage.current(), revision);
         }
     }
 

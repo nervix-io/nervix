@@ -105,7 +105,7 @@ data once its nodes have the document the data was written under, with no import
 ## Reading Changes
 
 A node reads its key source as it starts, and again only when SIGHUP asks it to [reload its
-files](node-settings.md#reloading-node-files): the document file, or the inline document, and every
+files](node-file-reload.md): the document file, or the inline document, and every
 secret file the document names, whatever their timestamps say. A changed file, elapsed time or an
 earlier refusal starts no reload. Install every file first, then signal the node.
 
@@ -645,9 +645,12 @@ documents for a 32-byte secret.
 The `starting nervix server` line names the source: `file <path>`, `inline (redacted)` or `none`.
 Each adoption is logged at `info` with how many single keys, dictionary entries, roots and
 generations the document defines and how many generations are unavailable, and each unavailable
-generation is logged as a warning with its class. A refused replacement or an unavailable source is
-logged once as a warning until something changes, naming the file and, for a malformed document,
-the line and column, never the document's text.
+generation is logged as a warning with its class. A source the node cannot read or adopt as it
+starts is logged as a warning, once. A refused reload is reported by the reload's own outcome,
+`node file reload refused; the node keeps every file it had`, once for each attempt ([What Each
+Attempt Reports](node-file-reload.md#what-each-attempt-reports)). Either cause names the document
+or the key whose secret failed, with its class, and, for a malformed document, the line and column,
+never the document's text or a secret file's path.
 
 | Metric | Labels | Meaning |
 | --- | --- | --- |

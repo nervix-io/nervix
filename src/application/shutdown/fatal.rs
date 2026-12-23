@@ -56,6 +56,10 @@ pub(in crate::application) enum FatalCause {
     #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
     #[error("secure random generation failed")]
     SecureRandomness,
+    /// The storage under a file the node owns failed an operation. The node must not touch that
+    /// storage again, so nothing more is saved on it.
+    #[error("node-owned file failed: {0}")]
+    NodeFile(crate::node_files::NodeFileFault),
 }
 
 /// Whether the node can safely continue to save work and tear itself down.
@@ -122,6 +126,12 @@ impl FatalShutdown {
             .set(sender)
             .assured("the entry point installs one fatal watchdog before starting the node");
         receiver
+    }
+
+    /// Whether a native watchdog ends this process on an immediate report.
+    #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
+    pub(super) fn supervises_process(&self) -> bool {
+        self.process.get().is_some()
     }
 
     pub(super) fn present(&self) -> Option<FatalReport> {

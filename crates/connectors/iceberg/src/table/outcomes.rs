@@ -22,7 +22,7 @@ use nervix_models::{
     ConnectorOutcome, ExternalCodeDeclaration, ExternalErrorCode, ExternalResponseCode,
 };
 
-use super::{ICEBERG, IcebergEmitterError, IcebergTableEmitter, storage::ObjectStoreOperation};
+use super::{IcebergEmitterError, IcebergTableEmitter, storage::ObjectStoreOperation};
 
 pub(super) fn declaration() -> ExternalCodeDeclaration {
     IcebergTableEmitter::KIND
@@ -125,11 +125,13 @@ impl<'error> IcebergFailure<'error> {
 
 pub(super) fn commit_error(outcome: ConnectorOutcome) -> EmitterWriteError {
     match outcome {
-        ConnectorOutcome::Misconfiguration => {
-            EmitterWriteError::Misconfigured { connector: ICEBERG }
-        }
+        ConnectorOutcome::Misconfiguration => EmitterWriteError::Misconfigured {
+            connector: IcebergTableEmitter::connector_name(),
+        },
         ConnectorOutcome::Transient | ConnectorOutcome::RecordRejection => {
-            EmitterWriteError::Commit { connector: ICEBERG }
+            EmitterWriteError::Commit {
+                connector: IcebergTableEmitter::connector_name(),
+            }
         }
     }
 }

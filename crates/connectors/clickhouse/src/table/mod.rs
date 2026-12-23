@@ -562,13 +562,17 @@ impl ClickHouseTableEmitter {
     /// with `cause`, the entry's typed refusal, kept beneath it.
     ///
     /// The host shows the first description a failure carries, so the cause's own description is
-    /// attached as the start's. It names the key or the file it refuses and what that entry lacks,
-    /// never a password, a key's material or what a file holds.
+    /// attached as the start's, and for a TLS file the node cannot use the contract's description
+    /// of it. It names the key or the file it refuses and what that entry lacks, never a password,
+    /// a key's material or what a file holds.
     fn invalid_configuration<C>(cause: Report<C>) -> Report<EmitterOpenError>
     where
         C: error_stack::Context,
     {
-        let description = cause.current_context().to_string();
+        let description = match ClientConfigError::unusable_tls_file(&cause) {
+            Some(unusable) => unusable,
+            None => cause.current_context().to_string(),
+        };
         cause
             .change_context(EmitterOpenError::InvalidConfiguration {
                 connector: CLICKHOUSE.keyword(),

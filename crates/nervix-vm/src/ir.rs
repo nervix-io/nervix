@@ -1,6 +1,7 @@
 use std::fmt;
 
 use arrow_schema::{DataType, Schema, TimeUnit};
+use nervix_models::{DecimalType, DecimalWidth};
 use nervix_primitives::sync::StdArc;
 
 use crate::{
@@ -17,6 +18,8 @@ macro_rules! declare_register_types {
         pub enum RegisterType {
             $($Variant,)+
             Datetime,
+            /// A `DECIMAL` of these digits, held in the bank of the width they are stored in.
+            Decimal(DecimalType),
             Generic,
         }
 
@@ -29,6 +32,9 @@ macro_rules! declare_register_types {
                     {
                         Some(Self::Datetime)
                     }
+                    DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => {
+                        DecimalType::of_arrow(data_type).map(Self::Decimal)
+                    }
                     DataType::List(_) | DataType::FixedSizeList(_, _) => Some(Self::Generic),
                     _ => None,
                 }
@@ -40,6 +46,7 @@ macro_rules! declare_register_types {
                     Self::Datetime => {
                         DataType::Timestamp(TimeUnit::Nanosecond, Some("+00:00".into()))
                     }
+                    Self::Decimal(decimal) => decimal.arrow_data_type(),
                     Self::Generic => DataType::Null,
                 }
             }
@@ -50,7 +57,8 @@ macro_rules! declare_register_types {
 with_typed_registers!(declare_register_types);
 
 impl RegisterType {
-    /// The type's name as Plexus writes it, which a runtime error names a type by.
+    /// The type's name as Plexus writes it, which a runtime error names a type by: a `DECIMAL`
+    /// without its digits, which no conversion reads or writes.
     pub const fn plexus_name(self) -> &'static str {
         match self {
             Self::UInt8 => "U8",
@@ -68,6 +76,7 @@ impl RegisterType {
             Self::Binary => "BYTES",
             Self::Duration => "DURATION",
             Self::Datetime => "DATETIME",
+            Self::Decimal(_) => "DECIMAL",
             Self::Generic => "ARRAY or VEC",
         }
     }
@@ -107,6 +116,8 @@ macro_rules! declare_register_layout {
         pub struct RegisterLayout {
             $(pub $field: usize,)+
             pub datetime: usize,
+            pub decimal128: usize,
+            pub decimal256: usize,
             pub generic: usize,
         }
 
@@ -115,6 +126,10 @@ macro_rules! declare_register_layout {
                 let slot = match ty {
                     $(RegisterType::$Variant => &mut self.$field,)+
                     RegisterType::Datetime => &mut self.datetime,
+                    RegisterType::Decimal(decimal) => match decimal.width() {
+                        DecimalWidth::Bits128 => &mut self.decimal128,
+                        DecimalWidth::Bits256 => &mut self.decimal256,
+                    },
                     RegisterType::Generic => &mut self.generic,
                 };
                 let index = *slot;

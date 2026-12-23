@@ -43,6 +43,40 @@ module RubySuite
       # ANCHOR_END: runtime_notice
     end
 
+    def test_a_record_too_large_for_its_destination_is_a_destination_limit_notice
+      prefix = unique('audit')
+      emitter = "#{prefix}_log"
+      completed("CREATE RELAY #{prefix}_rows SCHEMA suite_row UNPARAMETRIZED;")
+      completed("CREATE SCHEMA #{prefix}_event (facility U8, severity U8, message STRING);")
+      completed("CREATE SYSLOG CODEC #{prefix}_codec TO SCHEMA #{prefix}_event;")
+      # The emitter refuses the record before it sends anything, so nothing listens at the address.
+      completed("CREATE SYSLOG CLIENT #{prefix}_collector " \
+                "CONFIG { 'protocol' = 'udp', 'addr' = '127.0.0.1:1' };")
+      # A datagram carries at most 65,507 bytes, and the message alone is longer than that.
+      completed("CREATE SYSLOG COLLECTOR EMITTER #{emitter} FROM #{prefix}_rows TO #{prefix}_collector " \
+                "MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING #{prefix}_codec " \
+                "SET facility = CAST::< U8 >(1), severity = CAST::< U8 >(3), message = repeat('x', 65508) " \
+                'FLUSH IMMEDIATE;')
+      completed("CREATE CLIENT PRODUCER INGESTOR #{prefix}_in FROM SCHEMA suite_row " \
+                'MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ' \
+                "ON QUIESCE SUSPEND TIMESTAMP NOW TO #{prefix}_rows INHERIT ALL UNPARAMETRIZED " \
+                'FLUSH IMMEDIATE;')
+      writing = producer(session, "#{prefix}_in")
+      submission = writing.submit(build(writing.schema, 402), cancel: RubySuite.deadline)
+      settled = writing.rejoin(submission, cancel: RubySuite.deadline)
+      assert_equal NX::SubmissionResult::PROCESSING_FAILED, settled.result
+      assert_equal NX::ProcessingFailure::REJECTED, settled.failure
+      token = RubySuite.deadline
+      notice = session.next_notice(cancel: token)
+      notice = session.next_notice(cancel: token) until notice.error_node == emitter
+      assert_equal NX::NoticeKind::RUNTIME, notice.kind
+      assert_equal NX::NoticeLevel::ERROR, notice.level
+      # The class names the destination's own limit, not the general `limit` it refines.
+      assert_equal 'destination_limit', notice.error_class
+      assert_equal 'emitter', notice.error_node_kind
+      assert_includes notice.message, "emitter '#{emitter}' message error in domain '#{cluster.domain}'"
+    end
+
     def test_notice_waits_end_at_their_deadline_or_from_another_thread
       assert_instance_of NX::Session, session
       # A wait returns any notice that arrives first, and ends at its deadline when none does.

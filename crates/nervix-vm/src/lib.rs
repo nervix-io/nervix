@@ -51,6 +51,7 @@ mod compiler;
 mod conversion;
 mod count;
 mod datetime;
+mod decimal;
 mod error;
 mod extremum;
 mod frontend;

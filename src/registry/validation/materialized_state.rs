@@ -492,12 +492,12 @@ mod tests {
                 Expression::JsonValue {
                     document: Box::new(document.clone()),
                     path: path.clone(),
-                    target: ParseAsType::I64,
+                    target: Some(ParseAsType::I64),
                 },
                 Expression::TryJsonValue {
                     document: Box::new(document.clone()),
                     path: path.clone(),
-                    target: ParseAsType::I64,
+                    target: None,
                 },
                 Expression::JsonExists {
                     document: Box::new(document),

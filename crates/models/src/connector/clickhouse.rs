@@ -105,6 +105,12 @@ pub const CLICKHOUSE_STORE_ENCODINGS: StoreEncodings = {
                 reason: "no ClickHouse column holds a DURATION losslessly",
             },
         ),
+        ScalarEncoding::new(
+            S::Decimal,
+            E::Rejected {
+                reason: "a ClickHouse emitter writes no DECIMAL",
+            },
+        ),
     ];
     StoreEncodings::new(VALUES, "ClickHouse Array", VALUES)
 };

@@ -143,6 +143,7 @@ impl SuspendedReader {
         runtime.publish_unit_state_assignment(
             DomainNodeUnitRef::new(entity.in_domain(&domain), unit),
             ScheduledStateAssignment {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
                 identity: ScheduledStateIdentity {
                     inferencer_model: None,
                     schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
@@ -201,6 +202,7 @@ impl SuspendedReader {
                     nervix_models::MoveId::from_u128(1),
                 ),
                 copy: CheckpointMetadata {
+                    lineage: nervix_models::CheckpointLineage::new(0),
                     lsm: snapshot.lsm,
                     length: u64::try_from(snapshot.payload.len())
                         .assured("a test lifecycle's length fits u64"),

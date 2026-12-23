@@ -56,6 +56,7 @@ const _: () = assert!(
 
 fn placement(kind: ModelKind, state: RuntimeState) -> RuntimeStatePlacement {
     RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: DomainName::parse("backup").assured("the domain name is well formed"),
         state,
         kind,

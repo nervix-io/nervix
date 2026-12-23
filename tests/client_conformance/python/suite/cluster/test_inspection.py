@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import json
+import re
 import weakref
 
 import nervix_client as nx
@@ -23,6 +24,41 @@ def test_node_preview_retains_committed_facts(session: nx.Session) -> None:
     assert row["held_memory"]["Reported"]["total_bytes"] >= 0
     # ANCHOR_END: node_inspection
     assert execute(session, "DESCRIBE LICENSE;").node_inspection is None
+
+
+def state_memory(session: nx.Session) -> list[int]:
+    """The bytes in the `State` line of every node that reports its held memory, in node order. The
+    same reply shows the figures in the server's own text, and both must agree."""
+
+    outcome = execute(session, "SHOW NODES;")
+    nodes = outcome.node_inspection
+    assert nodes is not None
+    reports = [row["held_memory"] for row in json.loads(nodes.json)["nodes"]]
+    typed = [
+        line["bytes"]
+        for report in reports
+        if report is not None and "Reported" in report
+        for line in report["Reported"]["lines"]
+        if line["holder"] == "State"
+    ]
+    assert typed == [int(shown) for shown in re.findall(r" state=([0-9]+)", outcome.message)]
+    return typed
+
+
+def test_state_memory_is_the_state_line_of_the_node_that_holds_it(
+    cluster: Cluster, session: nx.Session, unique: str
+) -> None:
+    relay = f"remembered_{unique}"
+    ingestor = f"remember_in_{unique}"
+    completed(session, f"CREATE RELAY {relay} SCHEMA suite_row UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;")
+    completed(session, f"""CREATE CLIENT PRODUCER INGESTOR {ingestor}
+        FROM SCHEMA suite_row MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW TO {relay} INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;""")
+    with session.open_ingestor(cluster.domain, ingestor, input_fields(), batches=2, bytes=1 << 20, cancel=deadline()) as producer:
+        submission = producer.submit(build(producer.schema, [Row(72)]), cancel=deadline())
+        assert producer.rejoin(submission, cancel=deadline()).result == nx.SubmissionResult.COMPLETED
+    # The relay keeps its last row as state, on whichever node owns it.
+    wait_until(lambda: any(state_memory(session)), "a node holding state memory")
 
 
 def test_inspection_metadata_and_verified_frames_survive_their_parents(

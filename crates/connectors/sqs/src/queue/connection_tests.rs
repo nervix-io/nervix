@@ -18,13 +18,14 @@ use aws_sdk_sqs::{
 };
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
-    BrokerIngestorConnector as _, DeadlineElapsed, EmitterConnector as _, EmitterLifecycle as _,
-    EmitterOpenError, EmitterRecord, EmitterRecordId, EmitterResume, EmitterWriteError,
-    EntityVerificationError, EntityVerificationResult, HostServiceError, IngestorBatch,
-    IngestorBatchRequest, IngestorConnector as _, IngestorError, IngestorHost,
-    IngestorReadCancellation, IngestorResume, MissingExternalEntity, RecordEmitter as _,
+    BrokerIngestorConnector as _, ClientConfigError, DeadlineElapsed, EmitterConnector as _,
+    EmitterLifecycle as _, EmitterOpenError, EmitterRecord, EmitterRecordId, EmitterResume,
+    EmitterWriteError, EntityVerificationError, EntityVerificationResult, HostServiceError,
+    IngestorBatch, IngestorBatchRequest, IngestorConnector as _, IngestorError, IngestorHost,
+    IngestorReadCancellation, IngestorResume, MissingExternalEntity, PemDamage, RecordEmitter as _,
+    TlsClientConfigError,
 };
-use nervix_connector_fake::{FakeEmitterHost, FakeIngestorHost};
+use nervix_connector_fake::{DamagedKeyFile, FakeEmitterHost, FakeIngestorHost};
 use nervix_dns::{DnsConfiguration, DnsLookupError, DnsLookupFailure, DnsResolver, NameServers};
 use nervix_models::{
     ClientConfigEntry, ConnectorOutcome, DeadlineKey, ExternalErrorCode, RejectedErrorClass,
@@ -35,12 +36,11 @@ use nervix_primitives::{
     task::JoinHandle,
 };
 use nervix_test_environment::dns_authority::{DnsAnswer, DnsAuthority};
-use rustls_pki_types::pem::Error as PemError;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::queue::{
-    BatchEntryFailure, EmptyCaFile, InvalidSqsClientKey, SQS, SqsPublishError, SqsQueueEmitter,
+    BatchEntryFailure, InvalidSqsClientKey, SQS, SqsPublishError, SqsQueueEmitter,
     SqsQueueEmitterConfig, SqsQueueIngestor, SqsQueueIngestorError, SqsQueueIngestorPlan,
     UnresolvedBatch,
     address::{MissingSqsQueueUrl, QueueAddress, SQS_QUEUE},
@@ -942,7 +942,7 @@ async fn a_ca_file_that_cannot_be_read_is_a_configuration_failure() {
         message_of(&report),
         Some(
             "invalid SQS client config key 'tls_ca_file': failed to read TLS CA certificate \
-             '/nonexistent/nervix-sqs-ca.pem'"
+             '/nonexistent/nervix-sqs-ca.pem': No such file or directory (os error 2)"
         ),
         "the emitter leads its report with the whole chain, which DESCRIBE EMITTER shows"
     );
@@ -1275,26 +1275,48 @@ async fn a_lookup_answered_without_a_url_decides_nothing_about_the_queue() {
     service.await.expect("the stand-in does not panic");
 }
 
-/// The content of a CA file Smithy's TLS context cannot take as a trust store, and what the client
-/// configuration reports for it.
-const UNTRUSTABLE_CA_FILES: [(&str, &str); 5] = [
-    (
-        "a certificate section that is not base64",
-        "-----BEGIN CERTIFICATE-----\n!this is not base64!\n-----END CERTIFICATE-----\n",
-    ),
-    (
-        "base64 that is not a certificate",
-        "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
-    ),
-    (
-        "a malformed certificate header",
-        "-----BEGIN CERTIFICATE private-header\n",
-    ),
-    (
-        "a certificate section without an end marker",
-        "-----BEGIN PRIVATE-MARKER-----\nAAAA\n",
-    ),
-    ("no certificate", "no certificate is written here\n"),
+/// A CA file Smithy's TLS context cannot take as a trust store, and what the client configuration
+/// reports for it.
+struct UntrustableCaFile {
+    case: &'static str,
+    content: &'static str,
+    /// What of the content must appear in no report.
+    withheld: &'static str,
+    /// How the file is damaged, or none for one whose certificate only the root store refuses.
+    damage: Option<PemDamage>,
+}
+
+const UNTRUSTABLE_CA_FILES: [UntrustableCaFile; 5] = [
+    UntrustableCaFile {
+        case: "a certificate section that is not base64",
+        content: "-----BEGIN CERTIFICATE-----\n!this is not base64!\n-----END CERTIFICATE-----\n",
+        withheld: "!this is not base64!",
+        damage: Some(PemDamage::InvalidBase64),
+    },
+    UntrustableCaFile {
+        case: "base64 that is not a certificate",
+        content: "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        withheld: "AAAA",
+        damage: None,
+    },
+    UntrustableCaFile {
+        case: "a malformed certificate header",
+        content: "-----BEGIN CERTIFICATE private-header\n",
+        withheld: "private-header",
+        damage: Some(PemDamage::MalformedSectionStart),
+    },
+    UntrustableCaFile {
+        case: "a certificate section without an end marker",
+        content: "-----BEGIN PRIVATE-MARKER-----\nAAAA\n",
+        withheld: "PRIVATE-MARKER",
+        damage: Some(PemDamage::SectionWithoutEnd),
+    },
+    UntrustableCaFile {
+        case: "no certificate",
+        content: "no certificate is written here\n",
+        withheld: "no certificate is written here",
+        damage: Some(PemDamage::NoCertificate),
+    },
 ];
 
 /// A client of `endpoint` that trusts the CA file holding `content` alone, with the directory
@@ -1316,8 +1338,9 @@ async fn a_ca_file_smithy_cannot_trust_fails_the_client_configuration_of_both_di
     let fixture = Fixture::start().await;
     let endpoint = RefusedEndpoint::reserve();
     let address = format!("https://127.0.0.1:{}", endpoint.port());
-    for (case, content) in UNTRUSTABLE_CA_FILES {
-        let (config, _directory) = client_config_trusting(&address, content);
+    for file in UNTRUSTABLE_CA_FILES {
+        let case = file.case;
+        let (config, _directory) = client_config_trusting(&address, file.content);
 
         let emitter = SqsQueueEmitter::client_from_config(&config, fixture.dns()).await;
         let report = match emitter {
@@ -1335,7 +1358,7 @@ async fn a_ca_file_smithy_cannot_trust_fails_the_client_configuration_of_both_di
             },
             "{case}"
         );
-        assert_untrusted_ca_file(&report, case);
+        file.assert_refused_by(&report);
 
         let host = fixture.ingestor_host();
         let opened = SqsQueueIngestor::open(ingestor_plan(&config), &host, 0).await;
@@ -1353,52 +1376,73 @@ async fn a_ca_file_smithy_cannot_trust_fails_the_client_configuration_of_both_di
                 == Some(&SqsQueueIngestorError::ClientConfig),
             "{case}: {report:?}"
         );
-        assert_untrusted_ca_file(&report, case);
+        file.assert_refused_by(&report);
     }
 }
 
-/// `report` names `tls_ca_file` as the key the client cannot use, above the parse, the root store
-/// or the empty file that refused it.
-fn assert_untrusted_ca_file<C>(report: &error_stack::Report<C>, case: &str) {
-    assert_eq!(
-        report
-            .downcast_ref::<InvalidSqsClientKey>()
-            .map(|invalid| invalid.key),
-        Some("tls_ca_file"),
-        "{case}: {report:?}"
-    );
-    let refused_by_tls = matches!(
-        report.downcast_ref::<nervix_connector::TlsClientConfigError>(),
-        Some(
-            nervix_connector::TlsClientConfigError::ParseCaCertificate { .. }
-                | nervix_connector::TlsClientConfigError::AddCaCertificate { .. }
-        )
-    );
-    let empty = report.downcast_ref::<EmptyCaFile>().is_some();
-    assert!(refused_by_tls || empty, "{case}: {report:?}");
-    let parser_error = report.downcast_ref::<PemError>();
-    if case == "a certificate section that is not base64" {
-        assert!(matches!(parser_error, Some(PemError::Base64Decode(_))));
-        assert!(!format!("{report:#}").contains("!this is not base64!"));
-    }
-    if case == "base64 that is not a certificate" {
-        assert!(report.downcast_ref::<rustls::Error>().is_some());
-        assert!(!format!("{report:#}").contains("AAAA"));
-    }
-    let delimiter = match (case, parser_error) {
-        ("a malformed certificate header", Some(PemError::IllegalSectionStart { line })) => line,
-        (
-            "a certificate section without an end marker",
-            Some(PemError::MissingSectionEnd { end_marker }),
-        ) => end_marker,
-        ("a malformed certificate header" | "a certificate section without an end marker", _) => {
-            panic!("{case} should keep the original parser error");
+impl UntrustableCaFile {
+    /// `report` names `tls_ca_file` as the key the client cannot use, above the damage of the file
+    /// or the root store's refusal of its certificate, and shows nothing the file holds.
+    fn assert_refused_by<C>(&self, report: &error_stack::Report<C>) {
+        let case = self.case;
+        assert_eq!(
+            report
+                .downcast_ref::<InvalidSqsClientKey>()
+                .map(|invalid| invalid.key),
+            Some("tls_ca_file"),
+            "{case}: {report:?}"
+        );
+        let reported = match report.downcast_ref::<ClientConfigError>() {
+            Some(ClientConfigError::DamagedTlsFile { damage, .. }) => Some(*damage),
+            _ => None,
+        };
+        assert_eq!(reported, self.damage, "{case}: {report:?}");
+        let refused = report.downcast_ref::<TlsClientConfigError>();
+        match self.damage {
+            Some(_) => assert!(
+                matches!(refused, Some(TlsClientConfigError::ParseCaCertificate)),
+                "{case}: {report:?}"
+            ),
+            None => {
+                assert!(
+                    matches!(refused, Some(TlsClientConfigError::AddCaCertificate { .. })),
+                    "{case}: {report:?}"
+                );
+                assert!(report.downcast_ref::<rustls::Error>().is_some());
+            }
         }
-        _ => return,
-    };
-    let delimiter_bytes = format!("{delimiter:?}");
-    assert!(!format!("{report:#}").contains(&delimiter_bytes));
-    assert!(!format!("{report:?}").contains(&delimiter_bytes));
+        let numbers = format!("{:?}", self.withheld.as_bytes());
+        let numbers = numbers.trim_matches(['[', ']']);
+        for shown in [format!("{report:#}"), format!("{report:?}")] {
+            assert!(!shown.contains(self.withheld), "{case}: {shown}");
+            assert!(!shown.contains(numbers), "{case}: {shown}");
+        }
+    }
+}
+
+/// A CA file a copy mistake damaged is named with its damage, and the failure shows nothing it
+/// holds, which is a private key when an operator names the wrong file.
+#[nervix_primitives::test]
+async fn a_damaged_ca_file_is_named_with_its_damage_and_never_shown() {
+    let fixture = Fixture::start().await;
+    for damaged in DamagedKeyFile::ALL {
+        let (config, _directory) =
+            client_config_trusting("https://127.0.0.1:9325", &damaged.content());
+        let ca_file = config
+            .iter()
+            .find(|entry| entry.key == "tls_ca_file")
+            .map(|entry| entry.value.clone())
+            .assured("the client names its CA file");
+
+        let Err(report) = SqsQueueEmitter::client_from_config(&config, fixture.dns()).await else {
+            panic!("{damaged:?}: a damaged CA file configured an emitter");
+        };
+
+        damaged.assert_withheld_by(&report);
+        let named = format!("TLS CA certificate '{ca_file}' {}", damaged.damage());
+        let shown = format!("{report:#}");
+        assert!(shown.ends_with(&named), "{shown} does not end with {named}");
+    }
 }
 
 /// How long a check waits for a request that a deadline must end. Generous, because the deadline

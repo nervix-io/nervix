@@ -2,6 +2,7 @@
 
 # Test-owned construction, bounded host waits and the scenario's declared action exchange.
 require 'nervix_client'
+require 'json'
 require 'socket'
 require 'uri'
 require 'weakref'

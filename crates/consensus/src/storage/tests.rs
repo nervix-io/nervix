@@ -2256,7 +2256,7 @@ async fn replica_update_writes_one_record_and_metadata_amid_unrelated_graphs() -
     );
     assert_eq!(applied.response, ConsensusResponse::Applied);
     succeeding.last_applied_log_id = Some(Harness::log_id(20_000));
-    succeeding.record_runtime_revision(20_000, &applied);
+    succeeding.record_runtime_revision(20_000, &applied, false);
     let working_set = harness.store.inner.admit(StorageCharge::Commands).await?;
     let mut batch = DurableBatch::new(&working_set.reservation)?;
     succeeding.write_changes(&preceding, &mut batch, &harness.store.inner.sm)?;

@@ -13,7 +13,7 @@
 
 use std::num::NonZeroU32;
 
-use meticulous::OptionExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 
 use super::*;
 use crate::{
@@ -47,6 +47,9 @@ fn scalar_type(scalar: StoreScalar) -> ParseAsType {
         StoreScalar::Bytes => ParseAsType::Bytes,
         StoreScalar::Datetime => ParseAsType::Datetime,
         StoreScalar::Duration => ParseAsType::Duration,
+        StoreScalar::Decimal => ParseAsType::Decimal(
+            crate::DecimalType::new(10, 2).assured("ten digits, two after the point"),
+        ),
     }
 }
 

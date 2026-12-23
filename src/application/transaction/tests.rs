@@ -668,22 +668,18 @@ async fn process_command_commits_explicit_transaction_without_trailing_semicolon
         ExecutionStepOutcome::Applied
     ));
 
-    let schema = registry
-        .get::<CreateSchema>(
-            &DomainName::parse("prod").expect("valid domain"),
-            named::<ModelName>("notification"),
-        )
-        .expect("registry get should succeed");
+    let schema = registry.get::<CreateSchema>(
+        &DomainName::parse("prod").expect("valid domain"),
+        named::<ModelName>("notification"),
+    );
     assert!(
         schema.is_some(),
         "batch should create schema in prod domain"
     );
-    let relay = registry
-        .get::<CreateRelay>(
-            &DomainName::parse("prod").expect("valid domain"),
-            named::<ModelName>("notifications"),
-        )
-        .expect("registry get should succeed");
+    let relay = registry.get::<CreateRelay>(
+        &DomainName::parse("prod").expect("valid domain"),
+        named::<ModelName>("notifications"),
+    );
     assert!(
         relay.is_some(),
         "model create batch should resolve relay references atomically"
@@ -744,7 +740,6 @@ async fn process_command_queues_transaction_across_requests_and_reverts() {
                 &DomainName::parse("default").expect("valid domain"),
                 named::<ModelName>("queued_event"),
             )
-            .expect("registry get should succeed")
             .is_none(),
         "queued command must not execute before COMMIT"
     );
@@ -794,7 +789,6 @@ async fn process_command_queues_transaction_across_requests_and_reverts() {
                 &DomainName::parse("default").expect("valid domain"),
                 named::<ModelName>("queued_event"),
             )
-            .expect("registry get should succeed")
             .is_none(),
         "reverted command must not persist"
     );

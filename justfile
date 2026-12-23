@@ -133,8 +133,8 @@ prepare-bolero-shard-targets shard: bolero-deps
 fuzz-plan count="3":
     python3 -m scripts.bolero plan {{ quote(count) }}
 
-# The registry and window properties share this declared server library and feature set.
-prepare-archive-counts-fuzz: (prepare-bolero "registry-archived-models")
+# The window count properties share this declared server library and feature set.
+prepare-archive-counts-fuzz: (prepare-bolero "runtime-window-archived-counts")
 
 # Run all registered properties with bounded randomized cases and source-adjacent corpus replay.
 # Native snapshot properties load the CPU runtime in their test process.
@@ -760,12 +760,12 @@ test-kafka-sign-in-high-fd: build-deps build-plexus-format build-test-cli build-
     python3 scripts/test_kafka_sign_in_high_fd.py
 
 # Exercise the WASM engine settings and guest limits through their server owners: the command
-# line, DESCRIBE CLUSTER, DESCRIBE WASM PROCESSOR, the registry's archived Models and the runtime.
+# line, DESCRIBE CLUSTER, DESCRIBE WASM PROCESSOR and the runtime.
 test-wasm-engine-owners *args: build-deps
     #!/usr/bin/env bash
     set -euo pipefail
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
-    cargo test --package nervix-server --features testing --lib -- application::cli:: application::cluster_description application::describe_output registry::storage runtime::runtime_settings runtime::wasm {{ args }}
+    cargo test --package nervix-server --features testing --lib -- application::cli:: application::cluster_description application::describe_output runtime::runtime_settings runtime::wasm {{ args }}
 
 # Exercise TLS seeds and their command-line round trip through the production settings owner.
 test-outward-tls-seeds *args: build-deps
@@ -2273,7 +2273,9 @@ test-loom-qualification-targets shard="1/1": build-web-console
 # each invocation runs and leaves ignored, and the suite fails when a registered test did not run or
 # ran ignored, when an invariant ran unregistered, and when an invocation executed no test. Each
 # invocation's output stays under target/turmoil-suite.
-test-turmoil budget_seconds="480":
+# The thirty-minute suite bound covers all committed cases, including successful owner-transition
+# paths across the 26 whole-node cases; each case keeps its own shorter simulation and wall bounds.
+test-turmoil budget_seconds="1800":
     #!/usr/bin/env bash
     set -euo pipefail
     python3 -m unittest --quiet scripts.tests.test_libtest_accounting
@@ -3954,8 +3956,6 @@ coverage-archive-counts output="target/archive-counts.lcov": tests-deps
     cargo llvm-cov --no-report --package nervix-interconnect --lib
     cargo llvm-cov --no-report --package nervix-plexus --lib -- bolero_
     cargo llvm-cov --no-report --features testing --package nervix-server --lib -- \
-        registry::storage::tests
-    cargo llvm-cov --no-report --features testing --package nervix-server --lib -- \
         runtime::window_state::tests
     cargo llvm-cov --no-report --package nervix-scenarios --test scenarios -- \
         --input tests/features/runtime/session_subscription_options.feature \
@@ -3970,13 +3970,11 @@ coverage-archive-counts-tests-append output="target/archive-counts-tests.lcov":
     cargo llvm-cov --no-report --package nervix-consensus --lib
     cargo llvm-cov report --no-default-ignore-filename-regex --lcov --output-path {{ quote(output) }}
 
-# Retain the current package profiles while collecting both server archive owners.
+# Retain the current package profiles while collecting the server's window archive owner.
 coverage-archive-counts-server-append output="target/archive-counts.lcov": download-onnxruntime
     #!/usr/bin/env bash
     set -euo pipefail
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
-    cargo llvm-cov --no-clean --features testing --package nervix-server --lib -- \
-        registry::storage::tests
     cargo llvm-cov --no-clean --features testing --package nervix-server --lib -- \
         runtime::window_state::tests
     cargo llvm-cov report --no-default-ignore-filename-regex --lcov --output-path {{ quote(output) }} \
@@ -4761,7 +4759,7 @@ clippy_language_packages_1 := ["nervix-plexus", "nervix-plexus-format", "nervix-
 
 clippy_language_packages_2 := ["nervix-benchmark", "nervix-cli", "nervix-client-ffi", "nervix-client-host", "nervix-client-jvm", "nervix-client-python", "nervix-client-ruby"]
 
-clippy_foundation_packages_1 := ["nervix-approx-into", "nervix-bounded-write", "nervix-crypto", "nervix-crypto-policy", "nervix-dataflow-graph", "nervix-duration-interchange", "nervix-expiry-map", "nervix-primitives-macros", "nervix-recovery"]
+clippy_foundation_packages_1 := ["nervix-approx-into", "nervix-bounded-write", "nervix-crypto", "nervix-crypto-policy", "nervix-dataflow-graph", "nervix-decimal", "nervix-duration-interchange", "nervix-expiry-map", "nervix-primitives-macros", "nervix-recovery"]
 
 clippy_foundation_packages_2 := [
     "nervix-arbitrary",
@@ -6093,6 +6091,11 @@ test-chaos-correlator-comparison:
 test-chaos-graceful-stop:
     exec bash scripts/chaos/tests/graceful-stop-self-test.sh
 
+# Run the stopped-intake option checks, its fixture generator and its verdict without the other external
+# harness checks.
+test-chaos-stopped-intake:
+    exec bash scripts/chaos/tests/stopped-intake-self-test.sh
+
 # Run the key-failures option checks, its fixture generator and its strict verdict with expected
 # failures without the other external harness checks.
 test-chaos-key-failures:
@@ -6108,6 +6111,11 @@ test-chaos-window-terminal:
 test-chaos-returning-branch:
     exec bash scripts/chaos/tests/returning-branch-self-test.sh
 
+# Run the relocated-chain option checks, its burst generator, its expected results, the readings it
+# names as lost and its strict verdict without the other external harness checks.
+test-chaos-relocated-chain:
+    exec bash scripts/chaos/tests/relocated-chain-self-test.sh
+
 # Run the credential-renewal option checks, its in-place file replacement, its certificate probe
 # against local TLS 1.3 servers that ask for a client certificate, and its verdict over passing,
 # symptomatic and unjudgeable evidence, without the other external harness checks or Docker.
@@ -6118,6 +6126,11 @@ test-chaos-credential-renewal:
 # external harness checks.
 test-chaos-observed-handoff:
     exec bash scripts/chaos/tests/observed-handoff-self-test.sh
+
+# Run the paused-endpoint option checks, its record generator, its client's posts mode and its verdict
+# without the other external harness checks.
+test-chaos-paused-endpoint:
+    exec bash scripts/chaos/tests/paused-endpoint-self-test.sh
 
 # Retain shell coverage of the lifetimes verifier controls.
 coverage-chaos-lifetimes-verifiers:

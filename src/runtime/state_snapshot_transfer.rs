@@ -31,7 +31,7 @@ use rkyv::{Archive, Deserialize, Serialize};
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub(crate) struct DescribeStateSnapshot {
     pub(crate) placement: StatePlacementEnvelope,
-    pub(crate) after_revision: Option<u64>,
+    pub(crate) after_revision: Option<nervix_models::CheckpointRevision>,
 }
 
 impl InterconnectRequest for DescribeStateSnapshot {
@@ -55,9 +55,16 @@ pub(crate) enum DescribedStateSnapshot {
 pub(crate) struct SealedSnapshotEnvelope {
     pub(in crate::runtime) length: u64,
     pub(in crate::runtime) digest: [u8; 32],
+    pub(in crate::runtime) lineage: nervix_models::CheckpointLineage,
     pub(in crate::runtime) revision: u64,
     pub(in crate::runtime) fence: u64,
     pub(in crate::runtime) branch_generation: u64,
+}
+
+impl SealedSnapshotEnvelope {
+    pub(in crate::runtime) fn checkpoint_revision(self) -> nervix_models::CheckpointRevision {
+        nervix_models::CheckpointRevision::new(self.lineage, self.revision)
+    }
 }
 
 /// Open a bounded stream of one sealed generation's bytes.
@@ -67,7 +74,7 @@ pub(crate) struct SealedSnapshotEnvelope {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub(crate) struct FetchStateSnapshot {
     pub(in crate::runtime) placement: StatePlacementEnvelope,
-    pub(in crate::runtime) revision: u64,
+    pub(in crate::runtime) revision: nervix_models::CheckpointRevision,
 }
 
 impl InterconnectStreamRequest for FetchStateSnapshot {

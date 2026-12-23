@@ -122,6 +122,7 @@ mod tests {
     /// Where the tests keep their offsets.
     fn offset_placement() -> RuntimeStatePlacement {
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: DomainName::parse("default")
                 .assured("the test domain name satisfies the domain grammar"),
             state: RuntimeState::KafkaOffset,

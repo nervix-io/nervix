@@ -287,6 +287,7 @@ impl SessionServiceImpl {
                     holder: GateHolder::Coordinator,
                     participants: EntityGateParticipants::EveryAvailableNode,
                     carriers: &plan.record_carriers(Some(existing)),
+                    engagement_order: &plan.engagement_order(Some(existing)),
                 },
                 &plan.hold_order(Some(existing)),
                 deadline,

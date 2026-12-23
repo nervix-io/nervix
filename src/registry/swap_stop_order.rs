@@ -109,6 +109,14 @@ impl<'schedule> RecordFlow<'schedule> {
             .verified("every node an order of this flow names is a node of its schedule")
     }
 
+    /// Whether `node` takes its work from `relay`. A node this schedule lacks takes none.
+    pub(super) fn reads(&self, node: &NodeRef, relay: &RelayName) -> bool {
+        match self.nodes.get(node) {
+            Some(access) => access.intake().any(|read| read == relay),
+            None => false,
+        }
+    }
+
     /// Every node that writes rows into one of `relays`, whichever way it writes them.
     pub(super) fn writers_into(&self, relays: &BTreeSet<&RelayName>) -> BTreeSet<&NodeRef> {
         let mut writers = BTreeSet::new();
@@ -143,6 +151,51 @@ impl<'schedule> RecordFlow<'schedule> {
             }
         }
         leading
+    }
+
+    /// Every relay whose rows a node carries on into one of `held`, through any number of nodes after
+    /// it, where `stays` says that the hold leaves the node in place for the rows of that relay. What
+    /// such a relay still has to hand on waits behind the node once the hold closed the relay further
+    /// down.
+    pub(super) fn relays_carried_into<'a>(
+        &'a self,
+        held: &'a [RelayName],
+        stays: impl Fn(&NodeRef, &RelayName) -> bool,
+    ) -> BTreeSet<&'a RelayName> {
+        let leading = self.relays_leading_into(held);
+        let mut carried = BTreeSet::new();
+        for node in self.writers_into(&leading) {
+            for relay in &self.access(node).record_inputs {
+                if stays(node, relay) {
+                    carried.insert(*relay);
+                }
+            }
+        }
+        carried
+    }
+
+    /// Every relay a row can travel on from into one of `held` through a node that `stays`, and so
+    /// can wait in that node for the relay the hold closed.
+    pub(super) fn relays_leading_through<'a>(
+        &'a self,
+        held: &'a [RelayName],
+        stays: impl Fn(&NodeRef) -> bool,
+    ) -> BTreeSet<&'a RelayName> {
+        let leading = self.relays_leading_into(held);
+        let mut through = BTreeSet::new();
+        for node in self.upstream_first().iter().rev() {
+            let access = self.access(node);
+            let passes_on = |relays: &BTreeSet<&RelayName>| {
+                access
+                    .writes
+                    .iter()
+                    .any(|write| relays.contains(write.relay))
+            };
+            if passes_on(&through) || (passes_on(&leading) && stays(node)) {
+                through.extend(access.intake());
+            }
+        }
+        through
     }
 
     /// Where the rows `sources` write can be while `sources` still wait for their acknowledgement:

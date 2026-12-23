@@ -152,6 +152,7 @@ mod tests {
     fn connector_diagnostics_name_the_replicated_kafka_start_and_offset() {
         let unit = Unit::try_from(UnitKind::Instance(2)).expect("instance 2 is representable");
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain("shop"),
             state: RuntimeState::KafkaOffset,
             kind: ModelKind::Ingestor,
@@ -196,6 +197,7 @@ mod tests {
     #[test]
     fn only_a_store_failure_or_a_damaged_copy_declines_later_offers() {
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain("shop"),
             state: RuntimeState::KafkaOffset,
             kind: ModelKind::Ingestor,

@@ -14,22 +14,25 @@ use nervix_client_ffi::{
     nx_batch_fixed, nx_batch_ipc, nx_batch_offsets, nx_batch_release, nx_batch_retain,
     nx_batch_row_count, nx_batch_states, nx_batch_varlen, nx_consumer_close, nx_consumer_free,
     nx_consumer_generation, nx_consumer_grant, nx_consumer_next, nx_consumer_policy,
-    nx_consumer_schema, nx_consumer_state, nx_delivery_ack, nx_delivery_batch,
+    nx_consumer_schema, nx_consumer_state, nx_decimal_words, nx_delivery_ack, nx_delivery_batch,
     nx_delivery_branch_fingerprint, nx_delivery_identity, nx_delivery_ipc, nx_delivery_members,
     nx_delivery_reference, nx_delivery_reject, nx_delivery_release, nx_delivery_retain,
     nx_delivery_retry, nx_delivery_source_relay, nx_error_free, nx_error_kind_of,
-    nx_error_open_refusal, nx_fields_add, nx_fields_element, nx_fields_free, nx_fields_new,
-    nx_producer_admission, nx_producer_close, nx_producer_free, nx_producer_generation,
-    nx_producer_grant, nx_producer_pending, nx_producer_policy, nx_producer_rejoin,
-    nx_producer_schema, nx_producer_state, nx_producer_submit, nx_producer_submit_ipc,
-    nx_schema_field, nx_schema_field_count, nx_schema_field_level, nx_schema_field_levels,
-    nx_schema_free, nx_session_open_ingestor, nx_session_subscribe_emitter,
+    nx_error_open_refusal, nx_fields_add, nx_fields_add_decimal, nx_fields_element,
+    nx_fields_element_decimal, nx_fields_free, nx_fields_new, nx_producer_admission,
+    nx_producer_close, nx_producer_free, nx_producer_generation, nx_producer_grant,
+    nx_producer_pending, nx_producer_policy, nx_producer_rejoin, nx_producer_schema,
+    nx_producer_state, nx_producer_submit, nx_producer_submit_ipc, nx_schema_field,
+    nx_schema_field_count, nx_schema_field_level, nx_schema_field_level_decimal,
+    nx_schema_field_levels, nx_schema_free, nx_session_open_ingestor, nx_session_subscribe_emitter,
     nx_submission_outcome_defect, nx_submission_outcome_failure, nx_submission_outcome_free,
     nx_submission_outcome_refusal, nx_submission_outcome_result, nx_submission_outcome_uncertainty,
 };
 use nervix_primitives::{thread, time::Instant};
 
-use super::c_abi_probe::{Emit, OpenSession, Token, check, copied, expect_failure, hex};
+use super::c_abi_probe::{
+    Digits, Emit, OpenSession, Token, check, copied, decimal_text, expect_failure, hex,
+};
 
 /// How long a step waits for what the scenario or the graph produces.
 const WAIT_MILLIS: u64 = 120_000;
@@ -78,19 +81,46 @@ fn type_code(ty: FieldType) -> i32 {
         FieldType::FixedList => 15,
         FieldType::List => 16,
         FieldType::Duration => 17,
+        FieldType::Decimal => 18,
     }
 }
+
+/// The digits of the probe's `price` field, a 128-bit decimal.
+const PRICE: Digits = Digits {
+    precision: 10,
+    scale: 2,
+};
+
+/// The digits of the probe's `notional` field, a 256-bit decimal.
+const NOTIONAL: Digits = Digits {
+    precision: 40,
+    scale: 4,
+};
 
 /// One level of a field's type, as a host names it.
 #[derive(Clone, Copy)]
 struct Level {
     ty: FieldType,
     length: u32,
+    /// The digits of a `DECIMAL` level, which every other level lacks.
+    digits: Option<Digits>,
 }
 
 impl Level {
     const fn of(ty: FieldType) -> Self {
-        Self { ty, length: 0 }
+        Self {
+            ty,
+            length: 0,
+            digits: None,
+        }
+    }
+
+    const fn decimal(digits: Digits) -> Self {
+        Self {
+            ty: FieldType::Decimal,
+            length: 0,
+            digits: Some(digits),
+        }
     }
 
     const fn list() -> Self {
@@ -101,6 +131,7 @@ impl Level {
         Self {
             ty: FieldType::FixedList,
             length,
+            digits: None,
         }
     }
 }
@@ -176,6 +207,8 @@ const INPUT_FIELDS: &[FieldSpec] = &[
     .nullable(),
     FieldSpec::new("secret", STRING).sensitive(),
     FieldSpec::new("wait", &[Level::of(FieldType::Duration)]),
+    FieldSpec::new("price", &[Level::decimal(PRICE)]),
+    FieldSpec::new("notional", &[Level::decimal(NOTIONAL)]).nullable(),
 ];
 
 /// The field the emitter adds to every output row: the row's `id` again.
@@ -209,6 +242,10 @@ struct Row {
     spans: Option<&'static [[i64; 2]]>,
     secret: &'static str,
     wait: i64,
+    /// A `DECIMAL<10, 2>` in its canonical text, which the binding reads into unscaled words.
+    price: &'static str,
+    /// A `DECIMAL<40, 4>` in its canonical text, when the row has one.
+    notional: Option<&'static str>,
 }
 
 impl Row {
@@ -237,13 +274,15 @@ impl Row {
             spans: None,
             secret: "s",
             wait: 0,
+            price: "0.00",
+            notional: None,
         }
     }
 }
 
 /// The typed rows of the first batch: every integer width at both extremes, float sign and
-/// subnormal bits, text and bytes with and without a value, lists that are empty and not, and the
-/// extreme DATETIME nanoseconds.
+/// subnormal bits, text and bytes with and without a value, lists that are empty and not, the
+/// extreme DATETIME nanoseconds, and the extreme decimals of both widths.
 fn typed_rows() -> Vec<Row> {
     vec![
         Row {
@@ -269,6 +308,8 @@ fn typed_rows() -> Vec<Row> {
             spans: Some(&[[i64::MIN, i64::MAX]]),
             secret: "s1",
             wait: i64::MAX,
+            price: "99999999.99",
+            notional: Some("999999999999999999999999999999999999.9999"),
         },
         Row {
             id: 2,
@@ -293,6 +334,8 @@ fn typed_rows() -> Vec<Row> {
             spans: None,
             secret: "s2",
             wait: i64::MIN,
+            price: "-99999999.99",
+            notional: Some("-999999999999999999999999999999999999.9999"),
         },
         Row {
             id: 3,
@@ -317,6 +360,8 @@ fn typed_rows() -> Vec<Row> {
             spans: Some(&[]),
             secret: "s3",
             wait: 1,
+            price: "19.99",
+            notional: None,
         },
     ]
 }
@@ -383,6 +428,49 @@ fn scalar(values: Vec<u8>) -> HostColumn {
         leaf: 0,
         values: HostValues::Fixed(values),
     }
+}
+
+/// The unscaled words of the decimal `text` names under `digits`, read by the binding.
+fn decimal_words(text: &str, digits: Digits) -> io::Result<Vec<u8>> {
+    let mut words = vec![0_u8; digits.width()];
+    // SAFETY: the text addresses its length in readable bytes, and `words` its length in writable
+    // bytes.
+    check(unsafe {
+        nx_decimal_words(
+            text.as_ptr(),
+            text.len(),
+            digits.precision,
+            digits.scale,
+            words.as_mut_ptr(),
+            words.len(),
+        )
+    })?;
+    Ok(words)
+}
+
+/// The decimal column `name` of `rows`, `price` or `notional`, as unscaled words the binding reads
+/// from each row's text.
+fn decimal_column(name: &str, rows: &[Row]) -> io::Result<HostColumn> {
+    if name == "price" {
+        let mut values = Vec::with_capacity(rows.len() * PRICE.width());
+        for row in rows {
+            values.extend(decimal_words(row.price, PRICE)?);
+        }
+        return Ok(scalar(values));
+    }
+    let mut values = Vec::with_capacity(rows.len() * NOTIONAL.width());
+    for row in rows {
+        match row.notional {
+            Some(text) => values.extend(decimal_words(text, NOTIONAL)?),
+            None => values.resize(values.len() + NOTIONAL.width(), 0),
+        }
+    }
+    Ok(HostColumn {
+        states: Some(states_of(rows.iter().map(|row| row.notional.is_some()))),
+        offsets: Vec::new(),
+        leaf: 0,
+        values: HostValues::Fixed(values),
+    })
 }
 
 /// The column `name` of `rows`, as a host lays it out.
@@ -478,6 +566,7 @@ fn column(name: &str, rows: &[Row]) -> io::Result<HostColumn> {
             leaf: 0,
             values: varlen_values(rows.iter().map(|row| Some(row.secret.as_bytes()))),
         },
+        "price" | "notional" => decimal_column(name, rows)?,
         other => {
             return Err(io::Error::other(format!(
                 "the probe holds no column named '{other}'"
@@ -508,19 +597,37 @@ impl OwnedFields {
             // SAFETY: the field list is live and used by this thread only, and the name addresses
             // its length in readable bytes.
             check(unsafe {
-                nx_fields_add(
-                    owned.0,
-                    field.name.as_ptr(),
-                    field.name.len(),
-                    type_code(first.ty),
-                    first.length,
-                    field.nullable,
-                    field.sensitive,
-                )
+                match first.digits {
+                    Some(digits) => nx_fields_add_decimal(
+                        owned.0,
+                        field.name.as_ptr(),
+                        field.name.len(),
+                        digits.precision,
+                        digits.scale,
+                        field.nullable,
+                        field.sensitive,
+                    ),
+                    None => nx_fields_add(
+                        owned.0,
+                        field.name.as_ptr(),
+                        field.name.len(),
+                        type_code(first.ty),
+                        first.length,
+                        field.nullable,
+                        field.sensitive,
+                    ),
+                }
             })?;
             for level in levels {
                 // SAFETY: the field list is live and used by this thread only.
-                check(unsafe { nx_fields_element(owned.0, type_code(level.ty), level.length) })?;
+                check(unsafe {
+                    match level.digits {
+                        Some(digits) => {
+                            nx_fields_element_decimal(owned.0, digits.precision, digits.scale)
+                        }
+                        None => nx_fields_element(owned.0, type_code(level.ty), level.length),
+                    }
+                })?;
             }
         }
         Ok(owned)
@@ -566,6 +673,10 @@ impl ReportedField {
                 let element = Self::levels_text(&levels[dimensions.len()..]);
                 format!("ARRAY<{element}, {}>", dimensions.join(", "))
             }
+            FieldType::Decimal => match first.digits {
+                Some(digits) => digits.type_name(),
+                None => scalar_name(FieldType::Decimal).to_string(),
+            },
             scalar => scalar_name(scalar).to_string(),
         }
     }
@@ -608,6 +719,7 @@ fn scalar_name(ty: FieldType) -> &'static str {
         FieldType::FixedList => "FIXED_LIST",
         FieldType::List => "LIST",
         FieldType::Duration => "DURATION",
+        FieldType::Decimal => "DECIMAL",
     }
 }
 
@@ -664,9 +776,28 @@ impl SchemaHandle {
                 check(unsafe {
                     nx_schema_field_level(self.0, rows, index, level, &mut level_type, &mut length)
                 })?;
+                let digits = if level_type == FieldType::Decimal {
+                    let mut precision = 0;
+                    let mut scale = 0;
+                    // SAFETY: the schema is live and both out-parameters are writable.
+                    check(unsafe {
+                        nx_schema_field_level_decimal(
+                            self.0,
+                            rows,
+                            index,
+                            level,
+                            &mut precision,
+                            &mut scale,
+                        )
+                    })?;
+                    Some(Digits { precision, scale })
+                } else {
+                    None
+                };
                 field_levels.push(Level {
                     ty: level_type,
                     length,
+                    digits,
                 });
             }
             if field_levels.first().map(|level| level.ty) != Some(ty) {
@@ -824,9 +955,27 @@ impl BatchReference {
                 )),
             }
         }
-        let leaf_type = field.levels[innermost].ty;
+        let leaf = field.levels[innermost];
+        let leaf_type = leaf.ty;
         let cells = self.cells(index, innermost)?;
         let values = match leaf_type {
+            FieldType::Decimal => {
+                let digits = leaf
+                    .digits
+                    .ok_or_else(|| io::Error::other("a DECIMAL level names no digits"))?;
+                let mut values = vec![0_u8; cells * digits.width()];
+                // SAFETY: the batch is live and `values` holds one unscaled value per cell.
+                check(unsafe {
+                    nx_batch_fixed(
+                        self.0,
+                        index,
+                        innermost,
+                        values.as_mut_ptr().cast(),
+                        values.len(),
+                    )
+                })?;
+                LeafView::Decimal { digits, values }
+            }
             FieldType::String | FieldType::Bytes => {
                 let mut offsets = vec![0_u64; cells + 1];
                 let mut data_len = 0;
@@ -939,6 +1088,10 @@ enum LeafView {
         ty: FieldType,
         values: Vec<u8>,
     },
+    Decimal {
+        digits: Digits,
+        values: Vec<u8>,
+    },
     Varlen {
         ty: FieldType,
         offsets: Vec<u64>,
@@ -1027,6 +1180,10 @@ impl LeafView {
                     ),
                     other => return Err(io::Error::other(format!("{other:?} is not fixed-width"))),
                 })
+            }
+            Self::Decimal { digits, values } => {
+                let width = digits.width();
+                Ok(decimal_text(&values[index * width..(index + 1) * width]))
             }
             Self::Varlen { ty, offsets, data } => {
                 let start = usize::try_from(offsets[index]).expect("a probe offset is small");

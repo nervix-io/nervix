@@ -32,8 +32,9 @@
     nervix::host_services(
         executor,
         cancellation,
-        reason = "the NATS stream ingestor runs its client's credential work on its node's \
-                  bounded executor and stops its instance on a receive-limit failure"
+        reason = "the NATS stream ingestor runs its client's credential work and the look at its \
+                  refused TLS files on its node's bounded executor, and stops its instance on a \
+                  receive-limit failure"
     )
 )]
 

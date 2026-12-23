@@ -304,3 +304,54 @@ fn a_source_that_ends_while_its_stop_is_called_off_is_never_published_again() {
 fn shuttle_endpoint_a_source_that_ends_while_its_stop_is_called_off_is_never_published_again() {
     check_interleavings(a_source_that_ends_while_its_stop_is_called_off_is_never_published_again);
 }
+
+/// Invariant: a request that holds a source's route while the source hands over to a stand-in
+/// is admitted through one of them. Through the source, it is counted as the source's handoff,
+/// so the source's stop waits for it; otherwise it reaches the stand-in.
+fn a_request_racing_a_hand_over_reaches_the_source_or_its_stand_in() {
+    shuttle::future::block_on(async {
+        let routes = Arc::new(EndpointIntakeRoutes::default());
+        let keys = [key("/events")];
+        routes.replace_domain(
+            &domain(),
+            vec![(keys[0].clone(), endpoint(EndpointType::Http))],
+        );
+        let source = routes.bind(identity(), 1, &keys);
+        let retained = routes
+            .resolve("edge.example.com", "/events")
+            .into_route()
+            .assured("the initial route is installed");
+        let handing_routes = routes.clone();
+        let handing_source = source.clone();
+        let handing = thread::spawn(move || {
+            handing_routes.hand_over(&handing_source, 2, &keys);
+        });
+        let (lease, handoff) = retained.bindings()[0]
+            .borrow_for_handoff()
+            .assured("a request holding the source reaches the source or its stand-in");
+        let admitted_by = *lease.as_deref().assured("a borrowed lease has an intake");
+        handing.join().assured(JOINS);
+        if admitted_by == 1 {
+            let mut drained = std::pin::pin!(source.wait_for_handoffs());
+            assert!(
+                futures_util::poll!(drained.as_mut()).is_pending(),
+                "the stopping source waits for the request it admitted"
+            );
+            drop(handoff);
+            drained.await;
+        } else {
+            assert_eq!(admitted_by, 2, "the request reaches the stand-in");
+        }
+        let current = routes
+            .resolve("edge.example.com", "/events")
+            .into_route()
+            .assured("the stand-in keeps the route");
+        assert_eq!(current.bindings().len(), 1);
+        assert_eq!(current.bindings()[0].intake().as_deref(), Some(&2));
+    });
+}
+
+#[test]
+fn shuttle_endpoint_a_request_racing_a_hand_over_reaches_the_source_or_its_stand_in() {
+    check_interleavings(a_request_racing_a_hand_over_reaches_the_source_or_its_stand_in);
+}

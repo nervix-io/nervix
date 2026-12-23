@@ -597,6 +597,33 @@ fn a_label_edit_writes_the_models_and_no_unit() {
 }
 
 #[test]
+fn the_committed_models_are_the_schedule_models_and_none_without_a_schedule() {
+    let state = cluster([
+        relay("events", "node-1", &[]),
+        relay("audit", "node-3", &[]),
+    ]);
+
+    let committed = inputs(&state).committed_models();
+
+    assert_eq!(committed.len(), 2);
+    assert_eq!(
+        committed,
+        scheduled([
+            relay("events", "node-1", &[]),
+            relay("audit", "node-3", &[])
+        ])
+        .schedule
+        .models(),
+        "a scheduled domain's committed Models are its schedule's"
+    );
+    let unscheduled = StateMachineData::default().domain_planning_inputs(&tenant());
+    assert!(
+        unscheduled.committed_models().is_empty(),
+        "a domain without a committed schedule has no committed Models"
+    );
+}
+
+#[test]
 fn a_move_of_a_hard_group_reads_every_member() {
     let mut state = cluster([
         relay("events", "node-1", &[]),

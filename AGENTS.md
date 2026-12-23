@@ -191,7 +191,11 @@ ownership. State the target contract and name any contradiction and the layer it
   request resolves it once, and a WebSocket connection keeps its selected route and signaling
   protocol. An ingestor's close or drop ends its exact intake lifetime before the binding is withdrawn,
   so retained routes reject further intake and cannot attach to a replacement ingestor; a request
-  admitted before that ending may finish through the intake it borrowed.
+  admitted before that ending may finish through the intake it borrowed. A copy that ends inside its
+  ingestor's quiesce instead leaves a stand-in on its routes that admits only into that quiesce,
+  which outlives the copy: a request reaching the stand-in, or still holding the ended intake, follows
+  the ingestor's `ON QUIESCE` mode, and what the mode keeps reaches the next copy only through the
+  quiesce. A pause holds new intake through the quiesce alone, never through the domain's clock.
 - Every server-side runtime entity that binds a configured listening port runs on every live node,
   with a listener independent of leadership and placement that stays present across every cluster
   event: leader changes, node joins, node restarts and recovery.
@@ -212,6 +216,22 @@ ownership. State the target contract and name any contradiction and the layer it
   stream, and ended input opens no transport.
 - Connectors adapt external systems at explicit data-plane boundaries and never weaken internal
   schema, branch, error or sensitivity rules.
+
+### Client sessions and tools
+
+- A client restores a subscription or domain clock only while it still wants that observation.
+  During restoration, a typed refusal that the domain or relay is gone or that the relay changed
+  ends the observation exactly as a server ending would. A temporary refusal keeps it interrupted
+  until the condition carried by the typed result permits another attempt. [Restoration And
+  Bounded Consumers](docs/src/client-session-protocol.md#restoration-and-bounded-consumers) owns
+  these outcomes.
+- The CLI selects its exit status from the typed disposition or error context. A completed run
+  returns 0, a definitive failure 1, and invalid arguments 2. A command or upload whose outcome
+  is uncertain returns 3 and prints its original execution reference or upload identity. A
+  completed backup whose archive could not be downloaded returns 3 with its execution reference.
+  Cancellation of a command before admission returns 130. A successful exit from an interactive
+  or streaming observer returns 0. [Exit Status](docs/src/client-tools-cli.md#exit-status) owns
+  the mappings.
 
 ### Client host bindings
 
@@ -635,6 +655,10 @@ own contract.
 - Setting declarations, defaults, derivations, fixed contracts, validation, carriers, change
   procedures, capability sizing and enforcement. [Node Settings](docs/src/node-settings.md)
   Operator node and cluster sizing and settings during a roll belong in [Sizing A Node](docs/src/sizing.md).
+- The files `nervix-server` options name and the node reads again on SIGHUP: which take part, the
+  first read, request admission, the round of checks and the all-or-nothing apply, outcomes and
+  their logs, overlapping signals and the stop, the renewal the Kubernetes operator drives, and the
+  checklist for a new node-local file input. [Node File Reload](docs/src/node-file-reload.md)
 - TLS providers, security digests, randomness, password and key derivation, signatures, fixed
   interconnect TLS, outward policy and paths, non-approved hashes and their purpose records,
   cryptography dependencies in the `nervix-server` graph, authored-cryptography check,
@@ -672,9 +696,10 @@ own contract.
 - `turmoil` mode, dependency and scheduler-conflict checks, socket, certificate-clock, entropy
   and CPU seams, runner, scenario driver, failure records and replay, scenarios and their committed
   seeds and bounds, recipes and CI. [Deterministic Interconnect Simulation](docs/src/interconnect-simulation.md)
-- `scripts/chaos`, Compose deployment, fixtures, image pins, verifiers and self-tests, `justfile`
-  chaos recipes, the `Chaos` workflow and `Docker Build` chaos and diagnostic-image jobs.
-  Product contracts verified by chaos remain with their owners. [External Cluster Chaos](docs/src/cluster-chaos.md)
+- `scripts/chaos`, Compose deployment, fixtures, image pins, verifiers and self-tests, how a task
+  proves a [correctness fix](#correctness-fixes), `justfile` chaos recipes, the `Chaos` workflow
+  and `Docker Build` chaos and diagnostic-image jobs. Product contracts verified by chaos remain
+  with their owners. [External Cluster Chaos](docs/src/cluster-chaos.md)
 - All CI-affecting labels. [Developing Nervix](docs/src/developing-nervix.md#ci-labels)
 - What licensing grants and never limits, unlicensed operation, persistent and ephemeral activation,
   maintaining and obtaining a license. Update for every change to licensing behavior, free policy,
@@ -786,8 +811,8 @@ own contract.
   rule of its innermost type, under the list field's `ENCODE` rule.
 - A format's decoder and encoder work from the validated pair of wire type and internal type, with
   the rule where the pair leaves a choice, and never read or write a Nervix type name in a payload.
-- A change to a wire type enum or to the encoding rules changes the registry's Model archive header,
-  the consensus keyspace namespace and the interconnect's wire contract in the same change. A new
+- A change to a wire type enum or to the encoding rules changes the consensus keyspace namespace
+  and the interconnect's wire contract in the same change. A new
   wire type or rule lands with its binding-matrix entry, a public scenario and its generator, as the
   checklist in [Wire Schema
   Binding](docs/src/wire-schema-binding.md#adding-a-wire-type-or-an-encoding-rule) sets out.
@@ -1291,7 +1316,9 @@ The interconnect chapter owns the contract. [Cluster Interconnect](docs/src/inte
   pass that wakes on its own publication converges.
 - Wait for an input that can clear a failed step, and include each child task's completion in
   the wait. A node reads its files again only when SIGHUP asks it to; nothing watches or polls
-  them. Send live events only through committed state or the interconnect, and preserve any
+  them, and no periodic check is kept beside the signal ([Node File
+  Reload](docs/src/node-file-reload.md)). Send live events only through committed state or the
+  interconnect, and preserve any
   announcement the waiter depends on. Declare each channel's capacity and keep the cooperative
   budget call in every loop.
 - Declare each timer's purpose at its source operation. Existing polls carry a narrow expectation
@@ -1399,6 +1426,15 @@ The interconnect chapter owns the contract. [Cluster Interconnect](docs/src/inte
 - Server command-line, startup settings or initialization changes update the operator's generated
   startup command, chart and example in the same delivery, verified by the server image
   deployment check. [Kubernetes operator](docs/src/installation-kubernetes.md#deployment-qualification)
+- A node reads each file a `nervix-server` option names as it starts and again only when SIGHUP
+  asks it to reload its files; one round checks every such file and the node applies the whole set
+  or none of it. A new option whose file a running node keeps using joins that reload in the same
+  change: one check shared with startup, an apply that cannot fail once checked, no change for a
+  file that holds what the node uses, a typed refusal that names the input by its role and never a
+  secret or its path, help that says SIGHUP rereads the file, and the documentation and evidence the
+  [checklist](docs/src/node-file-reload.md#adding-a-node-local-file-input) lists. A new option whose
+  file the node never reads again, such as a directory it writes, says in its help when the node
+  reads or writes it.
 - `nervix::hidden_tunable` rejects governed numeric constants and literals choosing durations,
   capacities, channel capacities or permit counts outside definitions, group defaults, typed
   derivations or fixed contracts. It rejects duration multiplication or division by numeric
@@ -1845,6 +1881,14 @@ open questions only at the user's request or with their agreement.
 
 ## Validation and Testing
 
+- A held-session scenario step that receives `OutcomeUnknown` for a transaction-binding command
+  learns the outcome on the current leader using the same prepared command, execution reference
+  and transaction position. It retains the answering session for later binding commands and
+  preserves the original exchange while it still has observations or unread work. Raw probes
+  that deliberately assert an intermediate disposition keep that observation. [Integration Test
+  Lifecycle](docs/src/integration-test-lifecycle.md#product-deadlines-and-harness-deadlines) owns the harness
+  contract.
+
 ### Test-first changes
 
 - For bugs, add or identify a focused test or Cucumber scenario. Confirm the expected failure
@@ -1869,6 +1913,31 @@ open questions only at the user's request or with their agreement.
   qualify resolved diagnostics. Primitive conformance compares backends. These checks and
   mode compilation supply no production-owner concurrency execution evidence. Exclusively
   owned collection or compiler-analysis changes make no concurrency claim and need no model.
+
+### Correctness fixes
+
+A correctness fix removes a way for Nervix to lose, repeat, reorder or change data it accepted,
+or to tell a source something untrue about that data. Its ClickUp task carries the
+`correctness` tag, and the fix is proven on the packaged image by the external chaos suite, as
+part of that task and never as a task of its own.
+
+- **Red first.** Before the fix is written, a chaos scenario fails on the image built from the
+  base revision, with the defect's own symptom named in its ledger or verdict. The task adds a
+  scenario the suite lacks. A load shape, source kind or verdict the reproduction needs joins
+  the one shared harness under `scripts/chaos`, never a second harness.
+- **Green after.** The same scenario, unchanged, passes five consecutive runs on the release
+  image and one on the diagnostic image built from the fix.
+- **Strict.** Its verdict admits no tolerance that could hide the symptom. An operation meant
+  to lose and repeat nothing allows no duplicate, replay duplicates included.
+- **It stays.** The scenario joins a suite, so the defect cannot return unnoticed.
+- **Recorded.** The task records on ClickUp the base and fixed revisions, the image digests,
+  the commands, and the red and green results with their artifacts.
+
+When chaos cannot reproduce the defect, the task says why and names the Shuttle, Loom, Turmoil
+or Cucumber evidence that covers it instead, and the human directing the session approves that
+exception on the task before the fix is accepted. A scenario that never failed proves nothing
+about the defect and does not count. A change that rewrites a path such a scenario covers,
+without being a fix itself, keeps that scenario green before and after.
 
 ### Property tests and fuzzing
 

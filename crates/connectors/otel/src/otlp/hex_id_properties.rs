@@ -10,7 +10,7 @@
     nervix::layer(harness, reason = "owns the identifier harness declared above")
 )]
 
-use super::parse_hex_id;
+use super::{parse_hex_id, record_error::OtelRecordError};
 
 #[derive(Debug, PartialEq, Eq)]
 #[cfg_attr(
@@ -23,6 +23,18 @@ enum HexRefusal {
 }
 
 impl HexRefusal {
+    /// The rule production names for this refusal.
+    fn rule(&self, key: &'static str, byte_len: usize) -> OtelRecordError {
+        match self {
+            Self::LengthOrDigit => OtelRecordError::IdentifierDigits {
+                key,
+                digits: byte_len * 2,
+            },
+            Self::AllZero => OtelRecordError::ZeroIdentifier { key },
+        }
+    }
+
+    /// The sentence that rule reads as, written here again rather than taken from production.
     fn reason(&self, key: &str, byte_len: usize) -> String {
         match self {
             Self::LengthOrDigit => format!(
@@ -100,18 +112,16 @@ impl IdentifierCase {
         }
     }
 
-    fn assert_agreement(text: &str, byte_len: usize, key: &str) {
+    fn assert_agreement(text: &str, byte_len: usize, key: &'static str) {
         match (
             Self::reference(text, byte_len),
             parse_hex_id(text, byte_len, key),
         ) {
             (Ok(expected), Ok(actual)) => assert_eq!(actual, expected, "{key}: {text:?}"),
             (Err(expected), Err(actual)) => {
-                assert_eq!(actual.current_context().key, key);
-                assert_eq!(
-                    actual.current_context().reason,
-                    expected.reason(key, byte_len)
-                );
+                let actual = actual.current_context();
+                assert_eq!(*actual, expected.rule(key, byte_len), "{key}: {text:?}");
+                assert_eq!(actual.to_string(), expected.reason(key, byte_len));
             }
             (expected, actual) => {
                 panic!("{key}: {text:?}: scalar={expected:?}, production={actual:?}")

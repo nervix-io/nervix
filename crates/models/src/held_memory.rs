@@ -58,11 +58,20 @@ pub enum HeldMemoryHolder {
     Generators,
     /// Processor and materialized relay state, including copies retained for publication.
     State,
+    /// The model sessions the node has loaded for its inferencers, each once however many branches,
+    /// units and inferencers run it: the model's weights, its graph and kernels, the copies ONNX
+    /// Runtime packs of the weights, and the pool a session that keeps its working memory keeps
+    /// for its runs, the state tensors its runs return included.
+    Sessions,
+    /// The working memory of inferencer model runs in progress, for as long as each runs.
+    Runs,
+    /// A WASM processor guest's linear memory and table, for as long as the guest lives.
+    Guests,
 }
 
 impl HeldMemoryHolder {
     /// Every kind, in the order a report lists them.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 11] = [
         Self::Ingest,
         Self::Buffers,
         Self::Relays,
@@ -71,6 +80,9 @@ impl HeldMemoryHolder {
         Self::Emitters,
         Self::Generators,
         Self::State,
+        Self::Sessions,
+        Self::Runs,
+        Self::Guests,
     ];
 
     /// The name a text rendering and a metric label give the kind.
@@ -84,6 +96,9 @@ impl HeldMemoryHolder {
             Self::Emitters => "emitters",
             Self::Generators => "generators",
             Self::State => "state",
+            Self::Sessions => "sessions",
+            Self::Runs => "runs",
+            Self::Guests => "guests",
         }
     }
 
@@ -98,6 +113,9 @@ impl HeldMemoryHolder {
             Self::Emitters => 5,
             Self::Generators => 6,
             Self::State => 7,
+            Self::Sessions => 8,
+            Self::Runs => 9,
+            Self::Guests => 10,
         }
     }
 }
@@ -211,7 +229,7 @@ mod tests {
         assert_eq!(
             report.to_string(),
             "total=40 ingest=1 buffers=2 relays=3 waiting_for_room=4 deliveries=5 emitters=6 \
-             generators=7 state=8"
+             generators=7 state=8 sessions=9 runs=10 guests=11"
         );
         assert_eq!(report.bytes_of(HeldMemoryHolder::Deliveries), Some(5));
         assert_eq!(

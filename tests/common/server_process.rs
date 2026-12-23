@@ -84,6 +84,9 @@ use super::{
 
 /// The identity the process runs as and its certificate names. Each process forms its own
 /// single-node cluster, so one identity serves every process.
+/// The private marker through which a scenario arms one injected node-owned file fault.
+const NODE_FILE_FAULT_TRIGGER: &str = "fail-node-file";
+
 const CLUSTER_ID: &str = "cucumber";
 const NODE_ID: &str = "node-1";
 /// How long one launch has, from its start until the process accepts commands. Reading the
@@ -100,6 +103,9 @@ const _: () = assert!(
 /// many scenarios at once.
 const EXIT_TIMEOUT: Duration = Duration::from_secs(120);
 const LOG_TIMEOUT: Duration = Duration::from_secs(60);
+/// The file, in a process's private directory, whose presence when the process starts holds its
+/// first registry view build.
+const REGISTRY_VIEW_BUILD_HOLD_TRIGGER: &str = "hold-registry-view-build";
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const LOG_TAIL_LINES: usize = 80;
 const HELD_UPLOAD_IDENTITY: &str = "held-upload";
@@ -180,6 +186,9 @@ pub(crate) enum ServerProcessOption {
     ShutdownTimeout(Duration),
     /// Arm both service-ending controls at separate paths in each child process's private directory.
     FatalShutdownTriggers,
+    /// Arm, in each child process's private directory, the trigger whose file holds the first
+    /// registry view build of the next start between two domains.
+    RegistryViewBuildHold,
     /// The first bootstrap's `--transaction-idle-timeout` seed.
     TransactionIdleTimeout(Duration),
     /// The first bootstrap's `--transaction-tombstone-retention` seed.
@@ -326,7 +335,17 @@ impl ServerProcessOption {
                     .env(
                         "NERVIX_TEST_FATAL_IMMEDIATE_TRIGGER",
                         root.join("fail-test-generator"),
+                    )
+                    .env(
+                        "NERVIX_TEST_NODE_FILE_FAULT_TRIGGER",
+                        root.join(NODE_FILE_FAULT_TRIGGER),
                     );
+            }
+            Self::RegistryViewBuildHold => {
+                command.env(
+                    "NERVIX_TEST_REGISTRY_VIEW_BUILD_HOLD",
+                    root.join(REGISTRY_VIEW_BUILD_HOLD_TRIGGER),
+                );
             }
             Self::TransactionIdleTimeout(timeout) => {
                 command
@@ -1625,6 +1644,13 @@ impl ServerProcess {
         kill(Pid::from_raw(pid), signal).map_err(io::Error::other)
     }
 
+    /// Holds the first registry view build of this process's next start between two domains, once
+    /// the process was started with [`ServerProcessOption::RegistryViewBuildHold`]. The started
+    /// process uses the trigger up, so the start after it builds its view unheld.
+    pub(crate) fn hold_next_registry_view_build(&self) -> io::Result<()> {
+        std::fs::write(self.root.path().join(REGISTRY_VIEW_BUILD_HOLD_TRIGGER), b"")
+    }
+
     pub(crate) fn trigger_fatal_service_exit(&self, service: &str) -> io::Result<()> {
         let file = match service {
             "public listener" => "end-test-listener",
@@ -1637,6 +1663,27 @@ impl ServerProcess {
             }
         };
         std::fs::write(self.root.path().join(file), b"")
+    }
+
+    /// Arms one injected I/O error in the server's next `operation` on a node-owned `file`, as
+    /// `resource-manifest` and `read`. The request appears whole: the server polls for its marker.
+    pub(crate) fn fail_next_node_file(&self, file: &str, operation: &str) -> io::Result<()> {
+        let pending = self
+            .root
+            .path()
+            .join(format!("{NODE_FILE_FAULT_TRIGGER}.pending"));
+        std::fs::write(&pending, format!("{file} {operation}"))?;
+        std::fs::rename(pending, self.root.path().join(NODE_FILE_FAULT_TRIGGER))
+    }
+
+    /// The directory of the server's resource store, inside its data directory.
+    pub(crate) fn resource_store_root(&self) -> PathBuf {
+        self.root.path().join("db").join("resources")
+    }
+
+    /// Whether the process is still running, observing an exit that has already happened.
+    pub(crate) fn is_running(&mut self) -> io::Result<bool> {
+        Ok(self.observe_exit()?.is_none())
     }
 
     pub(crate) async fn wait_for_exit(&mut self) -> io::Result<ExitStatus> {

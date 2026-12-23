@@ -56,19 +56,30 @@ pub(super) struct RoutedEndpoint {
 }
 
 /// The intake one ingestor admits an endpoint's requests through, bound to every route the
-/// endpoint publishes while that endpoint ingestor runs.
+/// endpoint publishes while that endpoint ingestor runs. A copy of the ingestor that stops while
+/// the ingestor's quiesce is engaged leaves a stand-in in its place: the same intake without a
+/// graph, which admits requests only into that quiesce.
 pub(crate) struct EndpointIngestBinding {
     pub(super) request: EndpointRequestPolicy,
+    /// The ingestor's quiesce, which outlives a copy that stops while it is engaged.
+    pub(super) quiesce: Arc<IngestorQuiesceControl>,
+    /// Counts the header values of the requests and WebSocket upgrades routed to the ingestor that
+    /// are not UTF-8, which it does not read.
+    pub(super) header_values_dropped: prometheus::IntCounter,
+    /// Counts every request and WebSocket frame this ingestor answers once, under its outcome.
+    pub(super) requests: IngestorEndpointMetrics,
+    /// What a running copy of the ingestor hands a request's records to its graph with. A stand-in
+    /// has none.
+    pub(super) graph: Option<EndpointGraphIntake>,
+}
+
+/// What a running copy of an endpoint ingestor hands a request's records to its graph with.
+pub(crate) struct EndpointGraphIntake {
     pub(super) intake: RequestIntake,
     pub(super) codec: Arc<CompiledCodec>,
     /// Consumes a body the ingestor's codec refuses.
     pub(super) decode_rejections: DecodeRejections,
-    /// Counts the header values of the requests and WebSocket upgrades routed to the ingestor that
-    /// are not UTF-8, which it does not read.
-    pub(super) header_values_dropped: prometheus::IntCounter,
     pub(super) unfolding_refused: prometheus::IntCounter,
-    /// Counts every request and WebSocket frame this ingestor answers once, under its outcome.
-    pub(super) requests: IngestorEndpointMetrics,
     /// The work the ingestor's execution unit admitted, which a payload its quiesce let dispatch
     /// joins until it reached its graph, so a drain, an ownership handoff and a graceful stop wait
     /// for it.
@@ -76,10 +87,34 @@ pub(crate) struct EndpointIngestBinding {
 }
 
 impl EndpointIngestBinding {
+    /// The stand-in this running copy leaves on its routes when it stops while its ingestor's
+    /// quiesce is engaged, or `None` when the quiesce is not engaged: the copy's request policy,
+    /// counters and quiesce, without its graph.
+    fn stand_in(&self) -> Option<Self> {
+        if self.graph.is_none() || !self.quiesce.is_quiesced() {
+            return None;
+        }
+        Some(Self {
+            request: self.request.clone(),
+            quiesce: self.quiesce.clone(),
+            header_values_dropped: self.header_values_dropped.clone(),
+            requests: self.requests.clone(),
+            graph: None,
+        })
+    }
+
+    /// Whether this intake takes a payload of `protocol` at all. A running copy takes every one. A
+    /// stand-in keeps an HTTP request for the ingestor's next copy even once the quiesce has
+    /// ended, but a WebSocket connection carries on with no copy other than its own, so a stand-in
+    /// takes a WebSocket upgrade or frame only while the quiesce holds.
+    fn takes(&self, protocol: ConnectorKind) -> bool {
+        self.graph.is_some() || protocol == ConnectorKind::Http || self.quiesce.is_quiesced()
+    }
+
     /// Why this ingestor cannot take a request now, before the request's body is read, or `None`
     /// when it can. Nothing is counted: the request is counted once, where it is answered.
     fn refusal(&self) -> Option<EndpointBindingRefusal> {
-        if let Err(retry_after) = self.intake.quiesce.endpoint_availability() {
+        if let Err(retry_after) = self.quiesce.endpoint_availability() {
             return Some(EndpointBindingRefusal::Quiesced { retry_after });
         }
         if !self.request.has_capacity() {
@@ -344,6 +379,29 @@ pub(super) fn normalize_http_host(host: &str) -> Cow<'_, str> {
 }
 
 impl Runtime {
+    /// Ends `binding`, the intake of one copy of an endpoint ingestor bound to `keys`. A copy that
+    /// stops while its ingestor's quiesce is engaged hands over to a stand-in, so the endpoint keeps
+    /// its routes and a request follows the ingestor's quiesce until its next copy binds; any other
+    /// copy unbinds.
+    pub(super) fn end_endpoint_intake(
+        &self,
+        binding: &endpoint_route_table::EndpointBinding<EndpointIngestBinding>,
+        keys: &[HttpRouteKey],
+    ) {
+        let stand_in = binding
+            .intake()
+            .as_deref()
+            .and_then(EndpointIngestBinding::stand_in);
+        match stand_in {
+            Some(stand_in) => {
+                self.inner
+                    .endpoint_intake_routes
+                    .hand_over(binding, stand_in, keys);
+            }
+            None => self.inner.endpoint_intake_routes.unbind(binding, keys),
+        }
+    }
+
     pub(crate) fn resolve_endpoint(
         &self,
         host: &str,
@@ -359,8 +417,7 @@ impl EndpointIntakeRoute<EndpointIngestBinding> {
         for lifetime in self.bindings() {
             if let Some(binding) = lifetime.intake().as_deref()
                 && let EndpointRequestPolicy::Ack(window) = &binding.request
-                && (window.retry_after.is_none()
-                    || binding.intake.quiesce.has_endpoint_pause_replies())
+                && (window.retry_after.is_none() || binding.quiesce.has_endpoint_pause_replies())
             {
                 return true;
             }
@@ -376,9 +433,10 @@ impl EndpointIntakeRoute<EndpointIngestBinding> {
     pub(crate) fn refusal(&self) -> Option<EndpointDispatchOutcome> {
         // Allocated only once a binding refuses, so a request that is admitted allocates nothing.
         let mut refused = Vec::new();
+        let protocol = self.endpoint_type().connector();
         for lifetime in self.bindings() {
             let lease = lifetime.intake();
-            let Some(binding) = &*lease else {
+            let Some(binding) = (*lease).as_ref().filter(|binding| binding.takes(protocol)) else {
                 refused.push(RefusedBinding::Ended);
                 continue;
             };
@@ -403,7 +461,7 @@ impl EndpointIntakeRoute<EndpointIngestBinding> {
                 continue;
             };
             if let EndpointBindingRefusal::Quiesced { .. } = refusal {
-                binding.intake.quiesce.record_rejected(1);
+                binding.quiesce.record_rejected(1);
             }
             binding.requests.record(refusal.counted());
             let mut delay = refusal.retry_after();
@@ -581,7 +639,15 @@ impl Runtime {
         let binding = lease
             .as_deref()
             .assured("a handoff always borrows a present intake");
-        let quiesce = &binding.intake.quiesce;
+        // A stand-in whose quiesce ended keeps no WebSocket connection: it refuses the frame as an
+        // ended intake does, so the connection closes and reaches the ingestor's next copy anew.
+        if !binding.takes(protocol) {
+            return EndpointDispatchOutcome::NoAck(EndpointAdmission {
+                rejected: 1,
+                ..EndpointAdmission::default()
+            });
+        }
+        let quiesce = &binding.quiesce;
         if let EndpointRequestPolicy::Ack(window) = &binding.request {
             let deadline = received_at + window.timeout;
             let (outcome, retry_after) = if let Err(delay) = quiesce.endpoint_admission() {
@@ -599,7 +665,14 @@ impl Runtime {
                 )
             } else if let Some(_slot) = window.try_admit() {
                 let observed_at = actual_utc_now();
-                match quiesce.pause_endpoint(payload, metadata, observed_at, Some(deadline)) {
+                match endpoint_pause_intake(
+                    binding,
+                    payload,
+                    metadata,
+                    observed_at,
+                    Some(deadline),
+                    protocol,
+                ) {
                     EndpointPauseIntake::Live => (
                         EndpointRequestWindow::run_admitted_until(
                             async {
@@ -614,7 +687,7 @@ impl Runtime {
                                 nervix_primitives::time::sleep_until(deadline)
                             ),
                             self.dispatch_acknowledged_endpoint_binding(
-                                binding,
+                                binding.graph.as_ref().assured(LIVE_INTAKE_HAS_A_GRAPH),
                                 payload,
                                 metadata,
                                 observed_at,
@@ -654,9 +727,17 @@ impl Runtime {
             });
         }
         let observed_at = actual_utc_now();
-        let intake = match quiesce.pause_endpoint(payload, metadata, observed_at, None) {
+        let intake = match endpoint_pause_intake(
+            binding,
+            payload,
+            metadata,
+            observed_at,
+            None,
+            protocol,
+        ) {
             EndpointPauseIntake::Live => {
                 let _handoff = handoff;
+                let graph = binding.graph.as_ref().assured(LIVE_INTAKE_HAS_A_GRAPH);
                 let payload = BufferedIngestPayload::new(
                     payload,
                     BufferedIngestMetadata::retain(&metadata),
@@ -665,7 +746,7 @@ impl Runtime {
                 nervix_primitives::select! {
                     biased;
                     () = lifetime.interrupted() => EndpointNoAckIntake::Interrupted,
-                    outcome = self.dispatch_endpoint_binding(binding, payload, protocol) => outcome,
+                    outcome = self.dispatch_endpoint_binding(graph, payload, protocol) => outcome,
                 }
             }
             EndpointPauseIntake::Waiting(wait) => {
@@ -715,23 +796,23 @@ impl Runtime {
     /// rejection.
     async fn dispatch_acknowledged_endpoint_binding(
         &self,
-        binding: &EndpointIngestBinding,
+        graph: &EndpointGraphIntake,
         payload: &[u8],
         metadata: IngestMetadataRow<'_>,
         observed_at: Timestamp,
         protocol: ConnectorKind,
         handoff: TaskTrackerToken,
     ) -> EndpointRequestOutcome {
-        let intake = &binding.intake;
+        let intake = &graph.intake;
         let context = &intake.context;
         let mut collector = intake.collector(self, context.output_routes.metadata.clone(), 1);
         let (root, completion) = context.handles.tracked_root();
         let mut root = PayloadRoot::new(root);
         let mut decoding = BatchDecoding::new(
-            &binding.codec,
+            &graph.codec,
             [BatchPayload::Lent(payload)],
             self.ingest_group_row_bound(),
-            binding.decode_rejections.refused_bytes(&context.ingestor),
+            graph.decode_rejections.refused_bytes(&context.ingestor),
         );
         let mut runs = Vec::new();
         let mut refused = None;
@@ -741,7 +822,7 @@ impl Runtime {
             let event = match decoding.next(self, &mut collector).await {
                 Ok(event) => event,
                 Err(report) => {
-                    binding.unfolding_refused.inc();
+                    graph.unfolding_refused.inc();
                     debug!(
                         domain = context.domain.as_str(), ingestor = context.ingestor.as_str(),
                         error = %format_args!("{report:#}"), %protocol,
@@ -766,10 +847,10 @@ impl Runtime {
                     ran, report, bytes, ..
                 } => {
                     let rejection =
-                        DecodeRejection::new(&binding.codec, &metadata, &report, observed_at);
+                        DecodeRejection::new(&graph.codec, &metadata, &report, observed_at);
                     // The request answers that its codec refused it, so what the ingestor's arms
                     // send of it waits for nothing the request waits for.
-                    binding
+                    graph
                         .decode_rejections
                         .consume(
                             self,
@@ -838,22 +919,22 @@ impl Runtime {
     /// A body its codec refuses is consumed as a decode rejection.
     async fn dispatch_endpoint_binding(
         &self,
-        binding: &EndpointIngestBinding,
+        graph: &EndpointGraphIntake,
         payload: BufferedIngestPayload,
         protocol: ConnectorKind,
     ) -> EndpointNoAckIntake {
-        let _admitted = NodeQuiesceWorkGuard::begin(binding.work.clone());
-        let intake = &binding.intake;
+        let _admitted = NodeQuiesceWorkGuard::begin(graph.work.clone());
+        let intake = &graph.intake;
         let context = &intake.context;
-        // One request's builders are sized for the single payload this binding decodes; a payload
+        // One request's builders are sized for the single payload this intake decodes; a payload
         // that unfolds into several messages grows them.
         let mut collector = intake.collector(self, context.output_routes.metadata.clone(), 1);
         let metadata = payload.first_metadata_row();
         let mut decoding = BatchDecoding::new(
-            &binding.codec,
+            &graph.codec,
             [BatchPayload::Lent(payload.payload())],
             self.ingest_group_row_bound(),
-            binding.decode_rejections.refused_bytes(&context.ingestor),
+            graph.decode_rejections.refused_bytes(&context.ingestor),
         );
         let mut runs = Vec::new();
         let mut rejected = false;
@@ -862,7 +943,7 @@ impl Runtime {
             let event = match decoding.next(self, &mut collector).await {
                 Ok(event) => event,
                 Err(error) => {
-                    binding.unfolding_refused.inc();
+                    graph.unfolding_refused.inc();
                     debug!(
                         domain = context.domain.as_str(),
                         ingestor = context.ingestor.as_str(),
@@ -886,12 +967,12 @@ impl Runtime {
                     // Sending the body again would only repeat the refusal, so the endpoint accepts
                     // it and consumes it as a decode rejection.
                     let rejection = DecodeRejection::new(
-                        &binding.codec,
+                        &graph.codec,
                         &metadata,
                         &report,
                         payload.observed_at(),
                     );
-                    binding
+                    graph
                         .decode_rejections
                         .consume(
                             self,
@@ -947,6 +1028,36 @@ impl Runtime {
             return EndpointNoAckIntake::DecodeRejected;
         }
         EndpointNoAckIntake::Dispatched
+    }
+}
+
+/// Why only a running copy of an ingestor dispatches a request live.
+const LIVE_INTAKE_HAS_A_GRAPH: &str =
+    "only a running copy's quiesce lets a request in live, and a running copy has its graph";
+
+/// How the ingestor's quiesce takes a complete request that reached `binding`. A running copy can
+/// let it in live. A stand-in never does: while the quiesce holds, the mode decides as it does for
+/// any request, and once the quiesce has ended an HTTP request waits in the pause buffer for the
+/// ingestor's next copy, which delivers it.
+fn endpoint_pause_intake<'a>(
+    binding: &'a EndpointIngestBinding,
+    payload: &[u8],
+    metadata: IngestMetadataRow<'_>,
+    observed_at: Timestamp,
+    deadline: Option<Instant>,
+    protocol: ConnectorKind,
+) -> EndpointPauseIntake<'a> {
+    match binding.graph {
+        Some(_) => binding
+            .quiesce
+            .pause_endpoint(payload, metadata, observed_at, deadline),
+        None => binding.quiesce.hold_endpoint(
+            payload,
+            metadata,
+            observed_at,
+            deadline,
+            protocol == ConnectorKind::Http,
+        ),
     }
 }
 

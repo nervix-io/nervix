@@ -13,10 +13,10 @@
 use std::num::{NonZeroU32, NonZeroUsize};
 
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, DurationNanosecondArray, FixedSizeListArray,
-    Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, ListArray,
-    RecordBatch, StringArray, TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array,
-    UInt64Array,
+    Array, ArrayRef, BinaryArray, BooleanArray, Decimal128Array, Decimal256Array,
+    DurationNanosecondArray, FixedSizeListArray, Float32Array, Float64Array, Int8Array, Int16Array,
+    Int32Array, Int64Array, ListArray, RecordBatch, StringArray, TimestampNanosecondArray,
+    UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::{Field, Schema};
@@ -26,7 +26,7 @@ use nervix_client_wire::{
     CellView, Reply, ReplyBody, ReplyDelivery, ServerEvent, ServerMessage, SessionLimits,
     SubscribeDisposition, SubscribeOutcome, SubscriptionHandle,
 };
-use nervix_models::{DurationValue, ParseAsType, SchemaField, Timestamp};
+use nervix_models::{DecimalWidth, DurationValue, ParseAsType, SchemaField, Timestamp, i256};
 use nervix_primitives::sync::StdArc;
 
 use super::{SubscriptionRowEncodingError, SubscriptionRowOpening, SubscriptionRowSelection};
@@ -120,6 +120,40 @@ impl ArrowCase {
         column!(BinaryArray, Bytes, binary.as_slice(), &[][..]);
         column!(TimestampNanosecondArray, Datetime, signed, 0);
         column!(DurationNanosecondArray, Duration, signed, 0);
+        for width in [DecimalWidth::Bits128, DecimalWidth::Bits256] {
+            let decimal = arbitrary.decimal_type_of(width);
+            let value = arbitrary.decimal_value(decimal).unscaled();
+            let optional = arbitrary.entropy().flag();
+            let middle = if optional { None } else { Some(value) };
+            let values = vec![Some(value), middle, Some(i256::ZERO)];
+            let array: ArrayRef = match width {
+                DecimalWidth::Bits128 => {
+                    let mut narrow = Vec::with_capacity(values.len());
+                    for value in values {
+                        narrow.push(value.map(|value| {
+                            value
+                                .to_i128()
+                                .assured("a value of up to 38 digits fits 128 bits")
+                        }));
+                    }
+                    StdArc::new(
+                        Decimal128Array::from(narrow).with_data_type(decimal.arrow_data_type()),
+                    )
+                }
+                DecimalWidth::Bits256 => StdArc::new(
+                    Decimal256Array::from(values).with_data_type(decimal.arrow_data_type()),
+                ),
+            };
+            fields.push(SchemaField {
+                name: format!("field_{}", fields.len())
+                    .parse()
+                    .assured("a generated field name"),
+                ty: ParseAsType::Decimal(decimal),
+                optional,
+                sensitive: arbitrary.entropy().flag(),
+            });
+            columns.push(array);
+        }
         let list_item = StdArc::new(Field::new("item", arrow_schema::DataType::Int64, false));
         let list_values: ArrayRef =
             StdArc::new(Int64Array::from(vec![signed, 0, i64::MAX, i64::MIN]));
@@ -427,6 +461,21 @@ fn assert_arrow_cell(array: &dyn Array, row: usize, cell: CellView<'_>) {
             cell,
             CellView::Duration(DurationValue::from_nanoseconds(array.value(row)))
         );
+        return;
+    }
+    let unscaled = match array.as_any().downcast_ref::<Decimal128Array>() {
+        Some(array) => Some((i256::from_i128(array.value(row)), 16)),
+        None => array
+            .as_any()
+            .downcast_ref::<Decimal256Array>()
+            .map(|array| (array.value(row), 32)),
+    };
+    if let Some((unscaled, width)) = unscaled {
+        let CellView::Decimal(decimal) = cell else {
+            panic!("a present Arrow decimal keeps a decimal cell");
+        };
+        assert_eq!(decimal.unscaled(), unscaled);
+        assert_eq!(decimal.unscaled_bytes(), &unscaled.to_le_bytes()[..width]);
         return;
     }
     let children = if let Some(array) = array.as_any().downcast_ref::<ListArray>() {

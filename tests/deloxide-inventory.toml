@@ -5055,6 +5055,14 @@ workloads = [
 ]
 
 [[owner]]
+gap = "The tracked lock exists only in a testing build. It guards the short list of injected storage faults a scenario armed: every node-owned file operation takes it once to look for a matching entry, and the trigger task takes it once to arm one, each taking no other lock under it. The upload workload installs a version through the resource store, so each of its storage operations takes the lock with nothing armed. A scenario arming a fault while an operation looks is not forced; the injected-fault process scenarios in node_file_faults.feature arm before the operation they fail."
+path = "src/node_files.rs"
+workloads = [
+  "scenario.resource-upload-publication",
+  "stress.resource-upload-publication",
+]
+
+[[owner]]
 path = "src/application/session/consumers.rs"
 workloads = [
   "paced.reopen-generation",
@@ -5311,34 +5319,6 @@ selections = ["deloxide-stress-restore"]
 [[owner]]
 path = "src/metrics/interconnection.rs"
 workloads = [
-  "scenario.diagnostic-nodes",
-  "scenario.diagnostic-server-processes",
-  "stress.diagnostic-nodes",
-  "stress.diagnostic-server-processes",
-]
-
-[[owner]]
-path = "src/registry/storage.rs"
-workloads = [
-  "scenario.inherited-kafka-readers",
-  "stress.inherited-kafka-readers",
-  "scenario.inherited-pulsar-readers",
-  "stress.inherited-pulsar-readers",
-  "scenario.inherited-growth",
-  "stress.inherited-growth",
-  "scenario.inherited-regroup",
-  "stress.inherited-regroup",
-  "scenario.inherited-shared-readers",
-  "stress.inherited-shared-readers",
-  "scenario.inherited-count-agreement",
-  "stress.inherited-count-agreement",
-  "scenario.inherited-topology-restore",
-  "stress.inherited-topology-restore",
-
-  "parameters.request-header-cap",
-  "parameters.live",
-  "parameters.restart",
-  "parameters.return",
   "scenario.diagnostic-nodes",
   "scenario.diagnostic-server-processes",
   "stress.diagnostic-nodes",
@@ -5721,6 +5701,15 @@ workloads = [
   "stress.nats-reply-subject",
   "scenario.nats-header-order",
   "stress.nats-header-order",
+]
+
+[[owner]]
+path = "src/runtime/ingestor_quiesce_endpoint.rs"
+workloads = [
+  "scenario.endpoint-pause-websocket",
+  "stress.endpoint-pause-websocket",
+  "scenario.endpoint-metadata-buffer",
+  "stress.endpoint-metadata-buffer",
 ]
 
 [[owner]]
@@ -7749,6 +7738,11 @@ workloads = []
 [[owner]]
 gap = "No diagnostic workload leases a scripted pool. The wait log its leases publish through is covered by the fake connector's host tests and the pooled-client tests of the shared client registry; no Deloxide claim covers its lock."
 path = "crates/connector-fake/src/pooled_client.rs"
+workloads = []
+
+[[owner]]
+gap = "The WebSocket signaling unit tests instantiate this fake host. It takes its frame log lock once per append or snapshot. The diagnostic scenarios drive the server endpoint or the outbound WebSocket client through their production signaling services."
+path = "crates/connector-fake/src/websocket_signaling.rs"
 workloads = []
 
 [[workload]]

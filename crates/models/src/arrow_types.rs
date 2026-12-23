@@ -27,7 +27,8 @@ use crate::{IngestorMetadataDeclaration, IngestorMetadataField, ParseAsType, Sch
 
 impl ParseAsType {
     /// The Arrow data type a value of this type is represented as. A datetime is nanoseconds in
-    /// UTC, a duration a signed count of nanoseconds, and a list element is never null.
+    /// UTC, a duration a signed count of nanoseconds, a decimal Arrow's 128-bit decimal for up to
+    /// 38 digits and its 256-bit decimal above, and a list element is never null.
     pub fn arrow_data_type(&self) -> DataType {
         match self {
             Self::U8 => DataType::UInt8,
@@ -43,6 +44,7 @@ impl ParseAsType {
             Self::Bytes => DataType::Binary,
             Self::Datetime => DataType::Timestamp(TimeUnit::Nanosecond, Some("+00:00".into())),
             Self::Duration => DataType::Duration(TimeUnit::Nanosecond),
+            Self::Decimal(decimal) => decimal.arrow_data_type(),
             Self::F32 => DataType::Float32,
             Self::F64 => DataType::Float64,
             Self::Array { element, len } => DataType::FixedSizeList(
@@ -82,6 +84,9 @@ impl ParseAsType {
             DataType::Duration(TimeUnit::Nanosecond) => Self::Duration,
             DataType::Float32 => Self::F32,
             DataType::Float64 => Self::F64,
+            DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => {
+                Self::Decimal(crate::DecimalType::of_arrow(data_type)?)
+            }
             DataType::FixedSizeList(element, len) => {
                 let element = Self::of_list_element(element)?;
                 let Ok(len) = u32::try_from(*len) else {
@@ -107,6 +112,38 @@ impl ParseAsType {
             return None;
         }
         Self::of_arrow_data_type(element.data_type())
+    }
+}
+
+impl crate::DecimalType {
+    /// The Arrow data type a value of this type is represented as: Arrow's 128-bit decimal for up
+    /// to 38 digits and its 256-bit decimal above, of the same precision and scale. Arrow's 32-bit
+    /// and 64-bit decimals are never used.
+    pub fn arrow_data_type(self) -> DataType {
+        let scale = i8::try_from(self.scale())
+            .assured("a decimal scale is at most 76, which Arrow's signed scale holds");
+        match self.width() {
+            crate::DecimalWidth::Bits128 => DataType::Decimal128(self.precision(), scale),
+            crate::DecimalWidth::Bits256 => DataType::Decimal256(self.precision(), scale),
+        }
+    }
+
+    /// The decimal type of an Arrow decimal data type a Nervix type takes: a 128-bit decimal of up
+    /// to 38 digits or a 256-bit decimal of 39 to 76, with a scale from 0 to its precision. Every
+    /// other Arrow type, Arrow's other widths and a negative scale included, is no decimal type.
+    pub fn of_arrow(data_type: &DataType) -> Option<Self> {
+        let (precision, scale, width) = match data_type {
+            DataType::Decimal128(precision, scale) => {
+                (*precision, *scale, crate::DecimalWidth::Bits128)
+            }
+            DataType::Decimal256(precision, scale) => {
+                (*precision, *scale, crate::DecimalWidth::Bits256)
+            }
+            _ => return None,
+        };
+        let scale = u8::try_from(scale).ok()?;
+        let decimal = Self::new(u64::from(precision), u64::from(scale)).ok()?;
+        (decimal.width() == width).then_some(decimal)
     }
 }
 
@@ -215,8 +252,19 @@ mod tests {
     #[test]
     fn every_declared_type_reads_back_from_its_arrow_data_type() {
         let length = NonZeroU32::new(4).assured("four is not zero");
-        let mut types = ParseAsType::scalar_variants().to_vec();
-        for scalar in ParseAsType::scalar_variants() {
+        // A decimal of each width, at the edges of both.
+        let decimals = [(1, 0), (10, 2), (38, 38), (39, 0), (40, 4), (76, 76)].map(|(p, s)| {
+            crate::DecimalType::new(p, s).assured("the test's digits are within the bounds")
+        });
+        let mut scalars = Vec::new();
+        for kind in crate::ScalarKind::ALL {
+            match kind.parameterless() {
+                Some(ty) => scalars.push(ty),
+                None => scalars.extend(decimals.map(|decimal| kind.with_decimal(decimal))),
+            }
+        }
+        let mut types = scalars.clone();
+        for scalar in &scalars {
             types.push(ParseAsType::Vec {
                 element: Box::new(scalar.clone()),
             });
@@ -252,6 +300,13 @@ mod tests {
             DataType::FixedSizeList(nullable(DataType::Int64), 2),
             DataType::FixedSizeList(StdArc::new(Field::new("item", DataType::Int64, false)), 0),
             DataType::List(StdArc::new(Field::new("item", DataType::Float16, false))),
+            // Decimals of widths, precisions or scales no `DECIMAL` is carried as.
+            DataType::Decimal32(9, 2),
+            DataType::Decimal64(18, 2),
+            DataType::Decimal128(39, 0),
+            DataType::Decimal128(10, -2),
+            DataType::Decimal128(5, 6),
+            DataType::Decimal256(38, 2),
         ] {
             assert_eq!(
                 ParseAsType::of_arrow_data_type(&data_type),

@@ -76,6 +76,7 @@
   - [Errors And Diagnostics](./errors-and-diagnostics.md)
   - [Typed States And Validation Boundaries](./typed-states.md)
   - [Node Settings](./node-settings.md)
+  - [Node File Reload](./node-file-reload.md)
   - [Connector Crates And The Connector Contract](./connector-contract.md)
   - [Emitter Batching](./emitter-batching.md)
   - [HTTP Emitter Architecture](./http-emitter-architecture.md)

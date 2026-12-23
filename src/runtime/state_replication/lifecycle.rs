@@ -45,11 +45,12 @@ impl Runtime {
             let Some(published) = state.graph_state_revision() else {
                 continue;
             };
-            // The store can replace a checkpoint independently of the live publication. Check
-            // its selected revision without reading the payload. A missing, unreadable or
-            // older checkpoint leaves this native copy available.
+            // A former owner keeps its original placement history after a successor takes the
+            // unit. Compare with the history of these actual bytes, not the route's newly
+            // committed assignment. The store can replace a checkpoint independently of the
+            // live publication, so read its selected revision before retiring the copy.
             let durable = store
-                .latest_revision(placement)
+                .latest_checkpoint_revision(placement)
                 .is_ok_and(|stored| stored.is_some_and(|revision| revision >= published));
             if !durable {
                 continue;
@@ -305,13 +306,33 @@ impl Runtime {
 }
 
 impl ReplicatedState {
-    fn graph_state_revision(&self) -> Option<u64> {
+    fn graph_state_revision(&self) -> Option<nervix_models::CheckpointRevision> {
+        let published = |state: &RuntimeStatePlacement, lsm| {
+            nervix_models::CheckpointRevision::new(state.checkpoint_lineage.current(), lsm)
+        };
         match self {
-            Self::Deduplicator(state) => Some(state.generations.load().revision),
-            Self::Inferencer(state) => Some(state.generations.load().revision),
-            Self::WindowProcessor(state) => Some(state.generations.load().revision),
+            Self::Deduplicator(state) => Some(published(
+                &state.placement,
+                state.generations.load().revision,
+            )),
+            Self::Inferencer(state) => Some(published(
+                &state.placement,
+                state.generations.load().revision,
+            )),
+            Self::WindowProcessor(state) => Some(published(
+                &state.placement,
+                state.generations.load().revision,
+            )),
             Self::MaterializedRelay(state) => {
-                Some(ReplicatedMaterializedRelayState::read(state).current_lsm())
+                let read = ReplicatedMaterializedRelayState::read(state);
+                let installed = read.current_revision();
+                Some(nervix_models::CheckpointRevision::new(
+                    read.placement()
+                        .checkpoint_lineage
+                        .current()
+                        .max(installed.lineage),
+                    installed.lsm,
+                ))
             }
             Self::BranchAggregated(_)
             | Self::BranchLru(_)

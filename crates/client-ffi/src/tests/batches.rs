@@ -9,7 +9,9 @@ use std::{io::Cursor, num::NonZeroU32, ptr};
 use arrow_ipc::reader::StreamReader;
 use bytes::Bytes;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_models::{ParseAsType, SchemaField};
+use nervix_models::{
+    DecimalDigits, DecimalType, DecimalWidth, ParseAsType, ScalarKind, SchemaField, i256,
+};
 use nervix_primitives::thread;
 
 use super::{failure_kind, field, succeeded};
@@ -815,10 +817,45 @@ impl Draw<'_> {
         self.byte() % bound
     }
 
+    /// A scalar of any kind, a `DECIMAL` of digits at either end of each width or anywhere else.
     fn scalar(&mut self) -> ParseAsType {
-        let scalars = ParseAsType::scalar_variants();
-        let index = usize::from(self.byte()) % scalars.len();
-        scalars[index].clone()
+        let kind = ScalarKind::ALL[usize::from(self.byte()) % ScalarKind::ALL.len()];
+        let precision = match self.below(3) {
+            0 => [1, 38, 39, DecimalDigits::MAX_PRECISION][usize::from(self.below(4))],
+            _ => 1 + self.byte() % DecimalDigits::MAX_PRECISION,
+        };
+        let scale = match self.below(3) {
+            0 => 0,
+            1 => precision,
+            _ => self.byte() % (precision + 1),
+        };
+        let decimal = DecimalType::new(u64::from(precision), u64::from(scale))
+            .verified("the digits drawn are within the bounds");
+        kind.with_decimal(decimal)
+    }
+
+    /// The unscaled words of a value `decimal` holds, in native byte order.
+    fn decimal_words(&mut self, decimal: DecimalType) -> Vec<u8> {
+        let mut bytes = [0_u8; 32];
+        for byte in &mut bytes {
+            *byte = self.byte();
+        }
+        let bound = i256::from_i128(10)
+            .checked_pow(u32::from(decimal.precision()))
+            .assured("ten to a decimal's 76 digits at most fits 256 bits");
+        let unscaled = i256::from_le_bytes(bytes)
+            .checked_rem(bound)
+            .assured("a remainder by a positive power of ten never overflows");
+        match decimal.width() {
+            DecimalWidth::Bits128 => unscaled.as_i128().to_ne_bytes().to_vec(),
+            DecimalWidth::Bits256 => {
+                let mut words = unscaled.to_le_bytes();
+                if cfg!(target_endian = "big") {
+                    words.reverse();
+                }
+                words.to_vec()
+            }
+        }
     }
 }
 
@@ -910,6 +947,19 @@ fn generated_column(
             }
             ParseAsType::Bool => {
                 let values = (0..count).map(|_| draw.below(2)).collect();
+                return HostColumn {
+                    states,
+                    lists,
+                    values: HostValues::Fixed(values),
+                };
+            }
+            ParseAsType::Decimal(decimal) => {
+                // A decimal's words hold no more digits than its precision in every cell, a null
+                // row's included, since the builder refuses any that do.
+                let mut values = Vec::new();
+                for _ in 0..count {
+                    values.extend(draw.decimal_words(*decimal));
+                }
                 return HostColumn {
                     states,
                     lists,

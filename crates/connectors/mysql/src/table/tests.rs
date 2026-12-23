@@ -799,6 +799,7 @@ fn refused_pool() -> MySqlPool {
         places: StdArc::new(ClientPlaces::new(std::num::NonZeroU32::MIN)),
         timeout: None,
         checkout: policy.checkout(None),
+        tls_files: MySqlTlsFiles::new(client_tls_paths(&[]), Executor::default()),
     };
     MySqlPool {
         pool,
@@ -907,6 +908,7 @@ async fn a_refused_driver_checkout_is_reported_as_the_keepers_checkout() {
         checkout: MySqlPoolPolicy::read(&[])
             .expect("the declared defaults are valid")
             .checkout(None),
+        tls_files: MySqlTlsFiles::new(client_tls_paths(&[]), Executor::default()),
     };
     assert_eq!(
         pool.established(),

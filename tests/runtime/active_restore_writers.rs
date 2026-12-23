@@ -42,6 +42,7 @@ pub(in super::super) fn replica_and_ownership_replacement_release_their_restored
                 .assured("current state reads")
                 .assured("replacement exists"),
             PersistedRuntimeStateEntry {
+                lineage: nervix_models::CheckpointLineage::new(0),
                 lsm: 4,
                 payload: b"replacement".to_vec()
             }
@@ -67,6 +68,7 @@ impl Replacement {
 
     fn apply(self, store: &RuntimeStateStore, placement: &RuntimeStatePlacement) {
         let snapshot = PersistedRuntimeStateEntry {
+            lineage: nervix_models::CheckpointLineage::new(0),
             lsm: 4,
             payload: b"replacement".to_vec(),
         };

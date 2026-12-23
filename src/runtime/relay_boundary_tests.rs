@@ -2107,6 +2107,7 @@ async fn relay_state_shutdown_drains_every_ready_batch() {
     let schema = test_schema(&[("value", ParseAsType::I64)]);
     let mut assignment = runtime.replicated_materialized_stream_state(
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             state: RuntimeState::MaterializedRelay {
                 schema: SchemaFingerprint::from_digest([7; 32]),

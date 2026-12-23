@@ -152,12 +152,16 @@ impl<'model> RelayAccess<'model> {
     /// A declared dependency is not among them, since its state only accompanies the rows the node
     /// reads.
     pub fn intake(&self) -> impl Iterator<Item = &'model RelayName> + '_ {
-        let sampled = self
-            .state_reads
+        self.record_inputs.iter().copied().chain(self.sampled())
+    }
+
+    /// The relay a generator samples. A generator makes a new record on every cadence for as long as
+    /// this relay is open, whether or not anything new is written into it.
+    pub fn sampled(&self) -> impl Iterator<Item = &'model RelayName> + '_ {
+        self.state_reads
             .iter()
             .filter(|read| read.way == RelayStateReadWay::GeneratorSource)
-            .map(|read| read.relay);
-        self.record_inputs.iter().copied().chain(sampled)
+            .map(|read| read.relay)
     }
 
     /// What a node with routes reads and writes: the rows of `inputs` with what becomes of their

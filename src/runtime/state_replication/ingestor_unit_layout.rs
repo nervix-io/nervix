@@ -735,6 +735,7 @@ fn merge_checkpoints(
         .map(|(state, payload)| {
             (
                 RuntimeStatePlacement {
+                    checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
                     domain: domain.clone(),
                     state,
                     kind: target.node.kind,
@@ -742,7 +743,11 @@ fn merge_checkpoints(
                     unit: target.unit,
                     branch_key: None,
                 },
-                PersistedRuntimeStateEntry { lsm, payload },
+                PersistedRuntimeStateEntry {
+                    lineage: nervix_models::CheckpointLineage::new(0),
+                    lsm,
+                    payload,
+                },
             )
         })
         .collect())

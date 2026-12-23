@@ -6,18 +6,31 @@
 # (continuous-load.sh); a burst has no interval and so no pacing verdict. Its records arrive at
 # once by design, which is what fills a domain's buffers when something is taken away.
 #
+# A burst can also arrive one payload after another, as fast as one kcat call per payload produces
+# them. An ingestor with room for a few payloads in flight then takes each as a batch of its own.
+#
 # A payload line of a burst fixture is one Kafka message: one record, or a JSON array of records
 # that the ingestor's codec unfolds. Every record carries an event_id that no other record of the
 # run carries, like every fixture the ledger verifiers judge.
 
-# Produces every line of FIXTURE as one Kafka message to TOPIC with one kcat call, as burst NAME.
-# The topic's end offset must advance by exactly the fixture's lines. Each burst appends its record
+# Produces every line of FIXTURE as one Kafka message to TOPIC, as burst NAME: at-once with one kcat
+# call, the default ARRIVAL, or one-by-one with a call for each line. The topic's end offset must advance by exactly the fixture's lines. Each burst appends its record
 # to traffic/NAME-bursts.ndjson, and the first burst of NAME declares the load in the manifest as a
 # load of shape burst. A producer that fails, or a topic that took another count, fails the burst.
 burst_load_produce() {
     local name="$1"
     local topic="$2"
     local fixture="$3"
+    local arrival="${4:-at-once}"
+    local producer=(kcat -b broker:9092 -P -t "${topic}")
+    if [[ "${arrival}" == one-by-one ]]; then
+        # The loop runs in the container, so its expansions belong to that shell.
+        # shellcheck disable=SC2016
+        producer=(compose run --rm --no-deps -T --entrypoint /bin/sh kcat -c
+            'while IFS= read -r payload; do
+                printf "%s\n" "${payload}" | kcat -b broker:9092 -P -t "$1" || exit 1
+            done' producer "${topic}")
+    fi
     local bursts="${artifact_dir}/traffic/${name}-bursts.ndjson"
     local burst=1
     if [[ -s "${bursts}" ]]; then
@@ -33,19 +46,19 @@ burst_load_produce() {
     [[ "${before}" =~ ^[0-9]+$ ]] || { printf 'the end offset of %s could not be read before burst %s\n' "${topic}" "${name}" >&2; return 1; }
     local started_ms ended_ms producer_status=0
     started_ms="$(epoch_ms)"
-    kcat -b broker:9092 -P -t "${topic}" <"${fixture}" \
+    "${producer[@]}" <"${fixture}" \
         >"${artifact_dir}/traffic/${name}-burst-${burst}.stdout" \
         2>"${artifact_dir}/traffic/${name}-burst-${burst}.stderr" || producer_status=$?
     ended_ms="$(epoch_ms)"
     after="$(topic_end_offset "${topic}")" || return 1
     [[ "${after}" =~ ^[0-9]+$ ]] || { printf 'the end offset of %s could not be read after burst %s\n' "${topic}" "${name}" >&2; return 1; }
     jq -nc --arg name "${name}" --arg topic "${topic}" --argjson burst "${burst}" \
-        --argjson payloads "${payloads}" --argjson records "${records}" \
+        --arg arrival "${arrival}" --argjson payloads "${payloads}" --argjson records "${records}" \
         --argjson before "${before}" --argjson after "${after}" \
         --argjson producer_exit "${producer_status}" \
         --argjson started_ms "${started_ms}" --argjson ended_ms "${ended_ms}" \
         --arg fixture "${fixture#"${artifact_dir}/"}" \
-        '{load: $name, burst: $burst, topic: $topic, fixture: $fixture, payloads: $payloads,
+        '{load: $name, burst: $burst, topic: $topic, fixture: $fixture, arrival: $arrival, payloads: $payloads,
           records: $records, offset_before: $before, offset_after: $after,
           producer_exit: $producer_exit, started_ms: $started_ms, ended_ms: $ended_ms}' >>"${bursts}"
     if ((burst == 1)); then
@@ -56,7 +69,7 @@ burst_load_produce() {
             --arg name "${name}" --arg topic "${topic}"
     fi
     if ((producer_status != 0)); then
-        printf 'burst %s of %s: kcat exited %d; see traffic/%s-burst-%d.stderr\n' \
+        printf 'burst %s of %s: its producer exited %d; see traffic/%s-burst-%d.stderr\n' \
             "${burst}" "${name}" "${producer_status}" "${name}" "${burst}" >&2
         return 1
     fi

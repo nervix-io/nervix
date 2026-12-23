@@ -36,6 +36,7 @@ mod construction_alteration;
 mod data_plane_settings;
 mod database_settings;
 pub use data_plane_settings::*;
+mod decimal_type;
 mod domain_clock;
 mod domain_stop;
 mod duration_text;
@@ -62,6 +63,7 @@ mod name_spelling;
 mod names;
 mod node_capabilities;
 pub use database_settings::*;
+mod checkpoint_lineage;
 mod node_endpoint;
 mod node_loss;
 mod node_operations;
@@ -130,6 +132,7 @@ pub use canonical::{
     canonical_plexus_document, expression_to_plexus, ingest_quiesce_to_plexus,
     ingestor_input_body_to_plexus, string_literal,
 };
+pub use checkpoint_lineage::{CheckpointLineage, CheckpointRevision};
 pub use client_consumer::{
     ClientConsumerLimits, MAX_CLIENT_CONSUMER_BATCHES, MAX_CLIENT_CONSUMERS_PER_SESSION,
 };
@@ -319,6 +322,11 @@ pub use connector::{
 /// The required byte limit of a NATS STREAM pull.
 pub use connector::{NATS_MAX_MESSAGE_SIZE_KEY, NATS_MAX_PULL_BYTES_KEY};
 pub use construction_alteration::{ConstructionAlteration, ConstructionAlterationError};
+pub use decimal_type::{
+    DecimalBytesRefusal, DecimalDigits, DecimalDigitsRefusal, DecimalRescaleRefusal,
+    DecimalScaleComparison, DecimalTextRefusal, DecimalType, DecimalUnscaledBytes, DecimalValue,
+    DecimalValueRefusal, DecimalWidth, i256,
+};
 pub use domain_clock::{
     DomainAdmissionWindow, DomainClockAdvancement, DomainClockAuthority,
     DomainClockAuthorityRevision, DomainClockBoundary, DomainClockError, DomainClockObservation,
@@ -473,8 +481,9 @@ pub use relay_access::{
     RelayAccess, RelayStateRead, RelayStateReadWay, RelayWrite, RelayWriteWay, RowAcknowledgement,
 };
 pub use remote::{
-    RemoteAckOutcome, RemoteAckRegistration, RemoteAckResolution, RemoteRuntimeElementValue,
-    RemoteRuntimeField, RemoteRuntimeRecordMetadata, RemoteRuntimeValue,
+    RemoteAckOutcome, RemoteAckRegistration, RemoteAckResolution, RemoteDecimal,
+    RemoteDecimalRefusal, RemoteRuntimeElementValue, RemoteRuntimeField,
+    RemoteRuntimeRecordMetadata, RemoteRuntimeValue,
 };
 pub use remote_branch_key::{
     BranchKeyFields, InheritedBranchKeyFields, InheritedRemoteBranchKey, RemoteBranchKey,
@@ -506,8 +515,8 @@ pub use scheduled_domain::{
 pub use schema::{
     AlterSchema, AlterSchemaError, AlterSchemaOperation, AlterWireSchema, AlterWireSchemaError,
     AlterWireSchemaOperation, AvroType, CborType, CreateAvroWireSchema, CreateCborWireSchema,
-    CreateJsonWireSchema, CreateSchema, CreateWireSchema, JsonType, ParseAsType, SchemaField,
-    WireSchemaField, WireSchemaStrictness,
+    CreateJsonWireSchema, CreateSchema, CreateWireSchema, JsonType, ParseAsType, ScalarKind,
+    SchemaField, WireSchemaField, WireSchemaStrictness,
 };
 pub use schema_fingerprint::SchemaFingerprint;
 pub use settings::{
@@ -578,7 +587,8 @@ pub use wasm_state_inspection::{
     WasmCheckpointState, WasmGuestStateDescription, WasmGuestStateField, WasmGuestStateRender,
     WasmGuestStateRenderStage, WasmGuestStateSection, WasmRecoveryCounts, WasmRecoveryInspection,
     WasmStateBinding, WasmStateEntryKey, WasmStateInspectionError, WasmStateResetInspection,
-    WasmStateResetReadiness, WasmUnitStateInspection, WasmUnitStatePage, WasmUnitStateSelection,
+    WasmStateResetReadiness, WasmUnitGuests, WasmUnitStateInspection, WasmUnitStatePage,
+    WasmUnitStateSelection,
 };
 pub use window_model_digest::WindowModelDigest;
 pub use wire_schema_definition::{WireSchemaDefinition, WireSchemaRef};

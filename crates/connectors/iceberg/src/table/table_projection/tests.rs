@@ -484,7 +484,7 @@ fn a_schema_refusal_keeps_its_cause_and_description_when_the_emitter_writes() {
     assert_eq!(
         commit.current_context(),
         &EmitterWriteError::Misconfigured {
-            connector: crate::table::ICEBERG
+            connector: crate::table::IcebergTableEmitter::connector_name()
         }
     );
     assert_eq!(description(&commit).as_deref(), Some(expected));

@@ -45,6 +45,7 @@ async fn subscription_delivery_can_precede_the_materialized_inspection_generatio
         publish_state_identity(&runtime, &domain, ModelKind::Relay, relay.clone());
         let schema = test_schema(&[("seq", nervix_models::ParseAsType::I64)]);
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             state: RuntimeState::MaterializedRelay {
                 schema: SchemaFingerprint::from_digest([7; 32]),
@@ -268,6 +269,7 @@ async fn tenant_relay(tenants: i64, payload: usize) -> TenantRelay {
     publish_state_identity(&runtime, &domain, ModelKind::Relay, relay.clone());
     let schema = test_schema(&[("payload", nervix_models::ParseAsType::String)]);
     let placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain.clone(),
         state: RuntimeState::MaterializedRelay {
             schema: SchemaFingerprint::from_digest([7; 32]),

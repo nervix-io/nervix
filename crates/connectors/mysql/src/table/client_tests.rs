@@ -131,9 +131,12 @@ async fn silent_mysql_handshakes_keep_their_effective_deadline_key_and_bound() {
         let bounds = ClientPoolBounds::new(0, std::num::NonZeroU32::MIN)
             .expect("one pooled connection is valid");
         let started = Instant::now();
-        let outcome = timeout(Duration::from_secs(30), MySqlPool::open(&config, bounds))
-            .await
-            .expect("the configured operation deadline must end before the test observation bound");
+        let outcome = timeout(
+            Duration::from_secs(30),
+            MySqlPool::open(&config, bounds, &Executor::default()),
+        )
+        .await
+        .expect("the configured operation deadline must end before the test observation bound");
         let report = match outcome {
             Ok(_) => panic!("a silent server never completes its MySQL handshake"),
             Err(report) => report,

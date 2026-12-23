@@ -190,8 +190,9 @@ impl IpcStreamError {
 }
 
 /// What a field declares that no Nervix type is carried as. Nervix carries integers of 8, 16, 32
-/// and 64 bits, floats of 32 and 64 bits, booleans, text, bytes, timestamps in nanoseconds, and
-/// lists and fixed-size lists of those.
+/// and 64 bits, floats of 32 and 64 bits, booleans, text, bytes, timestamps and durations in
+/// nanoseconds, decimals of 1 to 76 digits in 128 bits up to 38 digits and 256 bits above, and lists
+/// and fixed-size lists of those.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
 pub enum UnsupportedFieldKind {
     #[strum(to_string = "the Arrow type {name}")]
@@ -204,6 +205,12 @@ pub enum UnsupportedFieldKind {
     TimestampUnit { unit: &'static str },
     #[strum(to_string = "a duration in {unit} units")]
     DurationUnit { unit: &'static str },
+    #[strum(to_string = "a decimal of {precision} digits, {scale} after the point, in {bits} bits")]
+    Decimal {
+        precision: i32,
+        scale: i32,
+        bits: i32,
+    },
     #[strum(to_string = "a list of {children} child fields")]
     ListChildren { children: usize },
     #[strum(to_string = "a fixed-size list of {size} values")]
@@ -313,6 +320,35 @@ impl FieldLayout {
                         Err(UnsupportedFieldKind::DurationUnit { unit })
                     }
                 }
+            }
+            Type::Decimal => {
+                let decimal = field.type_as_decimal().verified(
+                    "the message verifier admits a union type only beside its value, and this arm \
+                     matched the decimal type",
+                );
+                let refused = UnsupportedFieldKind::Decimal {
+                    precision: decimal.precision(),
+                    scale: decimal.scale(),
+                    bits: decimal.bitWidth(),
+                };
+                let (Ok(precision), Ok(scale)) = (
+                    u64::try_from(decimal.precision()),
+                    u64::try_from(decimal.scale()),
+                ) else {
+                    return Err(refused);
+                };
+                // Only the digits a Nervix decimal declares, in the width those digits take.
+                let Ok(digits) = nervix_models::DecimalDigits::new(precision, scale) else {
+                    return Err(refused);
+                };
+                let bits = match digits.width() {
+                    nervix_models::DecimalWidth::Bits128 => 128,
+                    nervix_models::DecimalWidth::Bits256 => 256,
+                };
+                if decimal.bitWidth() != bits {
+                    return Err(refused);
+                }
+                Ok(Self::Values)
             }
             Type::Bool => Ok(Self::Values),
             Type::Utf8 | Type::Binary => Ok(Self::Bytes),

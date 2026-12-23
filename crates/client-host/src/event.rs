@@ -399,9 +399,20 @@ impl Event {
 
     /// The cells of `part` and the type of `column` within it, after checking the column exists.
     fn column(&self, part: Part, column: usize) -> Result<(PartCells<'_>, FieldType), Failure> {
+        let (cells, ty) = self.typed_column(part, column)?;
+        Ok((cells, FieldType::from(&ty)))
+    }
+
+    /// The cells of `part` and the complete type of `column` within it, after checking the column
+    /// exists.
+    fn typed_column(
+        &self,
+        part: Part,
+        column: usize,
+    ) -> Result<(PartCells<'_>, ParseAsType), Failure> {
         let rows = self.rows()?;
         let schema = Schema::new(rows.schema.clone());
-        let field_type = FieldType::from(&schema.field(part, column)?.ty);
+        let field_type = schema.field(part, column)?.ty.clone();
         let batch = rows.rows.batch();
         let cells = match part {
             Part::Rows => PartCells::Rows(batch),
@@ -446,11 +457,14 @@ impl Event {
 
     /// The bytes a fixed-width column takes in native byte order: one width per cell.
     pub fn fixed_len(&self, part: Part, column: usize) -> Result<usize, Failure> {
-        let (cells, field_type) = self.column(part, column)?;
-        let Some(width) = field_type.fixed_width() else {
+        let (cells, ty) = self.typed_column(part, column)?;
+        let Some(width) = FieldType::width_of(&ty) else {
             return Err(Failure::new(
                 FailureKind::Type,
-                format!("column {column} holds {field_type:?}, which is not fixed-width"),
+                format!(
+                    "column {column} holds {:?}, which is not fixed-width",
+                    FieldType::from(&ty)
+                ),
             ));
         };
         cells
@@ -466,11 +480,14 @@ impl Event {
         column: usize,
         values: &mut [u8],
     ) -> Result<(), Failure> {
-        let (cells, field_type) = self.column(part, column)?;
-        let Some(width) = field_type.fixed_width() else {
+        let (cells, ty) = self.typed_column(part, column)?;
+        let Some(width) = FieldType::width_of(&ty) else {
             return Err(Failure::new(
                 FailureKind::Type,
-                format!("column {column} holds {field_type:?}, which is not fixed-width"),
+                format!(
+                    "column {column} holds {:?}, which is not fixed-width",
+                    FieldType::from(&ty)
+                ),
             ));
         };
         let expected = cells
@@ -516,6 +533,14 @@ impl Event {
             }
             CellView::Duration(value) => {
                 target.copy_from_slice(&value.nanoseconds().to_ne_bytes());
+            }
+            // A conforming decimal cell holds its field's width, the width of the target, as
+            // little-endian words; a big-endian host reads them reversed.
+            CellView::Decimal(value) => {
+                target.copy_from_slice(value.unscaled_bytes());
+                if cfg!(target_endian = "big") {
+                    target.reverse();
+                }
             }
             CellView::String(_) | CellView::Bytes(_) | CellView::List(_) => {
                 return Err(Failure::new(
@@ -757,6 +782,7 @@ impl ColumnLevels {
             | ParseAsType::String
             | ParseAsType::Datetime
             | ParseAsType::Duration
+            | ParseAsType::Decimal(_)
             | ParseAsType::F32
             | ParseAsType::F64
             | ParseAsType::Bytes => self.push_value(ty, cell),
@@ -765,7 +791,7 @@ impl ColumnLevels {
 
     /// Lays out one value of a scalar level: its native-order bytes, or its text.
     fn push_value(&mut self, ty: &ParseAsType, cell: Option<CellView<'_>>) {
-        match (FieldType::from(ty).fixed_width(), cell) {
+        match (FieldType::width_of(ty), cell) {
             (Some(width), Some(cell)) => {
                 let start = self.fixed.len();
                 let end = start
@@ -838,7 +864,7 @@ impl Event {
             }
             let innermost = levels.lists.len();
             let scalar = TypeLevels::of(&field.ty).level(innermost)?;
-            match FieldType::from(scalar).fixed_width() {
+            match FieldType::width_of(scalar) {
                 Some(_) => builder.fixed(column, innermost, &levels.fixed)?,
                 None => {
                     builder.varlen(column, innermost, &levels.varlen_offsets, &levels.varlen)?

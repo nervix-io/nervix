@@ -76,8 +76,8 @@ pub(super) async fn reserve_metadata(
     let manifest_length = executor
         .run_blocking(header_charge, move |_charge, cancellation| {
             let mut file = CancellableRead {
-                inner: std::fs::File::open(header_artifact.path())
-                    .map_err(Report::new)
+                inner: header_artifact
+                    .open_at(0)
                     .change_context(ArchiveReadError::Read)?,
                 cancellation,
             };
@@ -100,7 +100,7 @@ pub(super) async fn reserve_metadata(
         .change_context(RestoreRefusal::MetadataAdmission)?;
     let bytes = executor
         .run_blocking(charge, move |_charge, cancellation| {
-            measured_metadata(artifact.path(), cancellation)
+            measured_metadata(&artifact, cancellation)
         })
         .await
         .change_context(RestoreRefusal::Unreadable)?
@@ -114,13 +114,11 @@ pub(super) async fn reserve_metadata(
 }
 
 fn measured_metadata(
-    path: &std::path::Path,
+    artifact: &StagedArtifact,
     cancellation: &Cancellation,
 ) -> Result<u64, Report<ArchiveReadError>> {
     let read = Cell::new(0_u64);
-    let file = std::fs::File::open(path)
-        .map_err(Report::new)
-        .change_context(ArchiveReadError::Read)?;
+    let file = artifact.open_at(0).change_context(ArchiveReadError::Read)?;
     let reader = MeasuredRead {
         inner: CancellableRead {
             inner: std::io::BufReader::new(file),

@@ -767,8 +767,15 @@ mod tests {
             .expect("HTTP clients retain the shared TLS owner's typed failure");
         assert!(matches!(
             cause,
-            crate::TlsClientConfigError::ParseCaCertificate { path } if path == &ca
+            crate::TlsClientConfigError::ParseCaCertificate
         ));
+        assert_eq!(
+            crate::ClientConfigError::unusable_tls_file(&error),
+            Some(format!(
+                "TLS CA certificate '{}' has a PEM section with invalid base64",
+                ca.display()
+            ))
+        );
         Ok(())
     }
 

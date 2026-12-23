@@ -71,9 +71,10 @@ enum ArrivalWait {
 }
 
 impl RuntimeIngestorHost {
-    /// Takes in an answer whose body arrives as it is read, under the quiesce decision in effect
-    /// before any of its body is read. Each run of its messages is taken in at the instant it is
-    /// accepted, as the answer arrives, and an answer read whole at the instant it was read.
+    /// Takes in an answer whose body arrives as it is read, which `in_hand` counts, under the
+    /// quiesce decision in effect before any of its body is read. Each run of its messages is taken
+    /// in at the instant it is accepted, as the answer arrives, and an answer read whole at the
+    /// instant it was read.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -84,10 +85,17 @@ impl RuntimeIngestorHost {
     pub(super) async fn intake_arriving(
         &mut self,
         answer: ArrivingPollMessage,
+        in_hand: NodeQuiesceWorkGuard,
     ) -> IngestorIntakeResult<ArrivingIntake> {
         match self.quiesce.arriving_intake() {
-            ArrivingQuiesceIntake::Stream => self.stream_arriving(answer).await,
+            ArrivingQuiesceIntake::Stream => {
+                let taken = self.stream_arriving(answer).await;
+                self.collector.count_until_flushed(in_hand);
+                taken
+            }
             ArrivingQuiesceIntake::Retain { max_size } => {
+                // The pause keeps the answer, so nothing that drains under it waits for the sender.
+                drop(in_hand);
                 self.retain_arriving(answer, max_size).await
             }
             ArrivingQuiesceIntake::Dropped | ArrivingQuiesceIntake::Rejected => {
@@ -101,18 +109,17 @@ impl RuntimeIngestorHost {
 
     /// Decodes an answer as it arrives and moves its messages on as they are decoded.
     ///
-    /// The answer is work in motion from its start, which a pause or stop waits for: only the
-    /// instance's stop ends it, which drops the messages decoded and not accepted yet. The body is
-    /// read only once the decoding needs its next bytes, so what the host holds of it is a value
-    /// that has not ended and the bytes that arrived with its last part, which the value limit
-    /// bounds. While it waits for bytes, the open group is flushed when it is due, so messages
-    /// move on while the sender is silent. A value the codec refuses is consumed as a decode
-    /// rejection after the messages before it, and nothing after it is read.
+    /// The answer is work in motion from its start, which its caller counts and a pause or stop
+    /// waits for: only the instance's stop ends it, which drops the messages decoded and not
+    /// accepted yet. The body is read only once the decoding needs its next bytes, so what the
+    /// host holds of it is a value that has not ended and the bytes that arrived with its last
+    /// part, which the value limit bounds. While it waits for bytes, the open group is flushed when
+    /// it is due, so messages move on while the sender is silent. A value the codec refuses is
+    /// consumed as a decode rejection after the messages before it, and nothing after it is read.
     async fn stream_arriving(
         &mut self,
         answer: ArrivingPollMessage,
     ) -> IngestorIntakeResult<ArrivingIntake> {
-        let _held = NodeQuiesceWorkGuard::begin(self.work.clone());
         let ArrivingPollMessage {
             headers,
             metadata,
@@ -321,10 +328,13 @@ impl RuntimeIngestorHost {
         let metadata = BufferedIngestMetadata::polled(metadata.retained(bytes), headers);
         let payload = BufferedIngestPayload::batch(vec![(whole, metadata)], actual_utc_now())
             .counted_by(counted);
+        // The pause may have ended while the answer arrived, so its payload can go on to the graph.
+        let in_hand = self.count_in_hand();
         // A paced ingestor's transport needs no service between polls.
-        let entered = self.intake_unacknowledged_payload(payload, None).await?;
+        let entered = self.intake_unacknowledged_payload(payload, None).await;
+        self.collector.count_until_flushed(in_hand);
         Ok(ArrivingIntake {
-            entered,
+            entered: entered?,
             end: ArrivingAnswerEnd::Read { bytes },
         })
     }

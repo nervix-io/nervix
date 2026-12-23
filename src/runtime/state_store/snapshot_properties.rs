@@ -22,7 +22,12 @@ use crate::runtime::{branch_aggregated_state, branch_lru_state, deduplicator, ka
 /// payload back the way recovery does.
 fn through_stored_checkpoint(lsm: u64) -> impl FnOnce(Vec<u8>) -> Vec<u8> {
     move |payload| {
-        let checkpoint = StoredCheckpoint::Inline(PersistedRuntimeStateEntry { lsm, payload });
+        let lineage = nervix_models::CheckpointLineage::new(lsm.rotate_left(13));
+        let checkpoint = StoredCheckpoint::Inline(PersistedRuntimeStateEntry {
+            lineage,
+            lsm,
+            payload,
+        });
         let encoded = checkpoint
             .encode()
             .assured("an inline checkpoint of a bounded payload encodes");
@@ -31,7 +36,7 @@ fn through_stored_checkpoint(lsm: u64) -> impl FnOnce(Vec<u8>) -> Vec<u8> {
         let StoredCheckpoint::Inline(entry) = decoded else {
             panic!("an inline checkpoint decoded as another kind: {decoded:?}");
         };
-        assert_eq!(entry.lsm, lsm);
+        assert_eq!((entry.lineage, entry.lsm), (lineage, lsm));
         entry.payload
     }
 }

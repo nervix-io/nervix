@@ -1548,11 +1548,20 @@ fn what_a_batch_keeps_for_its_error_route_has_a_flush_allowance_of_its_own() {
 
 #[test]
 fn a_kept_state_snapshot_counts_its_names_and_the_data_of_its_values() {
+    let decimal = |text: &str, precision: u64| {
+        let digits = nervix_models::DecimalDigits::new(precision, 2)
+            .assured("the test's digits are within the bounds");
+        let value = nervix_models::DecimalValue::read(text, digits)
+            .assured("the text is a value of its digits");
+        RuntimeValue::Decimal(Box::new(value))
+    };
     let state = HashMap::from_iter([
         ("relay_state.a.flag".to_string(), RuntimeValue::Bool(true)),
         ("relay_state.a.small".to_string(), RuntimeValue::U16(7)),
         ("relay_state.a.count".to_string(), RuntimeValue::I32(-3)),
         ("relay_state.a.total".to_string(), RuntimeValue::I64(9)),
+        ("relay_state.a.price".to_string(), decimal("19.99", 10)),
+        ("relay_state.a.notional".to_string(), decimal("19.99", 40)),
         (
             "relay_state.a.seen".to_string(),
             RuntimeValue::Datetime(
@@ -1576,8 +1585,9 @@ fn a_kept_state_snapshot_counts_its_names_and_the_data_of_its_values() {
         ),
     ]);
     let names: usize = state.keys().map(String::len).sum();
-    // A flag, a 16-bit, a 32-bit, a 64-bit and a datetime value, two strings and a pair.
-    let values: usize = 1 + 2 + 4 + 8 + 8 + (2 + 1) + (1 + 8);
+    // A flag, a 16-bit, a 32-bit, a 64-bit and a datetime value, a decimal of each width, two
+    // strings and a pair.
+    let values: usize = 1 + 2 + 4 + 8 + 8 + (16 + 32) + (2 + 1) + (1 + 8);
     let expected: u64 = (names + values).arch_into();
     assert_eq!(state_bytes(&state), expected);
 

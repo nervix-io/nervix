@@ -101,7 +101,25 @@ burst_load_produce stand-in chaos_stand_in "${tmp_dir}/payloads.ndjson" 2>"${tmp
 jq -e -s 'length == 2 and .[1].burst == 2 and .[1].producer_exit == 1' \
     "${artifact_dir}/traffic/stand-in-bursts.ndjson" >/dev/null || fail 'the failed burst was not recorded'
 jq -e '.loads | length == 1' "${artifact_dir}/manifest.json" >/dev/null || fail 'a second burst declared the load again'
-unset -f kcat topic_end_offset epoch_ms update_manifest
+# A one-by-one burst runs its loop in one container. The stand-in runs that loop here, with a kcat that
+# notes each call, so the burst has to make one call for each payload and keep their order.
+compose() {
+    [[ "$1" == run && " $* " == *" --entrypoint /bin/sh kcat -c "* ]] || return 1
+    while [[ "$1" != -c ]]; do shift; done
+    local loop="$2"
+    shift 3
+    printf '#!/bin/sh\ncat >>"%s"\necho call >>"%s"\n' "${topic_file}" "${tmp_dir}/kcat-calls" >"${tmp_dir}/bin/kcat"
+    chmod +x "${tmp_dir}/bin/kcat"
+    PATH="${tmp_dir}/bin:${PATH}" sh -c "${loop}" producer "$@"
+}
+mkdir -p "${tmp_dir}/bin"
+: >"${topic_file}"
+burst_load_produce stand-in chaos_stand_in "${tmp_dir}/payloads.ndjson" one-by-one || fail 'a one-by-one burst was refused'
+[[ "$(wc -l <"${tmp_dir}/kcat-calls")" -eq 3 ]] || fail 'a one-by-one burst did not produce each payload with a call of its own'
+cmp -s "${tmp_dir}/payloads.ndjson" "${topic_file}" || fail 'a one-by-one burst changed its payloads or their order'
+jq -e -s '.[2].arrival == "one-by-one" and .[0].arrival == "at-once" and .[2].producer_exit == 0' \
+    "${artifact_dir}/traffic/stand-in-bursts.ndjson" >/dev/null || fail 'a burst does not record how its payloads arrived'
+unset -f kcat compose topic_end_offset epoch_ms update_manifest
 
 # --- The negative-outcome counters ---------------------------------------------------------------
 

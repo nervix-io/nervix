@@ -64,16 +64,16 @@ use nervix_interconnect::{
     WasmStateResetTarget,
 };
 use nervix_models::{
-    AckMode, BranchKeyFingerprint, ClientConfigEntry, ClientName, ClientProducerEndReason,
-    ClientResourceMount, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, CodecName,
-    CommandExecutionReference, CoordinationIdentity, CorrelationTimeoutAction,
-    CorrelatorMatchPolicy, DomainClockAuthority, DomainConfig, DomainName, DomainNodeRef,
-    DomainNodeUnitRef, DomainState, EmitterName, EndpointName, EndpointType, EntityGateTargets,
-    ErrorArmPosition, ErrorClassSelector, FieldName, FieldPath, FlushPolicy, GateOperation,
-    GeneratorName, InferencerTensorDeclaration, IngestQuiesceMode, IngestQuiesceOverflow,
-    IngestTimestampSource, IngestorName, Literal as ModelLiteral, LookupName,
-    MaterializedStatePolicy, MessageErrorClass, MessageErrorOperation, ModelKind, ModelName,
-    MoveId, MovePhase, MoveStep, NodeRef, NodeUnitRef, OwnershipStateComponent,
+    AckMode, BranchKeyFingerprint, CheckpointLineage, ClientConfigEntry, ClientName,
+    ClientProducerEndReason, ClientResourceMount, ClusterNodeIdentity, ClusterNodeIncarnation,
+    ClusterNodeName, CodecName, CommandExecutionReference, CoordinationIdentity,
+    CorrelationTimeoutAction, CorrelatorMatchPolicy, DomainClockAuthority, DomainConfig,
+    DomainName, DomainNodeRef, DomainNodeUnitRef, DomainState, EmitterName, EndpointName,
+    EndpointType, EntityGateTargets, ErrorArmPosition, ErrorClassSelector, FieldName, FieldPath,
+    FlushPolicy, GateOperation, GeneratorName, InferencerTensorDeclaration, IngestQuiesceMode,
+    IngestQuiesceOverflow, IngestTimestampSource, IngestorName, Literal as ModelLiteral,
+    LookupName, MaterializedStatePolicy, MessageErrorClass, MessageErrorOperation, ModelKind,
+    ModelName, MoveId, MovePhase, MoveStep, NodeRef, NodeUnitRef, OwnershipStateComponent,
     OwnershipStateRecoveryOutcome, OwnershipStateReset, OwnershipStateResetCause, ParametrizerName,
     ParseAsType, PartitionSeed, RaisedMessageError, RecordedMoves, RejectedErrorClass, RelayName,
     RemoteAckOutcome, RemoteAckRegistration, RemoteAckResolution, RemoteRuntimeField,
@@ -407,6 +407,7 @@ mod task_status;
 
 mod scheduled_node;
 mod shared_clients;
+mod shared_loads;
 mod signaling_protocols;
 mod state_assignment;
 mod state_checkpoint_transfer;
@@ -542,7 +543,7 @@ pub(crate) use endpoint_route_table::EndpointResolution;
 use endpoint_route_table::{EndpointBinding, EndpointIntakeRoute, EndpointIntakeRoutes};
 use entity_gate::{
     BranchQuiesceGauges, DomainActivityGuard, EntityGateOperation, EntityGateTasks,
-    NodeQuiesceCounters, NodeQuiesceWorkGuard, OutputBufferQuiesceGauge,
+    NodeQuiesceCounters, NodeQuiesceInputs, NodeQuiesceWorkGuard, OutputBufferQuiesceGauge,
     OwnershipHandoffFreezeState, OwnershipHandoffFreezeWatch, TaskStopOutcome, TaskStopWait,
 };
 pub(crate) use entrypoint_routes::EntrypointBindingError;
@@ -714,6 +715,7 @@ use relay_transit::{
 use remote_ack_owner::RemoteDispatchRegistry;
 use remote_dispatch::{RemoteAckStorage, RemoteDispatcher, SharedRemoteAckTiming};
 use reorderer::{ReordererFlushContext, RowKey, flush_branch_reorderer_output};
+pub(crate) use schedule_apply::CommittedRuntimeFacts;
 use schedule_apply::ScheduleApplication;
 use scheduled_node::{
     EmitterTaskBuildDeps, EmitterTaskDeps, ExecutionBuildDeps, PlacedNodeState, PlacementTasks,
@@ -753,9 +755,9 @@ use test_fixtures::{
     planned_entrypoints_for_test, processor_parametrized_by, publish_state_identity,
     publish_test_relay_routing, quiesce_test_batch, row_value, runtime_with_dns, scheduled_model,
     scheduled_unit_without_reads, single_unit_base, single_unit_target, string_branch_key,
-    test_domain_clock, test_domain_clock_authority, test_execution_revision,
-    test_ingestor_quiesce_control, test_inherited_key_plan, test_key_declaration, test_key_plan,
-    test_named_parametrization, test_optional_schema, test_parametrization,
+    test_domain_clock, test_domain_clock_authority, test_event_relays, test_execution_revision,
+    test_ingestor_quiesce_control, test_inherited_key_plan, test_junction, test_key_declaration,
+    test_key_plan, test_named_parametrization, test_optional_schema, test_parametrization,
     test_relay_boundary_services, test_schema, test_topology_revision, u32_branch_key,
     unpaced_domain_state, unparametrized_subscription_definition, validate_wasm_test_output_groups,
     validate_wasm_test_outputs, vm_input_from_schema_rows, vm_input_from_test_rows,
@@ -1142,8 +1144,8 @@ pub(crate) use state_inspection_read::{
 pub(crate) use state_replication::{OwnershipHandoffActivationFailure, StateSyncAck};
 pub(crate) use state_snapshot_transfer::{DescribeStateSnapshot, FetchStateSnapshot};
 pub(crate) use state_store::{
-    PersistedRuntimeStateEntry, RuntimePersistenceError, RuntimeStatePlacement,
-    staging_signals::RestoreStagingWork,
+    CheckpointLineageHandle, PersistedRuntimeStateEntry, RuntimePersistenceError,
+    RuntimeStatePlacement, staging_signals::RestoreStagingWork,
 };
 pub(crate) use subscription_interests::{
     AdvertisedSubscriptionInterest, SubscriptionInterestIndex,

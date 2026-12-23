@@ -16,10 +16,10 @@ use rstest::rstest;
 
 use super::*;
 use crate::{
-    ClientConfigEntry, ClientConfigFile, ClientConfigOwner, ClientConfigPresence,
-    ClientConfigSchemaError, ClientConfigValue, ClientPooling, ConnectorOutcome, EmitterEntityKind,
-    EmitterPublishingModeKind, ExternalResponseCode, IngestDeliveryKind, IngestQuiesceKind,
-    IngestorEntityKind,
+    ClientConfig, ClientConfigBlock, ClientConfigEntity, ClientConfigEntry, ClientConfigFile,
+    ClientConfigOwner, ClientConfigPresence, ClientConfigSchemaError, ClientConfigValue,
+    ClientPooling, ConnectorOutcome, EmitterEntityKind, EmitterPublishingModeKind,
+    ExternalResponseCode, IngestDeliveryKind, IngestQuiesceKind, IngestorEntityKind,
 };
 
 #[test]
@@ -545,6 +545,101 @@ fn client_schema_accepts_the_current_connection_settings() {
             config_entry("tls_key_file", "identity.key"),
         ])
         .assured("every declared key admits a value of its declared type");
+}
+
+const SUBJECT_INGESTOR: ClientConfigEntity =
+    ClientConfigEntity::Ingestor(IngestorEntityKind::Nats(NatsIngestorEntity::Subject));
+const STREAM_INGESTOR: ClientConfigEntity =
+    ClientConfigEntity::Ingestor(IngestorEntityKind::Nats(NatsIngestorEntity::Stream));
+const SUBJECT_EMITTER: ClientConfigEntity =
+    ClientConfigEntity::Emitter(EmitterEntityKind::Nats(NatsEmitterEntity::Subject));
+const STREAM_EMITTER: ClientConfigEntity =
+    ClientConfigEntity::Emitter(EmitterEntityKind::Nats(NatsEmitterEntity::Stream));
+
+/// The settings a NATS client that sets a time limit hands one of its entities.
+fn limited_settings(entity: ClientConfigEntity) -> Vec<ClientConfigEntry> {
+    let config = ClientConfig {
+        global: vec![
+            config_entry("addr", "nats://127.0.0.1:4222"),
+            config_entry(NATS_MAX_MESSAGE_SIZE_KEY, "1048576"),
+            config_entry("timeout_ms", "2000"),
+        ],
+        ..ClientConfig::default()
+    };
+    CreateClientNats::<u64>::DECLARATION
+        .config
+        .validate_blocks(ConnectorKind::Nats, &config)
+        .assured("every NATS client may set its time limit in CONFIG");
+    config.entries_for(entity.block()).into_owned()
+}
+
+#[rstest]
+#[case::subject_emitter(SUBJECT_EMITTER)]
+#[case::stream_ingestor(STREAM_INGESTOR)]
+fn an_entity_that_uses_the_time_limit_accepts_a_client_that_sets_it(
+    #[case] entity: ClientConfigEntity,
+) {
+    CreateClientNats::<u64>::DECLARATION
+        .config
+        .validate_entity_readers(&limited_settings(entity), entity)
+        .assured("the entity's own wait ends at timeout_ms");
+}
+
+#[rstest]
+#[case::subject_ingestor(SUBJECT_INGESTOR)]
+#[case::stream_emitter(STREAM_EMITTER)]
+fn an_entity_that_would_ignore_the_time_limit_refuses_a_client_that_sets_it(
+    #[case] entity: ClientConfigEntity,
+) {
+    let refusal = CreateClientNats::<u64>::DECLARATION
+        .config
+        .validate_entity_readers(&limited_settings(entity), entity)
+        .expect_err("none of the entity's waits ends at timeout_ms");
+    assert_eq!(
+        refusal.current_context(),
+        &ClientConfigSchemaError::KeyNotRead {
+            key: "timeout_ms",
+            block: ClientConfigBlock::Global,
+            entity,
+        }
+    );
+}
+
+#[test]
+fn the_time_limit_is_read_by_exactly_the_entities_that_declare_a_wait_it_ends() {
+    let timeout = CreateClientNats::<u64>::DECLARATION
+        .config
+        .key(DeadlineKey::Timeout.key())
+        .assured("the NATS client declares its time limit");
+    let mut entities = Vec::new();
+    for kind in IngestorEntityKind::all() {
+        if kind.connector() == ConnectorKind::Nats {
+            entities.push((
+                ClientConfigEntity::Ingestor(kind),
+                kind.capabilities().bounds.deadline_keys(),
+            ));
+        }
+    }
+    for kind in EmitterEntityKind::all() {
+        if kind.connector() == ConnectorKind::Nats {
+            entities.push((
+                ClientConfigEntity::Emitter(kind),
+                kind.capabilities().bounds.deadline_keys(),
+            ));
+        }
+    }
+    assert_eq!(
+        entities.len(),
+        4,
+        "NATS has two ingestor and two emitter entities"
+    );
+    for (entity, deadlines) in entities {
+        assert_eq!(
+            timeout.readers.reads(entity),
+            deadlines.contains(&DeadlineKey::Timeout),
+            "{entity}"
+        );
+    }
 }
 
 #[rstest]

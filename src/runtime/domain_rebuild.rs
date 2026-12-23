@@ -21,7 +21,8 @@ use error_stack::ResultExt as _;
 
 use super::{
     emitter_supervision::EmitterInput, partition_claims::UnitPartitionTransition,
-    relay_repartition::relay_transitions, signaling_protocols::DomainSignalingProtocols, *,
+    relay_repartition::relay_transitions, runtime_lifecycle::ExecutionRoutes,
+    signaling_protocols::DomainSignalingProtocols, *,
 };
 use crate::emitter_execution_plan::EmitterInputUnits;
 
@@ -36,6 +37,35 @@ pub(super) struct ActivatedDomainSurfaces {
     pub(super) codecs: HashMap<CodecName, Arc<CompiledCodec>>,
     pub(super) signaling_protocols: DomainSignalingProtocols,
     pub(super) endpoint_routes: HashMap<EndpointName, EndpointRoute>,
+}
+
+/// The endpoint routes a rebuild keeps published from the stop of the domain's execution until the
+/// installation of its next execution replaces them. A rebuild that ends without that installation
+/// withdraws them as the stop would have, ending every lifetime still bound to them.
+struct KeptDomainRoutes<'a> {
+    runtime: &'a Runtime,
+    domain: &'a DomainName,
+    replaced: bool,
+}
+
+impl KeptDomainRoutes<'_> {
+    /// The rebuild installs the domain's next execution, whose routes replace `kept`.
+    fn replace(kept: Option<Self>) {
+        if let Some(mut kept) = kept {
+            kept.replaced = true;
+        }
+    }
+}
+
+impl Drop for KeptDomainRoutes<'_> {
+    fn drop(&mut self) {
+        if !self.replaced {
+            self.runtime
+                .inner
+                .endpoint_intake_routes
+                .withdraw_domain(self.domain);
+        }
+    }
 }
 
 impl Runtime {
@@ -296,6 +326,7 @@ impl Runtime {
             Some(state) => state.start_version,
             None => 0,
         };
+        let mut kept_routes = None;
         if let Some((_, mut existing)) = self.inner.executions.remove(domain) {
             let reset_keys = if let Some(desired) = &revision {
                 existing
@@ -313,10 +344,31 @@ impl Runtime {
             #[cfg(feature = "testing")]
             self.inner
                 .fault_injection
-                .pause_domain_teardown_if_armed(domain)
+                .pause_domain_teardown_if_armed(local_node_id, domain)
                 .await;
-            Box::pin(self.stop_domain_execution(domain, existing, self.emitter_finish_deadline()))
-                .await;
+            // A rebuild that installs the domain's next execution keeps the domain's endpoint routes
+            // published until that installation replaces them, so an endpoint never answers as
+            // missing meanwhile, and a stand-in an ingestor's quiesce left on a route keeps taking
+            // requests into that quiesce.
+            let routes = if revision.is_some() {
+                ExecutionRoutes::KeepForReplacement
+            } else {
+                ExecutionRoutes::Withdraw
+            };
+            Box::pin(self.stop_domain_execution_with_routes(
+                domain,
+                existing,
+                self.emitter_finish_deadline(),
+                routes,
+            ))
+            .await;
+            if routes == ExecutionRoutes::KeepForReplacement {
+                kept_routes = Some(KeptDomainRoutes {
+                    runtime: self,
+                    domain,
+                    replaced: false,
+                });
+            }
             // The old processors have completed their final checkpoints. Remove those histories
             // before the revised graph can accept a row under the new key definition.
             for deduplicator in &reset_keys {
@@ -375,6 +427,7 @@ impl Runtime {
             self.clear_domain_ingestor_quiescence(domain);
             let execution =
                 Box::pin(self.build_passive_execution_from_revision(domain, revision)).await?;
+            KeptDomainRoutes::replace(kept_routes);
             self.install_domain_execution(domain, execution);
             return Ok(());
         }
@@ -919,6 +972,7 @@ impl Runtime {
             .change_context(ExecutionBuildError::StartReingestors)
             .change_context_lazy(build)?;
 
+        KeptDomainRoutes::replace(kept_routes);
         self.install_domain_execution(
             domain,
             DomainExecution {

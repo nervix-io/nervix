@@ -425,6 +425,15 @@ impl<'a> ValidatedBranchKey<'a> {
                     expected: *expected,
                     actual: *actual,
                 },
+                BranchKeyShapeError::FieldValue {
+                    field,
+                    mismatch: RuntimeValueTypeError::DecimalDigits { expected, actual },
+                } => SubscriptionRowEncodingError::BranchFieldDecimalDigits {
+                    row,
+                    field: field.clone(),
+                    expected: *expected,
+                    actual: *actual,
+                },
             };
             return Err(error.change_context(context));
         }

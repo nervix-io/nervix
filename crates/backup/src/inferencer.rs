@@ -61,7 +61,7 @@ impl ArchiveRecord for InferencerStateDescriptor {
             reason = "the header fences the one supported inferencer descriptor shape"
         )
     )]
-    const VERSION: u16 = 2;
+    const VERSION: u16 = 3;
 
     fn encode(&self) -> Result<Vec<u8>, Report<ArchiveWriteError>> {
         encode_record(

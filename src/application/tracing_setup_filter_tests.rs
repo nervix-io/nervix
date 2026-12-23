@@ -9,7 +9,7 @@
 //!
 //! Every event these tests write goes to a capturing subscriber, so no callsite is first reached
 //! while nothing is interested in it. Each case also records through the configured filter alone,
-//! which proves the filter would select the returned message the rule keeps out.
+//! which proves the filter would select the event the rule keeps out.
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use tracing::{
@@ -18,7 +18,7 @@ use tracing::{
 };
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt as _, registry::LookupSpan};
 
-use super::{DEFAULT_TRACE_FILTER, LogFilter, MqttWarningPrefix};
+use super::{DEFAULT_TRACE_FILTER, LogFilter, StartComparison};
 use crate::captured_logs::CapturedLogs;
 
 /// What Lapin's returned-message event carries in place of a returned record.
@@ -106,29 +106,113 @@ fn mqtt_connection_warnings_remain_visible_without_refused_retained_payloads() {
     }
 }
 
+/// What the PEM parser goes on with after a start the log withholds: the first bytes of the file.
+const FILE_BYTES: &str = "[77, 97, 100, 101, 85, 112]";
+
+/// The NATS driver's failed connection attempt, which goes on with `failure`.
+fn nats_logs_a_failed_connection(failure: &str) {
+    debug!(target: "async_nats::connector",
+        server = "tls://127.0.0.1:4222", error = %failure, "connection attempt failed");
+}
+
+/// The Postgres driver's failed attempt to keep its pool at the declared minimum.
+fn postgres_logs_a_failed_connection(failure: &str) {
+    debug!(target: "sqlx_core::pool::inner",
+        error = %failure, "error while maintaining min_connections");
+}
+
+/// A driver that reads a client's TLS files itself logs what the PEM parser says of a damaged one,
+/// and every other failed connection as well.
 #[test]
-fn the_mqtt_prefix_comparison_stops_at_a_match_or_the_first_difference() {
-    use std::fmt::Write as _;
-
-    let mut prefix = MqttWarningPrefix::Matching(b"fixed prefix");
-    assert!(prefix.write_str("fixed ").is_ok());
-    assert!(!prefix.matched());
-    assert!(prefix.write_str("prefix").is_err());
-    assert!(prefix.matched());
-    assert!(prefix.write_str("request").is_err());
-
-    let mut prefix = MqttWarningPrefix::Matching(b"fixed prefix");
-    assert!(prefix.write_str("fixed ").is_ok());
-    assert!(prefix.write_str("other warning").is_err());
-    assert!(matches!(prefix, MqttWarningPrefix::Different));
+fn no_operator_filter_records_what_a_driver_read_from_a_tls_file() {
+    let configuration = "error with configuration";
+    let tls = "error occurred while attempting to establish a TLS connection";
+    let nats = [
+        format!("TLS error: could not load private key: missing section end marker: {FILE_BYTES}"),
+        format!("TLS error: could not load certificates: illegal section start: {FILE_BYTES}"),
+        format!("TLS error: could not load platform certs: illegal section start: {FILE_BYTES}"),
+    ];
+    let mut postgres = vec![format!(
+        "{tls}: Invalid certificate -----BEGIN CERTIFICATE-----{FILE_BYTES}"
+    )];
+    for refused in [configuration, tls] {
+        for damage in [
+            "missing section end marker",
+            "illegal section start",
+            "base64 decode error",
+        ] {
+            postgres.push(format!("{refused}: {damage}: {FILE_BYTES}"));
+        }
+    }
+    let connections = || {
+        for failure in &nats {
+            nats_logs_a_failed_connection(failure);
+        }
+        for failure in &postgres {
+            postgres_logs_a_failed_connection(failure);
+        }
+        nats_logs_a_failed_connection("IO error: Connection refused (os error 111)");
+        nats_logs_a_failed_connection("TLS error: could not add certificate or key");
+        postgres_logs_a_failed_connection("error with configuration: no keys found pem file");
+        postgres_logs_a_failed_connection(
+            "error occurred while attempting to establish a TLS connection: server does not \
+             support TLS",
+        );
+    };
+    for directives in [
+        "debug",
+        "trace",
+        "info,async_nats=debug,sqlx_core=debug",
+        "error,async_nats::connector[{error}]=trace,sqlx_core::pool::inner[{error}]=trace",
+    ] {
+        let unruled = recorded(filter_alone(directives), connections);
+        assert_eq!(
+            unruled.matches(FILE_BYTES).count(),
+            nats.len() + postgres.len(),
+            "the filter '{directives}' alone does not select every failure:\n{unruled}"
+        );
+        let ruled = recorded(operator_filter(directives).into_subscriber(), connections);
+        assert!(
+            !ruled.contains(FILE_BYTES),
+            "the filter '{directives}' let what a file holds into the log:\n{ruled}"
+        );
+        for kept in [
+            "IO error: Connection refused (os error 111)",
+            "TLS error: could not add certificate or key",
+            "error with configuration: no keys found pem file",
+            "server does not support TLS",
+        ] {
+            assert!(
+                ruled.contains(kept),
+                "the rule kept '{kept}' out of the log:\n{ruled}"
+            );
+        }
+    }
 }
 
 #[test]
-fn the_refused_mqtt_request_is_never_formatted_by_the_payload_filter() {
+fn the_start_comparison_stops_at_a_match_or_the_first_difference() {
+    use std::fmt::Write as _;
+
+    let mut start = StartComparison::Matching(b"fixed start");
+    assert!(start.write_str("fixed ").is_ok());
+    assert!(!start.matched());
+    assert!(start.write_str("start").is_err());
+    assert!(start.matched());
+    assert!(start.write_str("request").is_err());
+
+    let mut start = StartComparison::Matching(b"fixed start");
+    assert!(start.write_str("fixed ").is_ok());
+    assert!(start.write_str("other warning").is_err());
+    assert!(matches!(start, StartComparison::Different));
+}
+
+#[test]
+fn the_refused_mqtt_request_is_never_formatted_by_the_rule() {
     struct ConfidentialRequest;
     impl std::fmt::Debug for ConfidentialRequest {
         fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            panic!("the payload filter must decide from the fixed prefix before the request");
+            panic!("the rule must decide from the fixed start before the request");
         }
     }
     let logs = recorded(operator_filter("trace").into_subscriber(), || {
@@ -151,7 +235,7 @@ fn holds_a_returned_message(log: &str) -> bool {
     log.contains(RETURNED_MESSAGE) || log.contains(RETURNED_BODY)
 }
 
-/// Records `write` through the filter `directives` configure, alone and with the payload rule, and
+/// Records `write` through the filter `directives` configure, alone and with the rules, and
 /// returns what the rule let through after checking that the filter alone selects the returned
 /// message and the rule keeps it out.
 fn recorded_with_and_without_the_rule(directives: &str, write: fn()) -> String {
@@ -260,7 +344,7 @@ fn callsite_of(open: fn() -> Span) -> &'static Metadata<'static> {
 }
 
 #[test]
-fn the_payload_rule_leaves_the_filter_its_level_and_its_answer_for_every_other_callsite() {
+fn the_rules_leave_the_filter_its_level_and_its_answer_for_every_other_callsite() {
     let other_callsites = [
         callsite_of(|| trace_span!(target: "nervix_server::runtime", "batch_trace")),
         callsite_of(|| debug_span!(target: "nervix_server::runtime", "batch_debug")),

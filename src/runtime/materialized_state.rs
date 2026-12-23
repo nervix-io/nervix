@@ -164,7 +164,9 @@ pub(super) struct ReplicatedMaterializedRelayState {
     /// an assignment the owner has already left behind arrives stale, and installing it would undo
     /// what the current assignment published.
     installed_fence: AtomicU64,
+    installed_lineage: AtomicU64,
     current_lsm: LsmSequence,
+    last_persisted_lineage: AtomicU64,
     last_persisted_lsm: AtomicU64,
     /// Announces each raise of the persisted revision to the claims of rows this unit took from
     /// other units, whose holders forget a row once its revision is persisted here.
@@ -314,7 +316,13 @@ impl ReplicatedMaterializedRelayState {
         state
             .installed_fence
             .store(restored.fence, Ordering::SeqCst);
+        state
+            .installed_lineage
+            .store(restored.lineage.raft_index(), Ordering::SeqCst);
         state.current_lsm.adopt(restored.revision);
+        state
+            .last_persisted_lineage
+            .store(restored.lineage.raft_index(), Ordering::SeqCst);
         state
             .last_persisted_lsm
             .store(restored.revision, Ordering::SeqCst);
@@ -363,7 +371,9 @@ impl ReplicatedMaterializedRelayState {
             _observe: None,
             branch_generation: AtomicU64::new(0),
             installed_fence: AtomicU64::new(0),
+            installed_lineage: AtomicU64::new(0),
             current_lsm: LsmSequence::restored(0),
+            last_persisted_lineage: AtomicU64::new(0),
             last_persisted_lsm: AtomicU64::new(0),
             persisted: watch::Sender::new(0),
             sealed: nervix_primitives::sync::blocking::Mutex::new(None),
@@ -492,6 +502,15 @@ impl MaterializedRelayStateRead {
 
     pub(super) fn current_lsm(&self) -> u64 {
         self.state.current_lsm.current()
+    }
+
+    pub(super) fn current_revision(&self) -> nervix_models::CheckpointRevision {
+        nervix_models::CheckpointRevision::new(
+            nervix_models::CheckpointLineage::new(
+                self.state.installed_lineage.load(Ordering::SeqCst),
+            ),
+            self.current_lsm(),
+        )
     }
 
     /// The newest revision of this state persisted on this node.
@@ -678,21 +697,65 @@ impl MaterializedRelayStateRead {
         &self,
         executor: &Executor,
         staging: &super::snapshot_staging::SnapshotStaging,
-        after_revision: Option<u64>,
+        after_revision: Option<nervix_models::CheckpointRevision>,
     ) -> Result<Option<SealedMaterializedSnapshot>, Report<MaterializedSnapshotError>> {
-        if let Some(usable) = self.usable_sealed(after_revision) {
+        self.seal_after_in_line(
+            executor,
+            staging,
+            after_revision,
+            self.state.placement.checkpoint_lineage.current(),
+        )
+        .await
+    }
+
+    pub(super) async fn seal_after_installed(
+        &self,
+        executor: &Executor,
+        staging: &super::snapshot_staging::SnapshotStaging,
+        after_revision: Option<nervix_models::CheckpointRevision>,
+    ) -> Result<Option<SealedMaterializedSnapshot>, Report<MaterializedSnapshotError>> {
+        self.seal_after_in_line(
+            executor,
+            staging,
+            after_revision,
+            self.current_revision().lineage,
+        )
+        .await
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the retained materialized assignment serializes snapshot publication",
+            key = "materialized state assignment and sealed revision",
+            bound = "one assignment builds or installs one monotonically selected sealed \
+                     generation"
+        )
+    )]
+    async fn seal_after_in_line(
+        &self,
+        executor: &Executor,
+        staging: &super::snapshot_staging::SnapshotStaging,
+        after_revision: Option<nervix_models::CheckpointRevision>,
+        lineage: nervix_models::CheckpointLineage,
+    ) -> Result<Option<SealedMaterializedSnapshot>, Report<MaterializedSnapshotError>> {
+        if let Some(usable) = self.usable_sealed(after_revision, lineage) {
             return Ok(usable.sealed);
         }
         let _build = self.state.build.lock().await;
         // A build that finished while this requester waited may already answer it.
-        if let Some(usable) = self.usable_sealed(after_revision) {
+        if let Some(usable) = self.usable_sealed(after_revision, lineage) {
             return Ok(usable.sealed);
         }
         let generation = self.capture();
-        if after_revision.is_some_and(|after| generation.revision() <= after) {
+        if after_revision.is_some_and(|after| {
+            nervix_models::CheckpointRevision::new(lineage, generation.revision()) <= after
+        }) {
             return Ok(None);
         }
-        let sealed = generation.seal(executor, staging).await?;
+        let mut sealed = generation.seal(executor, staging).await?;
+        sealed.descriptor.lineage = lineage;
         // Sealing runs outside the barrier, so the assignment that authorized this capture may
         // have been superseded while it ran. Serving that generation would present state this
         // node no longer owns as current.
@@ -721,12 +784,16 @@ impl MaterializedRelayStateRead {
                      generation"
         )
     )]
-    pub(super) fn sealed_at(&self, revision: u64) -> Option<SealedMaterializedSnapshot> {
-        self.state
-            .sealed
-            .lock()
-            .clone()
-            .filter(|sealed| sealed.descriptor.revision == revision)
+    pub(super) fn sealed_at(
+        &self,
+        revision: nervix_models::CheckpointRevision,
+    ) -> Option<SealedMaterializedSnapshot> {
+        self.state.sealed.lock().clone().filter(|sealed| {
+            nervix_models::CheckpointRevision::new(
+                sealed.descriptor.lineage,
+                sealed.descriptor.revision,
+            ) == revision
+        })
     }
 
     /// What the retained generation answers for `after_revision`, when it answers at all.
@@ -743,14 +810,24 @@ impl MaterializedRelayStateRead {
                      generation"
         )
     )]
-    fn usable_sealed(&self, after_revision: Option<u64>) -> Option<UsableSealedSnapshot> {
+    fn usable_sealed(
+        &self,
+        after_revision: Option<nervix_models::CheckpointRevision>,
+        lineage: nervix_models::CheckpointLineage,
+    ) -> Option<UsableSealedSnapshot> {
         let sealed = self.state.sealed.lock().clone()?;
-        if sealed.descriptor.revision != self.state.current_lsm.current()
+        if sealed.descriptor.lineage != lineage
+            || sealed.descriptor.revision != self.state.current_lsm.current()
             || sealed.descriptor.fence != self.state.assignment.current_binding().fence()
         {
             return None;
         }
-        if after_revision.is_some_and(|after| sealed.descriptor.revision <= after) {
+        if after_revision.is_some_and(|after| {
+            nervix_models::CheckpointRevision::new(
+                sealed.descriptor.lineage,
+                sealed.descriptor.revision,
+            ) <= after
+        }) {
             return Some(UsableSealedSnapshot { sealed: None });
         }
         Some(UsableSealedSnapshot {
@@ -1036,7 +1113,9 @@ impl MaterializedRelaySnapshotInstaller {
             StateCapability::InstallSnapshot,
             || {
                 let installed_revision = self.read.state.current_lsm.current();
-                if restored.revision < installed_revision {
+                let installed_lineage = nervix_models::CheckpointLineage::new(self.read.state.installed_lineage.load(Ordering::SeqCst));
+                if nervix_models::CheckpointRevision::new(restored.lineage, restored.revision)
+                    < nervix_models::CheckpointRevision::new(installed_lineage, installed_revision) {
                     return Err(Report::new(
                         RuntimeStateOperationError::MaterializedSnapshotRevision {
                             received: restored.revision,
@@ -1046,7 +1125,7 @@ impl MaterializedRelaySnapshotInstaller {
                 }
                 let installed_branch_generation =
                     self.read.state.branch_generation.load(Ordering::SeqCst);
-                if restored.branch_generation < installed_branch_generation {
+                if restored.lineage == installed_lineage && restored.branch_generation < installed_branch_generation {
                     return Err(Report::new(
                         RuntimeStateOperationError::MaterializedSnapshotBranchGeneration {
                             received: restored.branch_generation,
@@ -1055,7 +1134,7 @@ impl MaterializedRelaySnapshotInstaller {
                     ));
                 }
                 let installed_fence = self.read.state.installed_fence.load(Ordering::SeqCst);
-                if restored.fence < installed_fence {
+                if restored.lineage == installed_lineage && restored.fence < installed_fence {
                     return Err(Report::new(
                         RuntimeStateOperationError::MaterializedSnapshotFence {
                             received: restored.fence,
@@ -1075,14 +1154,9 @@ impl MaterializedRelaySnapshotInstaller {
                     published.store(None);
                 }
                 self.read.state.publications.entries.store(StdArc::new(entries));
-                self.read
-                    .state
-                    .branch_generation
-                    .fetch_max(restored.branch_generation, Ordering::SeqCst);
-                self.read
-                    .state
-                    .installed_fence
-                    .fetch_max(restored.fence, Ordering::SeqCst);
+                self.read.state.branch_generation.store(restored.branch_generation, Ordering::SeqCst);
+                self.read.state.installed_fence.store(restored.fence, Ordering::SeqCst);
+                self.read.state.installed_lineage.store(restored.lineage.raft_index(), Ordering::SeqCst);
                 self.read.state.current_lsm.adopt(restored.revision);
                 *self.read.state.sealed.lock() = None;
                 Ok(())
@@ -1106,22 +1180,36 @@ impl MaterializedRelayStatePersistence {
 
     /// Whether this state holds a revision it has not persisted yet.
     pub(super) fn is_dirty(&self) -> bool {
-        self.read.state.current_lsm.current()
-            > self.read.state.last_persisted_lsm.load(Ordering::SeqCst)
+        nervix_models::CheckpointRevision::new(
+            self.read.placement().checkpoint_lineage.current(),
+            self.read.state.current_lsm.current(),
+        ) > self.last_persisted_revision()
     }
 
-    pub(super) fn last_persisted_lsm(&self) -> u64 {
-        self.read.state.last_persisted_lsm.load(Ordering::SeqCst)
+    pub(super) fn last_persisted_revision(&self) -> nervix_models::CheckpointRevision {
+        nervix_models::CheckpointRevision::new(
+            nervix_models::CheckpointLineage::new(
+                self.read
+                    .state
+                    .last_persisted_lineage
+                    .load(Ordering::SeqCst),
+            ),
+            self.read.state.last_persisted_lsm.load(Ordering::SeqCst),
+        )
     }
 
-    pub(super) fn record_persisted(&self, lsm: u64) {
-        let previous = self
-            .read
+    pub(super) fn record_persisted(&self, revision: nervix_models::CheckpointRevision) {
+        let previous_revision = self.last_persisted_revision();
+        self.read
             .state
             .last_persisted_lsm
-            .fetch_max(lsm, Ordering::SeqCst);
-        if lsm > previous {
-            self.read.state.persisted.send_replace(lsm);
+            .store(revision.lsm, Ordering::SeqCst);
+        self.read
+            .state
+            .last_persisted_lineage
+            .store(revision.lineage.raft_index(), Ordering::SeqCst);
+        if revision > previous_revision {
+            self.read.state.persisted.send_replace(revision.lsm);
         }
     }
 }
@@ -1165,6 +1253,7 @@ mod tests {
 
     fn test_placement(relay: &str) -> RuntimeStatePlacement {
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: DomainName::parse("default")
                 .assured("the test domain name satisfies the domain grammar"),
             state: super::super::RuntimeState::MaterializedRelay {
@@ -1419,6 +1508,75 @@ mod tests {
         );
     }
 
+    #[test]
+    fn materialized_relay_accepts_a_lower_number_from_a_later_owner_run() {
+        let executor = Executor::new(nervix_execution::ExecutionConfig::default())
+            .assured("valid executor budgets");
+        let old_row = test_runtime_row([("value".to_string(), RuntimeValue::I64(50))]);
+        let schema = old_row.arrow_schema();
+        let placement = test_placement("owner_runs");
+        placement
+            .checkpoint_lineage
+            .store(nervix_models::CheckpointLineage::new(11));
+        let generation = |lineage: u64, revision: u64, row: RuntimeRow| {
+            let mut restored = RestoredMaterializedSnapshot::from_captured_generation(
+                &executor,
+                MaterializedGeneration::new(
+                    revision,
+                    revision,
+                    revision,
+                    schema.clone(),
+                    vec![MaterializedGenerationRecord {
+                        _identity: None,
+                        branch: None,
+                        row,
+                    }],
+                ),
+            );
+            restored.lineage = nervix_models::CheckpointLineage::new(lineage);
+            restored
+        };
+        let state = Arc::new(ReplicatedMaterializedRelayState::restored(
+            1,
+            placement,
+            schema.clone(),
+            generation(10, 50, old_row),
+        ));
+        let local = ClusterNodeName::parse("node-2").assured("valid node name");
+        let installer = ReplicatedMaterializedRelayState::bind(
+            &state,
+            StateReplicationRoles::new(
+                Some(ClusterNodeName::parse("node-1").assured("valid node name")),
+                vec![local.clone()],
+                0,
+            ),
+            Some(&local),
+            2,
+        )
+        .installer
+        .assured("the local node can install a replica checkpoint");
+        installer
+            .install(generation(
+                11,
+                2,
+                test_runtime_row([("value".to_string(), RuntimeValue::I64(2))]),
+            ))
+            .assured("a later owner run wins despite lower local counters");
+        assert_eq!(
+            installer.read().current_revision(),
+            nervix_models::CheckpointRevision::new(nervix_models::CheckpointLineage::new(11), 2)
+        );
+        assert!(
+            installer
+                .install(generation(
+                    10,
+                    100,
+                    test_runtime_row([("value".to_string(), RuntimeValue::I64(100))])
+                ))
+                .is_err()
+        );
+    }
+
     #[nervix_primitives::test]
     async fn unparametrized_materialized_state_snapshot_restores_entries() {
         let executor = Executor::new(nervix_execution::ExecutionConfig::default())
@@ -1617,7 +1775,10 @@ mod tests {
                 .seal_after(
                     &executor,
                     &Runtime::new().inner.snapshot_staging,
-                    Some(revision)
+                    Some(nervix_models::CheckpointRevision::new(
+                        originator.read().placement().checkpoint_lineage.current(),
+                        revision
+                    ))
                 )
                 .await
                 .assured("an already-current requester is answered")

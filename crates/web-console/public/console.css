@@ -3177,6 +3177,10 @@ button {
   gap: 5px;
 }
 
+.create-decimal-digits {
+  margin-top: 9px;
+}
+
 .create-field-actions button,
 .create-type-options button,
 .create-type-layer button,

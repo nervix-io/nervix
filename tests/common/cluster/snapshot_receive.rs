@@ -144,7 +144,7 @@ impl Cluster {
                     node,
                     StateSyncRequest {
                         placement: placement.clone(),
-                        after_lsm: None,
+                        after: None,
                     },
                 )
                 .await?;
@@ -153,6 +153,7 @@ impl Cluster {
                 .map_err(io::Error::other)?
                 .ok_or_else(|| io::Error::other("the populated branch has no checkpoint"))?;
             let request = FetchStateCheckpoint {
+                lineage: snapshot.lineage,
                 placement,
                 lsm: snapshot.lsm,
                 read: StateCheckpointRead::Published,
@@ -208,7 +209,7 @@ impl SnapshotProbe {
                 node,
                 StateSyncRequest {
                     placement: placement.clone(),
-                    after_lsm: None,
+                    after: None,
                 },
             )
             .await?
@@ -224,6 +225,7 @@ impl SnapshotProbe {
             .fetch(
                 node,
                 FetchStateCheckpoint {
+                    lineage: snapshot.lineage,
                     placement,
                     lsm: revision,
                     read: StateCheckpointRead::Published,
@@ -452,7 +454,7 @@ impl Cluster {
                     node,
                     StateSyncRequest {
                         placement: list.placement.clone(),
-                        after_lsm: None,
+                        after: None,
                     },
                 )
                 .await?;
@@ -533,7 +535,7 @@ impl Cluster {
                         owner,
                         StateSyncRequest {
                             placement: placement.clone(),
-                            after_lsm: None,
+                            after: None,
                         },
                     )
                     .await?
@@ -542,7 +544,9 @@ impl Cluster {
                     .ok_or_else(|| {
                         io::Error::other("the owner has no populated branch checkpoint")
                     })?;
-                if source.lsm < revision.lsm {
+                if source.revision()
+                    < nervix_models::CheckpointRevision::new(revision.lineage, revision.lsm)
+                {
                     return Err(io::Error::other(
                         "the owner checkpoint is behind its catalog",
                     ));
@@ -551,6 +555,7 @@ impl Cluster {
                     .fetch(
                         owner,
                         FetchStateCheckpoint {
+                            lineage: source.lineage,
                             placement: placement.clone(),
                             lsm: source.lsm,
                             read: StateCheckpointRead::Published,
@@ -565,14 +570,15 @@ impl Cluster {
                             replica,
                             StateSyncRequest {
                                 placement: placement.clone(),
-                                after_lsm: None,
+                                after: None,
                             },
                         )
                         .await?;
                     if let Some(snapshot) = response.result.map_err(io::Error::other)?
-                        && snapshot.lsm >= source.lsm
+                        && snapshot.revision() >= source.revision()
                     {
                         let request = FetchStateCheckpoint {
+                            lineage: snapshot.lineage,
                             placement: placement.clone(),
                             lsm: snapshot.lsm,
                             read: StateCheckpointRead::Published,

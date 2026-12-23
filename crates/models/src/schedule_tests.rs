@@ -165,6 +165,7 @@ fn bolero_scheduled_units_round_trip_through_current_storage_shape() {
                     None
                 };
                 let record = UnitRecord {
+                    owner_revision: arbitrary.entropy().any_u64(),
                     generation: in_this_instance(&arbitrary.record_generation()),
                     actual: scheduled.clone(),
                     moving,

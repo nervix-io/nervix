@@ -203,3 +203,117 @@ fn disconnect_races_returning_the_body() {
 fn shuttle_endpoint_pause_disconnect_removes_the_body_when_replay_is_interrupted() {
     check_interleavings(disconnect_races_returning_the_body);
 }
+
+/// Invariant: a request its ingestor let in before a statement paused the domain takes its
+/// ingestion time wherever the pause lands. Applying a pause publishes it in the domain's clock
+/// and then engages the ingestors' quiesce, so a request can be let in live and read the clock
+/// after the pause was published. The pause holds new intake through the quiesce alone: the
+/// request is either let in live and takes its time, or kept in the pause buffer.
+#[test]
+fn shuttle_endpoint_a_request_admitted_before_a_pause_takes_its_ingestion_time() {
+    check_interleavings(admitted_request_races_a_pause);
+}
+
+fn admitted_request_races_a_pause() {
+    shuttle::future::block_on(async {
+        let domain = DomainName::parse("endpoint_check").assured("a valid domain");
+        let ingestor = IngestorName::parse("incoming").assured("a valid ingestor");
+        let mut state = crate::runtime::unpaced_domain_state(domain.as_str());
+        let lifecycle = crate::runtime::DomainClockLifecycle::new(domain.clone());
+        lifecycle.synchronize(&state, &crate::runtime::test_domain_clock_authority());
+        let metrics = RuntimeMetrics::default();
+        let labels = metrics.register_ingestor_quiesce(
+            &domain,
+            &ingestor,
+            Unit::SINGLE,
+            None,
+            IngestorEntityKind::Http(HttpIngestorEntity::Endpoint),
+        );
+        let control = Arc::new(IngestorQuiesceControl::new(
+            IngestQuiesceMode::EndpointBuffer {
+                max_size: "1KiB".to_owned(),
+                response: EndpointPauseResponse::Immediate,
+            },
+            metrics,
+            labels,
+        ));
+
+        state.status = nervix_models::DomainStatus::Paused;
+        let pausing = {
+            let lifecycle = lifecycle.clone();
+            let control = control.clone();
+            spawn(async move {
+                lifecycle.synchronize(&state, &crate::runtime::test_domain_clock_authority());
+                control.engage(IngestorQuiesceCause::DomainPause);
+            })
+        };
+        let metadata = IngestMetadataRow::headers(&NoIngestHeaders, &NoIngestMetadata(8));
+        match control.pause_endpoint(b"admitted", metadata, Timestamp::from_unix_nanos(1), None) {
+            EndpointPauseIntake::Live => {
+                lifecycle.ingestion_time(&domain, &ingestor).assured(
+                    "a request let in before the quiesce takes its ingestion time wherever the \
+                     pause lands",
+                );
+            }
+            EndpointPauseIntake::Buffered => {}
+            EndpointPauseIntake::Waiting(_) | EndpointPauseIntake::Refused { .. } => {
+                panic!("an open BUFFER RESPOND IMMEDIATE quiesce lets a request in or keeps it")
+            }
+        }
+        pausing.await.assured("the pausing task terminates");
+    });
+}
+
+/// Invariant: an HTTP request that a stand-in keeps once the quiesce has ended reaches the
+/// ingestor's next copy wherever the request lands in that copy's replay loop. The copy registers
+/// for the retention's notification before it looks at the buffer again, so the request never
+/// waits for a later change; a missed notification would leave the replay parked with no runnable
+/// task, which Shuttle reports as a deadlock.
+#[test]
+fn shuttle_endpoint_a_request_a_stand_in_keeps_wakes_the_next_copys_replay() {
+    check_interleavings(a_request_a_stand_in_keeps_wakes_the_next_copys_replay);
+}
+
+fn a_request_a_stand_in_keeps_wakes_the_next_copys_replay() {
+    shuttle::future::block_on(async {
+        let metrics = RuntimeMetrics::default();
+        let labels = metrics.register_ingestor_quiesce(
+            &DomainName::parse("endpoint_check").assured("a valid domain"),
+            &IngestorName::parse("incoming").assured("a valid ingestor"),
+            Unit::SINGLE,
+            None,
+            IngestorEntityKind::Http(HttpIngestorEntity::Endpoint),
+        );
+        let control = Arc::new(IngestorQuiesceControl::new(
+            IngestQuiesceMode::EndpointBuffer {
+                max_size: "1KiB".to_owned(),
+                response: EndpointPauseResponse::Immediate,
+            },
+            metrics,
+            labels,
+        ));
+        let replay_control = control.clone();
+        let replay = spawn(async move {
+            let mut observation = replay_control.observation();
+            loop {
+                if let Some(retained) = replay_control.take_buffered() {
+                    return retained.finish().payload().to_vec();
+                }
+                replay_control
+                    .wait_for_change_or_delivery(&mut observation)
+                    .await;
+            }
+        });
+        let metadata = IngestMetadataRow::headers(&NoIngestHeaders, &NoIngestMetadata(4));
+        let EndpointPauseIntake::Waiting(_waiting) =
+            control.hold_endpoint(b"kept", metadata, Timestamp::from_unix_nanos(1), None, true)
+        else {
+            panic!("a stand-in keeps an HTTP request for the next copy once the quiesce has ended");
+        };
+        assert_eq!(
+            replay.await.assured("the replay task terminates"),
+            b"kept".to_vec(),
+            "the next copy delivers the request the stand-in kept"
+        );
+    });
+}
