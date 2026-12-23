@@ -373,7 +373,7 @@ deterministic checks of their projections without introducing a second report sh
 | `vm-conversion-integers` | `nervix-vm` `CAST` of every integer type to every numeric type, `BOOL` and `DATETIME` against a 128-bit reference: the same integer where the target holds it, the closest float an independent reader finds for its digits, 0 and 1 alone as `BOOL`, and a failure naming a number that does not fit exactly where the target cannot hold it, with null lanes kept | columns of the eight integer types with values anywhere, beside every type's limits and small, with null lanes, v1 | 256 | 1024 bytes |
 | `vm-conversion-floats` | `nervix-vm` `CAST` of `F64` and `F32` to every numeric type, `BOOL` and `DATETIME` against an exact reference: a whole value inside an integer target's range as that integer, a fraction as a failure naming a fraction, the closest `F32` an independent reader finds for the exact decimal expansion unless it is an infinity or zero for a finite or nonzero value, and every other value as a number that does not fit | any `F64` and `F32` bit pattern, values a few units from every integer limit, and small numbers with fractions, with null lanes, v1 | 256 | 1024 bytes |
 | `vm-conversion-integer-text` | `nervix-vm` `PARSE` of integer text into every integer type against a digit-by-digit reader and an independent pattern of the accepted text: the value where the type holds it, `-0` as zero for an unsigned type, a number that does not fit for any other sign and digits | an optional sign and up to 48 digits with leading zeros, v1 | 256 | 512 bytes |
-| `vm-conversion-float-text` | `nervix-vm` `PARSE` of decimal text into `F64` and `F32` against `lexical-core` and an independent pattern of the accepted text: the closest value bit for bit, and a number that does not fit where that value is an infinity or a zero the text does not write | an optional sign, up to 48 integer and fraction digits, an optional point and an exponent below 500 of either sign, v1 | 256 | 512 bytes |
+| `vm-conversion-float-text` | `nervix-vm` `PARSE` of decimal text into `F64` and `F32` against the standard library's reader and an independent pattern of the accepted text: the closest value bit for bit, and a number that does not fit where that value is an infinity or a zero the text does not write | an optional sign, up to 48 integer and fraction digits, an optional point and an exponent below 500 of either sign, v1 | 256 | 512 bytes |
 | `vm-conversion-boolean-instant-text` | `nervix-vm` `PARSE` of `BOOL` text against a lowercase comparison and of RFC 3339 text against the count of nanoseconds computed from its parts: a day its month does not have is unreadable and an instant outside the signed 64-bit count does not fit | `true` and `false` in every letter case and other short text; years 0 to 9999, every month, days 1 to 31, fractions of up to nine digits, `T` or a space, `Z` or an offset, v1 | 256 | 256 bytes |
 | `vm-conversion-malformed-text` | `nervix-vm` text that an independent pattern does not recognize as a reader's written form reads as nothing for every integer type, `F64`, `F32`, `BOOL` and `DATETIME` | a valid number, instant or `true` with a leading or trailing space, an inserted comma, underscore, letter, line break, quote or thin space, a doubled text or an empty one, v1 | 256 | 512 bytes |
 | `vm-conversion-written-text` | `nervix-vm` every number, `BOOL` and `DATETIME` written as `STRING` reads back as exactly the same value, bit for bit for a float and NaN for NaN | values of every integer type anywhere and beside their limits, any `F64` and `F32` bit pattern, both `BOOL` values and any instant, v1 | 256 | 64 bytes |
@@ -491,8 +491,8 @@ deterministic checks of their projections without introducing a second report sh
 | `runtime-checkpoint-description-wire` | `nervix-interconnect` A current checkpoint description preserves presence, revision, full byte length and digest through the production replication response encoder and decoder. | absent and present checkpoint descriptions with boundary lengths and digests, v4 | 256 | 64 bytes |
 | `runtime-state-replication-wire` | `nervix-interconnect` Every current runtime-state request, reply, offer and readiness switch retains its complete placement, state/schema/generation, model kind, ordered branch fields and nested float bits, counters, captured recovery budget and round identity, checkpoint owner history and local revision, length/digest, offered revision or described checkpoint, lifecycle revision and catalog cursor, readiness, incarnation and switch number, listing and refusal variant, a forced recovery's outcome with every state it reset and why, and the held question about materialized relay units with what it knows of each unit's branches and its answer, through its production pool-class codec, releasing all charges. | all current runtime-state request and reply variants with nested branch and placement fields, full-width counts and representable selection indices, v47 | 256 | 2048 bytes |
 | `runtime-state-replication-malformed` | `nervix-interconnect` Bounded damaged current runtime-state requests and responses either decode or fail with a typed decode outcome; empty frames and zero-byte encoding limits refuse every message kind, and no command or bulk charge survives. | damaged current requests and replies from valid selections, empty frames and zero-size limits, v47 | 256 | 2048 bytes |
-| `replica-progress-owner-history` | `nervix-checkpoint-replication` Replica progress retains only the greatest checkpoint from the current committed owner history across crashes, replacements and late acknowledgements. | owner runs with smaller local revisions and delayed replica reports, v1 | 256 | 256 bytes |
-| `checkpoint-owner-history-sequences` | `nervix-server` A stored checkpoint with the greatest committed owner history, then local revision, wins through publication, persistence, crash restore, catch-up and database reopen. | published and durable copies, late former-owner copies and replacement runs, v3 | 32 | 64 bytes |
+| `replica-progress-owner-history` | `nervix-checkpoint-replication` Replica progress retains only the greatest checkpoint from the current committed owner history across crashes, replacements, late acknowledgements and an earlier owner history that arrives late. | owner runs with smaller local revisions and delayed replica reports, v1 | 256 | 256 bytes |
+| `checkpoint-owner-history-sequences` | `nervix-server` A stored checkpoint with the greatest committed owner history, then local revision, wins through publication, persistence, crash restore, catch-up and database reopen, and each save of an owner reports whether the store wrote it. | published and durable copies, late former-owner copies and replacement runs, v3 | 32 | 64 bytes |
 | `runtime-checkpoint-listing-owner` | `nervix-server` Absent, restarted and continued owner listings retain their complete ordered branch keys, state/schema/generation, cursor, revisions, continuation flag and float bits across the semantic conversion and production replication response codec. | absent, restarted and continued listings with ordered entries and cursors, v8 | 256 | 2048 bytes |
 | `runtime-checkpoint-listing-malformed` | `nervix-server` Structurally valid production-wire listings with empty keys, invalid field names, invalid datetime text or non-finite scalar/nested floats in either removed or revised entries fail the owner's typed BranchKey boundary, releasing their codec charges. | wire listings with malformed keys, fields, datetime text and scalar or nested floats, v8 | 256 | 2048 bytes |
 | `simd-byte-classes` | `nervix-simd-kernels` At every supported SIMD level and the scalar fallback, the first member of a generated buffer, and every member a forward scan finds after each generated jump, equal the scalar definition of a range-only, a listed-only and a mixed byte class. | generated byte buffers and range, listed and mixed classes at all supported SIMD levels, v1 | 256 | 512 bytes |
@@ -666,24 +666,25 @@ A generator draws from one of two domains:
   properties draw from it.
 - **Vocabulary** holds every value the vocabulary types hold, including states Plexus has no
   spelling for: negative, signed-zero and non-finite numeric literals, empty arrays, a `CASE`
-  without a `WHEN`, casts to collection types, and the statement and Model states listed under
-  [Uncovered Boundaries](#uncovered-boundaries). Stored and archived forms carry these states, so
-  the archive properties draw from it.
+  without a `WHEN`, `ARRAY` lengths above 2,147,483,647, and the statement and Model states listed
+  under [Uncovered Boundaries](#uncovered-boundaries). Stored and archived forms carry these
+  states, so the archive properties draw from it.
 
 Both domains reach every Model family, every statement form, and every expression form: integer,
 float, boolean, string and null literals with their range ends, arrays, field references in every
-scope, every unary and binary operator nested to a bounded depth, casts and `TRY_CAST`, `IF`, `CASE`
-with and without an operand, `IN` and `BETWEEN` with their negations, the JSON value and existence
-forms, and calls to built-in functions and UDFs. Every form is written in every region a statement
-embeds an expression, including a call to a built-in named like a keyword that begins the next
-clause, such as `max`, `right` or `replace`, and a field in the `output` or `right` scope. Routes
-are generated in every shape a node family allows: transforming and set-only construction,
-`INHERIT`, ordered `SET`, `FLUSH EACH` and `FLUSH IMMEDIATE`, and parametrizations declared per
-route or node-wide. Each generated per-route parametrization has at least one key assignment. A name
-of any kind may spell any Plexus keyword, statement and expression keywords alike, and a field, UDF
-or function name inside an expression or a route construction may also hold a `-`, `~` or `.`, or
-begin with a digit, which canonical Plexus writes between backticks. Names reach both length limits,
-and counts reach the largest value their field holds.
+scope, every unary and binary operator nested to a bounded depth, `CAST`, `PARSE` and their `TRY_`
+forms, `IF`, `CASE` with and without an operand, `IN` and `BETWEEN` with their negations, the JSON
+value and existence forms, and calls to built-in functions and UDFs. A conversion, a JSON read and
+a total come both with a written result type, lists included, and without one. Every form is
+written in every region a statement embeds an expression, including a call to a built-in named like
+a keyword that begins the next clause, such as `max`, `right` or `replace`, and a field in the
+`output` or `right` scope. Routes are generated in every shape a node family allows: transforming
+and set-only construction, `INHERIT`, ordered `SET`, `FLUSH EACH` and `FLUSH IMMEDIATE`, and
+parametrizations declared per route or node-wide. Each generated per-route parametrization has at
+least one key assignment. A name of any kind may spell any Plexus keyword, statement and expression
+keywords alike, and a field, UDF or function name inside an expression or a route construction may
+also hold a `-`, `~` or `.`, or begin with a digit, which canonical Plexus writes between backticks.
+Names reach both length limits, and counts reach the largest value their field holds.
 Changing the shared keyword pool advances the registered domain version of every name generator
 and composite consumer, including valid values later mutated for rejection checks. Raw-byte,
 scalar-only and independent-alphabet domains keep their versions when their generators do not
@@ -735,6 +736,10 @@ recorded boundary, not a claim:
   spelling, and a Postgres `ON CONFLICT DO UPDATE` whose target names every mapped column is
   rejected, because it leaves no column to update. Only the vocabulary domain generates those
   states, for the archive properties.
+- An inferencer's `INPUTS` reads `state.<field>` alone as the binding of a carried field, so an
+  ordinary input that is one `state` field and nothing else has no spelling of its own, and no
+  statement creates one. Neither domain generates it. A longer expression that reads a carried field
+  has a spelling, and both domains generate it, although the registry refuses it.
 - A time rate's text, JSON and archived forms keep every bit. The workspace builds `serde_json`
   with `float_roundtrip`, which reads a decimal as the float nearest to it; its default reader is
   best-effort and lands one unit in the last place away for a tenth to a quarter of the decimals

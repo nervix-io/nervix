@@ -6,9 +6,10 @@
 //!   and without its value, nulls, the default beneath a failed row, sliced columns and shared
 //!   values, and the registered properties that compare every numeric pair with an exact reference
 //!   and every text reader with an independent one.
-//! - **Depends on.** The conversion kernels, `lexical-core` as an independent float reader, the
-//!   regular-expression crate as an independent recognizer of the accepted text, and arithmetic
-//!   references written here.
+//! - **Depends on.** The conversion kernels, an independent float reader for each operation (the
+//!   standard library's for `PARSE`, which reads floats with `lexical-core`, and `lexical-core` for
+//!   `CAST`, which reads no text), the regular-expression crate as an independent recognizer of the
+//!   accepted text, and arithmetic references written here.
 //! - **Must not know.** Programs, registers or how a caller reports a failure.
 
 #![cfg_attr(
