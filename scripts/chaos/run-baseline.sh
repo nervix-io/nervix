@@ -313,7 +313,7 @@ while [[ "$#" -gt 0 ]]; do
             elif [[ "${scenario}" == backup ]]; then
                 record_count=1000
                 overall_timeout=1800
-            elif [[ "${scenario}" == backup-fault || "${scenario}" == restore-fresh-cluster || "${scenario}" == backup-cycles ]]; then
+            elif [[ "${scenario}" == backup-fault || "${scenario}" == restore-fresh-cluster || "${scenario}" == backup-cycles || "${scenario}" == node-file-failure ]]; then
                 record_count=1000
                 overall_timeout=2400
             elif [[ "${scenario}" == restore-fault || "${scenario}" == restore-volume ]]; then
@@ -673,7 +673,7 @@ case "${scenario}" in
     capability-roll | parameter-return | parameter-live | prerequisite-refusal | repartition | database-failure | credential-renewal) ;;
     slow-replica) ;;
     held-rows) ;;
-    kept-connections) ;;
+    kept-connections | node-file-failure) ;;
     *) setup_error "unknown scenario: ${scenario}" ;;
 esac
 # The node-settings scenarios start every node through node-launch.sh, which applies the settings
@@ -757,7 +757,7 @@ case "${scenario}" in
     hostname-handover) recovery_scenario=true ;;
     stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-poll | alteration-handover | key-failures) recovery_scenario=true ;;
     correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | replaced-owner | replaced-state | observed-handoff | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | stopped-confirmations | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | crowded-relays) recovery_scenario=true ;;
-    repartition | database-failure | credential-renewal) recovery_scenario=true ;;
+    repartition | database-failure | node-file-failure | credential-renewal) recovery_scenario=true ;;
     slow-replica) recovery_scenario=true ;;
     held-rows) recovery_scenario=true ;;
     kept-connections) recovery_scenario=true ;;
@@ -769,7 +769,7 @@ fi
 # domain-owned offsets instead of a consumer group.
 backup_graph=false
 case "${scenario}" in
-    backup | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume) backup_graph=true ;;
+    backup | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | node-file-failure) backup_graph=true ;;
 esac
 # The backup scenarios without node faults, and the restore scenarios, also install a deduplicator
 # and a detached window on the backup graph's relay. Their archives carry that state, and the runs
@@ -793,7 +793,7 @@ uses_pumba=true
 case "${scenario}" in
     baseline | backup | backup-cycles | restore-fresh-cluster | restore-volume | stopped-intake | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | traded-keys | new-keys | paused-endpoint | stopped-requests | iceberg-commit-drop | parameter-live | acknowledgements | inferencer-errors | state-defaults | credential-renewal | crowded-relays) uses_pumba=false ;;
     slow-replica) uses_pumba=false ;;
-    kept-connections) uses_pumba=false ;;
+    kept-connections | node-file-failure) uses_pumba=false ;;
 esac
 if [[ "${scenario}" != baseline && "${scenario}" != backup && "${scenario}" != backup-cycles && "${scenario}" != rolling-restart && "${scenario}" != leader-crash && "${scenario}" != cluster-restart && "${scenario}" != stateful && "${scenario}" != endpoints && "${scenario}" != binding-endpoints && "${scenario}" != lifetimes && "${scenario}" != domain-time && "${scenario}" != stopped-intake && "${scenario}" != stopped-poll && "${scenario}" != alteration-handover && "${scenario}" != correlator-comparison && "${scenario}" != returning-branch && "${scenario}" != moved-branch && "${scenario}" != traded-keys && "${scenario}" != paused-endpoint && "${scenario}" != stopped-requests && "${scenario}" != iceberg-commit-drop && "${scenario}" != kept-connections && "${node_count}" != 3 ]]; then
     setup_error "${scenario} requires --nodes 3"
@@ -883,6 +883,8 @@ if [[ "${scenario}" == database-failure ]]; then
         node-volume) run_volume_count=$((node_count + 3)) ;;
         consensus-volume) run_volume_count=$((node_count + 2)) ;;
     esac
+elif [[ "${scenario}" == node-file-failure ]]; then
+    run_volume_count=$((node_count * 3))
 fi
 # Without state replicas a repartition run loses the state of the units its fault kills, which only
 # the holders of a declared change are judged for.
@@ -1161,6 +1163,10 @@ case "${scenario}" in
         # One record a second keeps the fixture flowing until the held notifications have left.
         load_interval_ms=1000
         ;;
+    node-file-failure)
+        # Keep new records flowing through each fault and recovery.
+        load_interval_ms=1000
+        ;;
     mixed-instability)
         # One record a second keeps the fixture flowing through a long timeline of disturbances; a
         # replay produces at the interval its run recorded.
@@ -1204,6 +1210,11 @@ if [[ "${scenario}" == stateful || "${scenario}" == lifetimes || "${scenario}" =
     if [[ "${node_count}" == 3 ]]; then
         export CHAOS_REPLICA_COUNT=1
     fi
+elif [[ "${scenario}" == node-file-failure ]]; then
+    # Checkpoint copies would also write to the staging volume. Leave them off so the restore
+    # upload is the only stream writing there during its fault. Resource replicas are independent.
+    export CHAOS_REPLICA_COUNT=0
+    export CHAOS_STATE_SNAPSHOT_INTERVAL=1s
 fi
 if [[ "${scenario}" == returning-branch || "${scenario}" == moved-branch ]]; then
     # A one-second snapshot interval saves the processors' branch lists and the branches' windows
@@ -1533,6 +1544,8 @@ if [[ "${scenario}" == database-failure && "${fault}" == node-volume ]]; then
     compose_args+=(--file "${script_dir}/compose.database-failure.yaml")
 elif [[ "${scenario}" == database-failure ]]; then
     compose_args+=(--file "${script_dir}/compose.consensus-failure.yaml")
+elif [[ "${scenario}" == node-file-failure ]]; then
+    compose_args+=(--file "${script_dir}/compose.node-file-failure.yaml")
 fi
 # A slow-replica run keeps every node's database on a filesystem of its own, which it can freeze.
 if [[ "${scenario}" == slow-replica ]]; then
@@ -1975,16 +1988,16 @@ finish() {
                 >"${artifact_dir}/diagnostics/partition-restart-heal.txt" 2>&1
         fi
     fi
-    # A database-failure run can end while its database volume is full. Empty it before any stopped
-    # node starts again, so neither retained resources nor diagnostics keep the storage fault.
-    if [[ "${scenario}" == database-failure ]]; then
+    # A storage-failure run can end while its volume is full. Empty it before any stopped node
+    # starts again, so neither retained resources nor diagnostics keep the storage fault.
+    if [[ "${scenario}" == database-failure || "${scenario}" == node-file-failure ]]; then
         local storage_holder
         storage_holder="$(timeout --foreground --kill-after=5s 20s docker container ls --quiet --no-trunc \
             --filter "label=io.nervix.chaos.run=${run_id}" --filter label=io.nervix.chaos.role=volume-holder \
             2>/dev/null)" || storage_holder=""
         if [[ -n "${storage_holder}" ]]; then
             timeout --foreground --kill-after=5s 30s docker exec "${storage_holder}" \
-                rm -f /held/database/.chaos-fill /held/consensus/.chaos-fill \
+                sh -ec 'rm -f /held/*/.chaos-fill' \
                 >"${artifact_dir}/diagnostics/storage-heal.txt" 2>&1 \
                 || printf 'storage fault healing on exit reported a failure\n' \
                     >>"${artifact_dir}/diagnostics/storage-heal.txt"
@@ -2202,8 +2215,8 @@ finish() {
             if [[ "${outage_option_set}" == true ]]; then
                 reproducer+="$(printf ' --outage-seconds %q' "${outage_seconds}")"
             fi
-        elif [[ "${scenario}" == restore-fresh-cluster || "${scenario}" == restore-volume ]]; then
-            # A fresh-cluster restore and the restore volume run only on three nodes and hold no outage.
+        elif [[ "${scenario}" == restore-fresh-cluster || "${scenario}" == restore-volume || "${scenario}" == node-file-failure ]]; then
+            # These scenarios run only on three nodes and choose their own fault timing.
             reproducer="$(printf 'just chaos run %q --image %q --records %q' \
                 "${scenario}" "${reproducer_image}" "${record_count}")"
         elif [[ "${scenario}" == restore-fault ]]; then
@@ -2379,7 +2392,8 @@ finish() {
             local case_directory
             for case_directory in stale former-owner restart stateful stateful/database-failure repartition endpoints lifetimes domain-time mixed graceful-stop \
                 stopped-intake stopped-poll alteration-handover key-failures correlator-comparison window-result window-terminal returning-branch moved-branch replaced-owner replaced-state observed-handoff relocated-chain traded-keys new-keys paused-endpoint stopped-requests stopped-confirmations iceberg-commit-drop paused-subscriber inferencer-errors state-defaults slow-replica crowded-relays capability-roll parameter-return \
-                parameter-live prerequisite-refusal credential-renewal kept-connections; do
+                parameter-live prerequisite-refusal credential-renewal kept-connections \
+                node-file-failure/upload node-file-failure/replica node-file-failure/restore; do
                 [[ -d "${artifact_dir}/${case_directory}" ]] || continue
                 while IFS= read -r evidence_path; do
                     evidence_paths+=("${evidence_path#"${artifact_dir}/"}")
@@ -3700,6 +3714,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=restore-scenario.sh
         source "${script_dir}/restore-scenario.sh"
         run_restore_volume
+    elif [[ "${scenario}" == node-file-failure ]]; then
+        # shellcheck source=node-file-failure-scenario.sh
+        source "${script_dir}/node-file-failure-scenario.sh"
+        run_node_file_failure
     elif [[ "${scenario}" == restore-fault ]]; then
         # shellcheck source=restore-scenario.sh
         source "${script_dir}/restore-scenario.sh"
