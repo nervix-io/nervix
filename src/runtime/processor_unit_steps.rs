@@ -267,7 +267,10 @@ impl UnitSteps {
         &mut self,
         step: impl Future<Output = StepDone> + Send + 'static,
     ) {
-        debug_assert!(self.at_rest.is_none(), "one key at rest is released at a time");
+        debug_assert!(
+            self.at_rest.is_none(),
+            "one key at rest is released at a time"
+        );
         self.at_rest = Some(RunningStep::start(StepReach::Branches, step));
     }
 

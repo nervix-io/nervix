@@ -305,7 +305,8 @@ impl Runtime {
                 replicated_materialized_stream_states: DashMap::default(),
                 restored_materialized_stream_states: DashMap::default(),
                 relay_state_epochs: DashMap::default(),
-                materialized_state_changed: Notify::new(),
+                materialized_unit_watches: Default::default(),
+                partition_holdings_watches: Default::default(),
                 replicated_window_processor_states: DashMap::default(),
                 replicated_wasm_processor_states: DashMap::default(),
                 wasm_state_recovery_requests: ArcSwapOption::empty(),
@@ -348,7 +349,7 @@ impl Runtime {
                 ),
                 cluster_parameter_installs: watch::Sender::new(0),
                 state_assignment_publications: watch::Sender::new(0),
-                state_replication_poll_interval: settings.data_plane.replication_poll(),
+                branch_lifecycle_installs: watch::Sender::new(0),
                 state_publication_interval: settings.data_plane.state_publication_interval,
                 replica_readiness: Default::default(),
                 stop_report_after: settings.data_plane.stop_report_after,
@@ -811,6 +812,18 @@ impl Runtime {
     }
 
     #[cfg(feature = "testing")]
+    pub(crate) async fn pause_runtime_activation_if_armed(
+        &self,
+        node_id: &ClusterNodeName,
+        domains: &std::collections::BTreeMap<DomainName, nervix_models::DomainState>,
+    ) {
+        self.inner
+            .fault_injection
+            .pause_runtime_activation_if_armed(node_id, domains)
+            .await;
+    }
+
+    #[cfg(feature = "testing")]
     pub(crate) async fn pause_runtime_readiness_if_armed(
         &self,
         node_id: &ClusterNodeName,
@@ -1082,6 +1095,12 @@ impl Runtime {
             emitter_task.finish_by(emitter_finish_deadline);
         }
         execution.shutdown.send_replace(true);
+        // The domain's plan has left this node, so no route can ask the owner of a branch's
+        // partition any more. A route that waits for one holds up the tasks that feed it, so a
+        // reingestor's routes learn of their stop before any task is waited for.
+        for route in execution.parametrized_entrypoints.values().flatten() {
+            route.begin_stop(route_stop);
+        }
         for (owned, task) in execution.relay_owner_tasks {
             nervix_primitives::task::consume_budget().await;
             if let Err(reason) = task.stop(wait).await {
@@ -1155,6 +1174,19 @@ impl Runtime {
             }
         }
         Self::await_shutdown_tasks_together(reingestors, wait, domain, "reingestor").await;
+        // The routes of a reingestor end after the tasks that feed them, and before the partitions
+        // whose tables tell them which branches live. They have no limit of their own: each
+        // finishes the delivery of every branch, or ends them at once when the stop is enforced.
+        for (identifier, runtimes) in execution.parametrized_entrypoints {
+            for runtime in runtimes {
+                runtime.stop(route_stop).await;
+                info!(
+                    domain = domain.as_str(),
+                    entrypoint = identifier.as_str(),
+                    "stopped parametrized entrypoint runtime"
+                );
+            }
+        }
         let mut checkpoint_writers = Vec::new();
         for (entity, tasks) in execution.placement_tasks {
             let PlacementTasks {
@@ -1205,18 +1237,6 @@ impl Runtime {
             .collect::<Vec<_>>();
         for key in quiesce_keys {
             self.inner.node_quiesce_counters.remove(&key);
-        }
-        // A reingestor's routes have no limit of their own: each finishes the delivery of every
-        // branch, or ends them at once when the stop is enforced.
-        for (identifier, runtimes) in execution.parametrized_entrypoints {
-            for runtime in runtimes {
-                runtime.stop(route_stop).await;
-                info!(
-                    domain = domain.as_str(),
-                    entrypoint = identifier.as_str(),
-                    "stopped parametrized entrypoint runtime"
-                );
-            }
         }
         self.stop_message_error_routes_for_domain(domain).await;
         for services in execution.routing.relay_services.values() {
@@ -1316,6 +1336,15 @@ impl Runtime {
             });
             if let Some((_, mut execution)) = self.inner.executions.remove(domain) {
                 execution.routing.deactivate();
+                // A test build can hold the teardown here, where it can hold a rebuild's too: the
+                // domain's execution is out of the node, and its tasks still run.
+                #[cfg(feature = "testing")]
+                if let Some(dispatcher) = self.inner.remote_dispatcher.load_full() {
+                    self.inner
+                        .fault_injection
+                        .pause_domain_teardown_if_armed(dispatcher.local_node_id(), domain)
+                        .await;
+                }
                 self.stop_domain_execution_ending_routes(
                     domain,
                     execution,

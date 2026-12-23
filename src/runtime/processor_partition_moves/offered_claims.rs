@@ -24,15 +24,15 @@
 
 use meticulous::OptionExt as _;
 use nervix_interconnect::PartitionKeyOfferEnd;
-use nervix_models::{DomainName, PartitionEpochNumber, Unit};
-use nervix_primitives::sync::oneshot;
+use nervix_models::{DomainName, NodeRef, PartitionEpochNumber, Unit};
+use nervix_primitives::sync::{CancellationToken, oneshot};
 use nervix_recovery::NoReceiver as _;
 use tracing::debug;
 
 use super::{
     super::{
         BranchKey, BranchTemplate, ProcessorRuntimeContext, Runtime,
-        entity_gate::NodeQuiesceWorkGuard,
+        entity_gate::NodeQuiesceWorkGuard, partition_claims::PartitionClaimError,
     },
     ClaimProgress, ClaimedKey, InstallSettlement, ProcessorBranchSlot, ProcessorBranches,
     ProcessorPartitionMoves,
@@ -65,6 +65,37 @@ impl TakenOffer {
             answer(offer.end, PartitionKeyOfferEnd::Keep);
         }
     }
+}
+
+/// Takes one step of a key's claim with `attempt`. A claim that input waits for takes the step again
+/// whenever what can end its failure arrives. An `offered` claim takes it once: its holder keeps the
+/// key and offers it again, and until the claim ends that holder offers no other key and the unit
+/// counts it as work. Absent once `ended`, the end of the unit's moves, ends the wait.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        lifecycle,
+        reason = "each step of a key's claim is begun once per claim"
+    )
+)]
+pub(super) async fn claim_step<T, F, Fut>(
+    runtime: &Runtime,
+    domain: &DomainName,
+    entity: &NodeRef,
+    ended: &CancellationToken,
+    offered: bool,
+    mut attempt: F,
+) -> Option<error_stack::Result<T, PartitionClaimError>>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = error_stack::Result<T, PartitionClaimError>>,
+{
+    if offered {
+        return Some(attempt().await);
+    }
+    runtime
+        .until_partition_step(domain, entity, ended, attempt)
+        .await
 }
 
 fn answer(offer: oneshot::Sender<PartitionKeyOfferEnd>, end: PartitionKeyOfferEnd) {

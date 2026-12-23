@@ -137,11 +137,6 @@ impl DrivenClaims<'_> {
         let outcome = self.progress(report);
         assert!(outcome.install.is_none() && outcome.released.is_empty());
         assert_eq!(self.unit.counts(), Some(NOTHING));
-        assert_eq!(
-            self.moves.next_retry(),
-            None,
-            "the holder offers the key again, so nothing is retried here"
-        );
     }
 }
 
@@ -279,8 +274,41 @@ async fn a_failed_offered_claim_leaves_the_key_in_its_holder() {
     assert_eq!(claims.counters().admitted_work(), 0);
 }
 
+/// A claim that input waits for would wait here for the revision that names the holder's owner. An
+/// offered claim ends instead, so that its holder can offer its other keys meanwhile.
+#[nervix_primitives::test]
+async fn an_offered_claim_waits_for_nothing_that_could_end_its_failure() {
+    let beta = tenant("beta");
+    let (unit, _partition) = unit_using(&[&beta]);
+    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    install_test_domain_revision(
+        &unit.runtime,
+        &unit.domain,
+        test_execution_revision(&unit.domain, Vec::new()),
+        DomainRoutingSnapshot::default(),
+    );
+    let offer = claims.offer(&beta);
+    let failed = claims.failed_claim().await;
+    let ClaimProgress::Claimed {
+        result: Err(error), ..
+    } = &failed
+    else {
+        panic!("a claim without a holder fails");
+    };
+    assert!(
+        matches!(
+            error.current_context(),
+            PartitionClaimError::UnitUnowned { .. }
+        ),
+        "found {error:?}"
+    );
+    claims.assert_given_up(failed);
+    assert_eq!(end_of(offer).await, PartitionKeyOfferEnd::Keep);
+    assert_eq!(claims.counters().admitted_work(), 0);
+}
+
 /// A record that waits behind an offered claim does not pay for that claim's failure: the unit
-/// claims the key for the record at once, not after a back-off.
+/// claims the key for the record at once.
 #[nervix_primitives::test]
 async fn a_record_behind_a_failed_offered_claim_claims_its_key_at_once() {
     let beta = tenant("beta");
@@ -291,7 +319,6 @@ async fn a_record_behind_a_failed_offered_claim_claims_its_key_at_once() {
     assert!(claims.admit(&beta, 20).is_none());
     assert!(claims.progress(failed).install.is_none());
     assert_eq!(end_of(offer).await, PartitionKeyOfferEnd::Keep);
-    assert_eq!(claims.moves.next_retry(), None, "the claim is not put off");
     let retried = claims.failed_claim().await;
     assert!(
         matches!(&retried, ClaimProgress::Claimed { key, offer: None, .. } if *key == beta),
