@@ -370,17 +370,7 @@ impl WireCase {
         let class = arbitrary.entropy().pick(PoolClass::ALL);
         let slot = usize::from(arbitrary.entropy().byte()) % class.connections_per_peer();
         let binding_sequence = arbitrary.entropy().any_u64();
-        let branch = match arbitrary.entropy().byte() % 3 {
-            0 => None,
-            1 => Some(RelayPayloadBranch {
-                incarnation: arbitrary.entropy().any_u64(),
-                origin: RelayRowsOrigin::Accepted,
-            }),
-            _ => Some(RelayPayloadBranch {
-                incarnation: arbitrary.entropy().any_u64(),
-                origin: RelayRowsOrigin::Generated,
-            }),
-        };
+        let branch = payload_branch(arbitrary.entropy());
         let key = branch_key(arbitrary);
         let rows = arbitrary.entropy().count(ROWS);
         let mut metadata = Vec::with_capacity(rows);
@@ -536,6 +526,19 @@ fn registration(arbitrary: &mut Arbitrary<'_>) -> RemoteAckRegistration {
         ack_id: arbitrary.entropy().any_u64(),
         registrar: arbitrary.node_identity(),
     }
+}
+
+/// The lifetime of the branch a payload's rows count in and where they come from, or none.
+fn payload_branch(entropy: &mut Entropy<'_>) -> Option<RelayPayloadBranch> {
+    let origin = match entropy.byte() % 3 {
+        0 => return None,
+        1 => RelayRowsOrigin::Accepted,
+        _ => RelayRowsOrigin::Generated,
+    };
+    Some(RelayPayloadBranch {
+        incarnation: entropy.any_u64(),
+        origin,
+    })
 }
 
 /// A branch key as the wire carries it, or none. The wire carries whatever a peer wrote, so a

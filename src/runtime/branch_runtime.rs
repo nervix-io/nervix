@@ -1427,6 +1427,61 @@ impl BranchExecutionRuntime {
         }
     }
 
+    /// Count `acks`, the rows of a batch that waited here, in the branch that takes them, and
+    /// return that branch's lifetime. `None` when the route's enforced stop ended the wait for a
+    /// new branch.
+    ///
+    /// The route counted the rows in their branch, whose lifetime takes them, draining or not. If
+    /// that branch was removed meanwhile, they go on in the one that lives now, or in a new one.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the branch lane serializes its own state while consuming admitted input",
+            key = "one branch",
+            bound = "one admitted batch waits for its new branch until the owner placed it or the \
+                     route was stopped"
+        )
+    )]
+    async fn count_waiting_rows(
+        context: BranchExecutionDispatchContext<'_>,
+        parametrizer: &ParametrizerName,
+        branch_key: &BranchKey,
+        accepted_at: Timestamp,
+        acks: &mut RowAcks,
+    ) -> Option<u64> {
+        let BranchExecutionDispatchContext {
+            runtime_handle,
+            domain,
+            ingestor,
+            enforced_stop,
+            ..
+        } = context;
+        if let Some(hold) = acks.work()
+            && !hold.branch().is_removed()
+        {
+            return Some(hold.branch().incarnation());
+        }
+        let hold = match runtime_handle.count_entrypoint_input(domain, parametrizer, branch_key) {
+            Ok(Some(hold)) => hold,
+            Ok(None) | Err(_) => {
+                Self::place_dispatch_branch(
+                    runtime_handle,
+                    domain,
+                    ingestor,
+                    parametrizer,
+                    branch_key,
+                    accepted_at,
+                    enforced_stop,
+                )
+                .await?
+            }
+        };
+        let incarnation = hold.branch().incarnation();
+        acks.count_in(hold);
+        Some(incarnation)
+    }
+
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1449,7 +1504,7 @@ impl BranchExecutionRuntime {
             ingestor,
             template,
             domain_clock,
-            enforced_stop,
+            enforced_stop: _,
         } = context;
         if inputs.is_empty() {
             return;
@@ -1480,49 +1535,29 @@ impl BranchExecutionRuntime {
         while let Some(mut message) = inputs.next() {
             nervix_primitives::task::consume_budget().await;
             let key = message.batch.key.clone();
-            // The route counted the batch in its branch, whose lifetime takes it, draining or not.
-            let counted = match message.batch.acks.work() {
-                Some(hold) if !hold.branch().is_removed() => Some(hold.branch().incarnation()),
-                Some(_) | None => None,
-            };
             let owned_incarnation = match (template.parametrizer.as_ref(), key.as_ref()) {
-                (Some(_), Some(_)) if counted.is_some() => counted,
                 (Some(parametrizer), Some(branch_key)) => {
-                    // The branch was removed while the batch waited here. The batch goes on in the
-                    // one that lives now, or in a new one.
-                    let living =
-                        runtime_handle.count_entrypoint_input(domain, parametrizer, branch_key);
-                    let hold = match living {
-                        Ok(Some(hold)) => hold,
-                        Ok(None) | Err(_) => {
-                            let Some(placed) = Self::place_dispatch_branch(
-                                runtime_handle,
-                                domain,
-                                ingestor,
-                                parametrizer,
-                                branch_key,
-                                accepted_at,
-                                enforced_stop,
-                            )
-                            .await
-                            else {
-                                for ack in &message.batch.acks {
-                                    ack.no_ack(ENFORCED_ROUTE_STOP);
-                                }
-                                lanes.release(message.admission);
-                                for pending in inputs {
-                                    for ack in &pending.batch.acks {
-                                        ack.no_ack(ENFORCED_ROUTE_STOP);
-                                    }
-                                    lanes.release(pending.admission);
-                                }
-                                return;
-                            };
-                            placed
+                    let Some(incarnation) = Self::count_waiting_rows(
+                        context,
+                        parametrizer,
+                        branch_key,
+                        accepted_at,
+                        &mut message.batch.acks,
+                    )
+                    .await
+                    else {
+                        for ack in &message.batch.acks {
+                            ack.no_ack(ENFORCED_ROUTE_STOP);
                         }
+                        lanes.release(message.admission);
+                        for pending in inputs {
+                            for ack in &pending.batch.acks {
+                                ack.no_ack(ENFORCED_ROUTE_STOP);
+                            }
+                            lanes.release(pending.admission);
+                        }
+                        return;
                     };
-                    let incarnation = hold.branch().incarnation();
-                    message.batch.acks.count_in(hold);
                     Some(incarnation)
                 }
                 _ => None,
