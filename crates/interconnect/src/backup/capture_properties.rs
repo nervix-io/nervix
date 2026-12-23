@@ -1,8 +1,8 @@
 //! Backup capture messages through the bounded production wire codec.
 //!
 //! Layer: test harness.
-//! - **Owns.** Bounded current capture, drain exchange, inventory and fetch cases and full-value
-//!   oracles.
+//! - **Owns.** Bounded current capture, staging room, drain exchange, inventory, fetch and release
+//!   cases and full-value oracles.
 //! - **Depends on.** The backup wire contracts, typed identities and the bounded executor.
 //! - **Must not know.** Archive storage, runtime capture fencing or transport connections.
 
@@ -117,7 +117,49 @@ impl CaptureWireCase {
             domain: self.domain(),
             revision: self.revision,
             quiesced: self.quiesced,
+            purpose: CapturePurpose::Stage,
         }
+    }
+
+    /// Every answer to a capture that did not fail.
+    fn captures(&self) -> [DomainStateCapture; 4] {
+        [
+            DomainStateCapture::Staged,
+            DomainStateCapture::Measured {
+                room: CaptureRoom {
+                    sections_bytes: self.length,
+                    largest_copy_bytes: None,
+                    area_bytes: self.fence,
+                },
+            },
+            DomainStateCapture::Measured {
+                room: CaptureRoom {
+                    sections_bytes: u64::MAX,
+                    largest_copy_bytes: Some(self.length),
+                    area_bytes: self.revision,
+                },
+            },
+            DomainStateCapture::NoRoomNow,
+        ]
+    }
+
+    fn reservation(&self, room_bytes: u64) -> ReserveCaptureRoom {
+        ReserveCaptureRoom {
+            coordination: self.coordination(),
+            room_bytes,
+        }
+    }
+
+    /// Every answer to a reservation.
+    fn reservations(&self) -> [Result<(), StagingRoomRefusal>; 3] {
+        [
+            Ok(()),
+            Err(StagingRoomRefusal::NotLeader),
+            Err(StagingRoomRefusal::LargerThanArea {
+                asked_bytes: self.length,
+                area_bytes: self.fence,
+            }),
+        ]
     }
 
     /// The question of one step of the cut's drain, as the drain exchange carries it.
@@ -152,11 +194,15 @@ impl CaptureWireCase {
         }
     }
 
-    fn release(&self) -> ReleaseCapturedSections {
-        ReleaseCapturedSections {
+    fn releases(&self) -> [ReleaseCapturedSections; 2] {
+        [
+            ReleasedCapture::Domain(self.domain()),
+            ReleasedCapture::Everything,
+        ]
+        .map(|released| ReleaseCapturedSections {
             coordination: self.coordination(),
-            domain: self.domain(),
-        }
+            released,
+        })
     }
 }
 
@@ -199,6 +245,7 @@ where
 fn assert_charges_released(executor: &Executor) {
     let snapshot = executor.snapshot();
     assert_eq!(snapshot.management_memory.reserved_bytes, 0);
+    assert_eq!(snapshot.commands_memory.reserved_bytes, 0);
     assert_eq!(snapshot.bulk_memory.reserved_bytes, 0);
 }
 
@@ -221,12 +268,28 @@ fn bolero_backup_capture_messages_round_trip() {
                 let executor = Executor::default();
                 let class = CaptureDomainStateRequest::CLASS;
                 for revision in [0, u64::MAX, case.revision] {
-                    nervix_primitives::task::consume_budget().await;
-                    let mut request = case.capture();
-                    request.revision = revision;
-                    assert_round_trip(&executor, class, request).await;
+                    for purpose in [CapturePurpose::Stage, CapturePurpose::Measure] {
+                        nervix_primitives::task::consume_budget().await;
+                        let mut request = case.capture();
+                        request.revision = revision;
+                        request.purpose = purpose;
+                        assert_round_trip(&executor, class, request).await;
+                    }
                 }
-                assert_round_trip(&executor, class, Ok::<(), RemoteOperationFailure>(())).await;
+                for captured in case.captures() {
+                    nervix_primitives::task::consume_budget().await;
+                    let answer = Ok::<_, RemoteOperationFailure>(captured);
+                    assert_round_trip(&executor, class, answer).await;
+                }
+                for room_bytes in [0, u64::MAX, case.length] {
+                    nervix_primitives::task::consume_budget().await;
+                    let request = case.reservation(room_bytes);
+                    assert_round_trip(&executor, ReserveCaptureRoom::CLASS, request).await;
+                }
+                for answer in case.reservations() {
+                    nervix_primitives::task::consume_budget().await;
+                    assert_round_trip(&executor, ReserveCaptureRoom::CLASS, answer).await;
+                }
                 for step in DRAIN_STEPS {
                     nervix_primitives::task::consume_budget().await;
                     assert_round_trip(&executor, DRAIN_CLASS, case.drain(step)).await;
@@ -259,7 +322,8 @@ fn bolero_backup_capture_messages_round_trip() {
                 }
                 for failure in case.failures() {
                     nervix_primitives::task::consume_budget().await;
-                    assert_round_trip(&executor, class, Err::<(), _>(failure.clone())).await;
+                    let answer = Err::<DomainStateCapture, _>(failure.clone());
+                    assert_round_trip(&executor, class, answer).await;
                     assert_round_trip(
                         &executor,
                         DRAIN_CLASS,
@@ -274,7 +338,10 @@ fn bolero_backup_capture_messages_round_trip() {
                     .await;
                 }
                 assert_round_trip(&executor, FetchCapturedSection::CLASS, case.fetch()).await;
-                assert_round_trip(&executor, ReleaseCapturedSections::CLASS, case.release()).await;
+                for release in case.releases() {
+                    nervix_primitives::task::consume_budget().await;
+                    assert_round_trip(&executor, ReleaseCapturedSections::CLASS, release).await;
+                }
             });
         });
 }

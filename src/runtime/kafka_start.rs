@@ -505,12 +505,13 @@ impl Runtime {
         let captured = state
             .capture_after(None)
             .verified("an unfiltered capture always retains the table");
-        let (encoded, scratch) = captured.bounds().change_context_lazy(failure)?;
-        let encoded_capacity = encoded
+        let bounds = captured.bounds().change_context_lazy(failure)?;
+        let encoded_capacity = bounds
+            .encoded
             .checked_mul(3)
             .ok_or_else(|| Report::new(KafkaStartError::Bounds).change_context(failure()))?;
         let capacity = encoded_capacity
-            .checked_add(scratch)
+            .checked_add(bounds.scratch)
             .ok_or_else(|| Report::new(KafkaStartError::Bounds).change_context(failure()))?;
         let reservation = executor
             .reserve(MemoryClass::RestoreMetadata, capacity)

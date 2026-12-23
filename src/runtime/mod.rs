@@ -721,10 +721,12 @@ use scheduled_node::{
     ScheduledNodePlacement, ScheduledNodeTask,
 };
 pub(in crate::runtime) use shared_clients::SharedClientError;
-use snapshot_staging::{SnapshotStaging, SnapshotStagingLimits};
 pub(crate) use snapshot_staging::{
-    SnapshotStagingError, StagedArtifact, StagedArtifactReader, StagedSnapshotWriter,
+    SnapshotStaging, SnapshotStagingError, StagedArtifact, StagedArtifactReader, StagedAssembly,
+    StagedAssemblyBuilder, StagedAssemblyReader, StagedDestination, StagedSnapshotWriter,
+    StagedVolume, StagedVolumeWriter, StagingClaim, StagingNeed, StagingReservation, VolumePart,
 };
+use snapshot_staging::{AwaitedRoom, SnapshotStagingLimits, StagingAttempt};
 use state_replication::{
     ActivatedRuntimeStateHandoff, CheckpointWriter, PreparedForcedRuntimeStateRecovery,
     PreparedRuntimeStateHandoff, PreparedRuntimeStateSnapshot, PublishedBranchState,
@@ -826,8 +828,8 @@ use window_accumulator::{
     RetainedWindowRows, WindowAccumulator, WindowAccumulatorPlan, WindowArgumentColumns, WindowRow,
 };
 pub(crate) use window_archive::{
-    ArchivedRows, ArchivedWindow, CapturedWindow, PendingArguments, WindowAccumulatorState,
-    WindowArchiveError, WindowCheckpointBuilder, WindowDelayedRemoval,
+    ArchivedRows, ArchivedWindow, CapturedWindow, WindowAccumulatorState, WindowArchiveError,
+    WindowArgumentsBuilder, WindowCheckpointBuilder, WindowConversion, WindowDelayedRemoval,
 };
 use window_processor::{
     WindowAdmission, WindowProcessorError, WindowProcessorState, WindowPublication,

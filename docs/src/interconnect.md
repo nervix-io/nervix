@@ -160,7 +160,7 @@ The standard pool layout is:
 | Pool | Primary traffic | Outbound connections per peer | Streams per connection | Readiness |
 | --- | --- | ---: | ---: | --- |
 | Management | Membership, health, consensus control, clock progress, relay progress and outcomes | 1 | 64 | Preconnected |
-| Commands | Control-plane and runtime requests | 1 | 129 | Preconnected |
+| Commands | Control-plane and runtime requests | 1 | 133 | Preconnected |
 | Replication | Consensus log entries, runtime-state descriptions and acknowledgements, ownership handoff control | 1 | 8 | Preconnected |
 | Relay | Arrow record batches | 2 | 64 each | Preconnected |
 | Bulk | Resources, runtime checkpoints and snapshots, consensus snapshots | 1 | 4 | On demand |
@@ -4015,18 +4015,18 @@ changing the interconnect unnoticed. A node remembers a stream it reset for five
 sent before it learned of the reset are dropped, and answers a frame for a stream it no longer
 remembers with `RST_STREAM(STREAM_CLOSED)`, which counts toward the connection's reset limit. A
 connection remembers at most twice the streams its peer may open at once, and at least 50, and
-beyond that forgets the stream it reset longest ago: 258 on a commands connection and on every
+beyond that forgets the stream it reset longest ago: 266 on a commands connection and on every
 connection a node accepts, 128 on a management or relay connection and 50 on a replication or bulk
 connection. Each end announces a 4,096-byte HPACK header table, the size RFC 7541 gives every HTTP/2
 connection.
 
 A node accepts a connection before the binding names its traffic class, so it lets every peer open as
-many streams at once as the largest class uses, 129. A request that its sender gives up resets its
+many streams at once as the largest class uses, 133. A request that its sender gives up resets its
 stream, and one event can end every request a connection carries. h2 reads all frames that have
 arrived before it hands a stream over, so the accepting node can meet all of these streams already
 reset. Past a limit h2 takes such streams for an attack and closes the connection with
 `ENHANCE_YOUR_CALM`. Both builders set that limit, and the limit on streams a node resets over its
-peer's errors, to twice the largest class's streams, 258. A live peer that cancels everything it has
+peer's errors, to twice the largest class's streams, 266. A live peer that cancels everything it has
 open therefore keeps its connection.
 
 Liveness uses the running committed unavailability policy. Existing connections receive an

@@ -25,7 +25,7 @@ use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
 use meticulous::OptionExt as _;
 use nervix_checkpoint_replication::CheckpointReplication;
 use nervix_execution::{Executor, MemoryClass, Reservation};
-use nervix_models::ClusterNodeName;
+use nervix_models::{CheckpointLineage, CheckpointRevision, ClusterNodeName};
 use nervix_primitives::{
     publication::{ArcSwap, ArcSwapOption},
     sync::{
@@ -34,15 +34,18 @@ use nervix_primitives::{
         watch,
     },
 };
+use nervix_staging_room::KeptRoom;
 
 use super::{
     BranchKey, RuntimeStateOperationError, RuntimeStatePlacement, StateAssignmentAuthority,
     StateAssignmentToken, StateCapability, StateReplicationRoles,
     lsm_sequence::LsmSequence,
     materialized_snapshot::{
-        MaterializedGeneration, MaterializedGenerationRecord, MaterializedSnapshotError,
-        RestoredMaterializedSnapshot, SealedMaterializedSnapshot,
+        ContainerParts, ContainerPlan, MaterializedGeneration, MaterializedGenerationRecord,
+        MaterializedSnapshotError, RestoredMaterializedSnapshot, SealedMaterializedSnapshot,
+        SealedSnapshotDescriptor,
     },
+    snapshot_staging::{SnapshotStaging, StagedArtifact, StagingAttempt, StagingReservation},
 };
 use crate::runtime_schema::RuntimeRow;
 
@@ -171,17 +174,73 @@ pub(super) struct ReplicatedMaterializedRelayState {
     /// Announces each raise of the persisted revision to the claims of rows this unit took from
     /// other units, whose holders forget a row once its revision is persisted here.
     persisted: watch::Sender<u64>,
-    /// The most recent generation sealed here, retained so that a requester already holding this
-    /// revision, or a second requester arriving for it, is answered without scanning or encoding
-    /// the state again. Exactly one generation is retained, so no build pins unbounded history;
-    /// a reader that took a copy keeps its own charge until it releases it.
-    sealed: nervix_primitives::sync::blocking::Mutex<Option<SealedMaterializedSnapshot>>,
+    /// The generation saved or described last here, retained so that a requester already holding
+    /// this revision, or a second requester arriving for it, is answered without scanning or
+    /// encoding the state again. Exactly one generation is retained, so no build pins unbounded
+    /// history, and its file only for as long as nobody waits for the staging room it takes; a
+    /// reader that took a copy keeps its own charge until it releases it.
+    offered: nervix_primitives::sync::blocking::Mutex<Option<OfferedGeneration>>,
     /// Admits one snapshot build per placement. Requesters that arrive while a build is running
-    /// wait for its result instead of starting a second scan of the same state.
+    /// wait for its result instead of starting a second scan of the same state. A build never
+    /// waits for staging room, so nobody waits for that behind it.
     build: nervix_primitives::sync::Mutex<()>,
     /// What each replica reported holding and the offer of the newest snapshot to them while this
     /// node originates the state, and the owner's announcements while it replicates it.
     replication: CheckpointReplication,
+}
+
+/// The generation of one unit that was saved or described last, for the next node that needs it.
+#[derive(Debug)]
+struct OfferedGeneration {
+    descriptor: SealedSnapshotDescriptor,
+    contents: OfferedContents,
+}
+
+/// Where the bytes of an offered generation are.
+#[derive(Debug)]
+enum OfferedContents {
+    /// In their file, which the staging area takes back as soon as someone needs its room.
+    File(KeptRoom<Arc<StagedArtifact>>),
+    /// Still in the captured rows, which encode to the same bytes every time. The staging area had
+    /// no room for a file when another node asked for them.
+    Rows {
+        generation: MaterializedGeneration,
+        plan: ContainerPlan,
+    },
+}
+
+impl OfferedGeneration {
+    fn revision(&self) -> CheckpointRevision {
+        CheckpointRevision::new(self.descriptor.lineage, self.descriptor.revision)
+    }
+}
+
+/// What the offered generation answers without another build, while it is the current one.
+enum OfferAnswer {
+    /// The requester already holds this revision.
+    Current,
+    /// The requester needs this generation.
+    Newer {
+        descriptor: SealedSnapshotDescriptor,
+        /// Its file, where it has one.
+        file: Option<Arc<StagedArtifact>>,
+    },
+}
+
+/// The bytes of one described generation, for the node that takes them.
+#[derive(Debug)]
+pub(super) struct OfferedBytes {
+    pub(super) length: u64,
+    pub(super) source: OfferedSource,
+}
+
+/// Where a node that takes an offered generation is given its bytes from.
+#[derive(Debug)]
+pub(super) enum OfferedSource {
+    /// Their file.
+    File(Arc<StagedArtifact>),
+    /// The captured rows, encoded again while they are taken.
+    Rows(Box<ContainerParts>),
 }
 
 /// Read-only access to materialized records and snapshots.
@@ -376,7 +435,7 @@ impl ReplicatedMaterializedRelayState {
             last_persisted_lineage: AtomicU64::new(0),
             last_persisted_lsm: AtomicU64::new(0),
             persisted: watch::Sender::new(0),
-            sealed: nervix_primitives::sync::blocking::Mutex::new(None),
+            offered: nervix_primitives::sync::blocking::Mutex::new(None),
             build: nervix_primitives::sync::Mutex::new(()),
             replication: CheckpointReplication::new(),
         }
@@ -677,12 +736,17 @@ impl MaterializedRelayStateRead {
         )
     }
 
-    /// Seal a generation of this state that is newer than `after_revision`, or report that the
-    /// requester already holds the current one.
+    /// Saves a generation of this state that is newer than `after_revision` to a file, or reports
+    /// that the requester already holds the current one.
     ///
     /// One build runs per placement: a requester arriving while another build is in flight waits
     /// for it and takes its result when it covers the same revision. A requester that is already
     /// current causes no scan of the entries and no encoding at all.
+    ///
+    /// The file takes `room`, which the caller waited for, or what the staging area has now. A save
+    /// that has neither gives back everything it captured and says what to wait for, so nobody
+    /// waits for staging room while it holds rows a newer record replaced, or while another node
+    /// waits for the same build.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -693,13 +757,195 @@ impl MaterializedRelayStateRead {
                      generation"
         )
     )]
+    pub(super) async fn try_seal_after(
+        &self,
+        executor: &Executor,
+        staging: &SnapshotStaging,
+        after_revision: Option<CheckpointRevision>,
+        room: Option<StagingReservation>,
+    ) -> Result<
+        StagingAttempt<Option<SealedMaterializedSnapshot>>,
+        Report<MaterializedSnapshotError>,
+    > {
+        let lineage = self.state.placement.checkpoint_lineage.current();
+        if let Some(saved) = self.saved_after(after_revision, lineage) {
+            return Ok(StagingAttempt::Finished(saved.sealed));
+        }
+        let _build = self.state.build.lock().await;
+        // A build that finished while this requester waited may already answer it.
+        if let Some(saved) = self.saved_after(after_revision, lineage) {
+            return Ok(StagingAttempt::Finished(saved.sealed));
+        }
+        let generation = self.capture();
+        if after_revision
+            .is_some_and(|after| CheckpointRevision::new(lineage, generation.revision()) <= after)
+        {
+            return Ok(StagingAttempt::Finished(None));
+        }
+        let plan = generation.plan(executor)?;
+        let room = staging
+            .room_now(room, plan.bound())
+            .change_context(MaterializedSnapshotError::Execution)?;
+        let room = match room {
+            StagingAttempt::Finished(room) => room,
+            StagingAttempt::Short { needed } => return Ok(StagingAttempt::Short { needed }),
+        };
+        let sealed = self
+            .seal_captured(&generation, plan, room, lineage, executor)
+            .await?;
+        Ok(StagingAttempt::Finished(Some(sealed)))
+    }
+
+    /// Saves this state as [`Self::try_seal_after`] does, waiting for the room of its file for as
+    /// long as that takes. Every wait holds nothing.
     pub(super) async fn seal_after(
         &self,
         executor: &Executor,
-        staging: &super::snapshot_staging::SnapshotStaging,
-        after_revision: Option<nervix_models::CheckpointRevision>,
+        staging: &SnapshotStaging,
+        after_revision: Option<CheckpointRevision>,
     ) -> Result<Option<SealedMaterializedSnapshot>, Report<MaterializedSnapshotError>> {
-        self.seal_after_in_line(
+        let mut room = None;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let attempt = self
+                .try_seal_after(executor, staging, after_revision, room.take())
+                .await?;
+            match attempt {
+                StagingAttempt::Finished(sealed) => return Ok(sealed),
+                StagingAttempt::Short { needed } => {
+                    let waited = staging
+                        .reserve(needed)
+                        .await
+                        .change_context(MaterializedSnapshotError::Execution)?;
+                    room = Some(waited);
+                }
+            }
+        }
+    }
+
+    /// This state whole in memory, as a planned move hands it to the unit's next owner.
+    ///
+    /// The unit's gate is closed meanwhile, so the capture does without staging room where it can:
+    /// it reads the state back from its file where there is one or room for one, and otherwise
+    /// encodes the rows in memory. Only a state too large for that waits for the room of a file.
+    pub(super) async fn persisted_entry(
+        &self,
+        executor: &Executor,
+        staging: &SnapshotStaging,
+    ) -> Result<Option<super::PersistedRuntimeStateEntry>, Report<MaterializedSnapshotError>> {
+        let attempt = self.try_seal_after(executor, staging, None, None).await?;
+        let sealed = match attempt {
+            StagingAttempt::Finished(sealed) => sealed,
+            StagingAttempt::Short { .. } => {
+                if let Some(entry) = self.encoded_entry(executor).await? {
+                    return Ok(Some(entry));
+                }
+                self.seal_after(executor, staging, None).await?
+            }
+        };
+        let Some(sealed) = sealed else {
+            return Ok(None);
+        };
+        Ok(Some(sealed.into_persisted_entry(executor).await?))
+    }
+
+    /// This state encoded in memory, or nothing when the bulk class can never hold it whole.
+    async fn encoded_entry(
+        &self,
+        executor: &Executor,
+    ) -> Result<Option<super::PersistedRuntimeStateEntry>, Report<MaterializedSnapshotError>> {
+        let lineage = self.state.placement.checkpoint_lineage.current();
+        let generation = self.capture();
+        let plan = generation.plan(executor)?;
+        let Some(payload) = generation.encode_whole(&plan, executor).await? else {
+            return Ok(None);
+        };
+        self.still_owned(&generation)?;
+        Ok(Some(super::PersistedRuntimeStateEntry {
+            lineage,
+            lsm: generation.revision(),
+            payload,
+        }))
+    }
+
+    /// Writes `generation` to a file in `room`, and offers it to the next node that needs it.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the retained materialized assignment serializes snapshot publication",
+            key = "materialized state assignment and sealed revision",
+            bound = "one assignment builds or installs one monotonically selected sealed \
+                     generation"
+        )
+    )]
+    async fn seal_captured(
+        &self,
+        generation: &MaterializedGeneration,
+        plan: ContainerPlan,
+        room: StagingReservation,
+        lineage: CheckpointLineage,
+        executor: &Executor,
+    ) -> Result<SealedMaterializedSnapshot, Report<MaterializedSnapshotError>> {
+        let mut sealed = generation.seal_into(room, plan, executor).await?;
+        sealed.descriptor.lineage = lineage;
+        self.still_owned(generation)?;
+        let copy = sealed.artifact.clone();
+        self.offer(OfferedGeneration {
+            descriptor: sealed.descriptor,
+            contents: OfferedContents::File(sealed.artifact.keep(copy)),
+        });
+        Ok(sealed)
+    }
+
+    /// Encoding runs outside the barrier, so the assignment that authorized a capture may have been
+    /// superseded while it ran. Serving that generation would present state this node no longer
+    /// owns as current.
+    fn still_owned(
+        &self,
+        generation: &MaterializedGeneration,
+    ) -> Result<(), Report<MaterializedSnapshotError>> {
+        let fence = self.state.assignment.current_binding().fence();
+        if fence != generation.fence() {
+            return Err(Report::new(MaterializedSnapshotError::OwnershipChanged {
+                captured: generation.fence(),
+                current: fence,
+            }));
+        }
+        Ok(())
+    }
+
+    /// Offers `generation` in place of the one offered before.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the retained materialized assignment serializes snapshot publication",
+            key = "materialized state assignment and sealed revision",
+            bound = "one assignment builds or installs one monotonically selected sealed \
+                     generation"
+        )
+    )]
+    fn offer(&self, generation: OfferedGeneration) {
+        let previous = self.state.offered.lock().replace(generation);
+        // The file of the previous one may end here, which no reader of the offer waits for.
+        drop(previous);
+    }
+
+    /// Describes a generation of this state that is newer than `after_revision` to another node, or
+    /// reports that it already holds the current one.
+    ///
+    /// The other node waits for this answer, so nothing here waits for staging room: two nodes that
+    /// read each other's state could otherwise wait for each other for ever. A generation whose
+    /// file finds no room is encoded once without being kept, for its length and digest, and its
+    /// rows stay at hand for whoever comes for its bytes.
+    pub(super) async fn describe_after(
+        &self,
+        executor: &Executor,
+        staging: &SnapshotStaging,
+        after_revision: Option<CheckpointRevision>,
+    ) -> Result<Option<SealedSnapshotDescriptor>, Report<MaterializedSnapshotError>> {
+        self.describe_in_line(
             executor,
             staging,
             after_revision,
@@ -708,13 +954,15 @@ impl MaterializedRelayStateRead {
         .await
     }
 
-    pub(super) async fn seal_after_installed(
+    /// Describes what a replica installed here as [`Self::describe_after`] describes what this node
+    /// owns.
+    pub(super) async fn describe_after_installed(
         &self,
         executor: &Executor,
-        staging: &super::snapshot_staging::SnapshotStaging,
-        after_revision: Option<nervix_models::CheckpointRevision>,
-    ) -> Result<Option<SealedMaterializedSnapshot>, Report<MaterializedSnapshotError>> {
-        self.seal_after_in_line(
+        staging: &SnapshotStaging,
+        after_revision: Option<CheckpointRevision>,
+    ) -> Result<Option<SealedSnapshotDescriptor>, Report<MaterializedSnapshotError>> {
+        self.describe_in_line(
             executor,
             staging,
             after_revision,
@@ -733,47 +981,55 @@ impl MaterializedRelayStateRead {
                      generation"
         )
     )]
-    async fn seal_after_in_line(
+    async fn describe_in_line(
         &self,
         executor: &Executor,
-        staging: &super::snapshot_staging::SnapshotStaging,
-        after_revision: Option<nervix_models::CheckpointRevision>,
-        lineage: nervix_models::CheckpointLineage,
-    ) -> Result<Option<SealedMaterializedSnapshot>, Report<MaterializedSnapshotError>> {
-        if let Some(usable) = self.usable_sealed(after_revision, lineage) {
-            return Ok(usable.sealed);
+        staging: &SnapshotStaging,
+        after_revision: Option<CheckpointRevision>,
+        lineage: CheckpointLineage,
+    ) -> Result<Option<SealedSnapshotDescriptor>, Report<MaterializedSnapshotError>> {
+        match self.offer_after(after_revision, lineage) {
+            Some(OfferAnswer::Current) => return Ok(None),
+            Some(OfferAnswer::Newer { descriptor, .. }) => return Ok(Some(descriptor)),
+            None => {}
         }
         let _build = self.state.build.lock().await;
         // A build that finished while this requester waited may already answer it.
-        if let Some(usable) = self.usable_sealed(after_revision, lineage) {
-            return Ok(usable.sealed);
+        match self.offer_after(after_revision, lineage) {
+            Some(OfferAnswer::Current) => return Ok(None),
+            Some(OfferAnswer::Newer { descriptor, .. }) => return Ok(Some(descriptor)),
+            None => {}
         }
         let generation = self.capture();
-        if after_revision.is_some_and(|after| {
-            nervix_models::CheckpointRevision::new(lineage, generation.revision()) <= after
-        }) {
+        if after_revision
+            .is_some_and(|after| CheckpointRevision::new(lineage, generation.revision()) <= after)
+        {
             return Ok(None);
         }
-        let mut sealed = generation.seal(executor, staging).await?;
-        sealed.descriptor.lineage = lineage;
-        // Sealing runs outside the barrier, so the assignment that authorized this capture may
-        // have been superseded while it ran. Serving that generation would present state this
-        // node no longer owns as current.
-        let fence = self.state.assignment.current_binding().fence();
-        if fence != generation.fence() {
-            return Err(Report::new(MaterializedSnapshotError::OwnershipChanged {
-                captured: generation.fence(),
-                current: fence,
-            }));
+        let plan = generation.plan(executor)?;
+        if let Some(room) = staging.spare(plan.bound()) {
+            let sealed = self
+                .seal_captured(&generation, plan, room, lineage, executor)
+                .await?;
+            return Ok(Some(sealed.descriptor));
         }
-        *self.state.sealed.lock() = Some(sealed.clone());
-        Ok(Some(sealed))
+        let mut descriptor = generation.measure(plan.clone(), executor).await?;
+        descriptor.lineage = lineage;
+        self.still_owned(&generation)?;
+        self.offer(OfferedGeneration {
+            descriptor,
+            contents: OfferedContents::Rows { generation, plan },
+        });
+        Ok(Some(descriptor))
     }
 
-    /// The retained sealed generation, when it is exactly the one asked for.
+    /// The bytes of the generation this unit described at `revision`, or nothing once it has moved
+    /// on from that generation.
     ///
     /// A transfer names the revision it was described, so an owner that has moved on refuses
-    /// instead of substituting a different generation under that description.
+    /// instead of substituting a different generation under that description. Having given the
+    /// generation's file up is no such move: the state is encoded once more, and stands in for the
+    /// file when it makes exactly the bytes that were described.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -784,22 +1040,95 @@ impl MaterializedRelayStateRead {
                      generation"
         )
     )]
-    pub(super) fn sealed_at(
+    pub(super) async fn offered_at(
         &self,
-        revision: nervix_models::CheckpointRevision,
-    ) -> Option<SealedMaterializedSnapshot> {
-        self.state.sealed.lock().clone().filter(|sealed| {
-            nervix_models::CheckpointRevision::new(
-                sealed.descriptor.lineage,
-                sealed.descriptor.revision,
-            ) == revision
+        revision: CheckpointRevision,
+        executor: &Executor,
+    ) -> Result<Option<OfferedBytes>, Report<MaterializedSnapshotError>> {
+        let described = match &*self.state.offered.lock() {
+            Some(offered) if offered.revision() == revision => offered.descriptor,
+            _ => return Ok(None),
+        };
+        if let Some(bytes) = self.offered_bytes(&described) {
+            return Ok(Some(bytes));
+        }
+        let _build = self.state.build.lock().await;
+        // Another transfer may have encoded the generation again while this one waited.
+        if let Some(bytes) = self.offered_bytes(&described) {
+            return Ok(Some(bytes));
+        }
+        let generation = self.capture();
+        let unmoved = generation.revision() == described.revision
+            && generation.fence() == described.fence
+            && generation.branch_generation() == described.branch_generation;
+        if !unmoved {
+            return Ok(None);
+        }
+        let plan = generation.plan(executor)?;
+        let mut measured = generation.measure(plan.clone(), executor).await?;
+        measured.lineage = described.lineage;
+        if measured != described {
+            // A record that replaced its predecessor while the described rows were read stands in
+            // one of the two captures only, and its revision follows.
+            return Ok(None);
+        }
+        self.offer(OfferedGeneration {
+            descriptor: described,
+            contents: OfferedContents::Rows { generation, plan },
+        });
+        Ok(self.offered_bytes(&described))
+    }
+
+    /// The bytes of `described`, while it is offered and its file, where it had one, still exists.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the retained materialized assignment serializes snapshot publication",
+            key = "materialized state assignment and sealed revision",
+            bound = "one assignment builds or installs one monotonically selected sealed \
+                     generation"
+        )
+    )]
+    fn offered_bytes(&self, described: &SealedSnapshotDescriptor) -> Option<OfferedBytes> {
+        let offered = self.state.offered.lock();
+        let offered = offered.as_ref()?;
+        if offered.descriptor != *described {
+            return None;
+        }
+        let source = match &offered.contents {
+            OfferedContents::File(kept) => OfferedSource::File(kept.get()?),
+            OfferedContents::Rows { generation, plan } => OfferedSource::Rows(Box::new(
+                ContainerParts::new(generation.clone(), plan.clone()),
+            )),
+        };
+        Some(OfferedBytes {
+            length: offered.descriptor.length,
+            source,
         })
     }
 
-    /// What the retained generation answers for `after_revision`, when it answers at all.
-    ///
-    /// It answers only while it is still the current revision. A retained generation older than
-    /// the live state would report stale contents as current, so it is rebuilt instead.
+    /// The file this unit still keeps of the generation it saved at `revision`.
+    #[cfg(test)]
+    pub(super) fn sealed_at(
+        &self,
+        revision: CheckpointRevision,
+    ) -> Option<SealedMaterializedSnapshot> {
+        let offered = self.state.offered.lock();
+        let offered = offered.as_ref()?;
+        if offered.revision() != revision {
+            return None;
+        }
+        let OfferedContents::File(kept) = &offered.contents else {
+            return None;
+        };
+        Some(SealedMaterializedSnapshot {
+            descriptor: offered.descriptor,
+            artifact: kept.get()?,
+        })
+    }
+
+    /// What the file saved last answers for `after_revision`, when it answers at all.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -810,29 +1139,61 @@ impl MaterializedRelayStateRead {
                      generation"
         )
     )]
-    fn usable_sealed(
+    fn saved_after(
         &self,
-        after_revision: Option<nervix_models::CheckpointRevision>,
-        lineage: nervix_models::CheckpointLineage,
+        after_revision: Option<CheckpointRevision>,
+        lineage: CheckpointLineage,
     ) -> Option<UsableSealedSnapshot> {
-        let sealed = self.state.sealed.lock().clone()?;
-        if sealed.descriptor.lineage != lineage
-            || sealed.descriptor.revision != self.state.current_lsm.current()
-            || sealed.descriptor.fence != self.state.assignment.current_binding().fence()
+        match self.offer_after(after_revision, lineage)? {
+            OfferAnswer::Current => Some(UsableSealedSnapshot { sealed: None }),
+            OfferAnswer::Newer { descriptor, file } => Some(UsableSealedSnapshot {
+                sealed: Some(SealedMaterializedSnapshot {
+                    descriptor,
+                    artifact: file?,
+                }),
+            }),
+        }
+    }
+
+    /// What the offered generation answers for `after_revision`, when it answers at all.
+    ///
+    /// It answers only while it is still the current revision. A retained generation older than
+    /// the live state would report stale contents as current, so it is built again instead, and so
+    /// is one whose file the staging area took back.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the retained materialized assignment serializes snapshot publication",
+            key = "materialized state assignment and sealed revision",
+            bound = "one assignment builds or installs one monotonically selected sealed \
+                     generation"
+        )
+    )]
+    fn offer_after(
+        &self,
+        after_revision: Option<CheckpointRevision>,
+        lineage: CheckpointLineage,
+    ) -> Option<OfferAnswer> {
+        let revision = self.state.current_lsm.current();
+        let fence = self.state.assignment.current_binding().fence();
+        let offered = self.state.offered.lock();
+        let offered = offered.as_ref()?;
+        let descriptor = offered.descriptor;
+        if descriptor.lineage != lineage
+            || descriptor.revision != revision
+            || descriptor.fence != fence
         {
             return None;
         }
-        if after_revision.is_some_and(|after| {
-            nervix_models::CheckpointRevision::new(
-                sealed.descriptor.lineage,
-                sealed.descriptor.revision,
-            ) <= after
-        }) {
-            return Some(UsableSealedSnapshot { sealed: None });
+        if after_revision.is_some_and(|after| offered.revision() <= after) {
+            return Some(OfferAnswer::Current);
         }
-        Some(UsableSealedSnapshot {
-            sealed: Some(sealed),
-        })
+        let file = match &offered.contents {
+            OfferedContents::File(kept) => Some(kept.get()?),
+            OfferedContents::Rows { .. } => None,
+        };
+        Some(OfferAnswer::Newer { descriptor, file })
     }
 
     /// Every record this state holds, each with the branch it belongs to.
@@ -917,8 +1278,8 @@ impl MaterializedRelayStateRead {
     }
 }
 
-/// Whether the retained generation answers a requester, and with what. An answer of `None` inside
-/// means the requester is already current: no scan, no encoding, nothing to send.
+/// Whether the file saved last answers a requester, and with what. An answer of `None` inside means
+/// the requester is already current: no scan, no encoding, nothing to save.
 struct UsableSealedSnapshot {
     sealed: Option<SealedMaterializedSnapshot>,
 }
@@ -1158,7 +1519,7 @@ impl MaterializedRelaySnapshotInstaller {
                 self.read.state.installed_fence.store(restored.fence, Ordering::SeqCst);
                 self.read.state.installed_lineage.store(restored.lineage.raft_index(), Ordering::SeqCst);
                 self.read.state.current_lsm.adopt(restored.revision);
-                *self.read.state.sealed.lock() = None;
+                *self.read.state.offered.lock() = None;
                 Ok(())
             },
         );

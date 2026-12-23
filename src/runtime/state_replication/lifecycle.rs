@@ -162,7 +162,7 @@ impl Runtime {
             .state_snapshot_tasks
             .spawn(&placement.domain, async move {
                 runtime
-                    .persist_stopped_branch_state(&state, &store, &())
+                    .persist_stopped_branch_state(&state, &store, &(), AwaitedRoom::default())
                     .await;
             });
         // The snapshot tasks' owner keeps the write, and nothing here waits for it.

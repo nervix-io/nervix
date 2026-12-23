@@ -430,13 +430,13 @@ async fn each_end_announces_the_header_table_every_connection_starts_with() {
         .await;
 }
 
-/// An end that accepted a connection lets its peer open 129 streams at once, so it remembers the
-/// 258 streams it reset last, twice that as h2's default rule counts, and forgets the one it reset
+/// An end that accepted a connection lets its peer open 133 streams at once, so it remembers the
+/// 266 streams it reset last, twice that as h2's default rule counts, and forgets the one it reset
 /// before them.
 #[nervix_primitives::test]
-async fn an_accepting_end_remembers_the_258_streams_it_reset_last() {
+async fn an_accepting_end_remembers_the_266_streams_it_reset_last() {
     let (mut peer, _settings, end) = accepting_end().await;
-    let remembered = 258;
+    let remembered = 266;
     let mut reset = Vec::with_capacity(remembered + 1);
     for index in 0..=remembered {
         let stream = client_stream(index);
@@ -494,7 +494,7 @@ async fn a_dialing_end_remembers_as_many_reset_streams_as_its_class_gives() {
     for class in PoolClass::ALL {
         let remembered = match class {
             PoolClass::Management | PoolClass::Relay => 128,
-            PoolClass::Commands => 258,
+            PoolClass::Commands => 266,
             PoolClass::Replication | PoolClass::Bulk => 50,
         };
         let (mut client, driver, mut peer, _settings) = dialing_end(state, class).await;

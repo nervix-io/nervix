@@ -34,7 +34,7 @@ use super::{
     },
     published_generation::{Generation, PublishedGenerations},
     replicated_branch_state::{BranchSnapshotCodec, ReplicatedBranchState},
-    snapshot_staging::SnapshotStaging,
+    snapshot_staging::{SnapshotStaging, StagingAttempt, StagingReservation},
     vm_compile::{KeyProjectionKind, compile_named_key_projection},
 };
 
@@ -666,17 +666,18 @@ impl BranchSnapshotCodec for DeduplicatorSnapshotCodec {
         store: &RuntimeStateStore,
         _executor: &Executor,
         _staging: &SnapshotStaging,
-    ) -> RuntimeStateResult<Option<u64>> {
+        _room: Option<StagingReservation>,
+    ) -> RuntimeStateResult<StagingAttempt<Option<u64>>> {
         let snapshot = state
             .snapshot_after(Some(after_lsm))
             .change_context(RuntimeStateOperationError::Persistence)?;
         let Some(snapshot) = snapshot else {
-            return Ok(None);
+            return Ok(StagingAttempt::Finished(None));
         };
         store
             .persist_captured_snapshot(&state.placement, &snapshot)
             .change_context(RuntimeStateOperationError::Persistence)?;
-        Ok(Some(snapshot.lsm))
+        Ok(StagingAttempt::Finished(Some(snapshot.lsm)))
     }
 }
 

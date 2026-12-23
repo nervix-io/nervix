@@ -106,8 +106,9 @@ impl PoolClass {
         match self {
             Self::Management | Self::Relay => 64,
             // 32 shared command slots, as many again for each kind of request a partition's owner
-            // or a unit sends while shared ones wait for it, and one for a branch-table page.
-            Self::Commands => 129,
+            // or a unit sends while shared ones wait for it, one for a branch-table page, and four
+            // for the staging room backups reserve on the peer.
+            Self::Commands => 133,
             // One ordered append stream per follower, and room beside it for the ownership
             // handoff requests that share this pool.
             Self::Replication => 8,

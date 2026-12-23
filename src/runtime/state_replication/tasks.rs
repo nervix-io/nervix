@@ -356,6 +356,10 @@ impl Runtime {
     /// saved holds no timer. When the branch stops, the task saves what was published last,
     /// including when the branch task is gone and can no longer publish.
     ///
+    /// A save the staging area has no room for waits beside everything else the task does, so the
+    /// branch goes on publishing to its replicas meanwhile. The room then takes what the branch
+    /// published last by that time.
+    ///
     /// The task runs under the runtime's [`StateSnapshotTasks`], not under its branch task, so a
     /// runtime that stops waits for that last write. The handle this returns only lets a branch
     /// that stops in time wait for it too; dropping it leaves the task with the runtime.
@@ -382,6 +386,8 @@ impl Runtime {
             let mut publication_spacing: Option<Instant> = None;
             // A publication whose prompt save failed waits for the snapshot interval instead.
             let mut prompt_save_failed: Option<u64> = None;
+            // The staging room the next save waits for.
+            let mut awaited_room = AwaitedRoom::default();
             loop {
                 nervix_primitives::task::consume_budget().await;
                 let changed = state.changed().notified();
@@ -390,10 +396,16 @@ impl Runtime {
                 parameters.borrow_and_update();
                 let now = Instant::now();
                 cadence.follow(runtime.state_snapshot_interval(), now);
-                let unsaved = state.holds_unsaved_publication();
+                // While a save waits for room, no other one starts: the room takes whatever is
+                // published once it is there.
+                let awaiting_room = awaited_room.is_pending();
+                let unsaved = !awaiting_room && state.holds_unsaved_publication();
                 let published = state.published_revision();
                 if unsaved && state.persists_promptly() && prompt_save_failed != Some(published) {
-                    if !runtime.persist_branch_state(&state, &store, &reporter).await {
+                    let saved = runtime
+                        .persist_branch_state(&state, &store, &reporter, &mut awaited_room, None)
+                        .await;
+                    if !saved {
                         prompt_save_failed = Some(published);
                     }
                     continue;
@@ -419,13 +431,23 @@ impl Runtime {
                                     "failed to publish branch state during shutdown"
                                 );
                             }
-                            runtime.persist_stopped_branch_state(&state, &store, &reporter).await;
+                            runtime
+                                .persist_stopped_branch_state(&state, &store, &reporter, awaited_room)
+                                .await;
                             break;
                         }
                     }
                     _ = runtime_stopping.cancelled() => {
-                        runtime.persist_stopped_branch_state(&state, &store, &reporter).await;
+                        runtime
+                            .persist_stopped_branch_state(&state, &store, &reporter, awaited_room)
+                            .await;
                         break;
+                    }
+                    room = awaited_room.given(), if awaiting_room => {
+                        cadence.saved(Instant::now());
+                        let _saved = runtime
+                            .persist_branch_state(&state, &store, &reporter, &mut awaited_room, room)
+                            .await;
                     }
                     () = &mut changed => {}
                     _ = parameters.changed() => {}
@@ -451,7 +473,9 @@ impl Runtime {
                         sleep_until(save_at.unwrap_or(now))
                     ), if save_at.is_some() => {
                         cadence.saved(Instant::now());
-                        let _saved = runtime.persist_branch_state(&state, &store, &reporter).await;
+                        let _saved = runtime
+                            .persist_branch_state(&state, &store, &reporter, &mut awaited_room, None)
+                            .await;
                     }
                 }
             }
@@ -476,49 +500,69 @@ impl Runtime {
     }
 
     /// Write what a branch that has stopped published last, and offer the checkpoint to its
-    /// replicas.
+    /// replicas. Nothing else keeps that state, so the write waits for the staging room it needs,
+    /// from the place in the line `awaited_room` has where the branch's task already waited.
     pub(super) async fn persist_stopped_branch_state<R: SnapshotFailureReporter>(
         &self,
         state: &PublishedBranchState,
         store: &RuntimeStateStore,
         reporter: &R,
+        mut awaited_room: AwaitedRoom,
     ) {
         self.wait_for_slow_last_write(state.placement()).await;
-        let persisted = state
-            .persist_published(store, &self.inner.executor, &self.inner.snapshot_staging)
-            .await;
-        match persisted {
-            Ok(Some(lsm)) => self.announce_checkpoint(state.placement(), state.replication(), lsm),
-            Ok(None) => {}
-            Err(error) => {
-                if !R::REPORTS_FAILURES || reporter.failed(self) {
-                    warn!(
-                    kind = state.placement().kind.as_str(),
-                    error = %format_args!("{error:#}"),
-                    "failed to flush branch state snapshot during shutdown"
-                    );
+        let staging = &self.inner.snapshot_staging;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let room = awaited_room.given().await;
+            let persisted = state
+                .persist_published(store, &self.inner.executor, staging, room)
+                .await;
+            match persisted {
+                Ok(StagingAttempt::Short { needed }) => awaited_room.wait_for(staging, needed),
+                Ok(StagingAttempt::Finished(Some(lsm))) => {
+                    self.announce_checkpoint(state.placement(), state.replication(), lsm);
+                    return;
+                }
+                Ok(StagingAttempt::Finished(None)) => return,
+                Err(error) => {
+                    if !R::REPORTS_FAILURES || reporter.failed(self) {
+                        warn!(
+                            kind = state.placement().kind.as_str(),
+                            error = %format_args!("{error:#}"),
+                            "failed to flush branch state snapshot during shutdown"
+                        );
+                    }
+                    return;
                 }
             }
         }
     }
 
-    /// Write what a branch published last and has not saved yet, and offer the checkpoint to its
-    /// replicas.
+    /// Write what a branch published last and has not saved yet, in `room` where an earlier attempt
+    /// waited for it, and offer the checkpoint to its replicas. A save the staging area has no room
+    /// for leaves its wait in `awaited_room`. Returns whether the save did not fail.
     async fn persist_branch_state<R: SnapshotFailureReporter>(
         &self,
         state: &PublishedBranchState,
         store: &RuntimeStateStore,
         reporter: &R,
+        awaited_room: &mut AwaitedRoom,
+        room: Option<StagingReservation>,
     ) -> bool {
+        let staging = &self.inner.snapshot_staging;
         let persisted = state
-            .persist_published(store, &self.inner.executor, &self.inner.snapshot_staging)
+            .persist_published(store, &self.inner.executor, staging, room)
             .await;
         match persisted {
-            Ok(Some(lsm)) => {
+            Ok(StagingAttempt::Short { needed }) => {
+                awaited_room.wait_for(staging, needed);
+                true
+            }
+            Ok(StagingAttempt::Finished(Some(lsm))) => {
                 self.announce_checkpoint(state.placement(), state.replication(), lsm);
                 true
             }
-            Ok(None) => true,
+            Ok(StagingAttempt::Finished(None)) => true,
             Err(error) => {
                 if !R::REPORTS_FAILURES || reporter.failed(self) {
                     warn!(
@@ -532,11 +576,100 @@ impl Runtime {
         }
     }
 
+    /// Writes the relay records that changed since `state` was saved last, in `room` where an
+    /// earlier attempt waited for it, and offers the checkpoint to the relay's replicas.
+    async fn persist_relay_records(
+        &self,
+        state: &MaterializedRelayStatePersistence,
+        store: &Arc<RuntimeStateStore>,
+        room: Option<StagingReservation>,
+    ) -> error_stack::Result<StagingAttempt<()>, RuntimePersistenceError> {
+        if !state.is_dirty() {
+            return Ok(StagingAttempt::Finished(()));
+        }
+        let records = state.read();
+        let placement = records.placement().clone();
+        self.inner
+            .fault_injection
+            .pause_materialized_checkpoint_if_armed(&placement.domain, &placement.identifier)
+            .await;
+        let sealed = records
+            .try_seal_after(
+                &self.inner.executor,
+                &self.inner.snapshot_staging,
+                Some(state.last_persisted_revision()),
+                room,
+            )
+            .await
+            .change_context(RuntimePersistenceError::EncodeState)?;
+        let sealed = match sealed {
+            StagingAttempt::Finished(Some(sealed)) => sealed,
+            StagingAttempt::Finished(None) => return Ok(StagingAttempt::Finished(())),
+            StagingAttempt::Short { needed } => return Ok(StagingAttempt::Short { needed }),
+        };
+        let revision = nervix_models::CheckpointRevision::new(
+            sealed.descriptor.lineage,
+            sealed.descriptor.revision,
+        );
+        store
+            .publish_checkpoint_artifact(&placement, revision, sealed.artifact)
+            .await?;
+        state.record_persisted(revision);
+        self.announce_checkpoint(&placement, records.replication(), revision.lsm);
+        Ok(StagingAttempt::Finished(()))
+    }
+
+    /// Writes a stopped relay's records for the last time. Nothing else keeps them, so the write
+    /// waits for the staging room it needs, from the place in the line `awaited_room` has where the
+    /// relay's writer already waited. Only an enforced stop ends without that wait: it tears the
+    /// domain down now, and the relay keeps the checkpoint it saved before.
+    async fn persist_stopped_relay_records(
+        &self,
+        state: &MaterializedRelayStatePersistence,
+        store: &Arc<RuntimeStateStore>,
+        mut awaited_room: AwaitedRoom,
+    ) {
+        let placement = state.read().placement();
+        self.wait_for_slow_last_write(placement).await;
+        let enforced = self
+            .inner
+            .state_snapshot_tasks
+            .abandons_last_write(&placement.domain);
+        if enforced {
+            awaited_room = AwaitedRoom::default();
+        }
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let room = awaited_room.given().await;
+            match self.persist_relay_records(state, store, room).await {
+                Ok(StagingAttempt::Short { .. }) if enforced => {
+                    warn!(
+                        relay = %placement.identifier,
+                        "an enforced stop ended before the staging area had room for the relay's \
+                         last checkpoint"
+                    );
+                    return;
+                }
+                Ok(StagingAttempt::Short { needed }) => {
+                    awaited_room.wait_for(&self.inner.snapshot_staging, needed);
+                }
+                Ok(StagingAttempt::Finished(())) => return,
+                Err(error) => {
+                    warn!(
+                        error = format!("{error:#}"),
+                        "failed to flush materialized relay snapshot during shutdown"
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
     /// Start the checkpoint writer of a materialized relay's records on this node, its owner or one
     /// of its replicas, which writes them on every snapshot interval and once more when its
     /// [`CheckpointWriter`] tells it to: once its domain's stop has ended the relay's state task,
     /// which applies what the relay still delivers as it stops, and every other task that changes
-    /// the records.
+    /// the records. A save the staging area has no room for waits beside the writer's other events.
     pub(in crate::runtime) fn spawn_materialized_stream_snapshot_task(
         &self,
         state: MaterializedRelayStatePersistence,
@@ -545,94 +678,36 @@ impl Runtime {
         let mut cadence = SnapshotCadence::new(self.state_snapshot_interval(), Instant::now());
         let mut parameters = self.cluster_parameter_installs();
         let runtime = self.clone();
-        let executor = self.inner.executor.clone();
         let domain = state.read().placement().domain.clone();
         Some(self.inner.state_snapshot_tasks.spawn_checkpoint_writer(
             &domain,
             move |last_write| async move {
-                let flush_latest_snapshot =
-                    async |state: &MaterializedRelayStatePersistence,
-                           store: &Arc<RuntimeStateStore>| {
-                        if !state.is_dirty() {
-                            return Ok(None);
-                        }
-                        let checkpointed = state.read().placement();
-                        runtime
-                            .inner
-                            .fault_injection
-                            .pause_materialized_checkpoint_if_armed(
-                                &checkpointed.domain,
-                                &checkpointed.identifier,
-                            )
-                            .await;
-                        let last_persisted = state.last_persisted_revision();
-                        let sealed = state
-                            .read()
-                            .seal_after(
-                                &executor,
-                                &runtime.inner.snapshot_staging,
-                                Some(last_persisted),
-                            )
-                            .await;
-                        let sealed = match sealed {
-                            Ok(Some(sealed)) => sealed,
-                            Ok(None) => return Ok(None),
-                            Err(error) => {
-                                return Err(
-                                    error.change_context(RuntimePersistenceError::EncodeState)
-                                );
-                            }
-                        };
-                        let revision = nervix_models::CheckpointRevision::new(
-                            sealed.descriptor.lineage,
-                            sealed.descriptor.revision,
-                        );
-                        let placement = state.read().placement().clone();
-                        store
-                            .publish_checkpoint_artifact(&placement, revision, sealed.artifact)
-                            .await?;
-                        state.record_persisted(revision);
-                        Ok::<Option<u64>, Report<RuntimePersistenceError>>(Some(revision.lsm))
-                    };
+                // The staging room the next save waits for. While it does, no other save starts: the
+                // room takes the records as they stand once it is there.
+                let mut awaited_room = AwaitedRoom::default();
                 loop {
                     nervix_primitives::task::consume_budget().await;
                     parameters.borrow_and_update();
                     cadence.follow(runtime.state_snapshot_interval(), Instant::now());
-                    nervix_primitives::select! {
+                    let awaiting_room = awaited_room.is_pending();
+                    let room = nervix_primitives::select! {
                         _ = last_write.arrived() => break,
-                        _ = parameters.changed() => {}
-                        () = nervix_primitives::declare_timer!(cadence, "the materialized relay checkpoint writer saves the records once every state snapshot interval", sleep_until(cadence.due())) => {
-                            cadence.saved(Instant::now());
-                            match flush_latest_snapshot(&state, &store).await {
-                                Ok(Some(lsm)) => {
-                                    let materialized = state.read();
-                                    runtime.announce_checkpoint(
-                                        materialized.placement(), materialized.replication(), lsm,
-                                    );
-                                }
-                                Ok(None) => {}
-                                Err(error) => warn!(error = format!("{error:#}"), "failed to persist materialized relay snapshot"),
-                            }
+                        _ = parameters.changed() => continue,
+                        room = awaited_room.given(), if awaiting_room => room,
+                        () = nervix_primitives::declare_timer!(cadence, "the materialized relay checkpoint writer saves the records once every state snapshot interval", sleep_until(cadence.due())), if !awaiting_room => None,
+                    };
+                    cadence.saved(Instant::now());
+                    match runtime.persist_relay_records(&state, &store, room).await {
+                        Ok(StagingAttempt::Finished(())) => {}
+                        Ok(StagingAttempt::Short { needed }) => {
+                            awaited_room.wait_for(&runtime.inner.snapshot_staging, needed);
                         }
+                        Err(error) => warn!(error = format!("{error:#}"), "failed to persist materialized relay snapshot"),
                     }
                 }
-                let placement = state.read().placement().clone();
-                runtime.wait_for_slow_last_write(&placement).await;
-                match flush_latest_snapshot(&state, &store).await {
-                    Ok(Some(lsm)) => {
-                        let materialized = state.read();
-                        runtime.announce_checkpoint(
-                            materialized.placement(),
-                            materialized.replication(),
-                            lsm,
-                        );
-                    }
-                    Ok(None) => {}
-                    Err(error) => warn!(
-                        error = format!("{error:#}"),
-                        "failed to flush materialized relay snapshot during shutdown"
-                    ),
-                }
+                runtime
+                    .persist_stopped_relay_records(&state, &store, awaited_room)
+                    .await;
             },
         ))
     }

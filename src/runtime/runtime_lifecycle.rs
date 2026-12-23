@@ -396,22 +396,9 @@ impl Runtime {
         &self.inner.executor
     }
 
-    /// Reserve staging space for an artifact of exactly `length` bytes this node assembles, under
-    /// the same quota incoming snapshot transfers share.
-    pub(crate) async fn stage_artifact(
-        &self,
-        length: u64,
-    ) -> Result<StagedSnapshotWriter, Report<SnapshotStagingError>> {
-        self.inner.snapshot_staging.stage(length).await
-    }
-
-    /// Stages an artifact of `length` bytes, refusing rather than waiting when the node's staging
-    /// quota cannot hold it now.
-    pub(crate) async fn try_stage_artifact(
-        &self,
-        length: u64,
-    ) -> Result<StagedSnapshotWriter, Report<SnapshotStagingError>> {
-        self.inner.snapshot_staging.try_stage(length).await
+    /// The node's staging area, whose room every file the node assembles or receives shares.
+    pub(crate) fn snapshot_staging(&self) -> &SnapshotStaging {
+        &self.inner.snapshot_staging
     }
 
     pub(crate) fn dns(&self) -> Option<&DnsResolver> {

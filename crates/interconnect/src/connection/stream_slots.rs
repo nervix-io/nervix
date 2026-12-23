@@ -96,6 +96,10 @@ struct ManagementStreamSlotQuotas {
 /// 3. A claim on another partition may wait for what that partition's owner tells its followers.
 /// 4. A follower takes a complete table only after it has fetched the table's pages.
 ///
+/// A backup that reserves staging room may wait for every kind above: whoever holds the room gives
+/// it back once its own operation ends, and that operation may send any of them. No command waits
+/// for a reservation.
+///
 /// So no command should wait for one of its own kind or of a kind above it. The interconnect
 /// chapter names the three commands that still can.
 struct CommandsStreamSlotQuotas {
@@ -105,6 +109,7 @@ struct CommandsStreamSlotQuotas {
     branch_claim: StdArc<Semaphore>,
     branch_publication: StdArc<Semaphore>,
     branch_table: StdArc<Semaphore>,
+    staging_room: StdArc<Semaphore>,
 }
 
 struct BulkStreamSlotQuotas {
@@ -172,6 +177,17 @@ const COMMANDS_BRANCH_PUBLICATION_STREAMS: usize = COMMANDS_SHARED_STREAMS;
     )
 )]
 const COMMANDS_BRANCH_TABLE_STREAMS: usize = 1;
+/// Few, because only a backup that met a full staging area reserves room, on one node at a time.
+/// While every one of these streams waits, the next backup waits for a stream instead of for room.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the interconnect chapter reserves 4 of a commands connection's stream slots for \
+                  the staging room backups reserve on the peer"
+    )
+)]
+const COMMANDS_STAGING_ROOM_STREAMS: usize = 4;
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
@@ -183,7 +199,8 @@ const COMMANDS_BRANCH_TABLE_STREAMS: usize = 1;
 const COMMANDS_RESERVED_STREAMS: usize = COMMANDS_STATE_CLAIM_STREAMS
     + COMMANDS_BRANCH_CLAIM_STREAMS
     + COMMANDS_BRANCH_PUBLICATION_STREAMS
-    + COMMANDS_BRANCH_TABLE_STREAMS;
+    + COMMANDS_BRANCH_TABLE_STREAMS
+    + COMMANDS_STAGING_ROOM_STREAMS;
 const _: () = assert!(
     COMMANDS_SHARED_STREAMS + COMMANDS_RESERVED_STREAMS
         == PoolClass::Commands.stream_slots_per_connection(),
@@ -193,7 +210,8 @@ const _: () = assert!(
     COMMANDS_STATE_CLAIM_STREAMS > 0
         && COMMANDS_BRANCH_CLAIM_STREAMS > 0
         && COMMANDS_BRANCH_PUBLICATION_STREAMS > 0
-        && COMMANDS_BRANCH_TABLE_STREAMS > 0,
+        && COMMANDS_BRANCH_TABLE_STREAMS > 0
+        && COMMANDS_STAGING_ROOM_STREAMS > 0,
     "every command another one waits for must have a stream the other cannot take",
 );
 
@@ -520,6 +538,7 @@ impl StreamSlotPartition {
                     COMMANDS_BRANCH_PUBLICATION_STREAMS,
                 )),
                 branch_table: StdArc::new(Semaphore::new(COMMANDS_BRANCH_TABLE_STREAMS)),
+                staging_room: StdArc::new(Semaphore::new(COMMANDS_STAGING_ROOM_STREAMS)),
             });
         }
         if class == PoolClass::Replication {
@@ -592,6 +611,7 @@ impl CommandsStreamSlotQuotas {
             &self.branch_claim,
             &self.branch_publication,
             &self.branch_table,
+            &self.staging_room,
         ])
     }
 
@@ -602,6 +622,7 @@ impl CommandsStreamSlotQuotas {
             RequestSubquota::BranchClaim => Some(&self.branch_claim),
             RequestSubquota::BranchPublication => Some(&self.branch_publication),
             RequestSubquota::BranchTable => Some(&self.branch_table),
+            RequestSubquota::StagingRoom => Some(&self.staging_room),
             RequestSubquota::Append
             | RequestSubquota::Resource
             | RequestSubquota::Snapshot
@@ -624,6 +645,7 @@ impl CommandsStreamSlotQuotas {
                 COMMANDS_BRANCH_PUBLICATION_STREAMS,
             ),
             (RequestSubquota::BranchTable, COMMANDS_BRANCH_TABLE_STREAMS),
+            (RequestSubquota::StagingRoom, COMMANDS_STAGING_ROOM_STREAMS),
         ];
         let mut drained = Vec::with_capacity(quotas.len());
         for (subquota, capacity) in quotas {
@@ -664,7 +686,8 @@ impl ManagementStreamSlotQuotas {
             | RequestSubquota::BranchTable
             | RequestSubquota::BranchPublication
             | RequestSubquota::BranchClaim
-            | RequestSubquota::StateClaim => None,
+            | RequestSubquota::StateClaim
+            | RequestSubquota::StagingRoom => None,
         }
     }
 
@@ -713,7 +736,8 @@ impl ReplicationStreamSlotQuotas {
             | RequestSubquota::BranchTable
             | RequestSubquota::BranchPublication
             | RequestSubquota::BranchClaim
-            | RequestSubquota::StateClaim => None,
+            | RequestSubquota::StateClaim
+            | RequestSubquota::StagingRoom => None,
         }
     }
 
@@ -754,7 +778,8 @@ impl BulkStreamSlotQuotas {
             | RequestSubquota::BranchTable
             | RequestSubquota::BranchPublication
             | RequestSubquota::BranchClaim
-            | RequestSubquota::StateClaim => None,
+            | RequestSubquota::StateClaim
+            | RequestSubquota::StagingRoom => None,
         }
     }
 

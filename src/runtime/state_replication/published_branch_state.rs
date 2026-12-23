@@ -105,17 +105,25 @@ impl PublishedBranchState {
         }
     }
 
-    /// Persist the selected owner's latest publication, including after its branch task ends.
+    /// Persist the selected owner's latest publication, including after its branch task ends, in
+    /// `room` where an earlier attempt waited for it.
     pub(super) async fn persist_published(
         &self,
         store: &RuntimeStateStore,
         executor: &Executor,
         staging: &SnapshotStaging,
-    ) -> RuntimeStateResult<Option<u64>> {
+        room: Option<StagingReservation>,
+    ) -> RuntimeStateResult<StagingAttempt<Option<u64>>> {
         match self {
-            Self::Deduplicator(state) => state.persist_published(store, executor, staging).await,
-            Self::Inferencer(state) => state.persist_published(store, executor, staging).await,
-            Self::WindowProcessor(state) => state.persist_published(store, executor, staging).await,
+            Self::Deduplicator(state) => {
+                state.persist_published(store, executor, staging, room).await
+            }
+            Self::Inferencer(state) => {
+                state.persist_published(store, executor, staging, room).await
+            }
+            Self::WindowProcessor(state) => {
+                state.persist_published(store, executor, staging, room).await
+            }
         }
     }
 }

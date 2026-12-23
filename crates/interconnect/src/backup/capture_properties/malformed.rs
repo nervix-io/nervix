@@ -91,9 +91,33 @@ fn bolero_backup_capture_messages_refuse_damage_or_round_trip() {
                 let executor = Executor::default();
                 let capture = &case.capture;
                 let class = CaptureDomainStateRequest::CLASS;
-                case.check(&executor, class, capture.capture()).await;
-                case.check(&executor, class, Ok::<(), RemoteOperationFailure>(()))
-                    .await;
+                for purpose in [CapturePurpose::Stage, CapturePurpose::Measure] {
+                    nervix_primitives::task::consume_budget().await;
+                    let mut request = capture.capture();
+                    request.purpose = purpose;
+                    case.check(&executor, class, request).await;
+                }
+                for captured in capture.captures() {
+                    nervix_primitives::task::consume_budget().await;
+                    let answer = Ok::<_, RemoteOperationFailure>(captured);
+                    case.check(&executor, class, answer).await;
+                }
+                case.check(
+                    &executor,
+                    ReserveCaptureRoom::CLASS,
+                    capture.reservation(capture.length),
+                )
+                .await;
+                for answer in capture.reservations() {
+                    nervix_primitives::task::consume_budget().await;
+                    case.check(&executor, ReserveCaptureRoom::CLASS, answer)
+                        .await;
+                }
+                for release in capture.releases() {
+                    nervix_primitives::task::consume_budget().await;
+                    case.check(&executor, ReleaseCapturedSections::CLASS, release)
+                        .await;
+                }
                 for step in DRAIN_STEPS {
                     nervix_primitives::task::consume_budget().await;
                     case.check(&executor, DRAIN_CLASS, capture.drain(step))
@@ -127,8 +151,8 @@ fn bolero_backup_capture_messages_refuse_damage_or_round_trip() {
                 }
                 for failure in capture.failures() {
                     nervix_primitives::task::consume_budget().await;
-                    case.check(&executor, class, Err::<(), _>(failure.clone()))
-                        .await;
+                    let answer = Err::<DomainStateCapture, _>(failure.clone());
+                    case.check(&executor, class, answer).await;
                     case.check(
                         &executor,
                         DRAIN_CLASS,

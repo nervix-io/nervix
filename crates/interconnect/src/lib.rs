@@ -90,7 +90,7 @@ pub use client_endpoints::{
 };
 pub use connection::{
     ChargedItem, DuplexCodec, DuplexItems, DuplexReceiver, DuplexResponses, DuplexSendProgress,
-    DuplexSender, EncodedMessage, IncomingByteStream, MemberLink, RelayAdmission,
+    DuplexSender, EncodedMessage, IncomingByteStream, MemberLink, ReceivedChunk, RelayAdmission,
     RelayCancellationGuard, RelaySendProgress,
 };
 pub use entropy::TransportEntropy;

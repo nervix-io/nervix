@@ -27,6 +27,8 @@
 mod checkpoint_reader;
 #[path = "materialized_container_memory.rs"]
 mod container_memory;
+#[path = "materialized_container_writer.rs"]
+mod container_writer;
 
 use std::{
     io::{Read as _, Write as _},
@@ -47,6 +49,7 @@ use container_memory::{
     empty_section_length, header_bytes, identity_kept_bound, identity_kept_bytes,
     identity_open_scratch,
 };
+pub(in crate::runtime) use container_writer::{ContainerParts, ContainerPlan, SealedContainer};
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_execution::{
@@ -62,9 +65,7 @@ use thiserror::Error;
 use super::snapshot_staging::StagedArtifactReader;
 use super::{
     BranchKey,
-    snapshot_staging::{
-        SnapshotStaging, StagedArtifact, StagedPieces, StagedPiecesMark, StagedSnapshot,
-    },
+    snapshot_staging::{StagedArtifact, StagedSnapshot},
 };
 use crate::runtime_schema::{
     ArrowBodyError, RowsLayout, RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeRow,
@@ -597,42 +598,9 @@ impl MaterializedGeneration {
         &self.records
     }
 
-    /// Seal this generation into one container: a header, then a bounded identity record and a
-    /// bounded Arrow section for each group of records.
-    ///
-    /// The encoding runs behind the data-path semaphore and holds no mutation lock, so updates and
-    /// deletions continue against the live state while this immutable generation is written out.
-    pub(in crate::runtime) async fn seal(
-        &self,
-        executor: &Executor,
-        staging: &SnapshotStaging,
-    ) -> Result<SealedMaterializedSnapshot, Report<MaterializedSnapshotError>> {
-        let mut container =
-            SealedContainerPieces::new(staging, self.revision, self.fence, self.branch_generation);
-        container.append_generation(executor, self).await?;
-        let artifact = container
-            .finish(executor)
-            .await?
-            .concatenate(executor)
-            .await
-            .change_context(MaterializedSnapshotError::Execution)?;
-        let artifact = Arc::new(artifact);
-        Ok(SealedMaterializedSnapshot {
-            descriptor: SealedSnapshotDescriptor {
-                length: artifact.length(),
-                digest: artifact.digest(),
-                lineage: nervix_models::CheckpointLineage::new(0),
-                revision: self.revision,
-                fence: self.fence,
-                branch_generation: self.branch_generation,
-            },
-            artifact,
-        })
-    }
-
     /// The bounded resident container a window checkpoint nests inside its own admitted payload,
     /// or an inspection page carries, with the layout it was written in. Materialized relay
-    /// persistence and transfer call `seal`, which retains a file instead.
+    /// persistence and transfer call [`Self::seal_into`], which retains a file instead.
     pub(in crate::runtime) async fn encode_resident_container(
         &self,
         executor: &Executor,
@@ -667,7 +635,7 @@ impl MaterializedGeneration {
         charges: &mut EncodingCharges,
     ) -> Result<ResidentContainer, Report<MaterializedSnapshotError>> {
         let framing = empty_section_length(&self.schema)?;
-        let groups = self.groups(executor, framing)?;
+        let groups = self.groups(executor, framing)?.groups;
         let mut sections = Vec::new();
         let mut group_layouts = Vec::with_capacity(groups.len());
         for group in &groups {
@@ -718,7 +686,7 @@ impl MaterializedGeneration {
         &self,
         executor: &Executor,
         framing: u64,
-    ) -> Result<Vec<Range<usize>>, Report<MaterializedSnapshotError>> {
+    ) -> Result<RecordGroups, Report<MaterializedSnapshotError>> {
         self.groups_within(
             framing,
             executor.limits().snapshot_record_bytes.as_u64(),
@@ -747,7 +715,9 @@ impl MaterializedGeneration {
         section_limit: u64,
     ) -> Result<Vec<Range<usize>>, Report<MaterializedSnapshotError>> {
         let framing = empty_section_length(&self.schema)?;
-        self.groups_within(framing, identity_limit, section_limit)
+        Ok(self
+            .groups_within(framing, identity_limit, section_limit)?
+            .groups)
     }
 
     fn groups_within(
@@ -755,20 +725,23 @@ impl MaterializedGeneration {
         framing: u64,
         identity_limit: u64,
         section_limit: u64,
-    ) -> Result<Vec<Range<usize>>, Report<MaterializedSnapshotError>> {
-        let mut groups = Vec::new();
+    ) -> Result<RecordGroups, Report<MaterializedSnapshotError>> {
+        let mut grouped = RecordGroups {
+            groups: Vec::new(),
+            framed: 0,
+        };
         let mut start = 0;
         let mut fill = GroupFill::new(&self.schema, framing, identity_limit, section_limit)?;
         for (index, record) in self.records.iter().enumerate() {
-            if fill.add(record)? {
-                groups.push(start..index);
+            if let Some(framed) = fill.add(record)? {
+                grouped.push(start..index, framed)?;
                 start = index;
             }
         }
         if start < self.records.len() {
-            groups.push(start..self.records.len());
+            grouped.push(start..self.records.len(), fill.framed()?)?;
         }
-        Ok(groups)
+        Ok(grouped)
     }
 
     async fn seal_identities(
@@ -907,6 +880,28 @@ impl MaterializedGeneration {
     }
 }
 
+/// Records split into groups that each seal into one identity record and one Arrow section.
+struct RecordGroups {
+    groups: Vec<Range<usize>>,
+    /// The most bytes the framed sections of every group take together.
+    framed: u64,
+}
+
+impl RecordGroups {
+    fn push(
+        &mut self,
+        group: Range<usize>,
+        framed: u64,
+    ) -> Result<(), Report<MaterializedSnapshotError>> {
+        self.groups.push(group);
+        self.framed = self
+            .framed
+            .checked_add(framed)
+            .ok_or_else(|| Report::new(MaterializedSnapshotError::Admission))?;
+        Ok(())
+    }
+}
+
 /// Archives `identities` into `section`, giving rkyv's serializer an arena of `arena` bytes, which
 /// its one block holds when the identities' resolvers fit it, as the seal's charge counts.
 fn archive_identities(
@@ -928,202 +923,6 @@ fn archive_identities(
         "archiving the identities outgrew the arena block their seal was charged"
     );
     Ok(writer.into_inner())
-}
-
-/// One sealed container staged group by group on quota-owned disk.
-///
-/// Each group's identity record and Arrow section are staged as soon as they are encoded, so their
-/// bulk charge ends there and the container never exists whole in memory. `finish` places the
-/// header, which counts every record and group, ahead of the groups.
-pub(in crate::runtime) struct SealedContainerPieces {
-    revision: u64,
-    fence: u64,
-    branch_generation: u64,
-    records: u64,
-    groups: u32,
-    sections: StagedPieces,
-}
-
-/// What a container under assembly held at one moment: its counted records and groups, and where
-/// its staged sections ended.
-#[derive(Debug, Clone, Copy)]
-struct SealedContainerMark {
-    records: u64,
-    groups: u32,
-    sections: StagedPiecesMark,
-}
-
-impl SealedContainerPieces {
-    pub(in crate::runtime) fn new(
-        staging: &SnapshotStaging,
-        revision: u64,
-        fence: u64,
-        branch_generation: u64,
-    ) -> Self {
-        Self {
-            revision,
-            fence,
-            branch_generation,
-            records: 0,
-            groups: 0,
-            sections: StagedPieces::new(staging.clone()),
-        }
-    }
-
-    /// Seal every bounded group of `generation` behind the groups already staged.
-    pub(in crate::runtime) async fn append_generation(
-        &mut self,
-        executor: &Executor,
-        generation: &MaterializedGeneration,
-    ) -> Result<(), Report<MaterializedSnapshotError>> {
-        let framing = empty_section_length(&generation.schema)?;
-        for group in generation.groups(executor, framing)? {
-            nervix_primitives::task::consume_budget().await;
-            let identities = generation.seal_identities(executor, &group).await?;
-            self.stage_section(executor, identities).await?;
-            let columns = generation
-                .seal_columns_with(executor, &group, framing, &mut EncodingCharges::Pools)
-                .await?;
-            self.stage_section(executor, columns).await?;
-            self.count_group(group.len())?;
-        }
-        Ok(())
-    }
-
-    /// Append the records of `generation`, whose Arrow columns `columns` already holds as one
-    /// section of the generation's schema, such as a group read from an archive.
-    ///
-    /// The records stay one group, with `columns` as its section, when their identities fit one
-    /// identity record and `columns` fits one section. Otherwise they are sealed in bounded groups
-    /// of their own, whose columns are projected again.
-    ///
-    /// An append that fails stages nothing: the container is as it was before, so a caller the
-    /// node refused only for room can release what it holds and append the same records again.
-    pub(in crate::runtime) async fn append_encoded(
-        &mut self,
-        executor: &Executor,
-        generation: &MaterializedGeneration,
-        columns: ChargedBytes,
-    ) -> Result<(), Report<MaterializedSnapshotError>> {
-        let mark = SealedContainerMark {
-            records: self.records,
-            groups: self.groups,
-            sections: self.sections.mark(),
-        };
-        let appended = self
-            .append_encoded_groups(executor, generation, columns)
-            .await;
-        if appended.is_err() {
-            self.records = mark.records;
-            self.groups = mark.groups;
-            self.sections.rewind(mark.sections);
-        }
-        appended
-    }
-
-    /// The groups [`Self::append_encoded`] stages, without its return to the state before a
-    /// failure.
-    async fn append_encoded_groups(
-        &mut self,
-        executor: &Executor,
-        generation: &MaterializedGeneration,
-        columns: ChargedBytes,
-    ) -> Result<(), Report<MaterializedSnapshotError>> {
-        let records = generation.records.len();
-        if records == 0 {
-            return Ok(());
-        }
-        let identity_limit = executor.limits().snapshot_record_bytes.as_u64();
-        let section_limit = executor.limits().snapshot_section_bytes.as_u64();
-        // A count that does not fit a u64 is past every limit there is.
-        let mut identities = Some(IdentityTally::default());
-        for record in generation.records.iter() {
-            if let Some(tally) = &mut identities
-                && tally.add(&record.branch).is_err()
-            {
-                identities = None;
-            }
-        }
-        let columns_bytes: u64 = columns.len().arch_into();
-        let identity_bytes = match identities {
-            Some(tally) => tally.section().ok(),
-            None => None,
-        };
-        let fits = match identity_bytes {
-            Some(bytes) => bytes <= identity_limit && columns_bytes <= section_limit,
-            None => false,
-        };
-        if !fits {
-            return self.append_generation(executor, generation).await;
-        }
-        let identities = generation.seal_identities(executor, &(0..records)).await?;
-        self.stage_section(executor, identities).await?;
-        self.stage_section(
-            executor,
-            SealedSection {
-                kind: SealedSectionKind::RecordColumns,
-                bytes: columns,
-            },
-        )
-        .await?;
-        self.count_group(records)
-    }
-
-    /// Stage one section and the frame that names its kind and length.
-    async fn stage_section(
-        &mut self,
-        executor: &Executor,
-        section: SealedSection,
-    ) -> Result<(), Report<MaterializedSnapshotError>> {
-        let frame = section_frame(section.kind, section.bytes.len())?;
-        // A frame is five bytes, staged at once. It takes no charge of its own: a wait for one
-        // would hold its section's charge while it waited.
-        let frame = ChargedBytes::from_owned(frame, executor.charge_nothing(MemoryClass::Bulk));
-        self.sections
-            .stage(frame)
-            .await
-            .change_context(MaterializedSnapshotError::Execution)?;
-        self.sections
-            .stage(section.bytes)
-            .await
-            .change_context(MaterializedSnapshotError::Execution)
-    }
-
-    fn count_group(&mut self, records: usize) -> Result<(), Report<MaterializedSnapshotError>> {
-        let records: u64 = records.arch_into();
-        self.records = self.records.checked_add(records).ok_or_else(|| {
-            MaterializedSnapshotError::encoding("the snapshot record count is unaddressable")
-        })?;
-        self.groups = self
-            .groups
-            .checked_add(1)
-            .ok_or_else(|| MaterializedSnapshotError::encoding("too many snapshot groups"))?;
-        Ok(())
-    }
-
-    /// The header, followed by every staged group, in container order.
-    pub(in crate::runtime) async fn finish(
-        self,
-        executor: &Executor,
-    ) -> Result<StagedPieces, Report<MaterializedSnapshotError>> {
-        let header = materialized_container_header(
-            self.revision,
-            self.fence,
-            self.branch_generation,
-            self.records,
-            self.groups,
-        )?;
-        let header = executor
-            .charge_owned(MemoryClass::Bulk, header)
-            .await
-            .change_context(MaterializedSnapshotError::Admission)?;
-        let mut pieces = self.sections;
-        pieces
-            .stage_first(header)
-            .await
-            .change_context(MaterializedSnapshotError::Execution)?;
-        Ok(pieces)
-    }
 }
 
 /// Native framing for a generation assembled from bounded external column sections.

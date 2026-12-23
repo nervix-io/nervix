@@ -23,7 +23,7 @@ use super::{
     inferencer::NativeGeneration,
     published_generation::{Generation, PublishedGenerations},
     replicated_branch_state::{BranchSnapshotCodec, ReplicatedBranchState},
-    snapshot_staging::SnapshotStaging,
+    snapshot_staging::{SnapshotStaging, StagingAttempt, StagingReservation},
 };
 use crate::{
     inferencer_state_snapshot::{BranchSnapshot, Snapshot},
@@ -211,9 +211,10 @@ impl BranchSnapshotCodec for InferencerSnapshotCodec {
         store: &RuntimeStateStore,
         executor: &Executor,
         _staging: &SnapshotStaging,
-    ) -> RuntimeStateResult<Option<u64>> {
+        _room: Option<StagingReservation>,
+    ) -> RuntimeStateResult<StagingAttempt<Option<u64>>> {
         let Some(published) = state.generations.load_after(Some(after_lsm)) else {
-            return Ok(None);
+            return Ok(StagingAttempt::Finished(None));
         };
         let (snapshot, charge) = ReplicatedInferencerState::snapshot_of(
             state.placement.checkpoint_lineage.current(),
@@ -227,6 +228,6 @@ impl BranchSnapshotCodec for InferencerSnapshotCodec {
             .persist_owned_snapshot(&state.placement, snapshot, charge)
             .await
             .change_context(RuntimeStateOperationError::Persistence)?;
-        Ok(written.then_some(revision))
+        Ok(StagingAttempt::Finished(written.then_some(revision)))
     }
 }

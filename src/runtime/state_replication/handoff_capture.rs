@@ -213,8 +213,8 @@ impl Runtime {
             .collect::<Vec<_>>();
         for (placement, state) in materialized {
             nervix_primitives::task::consume_budget().await;
-            let sealed = state
-                .seal_after(&self.inner.executor, &self.inner.snapshot_staging, None)
+            let snapshot = state
+                .persisted_entry(&self.inner.executor, &self.inner.snapshot_staging)
                 .await
                 .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?
                 .ok_or_else(|| {
@@ -222,13 +222,7 @@ impl Runtime {
                         "the materialized relay state produced no checkpoint generation",
                     )
                 })?;
-            checkpoints.push((
-                placement,
-                sealed
-                    .into_persisted_entry(&self.inner.executor)
-                    .await
-                    .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?,
-            ));
+            checkpoints.push((placement, snapshot));
         }
         #[cfg_attr(
             nervix_lint,

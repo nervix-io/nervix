@@ -516,7 +516,12 @@ async fn a_released_branch_its_partition_removes_leaves_no_tensors() {
                 .expect("the bounded plan has a snapshot size"),
         )));
         state
-            .persist_published(&store, runtime.executor(), &runtime.inner.snapshot_staging)
+            .persist_published(
+                &store,
+                runtime.executor(),
+                &runtime.inner.snapshot_staging,
+                None,
+            )
             .await
             .expect("a branch saves its tensors");
         runtime.publish_state_replication_route(placement, ReplicatedState::Inferencer(state));

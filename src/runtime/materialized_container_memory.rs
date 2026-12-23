@@ -33,6 +33,7 @@ use std::mem::size_of;
 use arch_into::ArchInto as _;
 use arrow_schema::Schema as ArrowSchema;
 use error_stack::{Report, ResultExt as _};
+use meticulous::OptionExt as _;
 use nervix_execution::{ChargedBytes, CpuSemaphore, Executor, MemoryClass, Reservation};
 use nervix_models::{InheritedRemoteBranchKey, RemoteRuntimeElementValue, RemoteRuntimeField};
 
@@ -440,6 +441,27 @@ fn section_bound(
     SectionEncoding::encoded_bound(body, framing).ok_or_else(too_large)
 }
 
+/// What one group's sections of `identities` and `columns` bytes take in a container, each behind
+/// its frame.
+fn framed_sections(
+    identities: u64,
+    columns: u64,
+) -> Result<u64, Report<MaterializedSnapshotError>> {
+    let too_large = || Report::new(MaterializedSnapshotError::Admission);
+    let frame: u64 = SECTION_FRAME_BYTES.arch_into();
+    let identities = identities.checked_add(frame).ok_or_else(too_large)?;
+    let columns = columns.checked_add(frame).ok_or_else(too_large)?;
+    identities.checked_add(columns).ok_or_else(too_large)
+}
+
+/// What a container's framed header takes, which is the same for every container.
+pub(super) fn framed_header_bytes() -> u64 {
+    let frame: u64 = CONTAINER_FRAME_BYTES.arch_into();
+    frame
+        .checked_add(header_bytes())
+        .assured("a twelve-byte frame and a header of five numbers fit a u64")
+}
+
 /// The shape of a sealed container that a reader admits memory for before it holds any of the
 /// container: how many records it carries, and the exact length of each group's sections, in
 /// container order.
@@ -763,21 +785,31 @@ impl GroupFill {
         })
     }
 
-    /// Adds `record`, and whether it closes the open group and starts the next one.
+    /// Adds `record`. When it closes the open group and starts the next one, the answer is the most
+    /// bytes the closed group's framed sections take.
     pub(super) fn add(
         &mut self,
         record: &MaterializedGenerationRecord,
-    ) -> Result<bool, Report<MaterializedSnapshotError>> {
+    ) -> Result<Option<u64>, Report<MaterializedSnapshotError>> {
         if self.open && !self.fits(record)? {
+            let closed = self.framed()?;
             self.start(record)?;
-            return Ok(true);
+            return Ok(Some(closed));
         }
         if self.open {
             self.join();
         } else {
             self.start(record)?;
         }
-        Ok(false)
+        Ok(None)
+    }
+
+    /// The most bytes the open group's two sections take behind their frames.
+    pub(super) fn framed(&self) -> Result<u64, Report<MaterializedSnapshotError>> {
+        framed_sections(
+            self.identities.section()?,
+            section_bound(&self.columns, self.framing)?,
+        )
     }
 
     /// Whether `record` joins the open group within both bounds, leaving the group with it as the
@@ -1164,18 +1196,10 @@ impl GroupSteps {
             .checked_add(encoded)
             .ok_or_else(too_large)?;
         let kept = kept.checked_add(encoded).ok_or_else(too_large)?;
-        let section_frames: u64 = SECTION_FRAME_BYTES.arch_into();
-        let framed = section_frames
-            .checked_mul(2)
-            .ok_or_else(too_large)?
-            .checked_add(identities.section)
-            .ok_or_else(too_large)?
-            .checked_add(encoded)
-            .ok_or_else(too_large)?;
         Ok(GroupSteps {
             peak: identity_step.max(column_step),
             kept,
-            framed,
+            framed: framed_sections(identities.section, encoded)?,
         })
     }
 

@@ -38,7 +38,7 @@ use super::{
     RuntimeStateResult, RuntimeStateStore,
     branch_checkpoint_catalog::{BranchCheckpointCatalog, CatalogRegistration},
     published_generation::PublishedGenerations,
-    snapshot_staging::SnapshotStaging,
+    snapshot_staging::{SnapshotStaging, StagingAttempt, StagingReservation},
 };
 
 /// The state-specific persistence boundary for an immutable branch generation.
@@ -56,13 +56,20 @@ use super::{
 pub(super) trait BranchSnapshotCodec: Debug + Send + Sync + Sized + 'static {
     type Published: Debug + Send + Sync + 'static;
 
+    /// Writes the generation published after `after_lsm` and returns its revision, or nothing when
+    /// there is none.
+    ///
+    /// A generation too large to encode in memory goes through a staged file. It takes `room`, which
+    /// the caller waited for, or what the staging area has now, and otherwise answers how much room
+    /// to wait for.
     fn persist_after(
         state: &ReplicatedBranchState<Self>,
         after_lsm: u64,
         store: &RuntimeStateStore,
         executor: &Executor,
         staging: &SnapshotStaging,
-    ) -> impl Future<Output = RuntimeStateResult<Option<u64>>> + Send;
+        room: Option<StagingReservation>,
+    ) -> impl Future<Output = RuntimeStateResult<StagingAttempt<Option<u64>>>> + Send;
 }
 
 /// The state one branch keeps beyond the task that alone changes its live processor state.
@@ -206,6 +213,7 @@ impl<C: BranchSnapshotCodec> ReplicatedBranchState<C> {
     ///
     /// This remains usable after the branch task has ended. An unsuccessful write never advances
     /// persistence progress, and writing an earlier captured generation cannot move it backwards.
+    /// A write the staging area has no room for holds nothing while its caller waits for that room.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -219,11 +227,12 @@ impl<C: BranchSnapshotCodec> ReplicatedBranchState<C> {
         store: &RuntimeStateStore,
         executor: &Executor,
         staging: &SnapshotStaging,
-    ) -> RuntimeStateResult<Option<u64>> {
+        room: Option<StagingReservation>,
+    ) -> RuntimeStateResult<StagingAttempt<Option<u64>>> {
         let after_lsm = self.generations.last_persisted_lsm();
-        let persisted = C::persist_after(self, after_lsm, store, executor, staging).await?;
-        if let Some(revision) = persisted {
-            self.generations.record_persisted(revision);
+        let persisted = C::persist_after(self, after_lsm, store, executor, staging, room).await?;
+        if let StagingAttempt::Finished(Some(revision)) = &persisted {
+            self.generations.record_persisted(*revision);
         }
         Ok(persisted)
     }

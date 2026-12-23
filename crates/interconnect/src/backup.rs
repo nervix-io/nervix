@@ -1,9 +1,9 @@
 //! Typed node-to-node requests for a domain backup cut and restore state installation.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** The capture, inventory, section fetch, and state install wire contracts and their
-//!   pool, quota, deadline, and coordination identity declarations, and the drain questions and
-//!   view the drain exchange carries for a cut.
+//! - **Owns.** The capture, staging room, inventory, section fetch, and state install wire
+//!   contracts and their pool, quota, deadline, and coordination identity declarations, and the
+//!   drain questions and view the drain exchange carries for a cut.
 //! - **Depends on.** The authenticated request surface and typed vocabulary identities.
 //! - **Must not know.** Archive encoding, owner staging, or how a restored graph runs.
 
@@ -17,6 +17,7 @@
 
 use nervix_models::{CoordinationIdentity, DomainName, RestoreStateAuthority};
 use rkyv::{Archive, Deserialize, Serialize};
+use thiserror::Error;
 
 /// The complete checkpoint set a receiving node must validate before replacing domain state.
 #[derive(Debug, Clone, Copy, Default, Archive, Serialize, Deserialize, PartialEq, Eq)]
@@ -27,7 +28,7 @@ pub struct RestoreStateInventory {
 
 use crate::{
     InterconnectRequest, InterconnectStreamRequest, PoolClass, RemoteOperationFailure,
-    RequestSubquota, StatePlacementEnvelope,
+    RequestAnswer, RequestSubquota, StatePlacementEnvelope,
 };
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
@@ -36,6 +37,77 @@ pub struct CaptureDomainStateRequest {
     pub domain: DomainName,
     pub revision: u64,
     pub quiesced: bool,
+    pub purpose: CapturePurpose,
+}
+
+/// What a node does with its share of a cut.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum CapturePurpose {
+    /// Stage its sections, which the coordinator then fetches.
+    Stage,
+    /// Only count them, so that the coordinator learns how much staging room they take. The
+    /// inventory names the counted sections, and none of them can be fetched.
+    Measure,
+}
+
+/// What came of a node's share of a cut.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum DomainStateCapture {
+    /// The node staged the sections its inventory names.
+    Staged,
+    /// The node counted the sections its inventory names. Staging them takes `room`.
+    Measured { room: CaptureRoom },
+    /// The node's staging area has no room for the sections now. The node keeps none of them.
+    NoRoomNow,
+}
+
+/// The files a node's share of a cut stages, and how much the node's whole staging area holds.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CaptureRoom {
+    /// The length of the one file that holds every section.
+    pub sections_bytes: u64,
+    /// The length of the largest stored checkpoint the node copies out of its store to read it,
+    /// absent when it reads none. One such copy exists at a time, beside the sections.
+    pub largest_copy_bytes: Option<u64>,
+    /// A share that needs more than this never fits on the node.
+    pub area_bytes: u64,
+}
+
+/// A backup's coordinator asks a node to keep `room_bytes` of its staging area for what
+/// `coordination` captures there. The node answers once the room is promised, however long whoever
+/// holds it now needs it, and keeps it until the coordinator releases it.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReserveCaptureRoom {
+    pub coordination: CoordinationIdentity,
+    pub room_bytes: u64,
+}
+
+impl InterconnectRequest for ReserveCaptureRoom {
+    type Response = Result<(), StagingRoomRefusal>;
+    const NAME: &'static str = "backup_reserve_capture_room";
+    const CLASS: PoolClass = PoolClass::Commands;
+    const SUBQUOTA: RequestSubquota = RequestSubquota::StagingRoom;
+    const ANSWER: RequestAnswer = RequestAnswer::Held;
+
+    fn coordination_identity(&self) -> Option<&CoordinationIdentity> {
+        Some(&self.coordination)
+    }
+}
+
+/// Why a node promises a backup no staging room. Waiting changes neither answer.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq, Error)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "the fixed wire response says why a node promised no staging room"
+    )
+)]
+pub enum StagingRoomRefusal {
+    #[error("the asking node is not the current leader")]
+    NotLeader,
+    #[error("{asked_bytes} bytes are more than its whole staging area of {area_bytes} bytes")]
+    LargerThanArea { asked_bytes: u64, area_bytes: u64 },
 }
 
 /// A node's complete admitted-work view during the backup's domain drain.
@@ -95,7 +167,7 @@ pub struct BackupCutDrainRequest {
 }
 
 impl InterconnectRequest for CaptureDomainStateRequest {
-    type Response = Result<(), RemoteOperationFailure>;
+    type Response = Result<DomainStateCapture, RemoteOperationFailure>;
     const NAME: &'static str = "backup_capture_domain_state";
     const CLASS: PoolClass = PoolClass::Management;
 
@@ -146,13 +218,22 @@ impl InterconnectRequest for CaptureInventoryRequest {
     }
 }
 
-/// A coordinator's backup of `domain` ended: the owner releases every section `coordination`
-/// staged there and still holds, so a backup that ended before fetching them gives their staging
-/// room back at once.
+/// A coordinator needs what `coordination` keeps on the node no longer, so the node gives its
+/// staging room back at once.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReleaseCapturedSections {
     pub coordination: CoordinationIdentity,
-    pub domain: DomainName,
+    pub released: ReleasedCapture,
+}
+
+/// What a coordinator needs no longer.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ReleasedCapture {
+    /// The sections of one domain, which it fetched or no longer wants. The room reserved for the
+    /// coordination stays for the domains that follow.
+    Domain(DomainName),
+    /// The sections of every domain, and the room reserved for them.
+    Everything,
 }
 
 impl InterconnectRequest for ReleaseCapturedSections {
@@ -197,21 +278,39 @@ pub struct InstallRestoredStateRequest {
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub enum InstallRestoredStateAction {
-    Publish {
-        inventory: RestoreStateInventory,
-    },
-    Begin {
-        placement: StatePlacementEnvelope,
-        branch_fingerprint: Option<[u8; 32]>,
-        revision: u64,
-        length: u64,
-        digest: [u8; 32],
-    },
+    Publish { inventory: RestoreStateInventory },
     Chunk {
         offset: u64,
         payload: Vec<u8>,
     },
     Finish,
+}
+
+/// Starts the upload of one restored checkpoint, whose chunks follow under the same coordination.
+/// The node answers once its staging area has room for the whole checkpoint, so an upload that
+/// started never stops for room. The request waits among the shared commands rather than in the
+/// bulk pool, whose one Snapshot stream carries the state other nodes read meanwhile.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
+pub struct BeginRestoredStateUpload {
+    pub coordination: CoordinationIdentity,
+    pub domain: DomainName,
+    pub authority: RestoreStateAuthority,
+    pub placement: StatePlacementEnvelope,
+    pub branch_fingerprint: Option<[u8; 32]>,
+    pub revision: u64,
+    pub length: u64,
+    pub digest: [u8; 32],
+}
+
+impl InterconnectRequest for BeginRestoredStateUpload {
+    type Response = Result<(), RemoteOperationFailure>;
+    const NAME: &'static str = "backup_begin_restored_state_upload";
+    const CLASS: PoolClass = PoolClass::Commands;
+    const ANSWER: RequestAnswer = RequestAnswer::Held;
+
+    fn coordination_identity(&self) -> Option<&CoordinationIdentity> {
+        Some(&self.coordination)
+    }
 }
 
 impl InterconnectRequest for InstallRestoredStateRequest {
@@ -305,7 +404,7 @@ mod wire_properties {
                         RuntimeState::WindowProcessor { schema },
                         RuntimeState::BranchLru { schema },
                     ];
-                    let mut actions = Vec::new();
+                    let mut uploads = Vec::new();
                     for state in states {
                         nervix_primitives::task::consume_budget().await;
                         let kind = match state {
@@ -338,7 +437,14 @@ mod wire_properties {
                                 ),
                             };
                             for length in [0, u64::MAX, case.declared_length] {
-                                actions.push(InstallRestoredStateAction::Begin {
+                                uploads.push(BeginRestoredStateUpload {
+                                    coordination: CoordinationIdentity::new(
+                                        leader.clone(),
+                                        case.term.max(1),
+                                        case.revision,
+                                    ),
+                                    domain: domain.clone(),
+                                    authority: authority.clone(),
                                     placement: StatePlacementEnvelope {
                                         domain: domain.clone(),
                                         state,
@@ -358,7 +464,11 @@ mod wire_properties {
                             }
                         }
                     }
-                    actions.extend([
+                    for upload in uploads {
+                        nervix_primitives::task::consume_budget().await;
+                        assert_round_trip(&executor, BeginRestoredStateUpload::CLASS, upload).await;
+                    }
+                    let actions = [
                         InstallRestoredStateAction::Chunk {
                             offset: case.revision,
                             payload: vec![case.byte; usize::from(case.length)],
@@ -370,7 +480,7 @@ mod wire_properties {
                                 payload_bytes: u64::from(case.length),
                             },
                         },
-                    ]);
+                    ];
                     for action in actions {
                         nervix_primitives::task::consume_budget().await;
                         let request = InstallRestoredStateRequest {
@@ -386,17 +496,25 @@ mod wire_properties {
                         assert_round_trip(&executor, InstallRestoredStateRequest::CLASS, request)
                             .await;
                     }
-                    let class = InstallRestoredStateRequest::CLASS;
-                    assert_round_trip(&executor, class, Ok::<(), RemoteOperationFailure>(())).await;
-                    let subject = RemoteOperationSubject::domain(&domain);
-                    for failure in [
-                        RemoteOperationFailure::rejected(subject.clone()),
-                        RemoteOperationFailure::unavailable(subject.clone()),
-                        RemoteOperationFailure::not_ready(subject.clone()),
-                        RemoteOperationFailure::failed(subject, format!("restore-{}", case.value)),
+                    for class in [
+                        InstallRestoredStateRequest::CLASS,
+                        BeginRestoredStateUpload::CLASS,
                     ] {
                         nervix_primitives::task::consume_budget().await;
-                        assert_round_trip(&executor, class, Err::<(), _>(failure)).await;
+                        let accepted = Ok::<(), RemoteOperationFailure>(());
+                        assert_round_trip(&executor, class, accepted).await;
+                        let subject = RemoteOperationSubject::domain(&domain);
+                        for failure in [
+                            RemoteOperationFailure::rejected(subject.clone()),
+                            RemoteOperationFailure::unavailable(subject.clone()),
+                            RemoteOperationFailure::not_ready(subject.clone()),
+                            RemoteOperationFailure::failed(
+                                subject,
+                                format!("restore-{}", case.value),
+                            ),
+                        ] {
+                            assert_round_trip(&executor, class, Err::<(), _>(failure)).await;
+                        }
                     }
                 });
             });

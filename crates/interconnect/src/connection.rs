@@ -132,7 +132,7 @@ use relay_owner::{
     PeerRuns, RelayControl, RelayGrantPosition, RelayOwnersPublication, RelayPeerOwner,
 };
 pub(crate) use relay_watermarks::RelayChannelWatermarks;
-pub use stream::IncomingByteStream;
+pub use stream::{IncomingByteStream, ReceivedChunk};
 pub(crate) use stream::OutboundByteStreamRequest;
 use stream_slots::{StreamSlotQuotas, configure_client_builder, configure_server_builder};
 

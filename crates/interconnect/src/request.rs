@@ -357,6 +357,8 @@ pub enum RequestSubquota {
     BranchClaim,
     /// What a processor's or a materialized relay's unit asks another unit about a moved key.
     StateClaim,
+    /// The staging room a backup reserves on a node, which answers once it promised the room.
+    StagingRoom,
 }
 
 impl RequestSubquota {
@@ -377,6 +379,7 @@ impl RequestSubquota {
             Self::BranchPublication => 11,
             Self::BranchClaim => 12,
             Self::StateClaim => 13,
+            Self::StagingRoom => 14,
         }
     }
 }
@@ -1193,7 +1196,8 @@ fn subquota_belongs_to_class(subquota: RequestSubquota, class: PoolClass) -> boo
         RequestSubquota::BranchTable
         | RequestSubquota::BranchPublication
         | RequestSubquota::BranchClaim
-        | RequestSubquota::StateClaim => class == PoolClass::Commands,
+        | RequestSubquota::StateClaim
+        | RequestSubquota::StagingRoom => class == PoolClass::Commands,
         RequestSubquota::Discovery
         | RequestSubquota::Liveness
         | RequestSubquota::Progress

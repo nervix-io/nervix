@@ -1233,6 +1233,15 @@ fn write_offset_snapshot(
     }
 }
 
+/// The most one captured offset table takes as it is encoded.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct KafkaOffsetBounds {
+    /// The encoded checkpoint.
+    pub(super) encoded: u64,
+    /// The native serializer's scratch beside it.
+    pub(super) scratch: u64,
+}
+
 impl CapturedKafkaOffsets {
     /// Encode exactly the retained partition topology used to calculate the allocation bound.
     pub(super) fn snapshot(
@@ -1294,9 +1303,9 @@ impl CapturedKafkaOffsets {
         })
     }
 
-    /// Reserve a checked upper bound for the artifact and for native serializer scratch. Neither
+    /// Checked upper bounds of the encoded checkpoint and of the native serializer's scratch. Neither
     /// depends on materializing all partition positions or encoded bytes in memory.
-    pub(super) fn bounds(&self) -> error_stack::Result<(u64, u64), RuntimePersistenceError> {
+    pub(super) fn bounds(&self) -> error_stack::Result<KafkaOffsetBounds, RuntimePersistenceError> {
         let overflow = || {
             Report::new(RuntimePersistenceError::NativeEncoding {
                 state: RuntimeStateKind::KafkaOffset,
@@ -1318,7 +1327,7 @@ impl CapturedKafkaOffsets {
                 .checked_add(count.checked_mul(128).ok_or_else(overflow)?)
                 .ok_or_else(overflow)?;
         }
-        Ok((encoded, scratch))
+        Ok(KafkaOffsetBounds { encoded, scratch })
     }
 
     pub(super) fn write(
@@ -1848,7 +1857,10 @@ mod tests {
             .capture_after(Some(checkpoint_revision(7)))
             .assured("the checkpoint advanced");
         let lsm = captured.lsm;
-        let (maximum, scratch) = captured.bounds().assured("the native encoding is bounded");
+        let KafkaOffsetBounds {
+            encoded: maximum,
+            scratch,
+        } = captured.bounds().assured("the native encoding is bounded");
         let mut config = ExecutionConfig::default();
         config.budgets.bulk = ubyte::ByteUnit::Mebibyte(1);
         config.limits.snapshot_section_bytes = ubyte::ByteUnit::Kibibyte(64);
@@ -2076,7 +2088,7 @@ mod tests {
                     .capture_after(None)
                     .assured("a capture after no revision retains the table");
                 assert_eq!(captured.lsm, lsm);
-                let (maximum, _scratch) = captured
+                let bounds = captured
                     .bounds()
                     .assured("the checkpoint of a generated table is bounded");
                 let snapshot = captured
@@ -2091,7 +2103,7 @@ mod tests {
                 );
                 assert!(
                     u64::try_from(snapshot.payload.len()).assured("a checkpoint length fits u64")
-                        <= maximum
+                        <= bounds.encoded
                 );
                 let checks = native_entry_checks(&expected);
                 let refusing = arbitrary.entropy().positive_count(
@@ -2124,8 +2136,9 @@ mod tests {
                 let written_bytes =
                     u64::try_from(written.len()).assured("a checkpoint length fits u64");
                 assert!(
-                    written_bytes <= maximum,
-                    "{written_bytes} written bytes exceed the reserved {maximum}"
+                    written_bytes <= bounds.encoded,
+                    "{written_bytes} written bytes exceed the reserved {}",
+                    bounds.encoded
                 );
 
                 let checks = native_entry_checks(&expected);
