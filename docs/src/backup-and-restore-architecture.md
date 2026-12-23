@@ -354,7 +354,9 @@ restore their source sends again every row it was not answered for, so an archiv
 out twice. [Graceful Lifecycle 05](https://app.clickup.com/t/86bd1jrzn) archives them together with
 their acknowledgements. A live cut
 holds no lease, so the schedule can move a placement while it runs; it sends the request to every
-other live node as well, and each owner stages what its own applied schedule assigns it. A cut
+other live node that runs graphs as well, and each owner stages what its own applied schedule
+assigns it. A node that [runs no graph](./control-plane.md#a-node-that-runs-no-graph) has applied no
+schedule and is asked only as a scheduled state owner, whose refusal then fails the cut. A cut
 whose scheduled state owner the cluster does not report live fails, naming the domain, the entity
 and the node, and so does a cut whose schedule places such an entity on no node, naming the domain
 and the entity; neither assembles an archive without that state. A remote request's deadline is
