@@ -661,21 +661,26 @@ mod tests {
         state
     }
 
-    /// Installs a state that does not build and returns why it does not.
-    async fn refuse(
-        admission: &RuntimeAdmission,
-        revision: u64,
-        missing: &str,
-    ) -> Report<RegistryError> {
+    /// Installs a state that does not build. The failed installation names the domain and the
+    /// revision.
+    async fn refuse(admission: &RuntimeAdmission, revision: u64, missing: &str) {
         let outcome = admission
             .install_registry_view(&state_that_does_not_build(revision, missing), &parameters())
             .await;
-        match outcome {
+        let report = match outcome {
             Ok(publication) => {
                 panic!("a revision whose relay names no schema was built: {publication:?}")
             }
             Err(report) => report,
-        }
+        };
+        let RegistryError::CommittedDomain {
+            domain,
+            revision: refused,
+        } = report.current_context()
+        else {
+            panic!("the failed installation names no committed domain: {report:#}");
+        };
+        assert_eq!((domain.as_str(), *refused), ("billing", revision));
     }
 
     /// The scheduled Models of one domain at `revision`: a schema and one relay named after the
@@ -792,11 +797,7 @@ mod tests {
                 refused: None,
             }
         );
-        let report = refuse(&admission, 4, "absent").await;
-        let RegistryError::CommittedDomain { domain, revision } = report.current_context() else {
-            panic!("the failed installation names no committed domain: {report:#}");
-        };
-        assert_eq!((domain.as_str(), *revision), ("billing", 4));
+        refuse(&admission, 4, "absent").await;
         assert!(!admission.has_loaded_graphs());
         let graphs = admission.graphs();
         assert_eq!(graphs.loaded_revision, None);
