@@ -4,7 +4,8 @@
 //!
 //! - **Owns.** The zero-sized injector's answers: nothing is armed, nothing is paused, and every
 //!   configured value is used as configured.
-//! - **Depends on.** The marker the crate root stores in product structs.
+//! - **Depends on.** The marker the crate root stores in product structs, and the empty slot an
+//!   Iceberg emitter keeps for the harness's hold.
 //! - **Must not know.** The harness that replaces it in a test build.
 
 #![cfg_attr(
@@ -182,6 +183,13 @@ impl ConfiguredFaultInjection {
 
     pub(in crate::runtime) fn record_emitter_open(&self, _emitter: &EmitterName) {}
 
+    pub(in crate::runtime) fn iceberg_staging_removal_hold(
+        &self,
+        _emitter: &EmitterName,
+    ) -> nervix_connector_iceberg::ConfiguredStagingRemovalHold {
+        nervix_connector_iceberg::ConfiguredStagingRemovalHold::default()
+    }
+
     pub(in crate::runtime) fn take_emitter_connector_stall(
         &self,
         _emitter: &EmitterName,
@@ -287,7 +295,7 @@ impl ConfiguredFaultInjection {
         None
     }
 
-    pub(in crate::runtime) fn fill_relay_memory_before_acknowledgement_watches_if_armed(
+    pub(in crate::runtime) fn fill_relay_memory_before_decoding_if_armed(
         &self,
         _node_id: &ClusterNodeName,
         _executor: &nervix_execution::Executor,

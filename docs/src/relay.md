@@ -138,8 +138,11 @@ full range of supported totals and partition counts. [Kani Proofs](./kani-proofs
 A full partition evicts its own least recently used branch, and nothing evicts a branch of another
 partition to make room. The scheduled parametrizer partition owner applies its share and publishes
 the removal. The ingestor or reingestor entry point, processors, generators, relay owners and
-materialized relays follow that one decision; an emitter keeps no branch state of its own. A new
-key of partition 0 never pushes out a branch of partition 1 to make room.
+materialized relays follow that one decision; an emitter keeps no branch state of its own. An
+entry point that is still handing a retired branch's batch to the relay finishes that delivery and
+the deliveries queued behind it before it ends the branch, so the limit never refuses a record a
+source already handed over. A new key of partition 0 never pushes out a branch of partition 1 to
+make room.
 
 Every partition needs room for at least one branch. A declaration whose `MAX BRANCHES` is smaller
 than its partition count is refused before it is stored, by `CREATE PARAMETRIZER`,
@@ -394,8 +397,8 @@ partition waits once its owner buffer and the fixed dispatch slots leading to it
 the relay's other partitions keep flowing. A producer waits for room in a full owner buffer before
 its batch enters the relay, so a change that fences the relay never waits for a producer that waits
 for the owner. A producer on another node also
-waits while the owner has no relay memory left for the acknowledgement watches of the rows it
-sends, until the owner has reported enough earlier rows, or for the grant of its next delivery, and
+waits while the owner has no relay memory left to grant its next delivery, whose charge covers the
+acknowledgement watches of the rows it sends, until the owner has reported enough earlier rows, and
 while its own node has no relay memory left to store the acknowledgements of the rows it sends; see
 [Capacity Planning](./capacity-planning.md) and
 [Held Deliveries](./interconnect.md#held-deliveries).

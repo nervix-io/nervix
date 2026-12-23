@@ -216,10 +216,12 @@ the wait.
 The relay budget also carries the acknowledgement watches a relay owner keeps for rows another node
 delivered with acknowledgements: 1 KiB per row until the owner reports that row's outcome, and
 4 KiB per delivery. A delivery of 8 MiB of 164-byte rows therefore needs about 51 MiB of watches
-beside the 56 MiB its grant reserves for its body and decoding until the body is decoded, when it
-keeps only its body and decoded columns. When rows arrive faster than the owner reports
-them, their watches fill the budget and the owner holds further deliveries back until reported
-rows return their share. Sustained remote delivery with acknowledgements is then bounded by how
+beside the 56 MiB for its body and decoding. Its grant reserves both as one charge, and once the
+body is decoded the delivery keeps only its body, its decoded columns and its watches. When rows
+arrive faster than the owner reports
+them, their watches fill the budget and the owner grants further deliveries only as reported
+rows return their share. A delivery that needs more than the whole budget arrives in parts that
+fit it. Sustained remote delivery with acknowledgements is then bounded by how
 fast acknowledgements return to the sending node, not by the budget's size, and an ingestor that sends
 there waits instead of failing. A grant reserves the largest decoded batch and the scratch room
 whatever the body's size, so the budget grants about three deliveries at once. A grant waits for
@@ -331,7 +333,8 @@ The claim does not itself resize executor pools or memory budgets.
 - `MAX BRANCHES <n> EVICT LRU` trades branch coverage against a hard branch-population ceiling.
   Eviction drops the least recently used branch and its suspended or buffered branch-local work.
   Rows an emitter already holds are not branch-local work: they are delivered whatever happens to
-  their branch.
+  their branch. Nor are the batches an ingestor's or reingestor's entry point is still handing to
+  the branch's root relay: the entry point ends the branch once those deliveries complete.
   The ceiling is the parametrizer's total: each partition owner applies its partition's share, so
   `PARTITIONS 4 MAX BRANCHES 2000` holds at most 2000 live branches, 500 in each partition, and
   adding partitions divides the same total rather than raising it. Partitions start empty. A

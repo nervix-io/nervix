@@ -303,6 +303,7 @@ mod postgres_fixtures;
 mod postgres_rules;
 mod process_cluster;
 mod process_fatal_shutdown;
+mod process_local_database;
 mod process_node_files;
 mod processor_state_inspection;
 mod pulsar_delivery;
@@ -19243,23 +19244,15 @@ async fn then_remote_acknowledgement_send_failed(
     });
 }
 
-/// Arms a node to take all of its free relay memory just before it charges the acknowledgement
-/// watches of the next delivery another node sends it, so that delivery finds the relay budget
-/// full exactly when it needs room for its watches.
-#[when(
-    expr = "node {string} fills its relay memory before it charges its next acknowledgement \
-            watches"
-)]
-async fn when_node_fills_relay_memory_before_acknowledgement_watches(
-    world: &mut ScenarioWorld,
-    node_id: String,
-) {
+/// Arms a node to take all of its free relay memory just before it decodes the next delivery
+/// another node sends it, so that delivery finds nothing of the relay budget beyond what its grant
+/// took. The fill waits for a delivery whose rows the node reports the acknowledgements of.
+#[when(expr = "node {string} fills its relay memory before it decodes its next delivery")]
+async fn when_node_fills_relay_memory_before_decoding(world: &mut ScenarioWorld, node_id: String) {
     let node_id = expand_placeholders(world, &node_id);
     world
         .fault_injection
-        .fill_relay_memory_before_next_acknowledgement_watches_on(
-            crate::common::cluster::node_name(&node_id),
-        );
+        .fill_relay_memory_before_next_decoding_on(crate::common::cluster::node_name(&node_id));
 }
 
 #[then(expr = "within {string} node {string} has filled its relay memory")]
@@ -39507,15 +39500,21 @@ async fn then_within_duration_repeatedly_posting_https_payload_yields_subscripti
     let ca_pem = resource_directory_ca_pem(world, &ca_resource_directory);
     let deadline = Instant::now() + duration;
 
+    let mut accepted = 0_usize;
     loop {
         nervix_primitives::task::consume_budget().await;
         let publish = world
             .cluster()
             .publish_https("node-1", &host, &path, &payload, &ca_pem)
             .await;
+        if publish.is_ok() {
+            accepted = accepted
+                .checked_add(1)
+                .assured("a step posts a few payloads a second for a few seconds");
+        }
 
         if try_capture_any_subscription_payload(world, Duration::from_millis(350)).await {
-            return;
+            break;
         }
 
         assert!(
@@ -39525,6 +39524,32 @@ async fn then_within_duration_repeatedly_posting_https_payload_yields_subscripti
              {publish:?}"
         );
         nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        accepted > 0,
+        "the relay subscription held a payload before host '{host}' accepted a post of this step"
+    );
+
+    // The endpoint accepts a post before its payload crosses the graph, so on a slow host several
+    // posts are on their way when the first payload arrives. Each of them yields one too. A payload
+    // left behind would answer the next step, which may follow a change to what the graph does, so
+    // this step takes them all and requires every one to equal the first.
+    let first = world.last_subscription_payload.clone();
+    for received in 1..accepted {
+        let arrived = try_capture_any_subscription_payload(
+            world,
+            deadline.saturating_duration_since(Instant::now()),
+        )
+        .await;
+        assert!(
+            arrived,
+            "host '{host}' accepted {accepted} posts to path '{path}', but only {received} of \
+             their payloads reached the relay subscription in time"
+        );
+        assert_eq!(
+            world.last_subscription_payload, first,
+            "the posts of one step carry the same payload, so every one is answered alike"
+        );
     }
 }
 
@@ -45592,6 +45617,7 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
                 world.fault_injection.release_all_held_applications();
                 let backup_gates_released = world.fault_injection.release_all_backup_cut_pauses();
                 world.fault_injection.release_all_wasm_checkpoint_pauses();
+                world.fault_injection.release_all_iceberg_staging_removals();
                 // A step that failed while any semaphore was held full leaves no node's work parked
                 // behind its shutdown.
                 world.fault_injection.release_all_execution();

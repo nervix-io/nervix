@@ -924,6 +924,25 @@ A caller keeps the storage report beneath its own context:
 `OwnershipHandoffError::Persistence` for a handoff, and the domain build's `ExecutionBuildError`
 step, which names the node and the state kind, for a state assignment.
 
+### Local Database Failures
+
+Every storage call of the node and consensus databases' owners classifies the storage engine's
+error where the engine returns it. A genuine failure, which is every engine error except a
+keyspace another owner of the same database deleted meanwhile and a database another process holds
+open, is a `LocalDatabaseFailure` the owner reports to the node before it returns the error: the
+database (`node` or `consensus`), the store (`LocalDatabaseStore`: runtime state, the
+consensus log, the consensus state machine, consensus snapshots, or the engine for an open, a close
+and background work), the operation (`LocalDatabaseOperation`: open, read, iterate, write, sync,
+close or background) and a `LocalDatabaseFault` that keeps only the innermost operating-system
+error kind and number, or names the engine's own failure. The node makes it its immediate
+`FatalCause::LocalDatabase`, so the process exits with status `1` at once, and the reporting thread
+waits for the exit; see [Local Database Failures](./shutdown.md#local-database-failures). The
+storage engine's background failures reach the node through its poison listener with the engine as
+the store and `background` as the operation. A node without a process watchdog, such as one a test
+runs in its own process, records the cause and returns the typed storage error beneath its usual
+context, so its tests observe both. An absent value, a decoding issue, an admission or staging
+refusal and a cancellation are not storage engine errors and are never reported.
+
 A shortfall of the share a materialized backup's capture draws its checkpoint reads and group
 metadata from retains `AdmissionError` beneath `MaterializedSnapshotError::Admission`, and a staged
 file operation's charge larger than its class retains it beneath `SnapshotStagingError::Admission`.
@@ -2530,7 +2549,8 @@ setting that a test names for a node but that the server's command line does not
 error beneath `AppError::ReadSettings`.
 
 The unexpected end of a public listener or the gossip server is a `FatalCause` beneath
-`AppError::FatalShutdown`. The record identifies the service and whether it returned or failed.
+`AppError::FatalShutdown`, and so is a [local database failure](#local-database-failures), which
+requires immediate exit. The record identifies the service and whether it returned or failed.
 The node logs `fatal service failure; stopping this node` at `error` and exits with status `1`
 when safe shutdown finishes or its [fatal deadline](./shutdown.md#fatal-shutdown) expires. A
 cluster identifier that is empty or longer than 128 bytes is a `ClusterIdError` beneath
@@ -3261,18 +3281,16 @@ status, and the sender decides from the refusal's class, a method of the refusal
 any text. A grant request waits for the relay memory its reading, decoding and operation need, as
 one charge taken while the grant holds nothing of the budget, for as long as its sender declared it
 may be held: half the delivery's dispatch timeout. A grant still without room when that wait ends
-is answered with the memory refusal, a capacity refusal the delivery is held back on, and so are an
-operation larger than the whole relay budget and a budget closed because the node stops. The sender's transport reports the refusal as
+is answered with the memory refusal, a capacity refusal the delivery is held back on, and so is a
+budget closed because the node stops. A delivery larger than the whole relay budget is answered with
+the receive bound its sender cuts the batch to, and with the memory refusal only when its batch is
+too small to cut. The sender's transport reports the refusal as
 `TransportError::RelayGrantRefused`. A capacity refusal is temporary: the delivery is held back, the
 refusal counts as the receiver's progress, and the sender asks for the grant again. A permanent
 refusal fails the delivery at once with `RemoteDispatchError::GrantRefused`, which names the target
 and the refusal and keeps the transport report beneath it. A delivery still held when its bound
-passes fails with `AdmissionTotalTimeout`, with the last capacity refusal beneath it. A receiver
-whose relay budget has no room for a batch's acknowledgement watches holds the batch back unadmitted
-rather than failing it, because that lack of room is temporary. It reports `RemoteAckAdmission`,
-with the typed `AdmissionError` beneath it rather than rendered into its own text, only for watches
-larger than the whole budget or a hold still without room when the five-minute admission bound has
-passed, before runtime admission. These refusals judge no payload and preserve ingestor retry
+passes fails with `AdmissionTotalTimeout`, with the last capacity refusal beneath it. These refusals
+judge no payload and preserve ingestor retry
 ownership. Ending a registered delivery before admission or shutting its owner down resolves its
 held shares negatively once. Stale generations and registrar runs are ordinary unmatched reports
 logged at `debug`, and never resolve current work.
@@ -4176,8 +4194,9 @@ checkpoint footprint; `RestoreStagingSize` rejects an unrepresentable accounting
 failure remains a storage failure beneath the admitted restore step and leaves its activation gate
 closed.
 
-Node-local maintenance logs admission, cancellation or storage failure and retries on its next sweep
-without changing the command outcome or gate. Metrics are updated only for a completed sweep, so a
+Node-local maintenance logs an admission or cancellation failure and retries on its next sweep
+without changing the command outcome or gate; a read, write or sync its database fails is a
+[local database failure](#local-database-failures) that stops the node. Metrics are updated only for a completed sweep, so a
 partial cancelled deletion cannot claim a completed reclamation count. Maintenance treats an absent
 or inline selected header, or another selected checkpoint revision, as ordinary chunk
 unreachability. Malformed chunk coordinates or bounded checkpoint headers keep their typed storage
