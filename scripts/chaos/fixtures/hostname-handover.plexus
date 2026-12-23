@@ -1,0 +1,70 @@
+BEGIN;
+
+CREATE SCHEMA chaos_handover_record (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  content STRING,
+  target STRING,
+  host STRING,
+  path STRING
+);
+
+CREATE WIRE JSON SCHEMA chaos_handover_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  content STRING,
+  target STRING,
+  host STRING,
+  path STRING
+);
+
+CREATE WIRE JSON CODEC chaos_handover_json
+  FROM WIRE SCHEMA chaos_handover_wire
+  TO SCHEMA chaos_handover_record;
+
+CREATE KAFKA CLIENT chaos_handover_kafka
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092',
+    'enable.idempotence' = 'true'
+  };
+
+// The domain's relay and emitter stay on one node whatever happens to the others, so a change of
+// owner moves no work of the domain.
+CREATE PLACEMENT chaos_handover_node DOMAIN WIDE REQUIRE NODES WHERE node.name = 'node-3';
+
+CREATE VHOST chaos_handover_host chaos-shop.example, chaos-shop-alias.example;
+
+// Both owners of the hostname serve /shared. Each serves one path the other does not have.
+CREATE HTTP ENDPOINT chaos_handover_shared ON chaos_handover_host PATH '/shared';
+CREATE HTTP ENDPOINT chaos_handover_own ON chaos_handover_host PATH '/given';
+
+CREATE RELAY chaos_handover_records SCHEMA chaos_handover_record UNPARAMETRIZED CAPACITY 16;
+
+CREATE HTTP ENDPOINT INGESTOR chaos_handover_shared_source
+  FROM chaos_handover_shared MODE ACK MAX 64 ACK TIMEOUT 60s ON QUIESCE REJECT RETRY AFTER 1s
+  DECODE USING chaos_handover_json
+  TO chaos_handover_records
+    INHERIT ALL
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE;
+
+CREATE HTTP ENDPOINT INGESTOR chaos_handover_own_source
+  FROM chaos_handover_own MODE ACK MAX 64 ACK TIMEOUT 60s ON QUIESCE REJECT RETRY AFTER 1s
+  DECODE USING chaos_handover_json
+  TO chaos_handover_records
+    INHERIT ALL
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC EMITTER chaos_handover_output
+  FROM chaos_handover_records
+  ATTACHED
+  TO chaos_handover_kafka TOPIC 'chaos_handover_orders'
+    MODE ACK PARALLEL MAX 16 ACK TIMEOUT 5m RETRY POLICY BACKOFF 200ms MAX 5s
+    ENCODE USING chaos_handover_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+COMMIT;

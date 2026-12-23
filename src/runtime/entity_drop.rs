@@ -131,10 +131,13 @@ impl DomainDropLedger {
 
 /// The runtime revisions this run of the node applied: the first tells a report for an earlier
 /// revision, whose discards an earlier run made, from one this run made.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct AppliedRuntimeRevisions {
     first: Option<u64>,
     latest: Option<u64>,
+    /// Each domain that still runs something the latest revision drops, so as to answer a hostname
+    /// until its next owner does, with the newest revision this run applied to it in full.
+    holding: BTreeMap<DomainName, Option<u64>>,
     /// How many applications ended in this run. One that failed counts as well: it can have
     /// installed part of its revision, so whoever holds what the node ran before resolves it
     /// again.
@@ -147,42 +150,53 @@ impl AppliedRuntimeRevisions {
         self.latest
     }
 
+    /// The newest revision whose every change to `domain` this run applied, if there is one.
+    pub(super) fn latest_of(&self, domain: &DomainName) -> Option<u64> {
+        match self.holding.get(domain) {
+            Some(applied) => *applied,
+            None => self.latest,
+        }
+    }
+
     /// How many applications ended in this run, failed ones included.
     pub(super) fn applications(&self) -> u64 {
         self.applications
     }
 
-    /// The revisions once this run applied `revision`.
-    fn applied(self, revision: u64) -> Self {
-        let first = match self.first {
-            Some(first) => first,
-            None => revision,
-        };
-        Self {
-            first: Some(first),
-            latest: Some(revision),
-            ..self.application_ended()
+    /// Records that this run applied `revision`, all of it but what the domains `holding` names
+    /// still run of what it drops.
+    fn apply<'a>(&mut self, revision: u64, holding: impl IntoIterator<Item = &'a DomainName>) {
+        let mut applied = BTreeMap::new();
+        for domain in holding {
+            applied.insert(domain.clone(), self.latest_of(domain));
         }
+        self.holding = applied;
+        if self.first.is_none() {
+            self.first = Some(revision);
+        }
+        self.latest = Some(revision);
+        self.end_application();
     }
 
-    /// The same revisions once one more application ended.
-    fn application_ended(self) -> Self {
-        let applications = self.applications.checked_add(1).assured(
+    /// Records that one more application ended.
+    fn end_application(&mut self) {
+        self.applications = self.applications.checked_add(1).assured(
             "each application takes far longer than a nanosecond, so no run of a node ends 2^64",
         );
-        Self {
-            applications,
-            ..self
-        }
     }
 }
 
 impl Runtime {
-    /// Records that this run of the node applied every domain change of `revision`.
-    pub(in crate::runtime) fn record_applied_runtime_revision(&self, revision: u64) {
+    /// Records that this run of the node applied every domain change of `revision`, but for what
+    /// the domains `holding` names go on running until a hostname passes to its next owner.
+    pub(in crate::runtime) fn record_applied_runtime_revision<'a>(
+        &self,
+        revision: u64,
+        holding: impl IntoIterator<Item = &'a DomainName>,
+    ) {
         self.inner
             .applied_runtime_revisions
-            .send_modify(|applied| *applied = applied.applied(revision));
+            .send_modify(|applied| applied.apply(revision, holding));
     }
 
     /// Records that an application ended without applying its revision to every domain. What it
@@ -190,7 +204,7 @@ impl Runtime {
     pub(in crate::runtime) fn record_failed_runtime_application(&self) {
         self.inner
             .applied_runtime_revisions
-            .send_modify(|applied| *applied = applied.application_ended());
+            .send_modify(AppliedRuntimeRevisions::end_application);
     }
 
     /// Records what applying `revision` discarded for `domain`. Collected entries of the domain's
@@ -206,21 +220,21 @@ impl Runtime {
     }
 
     /// What this node discarded for `domain` from `revision` through the optional end, answered
-    /// once this run applied `revision`, and unknown when the requested history no longer belongs
-    /// to the retained ledger.
+    /// once this run applied every change `revision` makes to the domain, and unknown when the
+    /// requested history no longer belongs to the retained ledger.
     pub(crate) async fn drop_report_once_applied(
         &self,
         domain: &DomainName,
         revision: u64,
         through_revision: Option<u64>,
     ) -> DropReportAnswer {
-        self.wait_until_applied(revision).await;
+        self.wait_until_applied(domain, revision).await;
         self.drop_report(domain, revision, through_revision)
             .verified("the node applied the revision the report waited for")
     }
 
     /// What this node discarded for `domain` from `revision` through the optional end, or nothing
-    /// while this run has not applied `revision` yet.
+    /// while this run has not applied every change `revision` makes to the domain.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -234,8 +248,11 @@ impl Runtime {
         revision: u64,
         through_revision: Option<u64>,
     ) -> Option<DropReportAnswer> {
-        let applied = *self.inner.applied_runtime_revisions.borrow();
-        let (Some(first), Some(latest)) = (applied.first, applied.latest) else {
+        let (first, latest) = {
+            let applied = self.inner.applied_runtime_revisions.borrow();
+            (applied.first, applied.latest_of(domain))
+        };
+        let (Some(first), Some(latest)) = (first, latest) else {
             return None;
         };
         if latest < revision {
@@ -605,7 +622,6 @@ impl Runtime {
         desired: &ExecutionRevision,
         entity: &NodeRef,
     ) -> DiscardedWorkCounts {
-        let mut released = DiscardedWorkCounts::default();
         let ingestor = IngestorName::from(&entity.identifier);
         let dispatcher = self.inner.remote_dispatcher.load_full();
         let local_node_id = dispatcher.as_deref().map(RemoteDispatcher::local_node_id);
@@ -614,17 +630,27 @@ impl Runtime {
         let retirement = self
             .retiring_ingestor_inputs(domain, Some(desired), local_node_id)
             .remove(&ingestor);
-        let mut units = Vec::new();
-        for running in self.inner.ingestors.iter() {
-            let key = running.key();
-            if &key.entity.domain == domain && key.entity.node == *entity {
-                units.push(key.unit);
-            }
+        let released = self.end_dropped_ingestor(domain, &ingestor).await;
+        if let Some(retirement) = retirement {
+            Box::pin(self.retire_ingestor_input(retirement)).await;
         }
-        for unit in units {
+        released
+    }
+
+    /// Stops every unit of the dropped `ingestor` that runs on this node, and returns what they
+    /// released as done.
+    pub(super) async fn end_dropped_ingestor(
+        &self,
+        domain: &DomainName,
+        ingestor: &IngestorName,
+    ) -> DiscardedWorkCounts {
+        let mut released = DiscardedWorkCounts::default();
+        for unit in self.running_ingestor_units(domain, ingestor) {
             nervix_primitives::task::consume_budget().await;
-            let key =
-                DomainNodeUnitRef::new(DomainNodeRef::new(domain.clone(), entity.clone()), unit);
+            let key = DomainNodeUnitRef::new(
+                DomainNodeRef::node_in(domain.clone(), ModelKind::Ingestor, ingestor.clone()),
+                unit,
+            );
             // What the unit retained without admitting it ends with it.
             if let Some((_, control)) = self.inner.ingestor_quiescence.remove(&key) {
                 released.add(
@@ -635,7 +661,7 @@ impl Runtime {
             // What the unit already admitted travels on: its routes finish with no limit of their
             // own.
             if let Err(error) = self
-                .stop_ingestor_unit(domain, &ingestor, unit, RouteStop::Finish)
+                .stop_ingestor_unit(domain, ingestor, unit, RouteStop::Finish)
                 .await
             {
                 warn!(
@@ -646,9 +672,6 @@ impl Runtime {
                     "a dropped ingestor unit did not stop"
                 );
             }
-        }
-        if let Some(retirement) = retirement {
-            Box::pin(self.retire_ingestor_input(retirement)).await;
         }
         released
     }
@@ -843,7 +866,7 @@ mod tests {
         };
         assert_eq!(runtime.drop_report(&domain, 3, None), None);
 
-        runtime.record_applied_runtime_revision(3);
+        runtime.record_applied_runtime_revision(3, []);
         assert_eq!(
             runtime.drop_report(&domain, 3, None),
             Some(DropReportAnswer::Reported(NodeDropReport::default())),
@@ -857,7 +880,7 @@ mod tests {
         assert_eq!(runtime.drop_report(&domain, 4, None), None);
 
         runtime.record_drop(&domain, 4, report_with(held.clone()));
-        runtime.record_applied_runtime_revision(4);
+        runtime.record_applied_runtime_revision(4, []);
         assert_eq!(
             runtime.drop_report(&domain, 4, None),
             Some(DropReportAnswer::Reported(report_with(held.clone())))
@@ -870,7 +893,7 @@ mod tests {
 
         // The domain's next drop replaces the collected report.
         runtime.record_drop(&domain, 5, NodeDropReport::default());
-        runtime.record_applied_runtime_revision(5);
+        runtime.record_applied_runtime_revision(5, []);
         assert_eq!(
             runtime.drop_report(&domain, 4, None),
             Some(DropReportAnswer::Unknown),
@@ -893,7 +916,7 @@ mod tests {
             kind: DiscardedWorkKind::UndeliveredRecords,
             items: 3,
         };
-        runtime.record_applied_runtime_revision(3);
+        runtime.record_applied_runtime_revision(3, []);
         let asking = runtime.clone();
         let asked = domain.clone();
         let mut answer = nervix_primitives::task::spawn(async move {
@@ -906,7 +929,7 @@ mod tests {
             "a node that has not applied the drop holds its answer"
         );
         runtime.record_drop(&domain, 4, report_with(held.clone()));
-        runtime.record_applied_runtime_revision(4);
+        runtime.record_applied_runtime_revision(4, []);
         assert_eq!(
             answer.await.assured("the held report's task returns"),
             DropReportAnswer::Reported(report_with(held))
@@ -927,11 +950,11 @@ mod tests {
             items: 5,
             ..first.clone()
         };
-        runtime.record_applied_runtime_revision(3);
+        runtime.record_applied_runtime_revision(3, []);
         // This node installed the first drop at 5, one revision after the transaction published it.
         runtime.record_drop(&domain, 5, report_with(first.clone()));
         runtime.record_drop(&domain, 8, report_with(later.clone()));
-        runtime.record_applied_runtime_revision(8);
+        runtime.record_applied_runtime_revision(8, []);
         assert_eq!(
             runtime.drop_report(&domain, 4, Some(6)),
             Some(DropReportAnswer::Reported(report_with(first))),
@@ -944,12 +967,15 @@ mod tests {
 
     #[test]
     fn applied_revisions_keep_the_first_revision_of_the_run() {
-        let applied = AppliedRuntimeRevisions::default().applied(7).applied(9);
+        let mut applied = AppliedRuntimeRevisions::default();
+        applied.apply(7, []);
+        applied.apply(9, []);
         assert_eq!(
             applied,
             AppliedRuntimeRevisions {
                 first: Some(7),
                 latest: Some(9),
+                holding: BTreeMap::new(),
                 applications: 2,
             }
         );
@@ -957,14 +983,69 @@ mod tests {
 
     #[test]
     fn a_failed_application_counts_and_applies_no_revision() {
-        let applied = AppliedRuntimeRevisions::default().applied(7);
+        let mut applied = AppliedRuntimeRevisions::default();
+        applied.apply(7, []);
+        applied.end_application();
         assert_eq!(
-            applied.application_ended(),
+            applied,
             AppliedRuntimeRevisions {
                 first: Some(7),
                 latest: Some(7),
+                holding: BTreeMap::new(),
                 applications: 2,
             }
+        );
+    }
+
+    /// A domain that goes on running what a revision drops has applied that revision only once it
+    /// no longer does, however many revisions the node installs meanwhile.
+    #[test]
+    fn a_domain_that_runs_what_a_revision_drops_stays_at_the_one_it_applied_in_full() {
+        let holding = DomainName::parse("orders").assured("the test domain name is valid");
+        let other = DomainName::parse("billing").assured("the test domain name is valid");
+        let mut applied = AppliedRuntimeRevisions::default();
+        applied.apply(7, []);
+
+        applied.apply(8, [&holding]);
+        assert_eq!(applied.latest(), Some(8));
+        assert_eq!(applied.latest_of(&other), Some(8));
+        assert_eq!(applied.latest_of(&holding), Some(7));
+
+        applied.apply(9, [&holding]);
+        assert_eq!(applied.latest_of(&holding), Some(7));
+
+        // The same revision again, whose second pass dropped the rest.
+        applied.apply(9, []);
+        assert_eq!(applied.latest_of(&holding), Some(9));
+    }
+
+    /// The report of a drop waits until the dropped ingestor no longer answers for its hostname,
+    /// and then holds what it discarded, while the domains beside it report at once.
+    #[nervix_primitives::test]
+    async fn a_drop_report_waits_until_a_held_hostname_switched() {
+        let runtime = Runtime::default();
+        let holding = DomainName::parse("orders").assured("the test domain name is valid");
+        let other = DomainName::parse("billing").assured("the test domain name is valid");
+        let released = DiscardedWork {
+            entity_kind: ModelKind::Ingestor,
+            entity: named("intake"),
+            kind: DiscardedWorkKind::HeldRows,
+            items: 1,
+        };
+        runtime.record_applied_runtime_revision(3, []);
+
+        runtime.record_applied_runtime_revision(4, [&holding]);
+        assert_eq!(runtime.drop_report(&holding, 4, None), None);
+        assert_eq!(
+            runtime.drop_report(&other, 4, None),
+            Some(DropReportAnswer::Reported(NodeDropReport::default()))
+        );
+
+        runtime.record_drop(&holding, 4, report_with(released.clone()));
+        runtime.record_applied_runtime_revision(4, []);
+        assert_eq!(
+            runtime.drop_report(&holding, 4, None),
+            Some(DropReportAnswer::Reported(report_with(released)))
         );
     }
 }

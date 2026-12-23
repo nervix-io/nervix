@@ -1770,7 +1770,7 @@ impl RecordInMotion {
     #[cfg(feature = "shuttle")]
     pub(crate) fn installed_by(runtime: &Runtime, domain: &DomainName, revision: u64) -> Self {
         let record = Self::run(runtime, domain);
-        runtime.record_applied_runtime_revision(revision);
+        runtime.record_applied_runtime_revision(revision, []);
         record
     }
 
@@ -1795,7 +1795,7 @@ impl RecordInMotion {
     /// Ends the application of `revision`, which lets the record go on and leave the node.
     pub(crate) fn apply(self, revision: u64) {
         let Self { runtime, work } = self;
-        runtime.record_applied_runtime_revision(revision);
+        runtime.record_applied_runtime_revision(revision, []);
         drop(work);
     }
 }

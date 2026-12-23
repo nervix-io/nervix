@@ -4767,7 +4767,7 @@ clippy_language_packages_1 := ["nervix-plexus", "nervix-plexus-format", "nervix-
 
 clippy_language_packages_2 := ["nervix-benchmark", "nervix-cli", "nervix-client-ffi", "nervix-client-host", "nervix-client-jvm", "nervix-client-python", "nervix-client-ruby"]
 
-clippy_foundation_packages_1 := ["nervix-approx-into", "nervix-bounded-write", "nervix-crypto", "nervix-crypto-policy", "nervix-dataflow-graph", "nervix-decimal", "nervix-duration-interchange", "nervix-expiry-map", "nervix-primitives-macros", "nervix-recovery"]
+clippy_foundation_packages_1 := ["nervix-approx-into", "nervix-bounded-write", "nervix-crypto", "nervix-crypto-policy", "nervix-dataflow-graph", "nervix-decimal", "nervix-duration-interchange", "nervix-expiry-map", "nervix-primitives-macros", "nervix-recovery", "nervix-revision-installation"]
 
 clippy_foundation_packages_2 := [
     "nervix-arbitrary",
@@ -6129,6 +6129,11 @@ test-chaos-returning-branch:
 test-chaos-moved-branch:
     exec bash scripts/chaos/tests/moved-branch-self-test.sh
 
+# Run the held-rows option checks, its burst generator and its strict verdict over the output of both
+# sources without the other external harness checks.
+test-chaos-held-rows:
+    exec bash scripts/chaos/tests/held-rows-self-test.sh
+
 # Run the relocated-chain option checks, its burst generator, its expected results, the readings it
 # names as lost and its strict verdict without the other external harness checks.
 test-chaos-relocated-chain:
@@ -6185,6 +6190,11 @@ test-chaos-iceberg-commit-drop:
 # the small server and its verdict without the other external harness checks.
 test-chaos-crowded-relays:
     exec bash scripts/chaos/tests/crowded-relays-self-test.sh
+
+# Run the hostname-handover option checks, its record generator, its client's routes mode and its
+# verdict without the other external harness checks.
+test-chaos-hostname-handover:
+    exec bash scripts/chaos/tests/hostname-handover-self-test.sh
 
 # Retain shell coverage of the lifetimes verifier controls.
 coverage-chaos-lifetimes-verifiers:

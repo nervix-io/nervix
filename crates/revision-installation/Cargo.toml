@@ -1,0 +1,9 @@
+[package]
+description = "Which committed revision a node's runtime installed, and which it may install or switch to next"
+edition.workspace = true
+license-file.workspace = true
+name = "nervix-revision-installation"
+version.workspace = true
+
+[lints]
+workspace = true

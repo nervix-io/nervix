@@ -16,7 +16,7 @@ use std::{collections::BTreeMap, time::Duration};
 use error_stack::ResultExt as _;
 
 use super::{
-    super::{ExecutionBuildError, RuntimeError},
+    super::{ExecutionBuildError, RuntimeError, schedule_apply::StandingExecution},
     *,
 };
 use crate::registry::{ExecutionNode, PlannedClusterRevision};
@@ -580,13 +580,10 @@ impl Runtime {
     )]
     fn revision_that_goes_on(&self, domain: &DomainName) -> Option<Arc<ExecutionRevision>> {
         let state = self.inner.domains.get(domain)?;
-        if let nervix_models::DomainStatus::Stopped = state.status {
-            return None;
-        }
-        let start_version = state.start_version;
+        let committed = StandingExecution::committed(&state);
         drop(state);
         let execution = self.inner.executions.get(domain)?;
-        if execution.passive_only || execution.start_version != start_version {
+        if committed.passive_only || StandingExecution::of(&execution) != committed {
             return None;
         }
         Some(execution.revision.clone())

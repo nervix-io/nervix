@@ -4,9 +4,10 @@
 //!
 //! - **Owns.** The process-local linearizable catch-up proof and ordering of coherent runtime-state
 //!   installation and activation after that proof and this run's committed capacity claim: the
-//!   one installation turn, the task each installation or activation runs to its end in, and the
-//!   staged build and publication of the registry view of each admitted revision, with the wait
-//!   of every reader that needs one.
+//!   one installation turn, the task each installation or activation runs to its end in, the order
+//!   of planning a revision and switching the hostnames an earlier plan held, and the staged build
+//!   and publication of the registry view of each admitted revision, with the wait of every reader
+//!   that needs one.
 //! - **Depends on.** Consensus observation, the registry view, execution primitive
 //!   synchronization and shutdown, and the test harness's hold of a view build, which a node built
 //!   without the harness never takes.
@@ -35,17 +36,20 @@ use tracing::{debug, info, warn};
 use crate::{
     cluster::ClusterHandle,
     registry::{
-        InstalledSchedule, Registry, RegistryError, RegistryRevision, RegistryView, ViewPublication,
+        CommittedRevision, InstalledSchedule, Registry, RegistryError, RegistryRevision,
+        RegistryView, ViewPublication,
     },
     runtime::{
-        CommittedRuntimeFacts, EndedSave, LocalSave, LocalSaveReport, Runtime, RuntimeError,
+        CommittedRuntimeFacts, EndedSave, HostnameSwitch, LocalSave, LocalSaveReport, Runtime,
+        RuntimeError,
     },
 };
 
 /// What this node's runtime applied of the committed schedule.
 #[derive(Debug, Default)]
 struct AppliedSchedule {
-    /// The last revision this node applied to every domain; none before its first.
+    /// The last revision this node applied whole to every domain; none before its first. A revision
+    /// that left hostnames with their previous owners is not applied whole until it switched them.
     revision: Option<u64>,
     /// The committed schedule each domain's execution runs, which that domain's next change is
     /// planned against.
@@ -223,6 +227,9 @@ impl RuntimeAdmission {
         self.admitted.subscribe()
     }
 
+    /// Applies what this node has left to apply of `state`. A revision that hands hostnames to other
+    /// domains leaves them with their previous owners first, and is applied again once
+    /// [`Self::switch_held_hostnames`] switched them.
     pub(in crate::application) async fn apply_planned_cluster_state(
         &self,
         runtime: &Runtime,
@@ -236,9 +243,13 @@ impl RuntimeAdmission {
         {
             return Ok(());
         }
+        let committed = CommittedRevision {
+            schedule: &state.schedule,
+            domains: &state.domains,
+        };
         let planned = applied
             .installed
-            .plan(&state.schedule)
+            .plan(local_node_id, committed, &runtime.served_hostnames())
             .change_context(RuntimeError::PlanScheduleRevision)?;
         let application = runtime
             .apply_planned_cluster_state(
@@ -289,8 +300,23 @@ impl RuntimeAdmission {
             );
         }
         application?;
-        applied.revision = Some(state.revision);
+        if planned.transfers.hostnames.is_empty() {
+            applied.revision = Some(state.revision);
+        }
         Ok(())
+    }
+
+    /// Switches the hostnames that the application of `revision` held and whose next owners this
+    /// node runs, and answers what the node has left to do for the revision. No revision is planned
+    /// meanwhile: a plan made from what the node served before the switch would give the hostnames
+    /// back.
+    pub(in crate::application) async fn switch_held_hostnames(
+        &self,
+        runtime: &Runtime,
+        revision: u64,
+    ) -> error_stack::Result<HostnameSwitch, RuntimeError> {
+        let _planning = self.applied_schedule.lock().await;
+        runtime.switch_held_hostnames(revision).await
     }
 
     /// Waits for this node's installation turn, which serializes each local runtime installation
@@ -495,6 +521,10 @@ mod tests {
     use nonzero_ext::nonzero;
 
     use super::*;
+    use crate::runtime::hostname_fixtures::{
+        Node, Reader, SHOP, claimed, claimed_answers, given, given_answers, graph, hostnames,
+        running_domains,
+    };
 
     /// The admitted state of `revision`: one domain whose one relay is named after the revision,
     /// so a view's Models say which revision built them.
@@ -722,6 +752,77 @@ mod tests {
         assert_eq!(view.revision().runtime(), 3);
         assert_eq!(view.domain_count(), 2);
         assert_eq!(revision_its_models_name(&view), 3);
+    }
+
+    /// The committed state of `revision`, which runs every domain of `graphs`.
+    fn running_state(revision: u64, graphs: &[ScheduledDomain]) -> ConsensusRuntimeState {
+        ConsensusRuntimeState {
+            parameters: None,
+            revision,
+            schedule: ClusterSchedule::from_iter(graphs.iter().cloned()),
+            checkpoint_lineages: BTreeMap::new(),
+            domains: running_domains(graphs),
+            domain_clock_authorities: BTreeMap::new(),
+            mqtt_session_retirements: BTreeMap::new(),
+        }
+    }
+
+    /// A revision that gives a hostname to another domain is complete only once the hostname passed
+    /// on. Every application until then leaves the hostname with its previous owner and something
+    /// to apply after the switch.
+    #[nervix_primitives::test]
+    async fn a_revision_that_passes_a_hostname_on_is_applied_again_after_the_switch() {
+        let admission = admission();
+        let node = Node::start().await;
+        let apply = async |state: &ConsensusRuntimeState| {
+            admission
+                .apply_planned_cluster_state(&node.runtime, &node.name, state)
+                .await
+                .assured("nothing in the revision can fail on this node");
+            node.runtime.held_hostnames()
+        };
+        let switch = async |revision| {
+            admission
+                .switch_held_hostnames(&node.runtime, revision)
+                .await
+                .assured("the endpoint ingestors of the next owner start")
+        };
+        let applied_revision = async || admission.applied_schedule.lock().await.revision;
+
+        let before = running_state(1, &[graph("orders", &given(SHOP)), graph("billing", &[])]);
+        assert_eq!(apply(&before).await, hostnames(&[]));
+        assert_eq!(applied_revision().await, Some(1));
+        node.runtime
+            .start_running_domain_ingestors()
+            .await
+            .assured("the endpoint ingestors of the first revision start");
+
+        let after = running_state(
+            2,
+            &[
+                graph("orders", &[]),
+                graph("billing", &claimed(SHOP, Reader::Here)),
+            ],
+        );
+        for _ in 0..2 {
+            assert_eq!(apply(&after).await, hostnames(&[SHOP]));
+            assert_eq!(applied_revision().await, Some(1));
+        }
+        assert_eq!(node.answers(SHOP), given_answers("orders"));
+
+        assert_eq!(
+            switch(2).await,
+            HostnameSwitch::Switched(hostnames(&[SHOP]))
+        );
+        assert_eq!(node.answers(SHOP), claimed_answers("billing"));
+        assert_eq!(applied_revision().await, Some(1));
+
+        assert_eq!(apply(&after).await, hostnames(&[]));
+        assert_eq!(applied_revision().await, Some(2));
+        assert_eq!(switch(2).await, HostnameSwitch::Settled);
+        assert_eq!(apply(&after).await, hostnames(&[]));
+        assert_eq!(node.answers(SHOP), claimed_answers("billing"));
+        node.runtime.shutdown().await;
     }
 
     #[nervix_primitives::test]
