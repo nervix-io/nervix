@@ -445,8 +445,8 @@ typedef enum nx_open_refusal {
 /* Whether a producer or a consumer is attached. */
 typedef enum nx_endpoint_state {
     NX_ENDPOINT_ACTIVE = 1,
-    /* The session holding the attachment ended. The next call that needs the attachment opens a
-       session and restores it. */
+    /* The session holding the attachment ended. The next call that needs the attachment, or a
+       batch the producer has not sent yet, opens a session and restores it. */
     NX_ENDPOINT_INTERRUPTED = 2,
     /* A new session is opening the endpoint again. */
     NX_ENDPOINT_RESTORING = 3,
@@ -501,8 +501,9 @@ typedef enum nx_submission_result {
     NX_SUBMISSION_OUTCOME_UNKNOWN = 4
 } nx_submission_result;
 
-/* Why a batch was not admitted. A suspended or busy refusal is sent again by the library, after
-   the ingestor's backoff, before any of them is reported. */
+/* Why a batch was not admitted. The library keeps a batch refused as suspended, busy or draining,
+   or because its attachment ended, and sends it again, so a submission's outcome reports only an
+   invalid batch, an exceeded credit or an ended producer. */
 typedef enum nx_submission_refusal {
     /* The batch is not a canonical Arrow IPC batch of the producer's schema within its limits;
        nx_submission_outcome_defect says how. */
@@ -511,7 +512,8 @@ typedef enum nx_submission_refusal {
     NX_REFUSAL_BUSY = 3,
     /* The ingestor is stopping or moving; the producer's attachment ends. */
     NX_REFUSAL_DRAINING = 4,
-    /* The producer was closed, or its attachment ended, before the batch was admitted. */
+    /* Before the batch was admitted, the producer was closed or released or came to need a new
+       open, or its session ended and the library knows no server to open another on. */
     NX_REFUSAL_PRODUCER_ENDED = 5,
     /* The batch exceeded the producer's credit. */
     NX_REFUSAL_CREDIT_EXCEEDED = 6
@@ -1195,9 +1197,10 @@ void nx_fields_free(nx_fields *fields);
    is left attached. A cancelled open that the server answers anyway releases what it opened.
 
    A producer follows its endpoint across sessions: after a session ends, the next call that needs
-   the attachment opens a session and attaches again, but only while the endpoint keeps the START
-   generation, schema, contract, policy and credit of this open. Otherwise the producer needs a
-   new open, and its calls fail with NX_ERROR_REOPEN_REQUIRED. */
+   the attachment, or a batch the producer has not sent yet, opens a session and attaches again,
+   but only while the endpoint keeps the START generation, schema, contract, policy and credit of
+   this open. Otherwise the producer needs a new open, and its calls fail with
+   NX_ERROR_REOPEN_REQUIRED. */
 nx_error *nx_session_open_ingestor(const nx_session *session, const uint8_t *domain,
                                    size_t domain_len, const uint8_t *ingestor,
                                    size_t ingestor_len, const nx_fields *fields, uint32_t batches,
@@ -1269,10 +1272,12 @@ void nx_producer_free(nx_producer *producer);
 
 /* ---- Submission outcomes ------------------------------------------------------------------ */
 
-/* The library sends a batch again only after a suspended or busy refusal. It never sends again a
-   batch whose outcome is a failure or unknown: replaying it is the host's decision, and it may
-   duplicate the batch's effects. A batch that was sent when its session ended is
-   NX_UNCERTAINTY_SESSION_LOST, and one that was waiting to be sent is NX_REFUSAL_PRODUCER_ENDED. */
+/* The library sends a batch again only when the server holds nothing of it: after a refusal for
+   the attachment's sake, or when the session ended before the batch was sent. Such a batch waits
+   with its producer, whose session the library opens again without another call. The library never
+   sends again a batch whose outcome is a failure or unknown: replaying it is the host's decision,
+   and it may duplicate the batch's effects. A batch that was sent and had no outcome when its
+   session ended is NX_UNCERTAINTY_SESSION_LOST. */
 nx_submission_result nx_submission_outcome_result(const nx_submission_outcome *outcome);
 /* The server's bounded, non-sensitive description of the outcome; empty for a completed batch. */
 void nx_submission_outcome_message(const nx_submission_outcome *outcome, const uint8_t **message,
