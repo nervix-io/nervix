@@ -25,15 +25,88 @@ use error_stack::ResultExt as _;
 use super::{
     emitter_supervision::EmitterInput,
     entity_swap::EntitySwapContext,
-    entity_swap_restore::{EmitterUnitSwap, EntitySwapJournal},
+    entity_swap_restore::{EntitySwapJournal, EntitySwapStep, ReaderUnitStart},
     *,
 };
 use crate::emitter_execution_plan::EmitterInputPlan;
 
 impl Runtime {
-    /// Replaces the tasks of `entity`'s units in `domain` with tasks of the emitter `revision`
-    /// plans. A changed emitter (`replace_all`) replaces every unit; a reassignment only the units
-    /// whose local placement changed, so the other instances keep their tasks and connectors.
+    /// Stops the task of each of `units` of the emitter `entity`, which all run on this node, and
+    /// records each stop in `journal`, so a swap that fails afterwards starts the task again. An
+    /// emitter `revision` does not plan, or the installed execution lacks, fails the swap before
+    /// anything of it stops.
+    ///
+    /// The swap has already held the emitter's input relays, so nothing new reaches it. Each task
+    /// publishes what it already received, and what its error arms send goes into relays the swap
+    /// does not hold yet. A task that cannot end keeps running, and its stop fails the swap. The
+    /// registrations of a stopped unit stay, for its replacement to read on through.
+    pub(super) async fn stop_swapped_emitter_units(
+        &self,
+        domain: &DomainName,
+        entity: &NodeRef,
+        revision: &ExecutionRevision,
+        units: &[Unit],
+        journal: &mut EntitySwapJournal,
+    ) -> error_stack::Result<(), RuntimeError> {
+        let build = || RuntimeError::build_domain_execution(domain);
+        let unavailable = || {
+            Report::new(ExecutionBuildError::ExecutionUnavailable {
+                step: ExecutionStep::EmitterSwap,
+            })
+            .change_context(build())
+        };
+        let emitter = EmitterName::from(&entity.identifier);
+        if revision.emitters.emitter(&emitter).is_none() {
+            return Err(Report::new(ExecutionBuildError::MissingDesiredNode {
+                node: entity.clone(),
+            })
+            .change_context(build()));
+        }
+        {
+            let Some(execution) = self.inner.executions.get(domain) else {
+                return Err(unavailable());
+            };
+            if execution.revision.emitters.emitter(&emitter).is_none() {
+                return Err(Report::new(ExecutionBuildError::MissingInstalledNode {
+                    node: entity.clone(),
+                })
+                .change_context(build()));
+            }
+        }
+        for unit in units {
+            nervix_primitives::task::consume_budget().await;
+            let owner = NodeUnitRef::new(entity.clone(), *unit);
+            let task = {
+                let Some(mut execution) = self.inner.executions.get_mut(domain) else {
+                    return Err(unavailable());
+                };
+                execution.emitter_tasks.remove(&owner)
+            };
+            let Some(task) = task else {
+                continue;
+            };
+            if let Err(failure) = task
+                .stop(self.domain_drain_timeout(), self.graceful_task_stop())
+                .await
+            {
+                let drain = failure.drain_description();
+                let (error, task) = failure.into_parts();
+                if let Some(mut execution) = self.inner.executions.get_mut(domain) {
+                    execution.emitter_tasks.insert(owner, task);
+                }
+                return Err(error
+                    .change_context(ExecutionBuildError::StopEmitter { emitter, drain })
+                    .change_context(build()));
+            }
+            journal.record_emitter_stopped(owner);
+        }
+        Ok(())
+    }
+
+    /// Starts the tasks of the emitter `revision` plans for each unit of `entity` to swap, where
+    /// the unit runs on this node. A changed emitter (`replace_all`) replaces every unit; a
+    /// reassignment only the units whose local placement changed, so the other instances keep
+    /// their tasks and connectors. The swap stopped each previous task before its main hold.
     pub(super) async fn swap_emitter_entity(
         &self,
         context: EntitySwapContext<'_>,
@@ -65,50 +138,11 @@ impl Runtime {
             })
             .change_context(build())
         };
-        {
-            let Some(execution) = self.inner.executions.get(domain) else {
-                return Err(emitter_swap_unavailable());
-            };
-            if execution.revision.emitters.emitter(&emitter_name).is_none() {
-                return Err(Report::new(ExecutionBuildError::MissingInstalledNode {
-                    node: entity.clone(),
-                })
-                .change_context(build()));
-            }
-        }
         let units =
             self.processor_units_to_swap(domain, entity, revision, replace_all, local_node_id);
         for unit in units {
             nervix_primitives::task::consume_budget().await;
             let owner = NodeUnitRef::new(entity.clone(), unit);
-            let step = journal.record(EmitterUnitSwap::new(owner.clone()));
-            let old_task = {
-                let Some(mut execution) = self.inner.executions.get_mut(domain) else {
-                    return Err(emitter_swap_unavailable());
-                };
-                execution.emitter_tasks.remove(&owner)
-            };
-            let had_old_task = old_task.is_some();
-            if let Some(old_task) = old_task
-                && let Err(failure) = old_task
-                    .stop(self.domain_drain_timeout(), self.graceful_task_stop())
-                    .await
-            {
-                let drain = failure.drain_description();
-                let (error, old_task) = failure.into_parts();
-                if let Some(mut execution) = self.inner.executions.get_mut(domain) {
-                    execution.emitter_tasks.insert(owner, old_task);
-                }
-                return Err(error
-                    .change_context(ExecutionBuildError::StopEmitter {
-                        emitter: emitter_name,
-                        drain,
-                    })
-                    .change_context(build()));
-            }
-            if had_old_task {
-                journal.step(step).record_previous_stopped();
-            }
             #[cfg(feature = "testing")]
             self.hold_or_fail_entity_swap(domain, entity, local_node_id)
                 .await?;
@@ -163,44 +197,47 @@ impl Runtime {
             };
             let after = context.inputs_after(&owner);
             self.withdraw_unit_inputs(domain, &context.inputs_before(&owner), &after);
-            if let Some(replacement) = replacement {
-                journal.step(step).record_registered(after);
-                let mut inputs = Vec::new();
-                for (input, fanout) in replacement.relays {
-                    inputs.extend(EmitterInput::of_relay(
-                        entity,
-                        &desired_emitter,
-                        unit,
-                        input,
-                        &fanout,
-                    ));
+            let Some(replacement) = replacement else {
+                #[cfg(feature = "testing")]
+                if journal.stopped_reader(&owner) {
+                    self.inner
+                        .fault_injection
+                        .pause_emitter_swap_after_detach_if_armed(domain, &emitter_name)
+                        .await;
                 }
-                let task = self
-                    .spawn_emitter_task(
-                        EmitterTaskBuildDeps {
-                            domain,
-                            shutdown_tx: &replacement.shutdown,
-                            codecs: &replacement.codecs,
-                            deps: replacement.deps,
-                        },
-                        desired_emitter.as_ref().clone(),
-                        unit,
-                        inputs,
-                    )
-                    .change_context_lazy(build)?;
-                let Some(mut execution) = self.inner.executions.get_mut(domain) else {
-                    return Err(emitter_swap_unavailable());
-                };
-                execution.emitter_tasks.insert(owner, task);
-                journal.step(step).record_started();
+                continue;
+            };
+            journal.record_step(EntitySwapStep::EmitterStart(ReaderUnitStart {
+                owner: owner.clone(),
+                inputs: after,
+            }));
+            let mut inputs = Vec::new();
+            for (input, fanout) in replacement.relays {
+                inputs.extend(EmitterInput::of_relay(
+                    entity,
+                    &desired_emitter,
+                    unit,
+                    input,
+                    &fanout,
+                ));
             }
-            #[cfg(feature = "testing")]
-            if had_old_task && !executes_locally {
-                self.inner
-                    .fault_injection
-                    .pause_emitter_swap_after_detach_if_armed(domain, &emitter_name)
-                    .await;
-            }
+            let task = self
+                .spawn_emitter_task(
+                    EmitterTaskBuildDeps {
+                        domain,
+                        shutdown_tx: &replacement.shutdown,
+                        codecs: &replacement.codecs,
+                        deps: replacement.deps,
+                    },
+                    desired_emitter.as_ref().clone(),
+                    unit,
+                    inputs,
+                )
+                .change_context_lazy(build)?;
+            let Some(mut execution) = self.inner.executions.get_mut(domain) else {
+                return Err(emitter_swap_unavailable());
+            };
+            execution.emitter_tasks.insert(owner, task);
         }
         Ok(())
     }

@@ -2,8 +2,8 @@
 //!
 //! Layer: data plane.
 //! - **Owns.** Stopping, before a swap holds any relay, the generator and ingestor units upstream
-//!   of the relays it holds, and stopping the reingestors it replaces in the order rows flow
-//!   through them, each once the swap holds its input relays.
+//!   of the relays it holds, and stopping the processors, reingestors and emitters it replaces or
+//!   moves in the order rows flow through them, each once the swap holds its input relays.
 //! - **Depends on.** The swap's decided stop order, the unit stops of each kind, the local entity
 //!   gates and the swap journal that restores what a failed swap stopped.
 //! - **Must not know.** How a part finishes the work it holds, placement decisions, or what the
@@ -13,9 +13,13 @@
 //! delivers what it holds before it ends, with no limit of its own. A part that delivered into a
 //! relay the swap already holds would wait for the swap while the swap waited for it, so the swap
 //! stops parts in the order rows flow: first, before any hold, the generators it replaces and the
-//! ingestor units whose rows reach a relay it holds; then each reingestor it replaces, upstream
-//! first, once it holds that reingestor's input relays. A domain's graph has no loops, so a stop
-//! never waits for a hold the same swap engaged.
+//! ingestor units whose rows reach a relay it holds; then each reader it replaces, which is a
+//! processor, a reingestor or an emitter, upstream first, once it holds that reader's input relays.
+//! A domain's graph has no loops, so a stop never waits for a hold the same swap engaged.
+//!
+//! Nodes that install one change on the same revision stop their parts in the same order. So a part
+//! that delivers into a relay whose owner is another node waits for a hold of that node only where
+//! that node is further along in the order, and no two swaps wait for each other.
 
 #![cfg_attr(
     nervix_lint,
@@ -38,6 +42,10 @@ use super::{
     *,
 };
 
+#[cfg(test)]
+#[path = "swap_stops_tests.rs"]
+mod tests;
+
 /// What the stops before a swap's main hold read: the parts it replaces and the order it stops
 /// them in.
 #[derive(Clone, Copy)]
@@ -48,31 +56,49 @@ pub(super) struct UpstreamStops<'a> {
     /// The reassigned nodes, in node order.
     pub(super) reassignments: &'a [NodeRef],
     pub(super) stop_order: &'a SwapStopOrder,
+    /// The state each replaced node keeps that its replacement cannot use.
+    pub(super) state_purges: &'a BTreeMap<NodeRef, Vec<nervix_models::StatePurge>>,
     /// What the swap holds back, which every hold it engages fences the same way.
     pub(super) targets: &'a EntityGateTargets,
     pub(super) local_node_id: Option<&'a ClusterNodeName>,
 }
 
 impl<'a> UpstreamStops<'a> {
-    /// Every reingestor the swap replaces, in the order it stops them: first those the decided
+    /// Every reader the swap replaces or moves, in the order it stops them: first those the decided
     /// order names, upstream first, then, in node order, any it does not name. The order names
-    /// every reingestor of the schedule the domain runs, so a reingestor it leaves out is one the
-    /// installed execution lacks, which its stop reports.
-    fn reingestors_upstream_first(self) -> Vec<&'a NodeRef> {
+    /// every reader of the schedule the domain runs, so a reader it leaves out is one the installed
+    /// execution lacks, which its stop reports.
+    fn readers_upstream_first(self) -> Vec<&'a NodeRef> {
         let mut ordered = Vec::new();
         let mut named = BTreeSet::new();
-        for reingestor in self.stop_order.reingestors() {
-            if self.entities.binary_search(reingestor).is_ok() {
-                ordered.push(reingestor);
-                named.insert(reingestor);
+        for reader in self.stop_order.readers() {
+            if self.entities.binary_search(reader).is_ok() {
+                ordered.push(reader);
+                named.insert(reader);
             }
         }
         for entity in self.entities {
-            if entity.kind == ModelKind::Reingestor && !named.contains(entity) {
+            let reads_relays = match entity.kind {
+                ModelKind::Emitter | ModelKind::Reingestor => true,
+                kind => kind.is_processor(),
+            };
+            if reads_relays && !named.contains(entity) {
                 ordered.push(entity);
             }
         }
         ordered
+    }
+
+    /// What becomes of the rows the processor `reader` holds in the order of their key. Where the
+    /// swap replaces that key, each branch of the stopping task releases them in the order they
+    /// were admitted under as it hands over, before the replacement takes any input.
+    fn held_row_ordering(self, reader: &NodeRef) -> HeldRowOrdering {
+        for purge in self.state_purges.get(reader).into_iter().flatten() {
+            if let nervix_models::StatePurge::ReordererBuffer = purge {
+                return HeldRowOrdering::Ends;
+            }
+        }
+        HeldRowOrdering::Continues
     }
 }
 
@@ -212,33 +238,33 @@ impl Runtime {
         stopping
     }
 
-    /// Stops each reingestor the swap replaces, upstream first. Where the reingestor runs on this
-    /// node, the swap holds its input relays and waits for what entered them, then the reingestor
-    /// drains what it already received and its routes finish their deliveries into relays the
-    /// swap does not hold yet. Every stop is recorded in `journal`.
+    /// Stops each reader the swap replaces or moves, upstream first. Where the reader runs on this
+    /// node, the swap holds its input relays and waits for what is entering them, then the reader
+    /// finishes what it already received and delivers it into relays the swap does not hold yet.
+    /// Every stop is recorded in `journal`.
     ///
-    /// Every reingestor the swap replaces goes through its stop, also where none of it runs here,
-    /// so a swap of a reingestor the installed execution lacks fails, naming it, before anything
-    /// starts in its place.
+    /// Every reader the swap replaces goes through its stop, also where none of it runs here, so a
+    /// swap of a reader the installed execution lacks fails, naming it, before anything starts in
+    /// its place.
     ///
     /// Returns the holds engaged so far, which stay engaged until the swap ends, with the error
     /// when a hold cannot be fenced or a stop fails.
-    pub(super) async fn stop_swapped_reingestors(
+    pub(super) async fn stop_swapped_readers(
         &self,
         domain: &DomainName,
         revision: &ExecutionRevision,
         stops: UpstreamStops<'_>,
         journal: &mut EntitySwapJournal,
-    ) -> ReingestorStops {
+    ) -> ReaderStops {
         let mut holds = Vec::new();
         let mut identities = StagedIdentities::default();
-        for reingestor in stops.reingestors_upstream_first() {
+        for reader in stops.readers_upstream_first() {
             nervix_primitives::task::consume_budget().await;
-            let runs_here = self.reingestor_runs_here(domain, reingestor);
-            if runs_here {
+            let units = self.reader_units_stopping_here(domain, revision, stops, reader);
+            if !units.is_empty() {
                 let relays = self.entity_pause_relays(
                     domain,
-                    &EntityGateTargets::Entities(vec![reingestor.clone()]),
+                    &EntityGateTargets::Entities(vec![reader.clone()]),
                 );
                 let mut hold = self.engage_entity_unit_gates(
                     domain,
@@ -253,52 +279,112 @@ impl Runtime {
                 let fenced = hold.wait_quiescent().await;
                 holds.push(hold);
                 if !fenced {
-                    return ReingestorStops {
+                    return ReaderStops {
                         holds,
                         outcome: Err(Report::new(ExecutionBuildError::GateFenceTimeout)
                             .change_context(RuntimeError::build_domain_execution(domain))),
                     };
                 }
-                identities.install(self, revision, reingestor, journal);
+                identities.install(self, revision, reader, journal);
             }
             if let Err(error) = self
-                .stop_swapped_reingestor(domain, reingestor, revision, journal)
+                .stop_swapped_reader(domain, revision, stops, reader, &units, journal)
                 .await
             {
-                return ReingestorStops {
-                    holds,
-                    outcome: Err(error),
-                };
-            }
-            // Where the reingestor does not run here, the swap reaches its fault once it starts
-            // the replacement.
-            #[cfg(feature = "testing")]
-            if runs_here
-                && let Err(error) = self
-                    .hold_or_fail_entity_swap(domain, reingestor, stops.local_node_id)
-                    .await
-            {
-                return ReingestorStops {
+                return ReaderStops {
                     holds,
                     outcome: Err(error),
                 };
             }
         }
-        ReingestorStops {
+        ReaderStops {
             holds,
             outcome: Ok(()),
         }
     }
 
-    /// Whether this node runs any task or parametrized entrypoint of the reingestor `entity`.
-    fn reingestor_runs_here(&self, domain: &DomainName, entity: &NodeRef) -> bool {
-        let Some(execution) = self.inner.executions.get(domain) else {
-            return false;
+    /// Stops `units` of `reader`, which all run on this node. Nothing new reaches them, because the
+    /// swap holds their input relays.
+    async fn stop_swapped_reader(
+        &self,
+        domain: &DomainName,
+        revision: &ExecutionRevision,
+        stops: UpstreamStops<'_>,
+        reader: &NodeRef,
+        units: &[Unit],
+        journal: &mut EntitySwapJournal,
+    ) -> error_stack::Result<(), RuntimeError> {
+        match reader.kind {
+            ModelKind::Reingestor => {
+                self.stop_swapped_reingestor(domain, reader, revision, journal)
+                    .await?;
+                // Where the reingestor does not run here, the swap reaches its fault once it starts
+                // the replacement.
+                #[cfg(feature = "testing")]
+                if !units.is_empty() {
+                    self.hold_or_fail_entity_swap(domain, reader, stops.local_node_id)
+                        .await?;
+                }
+                Ok(())
+            }
+            ModelKind::Emitter => {
+                self.stop_swapped_emitter_units(domain, reader, revision, units, journal)
+                    .await
+            }
+            _ => {
+                self.stop_swapped_processor_units(
+                    domain,
+                    reader,
+                    revision,
+                    units,
+                    stops.held_row_ordering(reader),
+                    journal,
+                )
+                .await
+            }
+        }
+    }
+
+    /// The units of `reader` the swap stops that run on this node. A reingestor runs as one unit,
+    /// which the swap stops wherever it runs.
+    fn reader_units_stopping_here(
+        &self,
+        domain: &DomainName,
+        revision: &ExecutionRevision,
+        stops: UpstreamStops<'_>,
+        reader: &NodeRef,
+    ) -> Vec<Unit> {
+        let candidates = match reader.kind {
+            ModelKind::Reingestor => vec![Unit::SINGLE],
+            _ => self.processor_units_to_swap(
+                domain,
+                reader,
+                revision,
+                stops.explicitly_replaced.contains(reader),
+                stops.local_node_id,
+            ),
         };
-        execution.reingestor_tasks.contains_key(entity)
-            || execution
-                .parametrized_entrypoints
-                .contains_key(&entity.identifier)
+        let mut running = Vec::new();
+        let Some(execution) = self.inner.executions.get(domain) else {
+            return running;
+        };
+        for unit in candidates {
+            let owner = NodeUnitRef::new(reader.clone(), unit);
+            let runs_here = match reader.kind {
+                ModelKind::Reingestor => {
+                    execution.reingestor_tasks.contains_key(reader)
+                        || execution
+                            .parametrized_entrypoints
+                            .contains_key(&reader.identifier)
+                }
+                ModelKind::Emitter => execution.emitter_tasks.contains_key(&owner),
+                _ => execution.node_tasks.contains_key(&owner),
+            };
+            if runs_here {
+                running.push(unit);
+            }
+        }
+        running
     }
 }
 
@@ -339,9 +425,9 @@ impl StagedIdentities {
     }
 }
 
-/// What stopping the replaced reingestors left: the holds engaged on their input relays, which
-/// stay engaged until the swap ends, and whether every stop succeeded.
-pub(super) struct ReingestorStops {
+/// What stopping the replaced readers left: the holds engaged on their input relays, which stay
+/// engaged until the swap ends, and whether every stop succeeded.
+pub(super) struct ReaderStops {
     pub(super) holds: Vec<EntityGateHold>,
     pub(super) outcome: error_stack::Result<(), RuntimeError>,
 }

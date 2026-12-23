@@ -49,8 +49,8 @@ async fn relay_drop_counts_the_copy_a_consumer_leaves_in_the_queue() {
     assert_eq!(discarded[0].message_count(), Some(1));
 }
 
-/// A forced recovery ends the way to the owner a relay lost, and what is on it, before it installs
-/// the new owner. Until then no sender finds an owner. The way to an owner that stays goes on.
+/// The routes a forced recovery installs end the way to the owner a relay lost, and what is on it
+/// goes on without that owner's answer. The way to an owner that stays goes on.
 #[rstest::rstest]
 #[case::the_owner_stays(false)]
 #[case::the_owner_is_lost(true)]
@@ -69,12 +69,10 @@ fn a_forced_recovery_ends_only_the_way_to_a_lost_owner(#[case] lost: bool) {
     let former = bound.part().ingress(&unit.owner_route());
     let recovered = RelayOwnerRoutes::single(named(if lost { "node-3" } else { "node-2" }));
 
-    services.end_lost_owner_routes(&recovered);
+    services.replace_owner_routes(&recovered, RouteChange::Forced);
+
     assert_eq!(former.cancellation().is_cancelled(), lost);
     assert_eq!(former.route_withdrawn().now_or_never().is_some(), lost);
-    assert_eq!(services.owner_of(Unit::SINGLE).is_none(), lost);
-
-    services.replace_owner_routes(&recovered, RouteChange::Planned);
     let way = bound.part().ingress(&unit.owner_route());
     assert!(!way.cancellation().is_cancelled());
     assert_eq!(StdArc::ptr_eq(&way, &former), !lost);

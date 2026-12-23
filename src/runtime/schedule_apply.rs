@@ -29,7 +29,7 @@ use super::{
     ingestor_start::RetiringIngestorInput,
     partition_claims::UnitPartitionTransition,
     relay_state_task::RelayStateTaskStopError,
-    swap_stops::{ReingestorStops, UpstreamStops},
+    swap_stops::{ReaderStops, UpstreamStops},
     *,
 };
 
@@ -1080,13 +1080,14 @@ impl Runtime {
             .map(|execution| execution.revision.clone());
         let mut journal = EntitySwapJournal::new(installed.clone());
         // Every part the swap stops delivers what it holds before it ends, so the swap stops them
-        // upstream first: the sources before any hold, then each reingestor once its input relays
-        // are held, so no stopping part delivers into a relay the swap already holds.
+        // upstream first: the sources before any hold, then each reader once its input relays are
+        // held, so no stopping part delivers into a relay the swap already holds.
         let upstream = UpstreamStops {
             entities,
             explicitly_replaced: &explicitly_replaced,
             reassignments: &reassignments,
             stop_order,
+            state_purges,
             targets: &targets,
             local_node_id,
         };
@@ -1095,9 +1096,8 @@ impl Runtime {
         {
             return Err(Box::pin(self.fail_swap(domain, journal, Vec::new(), error)).await);
         }
-        let ReingestorStops { mut holds, outcome } =
-            Box::pin(self.stop_swapped_reingestors(domain, &revision, upstream, &mut journal))
-                .await;
+        let ReaderStops { mut holds, outcome } =
+            Box::pin(self.stop_swapped_readers(domain, &revision, upstream, &mut journal)).await;
         if let Err(error) = outcome {
             return Err(Box::pin(self.fail_swap(domain, journal, holds, error)).await);
         }
@@ -1115,9 +1115,6 @@ impl Runtime {
             },
             RelayHold::EntriesAndArrivals,
         );
-        if local_node_id.is_some() {
-            self.end_lost_owner_routes(domain, &revision, forced_recovery_relays, &mut journal);
-        }
         let fenced = local_gate_hold.wait_quiescent().await;
         holds.push(local_gate_hold);
         if !fenced {
@@ -1450,32 +1447,6 @@ impl Runtime {
             );
         }
         Ok(layouts)
-    }
-
-    /// Ends the routes to the owners a forced recovery replaces, because their nodes are gone.
-    /// Whoever waits for such an owner waits for nothing that comes back, and the swap may have to
-    /// wait for whoever waits. The routes to the next owners open with the swap's publication.
-    fn end_lost_owner_routes(
-        &self,
-        domain: &DomainName,
-        desired: &ExecutionRevision,
-        relays: &[RelayName],
-        journal: &mut EntitySwapJournal,
-    ) {
-        if relays.is_empty() {
-            return;
-        }
-        let Some(execution) = self.inner.executions.get(domain) else {
-            return;
-        };
-        journal.record_step(EntitySwapStep::LostOwners {
-            relays: relays.to_vec(),
-        });
-        for relay in relays {
-            if let Some(services) = execution.relay_services.get(relay) {
-                services.end_lost_owner_routes(&Self::scheduled_relay_owners(desired, relay));
-            }
-        }
     }
 
     /// Installs where `revision` places the owners and the readers of every relay. The swap holds

@@ -82,8 +82,8 @@ fn relay_producer(
 }
 
 /// The forced recovery installation that moves the relay's unit from `node-2` to this node,
-/// `node-1`, once it has begun: it holds the relay's gates and has ended the route that names
-/// `node-2`, and it has not yet published the route that replaces it.
+/// `node-1`, once it has begun: it holds the relay's gates, and the route that names `node-2` is
+/// still in force.
 struct FailoverInstallation {
     route: RelayOwnerRoutes,
     hold: Vec<RelayDispatchGateLease>,
@@ -98,7 +98,6 @@ impl FailoverInstallation {
             Instant::now() + Duration::from_secs(30),
             "forced recovery installs the unit's new route",
         );
-        services.end_lost_owner_routes(&route);
         Self { route, hold }
     }
 
@@ -112,13 +111,13 @@ impl FailoverInstallation {
         .await;
     }
 
-    /// Registers the relay's one attached reader on this node, then publishes the route that names
-    /// this node and opens the gates.
+    /// Registers the relay's one attached reader on this node, then replaces the route to the owner
+    /// that was lost with the one that names this node, and opens the gates.
     fn complete(self, services: &Arc<RelayBoundaryServices>) -> NewOwner {
         let consumer = services
             .fanout
             .register_reader(&test_reader("consumer"), AckMode::Attached);
-        services.replace_owner_routes(&self.route, RouteChange::Planned);
+        services.replace_owner_routes(&self.route, RouteChange::Forced);
         drop(self.hold);
         NewOwner { consumer }
     }

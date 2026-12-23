@@ -51,6 +51,16 @@ fn ingestor(name: &str) -> IngestorName {
     IngestorName::try_from(name).assured("the tests name their ingestors validly")
 }
 
+/// An emitter named `name` that publishes what `relay` carries, and sends into `rejected` what its
+/// consumer refuses.
+fn emitter_from(name: &str, relay: &str, rejected: &str) -> String {
+    format!(
+        "CREATE CLIENT CONSUMER EMITTER {name} FROM {relay} TO SCHEMA rec MODE ACK SEQUENTIAL ACK \
+         TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE \
+         1MiB FLUSH IMMEDIATE ON REJECTED ERROR SEND TO {rejected} SET k = input.k, v = input.v;"
+    )
+}
+
 /// An HTTP endpoint ingestor named `name` reading `endpoint` and delivering into `relay`.
 fn ingestor_into(name: &str, endpoint: &str, relay: &str) -> String {
     format!(
@@ -77,7 +87,7 @@ fn reingestors_stop_in_the_order_rows_flow_through_them_whatever_their_names() {
     let order = SwapStopOrder::plan(&existing, &gated, &[relay("a"), relay("c")]);
 
     assert_eq!(
-        order.reingestors(),
+        order.readers(),
         &[
             node(ModelKind::Reingestor, "z_upstream"),
             node(ModelKind::Reingestor, "a_downstream"),
@@ -87,18 +97,89 @@ fn reingestors_stop_in_the_order_rows_flow_through_them_whatever_their_names() {
 }
 
 #[test]
-fn only_the_reingestors_the_swap_replaces_or_moves_are_ordered() {
-    let shape = "CREATE REINGESTOR kept FROM a TO b INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE; \
-                 CREATE REINGESTOR replaced FROM b TO c INHERIT ALL UNPARAMETRIZED FLUSH \
-                 IMMEDIATE;";
-    let existing = schedule("selection", shape);
-    let gated = [node(ModelKind::Reingestor, "replaced")];
+fn every_kind_of_reader_stops_in_the_order_rows_flow_through_them_whatever_their_names() {
+    let shape = format!(
+        "{} CREATE JUNCTION z_first FROM a UNPARAMETRIZED TO b INHERIT ALL FLUSH IMMEDIATE; \
+         CREATE REINGESTOR second FROM b TO c INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE; {} \
+         CREATE JUNCTION a_last FROM failed UNPARAMETRIZED TO m INHERIT ALL FLUSH IMMEDIATE;",
+        ingestor_into("intake", "ingress", "a"),
+        emitter_from("third", "c", "failed"),
+    );
+    let existing = schedule("kinds", &shape);
+    let gated = [
+        node(ModelKind::Emitter, "third"),
+        node(ModelKind::Junction, "a_last"),
+        node(ModelKind::Junction, "z_first"),
+        node(ModelKind::Reingestor, "second"),
+    ];
 
-    let order = SwapStopOrder::plan(&existing, &gated, &[relay("b")]);
+    let order = SwapStopOrder::plan(
+        &existing,
+        &gated,
+        &[relay("a"), relay("b"), relay("c"), relay("failed")],
+    );
 
     assert_eq!(
-        order.reingestors(),
-        &[node(ModelKind::Reingestor, "replaced")]
+        order.readers(),
+        &[
+            node(ModelKind::Junction, "z_first"),
+            node(ModelKind::Reingestor, "second"),
+            node(ModelKind::Emitter, "third"),
+            node(ModelKind::Junction, "a_last"),
+        ],
+        "each part delivers what it holds, the rows an emitter's consumer refused included, while \
+         the part that reads them still runs"
+    );
+}
+
+#[test]
+fn a_correlator_stops_after_the_parts_that_feed_either_of_its_sides() {
+    let shape = "CREATE JUNCTION y_left FROM a UNPARAMETRIZED TO b INHERIT ALL FLUSH IMMEDIATE; \
+                 CREATE JUNCTION z_right FROM m UNPARAMETRIZED TO c INHERIT ALL FLUSH IMMEDIATE; \
+                 CREATE CORRELATOR pairs LEFT FROM b RIGHT FROM c CORRELATE WHERE left.k = \
+                 right.k MATCH EARLIEST MAX TIME 30s ON CORRELATION TIMEOUT DROP, DROP \
+                 UNPARAMETRIZED TO failed SET k = left.k, v = right.v FLUSH IMMEDIATE;";
+    let existing = schedule("correlator_sides", shape);
+    let gated = [
+        node(ModelKind::Correlator, "pairs"),
+        node(ModelKind::Junction, "y_left"),
+        node(ModelKind::Junction, "z_right"),
+    ];
+
+    let order = SwapStopOrder::plan(&existing, &gated, &[relay("a"), relay("b"), relay("c")]);
+
+    assert_eq!(
+        order.readers().last(),
+        Some(&node(ModelKind::Correlator, "pairs")),
+        "both junctions deliver what they hold while the correlator still reads it"
+    );
+    assert_eq!(order.readers().len(), 3);
+}
+
+#[test]
+fn only_the_readers_the_swap_replaces_or_moves_are_ordered() {
+    let shape = format!(
+        "{} CREATE REINGESTOR kept FROM a TO b INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE; CREATE \
+         REINGESTOR replaced FROM b TO c INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE; CREATE \
+         GENERATOR sampler USING MATERIALIZED STATE sa EACH 1h UNPARAMETRIZED TO m SET k = \
+         relay_state.sa.k, v = relay_state.sa.v FLUSH IMMEDIATE;",
+        ingestor_into("intake", "ingress", "a"),
+    );
+    let existing = schedule("selection", &shape);
+    let gated = [
+        node(ModelKind::Generator, "sampler"),
+        node(ModelKind::Ingestor, "intake"),
+        node(ModelKind::Reingestor, "replaced"),
+        node(ModelKind::Relay, "sa"),
+    ];
+
+    let order = SwapStopOrder::plan(&existing, &gated, &[relay("b"), relay("sa")]);
+
+    assert_eq!(
+        order.readers(),
+        &[node(ModelKind::Reingestor, "replaced")],
+        "a generator and an ingestor read no rows from a relay, and a relay's own state task \
+         delivers nothing as it stops"
     );
 }
 
@@ -242,7 +323,7 @@ fn reingestors_linked_by_a_nodes_own_error_arm_stop_upstream_first_whatever_thei
     let order = SwapStopOrder::plan(&existing, &gated, &[relay("a"), relay("failed")]);
 
     assert_eq!(
-        order.reingestors(),
+        order.readers(),
         &[
             node(ModelKind::Reingestor, "z_upstream"),
             node(ModelKind::Reingestor, "a_downstream"),

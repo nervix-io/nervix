@@ -72,6 +72,11 @@ pub(super) struct EntitySwapJournal {
     /// The ingestor units the swap stopped before it held any relay. Its later steps do not stop
     /// them again, and a failed swap starts them through the steps that recorded their stops.
     stopped_before_holds: BTreeSet<DomainNodeUnitRef>,
+    /// The step that stopped each processor unit, which keeps the branches its task handed over
+    /// until a replacement takes them.
+    stopped_processors: BTreeMap<NodeUnitRef, EntitySwapStepIndex<ProcessorUnitStop>>,
+    /// The emitter units whose task the swap stopped.
+    stopped_emitters: BTreeSet<NodeUnitRef>,
 }
 
 /// The position of a step of kind `S` in an [`EntitySwapJournal`], held by a swap that records
@@ -117,10 +122,9 @@ journal_step!(IngestorSwap, Ingestor);
 journal_step!(RelayRepartitionSwap, Repartition);
 journal_step!(ReboundNodeSwap, Rebound);
 journal_step!(PlacementSwap, RelayTransition);
-journal_step!(EmitterUnitSwap, Emitter);
 journal_step!(ReingestorSwap, Reingestor);
 journal_step!(GeneratorUnitSwap, Generator);
-journal_step!(ProcessorUnitSwap, Processor);
+journal_step!(ProcessorUnitStop, ProcessorStop);
 
 /// One step of an entity swap, with what putting it back needs.
 pub(super) enum EntitySwapStep {
@@ -133,8 +137,6 @@ pub(super) enum EntitySwapStep {
             Arc<parametrizer_partition::ParametrizerPartitionService>,
         )>,
     ),
-    /// The swap ended the routes to the owners of these relays whose nodes are gone.
-    LostOwners { relays: Vec<RelayName> },
     /// The swap stopped or started units of one ingestor.
     Ingestor(IngestorSwap),
     /// The swap gave one relay the services of its new partition count.
@@ -143,14 +145,18 @@ pub(super) enum EntitySwapStep {
     Rebound(ReboundNodeSwap),
     /// The swap replaced the materialized state runtime of one relay.
     RelayTransition(PlacementSwap),
-    /// The swap replaced the task of one emitter unit.
-    Emitter(EmitterUnitSwap),
+    /// The swap stopped the task of one emitter unit.
+    EmitterStop { owner: NodeUnitRef },
+    /// The swap started the replacement of one emitter unit.
+    EmitterStart(ReaderUnitStart),
     /// The swap replaced the tasks and entrypoints of one reingestor.
     Reingestor(ReingestorSwap),
     /// The swap replaced the task of one generator unit.
     Generator(GeneratorUnitSwap),
-    /// The swap replaced the task of one processor unit.
-    Processor(ProcessorUnitSwap),
+    /// The swap stopped the task of one processor unit.
+    ProcessorStop(ProcessorUnitStop),
+    /// The swap started the replacement of one processor unit.
+    ProcessorStart(ReaderUnitStart),
     /// The swap changed one relay's capacity in place.
     RelayCapacity { relay: RelayName },
     /// The swap gave the running tasks of one emitter its new flush policy.
@@ -164,34 +170,20 @@ pub(super) struct IngestorSwap {
     stopped: Vec<Unit>,
 }
 
-/// One processor unit a swap replaced: the task it ran before and the replacement, as far as the
-/// swap got.
-pub(super) struct ProcessorUnitSwap {
+/// The task of one processor unit, which a swap stops and which hands its branches over.
+pub(super) struct ProcessorUnitStop {
     owner: NodeUnitRef,
-    previous: Option<PreviousProcessorUnit>,
-    /// What the replacement registered to read, before its task started.
-    replacement: Option<UnitInputs>,
-}
-
-/// A processor unit's previous task, which handed its branches over.
-struct PreviousProcessorUnit {
     /// The plan the task ran, as the domain last published it.
     plan: Option<StdArc<PublishedProcessorPlan>>,
     /// The branches the task handed over, until a replacement takes them.
     handoffs: Vec<ProcessorBranchHandoff>,
 }
 
-/// One emitter unit a swap replaced.
-pub(super) struct EmitterUnitSwap {
-    owner: NodeUnitRef,
-    previous_stopped: bool,
-    replacement: Option<EmitterReplacement>,
-}
-
-/// What an emitter unit's replacement registered to read, and whether its task started.
-struct EmitterReplacement {
-    inputs: UnitInputs,
-    started: bool,
+/// The replacement a swap starts for one processor or emitter unit.
+pub(super) struct ReaderUnitStart {
+    pub(super) owner: NodeUnitRef,
+    /// What the replacement registers to read before its task starts.
+    pub(super) inputs: UnitInputs,
 }
 
 /// One reingestor a swap replaced.
@@ -253,6 +245,8 @@ impl EntitySwapJournal {
             previous,
             steps: Vec::new(),
             stopped_before_holds: BTreeSet::new(),
+            stopped_processors: BTreeMap::new(),
+            stopped_emitters: BTreeSet::new(),
         }
     }
 
@@ -264,6 +258,57 @@ impl EntitySwapJournal {
     /// Whether the swap stopped the ingestor unit `unit` before it held any relay.
     pub(super) fn stopped_before_holds(&self, unit: &DomainNodeUnitRef) -> bool {
         self.stopped_before_holds.contains(unit)
+    }
+
+    /// Records that the task of the processor unit `owner`, which ran `plan`, is stopping.
+    pub(super) fn record_processor_stop(
+        &mut self,
+        owner: NodeUnitRef,
+        plan: Option<StdArc<PublishedProcessorPlan>>,
+    ) {
+        let step = self.record(ProcessorUnitStop {
+            owner: owner.clone(),
+            plan,
+            handoffs: Vec::new(),
+        });
+        self.stopped_processors.insert(owner, step);
+    }
+
+    /// Keeps the branches a task of the processor unit `owner` handed over. Those of a unit that ran
+    /// no task before the swap end here, because nothing takes them.
+    pub(super) fn keep_processor_handoffs(
+        &mut self,
+        owner: &NodeUnitRef,
+        handoffs: Vec<ProcessorBranchHandoff>,
+    ) {
+        if let Some(stop) = self.stopped_processors.get(owner).copied() {
+            self.step(stop).handoffs = handoffs;
+        }
+    }
+
+    /// The branches the previous task of the processor unit `owner` handed over, for its
+    /// replacement to take.
+    pub(super) fn take_processor_handoffs(
+        &mut self,
+        owner: &NodeUnitRef,
+    ) -> Vec<ProcessorBranchHandoff> {
+        match self.stopped_processors.get(owner).copied() {
+            Some(stop) => std::mem::take(&mut self.step(stop).handoffs),
+            None => Vec::new(),
+        }
+    }
+
+    /// Records that the task of the emitter unit `owner` ended.
+    pub(super) fn record_emitter_stopped(&mut self, owner: NodeUnitRef) {
+        self.record_step(EntitySwapStep::EmitterStop {
+            owner: owner.clone(),
+        });
+        self.stopped_emitters.insert(owner);
+    }
+
+    /// Whether the swap stopped the task the processor or emitter unit `owner` ran on this node.
+    pub(super) fn stopped_reader(&self, owner: &NodeUnitRef) -> bool {
+        self.stopped_processors.contains_key(owner) || self.stopped_emitters.contains(owner)
     }
 
     /// Records `step` before the operations it describes, and returns where to complete it.
@@ -298,74 +343,6 @@ impl IngestorSwap {
 
     pub(super) fn record_stopped(&mut self, unit: Unit) {
         self.stopped.push(unit);
-    }
-}
-
-impl ProcessorUnitSwap {
-    pub(super) fn new(owner: NodeUnitRef) -> Self {
-        Self {
-            owner,
-            previous: None,
-            replacement: None,
-        }
-    }
-
-    /// The unit's previous task is stopping; it ran `plan`.
-    pub(super) fn record_previous(&mut self, plan: Option<StdArc<PublishedProcessorPlan>>) {
-        self.previous = Some(PreviousProcessorUnit {
-            plan,
-            handoffs: Vec::new(),
-        });
-    }
-
-    /// The previous task handed `handoffs` over.
-    pub(super) fn record_handoffs(&mut self, handoffs: Vec<ProcessorBranchHandoff>) {
-        if let Some(previous) = self.previous.as_mut() {
-            previous.handoffs = handoffs;
-        }
-    }
-
-    /// The branches the previous task handed over, for its replacement to take.
-    pub(super) fn take_handoffs(&mut self) -> Vec<ProcessorBranchHandoff> {
-        match self.previous.as_mut() {
-            Some(previous) => std::mem::take(&mut previous.handoffs),
-            None => Vec::new(),
-        }
-    }
-
-    /// The replacement is starting, and reads `inputs`.
-    pub(super) fn record_replacement(&mut self, inputs: UnitInputs) {
-        self.replacement = Some(inputs);
-    }
-}
-
-impl EmitterUnitSwap {
-    pub(super) fn new(owner: NodeUnitRef) -> Self {
-        Self {
-            owner,
-            previous_stopped: false,
-            replacement: None,
-        }
-    }
-
-    /// The unit's previous task stopped.
-    pub(super) fn record_previous_stopped(&mut self) {
-        self.previous_stopped = true;
-    }
-
-    /// The replacement is about to start, and reads `inputs`.
-    pub(super) fn record_registered(&mut self, inputs: UnitInputs) {
-        self.replacement = Some(EmitterReplacement {
-            inputs,
-            started: false,
-        });
-    }
-
-    /// The task of the replacement recorded last runs.
-    pub(super) fn record_started(&mut self) {
-        if let Some(replacement) = self.replacement.as_mut() {
-            replacement.started = true;
-        }
     }
 }
 
@@ -527,14 +504,9 @@ impl Runtime {
     pub(super) async fn restore_entity_swap(
         &self,
         domain: &DomainName,
-        journal: EntitySwapJournal,
+        mut journal: EntitySwapJournal,
     ) -> bool {
-        let EntitySwapJournal {
-            previous,
-            steps,
-            stopped_before_holds: _,
-        } = journal;
-        let Some(previous) = previous else {
+        let Some(previous) = journal.previous.clone() else {
             return true;
         };
         let (published, shutdown) = {
@@ -564,12 +536,12 @@ impl Runtime {
         };
         let mut failures = RestoreFailures::default();
         let mut materialized_restored = false;
-        for step in steps.into_iter().rev() {
+        while let Some(step) = journal.steps.pop() {
             nervix_primitives::task::consume_budget().await;
             if let EntitySwapStep::Rebound(_) | EntitySwapStep::RelayTransition(_) = &step {
                 materialized_restored = true;
             }
-            Box::pin(self.restore_swap_step(&restore, step, &mut failures)).await;
+            Box::pin(self.restore_swap_step(&restore, step, &mut journal, &mut failures)).await;
         }
         if materialized_restored {
             self.bump_relay_state_epoch(domain);
@@ -582,6 +554,7 @@ impl Runtime {
         &self,
         restore: &SwapRestore<'_>,
         step: EntitySwapStep,
+        journal: &mut EntitySwapJournal,
         failures: &mut RestoreFailures,
     ) {
         match step {
@@ -605,16 +578,6 @@ impl Runtime {
                     );
                 }
             }
-            EntitySwapStep::LostOwners { relays } => {
-                for relay in &relays {
-                    if let Some(services) = restore.published.relay_services.get(relay) {
-                        services.replace_owner_routes(
-                            &Self::scheduled_relay_owners(restore.previous, relay),
-                            RouteChange::Planned,
-                        );
-                    }
-                }
-            }
             EntitySwapStep::Ingestor(step) => {
                 self.restore_ingestor_units(restore, &step.ingestor, &step.stopped, failures)
                     .await;
@@ -628,8 +591,11 @@ impl Runtime {
             EntitySwapStep::RelayTransition(step) => {
                 Box::pin(self.restore_placement(restore, step, failures)).await;
             }
-            EntitySwapStep::Emitter(step) => {
-                Box::pin(self.restore_emitter_unit(restore, step, failures)).await;
+            EntitySwapStep::EmitterStop { owner } => {
+                self.restore_emitter_stop(restore, owner, failures);
+            }
+            EntitySwapStep::EmitterStart(step) => {
+                Box::pin(self.restore_emitter_start(restore, step, journal, failures)).await;
             }
             EntitySwapStep::Reingestor(step) => {
                 Box::pin(self.restore_reingestor(restore, step, failures)).await;
@@ -637,8 +603,11 @@ impl Runtime {
             EntitySwapStep::Generator(step) => {
                 self.restore_generator_unit(restore, step, failures).await;
             }
-            EntitySwapStep::Processor(step) => {
-                Box::pin(self.restore_processor_unit(restore, step, failures)).await;
+            EntitySwapStep::ProcessorStop(step) => {
+                Box::pin(self.restore_processor_stop(restore, step, failures)).await;
+            }
+            EntitySwapStep::ProcessorStart(step) => {
+                Box::pin(self.restore_processor_start(restore, step, journal, failures)).await;
             }
             EntitySwapStep::RelayCapacity { relay } => {
                 if let Some(plan) = restore.previous.activation.relays.get(&relay) {
@@ -707,58 +676,71 @@ impl Runtime {
         }
     }
 
-    /// Hands a processor unit's replacement over, if it runs, and starts the unit's previous task
-    /// again with the branches it handed over. The task reads on through the registrations the unit
-    /// had, and finds there what neither task has taken.
-    async fn restore_processor_unit(
+    /// Hands a processor unit's replacement over, if it runs. The step that stopped the unit's
+    /// previous task keeps the branches, and that step's restore starts the task again with them.
+    async fn restore_processor_start(
         &self,
         restore: &SwapRestore<'_>,
-        step: ProcessorUnitSwap,
+        step: ReaderUnitStart,
+        journal: &mut EntitySwapJournal,
         failures: &mut RestoreFailures,
     ) {
-        let ProcessorUnitSwap {
-            owner,
-            previous,
-            replacement,
-        } = step;
-        let before = restore.inputs_before(&owner);
-        let mut replacement_handoffs = None;
-        if let Some(replacement) = &replacement {
-            let task = self
-                .inner
-                .executions
-                .get_mut(restore.domain)
-                .and_then(|mut execution| execution.node_tasks.remove(&owner));
-            if let Some(task) = task {
-                match task.handoff().await {
-                    Ok(handoffs) => replacement_handoffs = Some(handoffs),
-                    Err(error) => self.restore_failed(
-                        restore,
-                        &owner.node,
-                        error.change_context(EntitySwapRestoreError::ReplacementHandoff),
-                        failures,
-                    ),
-                }
+        let ReaderUnitStart { owner, inputs } = step;
+        let task = self
+            .inner
+            .executions
+            .get_mut(restore.domain)
+            .and_then(|mut execution| execution.node_tasks.remove(&owner));
+        if let Some(task) = task {
+            match task.handoff().await {
+                Ok(handoffs) => journal.keep_processor_handoffs(&owner, handoffs),
+                Err(error) => self.restore_failed(
+                    restore,
+                    &owner.node,
+                    error.change_context(EntitySwapRestoreError::ReplacementHandoff),
+                    failures,
+                ),
             }
-            self.withdraw_unit_inputs(restore.domain, replacement, &before);
         }
-        let Some(previous) = previous else {
-            if replacement.is_some() {
-                self.withdraw_all_unit_inputs(restore.domain, &before);
-            }
-            return;
-        };
-        let handoffs = match replacement_handoffs {
-            Some(handoffs) => handoffs,
-            None => previous.handoffs,
-        };
+        self.withdraw_replacement_inputs(restore, &owner, &inputs, journal);
+    }
+
+    /// Starts a processor unit's previous task again with the branches it handed over. The task
+    /// reads on through the registrations the unit had, and finds there what no task has taken.
+    async fn restore_processor_stop(
+        &self,
+        restore: &SwapRestore<'_>,
+        step: ProcessorUnitStop,
+        failures: &mut RestoreFailures,
+    ) {
+        let ProcessorUnitStop {
+            owner,
+            plan,
+            handoffs,
+        } = step;
         if let Err(error) = self
-            .start_previous_processor_unit(restore, &owner, previous.plan, handoffs)
+            .start_previous_processor_unit(restore, &owner, plan, handoffs)
             .await
         {
             // A registration nothing reads through would hold its relay for good.
-            self.withdraw_all_unit_inputs(restore.domain, &before);
+            self.withdraw_all_unit_inputs(restore.domain, &restore.inputs_before(&owner));
             self.restore_failed(restore, &owner.node, error, failures);
+        }
+    }
+
+    /// Withdraws what only the replacement of the processor or emitter unit `owner` read, and every
+    /// registration of a unit that ran no task here before the swap: none reads through one again.
+    fn withdraw_replacement_inputs(
+        &self,
+        restore: &SwapRestore<'_>,
+        owner: &NodeUnitRef,
+        replacement: &UnitInputs,
+        journal: &EntitySwapJournal,
+    ) {
+        let before = restore.inputs_before(owner);
+        self.withdraw_unit_inputs(restore.domain, replacement, &before);
+        if !journal.stopped_reader(owner) {
+            self.withdraw_all_unit_inputs(restore.domain, &before);
         }
     }
 
@@ -813,45 +795,47 @@ impl Runtime {
         Err(Report::new(EntitySwapRestoreError::ExecutionUnavailable))
     }
 
-    /// Stops an emitter unit's replacement, if it runs, and starts the unit's previous task again
-    /// through the registrations it had.
-    async fn restore_emitter_unit(
+    /// Stops an emitter unit's replacement, if it runs.
+    async fn restore_emitter_start(
         &self,
         restore: &SwapRestore<'_>,
-        step: EmitterUnitSwap,
+        step: ReaderUnitStart,
+        journal: &EntitySwapJournal,
         failures: &mut RestoreFailures,
     ) {
-        let EmitterUnitSwap {
-            owner,
-            previous_stopped,
-            replacement,
-        } = step;
-        let before = restore.inputs_before(&owner);
-        if let Some(replacement) = &replacement {
-            if replacement.started
-                && !self
-                    .stop_emitter_replacement(restore, &owner, failures)
-                    .await
-            {
-                return;
-            }
-            self.withdraw_unit_inputs(restore.domain, &replacement.inputs, &before);
+        let ReaderUnitStart { owner, inputs } = step;
+        if self
+            .stop_emitter_replacement(restore, &owner, failures)
+            .await
+        {
+            self.withdraw_replacement_inputs(restore, &owner, &inputs, journal);
         }
-        if !previous_stopped {
-            if replacement.is_some() {
-                self.withdraw_all_unit_inputs(restore.domain, &before);
-            }
+    }
+
+    /// Starts an emitter unit's previous task again through the registrations it had. A replacement
+    /// that did not stop still runs, and the previous task cannot come back beside it.
+    fn restore_emitter_stop(
+        &self,
+        restore: &SwapRestore<'_>,
+        owner: NodeUnitRef,
+        failures: &mut RestoreFailures,
+    ) {
+        let replacement_runs = match self.inner.executions.get(restore.domain) {
+            Some(execution) => execution.emitter_tasks.contains_key(&owner),
+            None => false,
+        };
+        if replacement_runs {
             return;
         }
         if let Err(error) = self.start_previous_emitter_unit(restore, &owner) {
             // A registration nothing reads through would hold its relay for good.
-            self.withdraw_all_unit_inputs(restore.domain, &before);
+            self.withdraw_all_unit_inputs(restore.domain, &restore.inputs_before(&owner));
             self.restore_failed(restore, &owner.node, error, failures);
         }
     }
 
-    /// Stops the replacement task of an emitter unit. A replacement that does not stop keeps
-    /// running, and the unit's previous task cannot come back beside it.
+    /// Stops the replacement task of an emitter unit, if it runs, and says whether none runs any
+    /// more. A replacement that does not stop keeps running.
     async fn stop_emitter_replacement(
         &self,
         restore: &SwapRestore<'_>,
@@ -1028,6 +1012,9 @@ impl Runtime {
             }
             return;
         }
+        // The swap stopped the reingestor under the identity it gave the replacement, which is still
+        // installed where the swap failed before its main hold.
+        self.install_state_identities_of(restore.previous, &entity);
         if let Err(error) = self.start_previous_reingestor(restore, &entity) {
             // A registration nothing reads through would hold its relay for good.
             self.withdraw_all_unit_inputs(restore.domain, &before);

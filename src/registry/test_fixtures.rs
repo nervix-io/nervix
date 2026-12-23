@@ -1048,7 +1048,8 @@ pub(in crate::registry) fn placement(
     )
 }
 
-pub(in crate::registry) fn example_graph_models(
+/// The domain and the models the statements of `source` create. `name` says whose example it is.
+pub(crate) fn example_graph_models(
     name: &str,
     source: &str,
 ) -> (DomainName, Vec<nervix_models::Model>) {

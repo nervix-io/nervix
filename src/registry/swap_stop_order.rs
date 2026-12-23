@@ -3,8 +3,9 @@
 //! Layer: decisions.
 //!
 //! - **Owns.** Which ingestors a swap stops before it holds any relay, and the order in which it
-//!   stops the reingestors it replaces or moves, decided from the schedule whose parts it stops. How
-//!   rows travel through one schedule, which every order that follows them reads.
+//!   stops the nodes that read relays among those it replaces or moves, decided from the schedule
+//!   whose parts it stops. How rows travel through one schedule, which every order that follows
+//!   them reads.
 //! - **Depends on.** The vocabulary's schedules, its one answer to which relays a Model reads and
 //!   writes, and the relays the swap holds.
 //! - **Must not know.** How a part stops, how a relay is held, or which cluster node runs what.
@@ -13,8 +14,9 @@
 //! delivers what it holds before it ends. A stopping part whose rows reach a relay the swap
 //! already holds would wait for the swap while the swap waits for it, so the swap stops parts
 //! upstream first: the ingestors whose rows reach a relay it holds before it holds any, and the
-//! reingestors in the order rows flow through them, each after holding its own input relays and
-//! before the holds downstream of it. A domain's graph has no loops, so that order always exists.
+//! processors, reingestors and emitters in the order rows flow through them, each after holding its
+//! own input relays and before the holds downstream of it. A domain's graph has no loops, so that
+//! order always exists.
 
 #![cfg_attr(
     nervix_lint,
@@ -36,8 +38,9 @@ pub(crate) struct SwapStopOrder {
     /// it holds any relay; every other ingestor unit it stops keeps its place under the swap's
     /// hold, so its intake ends no sooner than it has to.
     ingestors_before_holds: BTreeSet<IngestorName>,
-    /// The reingestors the swap replaces or moves, in the order rows flow through them.
-    reingestors: Vec<NodeRef>,
+    /// The nodes that read relays among those the swap replaces or moves, in the order rows flow
+    /// through them.
+    readers: Vec<NodeRef>,
 }
 
 impl SwapStopOrder {
@@ -52,15 +55,15 @@ impl SwapStopOrder {
             }
         }
         let gated = gated.iter().collect::<BTreeSet<_>>();
-        let mut reingestors = Vec::new();
+        let mut readers = Vec::new();
         for node in flow.upstream_first() {
-            if node.kind == ModelKind::Reingestor && gated.contains(&node) {
-                reingestors.push(node);
+            if gated.contains(&node) && !flow.access(&node).record_inputs.is_empty() {
+                readers.push(node);
             }
         }
         Self {
             ingestors_before_holds,
-            reingestors,
+            readers,
         }
     }
 
@@ -70,9 +73,9 @@ impl SwapStopOrder {
         self.ingestors_before_holds.contains(ingestor)
     }
 
-    /// The reingestors the swap replaces or moves, upstream first.
-    pub(crate) fn reingestors(&self) -> &[NodeRef] {
-        &self.reingestors
+    /// The nodes that read relays among those the swap replaces or moves, upstream first.
+    pub(crate) fn readers(&self) -> &[NodeRef] {
+        &self.readers
     }
 }
 

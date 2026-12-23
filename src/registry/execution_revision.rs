@@ -715,7 +715,8 @@ pub(crate) struct EntitySwapExecution {
     pub(crate) dynamic_updates: Vec<DynamicExecutionUpdate>,
     pub(crate) state_purges: BTreeMap<NodeRef, Vec<StatePurge>>,
     pub(crate) gate_relays: Vec<nervix_models::RelayName>,
-    /// Input routes whose preceding delivery generation must end before the local swap fence.
+    /// The input relays of the units a forced recovery took from a lost node. What this node still
+    /// has on its way to such a node goes on without waiting for its answer.
     pub(crate) forced_recovery_relays: Vec<nervix_models::RelayName>,
     /// The order in which the swap stops the parts it replaces, upstream first.
     pub(crate) stop_order: SwapStopOrder,

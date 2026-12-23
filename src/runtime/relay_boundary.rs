@@ -1050,18 +1050,6 @@ impl RelayBoundaryServices {
         }
     }
 
-    /// Ends the route to every owner that `desired` names no more, because its node is gone. Whoever
-    /// waits for such an owner, or has a batch on its way there, then waits at the relay's closed
-    /// gates until the route to the next owner is installed.
-    pub(super) fn end_lost_owner_routes(&self, desired: &RelayOwnerRoutes) {
-        for unit in self.units.values() {
-            let route = unit.owner_route();
-            if route.owner() != desired.owner_of(unit.unit()) {
-                unit.replace_owner(None, RouteChange::Forced);
-            }
-        }
-    }
-
     pub(super) fn dispatch_is_fenced(&self, unit: Unit) -> bool {
         if self.fanout.dispatch_is_fenced() {
             return true;
@@ -1078,11 +1066,6 @@ impl RelayBoundaryServices {
             Some(unit) => unit.is_owned_by(node_id),
             None => false,
         }
-    }
-
-    /// The cluster node the owner of `unit` runs on, when a schedule places it.
-    pub(super) fn owner_of(&self, unit: Unit) -> Option<ClusterNodeName> {
-        self.units.get(&unit)?.owner_route().owner().cloned()
     }
 }
 
