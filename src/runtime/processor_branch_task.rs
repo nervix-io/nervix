@@ -1658,7 +1658,7 @@ async fn run_processor_branch_task(
                 // Under a key that ended meanwhile, the rows leave now. A frozen branch leaves them
                 // to its handoff's finalizing flush, as for the end itself above.
                 if ordering == HeldRowOrdering::Ends && !ownership_frozen {
-                    beside_commands!(commands, branch, events, now, |node| {
+                    beside_commands!(commands, branch, now, |node| {
                         branch.release_processor_held_rows(node, &execution_snapshot)
                     });
                     quiesce_gauges.observe(&branch, &processor);
