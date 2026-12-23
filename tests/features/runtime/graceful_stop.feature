@@ -181,6 +181,106 @@ Feature: A domain STOP lets the work already inside the domain finish
       | 1            |
       | 3            |
 
+  # An ingestor learns of a stop a moment after it begins, so it may hold a record it read just
+  # before. The pause holds the ingestor in that moment, when nothing but its loop knows of the
+  # record. The source hands each record over once, so a stop that ended without it would lose it.
+  @graceful_stop_reading_ingestor
+  Scenario Outline: A STOP waits for the record a <source> ingestor read just before it began, and delivers it once on <cluster_size> nodes
+    Given unacknowledged source "<source>" is running
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When the unacknowledged source "<source>" ingestor is created
+    And these Plexus commands are executed
+      """
+      START;
+      """
+    Then within "30s" DESCRIBE INGESTOR "unacknowledged_source" on the leader node contains
+      """
+      ready: true
+      """
+    Given ingestor "unacknowledged_source" pauses before it takes in what it reads next
+    When the unacknowledged source "<source>" delivers the payload of user 42
+    Then ingestor "unacknowledged_source" reaches the intake pause
+    When these Plexus commands begin executing in the background
+      """
+      STOP;
+      """
+    Then within "30s" DESCRIBE DOMAIN on the leader node contains
+      """
+      ingestor 'unacknowledged_source': an ingestor still admitting (1)
+      """
+    And the background Plexus execution is still running after "3s"
+    When ingestor "unacknowledged_source" leaves the intake pause
+    Then the background Plexus execution succeeds
+    And within "30s" the relay subscription receives a payload
+      """
+      "user_id":42
+      """
+    And the relay subscription does not receive a payload within "2s"
+
+    Examples:
+      | source | cluster_size |
+      | kafka  | 1            |
+      | kafka  | 3            |
+      | nats   | 1            |
+      | nats   | 3            |
+
+  # A poll is a read as well: its answer may arrive in the moment before the ingestor learns of the
+  # stop, and the HTTP mock answers one poll of the scenario with a payload.
+  @graceful_stop_reading_ingestor
+  Scenario Outline: A STOP waits for the answer an HTTP poll brought just before it began, and delivers it once on <cluster_size> nodes
+    Given the HTTP mock server is running
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA polled_event ( user_id I64 );
+      CREATE WIRE JSON SCHEMA polled_wire MODE STRICT ( user_id integer );
+      CREATE WIRE JSON CODEC polled_codec FROM WIRE SCHEMA polled_wire TO SCHEMA polled_event;
+      CREATE RELAY polled_events SCHEMA polled_event UNPARAMETRIZED;
+      CREATE HTTP CLIENT polled_http CONFIG {
+        'endpoint' = '{{mock_http_addr}}/http/{{test_id}}',
+        'timeout_ms' = 5000,
+        'idle_timeout_ms' = 5000
+      };
+      CREATE HTTP REQUEST INGESTOR polled_source
+        FROM polled_http METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
+        MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
+        TO polled_events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION polled_subscription TO polled_events;
+      """
+    And ingestor "polled_source" pauses before it takes in what it reads next
+    When these Plexus commands are executed
+      """
+      START;
+      """
+    Then ingestor "polled_source" reaches the intake pause
+    When these Plexus commands begin executing in the background
+      """
+      STOP;
+      """
+    Then within "30s" DESCRIBE DOMAIN on the leader node contains
+      """
+      ingestor 'polled_source': an ingestor still admitting (1)
+      """
+    And the background Plexus execution is still running after "3s"
+    When ingestor "polled_source" leaves the intake pause
+    Then the background Plexus execution succeeds
+    And within "30s" the relay subscription receives a payload
+      """
+      "user_id":42
+      """
+    And the relay subscription does not receive a payload within "2s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   # A deduplicator's keys and a window's rows have a saved form, so a STOP writes them and a START
   # continues from them: nothing in motion at the stop is lost, and nothing is applied twice.
   @graceful_stop_stateful_processors_continue
@@ -847,9 +947,9 @@ Feature: A domain STOP lets the work already inside the domain finish
       | 3            | node-3       |
 
   @graceful_stop_reorderer_rows_cut
-  Scenario Outline: A STOP does not wait for rows a reorderer holds; it lists them as cut and the source sends them again after START on <cluster_size> nodes
+  Scenario Outline: A STOP does not wait for rows a reorderer holds; it lists them as cut and the source sends them again after START on <cluster_size> nodes with <replica_count> replicas
     Given Kafka is running
-    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And Kafka topic "stop_reorder_{{test_id}}" exists with 1 partitions
     And the leader node is configured with these Plexus commands
@@ -885,9 +985,11 @@ Feature: A domain STOP lets the work already inside the domain finish
       [{"tenant":"acme","seq":2},{"tenant":"globex","seq":4},{"tenant":"acme","seq":1},{"tenant":"globex","seq":3}]
       """
     Then within "30s" DESCRIBE DOMAIN section "input_output" metric "messages_total" "sent" relay "incoming" across physical nodes totals 4
+    # The reorderer's node has saved a copy of the rows, for the case that the node is lost.
+    When physical time passes for "3s"
     # The reorderer holds the rows for up to ten minutes. The stop does not wait for that timer:
-    # the rows cannot be saved yet, so they are cut, and the answer names their holder.
-    When these Plexus commands are executed on the leader node
+    # it cannot save their acknowledgements yet, so it cuts them, and the answer names their holder.
+    And these Plexus commands are executed on the leader node
       """
       STOP;
       """
@@ -912,11 +1014,16 @@ Feature: A domain STOP lets the work already inside the domain finish
     # The cut rows were answered "not processed", so the source sends all four again: the relay's
     # cumulative count doubles.
     And within "30s" DESCRIBE DOMAIN section "input_output" metric "messages_total" "sent" relay "incoming" across physical nodes totals 8
+    # The saved copy ended with the stop, so no row comes back beside the one its source sent again.
+    Given client "reader" is connected to node "node-1"
+    Then within "30s" client "reader" sees reorderer "order_rows" hold 4 rows
+    And the last processor state counts 4 rows in 2 branches
 
     Examples:
-      | cluster_size |
-      | 1            |
-      | 3            |
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 0             |
+      | 3            | 1             |
 
   @graceful_stop_correlator_records_cut
   Scenario Outline: A STOP does not wait for records a correlator holds; it lists them as cut on <cluster_size> nodes

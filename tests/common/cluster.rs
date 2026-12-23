@@ -3244,6 +3244,16 @@ impl Cluster {
         Ok(handle.spec.http_uri(path))
     }
 
+    /// The URI of `path` on the node's HTTPS listener under the server name `host`, which only a
+    /// client that resolves `host` to [`Self::https_address`] reaches.
+    pub(crate) fn https_uri(&self, node_id: &str, host: &str, path: &str) -> io::Result<String> {
+        let handle = self
+            .nodes
+            .get(node_id)
+            .ok_or_else(|| io::Error::other(format!("unknown node '{node_id}'")))?;
+        Ok(handle.spec.https_uri(host, path))
+    }
+
     pub(crate) fn web_console_url_with_password(
         &self,
         node_id: &str,
@@ -5793,7 +5803,7 @@ impl NodeHandle {
     /// that from the lock check and from the node's next start.
     fn give_back_registration_left_by(&self, outcome: &NodeTaskTerminalOutcome) {
         match outcome {
-            NodeTaskTerminalOutcome::Panic(_) | NodeTaskTerminalOutcome::Cancellation(_) => {
+            NodeTaskTerminalOutcome::Panic(_) | NodeTaskTerminalOutcome::Cancellation => {
                 self.fault_injection
                     .unregister_consensus(&node_name(&self.spec.node_id));
             }

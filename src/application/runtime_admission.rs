@@ -4,9 +4,10 @@
 //!
 //! - **Owns.** The process-local linearizable catch-up proof and ordering of coherent runtime-state
 //!   installation and activation after that proof and this run's committed capacity claim: the
-//!   one installation turn, the task each installation or activation runs to its end in, and the
-//!   staged build and publication of the registry view of each admitted revision, with the wait
-//!   of every reader that needs one.
+//!   one installation turn, the task each installation or activation runs to its end in, the order
+//!   of planning a revision and switching the hostnames an earlier plan held, and the staged build
+//!   and publication of the registry view of each admitted revision, with the wait of every reader
+//!   that needs one.
 //! - **Depends on.** Consensus observation, the registry view, execution primitive
 //!   synchronization and shutdown, and the test harness's hold of a view build, which a node built
 //!   without the harness never takes.
@@ -35,15 +36,17 @@ use tracing::{debug, info, warn};
 use crate::{
     cluster::ClusterHandle,
     registry::{
-        InstalledSchedule, Registry, RegistryError, RegistryRevision, RegistryView, ViewPublication,
+        CommittedRevision, InstalledSchedule, Registry, RegistryError, RegistryRevision,
+        RegistryView, ViewPublication,
     },
-    runtime::{CommittedRuntimeFacts, Runtime, RuntimeError},
+    runtime::{CommittedRuntimeFacts, HostnameSwitch, Runtime, RuntimeError},
 };
 
 /// What this node's runtime applied of the committed schedule.
 #[derive(Debug, Default)]
 struct AppliedSchedule {
-    /// The last revision this node applied to every domain; none before its first.
+    /// The last revision this node applied whole to every domain; none before its first. A revision
+    /// that left hostnames with their previous owners is not applied whole until it switched them.
     revision: Option<u64>,
     /// The committed schedule each domain's execution runs, which that domain's next change is
     /// planned against.
@@ -221,6 +224,9 @@ impl RuntimeAdmission {
         self.admitted.subscribe()
     }
 
+    /// Applies what this node has left to apply of `state`. A revision that hands hostnames to other
+    /// domains leaves them with their previous owners first, and is applied again once
+    /// [`Self::switch_held_hostnames`] switched them.
     pub(in crate::application) async fn apply_planned_cluster_state(
         &self,
         runtime: &Runtime,
@@ -234,9 +240,13 @@ impl RuntimeAdmission {
         {
             return Ok(());
         }
+        let committed = CommittedRevision {
+            schedule: &state.schedule,
+            domains: &state.domains,
+        };
         let planned = applied
             .installed
-            .plan(&state.schedule)
+            .plan(local_node_id, committed, &runtime.served_hostnames())
             .change_context(RuntimeError::PlanScheduleRevision)?;
         let application = runtime
             .apply_planned_cluster_state(
@@ -287,8 +297,23 @@ impl RuntimeAdmission {
             );
         }
         application?;
-        applied.revision = Some(state.revision);
+        if planned.transfers.hostnames.is_empty() {
+            applied.revision = Some(state.revision);
+        }
         Ok(())
+    }
+
+    /// Switches the hostnames that the application of `revision` held and whose next owners this
+    /// node runs, and answers what the node has left to do for the revision. No revision is planned
+    /// meanwhile: a plan made from what the node served before the switch would give the hostnames
+    /// back.
+    pub(in crate::application) async fn switch_held_hostnames(
+        &self,
+        runtime: &Runtime,
+        revision: u64,
+    ) -> error_stack::Result<HostnameSwitch, RuntimeError> {
+        let _planning = self.applied_schedule.lock().await;
+        runtime.switch_held_hostnames(revision).await
     }
 
     /// Waits for this node's installation turn, which serializes each local runtime installation
@@ -426,8 +451,9 @@ impl InstallationTurn {
     /// The section is the installation or activation this turn began. A caller that goes away only
     /// stops waiting: the section still ends, and both the next turn and
     /// [`RuntimeAdmission::finish_installations`] wait for it. `None` means the section's task
-    /// ended without an outcome, which only the async runtime's own shutdown does. A section that
-    /// panics panics the caller that waits for it, as a section run inline would.
+    /// ended without an outcome, which only the async runtime's own shutdown does. A section's panic
+    /// re-raises in the caller that waits for it, as a section run inline would, where no panic
+    /// endpoint ended the process first.
     pub(in crate::application) async fn run<Section>(
         self,
         section: Section,
@@ -442,13 +468,8 @@ impl InstallationTurn {
             drop(turn);
             outcome
         });
-        match task.await {
-            Ok(outcome) => Some(outcome),
-            Err(ended) => match ended.try_into_panic() {
-                Ok(panic) => std::panic::resume_unwind(panic),
-                Err(_cancelled) => None,
-            },
-        }
+        // A cancelled section has no outcome; a panic in it re-raises in this join.
+        task.await.ok()
     }
 }
 
@@ -468,6 +489,10 @@ mod tests {
     use nonzero_ext::nonzero;
 
     use super::*;
+    use crate::runtime::hostname_fixtures::{
+        Node, Reader, SHOP, claimed, claimed_answers, given, given_answers, graph, hostnames,
+        running_domains,
+    };
 
     /// The admitted state of `revision`: one domain whose one relay is named after the revision,
     /// so a view's Models say which revision built them.
@@ -697,6 +722,77 @@ mod tests {
         assert_eq!(revision_its_models_name(&view), 3);
     }
 
+    /// The committed state of `revision`, which runs every domain of `graphs`.
+    fn running_state(revision: u64, graphs: &[ScheduledDomain]) -> ConsensusRuntimeState {
+        ConsensusRuntimeState {
+            parameters: None,
+            revision,
+            schedule: ClusterSchedule::from_iter(graphs.iter().cloned()),
+            checkpoint_lineages: BTreeMap::new(),
+            domains: running_domains(graphs),
+            domain_clock_authorities: BTreeMap::new(),
+            mqtt_session_retirements: BTreeMap::new(),
+        }
+    }
+
+    /// A revision that gives a hostname to another domain is complete only once the hostname passed
+    /// on. Every application until then leaves the hostname with its previous owner and something
+    /// to apply after the switch.
+    #[nervix_primitives::test]
+    async fn a_revision_that_passes_a_hostname_on_is_applied_again_after_the_switch() {
+        let admission = admission();
+        let node = Node::start().await;
+        let apply = async |state: &ConsensusRuntimeState| {
+            admission
+                .apply_planned_cluster_state(&node.runtime, &node.name, state)
+                .await
+                .assured("nothing in the revision can fail on this node");
+            node.runtime.held_hostnames()
+        };
+        let switch = async |revision| {
+            admission
+                .switch_held_hostnames(&node.runtime, revision)
+                .await
+                .assured("the endpoint ingestors of the next owner start")
+        };
+        let applied_revision = async || admission.applied_schedule.lock().await.revision;
+
+        let before = running_state(1, &[graph("orders", &given(SHOP)), graph("billing", &[])]);
+        assert_eq!(apply(&before).await, hostnames(&[]));
+        assert_eq!(applied_revision().await, Some(1));
+        node.runtime
+            .start_running_domain_ingestors()
+            .await
+            .assured("the endpoint ingestors of the first revision start");
+
+        let after = running_state(
+            2,
+            &[
+                graph("orders", &[]),
+                graph("billing", &claimed(SHOP, Reader::Here)),
+            ],
+        );
+        for _ in 0..2 {
+            assert_eq!(apply(&after).await, hostnames(&[SHOP]));
+            assert_eq!(applied_revision().await, Some(1));
+        }
+        assert_eq!(node.answers(SHOP), given_answers("orders"));
+
+        assert_eq!(
+            switch(2).await,
+            HostnameSwitch::Switched(hostnames(&[SHOP]))
+        );
+        assert_eq!(node.answers(SHOP), claimed_answers("billing"));
+        assert_eq!(applied_revision().await, Some(1));
+
+        assert_eq!(apply(&after).await, hostnames(&[]));
+        assert_eq!(applied_revision().await, Some(2));
+        assert_eq!(switch(2).await, HostnameSwitch::Settled);
+        assert_eq!(apply(&after).await, hostnames(&[]));
+        assert_eq!(node.answers(SHOP), claimed_answers("billing"));
+        node.runtime.shutdown().await;
+    }
+
     #[nervix_primitives::test]
     async fn stale_state_keeps_the_last_applied_schedule_as_the_next_predecessor() {
         let admission = RuntimeAdmission::new(
@@ -760,9 +856,10 @@ mod tests {
         assert_eq!(applied.revision, Some(2));
     }
 
-    /// A section runs in a task of its own, where a panic would end only that task. The caller
-    /// that waits for it panics with the section's own payload, as it did when the section ran
-    /// inline, and the section gives the turn back as it unwinds, so the next one can begin.
+    /// A section runs in a task of its own, where the runtime would contain a panic. Where no panic
+    /// endpoint ends the process first, the caller that waits for it panics with the section's own
+    /// payload, as it did when the section ran inline, and the section gives the turn back as it
+    /// unwinds, so the next one can begin. The catch below is the test's own.
     #[nervix_primitives::test]
     async fn a_section_that_panics_panics_its_caller_and_gives_the_turn_back() {
         let admission = RuntimeAdmission::new(
@@ -782,13 +879,11 @@ mod tests {
         let caller = nervix_primitives::task::spawn(turn.run(async {
             std::panic::panic_any("the section's own panic");
         }));
-        let Err(ended) = caller.await else {
+        let rejoined =
+            futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(caller)).await;
+        let Err(payload) = rejoined else {
             panic!("the caller returned although the section it waited for panicked");
         };
-        let payload = ended.try_into_panic().assured(
-            "nothing aborts the caller's task and the runtime outlives it, so it ended by \
-             panicking",
-        );
         assert_eq!(
             payload.downcast_ref::<&str>(),
             Some(&"the section's own panic"),

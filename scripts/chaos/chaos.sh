@@ -35,6 +35,7 @@ Usage:
   just chaos run domain-time --image IMAGE [--nodes 1|3] [--fault FAULT] [--outage-seconds N]
   just chaos run graceful-stop --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-intake --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run stopped-poll --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run alteration-handover --image IMAGE [--nodes 1|3] [--replaces KIND]
       [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run key-failures --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -44,12 +45,17 @@ Usage:
   just chaos run window-terminal --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run returning-branch --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run moved-branch --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run held-rows --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run relocated-chain --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run observed-handoff --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run traded-keys --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run new-keys --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run paused-endpoint --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-requests --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run iceberg-commit-drop --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run kept-connections --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run crowded-relays --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run hostname-handover --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run mixed-instability --image IMAGE [--seed N] [--duration 30m] [--policy POLICY]
       [--coverage LIST] [--plan FILE] [--max-memory-bytes N] [--max-recovery-backlog N] [--max-pending N]
   just chaos replay RUN_DIRECTORY [--artifacts DIR] [--run-id ID] [--timeout SECONDS]
@@ -75,6 +81,7 @@ Run `just chaos run database-failure --help` for the symptoms an expected failur
 Run `just chaos run mixed-instability --help` for seeded plans, quorum policies and coverage.
 Run `just chaos run graceful-stop --help` for the symptoms an expected failure can name.
 Run `just chaos run stopped-intake --help` for the symptoms an expected failure can name.
+Run `just chaos run stopped-poll --help` for the symptoms an expected failure can name.
 Run `just chaos run key-failures --help` for the symptoms an expected failure can name.
 Run `just chaos run credential-renewal --help` for the symptoms an expected failure can name.
 Run `just chaos suite --help` for the smoke and soak suites that CI runs.
@@ -207,6 +214,10 @@ stopped-intake  A domain STOP while an unacknowledged Kafka source has read a pa
                 it still computes, and nothing else is in motion, then a START, judged strictly:
                 every record exactly once, no error event, and a STOP answer that reports no cut
                 topologies: one-node (--nodes 1), three-node (--nodes 3, default)
+stopped-poll  A domain STOP while an unacknowledged Prometheus source still reads the answer to a
+              poll, and nothing else is in motion, then a START, judged strictly: every sample exactly
+              once, no error event, and a STOP answer that reports no cut
+              topologies: one-node (--nodes 1), three-node (--nodes 3, default)
 alteration-handover  An alteration that replaces running nodes while bursts from an acknowledged
                      and an unacknowledged Kafka source are in motion, judged strictly: every
                      record exactly once, no negative acknowledgement, no error event, an
@@ -240,12 +251,23 @@ returning-branch  A window branch that returns after its key's former branch end
 moved-branch  Window branches that a partition count change moves to new partitions, and a crash of
               every node before those partitions' next regular save of their lists of branches,
               judged by an exact result ledger (one-node, three-node by default)
+held-rows  A burst of notifications out of order from an acknowledged and an unacknowledged Kafka
+           source, held by a reorderer whose server is killed before they are due, judged strictly:
+           each delivered in its branch's order, twice only when the acknowledged source sent it
+           again, which the verdict counts (three-node)
 relocated-chain  Planned moves while readings are on their way to a window: a collecting junction
                  together with the window it feeds, from two servers, and a window alone under a
                  flood, judged by the exact result ledger of each window (three-node)
 observed-handoff  A committed change that moves a running Kafka reader to other nodes over slow links
                   while the leader observes the reader's topic again, judged by an exact delivery
                   ledger (three-node)
+traded-keys  Changes of a partition count in which two partitions take keys over from each other,
+             fed by an acknowledged and an unacknowledged Kafka source, judged strictly: every
+             reading delivered exactly once from its own partition, every window whole across a
+             change, and every change ended (one-node, three-node by default)
+new-keys  New customers after a change of a partition count ended and DRAIN NODE moved the partitions
+          that would have held them before, with the graph, sources and strict verdict of traded-keys
+          (three-node)
 paused-endpoint  Posts to an HTTP endpoint that keeps its records during a pause, each sent once,
                  while statements pause and rebuild its domain thirty times, judged strictly: every
                  post answered, none with 404 or 503, and every record answered 202 delivered
@@ -258,9 +280,20 @@ iceberg-commit-drop  Drops an Iceberg emitter while the filesystem of its stagin
                      by the answer to every post that waited for the commit: each must be 200, the
                      table must hold each record once and the drop must discard nothing
                      (one-node, three-node by default)
+kept-connections  WebSocket and HTTP clients that send through every node while alterations replace the
+                 ingestors they use and outlast their pause, on three nodes, and while thirty
+                 statements pause and rebuild their domain or drop some of the ingestors that answer
+                 them, judged strictly: every connection open until its client closes it, every
+                 upgrade and post accepted, every frame answered as completed, and every record
+                 delivered exactly once and in order (one-node, three-node by default)
 crowded-relays  A small server that owns sixteen relays takes a burst for all of them at once from an
                 acknowledged and an unacknowledged Kafka source on two other nodes, judged strictly:
                 every record exactly once and no negative acknowledgement (three-node)
+hostname-handover  Two hostnames pass to another domain while one node is cut off, which then
+                   catches up on the release and the claim at once with every path under traffic,
+                   judged strictly: the whole set of the former owner up to one instant and the
+                   whole set of the new one after it, with no gap, and every record answered 200
+                   delivered exactly once by the domain that owned its path (three-node)
 EOF
 }
 
@@ -306,13 +339,20 @@ case "${command_name}" in
             backup)
                 exec "${script_dir}/run-backup.sh" "$@"
                 ;;
+            kept-connections)
+                exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
+                ;;
             stale-follower | former-owner-restart | cluster-restart)
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
-            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | iceberg-commit-drop | acknowledgements | inferencer-errors | crowded-relays)
+            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | iceberg-commit-drop | acknowledgements | inferencer-errors | crowded-relays)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
-            capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal)
+            hostname-handover)
+                exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
+                ;;
+            capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal \
+                | held-rows)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             *)

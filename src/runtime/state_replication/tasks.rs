@@ -135,7 +135,7 @@ impl StateSnapshotTasks {
             .or_insert_with(closed_domain_tracker);
         let task = domain_tasks.track_future(task);
         drop(domain_tasks);
-        self.tracker.spawn(task)
+        nervix_primitives::task::spawn(self.tracker.track_future(task))
     }
 
     /// Start `writer`, the checkpoint writer of a placement of `domain`, with the signal that tells
@@ -802,14 +802,13 @@ impl Runtime {
     }
 
     /// Spawn the replica task that keeps one branch-keyed entity current on this node: the
-    /// entity's branch lifecycle and, for a deduplicator, window or WASM processor, the state of
-    /// each of its branches.
+    /// entity's branch lifecycle and, for a deduplicator, window, reorderer or WASM processor or
+    /// an inferencer that declares state, the state of each of its branches.
     ///
     /// The task retains the entity's lifecycle handle and owns everything it learns of the
     /// entity's branch checkpoints, so each round asks the owner only what changed since the
-    /// previous one. It runs a round when it starts, when the owner announces a checkpoint, and
-    /// once every replication poll interval, which catches up a checkpoint whose announcement was
-    /// lost.
+    /// previous one. It runs a round when it starts and whenever the owner announces a checkpoint,
+    /// which the owner repeats to a replica that missed one.
     pub(in crate::runtime) fn spawn_branch_state_replica_poll_task(
         &self,
         shutdown_tx: &watch::Sender<bool>,
@@ -918,7 +917,6 @@ impl Runtime {
                     .await;
                 match installed {
                     Ok(Some(revision)) => {
-                        runtime.inner.materialized_state_changed.notify_waiters();
                         let dispatcher = runtime.inner.remote_dispatcher.load_full();
                         if let Some(dispatcher) = dispatcher
                             && let Err(error) = dispatcher
@@ -1575,6 +1573,7 @@ impl Runtime {
             | RuntimeStateKind::WasmProcessor
             | RuntimeStateKind::WindowProcessor
             | RuntimeStateKind::Inferencer
+            | RuntimeStateKind::Reorderer
             | RuntimeStateKind::BranchLru => {
                 let node = DomainNodeUnitRef::new(
                     DomainNodeRef::node_in(domain.clone(), kind, identifier.clone()),

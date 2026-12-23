@@ -461,7 +461,7 @@ impl EntityGateTasks {
         &self,
         task: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> JoinHandle<()> {
-        self.tracker.spawn(task)
+        nervix_primitives::task::spawn(self.tracker.track_future(task))
     }
 
     /// Whether the runtime has stopped, after which this node engages no new gate.
@@ -512,8 +512,9 @@ pub(crate) struct DomainDrainStatus {
 }
 
 impl DomainDrainStatus {
-    /// Whether the paused domain's work in flight on this node is gone: no ingestor admits, no
-    /// generator produces, no acknowledgement root is unresolved and no emitter holds a message.
+    /// Whether the paused domain's work in flight on this node is gone: no ingestor admits or has
+    /// rows it took in left to hand on, no generator produces, no acknowledgement root is
+    /// unresolved and no emitter holds a message.
     /// The coordinator judges this from the reading each node announces, and the checks of the
     /// node's question judge it here.
     #[cfg(all(test, feature = "shuttle"))]
@@ -1509,6 +1510,16 @@ impl Runtime {
                 let engagement = operation.clone();
                 let stopping = self.inner.entity_gate_tasks.stopping();
                 drop(self.inner.entity_gate_tasks.spawn(async move {
+                    // What the domain runs on only for a hostname it gave up ends before a relay
+                    // closes for a statement that rewires the domain. It ends whole, also when this
+                    // runtime stops meanwhile.
+                    match scope.purpose {
+                        EntityGatePurpose::ModelAlteration | EntityGatePurpose::PartitionChange => {
+                            runtime.end_released_ingestors(&scope.domain).await;
+                        }
+                        EntityGatePurpose::OwnershipHandoff
+                        | EntityGatePurpose::WasmStateReset(_) => {}
+                    }
                     let completion = runtime.clone().complete_entity_gate_engagement(
                         coordination.clone(),
                         scope,
@@ -2187,11 +2198,14 @@ impl Runtime {
                 ),
                 quiesced.unit,
             );
-            if !ingestors.contains_key(&key)
+            // The quiesce of an endpoint's ingestor ends with the ingestor. The hold can end first,
+            // at its deadline, and what the quiesce kept until then is the next copy's to deliver.
+            if !quiesced.control.outlives_its_copies()
+                && !ingestors.contains_key(&key)
                 && let Some((_, control)) = ingestor_quiescence
                     .remove_if(&key, |_, current| Arc::ptr_eq(current, &quiesced.control))
             {
-                control.terminate();
+                control.terminate(IngestorQuiesceEnd::Stopped);
             }
         }
         hold.gates.release();
@@ -2233,6 +2247,25 @@ impl Runtime {
             }
         }
         counters
+    }
+
+    /// The quiesce controls of the ingestors among `units` that run on this node.
+    fn ingestor_controls_of(
+        &self,
+        domain: &DomainName,
+        units: &[NodeUnitRef],
+    ) -> Vec<Arc<IngestorQuiesceControl>> {
+        let mut controls = Vec::new();
+        for member in units {
+            if member.node.kind != ModelKind::Ingestor {
+                continue;
+            }
+            let key = DomainNodeUnitRef::new(member.node.in_domain(domain), member.unit);
+            if let Some(control) = self.inner.ingestor_quiescence.get(&key) {
+                controls.push(control.value().clone());
+            }
+        }
+        controls
     }
 
     /// The batches `relays` hold on this node, in transit and queued for any of their readers, in the
@@ -2293,6 +2326,13 @@ impl Runtime {
         let held_for_move = moving.held();
         let units = self.entity_gate_units(domain, targets);
         let queued = self.queued_for_moved_units(domain, &units, &moving);
+        // What a read returns counts as its ingestor's work before the read ends, so the reads come
+        // before that work.
+        let finishing_reads = self
+            .ingestor_controls_of(domain, &units)
+            .iter()
+            .map(|control| control.finishing_reads())
+            .sum::<usize>();
         let counted_work = self
             .quiesce_counters_of(domain, &units)
             .iter()
@@ -2307,9 +2347,10 @@ impl Runtime {
             })
             .map(|messages| messages.held())
             .sum::<usize>();
-        let node_work_items = counted_work
-            .checked_add(emitter_messages)
-            .assured("both counts total work this node already holds in memory");
+        let node_work_items = finishing_reads
+            .checked_add(counted_work)
+            .and_then(|items| items.checked_add(emitter_messages))
+            .assured("every count totals reads and work this node already holds in memory");
         let outstanding_acks = units
             .iter()
             .filter(|member| member.node.kind == ModelKind::Ingestor)
@@ -2523,18 +2564,26 @@ impl Runtime {
             .await;
     }
 
+    /// Whether a paused domain still waits for `ingestor`: until it stopped admitting, and then
+    /// until the rows it took in left its open group. No acknowledgement root shows those rows
+    /// before.
+    fn ingestor_is_active(&self, ingestor: &DomainNodeUnitRef) -> bool {
+        if !self.ingestor_has_stopped_admitting(ingestor) {
+            return true;
+        }
+        match self.inner.node_quiesce_counters.get(ingestor) {
+            Some(counters) => counters.admitted_work() != 0,
+            None => false,
+        }
+    }
+
     pub(crate) fn domain_drain_status(&self, domain: &DomainName) -> DomainDrainStatus {
         let active_ingestors = self
             .inner
             .ingestors
             .iter()
             .filter(|entry| {
-                &entry.key().entity.domain == domain
-                    && self
-                        .inner
-                        .ingestor_quiescence
-                        .get(entry.key())
-                        .is_none_or(|control| !control.is_quiesced())
+                &entry.key().entity.domain == domain && self.ingestor_is_active(entry.key())
             })
             .count();
         let active_generators = match self.inner.generator_activity_by_domain.get(domain) {

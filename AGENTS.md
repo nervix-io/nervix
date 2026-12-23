@@ -191,15 +191,27 @@ ownership. State the target contract and name any contradiction and the layer it
   projections of that one value, and clients and bindings read the typed value, never its rendering.
 - Branch runtime ownership and its relation to scheduling are defined in
   [A branch owns its runtime](#a-branch-owns-its-runtime).
-- Server endpoint definitions and bound intakes form one immutable host-and-path publication. A
-  request resolves it once, and a WebSocket connection keeps its selected route and signaling
-  protocol. An ingestor's close or drop ends its exact intake lifetime before the binding is withdrawn,
-  so retained routes reject further intake and cannot attach to a replacement ingestor; a request
-  admitted before that ending may finish through the intake it borrowed. A copy that ends inside its
-  ingestor's quiesce instead leaves a stand-in on its routes that admits only into that quiesce,
-  which outlives the copy: a request reaching the stand-in, or still holding the ended intake, follows
-  the ingestor's `ON QUIESCE` mode, and what the mode keeps reaches the next copy only through the
-  quiesce. A pause holds new intake through the quiesce alone, never through the domain's clock.
+- Server endpoint definitions and their ingestors' seats form one immutable host-and-path
+  publication. A request resolves it once, and a WebSocket connection keeps its route, the seats on
+  it and its signaling protocol. An ingestor's seats and its quiesce, with what its `ON QUIESCE`
+  mode kept, last as long as the ingestor is installed on the node, never only as long as one copy
+  of it. The copies take the seat in turn, so a connection goes on with the next copy. Between two
+  copies a stand-in has the seat and admits only into the quiesce, whether a pause holds it or not:
+  a request or frame reaching the stand-in, or still holding the ended intake, follows the mode, and
+  what the mode keeps reaches the next copy only through the quiesce, oldest first. An ingestor that
+  a statement drops or replaces with another entity, that its node no longer runs or whose domain
+  stops ends its seats, so retained routes reject further intake and never reach a replacement
+  ingestor; a request admitted before that ending may finish through the intake it borrowed. A copy
+  that the node's termination cuts off leaves no stand-in. An ended seat, or an ingestor
+  dropped while its quiesce held the payload, has no part in an answer the route's other ingestors
+  can give; a quiesce that a stop ended refuses in full. A frame waiting at several ingestors is
+  called off at all of them or at none. A connection goes on only while what it opened under stays
+  unchanged: the address, the signaling protocol and whether its frames are answered. When one of
+  these changes, the connection closes with 1013 at its next frame, which no ingestor takes. An
+  ingestor that goes on has another seat by then, so a client that connects again at once finds it
+  there. A frame that no ingestor takes and no answer reports closes its connection, during
+  signaling too. A pause holds new intake through the quiesce alone, never through the domain's
+  clock.
 - Every server-side runtime entity that binds a configured listening port runs on every live node,
   with a listener independent of leadership and placement that stays present across every cluster
   event: leader changes, node joins, node restarts and recovery.
@@ -530,8 +542,11 @@ real primitives in [Execution Primitives](docs/src/execution-primitives.md).
   through its own optional `turmoil` feature. Ordinary graphs with or without defaults exclude
   checkers, simulators, modeled wrappers, detectors, modes and paused clocks. Ordinary builds
   re-export directly with zero added allocations, wrappers, dispatch, locks, refcounts or
-  scheduling points. Only modeled and diagnostic builds adapt while preserving library
-  semantics and stating their observations.
+  scheduling points. The one exception is the task join: `task::JoinHandle`, `JoinSet` and
+  `AbortOnDropHandle` wrap the runtime's own in every build so a join never hands back a panic,
+  with one branch when a join completes and no allocation, lock, refcount or scheduling point
+  ([Panics and recovery](#panics-and-recovery)). Only modeled and diagnostic builds otherwise
+  adapt while preserving library semantics and stating their observations.
 - **Targets.** Atomics and shared ownership work in the browser. Other families need `native`.
   Unsupported modes or capabilities fail with the boundary diagnostic first. Vocabulary and
   browser graphs contain no async runtime or network library. Release-image binaries declare
@@ -1187,7 +1202,10 @@ apply throughout the transition.
   branch task publishes immutable generations there, and the shared writer persists, announces and
   replicates them. The change that adds the kind also ships its fingerprinted placement identity,
   its archive section, its typed inspection, its external chaos coverage and its qualification
-  ledger. [Data-Plane
+  ledger. The rows a reorderer holds are the one exception: they have no archive section until
+  [Graceful Lifecycle 05](https://app.clickup.com/t/86bd1jrzn) adds it together with their
+  acknowledgements, because a source sends a row it was never answered for again after a restore,
+  and an archived copy would come out beside it. [Data-Plane
   Concurrency](docs/src/data-plane-concurrency.md#periodically-snapshotted-branch-state) owns the
   carrier; WASM guest state keeps the per-callback checkpoint [WASM State And
   Recovery](docs/src/wasm-state.md) owns.
@@ -1622,6 +1640,23 @@ Only `nervix-scenarios` under `tests/` depends on `httparse`.
 
 ### Panics and recovery
 
+- A panic ends the process where it starts. Each executable calls
+  `nervix_primitives::panic_endpoint::install` among its first steps; the endpoint writes one
+  record and exits with status 1 before anything unwinds. Below that top level, never catch,
+  re-raise or hook a panic: no `catch_unwind` (a future's or stream's included), `resume_unwind`,
+  panic hook or reading of a task's panic. A `nervix_primitives::task` join re-raises a task's
+  panic in its awaiting task, and its only error is `Cancelled`. Only a function declaring
+  `nervix::panic_boundary(process | client | guest | join, reason = "...")` on itself observes a
+  panic: the endpoint and the browser console's `main`, a client binding's entry and the client
+  host's session call (which poison the session and raise the fatal client error), the WASM guest
+  SDK's export wrapper and the task join. `nervix::caught_panic` and `just validate-panic-boundaries`, which reads inactive `cfg`
+  code and macro bodies as text, enforce this in non-test code; harnesses keep their catches. A
+  test whose evidence is a dying program runs a real process
+  ([Panics End The Process](docs/src/errors-and-diagnostics.md#panics-end-the-process)).
+- A genuine host invariant failure is fatal whether it is a panic or a typed impossibility: a
+  typed impossibility ends the process through the fatal stop, with a cause naming the work.
+  Malformed external input, validation refusals and guest traps stay typed outcomes and are never
+  implemented with a panic.
 - Replace bare `unwrap` and `expect` with `meticulous`'s `ResultExt` and `OptionExt`, imported as
   `use meticulous::{OptionExt as _, ResultExt as _};` to avoid colliding with `error-stack`'s
   `ResultExt`. The method says why failure cannot happen: `assured` (by construction or target

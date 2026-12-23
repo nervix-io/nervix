@@ -19,7 +19,8 @@ every moment while keys move. A key the new count places elsewhere stays with th
 until the unit of its new partition claims it, and the parametrizer's epoch keeps its transition
 while any unit still holds, claims or parks a key outside its partition. The leader retires the
 transition as soon as the nodes that run the parametrizer's keyed units answer that none does, as
-[Changing The Partition Count](relay.md#changing-the-partition-count) describes. [Partition
+[Changing The Partition Count](relay.md#changing-the-partition-count) describes. The owner of each
+partition then drops everything it kept for the transition. [Partition
 transitions and key claims](data-plane-concurrency.md#partition-transitions-and-key-claims)
 describes how a key moves.
 
@@ -35,6 +36,33 @@ partition's registry names, and the parts of every other branch end with their s
 stores its registry and offers it to its replicas as it creates branches, at most once every
 `--runtime-state-publication-interval`, as [Naming a new branch to its
 replicas](data-plane-concurrency.md#naming-a-new-branch-to-its-replicas) describes.
+
+Before a route of an entry point or a processor unit takes a record, it asks the partition's owner
+about the record's branch: the route has the owner place the key, and both tell the owner that the
+branch is active. While they run, they ask until the owner answers, however long the owner is away,
+because only the owner decides whether the branch lives.
+
+A processor unit and a reingestor's route always end when their node takes the domain down, whether
+or not the owner answers. The node removes the domain's plan before it ends them, and without the
+plan it no longer knows whom to ask. What is stopping then asks no longer. The branch table its own
+node holds decides instead, and the node keeps that table until all of the domain's units and routes
+have ended:
+
+- A record whose branch the table names runs in that branch.
+- A record whose branch the table does not name is refused, never dropped, so its source sends it
+  again.
+
+What a unit runs this late can still be refused by the relay behind it, which ends in the same
+teardown. [Saving What The Node Holds](shutdown.md#saving-what-the-node-holds) tells what becomes of
+such a record.
+
+The routes of an ingestor end while the plan is still there. Such a route still asks the owner, but
+no more than once for each record: when that question fails, the table decides as well.
+
+A route that ends in a change of a running domain keeps asking, since such a change refuses nothing
+the domain accepted. It turns to the table only when the owner's node has left the cluster or its
+own node's transport has stopped: no answer can come then, and the change that waits for the route
+is what installs the owner's successor.
 
 The
 [repository rule](https://github.com/nervix-io/nervix/blob/main/AGENTS.md#a-branch-owns-its-runtime)

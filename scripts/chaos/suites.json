@@ -191,6 +191,13 @@
           "run": ["alteration-handover", "--nodes", "3"]
         },
         {
+          "id": "hostname-handover",
+          "shard": 8,
+          "budget_minutes": 12,
+          "note": "a node that was cut off installs a hostname's release and its claim together, with every route under traffic",
+          "run": ["hostname-handover", "--nodes", "3"]
+        },
+        {
           "id": "alteration-handover-error-arm",
           "shard": 17,
           "budget_minutes": 12,
@@ -313,6 +320,20 @@
           "budget_minutes": 8,
           "note": "drops an Iceberg emitter while the commit its catalog applied waits to remove its staging file",
           "run": ["iceberg-commit-drop", "--nodes", "3"]
+        },
+        {
+          "id": "kept-connections-1",
+          "shard": 4,
+          "budget_minutes": 12,
+          "note": "WebSocket and HTTP clients while statements rebuild their domain and drop its ingestors",
+          "run": ["kept-connections", "--nodes", "1"]
+        },
+        {
+          "id": "kept-connections-3",
+          "shard": 3,
+          "budget_minutes": 15,
+          "note": "WebSocket and HTTP clients while alterations outlast the pause of their ingestors and statements rebuild their domain and drop its ingestors",
+          "run": ["kept-connections", "--nodes", "3"]
         },
         {
           "id": "mixed-seed-136",
@@ -595,6 +616,13 @@
           "run": ["restore-volume"]
         },
         {
+          "id": "traded-keys",
+          "shard": 10,
+          "budget_minutes": 12,
+          "note": "a chaos reproduction of Branch Ownership 14; budget estimated before the first CI measurement",
+          "run": ["traded-keys", "--nodes", "3"]
+        },
+        {
           "id": "database-failure-node-volume",
           "shard": 5,
           "budget_minutes": 20,
@@ -808,6 +836,20 @@
           "run": ["stopped-intake", "--nodes", "3"]
         },
         {
+          "id": "stopped-poll-1",
+          "shard": 6,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of samples lost by a STOP while their ingestor still read them",
+          "run": ["stopped-poll", "--nodes", "1"]
+        },
+        {
+          "id": "stopped-poll-3",
+          "shard": 7,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of samples lost by a STOP while their ingestor still read them",
+          "run": ["stopped-poll", "--nodes", "3"]
+        },
+        {
           "id": "correlator-comparison",
           "shard": 17,
           "budget_minutes": 12,
@@ -890,11 +932,25 @@
           "run": ["moved-branch", "--nodes", "3"]
         },
         {
+          "id": "held-rows",
+          "shard": 15,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of State Replication 03",
+          "run": ["held-rows", "--nodes", "3"]
+        },
+        {
           "id": "repartition-holder-loss",
           "shard": 18,
           "budget_minutes": 24,
           "note": "the holding units lose their state without a replica; budget estimated before the first CI measurement",
           "run": ["repartition", "--fault", "holder-crash", "--state-replicas", "0"]
+        },
+        {
+          "id": "new-keys",
+          "shard": 18,
+          "budget_minutes": 12,
+          "note": "a chaos reproduction of Branch Ownership 14; budget estimated before the first CI measurement",
+          "run": ["new-keys", "--nodes", "3"]
         },
         {
           "id": "database-failure-consensus-volume",

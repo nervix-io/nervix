@@ -356,8 +356,9 @@ Waiting for a CPU permit or for memory on already accepted data is backpressure.
 runtime error event, reaches no error arm, builds no error record, and sends no negative or
 successful acknowledgement. In particular, no error arm can discard data merely because every
 permit of a CPU semaphore is held. The owner keeps the data until room frees or its lifecycle ends.
-Request admission can still answer with a typed refusal for the caller to present again. A panic,
-evaluation failure or cancelled admitted run retains its existing error handling.
+Request admission can still answer with a typed refusal for the caller to present again. An
+evaluation failure or a cancelled admitted run retains its existing error handling, and a panic ends
+the process ([Panics End The Process](#panics-end-the-process)).
 
 A failure of one row or one record is a typed value in its batch's outcome too. The expression VM
 returns the row errors of a batch beside its result, each a `SideError` with its reason and
@@ -545,9 +546,9 @@ generation as committed. Successful replies build no failure context.
 | Vocabulary Models and the execution-graph description | Alterations the stored Model refuses; invalid placement members, inferencer tensor schemas, and upload identities; values canonical Plexus cannot spell; and execution-graph encoding or decoding | Refuse the command and keep the stored Model unchanged, or report which statement or graph could not be rendered or decoded. |
 | Plexus language and formatter | Source text the lexer or parser rejects, with the stage that rejected it, the rejected text, and every diagnostic's message and byte span; statements the formatter cannot render, and formatted output that does not reparse to the statements it came from | Report the stage and underline each diagnostic in the text that was submitted, or leave a file unchanged and report the formatter defect. |
 | Arrow record and batch layer | Schema, field, column, row, and batch construction or decoding failures | Reject a malformed batch or a field operation without inventing a replacement value. |
-| Bounded execution | A memory charge larger than its whole class, or taken from a class that closed because the node stops (`AdmissionError`), a budgeted buffer that would pass its operation's limit (`BufferGrowthError::LimitExceeded`), a closed pool, a job that panicked on its thread (`ExecutionError`), and a job that stopped at a `Cancelled` check because its caller stopped waiting | The job's owner maps each to its own typed outcome. A full memory class or held permits are never a failure: the executor's budgets and semaphores are backpressure, so every charge waits for room and every job waits for a permit in FIFO order, requests included, with nothing bounding how many wait, and whatever feeds the waiting work is held back meanwhile. A caller bounds the wait by its own limit (a statement's deadline, an HTTP body's deadline, an interconnect request's deadline) or by dropping it, which gives up its turn. Work that already holds part of a class never waits for more of it: it takes its whole working set as one share up front (`Executor::reserve_allowance`, `Executor::within_allowance`), and a charge its share has no room for fails at once with the share it needs (`Shortfall`), so its owner gives everything back and runs it again within that share, waited for while it holds nothing. An optional extra the work goes without when its share has no room for it now, such as a row after an inspection page's first, takes `Executor::try_reserve` or `Reservation::try_grow_to`, which never record a shortfall, so the work's own answer without the extra stands and it does not run again. A synchronous job whose buffer finds its class full does the same (`BufferGrowthError::NotCharged` with the `Shortfall` beneath it, `Executor::run_growing`). None of these reaches a caller as a refusal: an endpoint body, a client batch, an inspection, a request one node sends another and its answer, an ack resolution, a checkpoint, a state transfer, a backup cut, a restore conversion and an Iceberg commit all wait, and an answer whose caller ends its exchange or passes its deadline gives back its place and its charge. A processor task's restore of its branches waits for its permit and room too: its executor handle tells the task while the restore waits. The task can answer a checkpoint or inspection during the wait. A handover with queued input waits for the restore and processes that input before handing over ([Restoring Processor Branches](./shutdown.md#restoring-processor-branches)). A claimed key's branch build and a new key's branch build wait the same way beside the task's commands, and neither is refused and tried again later ([Control Commands Beside Data Work](./data-plane-concurrency.md#control-commands-beside-data-work)). A materialized snapshot's open waits for room for each section and for the state-read share it keeps, rather than answering an inspection as not ready or failing an installation. An Iceberg commit that waits for room shows the wait as its emitter's transient status until the charge is granted. A panic is the job's own defect. The executor catches it at that callback, reports `JobPanicked` to its caller, completes its service accounting and leaves its admitted successors runnable. |
+| Bounded execution | A memory charge larger than its whole class, or taken from a class that closed because the node stops (`AdmissionError`), a budgeted buffer that would pass its operation's limit (`BufferGrowthError::LimitExceeded`), a closed pool (`ExecutionError`), and a job that stopped at a `Cancelled` check because its caller stopped waiting | The job's owner maps each to its own typed outcome. A full memory class or held permits are never a failure: the executor's budgets and semaphores are backpressure, so every charge waits for room and every job waits for a permit in FIFO order, requests included, with nothing bounding how many wait, and whatever feeds the waiting work is held back meanwhile. A caller bounds the wait by its own limit (a statement's deadline, an HTTP body's deadline, an interconnect request's deadline) or by dropping it, which gives up its turn. Work that already holds part of a class never waits for more of it: it takes its whole working set as one share up front (`Executor::reserve_allowance`, `Executor::within_allowance`), and a charge its share has no room for fails at once with the share it needs (`Shortfall`), so its owner gives everything back and runs it again within that share, waited for while it holds nothing. An optional extra the work goes without when its share has no room for it now, such as a row after an inspection page's first, takes `Executor::try_reserve` or `Reservation::try_grow_to`, which never record a shortfall, so the work's own answer without the extra stands and it does not run again. A synchronous job whose buffer finds its class full does the same (`BufferGrowthError::NotCharged` with the `Shortfall` beneath it, `Executor::run_growing`). None of these reaches a caller as a refusal: an endpoint body, a client batch, an inspection, a request one node sends another and its answer, an ack resolution, a checkpoint, a state transfer, a backup cut, a restore conversion and an Iceberg commit all wait, and an answer whose caller ends its exchange or passes its deadline gives back its place and its charge. A processor task's restore of its branches waits for its permit and room too: its executor handle tells the task while the restore waits. The task can answer a checkpoint or inspection during the wait. A handover with queued input waits for the restore and processes that input before handing over ([Restoring Processor Branches](./shutdown.md#restoring-processor-branches)). A claimed key's branch build and a new key's branch build wait the same way beside the task's commands, and neither is refused and tried again later ([Control Commands Beside Data Work](./data-plane-concurrency.md#control-commands-beside-data-work)). A materialized snapshot's open waits for room for each section and for the state-read share it keeps, rather than answering an inspection as not ready or failing an installation. An Iceberg commit that waits for room shows the wait as its emitter's transient status until the charge is granted. A job's panic is not one of these outcomes: it ends the process before its caller hears of it ([Panics End The Process](#panics-end-the-process)). |
 | Expression VM frontend and runtime bridge | Invalid expression scopes, types, sensitivity, compiled program inputs, and evaluation failures | Refuse a model during validation, or classify an affected row or batch during execution. [VM Functions](./vm-functions.md) owns execution detail. |
-| Stateful processors | Branch-local deduplication, ordering, window, correlation, inference, and WASM execution or state failures, and a processor task's restore of the branches its lifecycle checkpoint names (`ProcessorBranchTaskError`) | Apply the processor's message or node policy, or fail a checkpoint and its held acknowledgements. A restore that fails installs no branch and stays pending: the task retries it after a backoff, holds its input, and refuses a lifecycle checkpoint or guest-state reset with `BranchesUnrestored` until an attempt succeeds. [Shutdown And Recovery](./shutdown.md#restoring-processor-branches) owns that sequence. |
+| Stateful processors | Branch-local deduplication, ordering, window, correlation, inference, and WASM execution or state failures, and a processor task's restore of the branches its lifecycle checkpoint names (`ProcessorBranchTaskError`) | Apply the processor's message or node policy, or fail a checkpoint and its held acknowledgements. A restore that fails installs no branch and stays pending: it waits for what can end its failure, the node's next published state assignment or installed lifecycle, and a failure that nothing on the node announces the end of is reported once and not tried again on this node. Meanwhile the task holds its input and refuses a lifecycle checkpoint or guest-state reset with `BranchesUnrestored` until an attempt succeeds. [Shutdown And Recovery](./shutdown.md#restoring-processor-branches) owns that sequence. |
 | Connector crates and host | Integration-specific configuration, decoding, external ingestor and emitter outcomes; host-owned routing, retry, flush, and acknowledgement failures | Separate a record rejection from an ingestor or emitter failure and follow the configured retry or acknowledgement contract. [Connector Crates And The Connector Contract](./connector-contract.md) owns those contracts. |
 | Materialized state and lookups | Dependency resolution, field and schema checks, defaults, lookup evaluation, snapshot opening, and state exchange | Use a declared absence policy only for unavailable state; report a genuine failed read or invalid state. |
 | Ingest grouping and relay batching | Route grouping, branch-key construction, Arrow batch assembly, relay admission, and delivery failures | Keep the affected branch and fail or retry the correct in-memory attempt. |
@@ -2279,7 +2280,7 @@ messages is rejected there too, as `invalid SIGNALING PROTOCOL` with its domain 
 failure beneath. None of these failures silently selects another resource version.
 
 ONNX binding preflight preserves the distinction between invalid tensor bindings, an ONNX loading
-failure, execution refusal, a panic of the inspection job and inspection timeout. Execution refusal
+failure, execution refusal and inspection timeout. Execution refusal
 retains the bounded executor's report beneath the inferencer context; it does not classify an uninspected model as
 malformed. The thirty-second inspection bound begins before the bulk-memory reservation and ends
 after release of the temporary session. A cancelled image read preserves the executor's ordinary
@@ -4189,6 +4190,18 @@ inferencer. Archive lengths are checked before owned tensor allocation. Executor
 cancellation remain their own typed storage outcomes rather than a judgment that tensor data is
 invalid. Checkpoint diagnostics never include tensor values.
 
+A failure to open the rows a reorderer branch saved retains `ReordererSnapshotError` beneath
+`RuntimePersistenceError::ReordererSnapshot`. `Encode` and `Decode` name the section that failed:
+the header, the route table, the held rows or their order. `Invalid` carries the
+`ReordererSnapshotIssue` the copy has, such as containers of another branch lifetime, rows that are
+not in the order they arrived, or routes that hold more rows than the branch. `Admission` and
+`Execution` stay outcomes of the memory class and of the executor, never a judgment of the copy. The
+branch's restore reports it beneath `ProcessorTemplateError::HeldRowsRestore`, which names the
+processor and the branch's fingerprint, and the unit makes no further attempt on this node, as for
+every restore failure that nothing on the node announces the end of ([Restoring Processor
+Branches](shutdown.md#restoring-processor-branches)). No diagnostic includes a held value or an
+order key.
+
 `RestoreStagingQuota` carries the node's unpublished checkpoint limit, current usage and incoming
 checkpoint footprint; `RestoreStagingSize` rejects an unrepresentable accounting sum. A quota
 failure remains a storage failure beneath the admitted restore step and leaves its activation gate
@@ -4450,9 +4463,10 @@ terminal task ending; replica synchronization supplies any missed checkpoint ava
 ### Panic Classes And Guarded Dependencies
 
 Application-revision probe batches run on tasks owned by their completion barriers. Transport
-failures leave the affected incarnation pending. A probe task's unexpected panic resumes on its
-barrier with the original panic payload. The barrier owns the task's only abort handle, and ending
-the barrier cancels that task without reporting intentional cancellation as a command failure.
+failures leave the affected incarnation pending. A probe task's panic ends the process like any other
+([Panics End The Process](#panics-end-the-process)). The barrier owns the task's only abort handle,
+and ending the barrier cancels that task without reporting intentional cancellation as a command
+failure.
 
 Broken internal guarantees take the explicit panic classes `assured` for a construction or platform
 guarantee, `verified` for a condition checked on the current path, and `todo` for a deliberately
@@ -4481,8 +4495,9 @@ before the reader sees it: as misframed or undecodable for a relay body or a sna
 malformed, of another schema or of invalid data for a producer's batch; and as unreadable, or as
 declaring a field Nervix does not carry, for a generated pool. Two readers of Arrow IPC stay
 outside the scan because neither reads a stream from outside the node: the Iceberg emitter reads back
-the staged files the node itself wrote, inside a storage job whose panic the executor reports as a
-failed commit, and the Rust client reads the deliveries a node wrote.
+the staged files the node itself wrote, and the Rust client reads the deliveries a node wrote. A
+panic in either reader is a panic like any other: it ends the node, or poisons the client's
+session.
 `DurationTextError` describes only the reason, `humantime`'s own for malformed text or
 `it is longer than a duration can be`, so each owner keeps its diagnostic around it: the setting,
 the text it could not read, then that reason. An owner with a typed error of its own, such as the
@@ -4495,6 +4510,69 @@ template integer range, or a flush interval that would need a run longer than an
 measure. A node given such a value on its command line or in an environment variable names the
 option and the reason and exits with status 2 before it starts. A dropped result with no stated
 recovery class does not establish that it was handled.
+
+### Panics End The Process
+
+A panic is a defect in Nervix's own code, and the code that panicked may have left shared or saved
+state half changed. Wherever it starts, it ends the process: on the main thread, in an async task
+whether or not anything awaits it, in a CPU job behind a semaphore, in a job on the blocking
+threads, in a native callback, and in a thread a library starts, from the process's first step
+until it exits. No panic becomes a job failure, a row error, a retry, a refusal or a successful
+exit.
+
+Each Nervix executable installs its own panic endpoint as one of its first steps:
+`nervix-server`, `nervix-cli`, `nervix-plexus-format`, `nervix-deadlock-report` and the paced
+simulation each call `nervix_primitives::panic_endpoint::install`; an executable whose `main` has no
+typed error to carry a failure to install it calls `install_or_exit`, which writes the failure and
+exits with the status the executable names. The endpoint is the process's
+panic hook. It runs on the panicking thread before anything unwinds, and:
+
+1. claims the process's one report, so a second panic, on another thread or inside the report,
+   waits for the exit instead of reporting again;
+2. wakes the watchdog thread it started when it was installed;
+3. writes one record to standard error, with no allocation, lock or log call:
+   `fatal failure requires immediate process exit: cause=native panic thread=<name>
+   location=<file>:<line>:<column> message=<"fixed text" | withheld> status=1`;
+4. exits with status 1 without running exit handlers.
+
+The record shows a message only when the source fixed it, as `panic!("text")` does. A message
+formatted at run time can carry a value, so it is withheld, and the location names the code that
+panicked. If the write blocks, as it does on a full log pipe, the watchdog exits with status 1
+after 25 ms. A node saves nothing and hands nothing over after a panic: its supervisor restarts it
+from what its stores hold, as after any fatal stop ([Shutdown And Recovery](./shutdown.md)).
+
+A library never installs an endpoint for the process that loads it. The client libraries run in a
+customer's process, so a panic in the Nervix client poisons its session instead: the call fails
+with the fatal client error, and so does every call waiting on that session and every later one,
+while another session keeps working ([Client Host Bindings](./client-host-bindings.md#fatal-client-errors)).
+
+A guest's trap is not a panic. The sandbox reports it as a typed outcome, and it stays the guest
+failure its processor's arms handle. A panic in the host while it runs guest code, such as in a
+native function a Roto UDF calls, ends the process.
+
+Only a function that declares `nervix::panic_boundary(<kind>, reason = "...")` on itself observes a
+panic, and only through the operations its kind allows. A module, impl, type or enclosing
+function declares nothing for the code inside it.
+
+| Kind | Owner | What it may do |
+| --- | --- | --- |
+| `process` | `nervix_primitives::panic_endpoint::install`, and the web console's `main`, whose WebAssembly instance traps and ends after its browser hook reports the panic | Set the process's panic hook |
+| `client` | Each client binding's entry and the client host's call on a session | Catch a panic and raise the fatal client error |
+| `guest` | The WASM guest SDK's export wrapper | Catch the guest's own panic and latch its error state |
+| `join` | The task join of `nervix_primitives::task` | Re-raise in the awaiting task a panic the runtime caught |
+
+A task's join never returns a panic as a value. It re-raises the panic in the task that awaits it,
+which a process with an endpoint never reaches, and its only error is the task's cancellation.
+
+The compiler diagnostic `nervix::caught_panic` refuses every other use of `catch_unwind`,
+`resume_unwind`, `set_hook`, `take_hook` and `update_hook`, the `catch_unwind` adapters of
+`futures-util`, a task join error's panic accessors, JNI's `ErrorPolicy::on_panic` and Magnus's
+`Error::from_panic`. It resolves aliases, qualified paths and function values, and names the
+operation and, inside a boundary of another kind, that kind. `just validate-panic-boundaries`
+applies the same rule to source text, so code behind an inactive `cfg` and the bodies of
+`macro_rules!` are checked too. Tests, harnesses and repository tooling are outside both rules: a
+scenario runner still catches a panic to tear down its containers and re-raises it. A test whose
+evidence is a dying program runs a real process.
 
 ### Benchmark Tooling
 
@@ -4513,7 +4591,7 @@ records each failed implementation with its chain.
 
 `just validate-typed-errors`, run by `just validate`, rejects textual
 `Result<_, String>` in product code without a baseline. It remains a separate source rule,
-including inactive source. The compiler architecture gate, run by `just ratchet`, owns five
+including inactive source. The compiler architecture gate, run by `just ratchet`, owns six
 resolved Rust diagnostics:
 
 | Diagnostic | Contract it checks |
@@ -4523,6 +4601,7 @@ resolved Rust diagnostics:
 | `nervix::bare_panic` | A resolved inherent `Option` or `Result` `unwrap`/`expect` uses `meticulous` to state its guarantee. |
 | `nervix::replaced_error` | A resolved failure replacement retains its informative cause or declares an exact ordinary-outcome boundary. |
 | `nervix::partial_report_field` | A tracing field that records an `error_stack::Report`, directly or through a borrow, box or shared owner, renders its whole context chain instead of the report's plain `Display`. |
+| `nervix::caught_panic` | A resolved panic catch, rethrow, hook, task join error's panic accessor or binding panic adapter, called or taken as a function value, sits in a function declaring the `nervix::panic_boundary` kind that may use it ([Panics End The Process](#panics-end-the-process)). |
 
 The same driver emits the source-owned layer, Model, language, awaited cluster, identity and
 installation-state diagnostics described in

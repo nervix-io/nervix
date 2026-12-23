@@ -77,8 +77,11 @@ impl ExecutionsStop {
 pub(in crate::runtime) enum ExecutionRoutes {
     /// Withdraws them and ends every lifetime still bound to them.
     Withdraw,
-    /// Keeps them published for the execution that replaces this one, whose installation replaces
-    /// them: the stop of a rebuild.
+    /// Ends every lifetime still bound to them and leaves them published, for the revision that ends
+    /// the domain to take away beside everything else it changes.
+    LeaveToRevision,
+    /// Keeps them published with the stand-ins on them, for the revision that installs the domain's
+    /// next execution to replace: the stop of a rebuild.
     KeepForReplacement,
 }
 
@@ -237,7 +240,7 @@ impl Runtime {
                 message_error_routes: DashMap::default(),
                 compiled_domain_udfs: DashMap::default(),
                 compiled_wasm_modules: DashMap::default(),
-                schedule_application: Mutex::new(ScheduleApplication::default()),
+                schedule_application: Mutex::new(RevisionInstallation::default()),
                 #[cfg(test)]
                 test_installed_schedule: Mutex::new(crate::registry::InstalledSchedule::default()),
                 domain_instantiation_errors: DashMap::default(),
@@ -302,7 +305,8 @@ impl Runtime {
                 replicated_materialized_stream_states: DashMap::default(),
                 restored_materialized_stream_states: DashMap::default(),
                 relay_state_epochs: DashMap::default(),
-                materialized_state_changed: Notify::new(),
+                materialized_unit_watches: Default::default(),
+                partition_holdings_watches: Default::default(),
                 replicated_window_processor_states: DashMap::default(),
                 replicated_wasm_processor_states: DashMap::default(),
                 wasm_state_recovery_requests: ArcSwapOption::empty(),
@@ -345,7 +349,7 @@ impl Runtime {
                 ),
                 cluster_parameter_installs: watch::Sender::new(0),
                 state_assignment_publications: watch::Sender::new(0),
-                state_replication_poll_interval: settings.data_plane.replication_poll(),
+                branch_lifecycle_installs: watch::Sender::new(0),
                 state_publication_interval: settings.data_plane.state_publication_interval,
                 replica_readiness: Default::default(),
                 stop_report_after: settings.data_plane.stop_report_after,
@@ -808,6 +812,18 @@ impl Runtime {
     }
 
     #[cfg(feature = "testing")]
+    pub(crate) async fn pause_runtime_activation_if_armed(
+        &self,
+        node_id: &ClusterNodeName,
+        domains: &std::collections::BTreeMap<DomainName, nervix_models::DomainState>,
+    ) {
+        self.inner
+            .fault_injection
+            .pause_runtime_activation_if_armed(node_id, domains)
+            .await;
+    }
+
+    #[cfg(feature = "testing")]
     pub(crate) async fn pause_runtime_readiness_if_armed(
         &self,
         node_id: &ClusterNodeName,
@@ -1066,13 +1082,25 @@ impl Runtime {
         if enforced {
             self.inner.state_snapshot_tasks.abandon_last_writes(domain);
         }
-        if endpoints == ExecutionRoutes::Withdraw {
-            self.inner.endpoint_intake_routes.withdraw_domain(domain);
+        match endpoints {
+            ExecutionRoutes::Withdraw => {
+                self.inner.endpoint_intake_routes.withdraw_domain(domain);
+            }
+            ExecutionRoutes::LeaveToRevision => {
+                self.inner.endpoint_intake_routes.end_domain(domain);
+            }
+            ExecutionRoutes::KeepForReplacement => {}
         }
         for emitter_task in execution.emitter_tasks.values() {
             emitter_task.finish_by(emitter_finish_deadline);
         }
         execution.shutdown.send_replace(true);
+        // The domain's plan has left this node, so no route can ask the owner of a branch's
+        // partition any more. A route that waits for one holds up the tasks that feed it, so a
+        // reingestor's routes learn of their stop before any task is waited for.
+        for route in execution.parametrized_entrypoints.values().flatten() {
+            route.begin_stop(route_stop);
+        }
         for (owned, task) in execution.relay_owner_tasks {
             nervix_primitives::task::consume_budget().await;
             if let Err(reason) = task.stop(wait).await {
@@ -1146,6 +1174,19 @@ impl Runtime {
             }
         }
         Self::await_shutdown_tasks_together(reingestors, wait, domain, "reingestor").await;
+        // The routes of a reingestor end after the tasks that feed them, and before the partitions
+        // whose tables tell them which branches live. They have no limit of their own: each
+        // finishes the delivery of every branch, or ends them at once when the stop is enforced.
+        for (identifier, runtimes) in execution.parametrized_entrypoints {
+            for runtime in runtimes {
+                runtime.stop(route_stop).await;
+                info!(
+                    domain = domain.as_str(),
+                    entrypoint = identifier.as_str(),
+                    "stopped parametrized entrypoint runtime"
+                );
+            }
+        }
         let mut checkpoint_writers = Vec::new();
         for (entity, tasks) in execution.placement_tasks {
             let PlacementTasks {
@@ -1196,18 +1237,6 @@ impl Runtime {
             .collect::<Vec<_>>();
         for key in quiesce_keys {
             self.inner.node_quiesce_counters.remove(&key);
-        }
-        // A reingestor's routes have no limit of their own: each finishes the delivery of every
-        // branch, or ends them at once when the stop is enforced.
-        for (identifier, runtimes) in execution.parametrized_entrypoints {
-            for runtime in runtimes {
-                runtime.stop(route_stop).await;
-                info!(
-                    domain = domain.as_str(),
-                    entrypoint = identifier.as_str(),
-                    "stopped parametrized entrypoint runtime"
-                );
-            }
         }
         self.stop_message_error_routes_for_domain(domain).await;
         for services in execution.routing.relay_services.values() {
@@ -1307,6 +1336,15 @@ impl Runtime {
             });
             if let Some((_, mut execution)) = self.inner.executions.remove(domain) {
                 execution.routing.deactivate();
+                // A test build can hold the teardown here, where it can hold a rebuild's too: the
+                // domain's execution is out of the node, and its tasks still run.
+                #[cfg(feature = "testing")]
+                if let Some(dispatcher) = self.inner.remote_dispatcher.load_full() {
+                    self.inner
+                        .fault_injection
+                        .pause_domain_teardown_if_armed(dispatcher.local_node_id(), domain)
+                        .await;
+                }
                 self.stop_domain_execution_ending_routes(
                     domain,
                     execution,
@@ -1442,30 +1480,21 @@ impl Runtime {
             TaskStopOutcome::Enforced | TaskStopOutcome::LimitPassed => {
                 task.abort();
                 match task.await {
-                    Err(error) if error.is_cancelled() => return,
+                    Err(nervix_primitives::task::Cancelled) => return,
                     joined => joined,
                 }
             }
         };
-        let Err(error) = joined else {
+        // A task's panic ends the process; its join only ever ends in a cancellation.
+        let Err(nervix_primitives::task::Cancelled) = joined else {
             return;
         };
-        if error.is_cancelled() {
-            warn!(
-                domain = domain.as_str(),
-                ingestor = ingestor.map(|name| name.as_str()),
-                task_kind,
-                "shutdown task was cancelled"
-            );
-        } else {
-            error!(
-                domain = domain.as_str(),
-                ingestor = ingestor.map(|name| name.as_str()),
-                task_kind,
-                error = %error,
-                "shutdown task join failed"
-            );
-        }
+        warn!(
+            domain = domain.as_str(),
+            ingestor = ingestor.map(|name| name.as_str()),
+            task_kind,
+            "shutdown task was cancelled"
+        );
     }
 
     /// Waits for tasks of one kind, to which their domain's stop has already been published, all

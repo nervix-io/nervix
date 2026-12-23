@@ -31,7 +31,7 @@
 use std::future::Future;
 
 use nervix_interconnect::{PartitionClaimOutcome, RemoteOperationFailure};
-use nervix_primitives::task::AbortOnDropHandle;
+use nervix_primitives::task::{AbortOnDropHandle, Cancelled};
 
 use super::{
     processor_branch_task::*,
@@ -263,13 +263,9 @@ impl UnitSteps {
             Lane::Unit => *unit = None,
             Lane::Branches => *branches = None,
         }
-        match ended {
-            Ok(done) => Some(done),
-            Err(ended) => match ended.try_into_panic() {
-                Ok(panic) => std::panic::resume_unwind(panic),
-                Err(_cancelled) => None,
-            },
-        }
+        // A cancelled step has no outcome; a step's panic never arrives here, since its join
+        // re-raises it.
+        ended.ok()
     }
 }
 
@@ -288,9 +284,7 @@ impl RunningStep {
     }
 
     /// The end of the step in `slot`, pending while the slot is empty.
-    async fn ended(
-        slot: &mut Option<Self>,
-    ) -> Result<StepDone, nervix_primitives::task::JoinError> {
+    async fn ended(slot: &mut Option<Self>) -> Result<StepDone, Cancelled> {
         match slot {
             Some(step) => (&mut step.task).await,
             None => std::future::pending().await,
@@ -468,7 +462,8 @@ pub(super) fn begin_eviction(
 }
 
 /// Stop exactly the local handles whose lifetime the partition owner removed or replaced. Returns
-/// how many of those branches a restore had continued from a running copy of their window.
+/// how many of those branches a restore had continued from a copy, without any list of branches
+/// known to have named them since.
 pub(super) fn begin_owner_removals(
     context: &ProcessorRuntimeContext,
     template: &Arc<BranchTemplate>,
@@ -564,9 +559,15 @@ fn begin_branch_stops(
     if stopping.is_empty() {
         return 0;
     }
-    let continued_windows = stopping
+    let unlisted_copies = stopping
         .iter()
-        .filter(|branch| branch.slot.live().is_some_and(|task| task.continued_window))
+        .filter(|branch| {
+            let copy = branch
+                .slot
+                .live()
+                .and_then(|task| task.continued_copy.as_ref());
+            copy.is_some_and(ContinuedCopy::is_unlisted)
+        })
         .count();
     steps.start_branch_step(
         cause.reach(),
@@ -578,7 +579,7 @@ fn begin_branch_stops(
             context.runtime_handle.graceful_task_stop(),
         ),
     );
-    continued_windows
+    unlisted_copies
 }
 
 /// Applies the stops of an expiry or an eviction: each stopped branch leaves the unit.
@@ -607,6 +608,7 @@ fn retained_state_placement(
         ModelKind::Deduplicator => RuntimeStateKind::Deduplicator,
         ModelKind::Inferencer => RuntimeStateKind::Inferencer,
         ModelKind::WindowProcessor => RuntimeStateKind::WindowProcessor,
+        ModelKind::Reorderer => RuntimeStateKind::Reorderer,
         _ => return None,
     };
     // A partitioned processor keeps each branch under the unit that owns it.
