@@ -40,6 +40,7 @@ impl SavedBranch {
             database,
             executor.clone(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .assured("an empty database opens as a state store");
         let placement = RuntimeStatePlacement {

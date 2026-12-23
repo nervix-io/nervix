@@ -202,6 +202,38 @@ Peers recover work using the usual liveness, placement and durable state rules. 
 local output records the cause. A forced ending leaves the last trustworthy durable state for
 recovery and may interrupt work in flight.
 
+### Local Database Failures
+
+A node keeps the runtime state of its graph nodes in its node database, under its data directory,
+and its consensus replica in the consensus database inside it. The first genuine
+failure of either one takes the immediate exit path, at startup, while serving, while saving and
+while closing: an open or recovery that fails, a read, an iteration over stored values, a write, a
+sync, the sync a database makes as it closes, and the storage engine's own background work, such
+as a flush that cannot write its table. Nothing is saved, drained or handed off after it, and the
+node waits for no acknowledgement, because what its disk holds is no longer certain. The process
+exits with status `1` and reports which database failed, the part of it its owner was using, the
+operation and the operating system's cause, without a path or a stored value:
+
+```text
+fatal failure requires immediate process exit: cause=local node database failed to write runtime state: no storage space (os error 28)
+```
+
+The part is runtime state, the consensus log, the consensus state machine, consensus snapshots,
+or the database as a whole for an open, a close or background work, which reads
+`local node database failed in background work: ...`. The owner of the failed operation reports
+the failure where the storage engine returns it, before any caller sees the error, and the thread
+that met it waits there until the process exits. So no caller can turn the failure into a warning,
+a retry, a failed record or an acknowledgement, and a storage job whose caller stopped waiting
+still stops the node. A failure in background work stops the node too while nothing else asks the
+database for anything.
+
+A write or a sync that reported failure may still have reached the disk, and one that reported
+success before the failure stays where it is. The node never writes, syncs or reads again to find
+out: the next start recovers from what really reached the disk, under the usual
+[crash rules](./consensus-storage-and-replication.md#durable-write-path). Data that is simply
+absent, a conflict, a refused memory or staging budget, a cancellation, a refusal from another
+node and bad input keep their own typed answers and stop nothing.
+
 ### Storage Faults In Node-Owned Files
 
 A node owns the files of its resource store, under its data directory, and of its snapshot staging
@@ -241,7 +273,7 @@ configuration errors and refusals. Files a connector keeps for itself, such as a
 staging files or a client identity it writes for its driver, remain that connector's own errors.
 Loads of installed resource content by the graph's consumers, such as a lookup's file, a WASM
 module, an ONNX model, protobuf sources or a VHOST's TLS bundle, still report an ordinary
-activation or load failure. The node's local databases follow their own failure rules.
+activation or load failure. The node's local databases follow their own [failure rules](#local-database-failures).
 
 ## Exit Status
 
@@ -251,6 +283,7 @@ activation or load failure. The node's local databases follow their own failure 
 | Graceful shutdown finished, but units that could have moved did not move within the shutdown timeout, or their move failed: a cluster disruption | `1` |
 | A public listener, cluster shutdown, or storage release reported an error | `1` |
 | A controlled fatal shutdown completed, reached its deadline or required immediate exit, including a [storage fault in a node-owned file](#storage-faults-in-node-owned-files) | `1` |
+| A [local database failed](#local-database-failures) to open, read, write or sync, as it closed, or in its background work | `1` |
 | The native cryptographic generator aborted inside the provider | Terminated by signal, no exit status |
 | Termination signal handlers could not be registered at startup | `1` |
 | The [startup preflight](./node-settings.md#the-startup-preflight) refused the node before it bound a listener or opened a store | `1` |
@@ -1579,10 +1612,12 @@ without taking one. The close never waits for such a worker to answer. It keeps 
 any worker is left, discards the flushes and compactions still queued, and finishes once the last
 worker is gone, so a storage failure during the close cannot hold terminal teardown open. Discarding
 that work loses nothing: every write it would have moved into a table is in the database's journal,
-which the close synchronizes and the next start replays. The storage engine logs each failed worker
-at `error` as `Worker #N crashed` with its cause, and a journal it cannot synchronize as
-`Flush error on drop`. Either failure reaches the node's log, while teardown goes on to release the
-lock.
+which the close synchronizes and the next start replays. A failed worker poisons its database,
+and the node learns of that at once and stops, as for any other
+[local database failure](#local-database-failures). The node also synchronizes each database
+itself just before it releases it, because the storage engine's own synchronization at the close
+reports a failure only as the log line `Flush error on drop`: a synchronization that fails there
+stops the node with a local database failure that names the close.
 
 The interconnect rejects new admission, cancels pool and operation waiters, and retires the pool
 and peer protocol owners. An ending peer owner cancels unadmitted records and releases item and
