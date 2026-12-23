@@ -823,8 +823,9 @@ impl Runtime {
     /// The task retains the entity's lifecycle handle and owns everything it learns of the
     /// entity's branch checkpoints, so each round asks the owner only what changed since the
     /// previous one. It runs a round when it starts and when the owner offers a checkpoint or what
-    /// changed among the entity's branches. A round whose owner leaves goes on once the owner is
-    /// back, so it still reaches everything the owner holds.
+    /// changed among the entity's branches, which the owner repeats to a replica that missed it. A
+    /// round whose owner leaves goes on once the owner is back, so it still reaches everything the
+    /// owner holds.
     pub(in crate::runtime) fn spawn_branch_state_replica_poll_task(
         &self,
         shutdown_tx: &watch::Sender<bool>,
@@ -934,7 +935,6 @@ impl Runtime {
                     .await;
                 match installed {
                     Ok(Some(revision)) => {
-                        runtime.inner.materialized_state_changed.notify_waiters();
                         let dispatcher = runtime.inner.remote_dispatcher.load_full();
                         if let Some(dispatcher) = dispatcher
                             && let Err(error) = dispatcher

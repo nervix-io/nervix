@@ -483,15 +483,17 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       | 1            |
       | 3            |
 
-  # A branch reads the state a parked message waits for again, at its recheck interval and as state
-  # changes, and on several nodes that read goes to the node that owns the state. The message still
-  # waits while it is read for, so a drop that arrives then counts it like any other.
+  # A branch reads the state a parked message waits for again once that state changes: here the first
+  # setting of another tenant in the unit that holds both parked tenants' rows. On several nodes that
+  # read goes to the node that owns the state. The message still waits while it is read for, so a
+  # drop that arrives then counts it like any other.
   @drop_entity_required_wait_read
   Scenario Outline: DROP JUNCTION discards the messages whose required state it is reading again on <cluster_size> nodes
     Given Kafka is running
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And Kafka topic "drop_reread_{{test_id}}" exists with 1 partitions
+    And Kafka topic "drop_reread_settings_{{test_id}}" exists with 1 partitions
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
@@ -502,6 +504,8 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       CREATE SCHEMA event ( tenant STRING, id STRING );
       CREATE SCHEMA tenant_setting ( tenant STRING, limit_value I64 );
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE JAQ JSON CODEC settings_codec TO SCHEMA tenant_setting
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
@@ -517,6 +521,13 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC INGESTOR settings_ingestor
+        FROM kafka_main TOPIC 'drop_reread_settings_{{test_id}}'
+          OFFSET BY CONSUMER GROUP 'drop_reread_settings_group_{{test_id}}' START AT EARLIEST
+          MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING settings_codec
+        TO settings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
       CREATE JUNCTION resolve FROM incoming
         PARAMETRIZED BY by_tenant
         USING MATERIALIZED STATE settings REQUIRED WAIT
@@ -525,6 +536,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       START;
       """
     Then Kafka consumer group "drop_reread_group_{{test_id}}" eventually has 1 consumers
+    And Kafka consumer group "drop_reread_settings_group_{{test_id}}" eventually has 1 consumers
     When Kafka message is published to topic "drop_reread_{{test_id}}"
       """
       [{"tenant":"acme","id":"1"},{"tenant":"globex","id":"2"}]
@@ -535,6 +547,12 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
     And junction "resolve" has parked 2 messages on its materialized state
     And within "2s" Kafka consumer group "drop_reread_group_{{test_id}}" next offset for topic "drop_reread_{{test_id}}" partition 0 is "below 1"
     Given junction "resolve" takes "1h" to read its materialized state
+    # Another tenant's first setting changes which tenants hold a row in the unit, so both parked
+    # messages read their own rows again, which are still missing.
+    When Kafka message is published to topic "drop_reread_settings_{{test_id}}"
+      """
+      [{"tenant":"initech","limit_value":1}]
+      """
     Then junction "resolve" is reading its materialized state for 2 parked messages
     # A second session runs the drop, so the subscription stays open across it.
     Given client "operator" is connected to the leader node

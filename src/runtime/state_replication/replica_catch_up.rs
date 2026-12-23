@@ -14,8 +14,8 @@
     nervix_lint,
     nervix::context(
         recurring,
-        reason = "a replica task's catch-up round runs on every offer of the owner that wakes the \
-                  task"
+        reason = "a replica task's catch-up round runs when the task starts and on every offer of \
+                  the owner that wakes it"
     )
 )]
 
