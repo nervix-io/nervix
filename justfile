@@ -6192,6 +6192,11 @@ test-chaos-kept-connections:
 test-chaos-crowded-relays:
     exec bash scripts/chaos/tests/crowded-relays-self-test.sh
 
+# Run the many-rows option checks, its record generator, its graph and placement, its check that a
+# batch was too long to describe at once and its verdict without the other external harness checks.
+test-chaos-many-rows:
+    exec bash scripts/chaos/tests/many-rows-self-test.sh
+
 # Run the hostname-handover option checks, its record generator, its client's routes mode and its
 # verdict without the other external harness checks.
 test-chaos-hostname-handover:

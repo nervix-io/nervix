@@ -1,0 +1,294 @@
+#!/usr/bin/env bash
+# Sourced by run-baseline.sh after the external cluster and the baseline graph are ready. Owns the
+# many-rows scenario: batches of very many small rows that have to reach another server, judged by a
+# strict delivery ledger. The baseline path keeps its own traffic and exact ledger in its domain.
+#
+# Before a server sends a batch to another one it describes every row, two times and a receipt number,
+# in at least 48 bytes a row. A server neither writes nor reads a description that is longer than a
+# sixth of the memory it keeps for deliveries. Node-3 is a small server: compose.small-node.yaml gives
+# it 1 GiB of memory, of which it keeps a sixteenth, 64 MiB, for deliveries. So it can describe about
+# 233,000 rows at once. The rows of this scenario are so small that a batch of 260,000 of them is well
+# within every limit on the batch itself.
+#
+# The domain chaos_many_rows installs fixtures/many-rows.plexus, which holds two paths. A source
+# without acknowledgements on node-3 sends to a relay on node-1, so the small server has to write the
+# description. An acknowledged source on node-2 sends to a relay on node-3, so the small server has to
+# take it. Each source holds a burst load of 260,000 records, produced before START, that it collects
+# into one batch. The emitter of each relay runs beside it, so nothing else of the domain crosses
+# between servers.
+#
+# Such a batch only has to travel in parts, and every record arrives exactly once.
+# REMOTE_RELAY_TOTAL_TIMEOUT, the longest a delivery may stay undecided, is lowered from its five
+# minutes to 30 seconds, many times what the parts need, so a delivery that cannot succeed is given up
+# while the run still watches.
+#
+# The baseline emitter runs on node-3 until its traffic is proven, and then moves to node-2, so node-3
+# carries nothing but the scenario.
+#
+# The verdict is strict (verify-strict-delivery.sh): every record of both sources delivered exactly
+# once, no duplicate of any kind, no missing record and no increase of a negative-outcome counter. A
+# failing verdict names its symptoms in results/symptoms.json, which an expected failure
+# (--expect-failure) matches. A run that delivered everything passes only if each source handed on a
+# batch of more rows than node-3 can describe at once.
+
+# shellcheck source=recovery-scenario.sh
+source "${script_dir}/recovery-scenario.sh"
+# shellcheck source=burst-load.sh
+source "${script_dir}/burst-load.sh"
+
+many_rows_domain=chaos_many_rows
+many_rows_output_topic=chaos_many_rows_output
+many_rows_sources=(acked unacked)
+# The records of each source, and how many of them one Kafka message holds.
+many_rows_records=260000
+many_rows_payload=1000
+many_rows_node_host='nervix-3'
+many_rows_baseline_emitter_node='node-2'
+# What the small server may keep at most for deliveries, and the rows it can then describe at once: a
+# sixth of it at 48 bytes a row. A larger one could describe the whole burst, and the run would not
+# exercise what it is for.
+many_rows_most_memory=$((64 * 1024 * 1024))
+many_rows_describable=$((many_rows_most_memory / 6 / 48))
+many_rows_delivery_timeout='30s'
+# The longest both bursts may take to arrive: each source collects for 20 seconds before it sends.
+many_rows_settle_bound=150
+
+many_rows_fail() {
+    recovery_fail "$@"
+}
+
+many_rows_cli() {
+    run_cli "${many_rows_domain}" "$1"
+}
+
+# Every entity of the graph with the node it must run on, one "KIND NAME NODE" a line: each source on
+# another server than its relay, and each emitter beside the relay it reads.
+many_rows_plan() {
+    printf '%s\n' \
+        'INGESTOR many_rows_unacked node-3' \
+        'RELAY many_rows_from_small node-1' \
+        'EMITTER many_rows_from_small_writer node-1' \
+        'INGESTOR many_rows_acked node-2' \
+        'RELAY many_rows_to_small node-3' \
+        'EMITTER many_rows_to_small_writer node-3'
+}
+
+# True when SHOW CLUSTER STATUS names the planned node as the owner of every entity. Keeps the answer
+# in CASE_DIR/placement.txt.
+many_rows_placed() {
+    local case_dir="$1"
+    cli_command 'SHOW CLUSTER STATUS;' >"${case_dir}/placement.txt" 2>&1 || return 1
+    local kind name node
+    while read -r kind name node; do
+        grep -Eq "domain=${many_rows_domain} kind=${kind,,} name=${name} (unit=[^ ]+ )?owner=${node}( |\$)" \
+            "${case_dir}/placement.txt" || return 1
+    done < <(many_rows_plan)
+}
+
+# Places the graph before START, one statement for each node.
+many_rows_place() {
+    local case_dir="$1"
+    local node selection
+    for node in node-1 node-2 node-3; do
+        selection="$(many_rows_plan | awk -v node="${node}" '$3 == node { printf "%s%s %s", separator, $1, $2; separator = ", " }')"
+        many_rows_cli "RELOCATE ${selection} ONTO NODE ${node} IGNORE PREFERENCES;" \
+            >"${case_dir}/relocate-${node}.txt" 2>&1 \
+            || many_rows_fail product "the graph could not be placed on ${node}; see many-rows/relocate-${node}.txt"
+    done
+    wait_for 'the many-rows graph on its planned nodes' 60 many_rows_placed "${case_dir}" \
+        || many_rows_fail product 'the many-rows graph did not report its planned owners; see many-rows/placement.txt'
+}
+
+# Writes the burst of SOURCE into the run's fixtures. The short event IDs keep the rows small.
+many_rows_fixture() {
+    local source="$1"
+    jq -nc --arg source "${source:0:1}" --argjson records "${many_rows_records}" --argjson payload "${many_rows_payload}" \
+        -f "${script_dir}/fixtures/generate-many-rows.jq" >"${artifact_dir}/fixtures/many-rows-${source}.ndjson"
+}
+
+# True once the output holds as many records as the sources and its end has not moved for three
+# observations in a row, about five seconds apart. Appends every observation to CASE_DIR/settle.ndjson.
+many_rows_settled_ends=()
+many_rows_settled() {
+    local case_dir="$1"
+    local output_end
+    output_end="$(topic_end_offset "${many_rows_output_topic}")" || return 1
+    many_rows_settled_ends+=("${output_end}")
+    jq -nc --argjson at_ms "$(epoch_ms)" --argjson output_end "${output_end}" \
+        '{at_ms: $at_ms, output_end: $output_end}' >>"${case_dir}/settle.ndjson"
+    local count="${#many_rows_settled_ends[@]}"
+    if ((output_end < ${#many_rows_sources[@]} * many_rows_records || count < 3)) \
+        || [[ "${many_rows_settled_ends[count - 1]}" != "${many_rows_settled_ends[count - 2]}" \
+            || "${many_rows_settled_ends[count - 2]}" != "${many_rows_settled_ends[count - 3]}" ]]; then
+        sleep 4
+        return 1
+    fi
+}
+
+many_rows_counters() {
+    local case_dir="$1"
+    local moment="$2"
+    capture_all_metrics "${case_dir}/metrics-${moment}" \
+        || many_rows_fail controller "the metrics ${moment} the burst could not be read"
+    "${script_dir}/negative-outcomes.sh" snapshot --domain "${many_rows_domain}" \
+        --ingestor many_rows_acked --ingestor many_rows_unacked \
+        --emitter many_rows_from_small_writer --emitter many_rows_to_small_writer \
+        --output "${case_dir}/negative-outcomes-${moment}.json" "${case_dir}/metrics-${moment}"/metrics-*.txt \
+        || many_rows_fail controller "the negative-outcome counters ${moment} the burst could not be read"
+}
+
+# What every source handed on to its relay, by the metrics in DIR, as {SOURCE: {records, batches}}.
+many_rows_handed_on() {
+    local dir="$1"
+    local handed_on='{}'
+    local source records batches
+    for source in "${many_rows_sources[@]}"; do
+        local labels=('direction="sent"' "domain=\"${many_rows_domain}\"" 'target_kind="INGESTOR"' "target=\"many_rows_${source}\"")
+        records="$(metric_series_total "${dir}" nervix_messages_total "${labels[@]}")"
+        batches="$(metric_series_total "${dir}" nervix_batches_total "${labels[@]}")"
+        handed_on="$(jq -c --arg source "${source}" --arg records "${records/absent/0}" --arg batches "${batches/absent/0}" \
+            '.[$source] = {records: ($records | tonumber), batches: ($batches | tonumber)}' <<<"${handed_on}")"
+    done
+    printf '%s\n' "${handed_on}"
+}
+
+# True when the batches of every source in HANDED_ON held more rows on average than the small server
+# can describe at once, so at least one batch of each did.
+many_rows_too_long() {
+    jq -e --argjson most "${many_rows_describable}" \
+        'length > 0 and all(.[]; .batches > 0 and .records > .batches * $most)' <<<"$1" >/dev/null
+}
+
+# Judges the scenario, whose sources handed on what HANDED_ON says, and records every symptom as a
+# recovery finding.
+many_rows_verify() {
+    local case_dir="$1"
+    local handed_on="$2"
+    phase 'many rows: verdict'
+    failure_category=observation
+    local source
+    for source in "${many_rows_sources[@]}"; do
+        burst_load_accepted "many-rows-${source}" "chaos_many_rows_${source}_input" \
+            "${artifact_dir}/traffic/many-rows-${source}-accepted.ndjson" \
+            || many_rows_fail observation "the accepted-input ledger of the ${source} source could not be read"
+    done
+    local delivered="${artifact_dir}/traffic/${many_rows_output_topic}.ndjson"
+    local output_end
+    output_end="$(topic_end_offset "${many_rows_output_topic}")" \
+        || many_rows_fail observation 'the output boundary could not be read'
+    if ((output_end > 0)); then
+        kcat -q -b broker:9092 -C -t "${many_rows_output_topic}" -p 0 -o beginning -c "${output_end}" \
+            >"${delivered}" 2>"${case_dir}/delivered.stderr" \
+            || many_rows_fail observation 'the output ledger could not be read'
+    else
+        : >"${delivered}"
+    fi
+    [[ "$(wc -l <"${delivered}")" -eq "${output_end}" ]] \
+        || many_rows_fail observation "the output ledger does not hold its ${output_end} records"
+    local status=0
+    "${script_dir}/verify-strict-delivery.sh" --output "${delivered}" \
+        --source "acked=${artifact_dir}/traffic/many-rows-acked-accepted.ndjson" \
+        --source "unacked=${artifact_dir}/traffic/many-rows-unacked-accepted.ndjson" \
+        --negative-outcomes "${case_dir}/negative-outcomes-before.json" "${case_dir}/negative-outcomes-after.json" \
+        --result "${case_dir}/delivery.json" >"${case_dir}/delivery.txt" 2>&1 || status=$?
+    ((status <= 1)) \
+        || many_rows_fail observation 'the strict delivery evidence cannot be judged; see many-rows/delivery.txt'
+    jq --arg scenario "${scenario}" '{scenario: $scenario, verdict_file: "many-rows/delivery.json",
+            verdict: .verdict, symptoms: .symptoms}' "${case_dir}/delivery.json" \
+        >"${artifact_dir}/results/symptoms.json"
+    failure_category=product
+    local finding
+    while IFS= read -r finding; do
+        recovery_finding "${case_dir}" "${finding}; see many-rows/delivery.json"
+    done < <(jq -r '.symptoms[] | "\(.name): " + (del(.name) | tojson)' "${case_dir}/delivery.json")
+    if ((status != 0)); then
+        return
+    fi
+    if [[ "${many_rows_settled_within_bound}" != true ]]; then
+        many_rows_fail observation "the output did not settle within ${many_rows_settle_bound}s after START; see many-rows/settle.ndjson"
+    fi
+    if ! many_rows_too_long "${handed_on}"; then
+        many_rows_fail observation "the records arrived, but in batches that a server can describe at once: ${handed_on}, where ${many_rows_describable} rows are the most"
+    fi
+}
+
+run_many_rows() {
+    local case_dir="${artifact_dir}/many-rows"
+    mkdir -p "${case_dir}"
+    recovery_traffic_startup "${case_dir}"
+    many_rows_settled_within_bound=false
+
+    phase 'many rows: leave node-3 to the scenario'
+    failure_category=product
+    domain_cli_command "RELOCATE EMITTER chaos_emitter ONTO NODE ${many_rows_baseline_emitter_node} IGNORE PREFERENCES;" \
+        >"${case_dir}/relocate-baseline-emitter.txt" 2>&1 \
+        || many_rows_fail product 'the baseline emitter could not leave node-3; see many-rows/relocate-baseline-emitter.txt'
+    wait_for "baseline emitter owner ${many_rows_baseline_emitter_node}" 60 \
+        describe_owner_ready 'DESCRIBE EMITTER chaos_emitter;' \
+        "${many_rows_baseline_emitter_node}" "${case_dir}/describe-baseline-emitter.txt" \
+        || many_rows_fail product 'the baseline emitter did not move; see many-rows/describe-baseline-emitter.txt'
+    cli_command "ALTER CLUSTER SET REMOTE_RELAY_TOTAL_TIMEOUT = ${many_rows_delivery_timeout};" \
+        >"${case_dir}/delivery-timeout.txt" 2>&1 \
+        || many_rows_fail product 'the delivery timeout could not be set; see many-rows/delivery-timeout.txt'
+
+    phase 'many rows: graph installation and placement'
+    cli_command "CREATE UNPACED DOMAIN ${many_rows_domain};" >"${case_dir}/create-domain.txt" 2>&1 \
+        || many_rows_fail product "the domain ${many_rows_domain} could not be created"
+    cp "${script_dir}/fixtures/many-rows.plexus" "${artifact_dir}/fixtures/many-rows.plexus"
+    many_rows_cli "$(<"${artifact_dir}/fixtures/many-rows.plexus")" >"${case_dir}/configure-plexus.txt" 2>&1 \
+        || many_rows_fail product 'the many-rows graph could not be installed; see many-rows/configure-plexus.txt'
+    many_rows_place "${case_dir}"
+
+    phase 'many rows: burst backlog of both sources'
+    failure_category=controller
+    many_rows_counters "${case_dir}" before
+    local delivery_memory
+    delivery_memory="$(metric_value "${case_dir}/metrics-before/metrics-${many_rows_node_host}.txt" \
+        nervix_execution_memory_capacity_bytes 'class="relay"')"
+    failure_category=injection
+    ((${delivery_memory:-0} > 0 && delivery_memory <= many_rows_most_memory)) \
+        || many_rows_fail injection "node-3 must keep at most ${many_rows_most_memory} bytes for deliveries, but reports ${delivery_memory:-none}"
+    failure_category=controller
+    local source
+    for source in "${many_rows_sources[@]}"; do
+        many_rows_fixture "${source}"
+        burst_load_produce "many-rows-${source}" "chaos_many_rows_${source}_input" \
+            "${artifact_dir}/fixtures/many-rows-${source}.ndjson" \
+            || many_rows_fail controller "the ${source} burst was not produced at once"
+    done
+
+    phase 'many rows: START with both bursts waiting'
+    failure_category=product
+    local started_ms
+    started_ms="$(epoch_ms)"
+    many_rows_cli 'START;' >"${case_dir}/start.txt" 2>&1 \
+        || many_rows_fail product "START of ${many_rows_domain} was not acknowledged; see many-rows/start.txt"
+
+    phase 'many rows: the output settles'
+    many_rows_settled_ends=()
+    if wait_for 'every record delivered and the output settled' "${many_rows_settle_bound}" \
+        many_rows_settled "${case_dir}"; then
+        many_rows_settled_within_bound=true
+    fi
+    failure_category=controller
+    many_rows_counters "${case_dir}" after
+    local handed_on
+    handed_on="$(many_rows_handed_on "${case_dir}/metrics-after")"
+    check_support_containers
+
+    many_rows_verify "${case_dir}" "${handed_on}"
+    recovery_final_boundary
+    jq -n --arg domain "${many_rows_domain}" --argjson started "${started_ms}" \
+        --argjson records "$((${#many_rows_sources[@]} * many_rows_records))" \
+        --argjson delivery_memory "${delivery_memory}" --argjson describable "${many_rows_describable}" \
+        --argjson handed_on "${handed_on}" --argjson settled "${many_rows_settled_within_bound}" \
+        --slurpfile settle "${case_dir}/settle.ndjson" --slurpfile delivery "${case_dir}/delivery.json" \
+        '{domain: $domain, records: $records,
+          small_node: {delivery_memory: $delivery_memory, describable_rows: $describable},
+          handed_on: $handed_on, settled: $settled,
+          observations: [$settle[] | {after_ms: (.at_ms - $started), output_end}],
+          verdict: $delivery[0].verdict, symptoms: $delivery[0].symptoms,
+          evidence: {delivery: "many-rows/delivery.json", settle: "many-rows/settle.ndjson",
+                     placement: "many-rows/placement.txt", symptoms: "results/symptoms.json"}}' \
+        >"${artifact_dir}/results/many-rows-progress.json"
+}
