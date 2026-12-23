@@ -79,11 +79,15 @@ impl RuntimeIngestorHost {
     /// `intake_batch` messages, or one answer as it arrives. Each batch after the first starts an
     /// ingest group of its own: the group holding the batch before it flushes first, so a large
     /// poll is never one group of any size.
+    ///
+    /// Everything the poll answered counts as work the unit admitted until it was taken in, and the
+    /// rows it left in the open group count until a flush hands them on.
     pub(super) async fn intake_poll(
         &mut self,
         poll: IngestorPoll,
         intake_batch: NonZeroUsize,
     ) -> IngestorIntakeResult<PollIntake> {
+        let in_hand = self.count_in_hand();
         let IngestorPoll {
             answer,
             undecodable,
@@ -124,7 +128,7 @@ impl RuntimeIngestorHost {
                 });
             }
             IngestorPollAnswer::Arriving(arriving) => {
-                let intake = self.intake_arriving(arriving).await?;
+                let intake = self.intake_arriving(arriving, in_hand).await?;
                 self.interactions
                     .reads
                     .payloads(1, intake.end.bytes().arch_into());
@@ -134,8 +138,24 @@ impl RuntimeIngestorHost {
                 });
             }
         };
+        let batches = PollIntakeBatches::new(messages, intake_batch, observed_at);
+        let entered = self.intake_poll_batches(batches, held).await;
+        self.collector.count_until_flushed(in_hand);
+        Ok(PollIntake {
+            entered: entered?,
+            arriving: None,
+        })
+    }
+
+    /// Takes in the messages of one poll batch by batch, whose bytes `held` counts, and answers
+    /// whether any message entered an ingest group.
+    async fn intake_poll_batches(
+        &mut self,
+        batches: PollIntakeBatches,
+        mut held: nervix_execution::HeldBytes,
+    ) -> IngestorIntakeResult<bool> {
         let mut entered = false;
-        for payload in PollIntakeBatches::new(messages, intake_batch, observed_at) {
+        for payload in batches {
             nervix_primitives::task::consume_budget().await;
             if entered {
                 self.flush().await?;
@@ -151,10 +171,7 @@ impl RuntimeIngestorHost {
                 entered = true;
             }
         }
-        Ok(PollIntake {
-            entered,
-            arriving: None,
-        })
+        Ok(entered)
     }
 
     /// Offers the answer `refused` of a poll observed at `observed_at` to the ingestor's own arms,
