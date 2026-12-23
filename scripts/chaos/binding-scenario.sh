@@ -2,6 +2,9 @@
 # Sourced after endpoints-scenario.sh for its placement and client-log helpers. Installs no HTTP
 # routes: this scenario owns one typed client domain, idempotent effects and a settlement ledger.
 
+# shellcheck source=utc-time.sh
+source "${script_dir}/utc-time.sh"
+
 binding_placement() {
     endpoints_placement chaos_binding "$1" "$2" \
         'RELAY chaos_binding_records' 'EMITTER chaos_binding_out'
@@ -30,7 +33,7 @@ binding_failover() {
 }
 
 binding_before_fault() {
-    binding_fault_started_at="$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)"
+    binding_fault_started_at="$(utc_now_rfc3339_ms)"
     # Keep a tail for after the controller has proved the restart. A fast failover must not let
     # the publisher finish every record before that node returns.
     if [[ "${fault}" == none ]]; then
