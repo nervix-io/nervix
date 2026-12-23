@@ -848,6 +848,13 @@
           "run": ["returning-branch", "--nodes", "3"]
         },
         {
+          "id": "moved-branch",
+          "shard": 1,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of the claims that asked a holder to forget a branch before the new partition's saved list named it",
+          "run": ["moved-branch", "--nodes", "3"]
+        },
+        {
           "id": "repartition-holder-loss",
           "shard": 18,
           "budget_minutes": 24,
