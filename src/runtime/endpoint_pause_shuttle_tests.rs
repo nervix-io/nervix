@@ -422,7 +422,9 @@ async fn replay_kept_frames(
         if all_sent {
             return;
         }
+        // The depth-first exploration admits no random choice, and both arms look again.
         nervix_primitives::select! {
+            biased;
             () = control.wait_for_change_or_delivery(&mut observation) => {}
             () = sent.cancelled() => {}
         }
