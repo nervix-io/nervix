@@ -1,6 +1,6 @@
 {
   "as_casts": 3,
-  "branch_inversions": 117,
+  "branch_inversions": 113,
   "files_over_3000_lines": 8,
   "functions_over_complexity_30": 105,
   "non_aws_lc_crypto": 60,
@@ -9,10 +9,6 @@
   "branch_inversion_sites": [
     "nervix_interconnect::runtime_state::BranchCheckpointPage::removed",
     "nervix_models::quiesce::impact::BranchCoverage::Selected::keys",
-    "nervix_models::wasm_state_generation::WasmStateGenerations::branches",
-    "nervix_models::wasm_state_generation::WasmStateRecoveries::scopes",
-    "nervix_models::wasm_state_generation::branch_generations::deserialize::branches",
-    "nervix_models::wasm_state_generation::scope_recoveries::deserialize::scopes",
     "nervix_server::application::interconnect_relay::{impl#1}::run::queued",
     "nervix_server::application::restore::materialized::RestoredRowOwners::holders",
     "nervix_server::application::restore::materialized::ScannedIdentities::kept",
