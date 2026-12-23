@@ -274,6 +274,7 @@ checks = [
   "runtime::inferencer::stateful::tests::shuttle_a_forced_inferencer_publication_holds_every_row_acknowledged_before_the_cut",
   "runtime::inferencer::stateful::tests::shuttle_inferencer_publication_keeps_captured_tensors_stable_through_handoff_freeze",
   "runtime::inferencer::stateful::tests::shuttle_initial_tensor_bytes_follow_competing_branches",
+  "runtime::parametrizer_partition::followers::read_shuttle_tests::shuttle_a_read_in_pages_passes_a_lasting_branch_once_while_others_come_and_go",
   "runtime::parametrizer_partition::followers::shuttle_tests::shuttle_late_news_of_rounds_cut_short_never_takes_back_later_news",
   "runtime::parametrizer_partition::lifecycle_offers::shuttle_tests::shuttle_a_creation_racing_the_partition_offers_is_never_left_unoffered",
   "runtime::parametrizer_partition::shuttle_tests::shuttle_a_follower_sees_whole_eviction_and_a_late_report_cannot_revive_it",
