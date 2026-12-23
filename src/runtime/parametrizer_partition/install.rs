@@ -11,11 +11,26 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+use std::time::Duration;
+
 use error_stack::ResultExt as _;
-use nervix_models::ResolvedParametrization;
 
 use super::*;
 use crate::registry::ExecutionNode;
+
+/// The order in which the tables of the parametrizer that `node` schedules keep its keys.
+fn declared_key_order(
+    node: &ExecutionNode,
+) -> error_stack::Result<BranchKeyOrder, BranchOwnershipError> {
+    let schema = match &node.resolved_parametrization {
+        Some(parametrization) => parametrization.schema(),
+        None => None,
+    };
+    let Some(schema) = schema else {
+        return Err(Report::new(BranchOwnershipError::UnresolvedKeySchema));
+    };
+    Ok(BranchKeyOrder::of(&schema.fields))
+}
 
 impl Runtime {
     /// Apply a changed share before a scheduled owner resumes. A new owner has no local view yet;
@@ -43,7 +58,10 @@ impl Runtime {
                 }
             }
         }
-        self.persist_partition_registry(owner)?;
+        // The nodes that follow this owner need its decisions even when a later owner's registry
+        // stays stored.
+        let (RegistrySave::Stored | RegistrySave::Superseded) =
+            self.persist_partition_registry(owner)?;
         if let Some(service) = service {
             service.publish_own(owner, &publication);
         }
@@ -75,12 +93,14 @@ impl Runtime {
     fn build_partition_owner(
         &self,
         node: &ExecutionNode,
-        mut owner: ParametrizerPartition,
+        subject: &BranchPartitionSubject,
+        limit: NonZeroUsize,
+        ttl: Duration,
+        peers: &[ClusterNodeName],
         retained: Option<(Vec<BranchSnapshotEntry<BranchKey>>, u64)>,
     ) -> error_stack::Result<ParametrizerPartition, BranchOwnershipError> {
-        let subject = owner.subject.clone();
         let placement = self
-            .state_placement_for_unit(
+            .run_state_placement_for_unit(
                 &subject.domain,
                 RuntimeStateKind::BranchLru,
                 ModelKind::Parametrizer,
@@ -89,6 +109,14 @@ impl Runtime {
                 None,
             )
             .change_context(BranchOwnershipError::StatePlacement)?;
+        let mut owner = ParametrizerPartition::new(
+            subject.clone(),
+            limit,
+            ttl,
+            peers.to_vec(),
+            declared_key_order(node)?,
+            placement.checkpoint_lineage.clone(),
+        );
         let restored = self
             .restorable_branch_lru_snapshot(&placement)
             .change_context(BranchOwnershipError::Restore)?;
@@ -99,10 +127,10 @@ impl Runtime {
                 incarnation,
             } in entries
             {
-                // A changed key schema leaves the branches it no longer describes behind.
-                if let Some(key) = owner.table.ordered(key) {
-                    owner.restore_entry(key, last_ingestion, incarnation);
-                }
+                let Some(key) = owner.table.ordered(key) else {
+                    return Err(Report::new(BranchOwnershipError::Restore));
+                };
+                owner.restore_entry(key, last_ingestion, incarnation);
             }
             owner.registry.set_version(version);
             owner.table.version = version;
@@ -119,7 +147,8 @@ impl Runtime {
                 .branches()
                 .change_context(BranchOwnershipError::Restore)?
             {
-                let Some(key) = key.and_then(|key| owner.table.ordered(key)) else {
+                let key = key.ok_or_else(|| Report::new(BranchOwnershipError::Restore))?;
+                let Some(key) = owner.table.ordered(key) else {
                     return Err(Report::new(BranchOwnershipError::Restore));
                 };
                 owner.restore_entry(key, last_ingestion, incarnation);
@@ -130,12 +159,7 @@ impl Runtime {
             self.release_restored_branch_lru_snapshot(restored);
         }
         if let Some(unit) = UnitPartitionTransition::of(node, subject.unit) {
-            owner.transition = Some(OwnerTransition::begin(
-                self,
-                &subject,
-                unit,
-                &owner.registry,
-            ));
+            owner.transition = Some(OwnerTransition::begin(self, subject, unit, &owner.registry));
         }
         self.enforce_installed_partition_limit(&mut owner, None)?;
         self.register_branch_lifecycle_metrics(&subject.domain, Some(&subject.parametrizer));
@@ -179,14 +203,7 @@ impl Runtime {
             let Some(declaration) = &node.parametrizer else {
                 continue;
             };
-            let Some(schema) = node
-                .resolved_parametrization
-                .as_ref()
-                .and_then(ResolvedParametrization::schema)
-            else {
-                return Err(Report::new(BranchOwnershipError::UnresolvedKeySchema));
-            };
-            let order = BranchKeyOrder::of(&schema.fields);
+            let order = declared_key_order(node)?;
             let ttl = parse_duration_text(&declaration.ttl)
                 .change_context(BranchOwnershipError::InvalidTtl)?;
             let epoch = match revision.partition_epochs.get(&declaration.name) {
@@ -224,18 +241,17 @@ impl Runtime {
                     .parametrizer_partitions
                     .get(&service_key)
                     .map(|service| service.value().clone());
-                let executes_here = node.unit_executes_on(unit, local_node_id);
                 let mut retained = None;
                 // Held until the next service is installed, so that no claim ends in an owner
                 // that no longer decides.
                 let mut _claiming = None;
                 if let Some(existing) = &existing {
                     _claiming = Some(existing.claims.lock().await);
-                    let stands = existing.stands_for(&subject, &scheduled_owner, &order);
+                    let stands = existing.stands_for(&subject, &scheduled_owner);
                     let mut current = existing.owner.lock().await;
                     if let Some(current) = current.as_mut()
                         && stands
-                        && executes_here
+                        && node.unit_executes_on(unit, local_node_id)
                     {
                         current.limit = limit;
                         current.ttl = ttl;
@@ -247,22 +263,21 @@ impl Runtime {
                         self.enforce_installed_partition_limit(current, Some(existing))?;
                         continue;
                     }
-                    if current.is_none() && stands && !executes_here {
+                    if current.is_none() && stands && !node.unit_executes_on(unit, local_node_id) {
                         continue;
                     }
-                    if let Some(current) = current.as_ref()
-                        && existing.scheduled_owner == scheduled_owner
-                    {
-                        // A new epoch can be prepared before the old owner's next checkpoint,
-                        // and a changed key schema has no checkpoint yet. Carry the current
-                        // lifetime and origin metadata into the new owner on this node,
-                        // including the LRU order.
-                        retained = Some((
-                            current.registry.snapshot_entries(),
-                            current.registry.version(),
-                        ));
-                    }
                     if existing.subject != subject {
+                        if let Some(current) = current.as_ref()
+                            && existing.scheduled_owner == scheduled_owner
+                        {
+                            // A new epoch can be prepared before the old owner's next
+                            // checkpoint. Carry its current lifetime and origin metadata into
+                            // the new owner on this node, including the LRU order.
+                            retained = Some((
+                                current.registry.snapshot_entries(),
+                                current.registry.version(),
+                            ));
+                        }
                         // Another node may still run the previous schedule while this one
                         // prepares the next. Its old entry points need this exact epoch's
                         // owner and table until cluster activation.
@@ -292,15 +307,8 @@ impl Runtime {
                         }
                     }
                 }
-                let owner = if executes_here {
-                    let owner = ParametrizerPartition::new(
-                        subject.clone(),
-                        limit,
-                        ttl,
-                        peers.clone(),
-                        order.clone(),
-                    );
-                    Some(self.build_partition_owner(node, owner, retained)?)
+                let owner = if node.unit_executes_on(unit, local_node_id) {
+                    Some(self.build_partition_owner(node, &subject, limit, ttl, &peers, retained)?)
                 } else {
                     None
                 };
@@ -315,7 +323,7 @@ impl Runtime {
                 self.inner
                     .parametrizer_partitions
                     .insert(service_key, service.clone());
-                if executes_here {
+                if node.unit_executes_on(unit, local_node_id) {
                     self.start_parametrizer_partition_maintenance(&service);
                 }
             }

@@ -167,7 +167,7 @@ impl PublishedUnit {
         };
         let restored = RestoredUnit::of(runtime, domain, unit)?;
         let placement = runtime
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 domain,
                 state,
                 processor.kind,

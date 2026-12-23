@@ -122,7 +122,7 @@ impl Runtime {
         branches: &TableBranches,
     ) -> ReadResult<StoredRecords> {
         let placement = self
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 read.domain,
                 RuntimeStateKind::MaterializedRelay,
                 ModelKind::Relay,

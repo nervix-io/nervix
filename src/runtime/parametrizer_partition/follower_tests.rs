@@ -337,8 +337,14 @@ impl OwnerAndFollower {
     /// when it runs again after a crash.
     async fn restart_owner_from(&self, checkpoint: Checkpoint) {
         let (limit, ttl) = self.with_owner(|owner| (owner.limit, owner.ttl)).await;
-        let mut owner =
-            ParametrizerPartition::new(partition(), limit, ttl, vec![following()], tenant_order());
+        let mut owner = ParametrizerPartition::new(
+            partition(),
+            limit,
+            ttl,
+            vec![following()],
+            tenant_order(),
+            nervix_models::CheckpointLineage::new(1).into(),
+        );
         for BranchSnapshotEntry {
             key,
             last_ingestion,

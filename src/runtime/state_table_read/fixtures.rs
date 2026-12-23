@@ -320,7 +320,7 @@ impl TableNode {
         key: Option<BranchKey>,
     ) -> RuntimeStatePlacement {
         self.runtime
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 &self.domain,
                 state,
                 self.node.kind,

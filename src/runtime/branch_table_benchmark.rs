@@ -148,6 +148,7 @@ impl BranchTableBenchmark {
             Duration::from_secs(3_600),
             Vec::new(),
             keys.order(),
+            nervix_models::CheckpointLineage::new(1).into(),
         )
     }
 

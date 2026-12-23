@@ -236,6 +236,7 @@ impl Partition {
             std::time::Duration::from_millis(TTL.into()),
             Vec::new(),
             order(),
+            nervix_models::CheckpointLineage::new(1).into(),
         );
         let follower = BranchTableView::of_table(&owner.table, owning());
         let mut partition = Self {

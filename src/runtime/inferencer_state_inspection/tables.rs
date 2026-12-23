@@ -72,7 +72,7 @@ impl CarriedState {
         let restored = RestoredUnit::of(runtime, domain, unit)?;
         let processor = &unit.node.identifier;
         let expected = runtime
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 domain,
                 RuntimeStateKind::Inferencer,
                 ModelKind::Inferencer,

@@ -537,7 +537,7 @@ impl Runtime {
         branch_key: &Option<BranchKey>,
     ) -> error_stack::Result<Vec<RuntimeStatePlacement>, MaterializedReadError> {
         let relay_scoped = self
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 domain,
                 RuntimeStateKind::MaterializedRelay,
                 ModelKind::Relay,
@@ -1037,7 +1037,7 @@ impl Runtime {
         unit: Unit,
     ) -> error_stack::Result<MaterializedGenerationRead, MaterializedReadError> {
         let placement = self
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 domain,
                 RuntimeStateKind::MaterializedRelay,
                 ModelKind::Relay,
@@ -1110,7 +1110,7 @@ impl Runtime {
             schema,
         } = *read;
         let placement = self
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 domain,
                 RuntimeStateKind::MaterializedRelay,
                 ModelKind::Relay,

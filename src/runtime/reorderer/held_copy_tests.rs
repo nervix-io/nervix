@@ -11,12 +11,14 @@
 use std::time::Duration;
 
 use nervix_models::{
-    CommandExecutionReference, DomainStatus, DomainStop, DomainStopCause, DomainStopEnding,
-    DomainStopReport, StopEnding, StopRequestId,
+    CheckpointLineage, ClusterSchedule, CommandExecutionReference, DomainNodeRef,
+    DomainNodeUnitRef, DomainStatus, DomainStop, DomainStopCause, DomainStopEnding,
+    DomainStopReport, StopEnding, StopRequestId, Unit,
 };
 
 use super::*;
 use crate::{
+    registry::PlannedClusterRevision,
     runtime::{
         BranchTemplate, HeldRowOrdering, ProcessorCheckpointPurpose, ProcessorRuntimeContext,
         RelayProcessorNode, RelayProcessorOperationNode, RelayProcessorOperationTemplate,
@@ -187,6 +189,22 @@ impl ReordererNode {
         self.runtime
             .domain_ack_root_tracker(&self.domain)
             .outstanding()
+    }
+
+    /// Makes the node learn that `history` of the reorderer's unit began at another node. The first
+    /// history a node learns is also the one its own run of the unit forms its state in.
+    fn learn_history(&self, history: CheckpointLineage) {
+        let elsewhere = PlannedClusterRevision::of(&ClusterSchedule::default())
+            .assured("a schedule without a domain is complete");
+        let unit = DomainNodeUnitRef::new(
+            DomainNodeRef::node_in(self.domain.clone(), ModelKind::Reorderer, by_rank()),
+            Unit::SINGLE,
+        );
+        self.runtime.install_checkpoint_lineages(
+            &BTreeMap::from([(unit, history)]),
+            &elsewhere,
+            &named("node-1"),
+        );
     }
 
     /// Installs the committed record of a stop that ended as `ended`.
@@ -498,6 +516,22 @@ async fn the_next_branch_of_a_key_continues_every_route_with_the_rows_it_held() 
     next.hand(&Row::numbered(5, &[10])).await;
     assert_eq!(next.release(0), [3, 5, 2]);
     assert_eq!(next.release(1), [1, 3, 5, 2, 0]);
+}
+
+/// A node learns that another node owns a unit while the unit still runs here, and a branch can
+/// begin on it then. Its rows stay in the unit's own time as owner: marked as the new owner's, they
+/// would pass for the rows of that owner's branch of the key.
+#[nervix_primitives::test]
+async fn a_branch_that_begins_on_a_lost_unit_keeps_its_rows_in_the_units_history() {
+    let first = CheckpointLineage::new(10);
+    let node = ReordererNode::new(&[LATE]);
+    node.learn_history(first);
+    node.learn_history(CheckpointLineage::new(11));
+
+    let key = string_branch_key("tenant", "acme");
+    let mut branch = node.appeared(&key, LIFETIME).await;
+    let placement = &branch.copy().publication().placement;
+    assert_eq!(placement.checkpoint_lineage.current(), first);
 }
 
 /// Every restored row is work in motion again, once however many routes hold it, until the last of

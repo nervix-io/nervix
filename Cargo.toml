@@ -1108,22 +1108,23 @@ lapin = { git = "https://github.com/nervix-io/lapin.git", rev = "f2dbeb4bb4759c8
 # max_message_size without holding it and reports it, so the next reply still arrives.
 redis = { git = "https://github.com/nervix-io/redis-rs.git", rev = "a7c08f9884278111288775a8d23f901bad1876ab" }
 # rkyv 0.8.18 leaks partial allocations when semantic deserialization refuses
-# an element. Pin its 0.8.18 ownership fix until https://github.com/rkyv/rkyv/pull/710 ships.
-rkyv = { git = "https://github.com/glebpom/rkyv.git", rev = "868fa9c3c268560ad3459ddb95e271c7167bc097" }
+# an element. Pin its ownership fix from nervix-integration until
+# https://github.com/rkyv/rkyv/pull/710 ships.
+rkyv = { git = "https://github.com/nervix-io/rkyv.git", rev = "868fa9c3c268560ad3459ddb95e271c7167bc097" }
 # fjall up to 3.1.12 closes a database with a blocking send of each worker's stop message, which
 # waits forever once a worker has failed and the bounded channel is full, so terminal teardown could
 # hang (https://github.com/fjall-rs/fjall/issues/260). It also tells nobody when a background worker
 # fails: the database refuses later writes, but a node that only reads, or writes rarely, kept running
 # on it, and a write held back for background work that will never run waited forever. Pin the 3.1.10
-# fix that never blocks on that channel, the listener that learns when a database is poisoned, and
-# the end of held back writes once it is, until a release carries them.
-fjall = { git = "https://github.com/glebpom/fjall.git", rev = "1c15795950cec32a130ac4fdf5a4c56469491d2b" }
+# fixes from nervix-integration until a release carries them. They keep that channel from blocking
+# a close, notify the application when the database is poisoned, and end held-back writes.
+fjall = { git = "https://github.com/nervix-io/fjall.git", rev = "1c15795950cec32a130ac4fdf5a4c56469491d2b" }
 # mio 1.2.4 writes a vectored TCP buffer with `writev`, which raises SIGPIPE when the peer has gone,
 # while single-buffer writes send with MSG_NOSIGNAL. A C or C++ host that keeps SIGPIPE's default
 # disposition was terminated when a session's connection broke instead of seeing the transport
-# failure. Pin the 1.2.4 fix that sends vectored TCP writes with MSG_NOSIGNAL on Linux and Android
-# until a release carries one.
-mio = { git = "https://github.com/glebpom/mio.git", rev = "2d7c39e458c66c958c95a0f261c5ee4f452f3cbc" }
+# failure. Pin the 1.2.4 fix from nervix-integration until a release sends vectored TCP writes with
+# MSG_NOSIGNAL on Linux and Android.
+mio = { git = "https://github.com/nervix-io/mio.git", rev = "2d7c39e458c66c958c95a0f261c5ee4f452f3cbc" }
 # jaq-json 2.0.3's slice reader never says where a value it read ends, so a reader that goes on from
 # that value, such as a payload decoded in pieces, had to find it again with jaq's slower byte
 # reader. Pin the v3.1.2 fork whose `read::Values` reports how far it read until a release carries
