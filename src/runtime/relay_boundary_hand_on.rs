@@ -57,9 +57,9 @@ impl RelayBoundaryServices {
     /// Hands `batch` on to everyone who reads it, and answers it.
     ///
     /// Sessions get the batch first, so a session with room sees what a runtime consumer has no
-    /// room for yet. The runtime consumers get it beside them, and they, the batch's answer and its
-    /// branch never wait for a session. A session that blocks holds back only the caller, and with
-    /// it the relay's next batches and their producers, for as long as it likes.
+    /// room for yet. The runtime consumers get it beside them, so neither they nor the batch's
+    /// branch ever wait for a session. A session that blocks holds back the batch's answer and the
+    /// caller, and with it the relay's next batches and their producers, for as long as it likes.
     pub(super) async fn hand_on(
         &self,
         to: HandOn<'_>,
@@ -73,13 +73,12 @@ impl RelayBoundaryServices {
                 .hand_to_runtime_consumers(to, unit, batch)
                 .await
                 .map_err(RelayRejection::uncounted);
-            batch.ack_success();
             if read_by_sessions {
                 batch.leave_to_sessions();
             }
             dispatched
         };
-        match sessions {
+        let dispatched = match sessions {
             None => consumers.await,
             // Few relays are read by a session, and the tasks of the others keep no room for it.
             Some(sessions) => {
@@ -87,7 +86,9 @@ impl RelayBoundaryServices {
                 let ((), dispatched) = futures_util::future::join(sessions, consumers).await;
                 dispatched
             }
-        }
+        };
+        batch.ack_success();
+        dispatched
     }
 
     /// Hands `batch` to the runtime consumers it is for.

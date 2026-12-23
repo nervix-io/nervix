@@ -477,7 +477,10 @@ Nothing else keeps a branch:
   has taken it, and the consumer's own branch counts it from there
 - the output of the branch's own generator never stops the count and never restarts it
 - a session subscription is a live view, so what it has not read does not count, whether it is
-  `BLOCKING` or `DROPPING`
+  `BLOCKING` or `DROPPING`. A `BLOCKING` one that stops reading still holds back the relay it reads,
+  and with it the answers for that relay's records. A branch whose record came to the relay through
+  an attached reingestor on another node waits for such an answer until the session reads on, or
+  until the branch of its unread rows drains
 
 When the TTL has passed, the parametrizer partition **drains** the branch before it removes it. A
 draining branch accepts nothing and its generators send nothing new, but what they sent before is

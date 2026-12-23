@@ -1200,11 +1200,17 @@ impl AckSet {
     /// waits for this share's answer, but no branch does.
     pub(crate) fn attached_for_readers(&self) -> Self {
         let mut attached = self.attached();
-        attached.take_work();
-        for handle in attached.handles_mut() {
+        attached.leave_to_readers();
+        attached
+    }
+
+    /// Leaves the message to such readers: its source goes on waiting for the answer of these
+    /// shares, but no branch does.
+    pub(crate) fn leave_to_readers(&mut self) {
+        self.take_work();
+        for handle in self.handles_mut() {
             handle.awaited_by = None;
         }
-        attached
     }
 
     /// Splits this set into `shares` sets that each resolve one share of its acknowledgement, and

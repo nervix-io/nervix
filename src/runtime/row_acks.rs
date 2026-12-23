@@ -144,9 +144,12 @@ impl RowAcks {
         Self::unanswered(self.rows.len(), self.branch().cloned())
     }
 
-    /// Leaves the rows to such readers, once they were answered for.
+    /// Leaves the rows to such readers, once every consumer has them. No branch counts them from
+    /// here on or waits for their answer, but their sources do.
     pub(crate) fn leave_to_readers(&mut self) {
-        self.rows.fill(AckSet::empty());
+        for row in &mut self.rows {
+            row.leave_to_readers();
+        }
         self.branch = RowsBranch::watched(self.branch().cloned());
     }
 

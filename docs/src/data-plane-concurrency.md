@@ -2375,19 +2375,24 @@ ordinary hand-over does.
   takes a hold when the branch is restored. It counts as accepted, because the copy does not say
   which rows the branch's own generator made.
 - When an attached reingestor passes a message on, the hold moves into the message's acknowledgement
-  share. It ends when the answer has come back, from another node as well.
+  share. It ends when the answer has come back, from another node as well. The owner of the relay
+  the message went to answers for it only once the relay's blocking sessions have it too. The owner
+  does not keep a hold of its own node that long: once every runtime consumer has the message, only
+  they keep it.
 - A sending node keeps its hold until the receiving node has admitted the batch, which it does only
   after it counted the batch itself. From then on the receiving node counts alone, the answers it
   gives included: each takes a hold when the row is answered and ends it when the sending node has
   the answer, or has left the cluster. So an answer on its way between two nodes keeps the branch
   alive. The sending node counts nothing for want of an answer. A relay's owner can keep a row
-  unanswered for as long as a blocking session reads nothing, and that keeps no branch alive.
+  unanswered for as long as a blocking session reads nothing, and that does not keep the row's
+  branch alive.
 - A detached consumer gets its rows without acknowledgements. A detached processor of the branch
   goes on counting them, and a detached emitter or reingestor lets the hold go once it has the
   batch. A session's copy of a batch carries none.
 - While only sessions read a relay, a batch in the relay owner's buffer carries no hold either. Its
-  source still gets the answer when the owner hands the batch on, not before. A change can give the
-  relay a consumer meanwhile, and then the owner takes a hold for the batch again as it hands it on.
+  source still gets the answer once the owner has handed the batch on, not before. A change can give
+  the relay a consumer meanwhile, and then the owner takes a hold for the batch again as it hands it
+  on.
 
 So a message in motion is counted somewhere at every moment. A key that moves to another partition
 keeps its count: the view that takes the branch over takes the count over with it, and a late

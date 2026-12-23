@@ -104,8 +104,8 @@ impl RelayRejection {
         Self::new(batch.clone(), Report::new(refusal))
     }
 
-    /// This refusal with rows that keep no branch alive, for a dispatch that has answered for them
-    /// and goes on after it was refused.
+    /// This refusal with rows that keep no branch alive, for a dispatch that goes on with the batch
+    /// after it was refused.
     pub(in crate::runtime) fn uncounted(mut self: Box<Self>) -> Box<Self> {
         self.rows.leave_to_sessions();
         self

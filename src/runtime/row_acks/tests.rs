@@ -217,6 +217,37 @@ fn a_row_left_to_sessions_keeps_its_source_waiting_and_no_branch() {
     assert_eq!(tracker.outstanding(), 0);
 }
 
+/// A relay keeps its own share of a row that every consumer has until its sessions have the row
+/// too. A blocking session can take any time for that, and only the row's source waits so long.
+#[test]
+fn a_row_every_consumer_has_keeps_its_source_waiting_and_no_branch() {
+    let (acme, beta) = (counted_branch("acme"), counted_branch("beta"));
+    let tracker = Arc::new(AckRootTracker::default());
+    let (source, _answer) = AckSet::tracked_root(tracker.clone());
+    let mut rows = RowAcks::new(vec![source], Some(start(&acme, WorkOrigin::Accepted)));
+    rows.pass_on();
+    rows.count_in(start(&beta, WorkOrigin::Accepted));
+    let taken = rows.attached();
+
+    rows.leave_to_readers();
+    assert!(rows.are_left_to_readers());
+    assert!(
+        is_busy(&acme) && is_busy(&beta),
+        "the consumer that took the row keeps both branches"
+    );
+    for row in &taken {
+        row.ack_success();
+    }
+    drop(taken);
+    assert!(!is_busy(&acme) && !is_busy(&beta));
+    assert_eq!(tracker.outstanding(), 1, "the source has no answer yet");
+
+    for row in &rows {
+        row.ack_success();
+    }
+    assert_eq!(tracker.outstanding(), 0);
+}
+
 /// A row that came from another node is answered to that node. The branch counts the answer like the
 /// row it is about, from the moment there is one until the completion drops, which is when the other
 /// node has it.

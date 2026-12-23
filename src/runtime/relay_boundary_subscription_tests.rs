@@ -91,10 +91,10 @@ async fn a_session_gets_the_batch_that_a_runtime_consumer_has_no_room_for() {
     }
 }
 
-/// A session that reads nothing holds back whoever hands a batch on, and nobody else: the runtime
-/// consumer gets the batch, the source gets its answer and the branch stops counting it.
+/// A session that reads nothing holds back a batch's answer, and whoever hands the batch on. The
+/// runtime consumer gets the batch all the same, and the branch stops counting it.
 #[nervix_primitives::test]
-async fn a_session_that_reads_nothing_holds_back_neither_a_batch_nor_its_answer() {
+async fn a_session_that_reads_nothing_holds_back_an_answer_but_no_consumer_and_no_branch() {
     for handed_on_by in HandedOnBy::EACH {
         let services = test_relay_boundary_services();
         let mut session = services.subscription_receiver();
@@ -136,31 +136,38 @@ async fn a_session_that_reads_nothing_holds_back_neither_a_batch_nor_its_answer(
         );
         taken.ack_success();
         drop(taken);
-        assert_eq!(
-            timeout(Duration::from_secs(1), completion.wait())
-                .await
-                .expect("the source's answer does not wait for the session"),
-            AckOutcome::Ack
+        assert!(
+            futures_util::poll!(&mut handing_on).is_pending(),
+            "{handed_on_by:?}: the session still holds back the relay's next batch"
         );
         assert!(
             !acme.read().accepted,
             "{handed_on_by:?}: the branch does not wait for the session"
         );
+        let mut answer = std::pin::pin!(completion.wait());
         assert!(
-            futures_util::poll!(&mut handing_on).is_pending(),
-            "{handed_on_by:?}: the session still holds back the relay's next batch"
+            futures_util::poll!(&mut answer).is_pending(),
+            "{handed_on_by:?}: the source hears nothing before the session has the batch"
         );
 
-        for _ in 0..2 {
-            session
-                .recv()
-                .await
-                .expect("the session reads both batches");
-        }
+        session
+            .recv()
+            .await
+            .expect("the session reads the first batch");
         timeout(Duration::from_secs(1), handing_on)
             .await
-            .expect("the session has read everything")
+            .expect("the session has room again")
             .expect("the consumer took the second batch");
+        assert_eq!(
+            timeout(Duration::from_secs(1), answer)
+                .await
+                .expect("both readers have the batch"),
+            AckOutcome::Ack
+        );
+        session
+            .recv()
+            .await
+            .expect("the session reads the second batch");
     }
 }
 

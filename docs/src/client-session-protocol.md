@@ -1700,13 +1700,13 @@ The relay owner is the only fan-out source. It delivers each admitted batch to i
 subscriptions, to every node that advertises interest in the relay, and to its runtime consumers.
 Subscriptions and runtime consumers get a batch side by side. A subscription with room therefore
 shows a batch that a runtime consumer has no room for yet, and a subscription without room keeps the
-batch neither from a runtime consumer nor from being acknowledged; it only holds back the next one.
-The owner encodes one Arrow body for the whole subscription fan-out and shares it across nodes; a
-node that also hosts a runtime consumer of the relay receives the batch once, for that consumer, and
-its subscriptions piggyback on that delivery. Each batch reaches a subscription at most once.
-Delivery to a node is ordered per branch; batches of different branches may arrive in a different
-order than the owner published them. The subscription copy carries no acknowledgements, so a
-subscriber never holds back an ingestor's acknowledgement beyond the time its `BLOCKING`
+batch from no runtime consumer; it holds back the batch's acknowledgement and the relay's next
+batch. The owner encodes one Arrow body for the whole subscription fan-out and shares it across
+nodes; a node that also hosts a runtime consumer of the relay receives the batch once, for that
+consumer, and its subscriptions piggyback on that delivery. Each batch reaches a subscription at
+most once. Delivery to a node is ordered per branch; batches of different branches may arrive in a
+different order than the owner published them. The subscription copy carries no acknowledgements, so
+a subscriber never holds back an ingestor's acknowledgement beyond the time its `BLOCKING`
 backpressure takes.
 
 ### Generations, Endings, And Cleanup
