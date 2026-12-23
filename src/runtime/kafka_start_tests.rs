@@ -424,6 +424,7 @@ fn relay_of_the_source() -> NodeRef {
 
 /// A change drops a unit of the source and replaces its relay, and the swap fails at the relay.
 /// The dropped unit runs again then, with the offsets it had, which its replicas still learn of.
+#[cfg(feature = "testing")]
 #[nervix_primitives::test]
 async fn a_failed_swap_keeps_the_offsets_of_a_unit_it_would_have_dropped() {
     let fixture = Fixture::new(3).await;
