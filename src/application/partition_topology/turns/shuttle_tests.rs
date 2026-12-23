@@ -11,7 +11,6 @@
 
 use std::collections::BTreeMap;
 
-use meticulous::ResultExt as _;
 use nervix_model_harness::shuttle::{check_pct, check_random};
 use nervix_primitives::{
     sync::{

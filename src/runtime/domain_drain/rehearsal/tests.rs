@@ -361,7 +361,8 @@ async fn a_planned_move_that_never_came_to_hold_its_unit_ends_the_wait() {
     let (reader, _roots) = node.ingestor("reader");
     let (_events, fanout) = node.relay("events");
     node.ask(&reader);
-    let entering = fanout.dispatch_gate().acquire_dispatch().await;
+    let gate = fanout.dispatch_gate();
+    let entering = gate.acquire_dispatch().await;
     let planned = node.plan_a_move(&reader);
     let events = [named::<RelayName>("events")];
     let mut engaging = std::pin::pin!(planned.engage(&events, Duration::from_secs(10)));

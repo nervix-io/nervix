@@ -1077,6 +1077,7 @@ mod tests {
     /// running. The copy stays held until the chunk landed, so what reclaims the released copy
     /// finds it. Each receive ends a little later after its write began than the one before.
     #[test]
+    #[cfg(not(feature = "shuttle"))]
     fn a_receive_that_ends_in_a_write_leaves_no_chunk_behind() {
         // The one storage thread runs its jobs one after another, so a job that ran shows that the
         // write before it has ended.
