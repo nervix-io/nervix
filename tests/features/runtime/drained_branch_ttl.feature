@@ -7,8 +7,9 @@ Feature: A branch's TTL counts from the moment the branch is drained
   generator makes, which is still delivered before the branch is removed, nor a session that reads
   slowly or not at all.
 
-  # Each holder keeps its records for nine seconds, three times the TTL, and then lets them go. In a
-  # cluster the processor runs on another node than the HTTP entry point.
+  # Each holder keeps its records for nine seconds, three times the TTL, and then lets them go. A
+  # reorderer lets go at its MAX TIME or its route's flush, whichever is first, so its flush is later.
+  # In a cluster the processor runs on another node than the HTTP entry point.
   Scenario Outline: A branch whose records wait in <holder> outlives its TTL and expires one TTL after they are through on <cluster_size> nodes
     Given branch expiration scan interval is configured as "100ms"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
@@ -43,7 +44,7 @@ Feature: A branch's TTL counts from the moment the branch is drained
       """
       CREATE SUBSCRIPTION released_seen TO released;
       """
-    And http payload begins posting in the background to node "node-1" with host "drained-{{test_id}}.example.com" path "/parcels"
+    And one http payload begins posting in the background with a completed graph acknowledgement to node "node-1" host "drained-{{test_id}}.example.com" path "/parcels"
       """
       [{"tenant":"acme","seq":1},{"tenant":"beta","seq":1},{"tenant":"acme","seq":2},{"tenant":"beta","seq":2}]
       """
@@ -93,8 +94,8 @@ Feature: A branch's TTL counts from the moment the branch is drained
       | 3            | node-2      | a detached junction's batch | IMMEDIATE                   | JUNCTION hold FROM parcels COLLECT FOR 9s DETACHED                         | IMMEDIATE                   |
       | 1            | node-1      | a junction's route buffer   | IMMEDIATE                   | JUNCTION hold FROM parcels                                                 | EACH 9s MAX BATCH SIZE 1MiB |
       | 3            | node-2      | a junction's route buffer   | IMMEDIATE                   | JUNCTION hold FROM parcels                                                 | EACH 9s MAX BATCH SIZE 1MiB |
-      | 1            | node-1      | a reorderer                 | IMMEDIATE                   | REORDERER hold FROM parcels BY SCHEMA parcel_order INHERIT seq MAX TIME 9s | IMMEDIATE                   |
-      | 3            | node-2      | a reorderer                 | IMMEDIATE                   | REORDERER hold FROM parcels BY SCHEMA parcel_order INHERIT seq MAX TIME 9s | IMMEDIATE                   |
+      | 1            | node-1      | a reorderer                 | IMMEDIATE                   | REORDERER hold FROM parcels BY SCHEMA parcel_order INHERIT seq MAX TIME 9s | EACH 1m MAX BATCH SIZE 1MiB |
+      | 3            | node-2      | a reorderer                 | IMMEDIATE                   | REORDERER hold FROM parcels BY SCHEMA parcel_order INHERIT seq MAX TIME 9s | EACH 1m MAX BATCH SIZE 1MiB |
 
   Scenario Outline: Records parked on REQUIRED WAIT keep their branches until the state they need arrives on <cluster_size> nodes
     Given branch expiration scan interval is configured as "100ms"
@@ -139,7 +140,7 @@ Feature: A branch's TTL counts from the moment the branch is drained
       """
       CREATE SUBSCRIPTION docked_seen TO docked;
       """
-    And http payload begins posting in the background to node "node-1" with host "parked-{{test_id}}.example.com" path "/parcels"
+    And one http payload begins posting in the background with a completed graph acknowledgement to node "node-1" host "parked-{{test_id}}.example.com" path "/parcels"
       """
       [{"tenant":"acme","seq":1},{"tenant":"beta","seq":1},{"tenant":"acme","seq":2},{"tenant":"beta","seq":2}]
       """
@@ -226,7 +227,7 @@ Feature: A branch's TTL counts from the moment the branch is drained
       CREATE PLACEMENT publisher FOR published REQUIRE NODES WHERE node.name = '<emitter_node>';
       START;
       """
-    And http payload begins posting in the background to node "node-1" with host "outage-{{test_id}}.example.com" path "/parcels"
+    And one http payload begins posting in the background with a completed graph acknowledgement to node "node-1" host "outage-{{test_id}}.example.com" path "/parcels"
       """
       [{"tenant":"acme","region":"north","seq":1},{"tenant":"beta","region":"south","seq":1},
        {"tenant":"acme","region":"south","seq":2},{"tenant":"beta","region":"north","seq":2}]
@@ -249,10 +250,10 @@ Feature: A branch's TTL counts from the moment the branch is drained
     When a ZeroMQ peer starts listening on the emission endpoint
     Then within "30s" the observed broker receives exactly these payloads
       """
-      {"region":"north","seq":1,"tenant":"acme"}
-      {"region":"south","seq":1,"tenant":"beta"}
-      {"region":"south","seq":2,"tenant":"acme"}
-      {"region":"north","seq":2,"tenant":"beta"}
+      {"tenant":"acme","region":"north","seq":1}
+      {"tenant":"beta","region":"south","seq":1}
+      {"tenant":"acme","region":"south","seq":2}
+      {"tenant":"beta","region":"north","seq":2}
       """
     And the background http publish succeeds
     And cluster observability metric "nervix_branches" with labels eventually totals 0
