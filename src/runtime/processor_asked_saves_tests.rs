@@ -241,6 +241,23 @@ async fn ask(processor: &RunningProcessor) -> UnitAnswer {
     answer
 }
 
+/// Returns once the unit `processor` runs has taken every request sent to it before, while it
+/// still brings its branches back: it takes its commands in order, and refuses to checkpoint
+/// branches it has yet to bring back.
+async fn until_asked_during_its_restore(processor: &RunningProcessor) {
+    let refused = processor
+        .checkpoint()
+        .await
+        .expect_err("a unit whose restore waits for memory has no list to checkpoint");
+    assert!(
+        matches!(
+            refused.current_context(),
+            OwnershipHandoffError::BranchesUnrestored { .. }
+        ),
+        "only the pending restore refuses the checkpoint, found {refused:?}"
+    );
+}
+
 /// What the unit answers a sync that asked it.
 async fn unit_answer(
     answer: UnitAnswer,
@@ -341,19 +358,7 @@ async fn a_sync_waits_until_the_unit_has_brought_its_branches_back() {
     let processor = unit.start();
 
     let mut answer = ask(&processor).await;
-    // The unit takes its commands in order, so it has taken the sync's request once it refuses to
-    // checkpoint the branches it has yet to bring back.
-    let refused = processor
-        .checkpoint()
-        .await
-        .expect_err("a unit whose restore waits for memory has no list to checkpoint");
-    assert!(
-        matches!(
-            refused.current_context(),
-            OwnershipHandoffError::BranchesUnrestored { .. }
-        ),
-        "only the pending restore refuses the checkpoint, found {refused:?}"
-    );
+    until_asked_during_its_restore(&processor).await;
     assert!(answer.try_recv().is_err(), "the sync still waits");
     assert_eq!(unit.stored_list(), left, "the stored list stands");
 
@@ -390,10 +395,7 @@ async fn a_unit_that_ends_before_its_branches_are_back_leaves_a_sync_without_an_
     let processor = unit.start();
 
     let answer = ask(&processor).await;
-    processor
-        .checkpoint()
-        .await
-        .expect_err("a unit whose restore waits for memory has no list to checkpoint");
+    until_asked_during_its_restore(&processor).await;
     processor.stop().await;
 
     let answered = timeout(WAIT, answer)
