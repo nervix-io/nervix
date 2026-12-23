@@ -25,7 +25,7 @@ use nervix_models::{
 use super::*;
 use crate::runtime::hostname_fixtures::{
     DEPOT, Node, PATHS, Reader, SHOP, claimed, claimed_answers, given, given_answers, graph,
-    hostnames, running_domains,
+    hostnames, running_domains, shared,
 };
 
 /// The steps the control plane takes on one node: it installs revisions, switches the hostnames they
@@ -60,8 +60,47 @@ impl Node {
             .expect("the node installs the revision");
     }
 
+    /// Makes every pass on this node fail that sends the rows of [`forwarding`]'s domain `name`
+    /// elsewhere, until [`Self::let_pass`].
+    #[cfg(feature = "testing")]
+    fn fail_passes_over(&self, name: &str) {
+        let faults = &self.runtime.inner.fault_injection;
+        faults.fail_entity_swaps_while_replacing_on(&self.name, &domain(name), forward());
+    }
+
+    #[cfg(feature = "testing")]
+    fn let_pass(&self, name: &str) {
+        let faults = &self.runtime.inner.fault_injection;
+        faults.clear_entity_swap_failures_on(&self.name, &domain(name));
+    }
+
+    /// Takes one pass of `revision` as [`Self::try_install`] does, which fails where
+    /// [`Self::fail_passes_over`] lets it fail.
+    #[cfg(feature = "testing")]
+    async fn fail_install(
+        &self,
+        revision: u64,
+        graphs: &[ScheduledDomain],
+        states: &[DomainState],
+    ) {
+        let failure = self
+            .try_install(revision, graphs, states)
+            .await
+            .expect_err("the armed failure ends the pass");
+        assert!(
+            format!("{failure:#}").contains("injected entity-level schedule apply failure"),
+            "the pass fails on the armed failure alone: {failure:#}"
+        );
+    }
+
+    /// The newest revision this node applied to `name` in full.
+    fn applied_in_full(&self, name: &str) -> Option<u64> {
+        let applied = self.runtime.inner.applied_runtime_revisions.borrow();
+        applied.latest_of(&domain(name))
+    }
+
     /// Switches the hostnames that the installed `revision` holds, where their next owners can run.
-    async fn switch(&self, revision: u64) -> BTreeSet<String> {
+    async fn switch(&self, revision: u64) -> HostnameSwitch {
         self.runtime
             .switch_held_hostnames(revision)
             .await
@@ -125,6 +164,24 @@ impl Node {
     }
 }
 
+fn switched(names: &[&str]) -> HostnameSwitch {
+    HostnameSwitch::Switched(hostnames(names))
+}
+
+/// The junction of a [`forwarding`] domain.
+#[cfg(feature = "testing")]
+fn forward() -> NodeRef {
+    NodeRef::new(ModelKind::Junction, named::<ModelName>("forward"))
+}
+
+/// The domain `name`, whose junction sends what it reads into the relay `target`.
+#[cfg(feature = "testing")]
+fn forwarding(name: &str, target: &str) -> ScheduledDomain {
+    let mut nodes = test_event_relays(&["events", "kept", "other"]);
+    nodes.push(test_junction("forward", "events", target));
+    ScheduledDomain::new(domain(name), nodes, Vec::new())
+}
+
 /// The numbers of the next `count` events of `received`, which may arrive in any batches.
 async fn next_events(
     received: &mut RelaySubscriptionReceiver<RelayRecordBatch>,
@@ -162,7 +219,7 @@ async fn a_hostname_passes_whole_to_the_domain_that_takes_it_over() {
         let node = Node::start().await;
         node.install(1, &[graph(giver, &given(SHOP)), graph(taker, &[])])
             .await;
-        assert_eq!(node.switch(1).await, BTreeSet::new());
+        assert_eq!(node.switch(1).await, HostnameSwitch::Settled);
         node.start_ingestors().await;
         assert_eq!(node.answers(SHOP), given_answers(giver));
         let mut given_events = node.events_of(giver).await;
@@ -181,7 +238,7 @@ async fn a_hostname_passes_whole_to_the_domain_that_takes_it_over() {
         }
         assert!(node.accepts(&node.route(SHOP, "/shared"), 1).await);
 
-        assert_eq!(node.switch(2).await, hostnames(&[SHOP]));
+        assert_eq!(node.switch(2).await, switched(&[SHOP]));
         assert_eq!(node.answers(SHOP), claimed_answers(taker));
         assert_eq!(node.runtime.held_hostnames(), BTreeSet::new());
         assert!(node.accepts(&node.route(SHOP, "/shared"), 2).await);
@@ -202,9 +259,67 @@ async fn a_hostname_passes_whole_to_the_domain_that_takes_it_over() {
         );
         assert_eq!(next_events(&mut given_events, 1).await, BTreeSet::from([1]));
         assert_eq!(next_events(&mut taken_events, 1).await, BTreeSet::from([2]));
-        assert_eq!(node.switch(2).await, BTreeSet::new());
+        assert_eq!(node.switch(2).await, HostnameSwitch::Settled);
         node.runtime.shutdown().await;
     }
+}
+
+/// The next owner already runs, and takes the hostname over with an ingestor that answered another
+/// one. The ingestor leaves the hostname it had in the pass, and the hostname it is pointed at
+/// passes once it runs again.
+#[nervix_primitives::test]
+async fn a_running_ingestor_takes_over_the_hostname_it_is_pointed_at() {
+    let node = Node::start().await;
+    node.install(
+        1,
+        &[
+            graph("orders", &given(SHOP)),
+            graph("billing", &shared(DEPOT, "intake")),
+        ],
+    )
+    .await;
+    node.start_ingestors().await;
+    let mut taken_events = node.events_of("billing").await;
+    let retained = node.route(DEPOT, "/shared");
+    assert!(node.accepts(&retained, 1).await);
+
+    let revision = [
+        graph("orders", &[]),
+        graph("billing", &shared(SHOP, "intake")),
+    ];
+    node.install(2, &revision).await;
+    assert_eq!(node.answers(SHOP), given_answers("orders"));
+    assert_eq!(
+        node.answers(DEPOT),
+        PATHS.map(|path| format!("{path} missing")).to_vec(),
+        "nobody takes the other hostname over"
+    );
+    assert!(
+        !node.accepts(&retained, 2).await,
+        "the ingestor no longer answers the hostname it had"
+    );
+
+    assert_eq!(node.switch(2).await, switched(&[SHOP]));
+    let taken_over = vec![
+        "/shared billing",
+        "/given missing",
+        "/claimed missing",
+        "/idle missing",
+    ];
+    assert_eq!(node.answers(SHOP), taken_over);
+    assert!(node.accepts(&node.route(SHOP, "/shared"), 3).await);
+    node.install(2, &revision).await;
+    node.start_ingestors().await;
+    assert_eq!(node.answers(SHOP), taken_over);
+    assert_eq!(
+        node.running_ingestors(),
+        BTreeSet::from(["billing/intake".to_string()])
+    );
+    assert_eq!(
+        next_events(&mut taken_events, 2).await,
+        BTreeSet::from([1, 3])
+    );
+    node.runtime.shutdown().await;
 }
 
 /// A revision planned while this node was away places the next owner's ingestors on other nodes
@@ -225,7 +340,7 @@ async fn a_hostname_stays_until_a_revision_places_its_next_owner_here() {
         ],
     )
     .await;
-    assert_eq!(node.switch(2).await, BTreeSet::new());
+    assert_eq!(node.switch(2).await, HostnameSwitch::Waiting);
     node.start_ingestors().await;
     assert_eq!(node.answers(SHOP), given_answers("orders"));
     assert!(node.accepts(&node.route(SHOP, "/given"), 1).await);
@@ -234,15 +349,12 @@ async fn a_hostname_stays_until_a_revision_places_its_next_owner_here() {
         Some(2),
         "nobody waits for this node to apply the revision"
     );
-    {
-        let applied = node.runtime.inner.applied_runtime_revisions.borrow();
-        assert_eq!(
-            applied.latest_of(&domain("orders")),
-            Some(1),
-            "orders still runs what the revision drops"
-        );
-        assert_eq!(applied.latest_of(&domain("billing")), Some(2));
-    }
+    assert_eq!(
+        node.applied_in_full("orders"),
+        Some(1),
+        "orders still runs what the revision drops"
+    );
+    assert_eq!(node.applied_in_full("billing"), Some(2));
 
     let revision = [
         graph("orders", &[]),
@@ -250,19 +362,12 @@ async fn a_hostname_stays_until_a_revision_places_its_next_owner_here() {
     ];
     node.install(3, &revision).await;
     assert_eq!(node.answers(SHOP), given_answers("orders"));
-    assert_eq!(node.switch(3).await, hostnames(&[SHOP]));
+    assert_eq!(node.switch(3).await, switched(&[SHOP]));
     assert_eq!(node.answers(SHOP), claimed_answers("billing"));
     node.install(3, &revision).await;
     node.start_ingestors().await;
     assert_eq!(node.answers(SHOP), claimed_answers("billing"));
-    assert_eq!(
-        node.runtime
-            .inner
-            .applied_runtime_revisions
-            .borrow()
-            .latest_of(&domain("orders")),
-        Some(3)
-    );
+    assert_eq!(node.applied_in_full("orders"), Some(3));
     node.runtime.shutdown().await;
 }
 
@@ -290,7 +395,7 @@ async fn each_hostname_passes_once_its_own_next_owner_runs() {
     ];
     node.install(2, &revision).await;
     assert_eq!(node.runtime.held_hostnames(), hostnames(&[DEPOT, SHOP]));
-    assert_eq!(node.switch(2).await, hostnames(&[SHOP]));
+    assert_eq!(node.switch(2).await, switched(&[SHOP]));
     node.install(2, &revision).await;
     node.start_ingestors().await;
     assert_eq!(node.answers(SHOP), claimed_answers("billing"));
@@ -312,7 +417,7 @@ async fn each_hostname_passes_once_its_own_next_owner_runs() {
         graph("parcels", &claimed(DEPOT, Reader::Here)),
     ];
     node.install(3, &revision).await;
-    assert_eq!(node.switch(3).await, hostnames(&[DEPOT]));
+    assert_eq!(node.switch(3).await, switched(&[DEPOT]));
     node.install(3, &revision).await;
     node.start_ingestors().await;
     assert_eq!(node.answers(SHOP), claimed_answers("billing"));
@@ -357,7 +462,7 @@ async fn a_request_admitted_before_the_switch_finishes_in_the_previous_owner() {
     .await
     .expect("the request borrows the intake and waits for its permit");
 
-    assert_eq!(node.switch(2).await, hostnames(&[SHOP]));
+    assert_eq!(node.switch(2).await, switched(&[SHOP]));
     assert_eq!(node.answers(SHOP), claimed_answers("billing"));
     let mut completion = std::pin::pin!(node.install(2, &revision));
     nervix_primitives::time::timeout(Duration::from_secs(10), async {
@@ -411,10 +516,15 @@ async fn a_next_owner_that_does_not_start_leaves_the_hostname_with_the_previous_
             .remove(&named::<EndpointName>("shop_shared"))
             .expect("billing declares the endpoint")
     };
-    node.runtime
+    let failure = node
+        .runtime
         .switch_held_hostnames(2)
         .await
         .expect_err("an ingestor without its endpoint cannot start");
+    assert!(
+        format!("{failure:#}").contains("endpoint 'shop_shared' is not instantiated"),
+        "{failure:#}"
+    );
     assert!(
         node.running_ingestors()
             .contains("billing/shop_claimed_intake"),
@@ -430,7 +540,7 @@ async fn a_next_owner_that_does_not_start_leaves_the_hostname_with_the_previous_
         .expect("billing runs")
         .endpoint_routes
         .insert(named("shop_shared"), endpoint);
-    assert_eq!(node.switch(2).await, hostnames(&[SHOP]));
+    assert_eq!(node.switch(2).await, switched(&[SHOP]));
     assert_eq!(node.answers(SHOP), claimed_answers("billing"));
     node.runtime.shutdown().await;
 }
@@ -456,7 +566,7 @@ async fn a_hostname_given_back_before_it_passed_on_never_leaves_its_owner() {
     node.install(3, &before).await;
     assert_eq!(node.answers(SHOP), given_answers("orders"));
     assert_eq!(node.runtime.held_hostnames(), BTreeSet::new());
-    assert_eq!(node.switch(3).await, BTreeSet::new());
+    assert_eq!(node.switch(3).await, HostnameSwitch::Settled);
     node.start_ingestors().await;
     assert_eq!(node.answers(SHOP), given_answers("orders"));
     assert!(node.accepts(&retained, 1).await);
@@ -497,12 +607,12 @@ async fn a_newer_revision_passes_a_held_hostname_to_the_domain_it_names() {
     assert_eq!(node.answers(SHOP), given_answers("orders"));
     assert_eq!(
         node.switch(2).await,
-        BTreeSet::new(),
-        "the activation of an older revision switches nothing"
+        HostnameSwitch::Settled,
+        "the activation of an older revision has nothing to do"
     );
     assert_eq!(node.answers(SHOP), given_answers("orders"));
 
-    assert_eq!(node.switch(3).await, hostnames(&[SHOP]));
+    assert_eq!(node.switch(3).await, switched(&[SHOP]));
     assert_eq!(node.answers(SHOP), claimed_answers("parcels"));
     node.install(3, &revision).await;
     node.start_ingestors().await;
@@ -573,64 +683,264 @@ async fn a_stop_that_is_called_off_brings_back_only_what_the_domain_still_declar
     node.runtime.shutdown().await;
 }
 
-/// A pass that fails on a later domain has already changed the giver and its successor. Its routes
-/// stay as they were, whole, and the pass that succeeds prepares the switch.
+/// A stop takes its domain's routes away although another domain keeps failing, so the node cannot
+/// finish that revision.
+#[cfg(feature = "testing")]
+#[nervix_primitives::test]
+async fn a_stop_withdraws_its_domains_routes_while_another_domain_keeps_failing() {
+    // A pass takes the domains by name, so it fails before it reaches orders, or after.
+    for failing in ["attic", "stock"] {
+        let node = Node::start().await;
+        let orders = graph("orders", &given(SHOP));
+        node.install(1, &[orders.clone(), forwarding(failing, "kept")])
+            .await;
+        node.start_ingestors().await;
+
+        node.fail_passes_over(failing);
+        let revision = [orders, forwarding(failing, "other")];
+        node.fail_install(2, &revision, &[stopping("orders")]).await;
+        assert_eq!(
+            node.answers(SHOP),
+            PATHS.map(|path| format!("{path} missing")).to_vec()
+        );
+        node.runtime.shutdown().await;
+    }
+}
+
+/// Calling a stop off brings the domain's routes back although another domain keeps failing. Its
+/// ingestors take requests again in the pass that reaches the domain, and refuse them until then.
+#[cfg(feature = "testing")]
+#[nervix_primitives::test]
+async fn a_stop_that_is_called_off_answers_again_while_another_domain_keeps_failing() {
+    // A pass takes the domains by name.
+    for (failing, reaches_orders) in [("attic", false), ("stock", true)] {
+        let node = Node::start().await;
+        let orders = graph("orders", &given(SHOP));
+        let before = [orders.clone(), forwarding(failing, "kept")];
+        node.install(1, &before).await;
+        node.start_ingestors().await;
+        node.try_install(2, &before, &[stopping("orders")])
+            .await
+            .expect("the node installs the stop");
+
+        node.fail_passes_over(failing);
+        let revision = [orders, forwarding(failing, "other")];
+        node.fail_install(3, &revision, &[]).await;
+        assert_eq!(node.answers(SHOP), given_answers("orders"));
+        assert_eq!(
+            node.accepts(&node.route(SHOP, "/given"), 1).await,
+            reaches_orders
+        );
+
+        node.let_pass(failing);
+        node.install(3, &revision).await;
+        assert_eq!(node.answers(SHOP), given_answers("orders"));
+        assert!(node.accepts(&node.route(SHOP, "/given"), 2).await);
+        node.runtime.shutdown().await;
+    }
+}
+
+/// A pass that fails on a later domain has already changed the domain that gives a hostname up and
+/// the one that takes it over. The hostname stays whole with the previous owner, and the pass that
+/// succeeds prepares its switch.
 #[cfg(feature = "testing")]
 #[nervix_primitives::test]
 async fn a_failed_pass_leaves_the_hostname_whole_with_its_previous_owner() {
-    /// A domain whose junction sends what it reads into `target`.
-    fn forwarding(target: &str) -> ScheduledDomain {
-        let mut nodes = test_event_relays(&["events", "kept", "other"]);
-        nodes.push(test_junction("forward", "events", target));
-        ScheduledDomain::new(domain("stock"), nodes, Vec::new())
-    }
-
     let node = Node::start().await;
     node.install(
         1,
         &[
             graph("orders", &given(SHOP)),
             graph("billing", &[]),
-            forwarding("kept"),
+            forwarding("stock", "kept"),
         ],
     )
     .await;
     node.start_ingestors().await;
 
     // The pass takes the domains by name, so it reaches stock last.
-    let faults = &node.runtime.inner.fault_injection;
-    faults.fail_entity_swaps_while_replacing_on(
-        &node.name,
-        &domain("stock"),
-        NodeRef::new(ModelKind::Junction, named::<ModelName>("forward")),
-    );
+    node.fail_passes_over("stock");
     let revision = [
         graph("orders", &[]),
         graph("billing", &claimed(SHOP, Reader::Here)),
-        forwarding("other"),
+        forwarding("stock", "other"),
     ];
-    let failure = node
-        .try_install(2, &revision, &[])
-        .await
-        .expect_err("the swap in stock fails the pass");
-    assert!(
-        format!("{failure:#}").contains("injected entity-level schedule apply failure"),
-        "the pass fails on the injected failure alone: {failure:#}"
-    );
+    node.fail_install(2, &revision, &[]).await;
     assert_eq!(node.answers(SHOP), given_answers("orders"));
+    assert_eq!(node.runtime.held_hostnames(), hostnames(&[SHOP]));
     assert_eq!(
         node.switch(2).await,
-        BTreeSet::new(),
+        HostnameSwitch::Unfinished,
         "a revision that was not installed switches nothing"
     );
     assert!(node.accepts(&node.route(SHOP, "/given"), 1).await);
 
-    faults.clear_entity_swap_failures_on(&node.name, &domain("stock"));
+    node.let_pass("stock");
     node.install(2, &revision).await;
     assert_eq!(node.answers(SHOP), given_answers("orders"));
-    assert_eq!(node.switch(2).await, hostnames(&[SHOP]));
+    assert_eq!(node.switch(2).await, switched(&[SHOP]));
     assert_eq!(node.answers(SHOP), claimed_answers("billing"));
     node.install(2, &revision).await;
     assert_eq!(node.answers(SHOP), claimed_answers("billing"));
+    node.runtime.shutdown().await;
+}
+
+/// The previous owner cannot go on, since the revision drops the relay its ingestors write into as
+/// well. A pass that fails between the two domains leaves the hostname whole with the routes it had,
+/// whichever of the two it reached: they answer where the previous owner still runs, and are
+/// unavailable, never missing, where only the next owner is behind.
+#[cfg(feature = "testing")]
+#[nervix_primitives::test]
+async fn a_hostname_keeps_its_whole_set_until_both_its_domains_run_the_revision() {
+    // A pass takes the domains by name.
+    for (giver, taker, giver_goes_on) in
+        [("orders", "billing", true), ("catalog", "parcels", false)]
+    {
+        let node = Node::start().await;
+        node.install(
+            1,
+            &[
+                graph(giver, &given(SHOP)),
+                graph(taker, &[]),
+                forwarding("middle", "kept"),
+            ],
+        )
+        .await;
+        node.start_ingestors().await;
+
+        node.fail_passes_over("middle");
+        let emptied = ScheduledDomain::new(domain(giver), test_event_relays(&[]), Vec::new());
+        let revision = [
+            emptied,
+            graph(taker, &claimed(SHOP, Reader::Here)),
+            forwarding("middle", "other"),
+        ];
+        node.fail_install(2, &revision, &[]).await;
+        if giver_goes_on {
+            assert_eq!(node.answers(SHOP), given_answers(giver));
+            assert!(node.accepts(&node.route(SHOP, "/given"), 1).await);
+        } else {
+            assert_eq!(
+                node.answers(SHOP),
+                vec![
+                    "/shared unavailable",
+                    "/given unavailable",
+                    "/claimed missing",
+                    "/idle unavailable",
+                ]
+            );
+        }
+        assert_eq!(
+            node.runtime.held_hostnames(),
+            hostnames(&[SHOP]),
+            "the certificate stays with the routes"
+        );
+
+        node.let_pass("middle");
+        node.install(2, &revision).await;
+        assert_eq!(node.runtime.held_hostnames(), BTreeSet::new());
+        node.start_ingestors().await;
+        assert_eq!(node.answers(SHOP), claimed_answers(taker));
+        assert!(node.accepts(&node.route(SHOP, "/claimed"), 2).await);
+        node.runtime.shutdown().await;
+    }
+}
+
+/// The pass that takes away what a previous owner kept running can fail, once the hostname has
+/// passed on. The revision then still has something to install, whoever asks, until a pass
+/// succeeds.
+#[cfg(feature = "testing")]
+#[nervix_primitives::test]
+async fn a_failed_pass_after_the_switch_leaves_the_revision_unfinished() {
+    /// `graph` with a junction that reads its relay `events`, which `place` runs.
+    fn with_forwarding(
+        mut graph: ScheduledDomain,
+        place: Option<&ClusterNodeName>,
+    ) -> ScheduledDomain {
+        let mut nodes = test_event_relays(&["forwarded"]);
+        nodes.push(
+            test_junction("forward", "events", "forwarded")
+                .placed_on(place.cloned(), place.cloned().into_iter().collect()),
+        );
+        for NodeSchedule { node, placement } in nodes {
+            let identity = node.identity();
+            graph.schedule.nodes.insert(identity.clone(), node);
+            graph.placement.place(identity, placement);
+        }
+        graph
+    }
+
+    let node = Node::start().await;
+    node.install(
+        1,
+        &[
+            with_forwarding(graph("orders", &given(SHOP)), Some(&node.name)),
+            graph("billing", &[]),
+        ],
+    )
+    .await;
+    node.start_ingestors().await;
+
+    // The revision places the junction on no node, so this one stops it once nothing needs it here.
+    let revision = [
+        with_forwarding(graph("orders", &[]), None),
+        graph("billing", &claimed(SHOP, Reader::Here)),
+    ];
+    node.install(2, &revision).await;
+    assert_eq!(node.switch(2).await, switched(&[SHOP]));
+
+    node.fail_passes_over("orders");
+    node.fail_install(2, &revision, &[]).await;
+    assert_eq!(node.answers(SHOP), claimed_answers("billing"));
+    assert!(node.accepts(&node.route(SHOP, "/claimed"), 1).await);
+    assert_eq!(node.switch(2).await, HostnameSwitch::Unfinished);
+    assert_eq!(node.applied_in_full("orders"), Some(1));
+
+    node.let_pass("orders");
+    node.install(2, &revision).await;
+    assert_eq!(node.switch(2).await, HostnameSwitch::Settled);
+    assert_eq!(node.applied_in_full("orders"), Some(2));
+    assert_eq!(node.answers(SHOP), claimed_answers("billing"));
+    node.runtime.shutdown().await;
+}
+
+/// The cluster plans every move of a unit against the revision it committed. A domain that goes on
+/// answering a hostname it gave up takes part in those moves on this node too, and so does one that
+/// got the hostname back.
+#[nervix_primitives::test]
+async fn a_previous_owners_units_are_owned_as_the_revision_commits_them() {
+    let events = NodeUnitRef::new(
+        NodeRef::new(ModelKind::Relay, named::<ModelName>("events")),
+        Unit::SINGLE,
+    );
+    let committed = |graph: &ScheduledDomain| {
+        ExecutionRevision::from_scheduled(graph)
+            .expect("the fixture schedules a complete revision")
+            .ownership_base(&events)
+    };
+    let node = Node::start().await;
+    let installed = || {
+        let execution = node.runtime.inner.executions.get(&domain("orders"));
+        execution
+            .expect("orders runs")
+            .revision
+            .ownership_base(&events)
+    };
+    let before = [graph("orders", &given(SHOP)), graph("billing", &[])];
+    let after = [
+        graph("orders", &[]),
+        graph("billing", &claimed(SHOP, Reader::Here)),
+    ];
+    assert_ne!(committed(&before[0]), committed(&after[0]));
+
+    node.install(1, &before).await;
+    node.start_ingestors().await;
+    assert_eq!(installed(), committed(&before[0]));
+    node.install(2, &after).await;
+    assert_eq!(node.answers(SHOP), given_answers("orders"));
+    assert_eq!(installed(), committed(&after[0]));
+    node.install(3, &before).await;
+    assert_eq!(node.answers(SHOP), given_answers("orders"));
+    assert_eq!(installed(), committed(&before[0]));
     node.runtime.shutdown().await;
 }

@@ -1,10 +1,11 @@
 //! Published server endpoint definitions and ingestor intake lifetimes.
 //!
 //! Layer: data plane.
-//! - **Owns.** Whole-table endpoint publication, the exact lifetime of each bound intake, and the
-//!   hostnames whose previous owners go on answering until the next ones do.
-//! - **Depends on.** Typed domain identities, prepared endpoint metadata, the hostnames a plan holds
-//!   and publication primitives.
+//! - **Owns.** Whole-table endpoint publication, the exact lifetime of each bound intake, the
+//!   hostnames whose previous owners go on answering until the next ones do, and the routes that
+//!   stay as they are while a domain does not run the revision.
+//! - **Depends on.** Typed domain identities, prepared endpoint metadata, the hostnames a plan holds,
+//!   what a pass that failed left as it was, and publication primitives.
 //! - **Must not know.** Decoding, request transport, graph planning, or ingestor task scheduling.
 //!
 //! What a route publishes and which intakes it reaches are two facts. A domain's execution declares
@@ -40,7 +41,7 @@ use super::{
     DomainName, DomainNodeRef, EndpointType, HttpRouteKey, RoutedEndpoint,
     endpoint::normalize_http_host,
 };
-use crate::registry::HeldHostname;
+use crate::registry::{HeldHostname, UnfinishedPass};
 
 /// A source's identity and optional intake stay shared across every published route it binds.
 pub(super) struct EndpointBinding<T> {
@@ -281,11 +282,18 @@ impl HostDefinitions {
         self.paths.get(path)?.get(domain)
     }
 
-    fn withdraw(&mut self, domain: &DomainName) {
+    /// Takes away every definition of the domains that `leaving` selects.
+    fn withdraw(&mut self, leaving: impl Fn(&DomainName) -> bool) {
         self.paths.retain(|_, definitions| {
-            definitions.remove(domain);
+            definitions.retain(|domain, _| !leaving(domain));
             !definitions.is_empty()
         });
+    }
+
+    fn extend(&mut self, other: Self) {
+        for (path, definitions) in other.paths {
+            self.paths.entry(path).or_default().extend(definitions);
+        }
     }
 }
 
@@ -416,36 +424,54 @@ impl<T> BoundLifetime<T> {
     }
 }
 
-/// A hostname whose previous owners go on answering, and what it publishes once the next ones do.
+/// A hostname that the domains which give it up go on answering.
 #[derive(Clone)]
-struct HeldHost {
-    /// The domains whose routes on the hostname stay as they were.
-    parties: BTreeSet<DomainName>,
-    /// The ingestors of the parties that those routes reach.
-    serving: BTreeSet<DomainNodeRef>,
+enum HeldHost {
+    /// Every domain here runs the revision, so the hostname switches once its next owners answer.
+    Prepared(HostSwitch),
+    /// A domain here does not run the revision yet, so what the hostname passes to is incomplete.
+    Unprepared,
+}
+
+/// What a held hostname waits for, and what it publishes from then on.
+#[derive(Clone)]
+struct HostSwitch {
     /// The ingestors that each need a source on the hostname before it switches.
     awaited: BTreeSet<DomainNodeRef>,
     /// What the revision declares for the hostname.
     next: HostDefinitions,
 }
 
-/// The hostnames of the installed revision that wait for their next owners.
+/// The routes of one hostname that stayed as they were when the revision was installed.
+#[derive(Clone, Default)]
+struct KeptRoutes {
+    /// The domains whose routes they are.
+    domains: BTreeSet<DomainName>,
+    /// The ingestors of these domains that the routes do not reach: the ones they did not reach
+    /// before, and the ones the revision brings to the hostname.
+    excluded: BTreeSet<DomainNodeRef>,
+}
+
+/// What the installed revision left as it was, for the hostnames that pass on later and for the
+/// domains that do not run it yet.
 #[derive(Clone, Default)]
 struct HeldHosts {
+    /// The hostnames that pass from one domain to another and did not yet.
     hosts: BTreeMap<String, HeldHost>,
-    /// The ingestors the revision dropped. They run on only to answer the hostnames above.
+    /// The routes that stayed, by hostname.
+    kept: BTreeMap<String, KeptRoutes>,
+    /// The ingestors the revision dropped. They run on only to answer routes that stayed.
     released: BTreeSet<DomainNodeRef>,
 }
 
 impl HeldHosts {
     /// Whether a published route of `host` may reach `ingestor`.
     fn admits(&self, host: &str, ingestor: &DomainNodeRef) -> bool {
-        if let Some(held) = self.hosts.get(host)
-            && held.parties.contains(&ingestor.domain)
-        {
-            return held.serving.contains(ingestor);
-        }
-        !self.released.contains(ingestor)
+        let excluded = match self.kept.get(host) {
+            Some(kept) if kept.domains.contains(&ingestor.domain) => &kept.excluded,
+            Some(_) | None => &self.released,
+        };
+        !excluded.contains(ingestor)
     }
 }
 
@@ -472,9 +498,33 @@ pub(super) struct RevisionRoutes {
     pub(super) held: BTreeMap<String, HeldHostname>,
     /// The ingestors the revision drops that go on answering those hostnames.
     pub(super) released: BTreeSet<DomainNodeRef>,
+    /// What stays as it is because the pass over the domains failed. None once every domain of the
+    /// node runs the revision.
+    pub(super) unfinished: Option<UnfinishedPass>,
 }
 
 impl RevisionRoutes {
+    /// Whether the routes that `domain` has on `host` stay as they are.
+    fn keeps(&self, host: &str, domain: &DomainName) -> bool {
+        if let Some(hostname) = self.held.get(host)
+            && hostname.parties.contains(domain)
+        {
+            return true;
+        }
+        match &self.unfinished {
+            Some(unfinished) => unfinished.keeps(host, domain),
+            None => false,
+        }
+    }
+
+    /// Whether the pass failed before `domain` ran the revision.
+    fn is_behind(&self, domain: &DomainName) -> bool {
+        match &self.unfinished {
+            Some(unfinished) => unfinished.behind.contains(domain),
+            None => false,
+        }
+    }
+
     /// Whether `domain` declares the route of `key`, published or withheld.
     fn declares(&self, key: &HttpRouteKey, domain: &DomainName) -> bool {
         match self.domains.get(domain) {
@@ -533,31 +583,54 @@ impl<T> Clone for EndpointRouteTable<T> {
 
 impl<T> EndpointRouteTable<T> {
     /// The table once this node installed `revision`. Every hostname publishes what the revision
-    /// declares, except a held one, which publishes what [`Self::hold`] keeps. Every lifetime goes
-    /// on, but a stand-in ends when no route it was left on is declared any more.
+    /// declares, except where [`Self::keep_routes`] leaves the routes of a domain as they are. Every
+    /// lifetime goes on, but a stand-in ends when its domain runs the revision and declares no route
+    /// it was left on any more.
     fn installing(&self, revision: &RevisionRoutes) -> Self {
         let mut next = Self {
             published: PublishedHosts::default(),
             lifetimes: BTreeMap::new(),
             held: HeldHosts {
-                hosts: BTreeMap::new(),
                 released: revision.released.clone(),
+                ..HeldHosts::default()
             },
-            installation: RouteTableInstallation::Installed,
+            installation: match revision.unfinished {
+                None => RouteTableInstallation::Installed,
+                // A domain that does not run the revision yet may declare the missing route.
+                Some(_) => self.installation,
+            },
         };
-        let mut declared = revision.published();
-        for (host, hostname) in &revision.held {
-            let definitions = declared.remove(host.as_str()).unwrap_or_default();
-            let held = self.hold(host, hostname, definitions);
-            next.published.declare(host, self.kept_routes(host, &held));
-            next.held.hosts.insert(host.clone(), held);
+        if let Some(unfinished) = &revision.unfinished {
+            for host in unfinished.passing.keys() {
+                next.held.hosts.insert(host.clone(), HeldHost::Unprepared);
+            }
         }
-        for (host, definitions) in declared {
+        let mut hosts = revision.published();
+        // Routes can stay on a hostname that the revision declares nothing for.
+        for host in self.published.hosts.keys().chain(revision.held.keys()) {
+            hosts.entry(host.as_str()).or_default();
+        }
+        for (host, mut definitions) in hosts {
+            if let Some(hostname) = revision.held.get(host) {
+                let held = match revision.unfinished {
+                    None => HeldHost::Prepared(HostSwitch {
+                        awaited: hostname.awaited.clone(),
+                        next: definitions.clone(),
+                    }),
+                    Some(_) => HeldHost::Unprepared,
+                };
+                next.held.hosts.insert(host.to_owned(), held);
+            }
+            let kept = self.keep_routes(host, revision, &mut definitions);
+            if !kept.domains.is_empty() {
+                next.held.kept.insert(host.to_owned(), kept);
+            }
             next.published.declare(host, definitions);
         }
         for (sequence, lifetime) in &self.lifetimes {
             let domain = &lifetime.binding.identity().domain;
             if lifetime.binding.stands_in()
+                && !revision.is_behind(domain)
                 && !lifetime.keys.iter().any(|key| {
                     next.published.declares(key, domain) || revision.declares(key, domain)
                 })
@@ -570,48 +643,61 @@ impl<T> EndpointRouteTable<T> {
         next
     }
 
-    /// `hostname` as this node holds it from now on. Its routes go on reaching the ingestors that
-    /// answered it when the revision was planned and the stand-ins they left on it since.
-    fn hold(&self, host: &str, hostname: &HeldHostname, next: HostDefinitions) -> HeldHost {
-        let mut serving = hostname.serving.clone();
+    /// Leaves the routes that stay on `host` as they are: puts them into `definitions`, which hold
+    /// what `revision` declares there, in place of everything it declares for their domains. A
+    /// domain whose route the revision declares too serves it as the revision does, since its
+    /// ingestor may start again before the hostname passes on.
+    ///
+    /// The routes go on reaching the ingestors they reached, the ones that answered when the
+    /// revision was planned and start again since included, and none that the revision brings to the
+    /// hostname.
+    fn keep_routes(
+        &self,
+        host: &str,
+        revision: &RevisionRoutes,
+        definitions: &mut HostDefinitions,
+    ) -> KeptRoutes {
+        let mut kept = KeptRoutes::default();
+        let mut answering = BTreeSet::new();
+        let mut staying = HostDefinitions::default();
         if let Some(paths) = self.published.hosts.get(host) {
-            for route in paths.values() {
+            for (path, route) in paths {
+                for (domain, previous) in &route.definitions {
+                    if !revision.keeps(host, domain) {
+                        continue;
+                    }
+                    let definition = match definitions.definition(path, domain) {
+                        Some(next)
+                            if next.kind.endpoint_type() == previous.kind.endpoint_type() =>
+                        {
+                            next
+                        }
+                        Some(_) | None => previous,
+                    };
+                    staying.declare(path, domain, definition);
+                    kept.domains.insert(domain.clone());
+                }
                 for binding in route.bindings() {
-                    serving.insert(binding.identity().clone());
+                    answering.insert(binding.identity());
                 }
             }
         }
-        HeldHost {
-            parties: hostname.parties.clone(),
-            serving,
-            awaited: hostname.awaited.clone(),
-            next,
-        }
-    }
-
-    /// What `host` publishes while it is held: the routes its parties had, and what the revision
-    /// declares for every other domain. A party that keeps a route in the revision serves it as the
-    /// revision declares it, since its ingestor may start again before the switch.
-    fn kept_routes(&self, host: &str, held: &HeldHost) -> HostDefinitions {
-        let mut kept = held.next.clone();
-        for party in &held.parties {
-            kept.withdraw(party);
-        }
-        let Some(paths) = self.published.hosts.get(host) else {
-            return kept;
-        };
-        for (path, route) in paths {
-            for (domain, previous) in &route.definitions {
-                if !held.parties.contains(domain) {
-                    continue;
+        definitions.withdraw(|domain| revision.keeps(host, domain));
+        definitions.extend(staying);
+        if let Some(hostname) = revision.held.get(host) {
+            for ingestor in &hostname.awaited {
+                if !hostname.serving.contains(ingestor) && !answering.contains(ingestor) {
+                    kept.excluded.insert(ingestor.clone());
                 }
-                let definition = match held.next.definition(path, domain) {
-                    Some(next) if next.kind.endpoint_type() == previous.kind.endpoint_type() => {
-                        next
-                    }
-                    Some(_) | None => previous,
-                };
-                kept.declare(path, domain, definition);
+            }
+        }
+        let mut excluded = self.held.released.iter().collect::<BTreeSet<_>>();
+        if let Some(before) = self.held.kept.get(host) {
+            excluded.extend(&before.excluded);
+        }
+        for ingestor in excluded {
+            if kept.domains.contains(&ingestor.domain) && !self.held.admits(host, ingestor) {
+                kept.excluded.insert(ingestor.clone());
             }
         }
         kept
@@ -659,13 +745,16 @@ impl<T> EndpointRouteTable<T> {
     fn ready_hosts(&self) -> BTreeSet<String> {
         let mut ready = BTreeSet::new();
         for (host, held) in &self.held.hosts {
+            let HeldHost::Prepared(switch) = held else {
+                continue;
+            };
             let mut answering = BTreeSet::new();
             for lifetime in self.lifetimes.values() {
                 if lifetime.answers(host) {
                     answering.insert(lifetime.binding.identity());
                 }
             }
-            if held
+            if switch
                 .awaited
                 .iter()
                 .all(|ingestor| answering.contains(ingestor))
@@ -676,12 +765,14 @@ impl<T> EndpointRouteTable<T> {
         ready
     }
 
-    /// Publishes what the revision declares for the held `host`, with the intakes that answer it.
+    /// Publishes what the revision declares for `host`, which [`Self::ready_hosts`] named, with the
+    /// intakes that answer it.
     fn switch(&mut self, host: &str) {
-        let Some(held) = self.held.hosts.remove(host) else {
+        let Some(HeldHost::Prepared(switch)) = self.held.hosts.remove(host) else {
             return;
         };
-        self.published.declare(host, held.next);
+        self.held.kept.remove(host);
+        self.published.declare(host, switch.next);
         for lifetime in self.lifetimes.values() {
             for key in lifetime.keys.iter() {
                 if key.host == host && self.held.admits(host, lifetime.binding.identity()) {
@@ -729,7 +820,9 @@ impl<T> EndpointIntakeRoutes<T> {
 
     /// Publishes every route of an installed `revision` in one step, after which a missing route is
     /// one that no domain publishes. A held hostname keeps the routes it had until
-    /// [`Self::switch`].
+    /// [`Self::switch`]. After a pass that failed, what the revision's
+    /// [`UnfinishedPass`] names stays as it is, and only an earlier revision that every domain ran
+    /// makes a missing route final.
     pub(super) fn install_revision(&self, revision: &RevisionRoutes) {
         self.current.rcu(|current| current.installing(revision));
     }
@@ -754,9 +847,43 @@ impl<T> EndpointIntakeRoutes<T> {
         serving
     }
 
-    /// The hostnames that wait for their next owners.
+    /// The domains with a route on each published hostname.
+    pub(super) fn publishing_domains(&self) -> BTreeMap<String, BTreeSet<DomainName>> {
+        let current = self.current.load();
+        let mut publishing = BTreeMap::new();
+        for (host, paths) in &current.published.hosts {
+            let mut domains = BTreeSet::new();
+            for route in paths.values() {
+                domains.extend(route.definitions.keys().cloned());
+            }
+            publishing.insert(host.clone(), domains);
+        }
+        publishing
+    }
+
+    /// The hostnames whose routes are still the ones of the domains that give them up. A hostname
+    /// that lost every route since, with a domain that failed, is none of them.
     pub(super) fn held_hosts(&self) -> BTreeSet<String> {
-        self.current.load().held.hosts.keys().cloned().collect()
+        let current = self.current.load();
+        let mut held = BTreeSet::new();
+        for host in current.held.hosts.keys() {
+            if current.published.hosts.contains_key(host) {
+                held.insert(host.clone());
+            }
+        }
+        held
+    }
+
+    /// The ingestors of `domain` that the revision dropped and that only routes which stayed reach.
+    pub(super) fn released_ingestors(&self, domain: &DomainName) -> BTreeSet<DomainNodeRef> {
+        let current = self.current.load();
+        let mut released = BTreeSet::new();
+        for ingestor in &current.held.released {
+            if &ingestor.domain == domain {
+                released.insert(ingestor.clone());
+            }
+        }
+        released
     }
 
     /// Every ingestor a held hostname waits for.
@@ -764,7 +891,9 @@ impl<T> EndpointIntakeRoutes<T> {
         let current = self.current.load();
         let mut awaited = BTreeSet::new();
         for held in current.held.hosts.values() {
-            awaited.extend(held.awaited.iter().cloned());
+            if let HeldHost::Prepared(switch) = held {
+                awaited.extend(switch.awaited.iter().cloned());
+            }
         }
         awaited
     }
@@ -833,7 +962,9 @@ impl<T> EndpointIntakeRoutes<T> {
             }
             next.published.withdraw(domain);
             for held in next.held.hosts.values_mut() {
-                held.next.withdraw(domain);
+                if let HeldHost::Prepared(switch) = held {
+                    switch.next.withdraw(|leaving| leaving == domain);
+                }
             }
             next
         });

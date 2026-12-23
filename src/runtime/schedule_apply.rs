@@ -87,6 +87,23 @@ struct StandingExecution {
     start_version: u64,
 }
 
+impl StandingExecution {
+    fn of(execution: &DomainExecution) -> Self {
+        Self {
+            passive_only: execution.passive_only,
+            start_version: execution.start_version,
+        }
+    }
+
+    /// What the committed `state` of a domain has its execution run under.
+    fn committed(state: &RuntimeDomainState) -> Self {
+        Self {
+            passive_only: matches!(state.status, nervix_models::DomainStatus::Stopped),
+            start_version: state.start_version,
+        }
+    }
+}
+
 impl Runtime {
     /// Applies `schedule` the way the control plane applies a committed one, planning each domain's
     /// change against the schedule its execution runs, and starting ingestors directly. A hostname
@@ -239,7 +256,12 @@ impl Runtime {
             start_ingestors,
             revision,
         };
-        self.apply_domain_changes(pass, revision_plan).await?;
+        if let Err(error) = self.apply_domain_changes(pass, revision_plan).await {
+            // The domains the pass brought to the revision answer as it says, since the one that
+            // failed can go on failing for long.
+            self.publish_unfinished_routes(revision_plan, self.domains_behind(revision_plan));
+            return Err(error);
+        }
         self.retain_assigned_wasm_modules(local_node_id, revision_plan);
         // Every domain now runs its part of the revision. Their routes become current here in one
         // step, so a request finds the routes the previous revision left or the ones this revision
@@ -257,13 +279,7 @@ impl Runtime {
     ) -> error_stack::Result<(), RuntimeError> {
         let mut standing = BTreeMap::new();
         for execution in self.inner.executions.iter() {
-            standing.insert(
-                execution.key().clone(),
-                StandingExecution {
-                    passive_only: execution.passive_only,
-                    start_version: execution.start_version,
-                },
-            );
+            standing.insert(execution.key().clone(), StandingExecution::of(&execution));
         }
         // Delta application and full rebuild each own substantial state. Poll them indirectly so
         // applying a cluster revision does not embed both state machines in this coordinator.
@@ -278,6 +294,39 @@ impl Runtime {
             Box::pin(self.apply_domain_change(pass, change, standing.get(domain))).await?;
         }
         Ok(())
+    }
+
+    /// The domains whose executions on this node do not run what `revision_plan` gives them, because
+    /// the pass that failed did not bring them to it.
+    fn domains_behind(&self, revision_plan: &PlannedClusterRevision) -> BTreeSet<DomainName> {
+        let mut behind = BTreeSet::new();
+        for execution in self.inner.executions.iter() {
+            if !revision_plan.domains.contains_key(execution.key()) {
+                behind.insert(execution.key().clone());
+            }
+        }
+        for (domain, change) in &revision_plan.domains {
+            if !self.runs_domain_change(domain, change) {
+                behind.insert(domain.clone());
+            }
+        }
+        behind
+    }
+
+    /// Whether this node runs `domain` at the revision of `change`, under the domain's committed
+    /// state.
+    fn runs_domain_change(&self, domain: &DomainName, change: &PlannedDomainChange) -> bool {
+        let Some(execution) = self.inner.executions.get(domain) else {
+            return false;
+        };
+        let source_digest = execution.revision.source_digest;
+        let standing = StandingExecution::of(&execution);
+        drop(execution);
+        let Some(state) = self.inner.domains.get(domain) else {
+            return false;
+        };
+        source_digest == change.revision.source_digest
+            && standing == StandingExecution::committed(&state)
     }
 
     /// One domain's turn in `pass`: brings its execution to the revision of `change`. `standing` is
@@ -312,7 +361,7 @@ impl Runtime {
             return Ok(());
         };
         let domain_status = domain_state.status.clone();
-        let start_version = domain_state.start_version;
+        let desired = StandingExecution::committed(&domain_state);
         drop(domain_state);
 
         if let nervix_models::DomainStatus::Paused = domain_status {
@@ -323,10 +372,6 @@ impl Runtime {
         if let nervix_models::DomainStatus::Stopping = domain_status {
             self.engage_domain_stop_intake(domain);
         }
-        let desired = StandingExecution {
-            passive_only: matches!(domain_status, nervix_models::DomainStatus::Stopped),
-            start_version,
-        };
         // The entities the change drops are destroyed before anything else of it runs on this
         // node, whatever else it does, and nothing waits for what they hold.
         if !already_applied {

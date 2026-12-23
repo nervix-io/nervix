@@ -1,7 +1,8 @@
 //! Endpoint publication and intake lifetime regressions.
 //!
 //! Layer: test harness.
-//! - **Owns.** The current route table's visible-route, held-hostname and retained-intake contracts.
+//! - **Owns.** The current route table's visible-route, held-hostname, unfinished-pass and
+//!   retained-intake contracts.
 //! - **Depends on.** The production endpoint table and typed domain identities.
 //! - **Must not know.** HTTP transport, decoding, or graph scheduling.
 
@@ -109,6 +110,29 @@ fn handing_over(
         },
     );
     revision.released.insert(identity(giver));
+    revision
+}
+
+/// `revision` as a pass leaves it that failed before the domains `behind` ran it, while each
+/// hostname of `passing` passes between the domains beside it.
+fn failed<const N: usize>(
+    mut revision: RevisionRoutes,
+    behind: &[&DomainName],
+    passing: [(String, [&DomainName; 2]); N],
+) -> RevisionRoutes {
+    let mut unfinished = UnfinishedPass {
+        behind: BTreeSet::new(),
+        passing: BTreeMap::new(),
+    };
+    for domain in behind {
+        unfinished.behind.insert((*domain).clone());
+    }
+    for (host, parties) in passing {
+        unfinished
+            .passing
+            .insert(host, parties.map(DomainName::clone).into());
+    }
+    revision.unfinished = Some(unfinished);
     revision
 }
 
@@ -942,6 +966,195 @@ fn a_previous_owner_that_starts_again_goes_on_answering_a_held_hostname() {
         Some(vec![6, 7]),
         "a domain that stays on the hostname answers it before and after"
     );
+}
+
+/// A domain that the pass brought to the revision answers as the revision says. One that is behind
+/// goes on with the routes it has, whatever its execution declares by now, through each of its
+/// ingestors that starts meanwhile too.
+#[test]
+fn a_failed_pass_changes_only_the_routes_of_the_domains_it_reached() {
+    let routes = EndpointIntakeRoutes::default();
+    let reached = domain(0);
+    let behind = domain(1);
+    let [dropped, created] = [key(0, 0), key(0, 1)];
+    let [staying, later] = [key(1, 0), key(1, 1)];
+    let declaring = |by_reached: &HttpRouteKey, by_behind: &HttpRouteKey| {
+        revision([
+            (
+                &reached,
+                declares(EndpointType::Http, std::slice::from_ref(by_reached)),
+            ),
+            (
+                &behind,
+                declares(EndpointType::Http, std::slice::from_ref(by_behind)),
+            ),
+        ])
+    };
+    routes.install_revision(&declaring(&dropped, &staying));
+    routes.bind(identity(&reached), 1, &[dropped.clone(), created.clone()]);
+    let source = routes.bind(identity(&behind), 2, &[staying.clone(), later.clone()]);
+
+    routes.install_revision(&failed(declaring(&created, &later), &[&behind], []));
+
+    assert_eq!(answers(&routes, &dropped), None);
+    assert_eq!(answers(&routes, &created), Some(vec![1]));
+    assert_eq!(answers(&routes, &staying), Some(vec![2]));
+    assert_eq!(answers(&routes, &later), None);
+    assert!(routes.held_hosts().is_empty());
+    assert_eq!(
+        routes.publishing_domains(),
+        BTreeMap::from([
+            (host(0), BTreeSet::from([reached.clone()])),
+            (host(1), BTreeSet::from([behind.clone()])),
+        ])
+    );
+    routes.unbind(&source);
+    routes.bind(
+        ingestor(&behind, "other"),
+        3,
+        std::slice::from_ref(&staying),
+    );
+    assert_eq!(answers(&routes, &staying), Some(vec![3]));
+}
+
+/// A hostname that passes between two domains of which one is behind keeps its whole set, whichever
+/// of them it is and whatever already runs in the other. The pass that succeeds brings the whole
+/// next set.
+#[test]
+fn a_hostname_that_passes_in_a_failed_pass_waits_for_the_one_that_succeeds() {
+    let giver = domain(0);
+    let claimant = domain(1);
+    let [shared, given, claimed] = [key(0, 0), key(0, 1), key(0, 2)];
+    let previous = [shared.clone(), given.clone()];
+    let next = [shared.clone(), claimed.clone()];
+    for behind in [&giver, &claimant] {
+        let routes = EndpointIntakeRoutes::default();
+        routes.install_revision(&revision([(
+            &giver,
+            declares(EndpointType::Http, &previous),
+        )]));
+        routes.bind(identity(&giver), 1, &previous);
+
+        let desired = || revision([(&claimant, declares(EndpointType::Http, &next))]);
+        let passing = [(host(0), [&giver, &claimant])];
+        routes.install_revision(&failed(desired(), &[behind], passing));
+        routes.bind(identity(&claimant), 2, &next);
+        assert!(routes.awaited_ingestors().is_empty());
+        assert!(routes.switch().is_empty());
+        assert_eq!(routes.held_hosts(), BTreeSet::from([host(0)]));
+        assert_eq!(answers(&routes, &shared), Some(vec![1]));
+        assert_eq!(answers(&routes, &given), Some(vec![1]));
+        assert_eq!(answers(&routes, &claimed), None);
+
+        routes.install_revision(&desired());
+        assert!(routes.held_hosts().is_empty());
+        assert_eq!(answers(&routes, &shared), Some(vec![2]));
+        assert_eq!(answers(&routes, &given), None);
+        assert_eq!(answers(&routes, &claimed), Some(vec![2]));
+    }
+}
+
+/// A pass that failed prepares no hostname, although the next owner of a planned one answers. The
+/// pass that succeeds does.
+#[test]
+fn a_held_hostname_switches_only_after_a_pass_that_succeeds() {
+    let routes = EndpointIntakeRoutes::default();
+    let giver = domain(0);
+    let claimant = domain(1);
+    let behind = domain(2);
+    let keys = [key(0, 0)];
+    routes.install_revision(&revision([(&giver, declares(EndpointType::Http, &keys))]));
+    routes.bind(identity(&giver), 1, &keys);
+    let desired = || {
+        handing_over(
+            revision([(&claimant, declares(EndpointType::Http, &keys))]),
+            host(0),
+            &giver,
+            &[&claimant],
+        )
+    };
+
+    routes.install_revision(&failed(desired(), &[&behind], []));
+    routes.bind(identity(&claimant), 2, &keys);
+    assert!(routes.awaited_ingestors().is_empty());
+    assert!(routes.switch().is_empty());
+    assert_eq!(routes.held_hosts(), BTreeSet::from([host(0)]));
+    assert_eq!(answers(&routes, &keys[0]), Some(vec![1]));
+
+    routes.install_revision(&desired());
+    assert_eq!(
+        routes.awaited_ingestors(),
+        BTreeSet::from([identity(&claimant)])
+    );
+    assert_eq!(
+        routes.released_ingestors(&giver),
+        BTreeSet::from([identity(&giver)])
+    );
+    assert!(routes.released_ingestors(&claimant).is_empty());
+    assert_eq!(answers(&routes, &keys[0]), Some(vec![1]));
+    assert_eq!(routes.switch(), BTreeSet::from([host(0)]));
+    assert_eq!(answers(&routes, &keys[0]), Some(vec![2]));
+}
+
+/// An ingestor that runs on only for a hostname its domain gave up answers no other route of the
+/// domain, also once a later pass fails before it reaches the domain.
+#[test]
+fn a_failed_pass_brings_no_released_ingestor_back_to_a_route() {
+    let routes = EndpointIntakeRoutes::default();
+    let giver = domain(0);
+    let claimant = domain(1);
+    let waiting = key(0, 0);
+    let staying = key(1, 0);
+    let all = [waiting.clone(), staying.clone()];
+    routes.install_revision(&revision([(&giver, declares(EndpointType::Http, &all))]));
+    routes.bind(identity(&giver), 1, &all);
+    let desired = || {
+        handing_over(
+            revision([
+                (
+                    &giver,
+                    declares(EndpointType::Http, std::slice::from_ref(&staying)),
+                ),
+                (
+                    &claimant,
+                    declares(EndpointType::Http, std::slice::from_ref(&waiting)),
+                ),
+            ]),
+            host(0),
+            &giver,
+            &[&claimant],
+        )
+    };
+    routes.install_revision(&desired());
+
+    let mut later = failed(desired(), &[&giver], []);
+    later.released.clear();
+    routes.install_revision(&later);
+
+    assert_eq!(answers(&routes, &waiting), Some(vec![1]));
+    assert_eq!(answers(&routes, &staying), Some(Vec::new()));
+}
+
+/// Until every domain ran a revision, a route that no domain declares may still be one that a
+/// domain behind brings. A later pass that fails makes nothing uncertain that was final.
+#[test]
+fn a_missing_route_becomes_final_with_the_first_pass_that_succeeds() {
+    let routes = EndpointIntakeRoutes::<usize>::default();
+    let reached = domain(0);
+    let behind = domain(1);
+    let keys = [key(0, 0)];
+    let missing = key(1, 0);
+    let declared = || revision([(&reached, declares(EndpointType::Http, &keys))]);
+    let resolve = |key: &HttpRouteKey| routes.resolve(&key.host, &key.path);
+
+    routes.install_revision(&failed(declared(), &[&behind], []));
+    assert!(matches!(resolve(&keys[0]), EndpointResolution::Routed(_)));
+    assert!(matches!(resolve(&missing), EndpointResolution::Uninstalled));
+
+    routes.install_revision(&declared());
+    assert!(matches!(resolve(&missing), EndpointResolution::Unrouted));
+    routes.install_revision(&failed(declared(), &[&behind], []));
+    assert!(matches!(resolve(&missing), EndpointResolution::Unrouted));
 }
 
 #[test]

@@ -4502,6 +4502,10 @@ If the same catch-up also stops or pauses that domain, drops a relay or an emitt
 reach, or changes it in a way that restarts its ingestors, the hostname answers 503 until the
 ingestors of the second domain run. The same holds for two domains that exchange hostnames.
 
+A node can fail to install one domain of a change while it installs the others, and it tries again
+until it succeeds. Meanwhile the routes of that domain stay as they were, and so do all paths of a
+hostname that passes to it or from it. The routes of the other domains change at once.
+
 A node answers 404 only once it has installed a revision since it started. Before that, it cannot
 tell a route the cluster binds from one no domain declares. This happens, for example, when the
 node restarts while its cluster has no quorum to catch up through. Such a node refuses every

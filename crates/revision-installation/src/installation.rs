@@ -38,6 +38,18 @@ enum WaitingHostnames {
     Outdated,
 }
 
+/// What a node still has to do for one revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outstanding {
+    /// Nothing: it runs everything the revision holds, or a newer revision took its place.
+    Nothing,
+    /// To switch hostnames, which the last pass that began prepared for this very revision, and to
+    /// install the revision again afterwards.
+    Switch,
+    /// To install the revision: no pass has finished it, or a pass that began since failed.
+    Installation,
+}
+
 /// One pass that installs an admitted revision over all of the node's domains.
 ///
 /// Dropping it records the pass as failed.
@@ -80,15 +92,18 @@ impl RevisionInstallation {
         })
     }
 
-    /// Whether the node may switch the hostnames prepared for `revision`: the last pass that began
-    /// prepared them for that very revision.
-    pub fn switches(&self, revision: u64) -> bool {
+    /// What the node still has to do for `revision`. A failed pass leaves its revision outstanding,
+    /// also where an earlier pass had prepared it, so nobody takes it for one the node runs.
+    pub fn outstanding(&self, revision: u64) -> Outstanding {
+        if !self.admits(revision) {
+            return Outstanding::Nothing;
+        }
         match self.installed {
             Some(InstalledRevision {
                 revision: installed,
                 hostnames: WaitingHostnames::Prepared,
-            }) => installed == revision,
-            Some(_) | None => false,
+            }) if installed == revision => Outstanding::Switch,
+            Some(_) | None => Outstanding::Installation,
         }
     }
 }

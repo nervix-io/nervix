@@ -2,9 +2,11 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** The reference that derives from scratch, after every generated change, what a request
-//!   finds on each route, and what a held hostname must keep.
+//!   finds on each route, and what a hostname must keep while it waits for its next owners or for a
+//!   domain that does not run the revision.
 //! - **Depends on.** The production endpoint table and typed domain identities.
-//! - **Must not know.** HTTP transport, decoding, or how a plan chooses the hostnames it holds.
+//! - **Must not know.** HTTP transport, decoding, how a plan chooses the hostnames it holds, or why
+//!   a pass failed.
 
 #![cfg_attr(
     nervix_lint,
@@ -50,6 +52,8 @@ struct GeneratedRevision {
     holds: [Option<GeneratedHold>; 2],
     /// The ingestors that go on only for the held hostnames, by bit.
     released: u8,
+    /// What stays as it is because the pass over the domains failed, if it did.
+    unfinished: Option<GeneratedUnfinished>,
 }
 
 #[derive(Debug, bolero::TypeGenerator)]
@@ -77,6 +81,29 @@ struct GeneratedHold {
     awaited: u8,
 }
 
+/// What a pass that failed leaves as it is. Each set is one bit for each domain.
+#[derive(Debug, bolero::TypeGenerator)]
+struct GeneratedUnfinished {
+    behind: u8,
+    /// For each hostname, the domains it passes between, if it does.
+    passing: [Option<u8>; 2],
+}
+
+impl GeneratedUnfinished {
+    fn as_pass(&self) -> UnfinishedPass {
+        let mut passing = BTreeMap::new();
+        for (index, parties) in (0..).zip(&self.passing) {
+            if let Some(parties) = parties {
+                passing.insert(host(index), chosen_domains(*parties));
+            }
+        }
+        UnfinishedPass {
+            behind: chosen_domains(self.behind),
+            passing,
+        }
+    }
+}
+
 fn chosen(bits: u8, index: u8) -> bool {
     bits & (1 << index) != 0
 }
@@ -84,6 +111,16 @@ fn chosen(bits: u8, index: u8) -> bool {
 fn domain(index: u8) -> DomainName {
     DomainName::parse(&format!("domain_{}", index % DOMAINS))
         .assured("the property uses valid domain names")
+}
+
+fn chosen_domains(bits: u8) -> BTreeSet<DomainName> {
+    let mut domains = BTreeSet::new();
+    for index in 0..DOMAINS {
+        if chosen(bits, index) {
+            domains.insert(domain(index));
+        }
+    }
+    domains
 }
 
 fn ingestor(index: u8) -> DomainNodeRef {
@@ -176,14 +213,22 @@ impl ReferenceDomain {
     }
 }
 
-/// What the reference knows of one held hostname.
-#[derive(Clone)]
-struct ReferenceHold {
-    parties: BTreeSet<DomainName>,
-    serving: BTreeSet<DomainNodeRef>,
-    awaited: BTreeSet<DomainNodeRef>,
-    /// What the parties had on each route of the hostname before the revision.
-    kept: HashMap<HttpRouteKey, Definitions>,
+/// What a hostname that did not pass on yet waits for.
+enum ReferenceHold {
+    /// A source of each of these ingestors.
+    NextOwners(BTreeSet<DomainNodeRef>),
+    /// A pass that brings every domain to the revision.
+    Pass,
+}
+
+/// The routes of one hostname that the installed revision left as they were.
+struct ReferenceStay {
+    /// The domains whose routes stay.
+    domains: BTreeSet<DomainName>,
+    /// What these domains had on each route of the hostname.
+    definitions: HashMap<HttpRouteKey, Definitions>,
+    /// Every ingestor that the routes of these domains do not reach.
+    barred: BTreeSet<DomainNodeRef>,
 }
 
 struct ReferenceLifetime {
@@ -222,33 +267,35 @@ struct Reference {
     domains: BTreeMap<DomainName, ReferenceDomain>,
     released: BTreeSet<DomainNodeRef>,
     held: BTreeMap<String, ReferenceHold>,
+    /// What stayed on each hostname.
+    stays: BTreeMap<String, ReferenceStay>,
     /// Every lifetime ever created, by the value its intake holds.
     lifetimes: BTreeMap<usize, ReferenceLifetime>,
 }
 
 impl Reference {
     fn definitions(&self, key: &HttpRouteKey) -> Definitions {
-        let hold = self.held.get(&key.host);
+        let stay = self.stays.get(&key.host);
         let mut definitions = Definitions::new();
         for (domain, declared) in &self.domains {
-            if !declared.published || hold.is_some_and(|hold| hold.parties.contains(domain)) {
+            if !declared.published || stay.is_some_and(|stay| stay.domains.contains(domain)) {
                 continue;
             }
             if let Some(endpoint_type) = declared.endpoints.get(key) {
                 definitions.insert(domain.clone(), *endpoint_type);
             }
         }
-        if let Some(kept) = hold.and_then(|hold| hold.kept.get(key)) {
-            definitions.extend(kept.clone());
+        if let Some(stayed) = stay.and_then(|stay| stay.definitions.get(key)) {
+            definitions.extend(stayed.clone());
         }
         definitions
     }
 
     /// Whether a route of `host` may reach `ingestor`.
     fn admits(&self, host: &str, ingestor: &DomainNodeRef) -> bool {
-        match self.held.get(host) {
-            Some(hold) if hold.parties.contains(&ingestor.domain) => {
-                hold.serving.contains(ingestor)
+        match self.stays.get(host) {
+            Some(stay) if stay.domains.contains(&ingestor.domain) => {
+                !stay.barred.contains(ingestor)
             }
             Some(_) | None => !self.released.contains(ingestor),
         }
@@ -300,11 +347,28 @@ impl Reference {
             .filter(|successor| self.lifetimes[successor].live)
     }
 
+    /// The domains with a route on each hostname that has one.
+    fn publishing(&self) -> BTreeMap<String, BTreeSet<DomainName>> {
+        let mut publishing = BTreeMap::<String, BTreeSet<DomainName>>::new();
+        for key in every_key() {
+            for domain in self.definitions(&key).into_keys() {
+                publishing
+                    .entry(key.host.clone())
+                    .or_default()
+                    .insert(domain);
+            }
+        }
+        publishing
+    }
+
     /// The hostnames whose next owners all have a source on them.
     fn ready(&self) -> BTreeSet<String> {
         let mut ready = BTreeSet::new();
         for (host, hold) in &self.held {
-            let answered = hold.awaited.iter().all(|awaited| {
+            let ReferenceHold::NextOwners(next_owners) = hold else {
+                continue;
+            };
+            let answered = next_owners.iter().all(|awaited| {
                 self.lifetimes.values().any(|lifetime| {
                     lifetime.known
                         && !lifetime.stands_in
@@ -389,9 +453,9 @@ impl TableCheck {
                 self.reference
                     .end_each(|lifetime| lifetime.ingestor.domain == domain);
                 self.reference.domains.remove(&domain);
-                for hold in self.reference.held.values_mut() {
-                    for kept in hold.kept.values_mut() {
-                        kept.remove(&domain);
+                for stay in self.reference.stays.values_mut() {
+                    for stayed in stay.definitions.values_mut() {
+                        stayed.remove(&domain);
                     }
                 }
             }
@@ -451,26 +515,25 @@ impl TableCheck {
             let Some(hold) = hold else {
                 continue;
             };
-            let mut parties = BTreeSet::new();
-            for index in 0..DOMAINS {
-                if chosen(hold.parties, index) {
-                    parties.insert(domain(index));
-                }
-            }
             held.insert(
                 host(index),
                 HeldHostname {
-                    parties,
+                    parties: chosen_domains(hold.parties),
                     serving: chosen_ingestors(hold.serving),
                     awaited: chosen_ingestors(hold.awaited),
                 },
             );
         }
         let released = chosen_ingestors(generated.released);
+        let unfinished = generated
+            .unfinished
+            .as_ref()
+            .map(GeneratedUnfinished::as_pass);
         let mut revision = RevisionRoutes {
             domains: BTreeMap::new(),
             held: held.clone(),
             released: released.clone(),
+            unfinished: unfinished.clone(),
         };
         for (domain, declared) in &domains {
             revision
@@ -479,52 +542,62 @@ impl TableCheck {
         }
         self.table.install_revision(&revision);
 
-        // What each party answers on a hostname that waits is what it answered before, route by
-        // route and source by source.
-        let mut answered = HashMap::new();
-        for (host, hostname) in &held {
-            for key in every_key() {
-                if &key.host == host {
-                    answered.insert(key.clone(), self.answered_by(&key, &hostname.parties));
-                }
-            }
-        }
+        let mut behind = BTreeSet::new();
         let mut holds = BTreeMap::new();
-        for (host, hostname) in &held {
-            let mut serving = hostname.serving.clone();
-            let mut kept = HashMap::new();
-            for key in every_key() {
-                if &key.host != host {
-                    continue;
-                }
-                for id in self.reference.reached(&key) {
-                    serving.insert(self.reference.lifetimes[&id].ingestor.clone());
-                }
-                let mut definitions = self.reference.definitions(&key);
-                definitions.retain(|domain, _| hostname.parties.contains(domain));
-                kept.insert(key, definitions);
+        if let Some(unfinished) = &unfinished {
+            behind.extend(unfinished.behind.iter().cloned());
+            for host in unfinished.passing.keys().chain(held.keys()) {
+                holds.insert(host.clone(), ReferenceHold::Pass);
             }
-            holds.insert(
-                host.clone(),
-                ReferenceHold {
-                    parties: hostname.parties.clone(),
-                    serving,
-                    awaited: hostname.awaited.clone(),
-                    kept,
-                },
-            );
+        } else {
+            for (host, hostname) in &held {
+                holds.insert(
+                    host.clone(),
+                    ReferenceHold::NextOwners(hostname.awaited.clone()),
+                );
+            }
         }
-        self.reference.installed = true;
+        let mut stays = BTreeMap::new();
+        for index in 0..HOSTS {
+            let host = host(index);
+            let mut staying = behind.clone();
+            if let Some(unfinished) = &unfinished
+                && let Some(parties) = unfinished.passing.get(&host)
+            {
+                staying.extend(parties.iter().cloned());
+            }
+            let hostname = held.get(&host);
+            if let Some(hostname) = hostname {
+                staying.extend(hostname.parties.iter().cloned());
+            }
+            stays.insert(host.clone(), self.stay(&host, staying, hostname));
+        }
+        // What each domain whose routes stay on a hostname answers there is what it answered
+        // before, route by route and source by source.
+        let mut answered = HashMap::new();
+        for key in every_key() {
+            let staying = &stays[&key.host].domains;
+            answered.insert(key.clone(), self.answered_by(&key, staying));
+        }
+        // A pass that failed leaves open whether a missing route is one its revision brings.
+        if unfinished.is_none() {
+            self.reference.installed = true;
+        }
         self.reference.domains = domains;
         self.reference.released = released;
         self.reference.held = holds;
-        // A stand-in ends once its domain declares none of its routes, shown or not.
+        self.reference.stays = stays;
+        // A stand-in ends once its domain runs the revision and declares none of its routes, shown
+        // or not.
         let mut ending = BTreeSet::new();
         for (id, lifetime) in &self.reference.lifetimes {
             if !lifetime.known || !lifetime.stands_in {
                 continue;
             }
             let domain = &lifetime.ingestor.domain;
+            if behind.contains(domain) {
+                continue;
+            }
             let declared = lifetime.keys.iter().any(|key| {
                 self.reference.definitions(key).contains_key(domain)
                     || self
@@ -544,21 +617,66 @@ impl TableCheck {
             }
         }
         for (key, before) in answered {
-            let parties = &held[&key.host].parties;
+            let staying = &self.reference.stays[&key.host].domains;
             assert_eq!(
-                self.answered_by(&key, parties),
+                self.answered_by(&key, staying),
                 before,
-                "the previous owners go on answering {key:?} as they did"
+                "the domains whose routes stay go on answering {key:?} as they did"
             );
         }
     }
 
-    /// What `parties` answer on `key` in the reference.
-    fn answered_by(&self, key: &HttpRouteKey, parties: &BTreeSet<DomainName>) -> Answered {
+    /// What stays of `host` for the domains `staying`, before a revision that plans `hostname`
+    /// there, if it holds it.
+    fn stay(
+        &self,
+        host: &str,
+        staying: BTreeSet<DomainName>,
+        hostname: Option<&HeldHostname>,
+    ) -> ReferenceStay {
+        let mut definitions = HashMap::new();
+        let mut answering = BTreeSet::new();
+        for key in every_key() {
+            if key.host != host {
+                continue;
+            }
+            for id in self.reference.reached(&key) {
+                answering.insert(self.reference.lifetimes[&id].ingestor.clone());
+            }
+            let mut stayed = self.reference.definitions(&key);
+            stayed.retain(|domain, _| staying.contains(domain));
+            definitions.insert(key, stayed);
+        }
+        // An ingestor that answered nothing there before is barred where the revision brings it to
+        // the hostname, and so is every one that the routes did not reach.
+        let mut barred = BTreeSet::new();
+        for index in 0..INGESTORS {
+            let ingestor = ingestor(index);
+            let arrives = match hostname {
+                Some(hostname) => {
+                    hostname.awaited.contains(&ingestor)
+                        && !hostname.serving.contains(&ingestor)
+                        && !answering.contains(&ingestor)
+                }
+                None => false,
+            };
+            if arrives || !self.reference.admits(host, &ingestor) {
+                barred.insert(ingestor);
+            }
+        }
+        ReferenceStay {
+            domains: staying,
+            definitions,
+            barred,
+        }
+    }
+
+    /// What `domains` answer on `key` in the reference.
+    fn answered_by(&self, key: &HttpRouteKey, domains: &BTreeSet<DomainName>) -> Answered {
         let mut definitions = self.reference.definitions(key);
-        definitions.retain(|domain, _| parties.contains(domain));
+        definitions.retain(|domain, _| domains.contains(domain));
         let mut lifetimes = self.reference.reached(key);
-        lifetimes.retain(|id| parties.contains(&self.reference.lifetimes[id].ingestor.domain));
+        lifetimes.retain(|id| domains.contains(&self.reference.lifetimes[id].ingestor.domain));
         Answered {
             definitions,
             lifetimes,
@@ -637,6 +755,7 @@ impl TableCheck {
         assert_eq!(self.table.switch(), ready);
         for host in &ready {
             self.reference.held.remove(host);
+            self.reference.stays.remove(host);
         }
         // Every hostname that did not switch keeps the very routes it had.
         for (key, before) in waiting {
@@ -722,15 +841,26 @@ impl TableCheck {
             }
         }
         assert_eq!(self.table.serving_ingestors(), serving);
-        assert_eq!(
-            self.table.held_hosts(),
-            self.reference.held.keys().cloned().collect()
-        );
+        let publishing = self.reference.publishing();
+        let mut held = BTreeSet::new();
         let mut awaited = BTreeSet::new();
-        for hold in self.reference.held.values() {
-            awaited.extend(hold.awaited.iter().cloned());
+        for (host, hold) in &self.reference.held {
+            if publishing.contains_key(host) {
+                held.insert(host.clone());
+            }
+            if let ReferenceHold::NextOwners(next_owners) = hold {
+                awaited.extend(next_owners.iter().cloned());
+            }
         }
+        assert_eq!(self.table.held_hosts(), held);
         assert_eq!(self.table.awaited_ingestors(), awaited);
+        assert_eq!(self.table.publishing_domains(), publishing);
+        for index in 0..DOMAINS {
+            let domain = domain(index);
+            let mut released = self.reference.released.clone();
+            released.retain(|ingestor| ingestor.domain == domain);
+            assert_eq!(self.table.released_ingestors(&domain), released);
+        }
         for retained in &self.retained {
             // A route that a request still holds admits through each lifetime it lists as that
             // lifetime does now, never through another owner's.
@@ -747,10 +877,12 @@ impl TableCheck {
     }
 }
 
-/// Any sequence of whole revisions, switches, source starts and source ends leaves each route with
-/// exactly the endpoints and intakes the reference derives: the revision's, or on a held hostname
-/// what its previous owners answered. A held hostname switches only once every next owner has a
-/// source on it, and nothing changes on the others when it does.
+/// Any sequence of whole revisions, passes that failed, switches, source starts and source ends
+/// leaves each route with exactly the endpoints and intakes the reference derives: the revision's,
+/// or what was there before, on a held hostname for the domains that pass it on and after a failed
+/// pass for each domain that does not run the revision. A held hostname switches only once every
+/// next owner has a source on it, never after a failed pass, and nothing changes on the others when
+/// it does.
 #[test]
 fn bolero_revisions_and_switches_publish_whole_route_sets_and_exact_intake_lifetimes() {
     bolero::check!()

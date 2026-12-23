@@ -5,8 +5,8 @@
 //! - **Owns.** Collecting what every domain execution of this node declares for one publication of
 //!   its routes, telling the planner what those routes serve, and switching a held hostname once
 //!   its next owners answer it.
-//! - **Depends on.** Installed domain executions, the endpoint route table, ingestor starts and the
-//!   hostname transfers of the installed plan.
+//! - **Depends on.** Installed domain executions, the endpoint route table, ingestor starts, the
+//!   hostname transfers of the installed plan and what a failed pass leaves as it is.
 //! - **Must not know.** Which hostnames pass between domains and why, request transport,
 //!   certificates or cluster progress.
 
@@ -24,13 +24,29 @@
 )]
 
 use error_stack::ResultExt as _;
+use nervix_revision_installation::Outstanding;
 
 use super::{
     endpoint_route_table::{DomainRoutes, RevisionRoutes, RouteVisibility},
     ingestor_start::{IngestorStartScope, ScheduledIngestorStart},
     *,
 };
-use crate::registry::{HostnameTransfers, ServedHostnames};
+use crate::registry::{HostnameTransfers, ServedHostnames, UnfinishedPass, UnfinishedPassQuestion};
+
+/// Where the hostnames that a revision moves between domains stand on this node.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum HostnameSwitch {
+    /// None is left to switch, and the node runs everything the revision holds.
+    Settled,
+    /// These just passed to their next owners, so what the previous ones kept running for them can
+    /// go.
+    Switched(BTreeSet<String>),
+    /// The revision places next owners on other nodes only. The one that places them here switches
+    /// their hostnames.
+    Waiting,
+    /// The last pass of the revision failed, so nothing passes before another one succeeds.
+    Unfinished,
+}
 
 impl Runtime {
     /// What this node serves now, which the plan of the next revision compares with the revision.
@@ -47,7 +63,7 @@ impl Runtime {
         }
     }
 
-    /// The hostnames that this node still answers with the routes of the domains that gave them up.
+    /// The hostnames that this node still answers with the routes of the domains that give them up.
     pub(crate) fn held_hostnames(&self) -> BTreeSet<String> {
         self.inner.endpoint_intake_routes.held_hosts()
     }
@@ -57,6 +73,33 @@ impl Runtime {
     /// another. A hostname of `transfers` keeps its previous owners until
     /// [`Self::switch_held_hostnames`].
     pub(super) fn publish_installed_routes(&self, transfers: &HostnameTransfers) {
+        self.publish_routes(transfers, None);
+    }
+
+    /// Publishes the routes of this node after a pass of `revision_plan` that failed. `behind` names
+    /// the domains whose executions do not run the revision, whose routes all stay as they are.
+    /// What the revision changes in the other domains shows, but for each hostname that passes to
+    /// or from a domain that is behind, which waits whole for the pass that finishes the revision.
+    pub(super) fn publish_unfinished_routes(
+        &self,
+        revision_plan: &PlannedClusterRevision,
+        behind: BTreeSet<DomainName>,
+    ) {
+        let mut statuses = BTreeMap::new();
+        for state in self.inner.domains.iter() {
+            statuses.insert(state.key().clone(), state.status.clone());
+        }
+        let unfinished = UnfinishedPassQuestion {
+            plan: revision_plan,
+            statuses: &statuses,
+            published: &self.inner.endpoint_intake_routes.publishing_domains(),
+            behind,
+        }
+        .decide();
+        self.publish_routes(&revision_plan.transfers, Some(unfinished));
+    }
+
+    fn publish_routes(&self, transfers: &HostnameTransfers, unfinished: Option<UnfinishedPass>) {
         let mut domains = BTreeMap::new();
         for execution in self.inner.executions.iter() {
             // A stopped domain publishes nothing.
@@ -91,7 +134,13 @@ impl Runtime {
             }
         }
         let mut released = BTreeSet::new();
-        for giver in transfers.givers.values() {
+        for (domain, giver) in &transfers.givers {
+            // A domain that is behind still runs its ingestors as the previous revision has them.
+            if let Some(unfinished) = &unfinished
+                && unfinished.behind.contains(domain)
+            {
+                continue;
+            }
             released.extend(giver.released_ingestors.iter().cloned());
         }
         self.inner
@@ -100,12 +149,14 @@ impl Runtime {
                 domains,
                 held: transfers.hostnames.clone(),
                 released,
+                unfinished,
             });
     }
 
-    /// Hands every held hostname whose next owners this node runs over to them, once the pass that
-    /// prepared it installed `revision`, and returns those hostnames. The next owners start here
-    /// and answer from the publication that takes the previous ones off the hostname.
+    /// Hands every held hostname whose next owners this node runs over to them, once the last pass
+    /// that began prepared it for `revision`, and answers what the node has left to do for the
+    /// revision. The next owners start here and answer from the publication that takes the previous
+    /// ones off the hostname.
     ///
     /// A hostname whose next owners the revision does not place on this node keeps waiting for the
     /// revision that does. The caller plans no revision meanwhile, since a plan compares it with
@@ -113,10 +164,12 @@ impl Runtime {
     pub(crate) async fn switch_held_hostnames(
         &self,
         revision: u64,
-    ) -> error_stack::Result<BTreeSet<String>, RuntimeError> {
+    ) -> error_stack::Result<HostnameSwitch, RuntimeError> {
         let installation = self.inner.schedule_application.lock().await;
-        if !installation.switches(revision) {
-            return Ok(BTreeSet::new());
+        match installation.outstanding(revision) {
+            Outstanding::Nothing => return Ok(HostnameSwitch::Settled),
+            Outstanding::Installation => return Ok(HostnameSwitch::Unfinished),
+            Outstanding::Switch => {}
         }
         let awaited = self.inner.endpoint_intake_routes.awaited_ingestors();
         let next_owners = IngestorStartScope::Ingestors(&awaited);
@@ -129,14 +182,15 @@ impl Runtime {
                 .change_context(RuntimeError::StartIngestors { revision })?;
         }
         let switched = self.inner.endpoint_intake_routes.switch();
-        if !switched.is_empty() {
-            info!(
-                revision,
-                hostnames = ?switched,
-                "endpoint requests for these hostnames now go to the domains that took them over"
-            );
+        if switched.is_empty() {
+            return Ok(HostnameSwitch::Waiting);
         }
-        Ok(switched)
+        info!(
+            revision,
+            hostnames = ?switched,
+            "endpoint requests for these hostnames now go to the domains that took them over"
+        );
+        Ok(HostnameSwitch::Switched(switched))
     }
 }
 

@@ -21,7 +21,7 @@
     )
 )]
 
-use std::{collections::BTreeSet, time::Duration};
+use std::time::Duration;
 
 use error_stack::ResultExt as _;
 use meticulous::ResultExt as _;
@@ -39,7 +39,7 @@ use crate::{
         CommittedRevision, InstalledSchedule, Registry, RegistryError, RegistryRevision,
         RegistryView, ViewPublication,
     },
-    runtime::{CommittedRuntimeFacts, Runtime, RuntimeError},
+    runtime::{CommittedRuntimeFacts, HostnameSwitch, Runtime, RuntimeError},
 };
 
 /// What this node's runtime applied of the committed schedule.
@@ -51,14 +51,6 @@ struct AppliedSchedule {
     /// The committed schedule each domain's execution runs, which that domain's next change is
     /// planned against.
     installed: InstalledSchedule,
-}
-
-/// How one application of a committed revision left this node.
-pub(in crate::application) struct RevisionApplication {
-    /// The hostnames that the domains which had them before the revision still answer here, with
-    /// their routes and so with their certificates.
-    pub(in crate::application) held_hostnames: BTreeSet<String>,
-    pub(in crate::application) result: error_stack::Result<(), RuntimeError>,
 }
 
 /// The process-start barrier and runtime-installation sequencer shared by every installation path.
@@ -240,16 +232,13 @@ impl RuntimeAdmission {
         runtime: &Runtime,
         local_node_id: &ClusterNodeName,
         state: &ConsensusRuntimeState,
-    ) -> RevisionApplication {
+    ) -> error_stack::Result<(), RuntimeError> {
         let mut applied = self.applied_schedule.lock().await;
         if applied
             .revision
             .is_some_and(|revision| state.revision <= revision)
         {
-            return RevisionApplication {
-                held_hostnames: runtime.held_hostnames(),
-                result: Ok(()),
-            };
+            return Ok(());
         }
         let committed = CommittedRevision {
             schedule: &state.schedule,
@@ -258,16 +247,7 @@ impl RuntimeAdmission {
         let planned = applied
             .installed
             .plan(local_node_id, committed, &runtime.served_hostnames())
-            .change_context(RuntimeError::PlanScheduleRevision);
-        let planned = match planned {
-            Ok(planned) => planned,
-            Err(error) => {
-                return RevisionApplication {
-                    held_hostnames: runtime.held_hostnames(),
-                    result: Err(error),
-                };
-            }
-        };
+            .change_context(RuntimeError::PlanScheduleRevision)?;
         let application = runtime
             .apply_planned_cluster_state(
                 local_node_id,
@@ -316,30 +296,22 @@ impl RuntimeAdmission {
                  change replaces their execution"
             );
         }
-        // A failed application published no routes of the revision, so the hostnames it was to hold
-        // still have their previous owners.
-        let held_hostnames = planned
-            .transfers
-            .hostnames
-            .into_keys()
-            .collect::<BTreeSet<_>>();
-        if application.is_ok() && held_hostnames.is_empty() {
+        application?;
+        if planned.transfers.hostnames.is_empty() {
             applied.revision = Some(state.revision);
         }
-        RevisionApplication {
-            held_hostnames,
-            result: application,
-        }
+        Ok(())
     }
 
     /// Switches the hostnames that the application of `revision` held and whose next owners this
-    /// node runs, and returns them. No revision is planned meanwhile: a plan made from what the node
-    /// served before the switch would give the hostnames back.
+    /// node runs, and answers what the node has left to do for the revision. No revision is planned
+    /// meanwhile: a plan made from what the node served before the switch would give the hostnames
+    /// back.
     pub(in crate::application) async fn switch_held_hostnames(
         &self,
         runtime: &Runtime,
         revision: u64,
-    ) -> error_stack::Result<BTreeSet<String>, RuntimeError> {
+    ) -> error_stack::Result<HostnameSwitch, RuntimeError> {
         let _planning = self.applied_schedule.lock().await;
         runtime.switch_held_hostnames(revision).await
     }
@@ -781,7 +753,6 @@ mod tests {
         admission
             .apply_planned_cluster_state(&runtime, &local, &current)
             .await
-            .result
             .assured("the empty current revision applies");
 
         let stale = ConsensusRuntimeState {
@@ -813,7 +784,6 @@ mod tests {
         admission
             .apply_planned_cluster_state(&runtime, &local, &stale)
             .await
-            .result
             .assured("a stale state does not plan or replace its predecessor");
         let applied = admission.applied_schedule.lock().await;
         assert_eq!(applied.revision, Some(2));
@@ -833,20 +803,24 @@ mod tests {
     }
 
     /// A revision that gives a hostname to another domain is complete only once the hostname passed
-    /// on. Every application until then says that its previous owner still answers it, and leaves
-    /// something to apply after the switch.
+    /// on. Every application until then leaves the hostname with its previous owner and something
+    /// to apply after the switch.
     #[nervix_primitives::test]
     async fn a_revision_that_passes_a_hostname_on_is_applied_again_after_the_switch() {
         let admission = admission();
         let node = Node::start().await;
         let apply = async |state: &ConsensusRuntimeState| {
-            let application = admission
+            admission
                 .apply_planned_cluster_state(&node.runtime, &node.name, state)
-                .await;
-            application
-                .result
+                .await
                 .assured("nothing in the revision can fail on this node");
-            application.held_hostnames
+            node.runtime.held_hostnames()
+        };
+        let switch = async |revision| {
+            admission
+                .switch_held_hostnames(&node.runtime, revision)
+                .await
+                .assured("the endpoint ingestors of the next owner start")
         };
         let applied_revision = async || admission.applied_schedule.lock().await.revision;
 
@@ -871,21 +845,16 @@ mod tests {
         }
         assert_eq!(node.answers(SHOP), given_answers("orders"));
 
-        let switched = admission
-            .switch_held_hostnames(&node.runtime, 2)
-            .await
-            .assured("the endpoint ingestors of the next owner start");
-        assert_eq!(switched, hostnames(&[SHOP]));
+        assert_eq!(
+            switch(2).await,
+            HostnameSwitch::Switched(hostnames(&[SHOP]))
+        );
         assert_eq!(node.answers(SHOP), claimed_answers("billing"));
         assert_eq!(applied_revision().await, Some(1));
 
         assert_eq!(apply(&after).await, hostnames(&[]));
         assert_eq!(applied_revision().await, Some(2));
-        let switched_again = admission
-            .switch_held_hostnames(&node.runtime, 2)
-            .await
-            .assured("nothing is left to start");
-        assert_eq!(switched_again, hostnames(&[]));
+        assert_eq!(switch(2).await, HostnameSwitch::Settled);
         assert_eq!(apply(&after).await, hostnames(&[]));
         assert_eq!(node.answers(SHOP), claimed_answers("billing"));
         node.runtime.shutdown().await;

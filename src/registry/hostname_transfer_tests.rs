@@ -9,7 +9,10 @@ use nervix_models::{
 };
 use nonzero_ext::nonzero;
 
-use super::{HeldHostname, HostnameTransferQuestion, HostnameTransfers, ServedHostnames};
+use super::{
+    HeldHostname, HostnameTransferQuestion, HostnameTransfers, ServedHostnames, UnfinishedPass,
+    UnfinishedPassQuestion,
+};
 use crate::registry::{
     ScheduleDelta,
     execution_revision::{
@@ -65,6 +68,14 @@ fn edge(vhost: &str, hostnames: &[&str], paths: &[&str], relay: &str) -> String 
         shape.push_str(&ingestor(&format!("{endpoint}_in"), &endpoint, relay));
     }
     shape
+}
+
+/// The VHOST `vhost` on `hostname`, with the endpoint `<vhost>_idle` that no ingestor reads.
+fn unread_edge(vhost: &str, hostname: &str) -> String {
+    format!(
+        "CREATE VHOST {vhost} {hostname}; CREATE HTTP ENDPOINT {vhost}_idle ON {vhost} PATH \
+         '/idle';"
+    )
 }
 
 fn ingestor(name: &str, endpoint: &str, relay: &str) -> String {
@@ -203,19 +214,70 @@ impl Node {
         self.decide_serving(&self.served())
     }
 
-    fn decide_serving(&self, served: &ServedHostnames) -> HostnameTransfers {
-        let installed = self
+    /// What the node records once it runs every installed schedule.
+    fn recorded(&self) -> InstalledSchedule {
+        let schedule = self
             .installed
             .values()
             .cloned()
             .collect::<ClusterSchedule>();
+        let planned = PlannedClusterRevision::of(&schedule)
+            .assured("the schedules of these domains have complete plans");
+        let mut installed = InstalledSchedule::default();
+        installed.record_attempt(&planned, &schedule, &running(&planned));
+        installed
+    }
+
+    /// The plan of the revision on the node, with the hostnames it holds.
+    fn plan(&self) -> PlannedClusterRevision {
+        self.recorded()
+            .plan(
+                &local(),
+                CommittedRevision {
+                    schedule: &self.desired(),
+                    domains: &self.states,
+                },
+                &self.served(),
+            )
+            .assured("the revisions of these domains have complete plans")
+    }
+
+    /// What stays as it is when a pass of `plan` leaves the domains `behind` on what they ran.
+    fn unfinished(&self, plan: &PlannedClusterRevision, behind: &[&str]) -> UnfinishedPass {
+        let mut statuses = BTreeMap::new();
+        for (domain, state) in &self.states {
+            statuses.insert(domain.clone(), state.status.clone());
+        }
+        let mut published = BTreeMap::<String, BTreeSet<DomainName>>::new();
+        for domain in self.running.keys() {
+            let revision = ExecutionRevision::from_scheduled(&self.installed[domain])
+                .assured("the installed schedules have complete plans");
+            for endpoint in revision.activation.endpoints.values() {
+                for hostname in &endpoint.hostnames {
+                    published
+                        .entry(hostname.clone())
+                        .or_default()
+                        .insert(domain.clone());
+                }
+            }
+        }
+        UnfinishedPassQuestion {
+            plan,
+            statuses: &statuses,
+            published: &published,
+            behind: domains(behind),
+        }
+        .decide()
+    }
+
+    fn decide_serving(&self, served: &ServedHostnames) -> HostnameTransfers {
         let desired = self.desired();
-        let planned = PlannedClusterRevision::between(Some(&installed), &desired)
+        let planned = PlannedClusterRevision::of(&desired)
             .assured("the revisions of these domains have complete plans");
         HostnameTransferQuestion {
             node: &local(),
             served,
-            installed: &installed,
+            installed: &self.recorded(),
             desired: &desired,
             domains: &self.states,
             revisions: &planned.domains,
@@ -283,9 +345,8 @@ fn the_previous_owner_keeps_a_hostname_that_another_domain_takes_over_in_the_sam
             endpoints(&["edge_shared", "edge_given"])
         );
         assert_eq!(
-            ScheduleDelta::between(Some(&previous), Some(&held.schedule)),
-            ScheduleDelta::Dynamic(Vec::new()),
-            "the revision dropped only what the hostname needs, so nothing of {giver} changes yet"
+            held.schedule, previous,
+            "the revision dropped only what the hostname needs, so nothing of {giver} ends yet"
         );
     }
 }
@@ -842,22 +903,12 @@ fn change_of<'plan>(
 #[test]
 fn a_revision_that_holds_a_hostname_completes_after_the_switch() {
     let node = handover("", "");
-    let serves_nothing = ServedHostnames::default();
-    let before = node
-        .installed
-        .values()
-        .cloned()
-        .collect::<ClusterSchedule>();
     let desired = node.desired();
     let committed = |schedule| CommittedRevision {
         schedule,
         domains: &node.states,
     };
-    let mut installed = InstalledSchedule::default();
-    let first = installed
-        .plan(&local(), committed(&before), &serves_nothing)
-        .assured("the schedules have complete plans");
-    installed.record_attempt(&first, &before, &running(&first));
+    let mut installed = node.recorded();
 
     let prepared = installed
         .plan(&local(), committed(&desired), &node.served())
@@ -923,6 +974,43 @@ fn a_revision_that_holds_a_hostname_completes_after_the_switch() {
     ));
 }
 
+/// A giver that gets its hostname back before it passed on runs the same schedule all along, while
+/// the committed Models its units are owned under change twice.
+#[test]
+fn a_giver_that_gets_its_hostname_back_takes_the_revision_in_place() {
+    let node = handover("", "");
+    let committed = |schedule| CommittedRevision {
+        schedule,
+        domains: &node.states,
+    };
+    let mut installed = node.recorded();
+    let released = node.desired();
+    let holding = installed
+        .plan(&local(), committed(&released), &node.served())
+        .assured("the schedules have complete plans");
+    assert_eq!(held_hostnames(&holding.transfers), [SHOP]);
+    installed.record_attempt(&holding, &released, &running(&holding));
+
+    let returned = ClusterSchedule::from_iter([
+        node.installed[&named::<DomainName>("orders")].clone(),
+        domain("billing", ""),
+    ]);
+    let returning = installed
+        .plan(&local(), committed(&returned), &node.served())
+        .assured("the schedules have complete plans");
+
+    assert!(returning.transfers.hostnames.is_empty());
+    let giver = change_of(&returning, "orders");
+    assert_eq!(
+        giver.predecessor_digest,
+        Some(change_of(&holding, "orders").revision.source_digest)
+    );
+    assert!(
+        matches!(&giver.delta, ExecutionDelta::Dynamic(updates) if updates.is_empty()),
+        "every node of the domain runs on, under the ownership the newest revision commits"
+    );
+}
+
 #[test]
 fn a_held_giver_keeps_the_ownership_fingerprints_of_the_committed_revision() {
     let shape = junction("pack", "received", "packed");
@@ -944,4 +1032,122 @@ fn a_held_giver_keeps_the_ownership_fingerprints_of_the_committed_revision() {
             );
         }
     }
+}
+
+/// `orders` gives shop.example.com up, which none of its ingestors answers, and `billing` starts
+/// with it. The plan therefore holds nothing.
+fn unread_handover() -> Node {
+    Node::default()
+        .runs(
+            domain("orders", &unread_edge("edge", SHOP)),
+            domain("orders", ""),
+        )
+        .starts(domain(
+            "billing",
+            &edge("edge", &[SHOP], &["claimed"], "received"),
+        ))
+}
+
+#[test]
+fn a_hostname_that_passes_to_or_from_a_domain_that_is_behind_waits_for_it() {
+    let node = unread_handover().runs(domain("catalog", ""), domain("catalog", ""));
+    let plan = node.plan();
+    assert!(plan.transfers.hostnames.is_empty());
+    let [orders, billing, catalog] =
+        ["orders", "billing", "catalog"].map(|name| named::<DomainName>(name));
+
+    for behind in [&["orders"][..], &["billing"], &["billing", "orders"]] {
+        let unfinished = node.unfinished(&plan, behind);
+        assert_eq!(
+            unfinished,
+            UnfinishedPass {
+                behind: domains(behind),
+                passing: BTreeMap::from([(SHOP.to_owned(), domains(&["orders", "billing"]))]),
+            }
+        );
+        assert!(unfinished.keeps(SHOP, &orders) && unfinished.keeps(SHOP, &billing));
+        assert!(!unfinished.keeps(SHOP, &catalog));
+    }
+
+    let unfinished = node.unfinished(&plan, &["catalog"]);
+    assert!(
+        unfinished.passing.is_empty(),
+        "both domains of the hostname run the revision"
+    );
+    assert!(!unfinished.keeps(SHOP, &orders) && !unfinished.keeps(SHOP, &billing));
+    assert!(
+        unfinished.keeps(SHOP, &catalog) && unfinished.keeps(DEPOT, &catalog),
+        "a domain that is behind keeps all its routes"
+    );
+}
+
+#[test]
+fn a_hostname_that_passes_between_no_domains_waits_for_none() {
+    let unread = unread_edge("edge", SHOP);
+    let released = Node::default().runs(domain("orders", &unread), domain("orders", ""));
+    let claimed = Node::default().starts(domain("billing", &unread));
+    let joined = Node::default()
+        .runs(domain("orders", &unread), domain("orders", &unread))
+        .starts(domain("billing", &unread));
+    for node in [released, claimed, joined] {
+        let plan = node.plan();
+        for behind in [&["orders"][..], &["billing"], &["catalog"]] {
+            assert_eq!(
+                node.unfinished(&plan, behind),
+                UnfinishedPass {
+                    behind: domains(behind),
+                    passing: BTreeMap::new(),
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn a_domain_that_stops_gives_its_hostnames_up_and_one_that_does_not_run_takes_none() {
+    let unread = unread_edge("edge", SHOP);
+    let stopping = Node::default()
+        .runs(domain("orders", &unread), domain("orders", &unread))
+        .starts(domain("billing", &unread))
+        .commits("orders", DomainStatus::Stopping, STARTED);
+    let unfinished = stopping.unfinished(&stopping.plan(), &["billing"]);
+    assert_eq!(
+        unfinished.passing,
+        BTreeMap::from([(SHOP.to_owned(), domains(&["orders", "billing"]))])
+    );
+
+    for status in [DomainStatus::Stopping, DomainStatus::Stopped] {
+        let node = unread_handover().commits("billing", status, STARTED);
+        let unfinished = node.unfinished(&node.plan(), &["billing"]);
+        assert!(unfinished.passing.is_empty());
+    }
+}
+
+#[test]
+fn a_hostname_the_plan_holds_already_names_its_domains() {
+    let answered = edge("edge", &[SHOP], &["given"], "received");
+    let unread = unread_edge("yard", DEPOT);
+    let node = Node::default()
+        .runs(
+            domain("orders", &format!("{answered}{unread}")),
+            domain("orders", ""),
+        )
+        .starts(domain(
+            "billing",
+            &edge("edge", &[SHOP], &["claimed"], "received"),
+        ))
+        .starts(domain(
+            "parcels",
+            &edge("yard", &[DEPOT], &["claimed"], "received"),
+        ));
+    let plan = node.plan();
+    assert_eq!(held_hostnames(&plan.transfers), [SHOP]);
+
+    let unfinished = node.unfinished(&plan, &["billing", "parcels"]);
+
+    assert_eq!(
+        unfinished.passing,
+        BTreeMap::from([(DEPOT.to_owned(), domains(&["orders", "parcels"]))]),
+        "an endpoint that the previous owner of a held hostname only goes on reading is dropped"
+    );
 }

@@ -272,6 +272,7 @@ mod held_rows_journal;
 #[cfg(test)]
 pub(crate) mod hostname_fixtures;
 mod hostname_switch;
+pub(crate) use hostname_switch::HostnameSwitch;
 mod inferencer;
 mod inferencer_admission;
 #[cfg(test)]

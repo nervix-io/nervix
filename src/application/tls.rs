@@ -777,7 +777,7 @@ impl ListenerVhosts {
         policy: &nervix_tls::OutwardTlsPolicy,
     ) -> Result<LoadedCertificates, Report<HttpsListenerError>> {
         nervix_crypto::tls::install_default_provider();
-        let mut certificates = HostnameCertificates::default();
+        let mut certificates = VhostCertificates::default();
         for (key, presented) in &self.vhosts {
             nervix_primitives::task::consume_budget().await;
             let certified_key = load_vhost_tls_materials(resource_store, &presented.resource)
@@ -791,7 +791,7 @@ impl ListenerVhosts {
             let certified_key = StdArc::new(certified_key);
             for hostname in &presented.hostnames {
                 certificates
-                    .insert(hostname, &certified_key)
+                    .insert(hostname, &key.domain, &certified_key)
                     .map_err(|source| {
                         Report::new(HttpsListenerError::Hostname {
                             domain: key.domain.clone(),
@@ -814,66 +814,107 @@ impl ListenerVhosts {
     }
 }
 
-/// The certificate each hostname presents, by the lowercase name a handshake asks for.
-#[derive(Debug, Clone, Default)]
-struct HostnameCertificates(BTreeMap<String, StdArc<CertifiedKey>>);
+/// The certificate that the TLS VHOST of each domain has for each hostname, by the lowercase name a
+/// handshake asks for.
+#[derive(Debug, Default)]
+struct VhostCertificates(BTreeMap<String, BTreeMap<DomainName, StdArc<CertifiedKey>>>);
 
-impl HostnameCertificates {
-    /// Presents `certificate` for `hostname`, replacing the one it had. Refused under the check
-    /// rustls makes of every certificate it picks by server name: the certificate must name the
-    /// hostname.
+impl VhostCertificates {
+    /// Keeps `certificate` as the one `domain` has for `hostname`. Refused under the check rustls
+    /// makes of every certificate it picks by server name: the certificate must name the hostname.
     fn insert(
         &mut self,
         hostname: &str,
+        domain: &DomainName,
         certificate: &StdArc<CertifiedKey>,
     ) -> Result<(), rustls::Error> {
         ResolvesServerCertUsingSni::new().add(hostname, CertifiedKey::clone(certificate))?;
         self.0
-            .insert(hostname.to_ascii_lowercase(), certificate.clone());
+            .entry(hostname.to_ascii_lowercase())
+            .or_default()
+            .insert(domain.clone(), certificate.clone());
         Ok(())
     }
 
-    /// These certificates, but for each hostname of `held` what `presented` has for it, which may
-    /// be none.
-    fn keeping(&self, held: &BTreeSet<String>, presented: &Self) -> Self {
-        let mut kept = self.clone();
-        for hostname in held {
-            match presented.0.get(hostname) {
-                Some(certificate) => {
-                    kept.0.insert(hostname.clone(), certificate.clone());
-                }
-                None => {
-                    kept.0.remove(hostname);
-                }
+    /// The certificate each hostname presents, after `presented`. The last domain that has one for
+    /// a hostname gives it, but a hostname of `held` stays with the domain whose certificate it
+    /// presents, or without one: a certificate this domain renewed is presented, and one it no
+    /// longer has goes on.
+    fn presenting(
+        &self,
+        held: &BTreeSet<String>,
+        presented: &HostnameCertificates,
+    ) -> HostnameCertificates {
+        let mut presenting = HostnameCertificates::default();
+        for (hostname, certificates) in &self.0 {
+            if held.contains(hostname) {
+                continue;
+            }
+            if let Some((domain, certificate)) = certificates.last_key_value() {
+                let certificate = HostnameCertificate {
+                    domain: domain.clone(),
+                    certificate: certificate.clone(),
+                };
+                presenting.0.insert(hostname.clone(), certificate);
             }
         }
-        kept
+        for hostname in held {
+            let Some(current) = presented.0.get(hostname) else {
+                continue;
+            };
+            let mut certificate = current.clone();
+            if let Some(certificates) = self.0.get(hostname)
+                && let Some(loaded) = certificates.get(&current.domain)
+            {
+                certificate.certificate = loaded.clone();
+            }
+            presenting.0.insert(hostname.clone(), certificate);
+        }
+        presenting
     }
+}
 
+/// The certificate a hostname presents, and the domain whose VHOST gives it.
+#[derive(Debug, Clone)]
+struct HostnameCertificate {
+    domain: DomainName,
+    certificate: StdArc<CertifiedKey>,
+}
+
+/// The certificate each hostname presents, by the lowercase name a handshake asks for.
+#[derive(Debug, Clone, Default)]
+struct HostnameCertificates(BTreeMap<String, HostnameCertificate>);
+
+impl HostnameCertificates {
     /// Whether every hostname presents the very same loaded certificate in both.
     fn presents_the_same_as(&self, other: &Self) -> bool {
-        self.0.len() == other.0.len()
-            && self
-                .0
-                .iter()
-                .zip(&other.0)
-                .all(|((hostname, certificate), (other, presented))| {
-                    hostname == other && StdArc::ptr_eq(certificate, presented)
-                })
+        if self.0.len() != other.0.len() {
+            return false;
+        }
+        for (hostname, presented) in &self.0 {
+            let Some(other) = other.0.get(hostname) else {
+                return false;
+            };
+            if !StdArc::ptr_eq(&presented.certificate, &other.certificate) {
+                return false;
+            }
+        }
+        true
     }
 }
 
 impl ResolvesServerCert for HostnameCertificates {
     fn resolve(&self, client_hello: ClientHello<'_>) -> Option<StdArc<CertifiedKey>> {
         let hostname = client_hello.server_name()?;
-        self.0.get(hostname).cloned()
+        let presented = self.0.get(hostname)?;
+        Some(presented.certificate.clone())
     }
 }
 
 /// What an installation loaded and checked, which leaves nothing that can fail for a hostname that
 /// presents its certificate later.
 struct LoadedCertificates {
-    certificates: HostnameCertificates,
+    certificates: VhostCertificates,
     /// Every configuration that presents certificates starts from this one. Each is a new one, so
     /// no handshake resumes a session that another certificate authenticated.
     configuration: ConfigBuilder<ServerConfig, WantsServerCert>,
@@ -893,8 +934,8 @@ struct ListenerInstallation {
     vhosts: ListenerVhosts,
     /// What that installation loaded, absent before the first that found a TLS VHOST.
     loaded: Option<LoadedCertificates>,
-    /// What the current server configuration presents. A hostname whose previous owner still
-    /// answers it presents that owner's certificate instead of the loaded one.
+    /// What the current server configuration presents. A hostname that the domain which gives it up
+    /// still answers presents that domain's certificate.
     presented: HostnameCertificates,
     /// The latest installation attempt, absent before this process attempted one.
     latest: Option<HttpsListenerInstallation>,
@@ -904,10 +945,10 @@ struct ListenerInstallation {
 ///
 /// Every node installs them from the TLS VHOSTs of the runtime state it applies, so all listeners
 /// present the certificates of the same revision. A hostname that the revision hands to another
-/// domain keeps the certificate of the domain that still answers it here, and changes it once the
-/// node switched its routes. Established connections keep the session they negotiated; only new
-/// handshakes see a change. A failed installation leaves the certificates already presented in
-/// place and is reported for the revision that asked for it.
+/// domain stays with the certificate of the domain that still answers it here, and changes to the
+/// next one's once the node switched its routes. Established connections keep the session they
+/// negotiated; only new handshakes see a change. A failed installation leaves the certificates
+/// already presented in place and is reported for the revision that asked for it.
 #[derive(Clone)]
 pub(in crate::application) struct HttpsListenerCertificates {
     inner: Arc<HttpsListenerCertificatesInner>,
@@ -964,8 +1005,8 @@ impl HttpsListenerCertificates {
     }
 
     /// Presents the TLS VHOSTs of the runtime state at `revision`, while each hostname of `held`,
-    /// which its previous owner still answers on this node, keeps the certificate it presents until
-    /// [`Self::present`] releases it.
+    /// which the domain that gives it up still answers on this node, stays with the domain whose
+    /// certificate it presents until [`Self::present`] releases it.
     ///
     /// An unchanged set of VHOSTs is not loaded again. Each revision is attempted once: a node
     /// applies one revision from several paths, and the outcome its first attempt reported is the
@@ -985,9 +1026,9 @@ impl HttpsListenerCertificates {
         attempt
     }
 
-    /// Presents every certificate the latest successful installation loaded, except that each
-    /// hostname of `held` keeps the one it presents. The installation checked all of them, so this
-    /// cannot fail.
+    /// Presents the certificates the latest successful installation loaded, while each hostname of
+    /// `held` stays with the domain whose certificate it presents. The installation checked all of
+    /// them, so this cannot fail.
     pub(in crate::application) async fn present(&self, held: &BTreeSet<String>) {
         let mut installation = self.inner.installation.lock().await;
         self.present_holding(&mut installation, held);
@@ -997,7 +1038,9 @@ impl HttpsListenerCertificates {
         let Some(loaded) = &installation.loaded else {
             return;
         };
-        let presented = loaded.certificates.keeping(held, &installation.presented);
+        let presented = loaded
+            .certificates
+            .presenting(held, &installation.presented);
         if presented.presents_the_same_as(&installation.presented) {
             return;
         }
@@ -1904,6 +1947,7 @@ mod tests {
         drop(service);
         std::fs::remove_dir_all(&path).expect("the test database directory is removed");
     }
+
     /// Writes a usable bundle, whose certificate names `hostname`, into version 1 of `domain`'s
     /// `tls_bundle` resource and returns that certificate.
     fn write_bundle_naming(
@@ -1911,10 +1955,24 @@ mod tests {
         domain: &str,
         hostname: &str,
     ) -> CertificateDer<'static> {
+        write_bundle_version_naming(resource_store, domain, 1, hostname)
+    }
+
+    /// Writes a usable bundle, whose certificate names `hostname`, into `version` of `domain`'s
+    /// `tls_bundle` resource and returns that certificate.
+    fn write_bundle_version_naming(
+        resource_store: &ResourceStore,
+        domain: &str,
+        version: u64,
+        hostname: &str,
+    ) -> CertificateDer<'static> {
         let identity = rcgen::generate_simple_self_signed(vec![hostname.to_owned()])
             .expect("the fixture certificate is generated");
-        let content =
-            resource_store.content_root(&ResourceId::new(named(domain), named("tls_bundle"), 1));
+        let content = resource_store.content_root(&ResourceId::new(
+            named(domain),
+            named("tls_bundle"),
+            version,
+        ));
         std::fs::create_dir_all(&content).expect("the fixture bundle directory is created");
         // The certificate signs itself, so it is its own authority.
         for path in [VHOST_TLS_CA_PATH, VHOST_TLS_CERT_PATH] {
@@ -2142,6 +2200,55 @@ mod tests {
         std::fs::remove_dir_all(&path).expect("the test database directory is removed");
     }
 
+    /// The domain that still answers the hostname renews its certificate while the next owner's is
+    /// already loaded. New connections get the renewed one at once, and the next owner's only once
+    /// the node switched the routes.
+    #[nervix_primitives::test]
+    async fn a_held_hostname_presents_the_renewed_certificate_of_the_domain_that_answers_it() {
+        let TestService { service, path, .. } = build_test_service(false).await;
+        let certificates = service.inner.https_certificates.clone();
+        let resource_store = &service.inner.resource_store;
+        let hostname = "shop.example.com";
+        let given = write_bundle_naming(resource_store, "orders", hostname);
+        let renewed = write_bundle_version_naming(resource_store, "orders", 2, hostname);
+        let claimed = write_bundle_naming(resource_store, "parcels", hostname);
+        let client = ListenerClient::trusting(&[&given, &renewed, &claimed]);
+        let presenting = |version: u64| ("orders", vec![vhost("edge", hostname, Some(version))]);
+        let claiming = || ("parcels", vec![vhost("edge", hostname, Some(1))]);
+        let held = BTreeSet::from([hostname.to_owned()]);
+
+        certificates
+            .install(1, &cluster_schedule(vec![presenting(1)]), &BTreeSet::new())
+            .await
+            .expect("the bundle of the first owner loads");
+        certificates
+            .install(2, &cluster_schedule(vec![presenting(1), claiming()]), &held)
+            .await
+            .expect("the bundles of both owners load");
+        assert_eq!(
+            client.connect(&certificates, hostname),
+            Some(Connected::anew(&given))
+        );
+
+        certificates
+            .install(3, &cluster_schedule(vec![presenting(2), claiming()]), &held)
+            .await
+            .expect("the renewed bundle loads");
+        assert_eq!(
+            client.connect(&certificates, hostname),
+            Some(Connected::anew(&renewed))
+        );
+
+        certificates.present(&BTreeSet::new()).await;
+        assert_eq!(
+            client.connect(&certificates, hostname),
+            Some(Connected::anew(&claimed))
+        );
+
+        drop(service);
+        std::fs::remove_dir_all(&path).expect("the test database directory is removed");
+    }
+
     /// A later revision whose installation fails while the hostname is held changes nothing that is
     /// presented, and the hostname still gets the certificate loaded for its next owner.
     #[nervix_primitives::test]
@@ -2174,10 +2281,11 @@ mod tests {
             .install(2, &next_owner, &held)
             .await
             .expect("the bundle of the next owner loads");
-        certificates
+        let error = certificates
             .install(3, &unavailable, &held)
             .await
             .expect_err("the second version has no bundle on this node");
+        assert!(format!("{error:#}").contains("tls_bundle@2"), "{error:#}");
         assert_eq!(
             client.connect(&certificates, "shop.example.com"),
             Some(Connected::anew(&given))

@@ -1,11 +1,11 @@
 //! Which committed revision one node's runtime installed, which one a pass may install next, and
-//! which revision's prepared hostnames the node may switch to.
+//! what the node still has to do for a revision.
 //!
 //! Layer: decisions.
 //!
 //! - **Owns.** The order of the revisions a node installs: the newest one a pass finished, whether
-//!   that pass left hostnames waiting for their next owners, and when those hostnames may no longer
-//!   be switched.
+//!   that pass left hostnames waiting for their next owners, and whether those may be switched or
+//!   the revision has to be installed again first.
 //! - **Depends on.** Nothing.
 //! - **Must not know.** What a revision holds, how a pass installs it, which hostnames wait and for
 //!   whom, or the lock its caller keeps it under.
@@ -17,4 +17,4 @@
 
 mod installation;
 
-pub use installation::{RevisionInstallation, RevisionPass};
+pub use installation::{Outstanding, RevisionInstallation, RevisionPass};

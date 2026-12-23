@@ -1,6 +1,6 @@
 //! Prove the order of revisions over every short sequence of passes at full width.
 
-use super::RevisionInstallation;
+use super::{Outstanding, RevisionInstallation};
 
 const MAX_PASSES: u8 = 4;
 
@@ -116,6 +116,8 @@ fn a_node_never_goes_back_to_a_revision_it_passed() {
     );
 }
 
+/// The node switches the hostnames of a revision only while the last pass prepared them, and takes a
+/// revision for one it runs only when nothing of it is left: never after a pass of it that failed.
 #[kani::proof]
 #[kani::unwind(6)]
 fn only_the_last_pass_lets_its_own_hostnames_switch() {
@@ -128,7 +130,7 @@ fn only_the_last_pass_lets_its_own_hostnames_switch() {
         }) = history.last
         {
             kani::assert(
-                installation.switches(revision),
+                installation.outstanding(revision) == Outstanding::Switch,
                 "the hostnames the last pass prepared may be switched",
             );
             refused_kept |= previous == Some(revision);
@@ -137,22 +139,37 @@ fn only_the_last_pass_lets_its_own_hostnames_switch() {
     });
 
     let asked: u64 = kani::any();
+    let outstanding = installation.outstanding(asked);
     kani::assert(
-        installation.switches(asked) == history.prepared_last(asked),
+        (outstanding == Outstanding::Switch) == history.prepared_last(asked),
         "hostnames are switched only for the revision the last pass prepared them for",
     );
+    kani::assert(
+        (outstanding == Outstanding::Nothing) != installation.admits(asked),
+        "nothing is outstanding exactly for a revision that no pass installs any more",
+    );
+    if let Some(LastPass {
+        revision,
+        end: End::Fail,
+    }) = history.last
+    {
+        kani::assert(
+            installation.outstanding(revision) == Outstanding::Installation,
+            "a revision whose last pass failed is installed again",
+        );
+    }
 
     let failed_last = matches!(history.last, Some(LastPass { end: End::Fail, .. }));
     kani::cover!(
-        installation.switches(asked),
+        outstanding == Outstanding::Switch,
         "prepared hostnames are switched"
     );
     kani::cover!(
-        failed_last && history.installed.is_some() && history.completed.is_none(),
-        "a failed pass follows one that prepared hostnames"
+        failed_last && history.installed == Some(asked) && outstanding == Outstanding::Installation,
+        "a failed pass leaves a revision whose hostnames were prepared to be installed again"
     );
     kani::cover!(
-        history.completed.is_some() && installation.switches(asked),
+        history.completed.is_some() && outstanding == Outstanding::Switch,
         "hostnames are prepared after a completed revision"
     );
     kani::cover!(refused_kept, "a refused revision leaves prepared hostnames");

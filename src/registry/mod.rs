@@ -106,7 +106,9 @@ pub(crate) use execution_revision::{
     PlannedDomainChange, inferencer_model_fingerprint,
 };
 pub(crate) use graph::{ActiveGraph, EdgeKind};
-pub(crate) use hostname_transfer::{HeldHostname, HostnameTransfers, ServedHostnames};
+pub(crate) use hostname_transfer::{
+    HeldHostname, HostnameTransfers, ServedHostnames, UnfinishedPass, UnfinishedPassQuestion,
+};
 pub(crate) use ingestor_plan::{
     ClientIngestorPlan, ClientIngestorStartPlan, EndpointIntakeStartPlan, EndpointRequestPlan,
     HttpEndpointIngestorStartPlan, HttpIngestorStartPlan, HttpRequestIngestorStartPlan,

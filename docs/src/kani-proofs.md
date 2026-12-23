@@ -143,12 +143,14 @@ its key. One wrong comparison at equal or neighboring incarnations either destro
 present branch saved or lets a branch read the state of a lifetime that has ended. The proofs compare
 the rule with equality and with comparisons widened to `u128`, for every pair of incarnations, as
 well as for unparametrized work and for state that names none. The order of installed revisions
-decides which committed revision a node may install next, and whether the hostnames that a pass left
-with their previous owners may still go to the next ones. One wrong comparison at equal revisions
-installs an older revision over a newer one, leaves a hostname with its previous owner for good, or
-hands it over although a later pass changed what it was prepared from. Requests are then admitted by
-a domain that no longer has the hostname, or by one that cannot process them. The proofs record what
-each pass did apart from the production state and hold every answer to that record.
+decides which committed revision a node may install next, whether the hostnames that a pass left with
+their previous owners may still go to the next ones, and whether anything of a revision is left to
+do. One wrong comparison at equal revisions installs an older revision over a newer one, leaves a
+hostname with its previous owner for good, or hands it over although a later pass changed what it
+was prepared from. Requests are then admitted by a domain that no longer has the hostname, or by one
+that cannot process them. A revision whose latest pass failed, taken for a finished one, leaves a
+dropped ingestor running. The proofs record what each pass did apart from the production state and
+hold every answer to that record.
 
 ### Where Another Method Owns The Claim
 

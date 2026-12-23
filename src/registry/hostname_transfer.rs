@@ -5,7 +5,8 @@
 //!
 //! - **Owns.** Comparing the ingestors that answer each hostname on one node with the ones a
 //!   committed revision gives the hostname to; which hostnames therefore keep their previous owners
-//!   for now, and whom each waits for; and the schedule a previous owner runs meanwhile.
+//!   for now, and whom each waits for; the schedule a previous owner runs meanwhile; and which
+//!   routes stay as they are when the node could not bring every domain to the revision.
 //! - **Depends on.** Scheduled vocabulary, the plans of the revision's domains, how rows travel
 //!   through a schedule and the classification of schedule changes.
 //! - **Must not know.** How a hostname is published or switched, runtime tasks, listeners or
@@ -20,6 +21,11 @@
 //! definitions they read. It can go on only while the revision leaves everything behind those
 //! ingestors in place: a node the revision drops is destroyed with the rows it holds, so a request
 //! accepted into a graph that lost a part would be answered and then lost.
+//!
+//! A node takes a revision one domain after another, and a domain that fails keeps the ones after
+//! it from the revision. What the revision changes in the domains that did take it is published all
+//! the same, since a domain can go on failing for long. A hostname that passes to or from a domain
+//! that is still behind waits for it, so neither of the two shows without the other.
 
 #![cfg_attr(
     nervix_lint,
@@ -36,7 +42,9 @@ use nervix_primitives::sync::Arc;
 
 use super::{
     ScheduleDelta,
-    execution_revision::{ExecutionRevision, PlannedDomainChange},
+    execution_revision::{
+        ExecutionRevision, InstalledSchedule, PlannedClusterRevision, PlannedDomainChange,
+    },
     references::ConfigurationReferences,
     swap_stop_order::RecordFlow,
 };
@@ -86,12 +94,34 @@ pub(crate) struct HostnameTransfers {
     pub(crate) givers: BTreeMap<DomainName, HeldGiver>,
 }
 
+/// What stays as it is on a node that could not bring every domain to a revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnfinishedPass {
+    /// The domains whose executions do not run the revision. All their routes stay.
+    pub(crate) behind: BTreeSet<DomainName>,
+    /// The hostnames that pass between domains of which at least one is behind, with those domains.
+    /// The routes each of them has on the hostname stay.
+    pub(crate) passing: BTreeMap<String, BTreeSet<DomainName>>,
+}
+
+/// What decides which routes a pass that failed leaves as they are.
+pub(crate) struct UnfinishedPassQuestion<'a> {
+    /// The plan of the pass.
+    pub(crate) plan: &'a PlannedClusterRevision,
+    /// The committed status of each domain of the revision.
+    pub(crate) statuses: &'a BTreeMap<DomainName, DomainStatus>,
+    /// The domains with a route on each hostname now.
+    pub(crate) published: &'a BTreeMap<String, BTreeSet<DomainName>>,
+    /// The domains whose executions do not run the revision.
+    pub(crate) behind: BTreeSet<DomainName>,
+}
+
 /// What decides the hostname transfers of one revision on one node.
 pub(in crate::registry) struct HostnameTransferQuestion<'a> {
     pub(in crate::registry) node: &'a ClusterNodeName,
     pub(in crate::registry) served: &'a ServedHostnames,
     /// The schedule each domain's execution runs on this node.
-    pub(in crate::registry) installed: &'a ClusterSchedule,
+    pub(in crate::registry) installed: &'a InstalledSchedule,
     pub(in crate::registry) desired: &'a ClusterSchedule,
     /// The committed state of every domain of the revision.
     pub(in crate::registry) domains: &'a BTreeMap<DomainName, DomainState>,
@@ -246,9 +276,8 @@ impl<'a> HostnameTransferQuestion<'a> {
             let Some(state) = self.domains.get(domain) else {
                 continue;
             };
-            match state.status {
-                DomainStatus::Running | DomainStatus::Paused => {}
-                DomainStatus::Stopping | DomainStatus::Stopped => continue,
+            if !publishes_routes(&state.status) {
+                continue;
             }
             for plan in change.revision.entrypoints.ingestors() {
                 let Some(endpoint) = plan.endpoint() else {
@@ -417,6 +446,90 @@ impl Giver<'_> {
             released_ingestors,
             released_endpoints,
         })
+    }
+}
+
+impl UnfinishedPassQuestion<'_> {
+    pub(crate) fn decide(self) -> UnfinishedPass {
+        let declared = self.declared();
+        let mut passing = BTreeMap::new();
+        for (hostname, publishing) in self.published {
+            // The plan already named the domains of a hostname it holds.
+            if self.plan.transfers.hostnames.contains_key(hostname) {
+                continue;
+            }
+            let Some(next) = declared.get(hostname.as_str()) else {
+                continue;
+            };
+            let givers = publishing
+                .difference(next)
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            let claimants = next
+                .difference(publishing)
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            if givers.is_empty() || claimants.is_empty() {
+                continue;
+            }
+            if givers.is_disjoint(&self.behind) && claimants.is_disjoint(&self.behind) {
+                continue;
+            }
+            let mut parties = givers;
+            parties.extend(claimants);
+            passing.insert(hostname.clone(), parties);
+        }
+        UnfinishedPass {
+            behind: self.behind,
+            passing,
+        }
+    }
+
+    /// The domains the revision gives a route on each hostname.
+    fn declared(&self) -> BTreeMap<&str, BTreeSet<DomainName>> {
+        let mut declared = BTreeMap::<&str, BTreeSet<DomainName>>::new();
+        for (domain, change) in &self.plan.domains {
+            let Some(status) = self.statuses.get(domain) else {
+                continue;
+            };
+            if !publishes_routes(status) {
+                continue;
+            }
+            let giver = self.plan.transfers.givers.get(domain);
+            for (name, endpoint) in &change.revision.activation.endpoints {
+                if giver.is_some_and(|giver| giver.released_endpoints.contains(name)) {
+                    continue;
+                }
+                for hostname in &endpoint.hostnames {
+                    declared
+                        .entry(hostname.as_str())
+                        .or_default()
+                        .insert(domain.clone());
+                }
+            }
+        }
+        declared
+    }
+}
+
+/// Whether requests resolve the routes of a domain with this committed status.
+fn publishes_routes(status: &DomainStatus) -> bool {
+    match status {
+        DomainStatus::Running | DomainStatus::Paused => true,
+        DomainStatus::Stopping | DomainStatus::Stopped => false,
+    }
+}
+
+impl UnfinishedPass {
+    /// Whether the routes `domain` has on `hostname` stay as they are.
+    pub(crate) fn keeps(&self, hostname: &str, domain: &DomainName) -> bool {
+        if self.behind.contains(domain) {
+            return true;
+        }
+        match self.passing.get(hostname) {
+            Some(parties) => parties.contains(domain),
+            None => false,
+        }
     }
 }
 

@@ -1,4 +1,4 @@
-//! The revisions one node admits and the prepared hostnames it may switch.
+//! The revisions one node admits and what it still has to do for each.
 //!
 //! Layer: test harness.
 //!
@@ -51,7 +51,9 @@ fn a_completed_revision_admits_only_a_newer_one() {
     assert!(!installation.admits(7));
     assert!(installation.begin(7).is_none());
     assert!(installation.admits(8));
-    assert!(!installation.switches(7));
+    assert_eq!(installation.outstanding(6), Outstanding::Nothing);
+    assert_eq!(installation.outstanding(7), Outstanding::Nothing);
+    assert_eq!(installation.outstanding(8), Outstanding::Installation);
 }
 
 /// The hostnames of a prepared revision may be switched, and the revision is installed again to
@@ -59,34 +61,38 @@ fn a_completed_revision_admits_only_a_newer_one() {
 #[test]
 fn a_prepared_revision_may_switch_and_is_installed_again() {
     let mut installation = prepared(7);
-    assert!(installation.switches(7));
-    assert!(!installation.switches(6));
-    assert!(!installation.switches(8));
+    assert_eq!(installation.outstanding(6), Outstanding::Nothing);
+    assert_eq!(installation.outstanding(7), Outstanding::Switch);
+    assert_eq!(installation.outstanding(8), Outstanding::Installation);
     assert!(!installation.admits(6));
 
     let Some(pass) = installation.begin(7) else {
         unreachable!("hostnames of the installed revision still wait");
     };
     pass.complete();
-    assert!(!installation.switches(7));
+    assert_eq!(installation.outstanding(7), Outstanding::Nothing);
     assert!(!installation.admits(7));
 }
 
 /// A pass that fails may have changed the domains the hostnames were prepared from, so they wait
-/// for the next pass that finishes. The revision before the failed one stays the installed one.
+/// for the next pass that finishes, whichever revision failed. The revision before the failed one
+/// stays the installed one.
 #[test]
 fn a_failed_pass_records_nothing_and_ends_what_was_prepared() {
-    let mut installation = prepared(7);
-    drop(installation.begin(9));
-    assert!(!installation.switches(7));
-    assert!(!installation.switches(9));
-    assert!(installation.admits(7));
-    assert!(installation.admits(9));
+    for failed in [7, 9] {
+        let mut installation = prepared(7);
+        drop(installation.begin(failed));
+        assert_eq!(installation.outstanding(7), Outstanding::Installation);
+        assert_eq!(installation.outstanding(failed), Outstanding::Installation);
+        assert!(installation.admits(7));
+        assert!(installation.admits(failed));
+    }
 
     let mut installation = completed(7);
     drop(installation.begin(9));
     assert!(!installation.admits(7));
     assert!(installation.admits(8));
+    assert_eq!(installation.outstanding(7), Outstanding::Nothing);
 }
 
 /// A refused revision is no pass, so it leaves what is prepared as it is.
@@ -94,5 +100,5 @@ fn a_failed_pass_records_nothing_and_ends_what_was_prepared() {
 fn a_refused_revision_leaves_what_is_prepared() {
     let mut installation = prepared(7);
     assert!(installation.begin(6).is_none());
-    assert!(installation.switches(7));
+    assert_eq!(installation.outstanding(7), Outstanding::Switch);
 }

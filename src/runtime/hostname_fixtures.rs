@@ -30,6 +30,8 @@ pub(crate) const PATHS: [&str; 4] = ["/shared", "/given", "/claimed", "/idle"];
 #[derive(Clone, Copy)]
 pub(crate) enum Reader {
     Here,
+    /// On this node, by the ingestor of this name.
+    Named(&'static str),
     /// On another node alone, as a revision places it that was planned while this node was away.
     Elsewhere,
     /// No ingestor reads the endpoint.
@@ -81,6 +83,15 @@ pub(crate) fn claimed(hostname: &'static str, reader: Reader) -> [Site; 2] {
     ]
 }
 
+/// The endpoint `/shared` of `hostname`, which the ingestor `intake` reads on this node.
+pub(crate) fn shared(hostname: &'static str, intake: &'static str) -> [Site; 1] {
+    [Site {
+        hostname,
+        path: "/shared",
+        reader: Reader::Named(intake),
+    }]
+}
+
 /// The name of the VHOST for `hostname`, its first label.
 fn vhost_of(hostname: &str) -> &str {
     match hostname.split_once('.') {
@@ -130,13 +141,17 @@ pub(crate) fn graph(name: &str, sites: &[Site]) -> ScheduledDomain {
             kind: nervix_models::EndpointKind::Http,
         })));
         let place = match site.reader {
-            Reader::Here => named::<ClusterNodeName>("node-1"),
+            Reader::Here | Reader::Named(_) => named::<ClusterNodeName>("node-1"),
             Reader::Elsewhere => named::<ClusterNodeName>("node-2"),
             Reader::Nobody => continue,
         };
+        let intake = match site.reader {
+            Reader::Named(intake) => intake.to_string(),
+            Reader::Here | Reader::Elsewhere | Reader::Nobody => format!("{endpoint}_intake"),
+        };
         let ingestor = scheduled_model(Model::Ingestor(CreateIngestor {
             labels: Default::default(),
-            name: named(&format!("{endpoint}_intake")),
+            name: named(&intake),
             output_routes: with_inherit_all(ProcessorOutputs::single(named("events")))
                 .with_flush_policy(FlushPolicy::Immediate)
                 .with_parametrization(RouteParametrization::Unparametrized),

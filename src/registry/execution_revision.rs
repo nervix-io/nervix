@@ -503,7 +503,7 @@ impl ExecutionRevision {
                 .change_context_lazy(|| ExecutionRevisionError::MessageErrors {
                     domain: domain.clone(),
                 })?;
-        let source_digest = Self::source_digest(scheduled)?;
+        let source_digest = Self::source_digest(scheduled, &owned_models)?;
         let nodes = scheduled
             .nodes()
             .map(|placed| {
@@ -555,9 +555,12 @@ impl ExecutionRevision {
         owned
     }
 
-    /// Non-security BLAKE3: identifies the trusted schedule used to construct one execution revision.
+    /// Non-security BLAKE3: identifies the trusted schedule used to construct one execution revision
+    /// and the committed Models its units are owned under. A domain that goes on answering for a
+    /// hostname it gave up can keep its schedule while the committed Models change.
     fn source_digest(
         scheduled: &ScheduledDomain,
+        owned_models: &OwnedModels,
     ) -> error_stack::Result<[u8; 32], ExecutionRevisionError> {
         // JSON object keys cannot encode NodeRef or numbered Unit values. Preserve the complete
         // ordered schedule as pairs at both map boundaries.
@@ -601,6 +604,7 @@ impl ExecutionRevision {
         })?;
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"nervix/execution-revision/source-schedule");
+        hasher.update(owned_models.whole());
         hasher.update(&encoded);
         Ok(*hasher.finalize().as_bytes())
     }
@@ -620,29 +624,11 @@ pub(crate) struct PlannedClusterRevision {
 }
 
 impl PlannedClusterRevision {
-    pub(crate) fn between(
-        existing: Option<&ClusterSchedule>,
+    /// The plans of `desired` for a node that runs none of its domains.
+    pub(crate) fn of(
         desired: &ClusterSchedule,
     ) -> error_stack::Result<Self, ExecutionRevisionError> {
-        let mut domains = BTreeMap::new();
-        for (domain, scheduled) in &desired.domains {
-            let previous = existing.and_then(|schedule| schedule.domain(domain));
-            let revision = ExecutionRevision::from_scheduled(scheduled)?;
-            let predecessor_digest = previous.map(ExecutionRevision::source_digest).transpose()?;
-            let delta = ExecutionDelta::between(previous, Some(scheduled));
-            domains.insert(
-                domain.clone(),
-                PlannedDomainChange {
-                    revision,
-                    predecessor_digest,
-                    delta,
-                },
-            );
-        }
-        Ok(Self {
-            domains,
-            transfers: HostnameTransfers::default(),
-        })
+        InstalledSchedule::default().changes(desired)
     }
 
     /// The schedule `domain`'s execution runs once it runs its change of this plan of `desired`.
@@ -666,8 +652,18 @@ pub(crate) struct CommittedRevision<'a> {
     pub(crate) domains: &'a BTreeMap<DomainName, DomainState>,
 }
 
-/// The committed schedule this node's runtime runs, domain by domain: for each domain with an
-/// installed execution, the committed schedule that execution was built from.
+/// What one domain's execution on this node runs.
+#[derive(Debug)]
+struct InstalledDomain {
+    /// The schedule the execution was built from.
+    schedule: ScheduledDomain,
+    /// The source digest of the execution's revision.
+    digest: [u8; 32],
+}
+
+/// The schedule this node's runtime runs, domain by domain: for each domain with an installed
+/// execution, the schedule that execution was built from. It is the committed one, except for a
+/// domain that goes on answering for a hostname the committed one takes from it.
 ///
 /// A node applies a cluster revision one domain after another and records the revision as applied
 /// only once every domain took it. An attempt that fails part way leaves the domains it already
@@ -676,7 +672,7 @@ pub(crate) struct CommittedRevision<'a> {
 /// reaches a domain a failed attempt moved forward in place, as it reaches every other domain.
 #[derive(Debug, Default)]
 pub(crate) struct InstalledSchedule {
-    domains: ClusterSchedule,
+    domains: BTreeMap<DomainName, InstalledDomain>,
 }
 
 /// What one attempt to apply a planned revision left installed.
@@ -691,6 +687,59 @@ pub(crate) struct InstalledAttempt {
 }
 
 impl InstalledSchedule {
+    /// The schedule the execution of `domain` on this node was built from.
+    pub(in crate::registry) fn domain(&self, domain: &DomainName) -> Option<&ScheduledDomain> {
+        let installed = self.domains.get(domain)?;
+        Some(&installed.schedule)
+    }
+
+    /// The change that brings each domain of `desired` to it from what its execution runs.
+    fn changes(
+        &self,
+        desired: &ClusterSchedule,
+    ) -> error_stack::Result<PlannedClusterRevision, ExecutionRevisionError> {
+        let mut domains = BTreeMap::new();
+        for (domain, scheduled) in &desired.domains {
+            let revision = ExecutionRevision::from_scheduled(scheduled)?;
+            domains.insert(domain.clone(), self.change(domain, scheduled, revision));
+        }
+        Ok(PlannedClusterRevision {
+            domains,
+            transfers: HostnameTransfers::default(),
+        })
+    }
+
+    /// The change that brings `domain` to `revision`, which was built from `scheduled`.
+    fn change(
+        &self,
+        domain: &DomainName,
+        scheduled: &ScheduledDomain,
+        revision: Arc<ExecutionRevision>,
+    ) -> PlannedDomainChange {
+        let Some(installed) = self.domains.get(domain) else {
+            return PlannedDomainChange {
+                revision,
+                predecessor_digest: None,
+                delta: ExecutionDelta::between(None, Some(scheduled)),
+            };
+        };
+        let delta = if installed.digest == revision.source_digest {
+            ExecutionDelta::Unchanged
+        } else {
+            match ExecutionDelta::between(Some(&installed.schedule), Some(scheduled)) {
+                // The committed Models changed beside a schedule that stays, so the execution
+                // takes the revision, whose units they own, in place.
+                ExecutionDelta::Unchanged => ExecutionDelta::Dynamic(Vec::new()),
+                delta => delta,
+            }
+        };
+        PlannedDomainChange {
+            revision,
+            predecessor_digest: Some(installed.digest),
+            delta,
+        }
+    }
+
     /// Plans `committed` on `node` against the schedule each domain's execution runs. A hostname the
     /// revision hands to another domain keeps the owners `served` names until the next ones answer,
     /// and the domains that give it up are planned to what they run meanwhile.
@@ -700,29 +749,19 @@ impl InstalledSchedule {
         committed: CommittedRevision<'_>,
         served: &ServedHostnames,
     ) -> error_stack::Result<PlannedClusterRevision, ExecutionRevisionError> {
-        let mut planned = PlannedClusterRevision::between(Some(&self.domains), committed.schedule)?;
+        let mut planned = self.changes(committed.schedule)?;
         let transfers = HostnameTransferQuestion {
             node,
             served,
-            installed: &self.domains,
+            installed: self,
             desired: committed.schedule,
             domains: committed.domains,
             revisions: &planned.domains,
         }
         .decide();
         for (domain, giver) in &transfers.givers {
-            let installed = self.domains.domain(domain);
-            let predecessor_digest = installed
-                .map(ExecutionRevision::source_digest)
-                .transpose()?;
-            planned.domains.insert(
-                domain.clone(),
-                PlannedDomainChange {
-                    revision: giver.revision.clone(),
-                    predecessor_digest,
-                    delta: ExecutionDelta::between(installed, Some(&giver.schedule)),
-                },
-            );
+            let change = self.change(domain, &giver.schedule, giver.revision.clone());
+            planned.domains.insert(domain.clone(), change);
         }
         planned.transfers = transfers;
         Ok(planned)
@@ -744,7 +783,7 @@ impl InstalledSchedule {
         desired: &ClusterSchedule,
         installed: &BTreeMap<DomainName, [u8; 32]>,
     ) -> InstalledAttempt {
-        let mut domains = BTreeMap::new();
+        let mut before = std::mem::take(&mut self.domains);
         let mut attempt = InstalledAttempt::default();
         for (domain, digest) in installed {
             let runs = match planned.domains.get(domain) {
@@ -752,23 +791,25 @@ impl InstalledSchedule {
                     if change.predecessor_digest != Some(*digest) {
                         attempt.advanced.push(domain.clone());
                     }
-                    planned.schedule_of(domain, desired)
+                    planned
+                        .schedule_of(domain, desired)
+                        .map(|schedule| InstalledDomain {
+                            schedule: schedule.clone(),
+                            digest: *digest,
+                        })
                 }
-                Some(change) if change.predecessor_digest == Some(*digest) => {
-                    self.domains.domain(domain)
-                }
+                Some(change) if change.predecessor_digest == Some(*digest) => before.remove(domain),
                 Some(_) => {
                     attempt.unplanned.push(domain.clone());
                     None
                 }
                 // A domain the desired schedule no longer holds runs until its removal succeeds.
-                None => self.domains.domain(domain),
+                None => before.remove(domain),
             };
-            if let Some(schedule) = runs {
-                domains.insert(domain.clone(), schedule.clone());
+            if let Some(runs) = runs {
+                self.domains.insert(domain.clone(), runs);
             }
         }
-        self.domains = ClusterSchedule { domains };
         attempt
     }
 }
@@ -1479,22 +1520,14 @@ mod tests {
         let after = schedule(nonzero!(4usize));
         let previous = ClusterSchedule::from_iter([before]);
         let desired = ClusterSchedule::from_iter([after]);
-        let plan = PlannedClusterRevision::between(Some(&previous), &desired)
-            .assured("the changed relay has complete plans");
-        let change = plan
-            .domains
-            .get(&named::<DomainName>("testing"))
-            .assured("the cluster revision includes the changed domain");
+        let mut installed = InstalledSchedule::default();
+        let first = plan_without_endpoints(&installed, &previous);
+        installed.record_attempt(&first, &previous, &every_revision_of(&first));
+        let plan = plan_without_endpoints(&installed, &desired);
+        let change = change_of(&plan, "testing");
         assert_eq!(
             change.predecessor_digest,
-            Some(
-                ExecutionRevision::source_digest(
-                    previous
-                        .domain(&named("testing"))
-                        .assured("the predecessor has the domain")
-                )
-                .assured("the predecessor has a revision identity")
-            )
+            Some(change_of(&first, "testing").revision.source_digest)
         );
         assert_ne!(
             change.predecessor_digest,
@@ -1504,13 +1537,10 @@ mod tests {
             ExecutionDelta::Dynamic(updates)
                 if matches!(updates.as_slice(), [DynamicExecutionUpdate::RelayCapacity { relay, capacity }]
                     if relay == &named("events") && *capacity == nonzero!(4usize))));
-        let same = PlannedClusterRevision::between(Some(&desired), &desired)
-            .assured("the same committed revision remains plannable");
+        installed.record_attempt(&plan, &desired, &every_revision_of(&plan));
+        let same = plan_without_endpoints(&installed, &desired);
         assert!(matches!(
-            same.domains
-                .get(&named::<DomainName>("testing"))
-                .assured("the unchanged domain is present")
-                .delta,
+            change_of(&same, "testing").delta,
             ExecutionDelta::Unchanged
         ));
     }

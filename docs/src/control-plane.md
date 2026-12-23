@@ -123,7 +123,9 @@ applied carries nothing newer and is ignored, and the first revision a node sees
 revision value is reserved to mean that a node has applied nothing yet, so every revision a cluster
 can publish, including the largest one, still suppresses the stale revisions that follow it. A
 revision whose application fails is not recorded as applied, so the node applies that revision again
-instead of treating the failed attempt as its current state.
+instead of treating the failed attempt as its current state. A revision that hands a hostname from
+one domain to another is recorded once the hostname passed on this node ([Hostnames That Pass
+Between Domains](execution-plans.md#hostnames-that-pass-between-domains)).
 
 ### The Registry View
 
