@@ -1735,26 +1735,9 @@ impl Runtime {
                 unit.unit,
             );
         }
-        self.inner
-            .replicated_deduplicator_states
-            .retain(|placement, _| !matches_entity(placement));
-        self.inner
-            .replicated_kafka_offset_states
-            .retain(|placement, _| !matches_entity(placement));
-        self.inner
-            .replicated_materialized_stream_states
-            .retain(|placement, _| !matches_entity(placement));
+        self.end_held_states(matches_entity);
         self.inner
             .restored_materialized_stream_states
-            .retain(|placement, _| !matches_entity(placement));
-        self.inner
-            .replicated_window_processor_states
-            .retain(|placement, _| !matches_entity(placement));
-        self.inner
-            .replicated_wasm_processor_states
-            .retain(|placement, _| !matches_entity(placement));
-        self.inner
-            .replicated_branch_aggregated_states
             .retain(|placement, _| !matches_entity(placement));
         self.inner
             .replicated_branch_lifecycles

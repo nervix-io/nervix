@@ -77,6 +77,30 @@ impl Runtime {
         }
     }
 
+    /// End the states this node holds in memory for every placement `ended` names. The caller ends
+    /// the routes of the same placements first, so nothing resolves a state that has ended.
+    ///
+    /// `ended` runs under one shard lock of a registry at a time, so it takes no lock of its own.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller names the placements whose lifetime has ended")
+    )]
+    pub(super) fn end_held_states(&self, ended: impl Fn(&RuntimeStatePlacement) -> bool) {
+        let held = &self.inner;
+        held.replicated_deduplicator_states
+            .retain(|placement, _| !ended(placement));
+        held.replicated_kafka_offset_states
+            .retain(|placement, _| !ended(placement));
+        held.replicated_materialized_stream_states
+            .retain(|placement, _| !ended(placement));
+        held.replicated_window_processor_states
+            .retain(|placement, _| !ended(placement));
+        held.replicated_wasm_processor_states
+            .retain(|placement, _| !ended(placement));
+        held.replicated_branch_aggregated_states
+            .retain(|placement, _| !ended(placement));
+    }
+
     /// Drop the published state of a deduplicator, inferencer, window or reorderer branch that has
     /// left its unit: its entry on this node, its replication route and its registration in the
     /// checkpoint catalog. The branch's task wrote an empty last checkpoint before it ended. That
