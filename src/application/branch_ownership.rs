@@ -1,8 +1,10 @@
 //! The authenticated entry to the runtime's typed partition owner requests.
 //!
 //! Layer: control plane.
-//! - **Owns.** Registration of the interconnect request handler.
-//! - **Depends on.** The runtime's partition owner and the transport's typed request.
+//! - **Owns.** Registration of the interconnect handlers a partition's owner and its followers
+//!   answer.
+//! - **Depends on.** The runtime's partition owner, its node's view and the transport's typed
+//!   requests.
 //! - **Must not know.** A branch's key, eviction order or follower state.
 
 #![cfg_attr(
@@ -15,7 +17,8 @@
 
 use error_stack::ResultExt as _;
 use nervix_interconnect::{
-    BranchOwnershipRequest, BranchOwnershipResponse, BranchTablePageRequest,
+    BranchOwnershipRequest, BranchOwnershipResponse, BranchPublicationRequest,
+    BranchPublicationResponse, BranchTablePageRequest,
 };
 
 use super::{AppError, session_service::SessionServiceImpl};
@@ -34,6 +37,23 @@ impl SessionServiceImpl {
                             .inner
                             .runtime
                             .answer_branch_ownership(&peer, request)
+                            .await,
+                    }
+                }
+            })
+            .change_context(AppError::RegisterInterconnectRequestHandler)?;
+        let service = self.clone();
+        self.inner
+            .interconnect
+            .register_handler::<BranchPublicationRequest, _, _>(move |context, request| {
+                let service = service.clone();
+                let peer = context.peer_node_id().clone();
+                async move {
+                    BranchPublicationResponse {
+                        result: service
+                            .inner
+                            .runtime
+                            .answer_branch_publication(&peer, request)
                             .await,
                     }
                 }

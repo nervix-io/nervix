@@ -455,10 +455,6 @@ impl RemoteDispatchRegistry {
         &self.timing
     }
 
-    pub(super) fn relay_memory_recheck(&self) -> Setting<RuntimeRelayMemoryRecheck> {
-        self.relay_memory_recheck
-    }
-
     pub(super) fn new(
         executor: Executor,
         capacity: usize,
@@ -650,10 +646,10 @@ impl RemoteDispatchRegistry {
     /// Stores the records of `acks`, to be resolved by `receiver`, holding the delivery back while
     /// the relay budget has no room for them.
     ///
-    /// The wait reads the budget rather than queueing in it, as a receiver's watch charge does, and
-    /// ends without storing anything as soon as `cancelled` resolves, handing `acks` back. Records
-    /// larger than the whole budget, or still without room at `deadline`, are refused with the
-    /// budget's refusal beneath `CorrelationMemory`.
+    /// The wait reads the budget rather than queueing in it, and ends without storing anything as
+    /// soon as `cancelled` resolves, handing `acks` back. Records larger than the whole budget, or
+    /// still without room at `deadline`, are refused with the budget's refusal beneath
+    /// `CorrelationMemory`.
     pub(super) async fn store_acks(
         &self,
         receiver: ClusterNodeName,
