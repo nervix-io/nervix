@@ -1,5 +1,6 @@
 //! Interleavings of a branch's messages with its partition's decisions, over the production count.
 
+use meticulous::ResultExt as _;
 use nervix_model_harness::shuttle::{check_pct, check_random};
 use nervix_models::DomainName;
 use nervix_primitives::task::spawn;

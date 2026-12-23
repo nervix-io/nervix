@@ -1510,11 +1510,11 @@ mod shuttle_tests {
         }
 
         fn pending_shares(&self) -> usize {
-            self.observer.0.pending.load(Ordering::Acquire)
+            self.observer.root.pending.load(Ordering::Acquire)
         }
 
         fn handoff_state(&self) -> AckHandoffState {
-            self.observer.0.handoff.state()
+            self.observer.root.handoff.state()
         }
 
         fn is_outstanding(&self) -> bool {

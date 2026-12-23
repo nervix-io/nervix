@@ -990,7 +990,7 @@ impl ParametrizerPartitionService {
         };
         if let Some(owner) = owner {
             service.replace_from_owner(&owner, &former);
-            *service.owner.get_mut() = Some(owner);
+            service.owner = Mutex::new(Some(owner));
         }
         Arc::new(service)
     }

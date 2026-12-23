@@ -3,6 +3,7 @@
 //! The model runs the production decisions, tables and counts of both nodes. A direct call stands
 //! for the interconnect request that carries a question, a decision or a report between them.
 
+use meticulous::ResultExt as _;
 use nervix_model_harness::shuttle::{check_pct, check_random};
 use nervix_primitives::{
     task::{AbortOnDropHandle, spawn, yield_now},
