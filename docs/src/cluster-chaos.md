@@ -107,7 +107,7 @@ Bolero obligation, and none of those discharges a suite.
 | `cleanup.sh` | Removal of one run's labeled resources, with optional evidence capture |
 | `suite.sh`, `suites.json`, `suite-report.jq` | The suites: catalog, shard budgets, runs, verdict records, summaries and suite cleanup |
 | `compose.yaml`, `compose.diagnostic.yaml`, `compose.outward-tls.yaml`, `compose.node-settings.yaml`, `compose.database-failure.yaml`, `compose.consensus-failure.yaml`, `compose.iceberg-commit-drop.yaml` | The deployment, its diagnostic overlay, the outward TLS overlay of a three-node leader crash, the [node-settings](#node-setting-changes) overlay, the two [database-failure](#database-failure) overlays, and the [iceberg-commit-drop](#iceberg-commit-drop) overlay, which gives each node a staging filesystem of its own and starts the Iceberg destination |
-| `compose.acknowledgements.yaml`, `compose.crowded-relays.yaml` | The overlays that make one node small: node-2 for [acknowledgements](#acknowledgements), and node-3 for [crowded-relays](#crowded-relays) |
+| `compose.acknowledgements.yaml`, `compose.small-node.yaml` | The overlays that make one node small: node-2 for [acknowledgements](#acknowledgements), and node-3 for [crowded-relays](#crowded-relays) |
 | `node-launch.sh` | The launcher a node-settings run starts every node through, which applies the settings the controller chose for that node's next process |
 | `compose.fresh-cluster.yaml`, `compose.fresh-cluster.diagnostic.yaml` | The second cluster that a [fresh-cluster restore](#restore-into-a-fresh-cluster) starts, and its diagnostic overlay |
 | `fixtures/` | The Plexus graphs, record generators, the WASM guest, the ONNX model and an explicit mixed plan |
@@ -5111,7 +5111,7 @@ many as its memory for deliveries holds, and each of them then waited for a litt
 memory before it could finish. None of it came free, so the server took nothing more, and every
 delivery failed once its time was over.
 
-**The small server.** `compose.crowded-relays.yaml` gives node-3 1 GiB of memory. It keeps a
+**The small server.** `compose.small-node.yaml` gives node-3 1 GiB of memory. It keeps a
 sixteenth of that, 64 MiB, for what other nodes send to its relays. A delivery reserves about 16 MiB
 of it before its rows are sent, for the rows and the most that decoding them may take, so three fit
 at a time and every other one waits. The run reads the 64 MiB from node-3's metrics, and more than

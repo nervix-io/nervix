@@ -1458,7 +1458,7 @@ fi
 if [[ "${scenario}" == acknowledgements ]]; then
     compose_args+=(--file "${script_dir}/compose.acknowledgements.yaml")
 elif [[ "${scenario}" == crowded-relays ]]; then
-    compose_args+=(--file "${script_dir}/compose.crowded-relays.yaml")
+    compose_args+=(--file "${script_dir}/compose.small-node.yaml")
 fi
 # A database-failure run isolates one of nervix-3's databases on a held, size-limited volume.
 if [[ "${scenario}" == database-failure && "${fault}" == node-volume ]]; then
