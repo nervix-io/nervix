@@ -4171,6 +4171,16 @@ inferencer. Archive lengths are checked before owned tensor allocation. Executor
 cancellation remain their own typed storage outcomes rather than a judgment that tensor data is
 invalid. Checkpoint diagnostics never include tensor values.
 
+A failure to open the rows a reorderer branch saved retains `ReordererSnapshotError` beneath
+`RuntimePersistenceError::ReordererSnapshot`. `Encode` and `Decode` name the section that failed:
+the header, the route table, the held rows or their order. `Invalid` carries the
+`ReordererSnapshotIssue` the copy has, such as containers of another branch lifetime, rows that are
+not in the order they arrived, or routes that hold more rows than the branch. `Admission` and
+`Execution` stay outcomes of the memory class and of the executor, never a judgment of the copy. The
+branch's restore reports it beneath `ProcessorTemplateError::HeldRowsRestore`, which names the
+processor and the branch's fingerprint, and the unit tries again after its restore backoff. No
+diagnostic includes a held value or an order key.
+
 `RestoreStagingQuota` carries the node's unpublished checkpoint limit, current usage and incoming
 checkpoint footprint; `RestoreStagingSize` rejects an unrepresentable accounting sum. A quota
 failure remains a storage failure beneath the admitted restore step and leaves its activation gate

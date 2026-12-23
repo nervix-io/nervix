@@ -842,6 +842,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   whatever order the construction writes them in; nulls first, lists element by element with a
   proper prefix first, and equal keys in arrival order. A change to the key, including an edit of the
   key schema's fields, releases the held rows under the old key before the new one applies.
+- Choose a reorderer's `MAX TIME` and `FLUSH` knowing what happens to the rows it holds. When its
+  node is lost, they continue from the newest copy on a replica, about one publication interval old.
+  A planned `STOP`, move, repartition or replacement cuts them instead, and a `MODE NO ACK` source
+  does not send them again. Read `Runtime Nodes` → `Reorderer` → `Held Rows When A Node Is Lost`
+  before promising recovery.
 - Treat JSON, CBOR, and AVRO wire schemas as distinct entity kinds. Their names may coincide, so
   creation, alteration and addressing must select the exact format. For codec reference syntax,
   follow `Schemas And Codecs` → `Codecs`; its head supplies the wire format.

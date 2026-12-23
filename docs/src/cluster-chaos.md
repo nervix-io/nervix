@@ -2435,9 +2435,12 @@ way. The run reads in four phases:
   batch. After the fault, the relay still holds profile version 2 or later for both branches, the
   deduplicator still remembers every key read at the milestone, and the WASM processor lists one
   guest checkpoint for each branch.
-- **Held rows.** The reorderer's and the correlator's rows are task-owned and not replicated, so the
-  `held` batch may be lost with the killed owner. After the fault, neither holds a row its input
-  never carried. After recovery, both hold the `recovered` batch.
+- **Held rows.** The run's one state replica follows what the reorderer holds, so the server that
+  took the reorderer over still holds the whole `held` batch, in the failover read and after
+  recovery. A planned move cuts these rows, so after recovery the verdict requires them only of the
+  owner the failover left. The correlator's records are not replicated, so its `held` batch may be
+  lost with the killed owner. After the fault, neither holds a row its input never carried. After
+  recovery, both hold the `recovered` batch.
 - **The continuation.** The milestone's continuation, resumed after recovery, is refused as
   `stale_continuation`.
 
@@ -4903,7 +4906,7 @@ shards:
 | 12 | `endpoints-1` 10; `endpoints-1-cluster-restart` 12; `endpoints-3` 10; `endpoints-3-owner-crash`, `endpoints-3-owner-partition`, `endpoints-3-cluster-restart` 12 each; `repartition-group-claimant-crash` (`--partitioning inherited-group --fault claimant-crash`) 21 |
 | 13 | `lifetimes-1` 20; `lifetimes-1-cluster-restart` 22; `lifetimes-3` 22; `repartition-inherited-holder-crash` (`--partitioning inherited --fault holder-crash`) 20; `returning-branch` 15 |
 | 14 | `lifetimes-3-owner-crash`, `lifetimes-3-owner-partition`, `lifetimes-3-cluster-restart` 25 each; `repartition-sequential-group-holder-crash` (`--partitioning inherited-group --growth sequential --fault holder-crash`) 23; `credential-renewal` 8 |
-| 15 | `stateful-partitions-3-owner-crash` 25; `inspection-partitions-3-owner-crash` 30; `alteration-handover` 12; `repartition-holder-crash` 20 |
+| 15 | `stateful-partitions-3-owner-crash` 25; `inspection-partitions-3-owner-crash` 30; `alteration-handover` 12; `repartition-holder-crash` 20; `held-rows` 12 |
 | 16 | `binding-endpoints-1` 10; `binding-endpoints-3-owner-stop`, `binding-endpoints-3-owner-crash`, `binding-endpoints-1-cluster-restart` 12 each; `key-failures` 10; `repartition-claimant-crash` 21; `repartition-sequential-leader-crash` (`--partitioning inherited --growth sequential --fault leader-crash`) 20 |
 | 17 | `ingestor-metrics-owner-crash`, `emitter-metrics-owner-crash` 10 each; `graceful-stop` 12; `correlator-comparison` 12; `alteration-handover-error-arm` (`--replaces error-arm`) 12; `inspection-3-owner-crash` 30; `repartition-sequential-holder-crash` (`--partitioning inherited --growth sequential --fault holder-crash`) 22; `stateful-3-owner-restart-then-crash` 12 |
 | 18 | `capability-roll` 10; `parameter-return` 9; `parameter-live` 7; `prerequisite-refusal` 10; `acknowledgements` 15; `inferencer-errors` 8; `repartition-holder-loss` (`--fault holder-crash --state-replicas 0`) 24; `stopped-requests-1` 12 |
@@ -4955,6 +4958,13 @@ A few soak entries need explanation:
   developer worker, runs against the image of the base revision took up to 7 minutes 8 seconds, about
   four of them for the verifier self-check that a suite runs once for every entry. The first runs on
   the CI worker against the image of the fix measure it again.
+- **`held-rows`.** The chaos reproduction of [State Replication
+  03](https://app.clickup.com/t/1k5v1m77hfx), so a lost node that takes a reorderer's rows with it
+  cannot return unnoticed. It joins the lightest shard with 12 minutes. On a developer worker, a run
+  against the image of the base revision took under four and a half minutes without the verifier
+  self-check, which a suite runs once for every entry. More than two of them went to the time the
+  reorderer holds its rows, which no image shortens. The first runs on the CI worker measure it
+  again.
 - **`paused-endpoint-1` and `paused-endpoint-3`.** The chaos reproduction of [Keep every HTTP
   record while a statement pauses its domain](https://app.clickup.com/t/1k5v1m78y5u), on one node
   and on three, so an endpoint that drops or refuses posts during a pause cannot return unnoticed.

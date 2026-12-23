@@ -12,9 +12,10 @@ Feature: The rows a reorderer holds survive the loss of its server
   such a branch is empty, so no row comes back beside the one its source sends again. A branch that
   the cluster evicted ends with its rows, whichever copy still holds them.
 
-  The window downstream collects three rows of a branch in the order they leave, so one result shows
-  which rows left, how often and in which order.
+  Every scenario reads what comes directly out of the reorderer, so it sees which rows left, how often
+  and in which order.
 
+  @reorderer_rows_persistence @deloxide_stress_restore
   Scenario: A promoted replica releases in each branch's order every row its lost owner held
     Given runtime replication is configured with replica count 1 and snapshot interval "10m"
     And the production sticky scheduler is configured
@@ -24,14 +25,12 @@ Feature: The rows a reorderer holds survive the loss of its server
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA notification ( tenant STRING, sequence I64 );
-      CREATE SCHEMA release ( tenant STRING, sequences VEC<I64> );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( tenant string, sequence integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA notification PARAMETRIZED BY by_tenant;
       CREATE RELAY ordered SCHEMA notification PARAMETRIZED BY by_tenant;
-      CREATE RELAY releases SCHEMA release PARAMETRIZED BY by_tenant;
       CREATE VHOST edge held-promoted-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/notifications';
       CREATE HTTP ENDPOINT INGESTOR notifications FROM ingress MODE NO ACK
@@ -45,11 +44,8 @@ Feature: The rows a reorderer holds survive the loss of its server
         MAX TIME 1h
         PARAMETRIZED BY by_tenant
         TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
-      CREATE WINDOW PROCESSOR read_in_order FROM ordered
-        WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
-        TO releases SET tenant = FIRST(input.tenant), sequences = COLLECT_VEC(input.sequence);
       START;
-      RELOCATE RELAY incoming, RELAY ordered, WINDOW PROCESSOR read_in_order, RELAY releases ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE RELAY incoming, RELAY ordered ONTO NODE node-1 IGNORE PREFERENCES;
       RELOCATE REORDERER held_notifications ONTO NODE node-3 IGNORE PREFERENCES;
       """
     Then node "node-1" eventually reports status containing "kind=reorderer name=held_notifications owner=node-3"
@@ -94,14 +90,19 @@ Feature: The rows a reorderer holds survive the loss of its server
     # TIME releases the rows, all of them past it.
     When these Plexus commands are executed on node "node-1"
       """
-      CREATE SUBSCRIPTION released_notifications TO releases;
+      CREATE SUBSCRIPTION released_notifications TO ordered;
       ALTER REORDERER held_notifications SET MAX TIME 1ms;
       """
-    Then within "60s" the relay subscription receives exactly one payload for each fragment set
+    Then within "60s" the relay subscription receives payloads keeping the order of each key
       """
-      key={"tenant":"acme"} | "sequences":[1,2,3]
-      key={"tenant":"beta"} | "sequences":[4,5,6]
+      key={"tenant":"acme"} | "sequence":1
+      key={"tenant":"acme"} | "sequence":2
+      key={"tenant":"acme"} | "sequence":3
+      key={"tenant":"beta"} | "sequence":4
+      key={"tenant":"beta"} | "sequence":5
+      key={"tenant":"beta"} | "sequence":6
       """
+    And the relay subscription does not receive a payload within "2s"
     And within "30s" client "reader" sees reorderer "held_notifications" hold 0 rows
 
   # A source that waits for the reorderer's answer learns that the owner was lost and sends its rows
@@ -119,14 +120,12 @@ Feature: The rows a reorderer holds survive the loss of its server
       CREATE UNPACED DOMAIN {{domain}};
       CREATE PLACEMENT surviving_node DOMAIN WIDE PREFER NODES WHERE node.name = 'node-1';
       CREATE SCHEMA notification ( tenant STRING, sequence I64 );
-      CREATE SCHEMA release ( tenant STRING, sequences VEC<I64> );
       CREATE JAQ JSON CODEC notification_codec TO SCHEMA notification
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA notification PARAMETRIZED BY by_tenant;
       CREATE RELAY ordered SCHEMA notification PARAMETRIZED BY by_tenant;
-      CREATE RELAY releases SCHEMA release PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT held_kafka CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR notifications
         FROM held_kafka TOPIC 'held_resent_{{test_id}}'
@@ -142,9 +141,6 @@ Feature: The rows a reorderer holds survive the loss of its server
         MAX TIME 1h
         PARAMETRIZED BY by_tenant
         TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
-      CREATE WINDOW PROCESSOR read_in_order FROM ordered
-        WIDTH 6 MESSAGES STEP 6 MESSAGES PARAMETRIZED BY by_tenant
-        TO releases SET tenant = FIRST(input.tenant), sequences = COLLECT_VEC(input.sequence);
       START;
       RELOCATE REORDERER held_notifications ONTO NODE node-3 IGNORE PREFERENCES;
       """
@@ -166,14 +162,25 @@ Feature: The rows a reorderer holds survive the loss of its server
     And within "60s" client "reader" sees reorderer "held_notifications" hold 12 rows
     When these Plexus commands are executed on node "node-1"
       """
-      CREATE SUBSCRIPTION released_notifications TO releases;
+      CREATE SUBSCRIPTION released_notifications TO ordered;
       ALTER REORDERER held_notifications SET MAX TIME 1ms;
       """
-    Then within "60s" the relay subscription receives exactly one payload for each fragment set
+    Then within "60s" the relay subscription receives payloads keeping the order of each key
       """
-      key={"tenant":"acme"} | "sequences":[1,1,2,2,3,3]
-      key={"tenant":"beta"} | "sequences":[4,4,5,5,6,6]
+      key={"tenant":"acme"} | "sequence":1
+      key={"tenant":"acme"} | "sequence":1
+      key={"tenant":"acme"} | "sequence":2
+      key={"tenant":"acme"} | "sequence":2
+      key={"tenant":"acme"} | "sequence":3
+      key={"tenant":"acme"} | "sequence":3
+      key={"tenant":"beta"} | "sequence":4
+      key={"tenant":"beta"} | "sequence":4
+      key={"tenant":"beta"} | "sequence":5
+      key={"tenant":"beta"} | "sequence":5
+      key={"tenant":"beta"} | "sequence":6
+      key={"tenant":"beta"} | "sequence":6
       """
+    And the relay subscription does not receive a payload within "2s"
 
   # The replica keeps the copies of what a reorderer holds apart from the list that says which branches
   # exist, and either can be the newer one when the owner is lost.
@@ -186,20 +193,22 @@ Feature: The rows a reorderer holds survive the loss of its server
       CREATE UNPACED DOMAIN {{domain}};
       """
     And the active domain is "{{domain}}"
-    # One node owns the reorderer and the list of branches, so both are lost together.
+    # The partition that keeps the list of branches goes to the owner of its relays when one
+    # transaction creates them together. So one node owns the reorderer and the list, and both are lost
+    # together.
     When these Plexus commands are executed on the leader node
       """
       CREATE PLACEMENT lost_node DOMAIN WIDE PREFER NODES WHERE node.name = 'node-3';
       CREATE SCHEMA notification ( tenant STRING, sequence I64 );
-      CREATE SCHEMA release ( tenant STRING, sequences VEC<I64> );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( tenant string, sequence integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE SCHEMA tenant_key ( tenant STRING );
+      BEGIN;
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY greetings SCHEMA notification PARAMETRIZED BY by_tenant;
       CREATE RELAY incoming SCHEMA notification PARAMETRIZED BY by_tenant;
       CREATE RELAY ordered SCHEMA notification PARAMETRIZED BY by_tenant;
-      CREATE RELAY releases SCHEMA release PARAMETRIZED BY by_tenant;
+      COMMIT;
       CREATE VHOST edge held-unlisted-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT greeting ON edge PATH '/greetings';
       CREATE HTTP ENDPOINT ingress ON edge PATH '/notifications';
@@ -218,9 +227,6 @@ Feature: The rows a reorderer holds survive the loss of its server
         MAX TIME 1h
         PARAMETRIZED BY by_tenant
         TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
-      CREATE WINDOW PROCESSOR read_in_order FROM ordered
-        WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
-        TO releases SET tenant = FIRST(input.tenant), sequences = COLLECT_VEC(input.sequence);
       START;
       SHOW CLUSTER STATUS;
       """
@@ -284,13 +290,17 @@ Feature: The rows a reorderer holds survive the loss of its server
     Then within "30s" client "reader" sees reorderer "held_notifications" hold 6 rows
     When these Plexus commands are executed on node "{{replica}}"
       """
-      CREATE SUBSCRIPTION released_notifications TO releases;
+      CREATE SUBSCRIPTION released_notifications TO ordered;
       ALTER REORDERER held_notifications SET MAX TIME 1ms;
       """
-    Then within "60s" the relay subscription receives exactly one payload for each fragment set
+    Then within "60s" the relay subscription receives payloads keeping the order of each key
       """
-      key={"tenant":"acme"} | "sequences":[1,2,3]
-      key={"tenant":"beta"} | "sequences":[7,8,9]
+      key={"tenant":"acme"} | "sequence":1
+      key={"tenant":"acme"} | "sequence":2
+      key={"tenant":"acme"} | "sequence":3
+      key={"tenant":"beta"} | "sequence":7
+      key={"tenant":"beta"} | "sequence":8
+      key={"tenant":"beta"} | "sequence":9
       """
     And the relay subscription does not receive a payload within "2s"
 
@@ -307,14 +317,12 @@ Feature: The rows a reorderer holds survive the loss of its server
       CREATE UNPACED DOMAIN {{domain}};
       CREATE PLACEMENT surviving_node DOMAIN WIDE PREFER NODES WHERE node.name = 'node-1';
       CREATE SCHEMA notification ( tenant STRING, sequence I64 );
-      CREATE SCHEMA release ( tenant STRING, sequences VEC<I64> );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( tenant string, sequence integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 2 EVICT LRU;
       CREATE RELAY incoming SCHEMA notification PARAMETRIZED BY by_tenant;
       CREATE RELAY ordered SCHEMA notification PARAMETRIZED BY by_tenant;
-      CREATE RELAY releases SCHEMA release PARAMETRIZED BY by_tenant;
       CREATE VHOST edge held-evicted-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/notifications';
       CREATE HTTP ENDPOINT INGESTOR notifications FROM ingress MODE NO ACK
@@ -328,9 +336,6 @@ Feature: The rows a reorderer holds survive the loss of its server
         MAX TIME 1h
         PARAMETRIZED BY by_tenant
         TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
-      CREATE WINDOW PROCESSOR read_in_order FROM ordered
-        WIDTH 2 MESSAGES STEP 2 MESSAGES PARAMETRIZED BY by_tenant
-        TO releases SET tenant = FIRST(input.tenant), sequences = COLLECT_VEC(input.sequence);
       START;
       RELOCATE REORDERER held_notifications ONTO NODE node-3 IGNORE PREFERENCES;
       """
@@ -370,32 +375,30 @@ Feature: The rows a reorderer holds survive the loss of its server
     And within "60s" client "reader" sees reorderer "held_notifications" hold 2 rows
     When these Plexus commands are executed on node "node-1"
       """
-      CREATE SUBSCRIPTION released_notifications TO releases;
+      CREATE SUBSCRIPTION released_notifications TO ordered;
       ALTER REORDERER held_notifications SET MAX TIME 1ms;
       """
-    Then within "60s" the relay subscription receives exactly one payload for each fragment set
+    Then within "60s" the relay subscription receives payloads keeping the order of each key
       """
-      key={"tenant":"acme"} | "sequences":[1,2]
+      key={"tenant":"acme"} | "sequence":1
+      key={"tenant":"acme"} | "sequence":2
       """
     And the relay subscription does not receive a payload within "2s"
 
   Scenario Outline: A crash of every node leaves each reorderer the rows it had saved, which leave in order by their own deadline on <cluster_size> nodes
-    Given Postgres is running
+    Given a mock Kafka broker serves topic "held_released_{{test_id}}"
+    And mock Kafka topic "held_released_{{test_id}}" is observed
     And a <cluster_size> node nervix-server process cluster is started with state snapshot interval "100ms"
-    And Postgres table "held_rows_{{test_id}}" exists
-    # The digits of a release name its three rows in the order they left: 123 for the rows 1, 2 and 3.
     And the server process cluster is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA notification ( tenant STRING, sequence I64 );
-      CREATE SCHEMA release ( tenant STRING, digits I64 );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( tenant string, sequence integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 2 EVICT LRU;
       CREATE RELAY incoming SCHEMA notification PARAMETRIZED BY by_tenant;
       CREATE RELAY ordered SCHEMA notification PARAMETRIZED BY by_tenant;
-      CREATE RELAY releases SCHEMA release PARAMETRIZED BY by_tenant;
       CREATE VHOST edge held-crashed-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/notifications';
       CREATE HTTP ENDPOINT INGESTOR notifications FROM ingress MODE NO ACK
@@ -409,30 +412,17 @@ Feature: The rows a reorderer holds survive the loss of its server
         MAX TIME 20s
         PARAMETRIZED BY by_tenant
         TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
-      CREATE WINDOW PROCESSOR read_in_order FROM ordered
-        WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
-        TO releases SET tenant = FIRST(input.tenant),
-          digits = FIRST(input.sequence) * 100
-            + (<sum>(input.sequence) - FIRST(input.sequence) - LAST(input.sequence)) * 10
-            + LAST(input.sequence);
-      CREATE POSTGRES CLIENT releases_postgres
-        POOL SIZE MIN 1 MAX 4
-        CONFIG {
-          'addr' = '{{postgres_addr}}'
-        };
-      CREATE POSTGRES TABLE EMITTER release_output FROM releases
-        TO releases_postgres TABLE 'held_rows_{{test_id}}'
-        MODE ACK RETRY POLICY BACKOFF 100ms MAX 5s VALUES {
-          "postgres_user_id" = input.digits,
-          "postgres_now" = CAST::< STRING >(NOW()),
-          "postgres_action" = input.tenant
-        } BATCH MAX MESSAGES 64 MAX SIZE 1MiB
-        FLUSH IMMEDIATE;
+      CREATE KAFKA CLIENT released_kafka CONFIG { 'bootstrap.servers' = '{{mock_kafka_addr}}' };
+      CREATE KAFKA TOPIC EMITTER released_notifications FROM ordered
+        TO released_kafka TOPIC 'held_released_{{test_id}}'
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+          ENCODE USING notification_codec
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     When http payload is posted to server process node "node-1" with host "held-crashed-{{test_id}}.example.com" path "/notifications"
       """
-      {"tenant":"gamma","sequence":7}
+      {"tenant":"gamma","sequence":0}
       """
     And physical time passes for "1s"
     And http payload is posted to server process node "node-1" with host "held-crashed-{{test_id}}.example.com" path "/notifications"
@@ -465,13 +455,16 @@ Feature: The rows a reorderer holds survive the loss of its server
     And physical time passes for "3s"
     When all server processes receive SIGKILL
     And all server processes restart from their existing databases
-    Then the Postgres table eventually holds exactly these rows
+    Then within "90s" the observed broker receives payloads keeping the order of each key
       """
-      {"postgres_user_id":123,"postgres_action":"acme"}
-      {"postgres_user_id":456,"postgres_action":"beta"}
+      "tenant":"acme" | "sequence":1
+      "tenant":"acme" | "sequence":2
+      "tenant":"acme" | "sequence":3
+      "tenant":"beta" | "sequence":4
+      "tenant":"beta" | "sequence":5
+      "tenant":"beta" | "sequence":6
       """
-    # gamma returns as a new branch. A row its former branch held would come out first, and make
-    # these digits 778.
+    # gamma returns as a new branch, without the row 0 its former branch held.
     When server process node "node-1" eventually accepts http payload with host "held-crashed-{{test_id}}.example.com" path "/notifications"
       """
       {"tenant":"gamma","sequence":9}
@@ -484,18 +477,20 @@ Feature: The rows a reorderer holds survive the loss of its server
       """
       {"tenant":"gamma","sequence":8}
       """
-    Then the Postgres table eventually holds exactly these rows
+    Then within "90s" the observed broker receives payloads keeping the order of each key
       """
-      {"postgres_user_id":123,"postgres_action":"acme"}
-      {"postgres_user_id":456,"postgres_action":"beta"}
-      {"postgres_user_id":789,"postgres_action":"gamma"}
+      "tenant":"gamma" | "sequence":7
+      "tenant":"gamma" | "sequence":8
+      "tenant":"gamma" | "sequence":9
       """
+    And the observed broker does not receive a payload within "3s"
 
     Examples:
-      | cluster_size | sum        |
-      | 1            | SUM::<I64> |
-      | 3            | SUM::<I64> |
+      | cluster_size |
+      | 1            |
+      | 3            |
 
+  @reorderer_rows_persistence @deloxide_stress_restore
   Scenario Outline: A planned <operation> cuts the held rows, their source sends them again, and each leaves once
     Given Kafka is running
     And runtime replication is configured with replica count 1 and snapshot interval "100ms"
@@ -507,14 +502,12 @@ Feature: The rows a reorderer holds survive the loss of its server
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA notification ( tenant STRING, sequence I64 );
-      CREATE SCHEMA release ( tenant STRING, sequences <sequence_list> );
       CREATE JAQ JSON CODEC notification_codec TO SCHEMA notification
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA notification PARAMETRIZED BY by_tenant;
       CREATE RELAY ordered SCHEMA notification PARAMETRIZED BY by_tenant;
-      CREATE RELAY releases SCHEMA release PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT held_kafka CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR notifications
         FROM held_kafka TOPIC 'held_planned_{{test_id}}'
@@ -530,11 +523,8 @@ Feature: The rows a reorderer holds survive the loss of its server
         MAX TIME 1h
         PARAMETRIZED BY by_tenant
         TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
-      CREATE WINDOW PROCESSOR read_in_order FROM ordered
-        WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
-        TO releases SET tenant = FIRST(input.tenant), sequences = COLLECT_VEC(input.sequence);
       START;
-      RELOCATE RELAY incoming, RELAY ordered, WINDOW PROCESSOR read_in_order, RELAY releases ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE RELAY incoming, RELAY ordered ONTO NODE node-1 IGNORE PREFERENCES;
       RELOCATE REORDERER held_notifications ONTO NODE node-3 IGNORE PREFERENCES;
       """
     Then Kafka consumer group "held_planned_group_{{test_id}}" eventually has 1 consumers
@@ -555,24 +545,29 @@ Feature: The rows a reorderer holds survive the loss of its server
     And within "30s" client "reader" sees reorderer "held_notifications" hold 6 rows
     When these Plexus commands are executed on the leader node
       """
-      CREATE SUBSCRIPTION released_notifications TO releases;
+      CREATE SUBSCRIPTION released_notifications TO ordered;
       ALTER REORDERER held_notifications SET MAX TIME 1ms;
       """
     # A row that came back beside the one its source sent again would leave twice.
-    Then within "60s" the relay subscription receives exactly one payload for each fragment set
+    Then within "60s" the relay subscription receives payloads keeping the order of each key
       """
-      key={"tenant":"acme"} | "sequences":[1,2,3]
-      key={"tenant":"beta"} | "sequences":[4,5,6]
+      key={"tenant":"acme"} | "sequence":1
+      key={"tenant":"acme"} | "sequence":2
+      key={"tenant":"acme"} | "sequence":3
+      key={"tenant":"beta"} | "sequence":4
+      key={"tenant":"beta"} | "sequence":5
+      key={"tenant":"beta"} | "sequence":6
       """
     And the relay subscription does not receive a payload within "2s"
 
     Examples:
-      | operation      | sequence_list | statements                                                                 |
-      | stop and start | VEC<I64>      | STOP; START;                                                               |
-      | move           | VEC<I64>      | RELOCATE REORDERER held_notifications ONTO NODE node-2 IGNORE PREFERENCES; |
+      | operation      | statements                                                                 |
+      | stop and start | STOP; START;                                                               |
+      | move           | RELOCATE REORDERER held_notifications ONTO NODE node-2 IGNORE PREFERENCES; |
 
   # An enforced stop waits for nothing and saves nothing more, so what each node saved before it is what
   # START continues from.
+  @reorderer_rows_persistence @deloxide_stress_restore
   Scenario Outline: An enforced STOP leaves the rows of the last copy, which continue after START on <cluster_size> nodes
     Given HTTP receiver "stuck" is running
     And HTTP receiver "stuck" answers unscripted requests with "hold response until released"
@@ -585,7 +580,6 @@ Feature: The rows a reorderer holds survive the loss of its server
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA notification ( tenant STRING, sequence I64 );
-      CREATE SCHEMA release ( tenant STRING, sequences <sequence_list> );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( tenant string, sequence integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE SCHEMA tenant_key ( tenant STRING );
@@ -593,7 +587,6 @@ Feature: The rows a reorderer holds survive the loss of its server
       CREATE RELAY calls SCHEMA notification PARAMETRIZED BY by_tenant;
       CREATE RELAY incoming SCHEMA notification PARAMETRIZED BY by_tenant;
       CREATE RELAY ordered SCHEMA notification PARAMETRIZED BY by_tenant;
-      CREATE RELAY releases SCHEMA release PARAMETRIZED BY by_tenant;
       CREATE VHOST edge held-enforced-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT calling ON edge PATH '/calls';
       CREATE HTTP ENDPOINT ingress ON edge PATH '/notifications';
@@ -625,9 +618,6 @@ Feature: The rows a reorderer holds survive the loss of its server
         MAX TIME 1h
         PARAMETRIZED BY by_tenant
         TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
-      CREATE WINDOW PROCESSOR read_in_order FROM ordered
-        WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
-        TO releases SET tenant = FIRST(input.tenant), sequences = COLLECT_VEC(input.sequence);
       START;
       """
     Given client "reader" is connected to node "node-1"
@@ -680,16 +670,21 @@ Feature: The rows a reorderer holds survive the loss of its server
     Then within "60s" client "reader" sees reorderer "held_notifications" hold 6 rows
     When these Plexus commands are executed on the leader node
       """
-      CREATE SUBSCRIPTION released_notifications TO releases;
+      CREATE SUBSCRIPTION released_notifications TO ordered;
       ALTER REORDERER held_notifications SET MAX TIME 1ms;
       """
-    Then within "60s" the relay subscription receives exactly one payload for each fragment set
+    Then within "60s" the relay subscription receives payloads keeping the order of each key
       """
-      key={"tenant":"acme"} | "sequences":[1,2,3]
-      key={"tenant":"beta"} | "sequences":[4,5,6]
+      key={"tenant":"acme"} | "sequence":1
+      key={"tenant":"acme"} | "sequence":2
+      key={"tenant":"acme"} | "sequence":3
+      key={"tenant":"beta"} | "sequence":4
+      key={"tenant":"beta"} | "sequence":5
+      key={"tenant":"beta"} | "sequence":6
       """
+    And the relay subscription does not receive a payload within "2s"
 
     Examples:
-      | cluster_size | sequence_list |
-      | 1            | VEC<I64>      |
-      | 3            | VEC<I64>      |
+      | cluster_size |
+      | 1            |
+      | 3            |

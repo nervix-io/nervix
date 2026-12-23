@@ -323,7 +323,7 @@ impl ProcessorBranchFixture {
                 },
             )),
         );
-        if kind == ModelKind::Deduplicator {
+        if matches!(kind, ModelKind::Deduplicator | ModelKind::Reorderer) {
             // Schedule application publishes the identity a stateful branch's replicated state is
             // keyed by before any branch binds it; a fixture branch needs the same.
             runtime.publish_state_assignment(

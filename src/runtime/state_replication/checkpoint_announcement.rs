@@ -313,7 +313,8 @@ impl Runtime {
             RuntimeStateKind::Deduplicator
             | RuntimeStateKind::WasmProcessor
             | RuntimeStateKind::WindowProcessor
-            | RuntimeStateKind::Inferencer => {
+            | RuntimeStateKind::Inferencer
+            | RuntimeStateKind::Reorderer => {
                 let lifecycle = placement
                     .branch_lifecycle()
                     .and_then(|entity| self.branch_lifecycle(&entity));

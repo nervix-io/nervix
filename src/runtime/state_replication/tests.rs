@@ -2301,7 +2301,7 @@ fn an_owner_lists_the_branch_checkpoints_of_the_states_it_owns(#[case] kind: Mod
     );
 
     let revision = match &state {
-        PublishedBranchState::Inferencer(_) => {
+        PublishedBranchState::Inferencer(_) | PublishedBranchState::Reorderer(_) => {
             unreachable!("this fixture constructs deduplicator and window publications")
         }
         PublishedBranchState::Deduplicator(state) => {
@@ -2732,6 +2732,7 @@ fn schema_bound_state_is_placed_only_under_a_published_identity() {
         RuntimeStateKind::WasmProcessor,
         RuntimeStateKind::WindowProcessor,
         RuntimeStateKind::BranchLru,
+        RuntimeStateKind::Reorderer,
     ] {
         let unpublished =
             place(state).expect_err("replicated state needs a published owner history");

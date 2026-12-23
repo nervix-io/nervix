@@ -182,7 +182,9 @@ A `STOP` is graceful and has no time limit of its own. It runs in this order:
    has a saved form, the stop cuts it as stopping always has: its sources hear "not processed", so
    an acknowledged source delivers it again after `START` and a `MODE NO ACK` source loses it. The
    rows a window retains are not held work: the window confirmed each as it admitted it, so they
-   stay in its saved state, nothing about them is cut and no source sends them again. An
+   stay in its saved state, nothing about them is cut and no source sends them again. A reorderer
+   saves the rows it holds only so that a crash does not lose them: the stop cuts them, and its last
+   copy is an empty one, so no row returns beside the one its source sends again. An
    ingestor's pause buffer, retained for a pause still open at the stop, is discarded.
 4. **The domain's tasks end** and the final snapshot is written. Apart from what step 3 cuts, a
    graceful stop negatively acknowledges nothing and drops nothing.
@@ -193,11 +195,15 @@ left as it was, and the answer says the stop was enforced and lists what it cut.
 client batch that an ingestor still has in hand is cut too, and its client hears that the outcome is
 unknown, because some of its records can have reached the graph already. A window branch continues
 from that snapshot after `START`, without the rows it confirmed after it ([Window Acknowledgements
-And Recovery](processors.md#window-acknowledgements-and-recovery)). A zero duration enforces at
-once. `STOP CANCEL AFTER <duration>;` withdraws its request once its time has passed: a domain left
-with no request runs on, intake resumes, its endpoints are published again, and nothing is cut. The
-answer of a cancelled request fails, says it was cancelled and names what the stop was waiting for.
-A statement carries at most one of the two clauses; each counts from when its command was admitted.
+And Recovery](processors.md#window-acknowledgements-and-recovery)). A reorderer branch continues
+with the rows it held at its last snapshot, although the answer lists them as cut: their sources
+were told that they were not processed, so a source that sends them again has them passed on twice,
+and the rows of a `MODE NO ACK` source are not lost ([Held Rows When A Node Is
+Lost](processors.md#held-rows-when-a-node-is-lost)). A zero duration enforces at once. `STOP CANCEL
+AFTER <duration>;` withdraws its request once its time has passed: a domain left with no request
+runs on, intake resumes, its endpoints are published again, and nothing is cut. The answer of a
+cancelled request fails, says it was cancelled and names what the stop was waiting for. A statement
+carries at most one of the two clauses; each counts from when its command was admitted.
 
 A `STOP` that finds the domain stopping joins its stop as a request of its own. The earliest
 `ENFORCE` of any request ends the stop for all of them, and a `CANCEL` withdraws only its own
