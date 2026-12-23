@@ -265,6 +265,7 @@ mod inferencer_describe;
 mod inferencer_state_benchmark;
 mod ingestion_time;
 mod ingestor_instances;
+mod ingestor_intake;
 mod ingestor_payload;
 mod ingestor_rate_limit;
 mod inherited_partitions;
@@ -303,6 +304,8 @@ mod postgres_fixtures;
 mod postgres_rules;
 mod process_cluster;
 mod process_fatal_shutdown;
+mod process_local_database;
+mod process_native_panic;
 mod process_node_files;
 mod processor_state_inspection;
 mod pulsar_delivery;
@@ -596,6 +599,8 @@ struct ScenarioWorld {
     active_session_has_subscription: bool,
     endpoint_websockets: BTreeMap<String, endpoint_intake::EndpointWebsocket>,
     endpoint_requests: endpoint_intake::requests::EndpointRequests,
+    /// The tag of the last request a route set step posted, so every such request has its own.
+    route_set_tag: u64,
     websocket_peer: Option<websocket_lifecycle::WebsocketPeer>,
     websocket_handoff_peer: Option<websocket_lifecycle::HandoffPeer>,
     transaction_clients: BTreeMap<String, Client>,
@@ -943,6 +948,10 @@ struct ScenarioWorld {
     last_server_signal_at: Option<Instant>,
     /// The instant a test asked a real process to end one of its services.
     fatal_service_triggered_at: Option<Instant>,
+    /// The instant a test asked a real process to panic, or to begin the stop that panics.
+    native_panic_triggered_at: Option<Instant>,
+    /// The directory holding the guest a real process's trapping WASM processor uploaded.
+    trapping_guest_fixture: Option<tempfile::TempDir>,
     /// The cross-language client probe a scenario started, until a step reads its report.
     client_probe: Option<ClientProbe>,
     /// The host suite a scenario started on its cluster tier, until a step reads its results.
@@ -13887,7 +13896,7 @@ fn uninitialized_output_wasm_fixture(output_relay: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-fn trapping_wasm_fixture() -> &'static [u8] {
+pub(crate) fn trapping_wasm_fixture() -> &'static [u8] {
     br#"(module
       (import "env" "nervix_domain_time_nanos" (func $domain_time (result i64)))
       (import "env" "nervix_timeout_after_nanos" (func $timeout (param i64) (result i64)))
@@ -16021,6 +16030,55 @@ async fn when_runtime_installation_is_released_on_every_node(world: &mut Scenari
             .fault_injection
             .release_runtime_installation_pause(&crate::common::cluster::node_name(&node_id));
     }
+}
+
+/// Holds the next runtime installation a node begins between two of its domains: once it applied
+/// the first domain the revision changes, before it applies the next one.
+#[when(expr = "runtime installation on node {string} is paused after its first changed domain")]
+async fn when_runtime_installation_is_paused_after_a_domain(
+    world: &mut ScenarioWorld,
+    node_id: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .fault_injection
+        .pause_runtime_installation_after_a_domain_on(crate::common::cluster::node_name(&node_id));
+}
+
+#[then(
+    expr = "within {string} node {string} reaches its runtime installation pause after its first \
+            changed domain"
+)]
+async fn then_runtime_installation_is_paused_after_a_domain(
+    world: &mut ScenarioWorld,
+    within: String,
+    node_id: String,
+) {
+    let bound = parse_duration_text(&within).assured("the step's bound is a valid duration");
+    let node_id = expand_placeholders(world, &node_id);
+    nervix_primitives::time::timeout(
+        bound,
+        world
+            .fault_injection
+            .wait_for_runtime_installation_domain_pause(&crate::common::cluster::node_name(
+                &node_id,
+            )),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("node '{node_id}' did not pause between two domains of an installation in {within}")
+    });
+}
+
+#[when(expr = "runtime installation on node {string} is released after its first changed domain")]
+fn when_runtime_installation_is_released_after_a_domain(
+    world: &mut ScenarioWorld,
+    node_id: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .fault_injection
+        .release_runtime_installation_domain_pause(&crate::common::cluster::node_name(&node_id));
 }
 
 #[when(expr = "runtime preparation on node {string} is paused")]
@@ -19243,23 +19301,15 @@ async fn then_remote_acknowledgement_send_failed(
     });
 }
 
-/// Arms a node to take all of its free relay memory just before it charges the acknowledgement
-/// watches of the next delivery another node sends it, so that delivery finds the relay budget
-/// full exactly when it needs room for its watches.
-#[when(
-    expr = "node {string} fills its relay memory before it charges its next acknowledgement \
-            watches"
-)]
-async fn when_node_fills_relay_memory_before_acknowledgement_watches(
-    world: &mut ScenarioWorld,
-    node_id: String,
-) {
+/// Arms a node to take all of its free relay memory just before it decodes the next delivery
+/// another node sends it, so that delivery finds nothing of the relay budget beyond what its grant
+/// took. The fill waits for a delivery whose rows the node reports the acknowledgements of.
+#[when(expr = "node {string} fills its relay memory before it decodes its next delivery")]
+async fn when_node_fills_relay_memory_before_decoding(world: &mut ScenarioWorld, node_id: String) {
     let node_id = expand_placeholders(world, &node_id);
     world
         .fault_injection
-        .fill_relay_memory_before_next_acknowledgement_watches_on(
-            crate::common::cluster::node_name(&node_id),
-        );
+        .fill_relay_memory_before_next_decoding_on(crate::common::cluster::node_name(&node_id));
 }
 
 #[then(expr = "within {string} node {string} has filled its relay memory")]
@@ -38854,20 +38904,35 @@ async fn then_named_client_receives_subscription_payload(
         .assured("the scenario subscription deadline is a valid duration");
     let client_name = expand_placeholders(world, &client_name);
     let expected = expand_placeholders(world, docstring(step));
+    let payload = next_named_client_payload(world, &client_name, duration).await;
+    assert!(
+        payload_matches_expected(&payload, &expected),
+        "client '{client_name}' expected subscription payload {expected:?}, got {payload:?}"
+    );
+    world.last_subscription_payload = Some(payload);
+}
+
+/// The next row a named client's subscriptions deliver, as the client displays it, which has to
+/// arrive within `duration`.
+async fn next_named_client_payload(
+    world: &mut ScenarioWorld,
+    client_name: &str,
+    duration: Duration,
+) -> String {
     let client = world
         .transaction_clients
-        .get(&client_name)
+        .get(client_name)
         .unwrap_or_else(|| panic!("client '{client_name}' must be connected"))
         .clone();
     let deadline = Instant::now() + duration;
-    let payload = loop {
+    loop {
         nervix_primitives::task::consume_budget().await;
         let pending = world
             .client_subscription_rows
-            .entry(client_name.clone())
+            .entry(client_name.to_owned())
             .or_default();
         if let Some(payload) = pending.pop_front() {
-            break payload;
+            return payload;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         let event = nervix_primitives::time::timeout(remaining, client.next_subscription())
@@ -38900,12 +38965,7 @@ async fn then_named_client_receives_subscription_payload(
             .display_lines()
             .unwrap_or_else(|error| panic!("client '{client_name}' rows do not render: {error}"));
         pending.extend(lines);
-    };
-    assert!(
-        payload_matches_expected(&payload, &expected),
-        "client '{client_name}' expected subscription payload {expected:?}, got {payload:?}"
-    );
-    world.last_subscription_payload = Some(payload);
+    }
 }
 
 /// Posts the docstring to one node, once a second, until the active session's subscription
@@ -39507,15 +39567,21 @@ async fn then_within_duration_repeatedly_posting_https_payload_yields_subscripti
     let ca_pem = resource_directory_ca_pem(world, &ca_resource_directory);
     let deadline = Instant::now() + duration;
 
+    let mut accepted = 0_usize;
     loop {
         nervix_primitives::task::consume_budget().await;
         let publish = world
             .cluster()
             .publish_https("node-1", &host, &path, &payload, &ca_pem)
             .await;
+        if publish.is_ok() {
+            accepted = accepted
+                .checked_add(1)
+                .assured("a step posts a few payloads a second for a few seconds");
+        }
 
         if try_capture_any_subscription_payload(world, Duration::from_millis(350)).await {
-            return;
+            break;
         }
 
         assert!(
@@ -39525,6 +39591,32 @@ async fn then_within_duration_repeatedly_posting_https_payload_yields_subscripti
              {publish:?}"
         );
         nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        accepted > 0,
+        "the relay subscription held a payload before host '{host}' accepted a post of this step"
+    );
+
+    // The endpoint accepts a post before its payload crosses the graph, so on a slow host several
+    // posts are on their way when the first payload arrives. Each of them yields one too. A payload
+    // left behind would answer the next step, which may follow a change to what the graph does, so
+    // this step takes them all and requires every one to equal the first.
+    let first = world.last_subscription_payload.clone();
+    for received in 1..accepted {
+        let arrived = try_capture_any_subscription_payload(
+            world,
+            deadline.saturating_duration_since(Instant::now()),
+        )
+        .await;
+        assert!(
+            arrived,
+            "host '{host}' accepted {accepted} posts to path '{path}', but only {received} of \
+             their payloads reached the relay subscription in time"
+        );
+        assert_eq!(
+            world.last_subscription_payload, first,
+            "the posts of one step carry the same payload, so every one is answered alike"
+        );
     }
 }
 
@@ -45592,6 +45684,8 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
                 world.fault_injection.release_all_held_applications();
                 let backup_gates_released = world.fault_injection.release_all_backup_cut_pauses();
                 world.fault_injection.release_all_wasm_checkpoint_pauses();
+                world.fault_injection.release_all_ingestor_intake_pauses();
+                world.fault_injection.release_all_iceberg_staging_removals();
                 // A step that failed while any semaphore was held full leaves no node's work parked
                 // behind its shutdown.
                 world.fault_injection.release_all_execution();
@@ -45677,11 +45771,11 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
                 if backup_gates_released > 0 {
                     world.finish_background_backups(cleanup_deadline).await;
                 }
-                if let Some(Err(error)) = world.cancel_background_backup().await
-                    && !error.is_cancelled()
+                if let Some(common::harness_join::HarnessJoin::Panicked(message)) =
+                    world.cancel_background_backup().await
                 {
                     append_cucumber_log_line(&format!(
-                        "scenario teardown failed: background CLI backup task: {error}"
+                        "scenario teardown failed: background CLI backup task panicked: {message}"
                     ));
                 }
                 let cluster_cleanup = match world.cluster.take() {

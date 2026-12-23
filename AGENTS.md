@@ -162,6 +162,10 @@ ownership. State the target contract and name any contradiction and the layer it
   Interconnect](docs/src/interconnect.md#membership-consensus-and-bulk-transfer) owns the transfer.
 - The registry validates domains, references, schemas, branches, capabilities and execution
   contracts before a graph becomes active.
+- Apply every statement in a model run to its candidate Models in written order, checking each
+  statement's own targets as it applies. Only a completed run supplies Models to the graph
+  builder. Build and validate the graph from the result of that run. A resource or reset step ends
+  the preceding run, so each run that can publish and run receives its own graph verdict.
 - A change that passed validation commits, and nothing after the commit fails it on a node:
   everything after the commit is scheduling and connector behavior. Whatever is structurally wrong
   is found before the commit, a WASM module and every plan and program included. An external
@@ -526,8 +530,11 @@ real primitives in [Execution Primitives](docs/src/execution-primitives.md).
   through its own optional `turmoil` feature. Ordinary graphs with or without defaults exclude
   checkers, simulators, modeled wrappers, detectors, modes and paused clocks. Ordinary builds
   re-export directly with zero added allocations, wrappers, dispatch, locks, refcounts or
-  scheduling points. Only modeled and diagnostic builds adapt while preserving library
-  semantics and stating their observations.
+  scheduling points. The one exception is the task join: `task::JoinHandle`, `JoinSet` and
+  `AbortOnDropHandle` wrap the runtime's own in every build so a join never hands back a panic,
+  with one branch when a join completes and no allocation, lock, refcount or scheduling point
+  ([Panics and recovery](#panics-and-recovery)). Only modeled and diagnostic builds otherwise
+  adapt while preserving library semantics and stating their observations.
 - **Targets.** Atomics and shared ownership work in the browser. Other families need `native`.
   Unsupported modes or capabilities fail with the boundary diagnostic first. Vocabulary and
   browser graphs contain no async runtime or network library. Release-image binaries declare
@@ -721,6 +728,15 @@ own contract.
   travels along a route, the `SEND TO` of an error arm or an `ON CORRELATION TIMEOUT SEND
   TO` action, or reaches a node as a relay's materialized state. The registry refuses a change that
   would close one before any of it applies, and names the loop.
+- `Model::relay_access` in the vocabulary owns every Model kind's record inputs, materialized
+  state reads and relay writes, including how each write delivers rows. Route, node and emitter
+  error arms all contribute their `SEND TO` writes. Use these declarations as the sole source for
+  loop refusal, swap stop order, model-change gates, ownership handoffs and repartition planning.
+- In the same change that adds a clause or graph node, declare every relay connection it adds in
+  that owner. This includes `FALLBACK SEND TO`, the reads and writes of query nodes, and sends
+  from `CATCH` arms. When adding a `CATCH` arm, also account for the result hop from each attached
+  graph node whose result the origin awaits. Reject an arm that sends back into the path it came
+  from. A record the arm sends starts a separate path from those original results.
 - Every order that follows the data may rely on it, such as the order in which a change stops the
   parts it replaces. No placement, scheduling, runtime or rendering path keeps a case for a loop in
   one domain graph; a view that overlays a graph before and after a change still meets cycles.
@@ -1174,7 +1190,10 @@ apply throughout the transition.
   branch task publishes immutable generations there, and the shared writer persists, announces and
   replicates them. The change that adds the kind also ships its fingerprinted placement identity,
   its archive section, its typed inspection, its external chaos coverage and its qualification
-  ledger. [Data-Plane
+  ledger. The rows a reorderer holds are the one exception: they have no archive section until
+  [Graceful Lifecycle 05](https://app.clickup.com/t/86bd1jrzn) adds it together with their
+  acknowledgements, because a source sends a row it was never answered for again after a restore,
+  and an archived copy would come out beside it. [Data-Plane
   Concurrency](docs/src/data-plane-concurrency.md#periodically-snapshotted-branch-state) owns the
   carrier; WASM guest state keeps the per-callback checkpoint [WASM State And
   Recovery](docs/src/wasm-state.md) owns.
@@ -1609,6 +1628,23 @@ Only `nervix-scenarios` under `tests/` depends on `httparse`.
 
 ### Panics and recovery
 
+- A panic ends the process where it starts. Each executable calls
+  `nervix_primitives::panic_endpoint::install` among its first steps; the endpoint writes one
+  record and exits with status 1 before anything unwinds. Below that top level, never catch,
+  re-raise or hook a panic: no `catch_unwind` (a future's or stream's included), `resume_unwind`,
+  panic hook or reading of a task's panic. A `nervix_primitives::task` join re-raises a task's
+  panic in its awaiting task, and its only error is `Cancelled`. Only a function declaring
+  `nervix::panic_boundary(process | client | guest | join, reason = "...")` on itself observes a
+  panic: the endpoint and the browser console's `main`, a client binding's entry and the client
+  host's session call (which poison the session and raise the fatal client error), the WASM guest
+  SDK's export wrapper and the task join. `nervix::caught_panic` and `just validate-panic-boundaries`, which reads inactive `cfg`
+  code and macro bodies as text, enforce this in non-test code; harnesses keep their catches. A
+  test whose evidence is a dying program runs a real process
+  ([Panics End The Process](docs/src/errors-and-diagnostics.md#panics-end-the-process)).
+- A genuine host invariant failure is fatal whether it is a panic or a typed impossibility: a
+  typed impossibility ends the process through the fatal stop, with a cause naming the work.
+  Malformed external input, validation refusals and guest traps stay typed outcomes and are never
+  implemented with a panic.
 - Replace bare `unwrap` and `expect` with `meticulous`'s `ResultExt` and `OptionExt`, imported as
   `use meticulous::{OptionExt as _, ResultExt as _};` to avoid colliding with `error-stack`'s
   `ResultExt`. The method says why failure cannot happen: `assured` (by construction or target

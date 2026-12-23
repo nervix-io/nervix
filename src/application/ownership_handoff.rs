@@ -2492,7 +2492,7 @@ impl SessionServiceImpl {
         )
         .await;
         let schedule = self.inner.consensus.current_schedule().await;
-        let revision_plan = PlannedClusterRevision::between(None, &schedule)
+        let revision_plan = PlannedClusterRevision::of(&schedule)
             .map_err(|error| OwnershipHandoffError::schedule(format!("{error:#}")))?;
         let discarded = self
             .inner

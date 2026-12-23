@@ -92,6 +92,7 @@ impl AttachedConsumer {
                 limits: nervix_client_wire::SessionLimits::DEFAULT,
                 frames,
                 pending: Arc::new(SyncMutex::new(PendingReplies::new())),
+                poison: crate::poison::Poison::default(),
             }),
             generation: generation.clone(),
             closed: AtomicBool::new(false),

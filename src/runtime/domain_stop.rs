@@ -156,6 +156,15 @@ impl StopTeardown {
         })
     }
 
+    /// Whether an enforced stop ended the domain `state` records, whether or not the stop's report
+    /// is committed.
+    pub(in crate::runtime) fn was_enforced(state: &DomainState) -> bool {
+        match state.stop_ending() {
+            Some(ended) => ended.ending.enforced(),
+            None => false,
+        }
+    }
+
     /// The cut a teardown of this ending reports for one entry of the view it took as it began.
     /// Each state of motion an enforced stop ends is cut under its own name. Work in motion appears
     /// in a completed stop's view only when it moved after its drain rested. It is then cut as the
@@ -299,7 +308,9 @@ impl Runtime {
     ///
     /// Force-flush obligations are read first, so an obligation seen complete makes everything its
     /// participant did for the flush visible to the reads that follow. The relays' admission
-    /// sequences are read next and once more at the end, as the local drain reads them.
+    /// sequences are read next and once more at the end, as the local drain reads them. The intake
+    /// is read before the nodes' admitted work, so the view counts everything that an ingestor it
+    /// finds quiesced let in and still holds.
     pub(in crate::runtime) fn observe_stopping_domain(
         &self,
         domain: &DomainName,
@@ -323,7 +334,7 @@ impl Runtime {
             view.add(
                 Some(entity.clone()),
                 StopWaitKind::NodeWork,
-                count(counters.value().admitted_work()),
+                count(counters.value().admitted_work_after_quiesce()),
             );
             view.add(
                 Some(entity.clone()),
@@ -373,11 +384,7 @@ impl Runtime {
             if &ingestor.key().entity.domain != domain {
                 continue;
             }
-            let stopped_admitting = match self.inner.ingestor_quiescence.get(ingestor.key()) {
-                Some(control) => control.is_quiesced(),
-                None => false,
-            };
-            if !stopped_admitting {
+            if !self.ingestor_has_stopped_admitting(ingestor.key()) {
                 view.add(
                     Some(entity_of(&ingestor.key().entity)),
                     StopWaitKind::AdmittingIngestor,
@@ -438,6 +445,22 @@ impl Runtime {
     /// a stop or whose report is already committed, serves none.
     pub(in crate::runtime) fn stop_teardown(&self, domain: &DomainName) -> Option<StopTeardown> {
         self.inner.domains.get(domain)?.stop_teardown
+    }
+
+    /// Whether an enforced stop ended `domain`, which stays stopped. Such a stop leaves the last
+    /// copy of every branch state as it was.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a branch reads how the stop of its domain ended once, as the branch ends"
+        )
+    )]
+    pub(in crate::runtime) fn stop_was_enforced(&self, domain: &DomainName) -> bool {
+        match self.inner.domains.get(domain) {
+            Some(state) => state.stop_enforced,
+            None => false,
+        }
     }
 
     /// How the parametrized routes of `domain` end when its execution stops: at once when an enforced

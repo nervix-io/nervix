@@ -280,7 +280,8 @@ struct BranchDispatchCompletion {
     key: Option<BranchKey>,
     admission: BranchAdmission,
     acks: Vec<AckSet>,
-    result: Result<Option<Timestamp>, nervix_primitives::task::JoinError>,
+    /// What the dispatch task returned, or its cancellation. Its panic ends the process.
+    result: Result<Option<Timestamp>, nervix_primitives::task::Cancelled>,
 }
 
 type PendingBranchDispatch = BoxFuture<'static, BranchDispatchCompletion>;
@@ -608,6 +609,7 @@ impl BranchRuntime {
             }
             processor.evict_deduplicator_state();
             processor.evict_inferencer_state();
+            processor.evict_reorderer_state();
         }
     }
 
@@ -792,12 +794,50 @@ impl BranchRuntime {
     /// Whether `processor_id` takes the domain's next force flush: always while its unit is not
     /// frozen by a planned move, and, while it is, only once it holds no output it has not
     /// published, since it then has nothing to release and answers the flush at once.
+    ///
+    /// Under a key that ended, `held`, the flush releases the rows a reorderer holds, so a branch
+    /// that may not pass them on yet takes the flush once it may.
     pub(super) fn processor_takes_force_flush(
         &self,
         processor_id: &ModelName,
         ownership_frozen: bool,
+        held: HeldRowOrdering,
     ) -> bool {
-        !ownership_frozen || !self.processor_holds_unpublished_output(processor_id)
+        if ownership_frozen {
+            return !self.processor_holds_unpublished_output(processor_id);
+        }
+        match held {
+            HeldRowOrdering::Continues => true,
+            HeldRowOrdering::Ends => self
+                .processors
+                .get(processor_id)
+                .is_none_or(RelayProcessorNode::may_release_held_rows),
+        }
+    }
+
+    /// The signal that lets `processor_id` pass on the rows it holds, while it waits for it.
+    pub(super) fn awaited_listing(
+        &self,
+        processor_id: &ModelName,
+    ) -> Option<branch_listing::BranchListing> {
+        self.processors
+            .get(processor_id)
+            .and_then(RelayProcessorNode::awaited_listing)
+    }
+
+    /// The partition lists this branch: `processor_id` may pass on the rows it holds.
+    pub(super) fn open_held_rows(&mut self, processor_id: &ModelName) {
+        if let Some(processor) = self.processors.get_mut(processor_id) {
+            processor.open_held_rows();
+        }
+    }
+
+    /// The unit is not frozen for a planned move: `processor_id` publishes the rows it holds again
+    /// if it had handed them over for one.
+    pub(super) fn take_back_held_rows(&mut self, processor_id: &ModelName) {
+        if let Some(processor) = self.processors.get_mut(processor_id) {
+            processor.take_back_held_rows();
+        }
     }
 
     /// Whether `processor_id` still holds output it accepted and has not published: input its
@@ -1285,33 +1325,58 @@ impl BranchRuntime {
 mod entrypoint;
 
 impl BranchExecutionRuntime {
+    /// Ends every branch whose partition's owner no longer holds it in the lifetime this entry
+    /// point runs, as the parametrizer's limit, its TTL or a claim retires it, unless a dispatch
+    /// still delivers it. Ending a branch whose delivery is in hand would refuse that batch and
+    /// the batches queued behind it, and an acknowledging source would send them all again. Such a
+    /// branch ends when its last dispatch completes (`finish_dispatch`), or a batch for its key
+    /// replaces it then.
     async fn remove_branches_absent_from_owner(
         runtime: &Runtime,
         domain: &DomainName,
         template: &BranchTemplate,
         instances: &mut EntrypointBranches,
-        lanes: &mut BranchDispatchLanes,
     ) {
         let Some(parametrizer) = template.parametrizer.as_ref() else {
             return;
         };
         loop {
-            let stale = instances.branches().find_map(|(key, _)| {
-                let branch_key = key.as_ref()?;
-                let owner = runtime
-                    .entrypoint_branch_incarnation(domain, parametrizer, branch_key)
-                    .ok()?;
-                (owner != instances.incarnation_of(key)).then(|| key.clone())
+            let stale = instances.branches().find_map(|(key, state)| {
+                (Self::absent_from_owner(runtime, domain, parametrizer, instances, key)
+                    && !state.delivers())
+                .then(|| key.clone())
             });
             let Some(key) = stale else { break };
-            let Some(state) = instances.remove(&key) else {
-                break;
-            };
-            lanes.reject_queued(&key, "the parametrizer partition removed this branch");
-            state.delivery_lifetime.cancel();
-            let mut branch = state.lock().await;
-            branch.evict().await;
+            Self::end_branch(instances, &key).await;
         }
+    }
+
+    /// Whether the partition's owner holds `key`'s branch in another lifetime than the one this
+    /// entry point runs, or in none. A view this node cannot read decides nothing.
+    fn absent_from_owner(
+        runtime: &Runtime,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        instances: &EntrypointBranches,
+        key: &Option<BranchKey>,
+    ) -> bool {
+        let Some(branch_key) = key.as_ref() else {
+            return false;
+        };
+        runtime
+            .entrypoint_branch_incarnation(domain, parametrizer, branch_key)
+            .is_ok_and(|owner| owner != instances.incarnation_of(key))
+    }
+
+    /// Removes `key`'s branch from the route and ends it: its delivery lifetime, then its state.
+    /// No dispatch holds it, so nothing it took is refused.
+    async fn end_branch(instances: &mut EntrypointBranches, key: &Option<BranchKey>) {
+        let Some(state) = instances.remove(key) else {
+            return;
+        };
+        state.delivery_lifetime.cancel();
+        let mut branch = state.lock().await;
+        branch.evict().await;
     }
 
     #[cfg_attr(
@@ -1478,17 +1543,18 @@ impl BranchExecutionRuntime {
                 }
                 _ => None,
             };
+            // A branch of a lifetime the partition's owner replaced ends before the new lifetime's
+            // branch takes this batch, and the batches queued for the key follow it there in their
+            // order. While a dispatch still delivers the old branch, this batch waits behind that
+            // dispatch on the key's lane instead and comes here again in its turn, so nothing the
+            // old branch took is refused.
             if let Some(incarnation) = owned_incarnation
                 && instances
                     .incarnation_of(&key)
                     .is_some_and(|stored| stored != incarnation)
+                && !instances.get(&key).is_some_and(|state| state.delivers())
             {
-                if let Some(state) = instances.remove(&key) {
-                    state.delivery_lifetime.cancel();
-                    let mut branch = state.lock().await;
-                    branch.evict().await;
-                }
-                lanes.reject_queued(&key, "the partition owner replaced this branch lifetime");
+                Self::end_branch(instances, &key).await;
             }
             if (key
                 .as_ref()
@@ -1658,6 +1724,13 @@ impl BranchExecutionRuntime {
         let was_active = lanes.active.remove(&key);
         debug_assert!(was_active, "completed branch dispatch must own its lane");
         let Some(next) = lanes.take_next(&key) else {
+            // Nothing waits for the branch any more: the removal its delivery held back ends it
+            // now.
+            if let Some(parametrizer) = template.parametrizer.as_ref()
+                && Self::absent_from_owner(runtime_handle, domain, parametrizer, instances, &key)
+            {
+                Self::end_branch(instances, &key).await;
+            }
             return;
         };
         Self::enqueue_prepared_inputs(
@@ -2123,7 +2196,7 @@ impl BranchExecutionRuntime {
                     biased;
                     () = wait_for_entrypoint_branch_table_change(&mut branch_changes) => {
                         Self::remove_branches_absent_from_owner(
-                            &runtime_handle, &domain, &template, &mut instances, &mut lanes,
+                            &runtime_handle, &domain, &template, &mut instances,
                         ).await;
                     }
                     checkpoint = checkpoint_requests.recv(), if checkpoint_requests_open && !lanes.holds_checkpoint() => {
@@ -2359,21 +2432,14 @@ impl BranchExecutionRuntime {
         let Some(task) = task else {
             return;
         };
+        // A task's panic ends the process; its join only ever ends in a cancellation.
         match task.await {
             Ok(()) => {}
-            Err(error) if error.is_cancelled() => {
+            Err(nervix_primitives::task::Cancelled) => {
                 warn!(
                     domain = self.domain.as_str(),
                     ingestor = self.ingestor.as_str(),
                     "parametrized ingestor task was cancelled"
-                );
-            }
-            Err(error) => {
-                warn!(
-                    domain = self.domain.as_str(),
-                    ingestor = self.ingestor.as_str(),
-                    error = %error,
-                    "parametrized ingestor task join failed"
                 );
             }
         }
@@ -2398,6 +2464,22 @@ impl BranchLaneRuntime {
     )]
     pub(super) async fn lock(&self) -> nervix_primitives::sync::MutexGuard<'_, BranchRuntime> {
         self.state.lock().await
+    }
+
+    /// Whether a dispatch holds the branch now, with its delivery in hand. Only the route's
+    /// supervisor and the dispatches it starts take this lock, and the supervisor asks between its
+    /// own steps, so a lock it cannot take is a dispatch that has not completed.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the retained branch serializes access to its own execution state",
+            key = "one branch",
+            bound = "one look at whether a dispatch holds the branch state"
+        )
+    )]
+    pub(super) fn delivers(&self) -> bool {
+        self.state.try_lock().is_err()
     }
 
     pub(super) fn into_inner(self) -> BranchRuntime {
@@ -2651,6 +2733,9 @@ fn checkpoint_branch_lru_snapshot<V>(
     Ok(snapshot)
 }
 
+/// Stores the branch lifecycle of a unit where it changed since `last_persisted_lsm`, for the
+/// unit's next start to restore. A released ingestor has no next start: it only answers its hostname
+/// until the next owner does, so it stores nothing.
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -2667,7 +2752,7 @@ pub(super) fn persist_branch_lru_snapshot<V>(
     last_persisted_lsm: &mut u64,
 ) -> error_stack::Result<(), BranchLruSnapshotError> {
     let lsm = instances.version();
-    if lsm <= *last_persisted_lsm {
+    if lsm <= *last_persisted_lsm || runtime.is_released_ingestor(domain, &template.owner.node) {
         return Ok(());
     }
     let placement = branch_lru_placement(runtime, domain, template)
@@ -2832,3 +2917,6 @@ pub(super) async fn flush_branch_junction(
 #[cfg(test)]
 #[path = "branch_runtime_tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "shuttle"))]
+mod retirement_shuttle_tests;

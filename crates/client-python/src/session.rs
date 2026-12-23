@@ -78,21 +78,25 @@ impl Cancel {
     #[new]
     #[pyo3(signature = (*, deadline = None))]
     fn new(py: Python<'_>, deadline: Option<f64>) -> PyResult<Self> {
-        let Some(deadline) = deadline else {
-            return Ok(Self {
-                cancel: host::Cancel::default(),
-            });
-        };
-        let deadline = seconds(py, "deadline", deadline)?;
-        match host::Cancel::with_deadline(deadline) {
-            Ok(cancel) => Ok(Self { cancel }),
-            Err(failure) => Err(errors::raise(py, failure)),
-        }
+        crate::errors::guarded(None, || {
+            let Some(deadline) = deadline else {
+                return Ok(Self {
+                    cancel: host::Cancel::default(),
+                });
+            };
+            let deadline = seconds(py, "deadline", deadline)?;
+            match host::Cancel::with_deadline(deadline) {
+                Ok(cancel) => Ok(Self { cancel }),
+                Err(failure) => Err(errors::raise(py, failure)),
+            }
+        })
     }
 
     /// Makes every call waiting on the token, now or later, return `CancelledError`.
-    fn trigger(&self) {
-        self.cancel.trigger();
+    fn trigger(&self) -> PyResult<()> {
+        crate::errors::guarded_value(None, || {
+            self.cancel.trigger();
+        })
     }
 }
 
@@ -116,8 +120,8 @@ pub(crate) struct Execution {
 impl Execution {
     /// The command's durable execution reference.
     #[getter]
-    fn reference(&self) -> &str {
-        self.execution.reference()
+    fn reference(&self) -> PyResult<&str> {
+        crate::errors::guarded_value(None, || self.execution.reference())
     }
 }
 
@@ -283,6 +287,20 @@ fn queue(py: Python<'_>, argument: &'static str, capacity: i64) -> PyResult<NonZ
 }
 
 impl Session {
+    /// The session a call on the session is made on, until its `with` block releases it.
+    pub(crate) fn boundary(&self) -> Option<host::SessionBoundary> {
+        self.session.as_ref().map(host::Session::boundary)
+    }
+
+    /// The session a call on the session is made on, while no other call holds it mutably; that
+    /// call reports the conflict itself.
+    fn boundary_of(slf: &Bound<'_, Self>) -> Option<host::SessionBoundary> {
+        match slf.try_borrow() {
+            Ok(held) => held.boundary(),
+            Err(_held_mutably) => None,
+        }
+    }
+
     /// The session a call runs on, as a share of its own: a `with` block another thread leaves
     /// while the call waits releases the object without waiting for the call.
     fn held(slf: &Bound<'_, Self>) -> PyResult<host::Session> {
@@ -363,47 +381,51 @@ impl Session {
         connection_attempt_delay: Option<f64>,
         cancel: Option<PyRef<'_, Cancel>>,
     ) -> PyResult<Self> {
-        let connection = Connection {
-            username,
-            password,
-            tls,
-            ca_certificate,
-            seeds,
-            connect_timeout,
-            request_timeout,
-            retry_timeout,
-            backup_wait_timeout,
-            keepalive_interval,
-            keepalive_timeout,
-            stream_window_bytes,
-            connection_window_bytes,
-            transport: TransportLimits {
-                call_queue_capacity,
-                header_list_bytes,
-                send_buffer_bytes,
-                max_error_reset_streams,
-                remembered_reset_streams,
-                reset_stream_duration,
-                data_frame_budget_permille,
-                max_empty_data_frames,
-                connection_attempt_delay,
-            },
-        };
-        let options = connection.options(py)?;
-        let cancel = token(cancel.as_ref());
-        let connected = py.detach(|| host::Session::connect(server, domain, options, cancel));
-        match connected {
-            Ok(session) => Ok(Self {
-                session: Some(session),
-            }),
-            Err(failure) => Err(errors::raise(py, failure)),
-        }
+        crate::errors::guarded(None, || {
+            let connection = Connection {
+                username,
+                password,
+                tls,
+                ca_certificate,
+                seeds,
+                connect_timeout,
+                request_timeout,
+                retry_timeout,
+                backup_wait_timeout,
+                keepalive_interval,
+                keepalive_timeout,
+                stream_window_bytes,
+                connection_window_bytes,
+                transport: TransportLimits {
+                    call_queue_capacity,
+                    header_list_bytes,
+                    send_buffer_bytes,
+                    max_error_reset_streams,
+                    remembered_reset_streams,
+                    reset_stream_duration,
+                    data_frame_budget_permille,
+                    max_empty_data_frames,
+                    connection_attempt_delay,
+                },
+            };
+            let options = connection.options(py)?;
+            let cancel = token(cancel.as_ref());
+            let connected = py.detach(|| host::Session::connect(server, domain, options, cancel));
+            match connected {
+                Ok(session) => Ok(Self {
+                    session: Some(session),
+                }),
+                Err(failure) => Err(errors::raise(py, failure)),
+            }
+        })
     }
 
     /// The session itself, which leaving the block releases.
     fn __enter__(slf: Bound<'_, Self>) -> PyResult<Bound<'_, Self>> {
-        Self::held(&slf)?;
-        Ok(slf)
+        crate::errors::guarded(Self::boundary_of(&slf), || {
+            Self::held(&slf)?;
+            Ok(slf)
+        })
     }
 
     /// Releases the host's share of the session. The session ends once every producer, consumer
@@ -414,9 +436,11 @@ impl Session {
         _exception_type: &Bound<'_, PyAny>,
         _exception: &Bound<'_, PyAny>,
         _traceback: &Bound<'_, PyAny>,
-    ) -> bool {
-        self.session = None;
-        false
+    ) -> PyResult<bool> {
+        crate::errors::guarded_value(self.boundary(), || {
+            self.session = None;
+            false
+        })
     }
 
     /// Captures `query` and a fresh execution identity before anything is sent.
@@ -426,14 +450,16 @@ impl Session {
         query: &str,
         cancel: Option<PyRef<'_, Cancel>>,
     ) -> PyResult<Execution> {
-        let py = slf.py();
-        let session = Self::held(slf)?;
-        let cancel = token(cancel.as_ref());
-        let prepared = py.detach(|| session.prepare(query, cancel));
-        match prepared {
-            Ok(execution) => Ok(Execution { execution }),
-            Err(failure) => Err(errors::raise(py, failure)),
-        }
+        crate::errors::guarded(None, || {
+            let py = slf.py();
+            let session = Self::held(slf)?;
+            let cancel = token(cancel.as_ref());
+            let prepared = py.detach(|| session.prepare(query, cancel));
+            match prepared {
+                Ok(execution) => Ok(Execution { execution }),
+                Err(failure) => Err(errors::raise(py, failure)),
+            }
+        })
     }
 
     /// Runs a prepared command. A failure that leaves its outcome open names its execution
@@ -445,29 +471,33 @@ impl Session {
         execution: PyRef<'_, Execution>,
         cancel: Option<PyRef<'_, Cancel>>,
     ) -> PyResult<Outcome> {
-        let py = slf.py();
-        let session = Self::held(slf)?;
-        let cancel = token(cancel.as_ref());
-        let execution = &execution.execution;
-        let executed = py.detach(|| session.execute(execution, cancel));
-        match executed {
-            Ok(outcome) => Ok(Outcome { outcome }),
-            Err(failure) => Err(errors::raise(py, failure)),
-        }
+        crate::errors::guarded(None, || {
+            let py = slf.py();
+            let session = Self::held(slf)?;
+            let cancel = token(cancel.as_ref());
+            let execution = &execution.execution;
+            let executed = py.detach(|| session.execute(execution, cancel));
+            match executed {
+                Ok(outcome) => Ok(Outcome { outcome }),
+                Err(failure) => Err(errors::raise(py, failure)),
+            }
+        })
     }
 
     /// Waits for the next event of any subscription the session holds, continuing across a lost
     /// session.
     #[pyo3(signature = (*, cancel = None))]
     fn next_event(slf: &Bound<'_, Self>, cancel: Option<PyRef<'_, Cancel>>) -> PyResult<Event> {
-        let py = slf.py();
-        let session = Self::held(slf)?;
-        let cancel = token(cancel.as_ref());
-        let waited = py.detach(|| session.next_event(cancel));
-        match waited {
-            Ok(event) => Ok(Event::new(event)),
-            Err(failure) => Err(errors::raise(py, failure)),
-        }
+        crate::errors::guarded(Self::boundary_of(slf), || {
+            let py = slf.py();
+            let session = Self::held(slf)?;
+            let cancel = token(cancel.as_ref());
+            let waited = py.detach(|| session.next_event(cancel));
+            match waited {
+                Ok(event) => Ok(Event::new(event)),
+                Err(failure) => Err(errors::raise(py, failure)),
+            }
+        })
     }
 
     /// Waits for the next event about the domain clocks the session follows.
@@ -476,14 +506,16 @@ impl Session {
         slf: &Bound<'_, Self>,
         cancel: Option<PyRef<'_, Cancel>>,
     ) -> PyResult<ClockEvent> {
-        let py = slf.py();
-        let session = Self::held(slf)?;
-        let cancel = token(cancel.as_ref());
-        let waited = py.detach(|| session.next_clock_event(cancel));
-        match waited {
-            Ok(event) => Ok(ClockEvent::new(event)),
-            Err(failure) => Err(errors::raise(py, failure)),
-        }
+        crate::errors::guarded(None, || {
+            let py = slf.py();
+            let session = Self::held(slf)?;
+            let cancel = token(cancel.as_ref());
+            let waited = py.detach(|| session.next_clock_event(cancel));
+            match waited {
+                Ok(event) => Ok(ClockEvent::new(event)),
+                Err(failure) => Err(errors::raise(py, failure)),
+            }
+        })
     }
 
     /// Waits for the next server notice, continuing across a lost session: the notices of a
@@ -492,33 +524,37 @@ impl Session {
     /// and the next call returns the notices after that gap.
     #[pyo3(signature = (*, cancel = None))]
     fn next_notice(slf: &Bound<'_, Self>, cancel: Option<PyRef<'_, Cancel>>) -> PyResult<Notice> {
-        let py = slf.py();
-        let session = Self::held(slf)?;
-        let cancel = token(cancel.as_ref());
-        let waited = py.detach(|| session.next_notice(cancel));
-        match waited {
-            Ok(notice) => Ok(Notice::new(notice)),
-            Err(failure) => Err(errors::raise(py, failure)),
-        }
+        crate::errors::guarded(Self::boundary_of(slf), || {
+            let py = slf.py();
+            let session = Self::held(slf)?;
+            let cancel = token(cancel.as_ref());
+            let waited = py.detach(|| session.next_notice(cancel));
+            match waited {
+                Ok(notice) => Ok(Notice::new(notice)),
+                Err(failure) => Err(errors::raise(py, failure)),
+            }
+        })
     }
 
     /// The clock of `domain` as the session last received it, or `None` when it follows no clock
     /// of that domain. It reads what the session already holds, so it never waits.
     fn domain_clock(&self, py: Python<'_>, domain: &str) -> PyResult<Option<DomainClock>> {
-        let Some(session) = &self.session else {
-            return Err(errors::released(py, "session"));
-        };
-        let domain = match DomainName::try_from(domain) {
-            Ok(domain) => domain,
-            Err(error) => {
-                return Err(errors::invalid_argument(py, "domain", &error.to_string()));
+        crate::errors::guarded(self.boundary(), || {
+            let Some(session) = &self.session else {
+                return Err(errors::released(py, "session"));
+            };
+            let domain = match DomainName::try_from(domain) {
+                Ok(domain) => domain,
+                Err(error) => {
+                    return Err(errors::invalid_argument(py, "domain", &error.to_string()));
+                }
+            };
+            let clock = session.domain_clock(&domain);
+            match clock {
+                Some(clock) => Ok(Some(DomainClock::new(clock))),
+                None => Ok(None),
             }
-        };
-        let clock = session.domain_clock(&domain);
-        match clock {
-            Some(clock) => Ok(Some(DomainClock::new(clock))),
-            None => Ok(None),
-        }
+        })
     }
 
     /// Reads one page of completion candidates for `input` at `cursor` from the session's
@@ -532,17 +568,19 @@ impl Session {
         continuation: Option<&str>,
         cancel: Option<PyRef<'_, Cancel>>,
     ) -> PyResult<Suggestions> {
-        let py = slf.py();
-        let session = Self::held(slf)?;
-        let cancel = token(cancel.as_ref());
-        let suggested =
-            py.detach(|| session.suggest_page(input, cursor, page_size, continuation, cancel));
-        match suggested {
-            Ok(outcome) => Ok(Suggestions {
-                page: host::Suggestions::new(outcome),
-            }),
-            Err(failure) => Err(errors::raise(py, failure)),
-        }
+        crate::errors::guarded(None, || {
+            let py = slf.py();
+            let session = Self::held(slf)?;
+            let cancel = token(cancel.as_ref());
+            let suggested =
+                py.detach(|| session.suggest_page(input, cursor, page_size, continuation, cancel));
+            match suggested {
+                Ok(outcome) => Ok(Suggestions {
+                    page: host::Suggestions::new(outcome),
+                }),
+                Err(failure) => Err(errors::raise(py, failure)),
+            }
+        })
     }
 
     /// Opens a producer on client ingestor `ingestor` of `domain`, expecting exactly `fields`
@@ -557,17 +595,19 @@ impl Session {
         bytes: u64,
         cancel: Option<PyRef<'_, Cancel>>,
     ) -> PyResult<Producer> {
-        let session = Self::held(slf)?;
-        Producer::open(
-            slf.py(),
-            &session,
-            domain,
-            ingestor,
-            &fields,
-            batches,
-            bytes,
-            token(cancel.as_ref()),
-        )
+        crate::errors::guarded(None, || {
+            let session = Self::held(slf)?;
+            Producer::open(
+                slf.py(),
+                &session,
+                domain,
+                ingestor,
+                &fields,
+                batches,
+                bytes,
+                token(cancel.as_ref()),
+            )
+        })
     }
 
     /// Opens a consumer on client emitter `emitter` of `domain`, expecting exactly `fields` and
@@ -582,17 +622,19 @@ impl Session {
         bytes: u64,
         cancel: Option<PyRef<'_, Cancel>>,
     ) -> PyResult<Consumer> {
-        let session = Self::held(slf)?;
-        Consumer::open(
-            slf.py(),
-            &session,
-            domain,
-            emitter,
-            &fields,
-            batches,
-            bytes,
-            token(cancel.as_ref()),
-        )
+        crate::errors::guarded(None, || {
+            let session = Self::held(slf)?;
+            Consumer::open(
+                slf.py(),
+                &session,
+                domain,
+                emitter,
+                &fields,
+                batches,
+                bytes,
+                token(cancel.as_ref()),
+            )
+        })
     }
 }
 
@@ -612,15 +654,17 @@ pub(crate) struct Diagnostic {
 #[pymethods]
 impl Diagnostic {
     #[getter]
-    fn message(&self) -> &str {
-        &self.message
+    fn message(&self) -> PyResult<&str> {
+        crate::errors::guarded_value(None, || self.message.as_str())
     }
 
     /// The `(start, end)` byte offsets of the source the diagnostic concerns, or `None`.
     #[getter]
-    fn span(&self) -> Option<(u32, u32)> {
-        let span = self.span?;
-        Some((span.start(), span.end()))
+    fn span(&self) -> PyResult<Option<(u32, u32)>> {
+        crate::errors::guarded_value(None, || {
+            let span = self.span?;
+            Some((span.start(), span.end()))
+        })
     }
 }
 
@@ -635,15 +679,15 @@ pub(crate) struct Backup {
 impl Backup {
     /// The exact size of the archive.
     #[getter]
-    fn total_bytes(&self) -> u64 {
-        self.total_bytes
+    fn total_bytes(&self) -> PyResult<u64> {
+        crate::errors::guarded_value(None, || self.total_bytes)
     }
 
     /// The archive's 32-byte BLAKE3 digest, which the client checked the downloaded archive
     /// against.
     #[getter]
-    fn digest(&self) -> &[u8] {
-        &self.digest
+    fn digest(&self) -> PyResult<&[u8]> {
+        crate::errors::guarded_value(None, || self.digest.as_slice())
     }
 }
 
@@ -656,135 +700,159 @@ pub(crate) struct Restore {
 #[pymethods]
 impl Restore {
     #[getter]
-    fn dry_run(&self) -> bool {
-        self.summary.dry_run
+    fn dry_run(&self) -> PyResult<bool> {
+        crate::errors::guarded_value(None, || self.summary.dry_run)
     }
 
     #[getter]
-    fn domains(&self) -> u64 {
-        self.summary.domains
+    fn domains(&self) -> PyResult<u64> {
+        crate::errors::guarded_value(None, || self.summary.domains)
     }
 
     #[getter]
-    fn resource_versions(&self) -> u64 {
-        self.summary.resource_versions
+    fn resource_versions(&self) -> PyResult<u64> {
+        crate::errors::guarded_value(None, || self.summary.resource_versions)
     }
 
     #[getter]
-    fn models(&self) -> u64 {
-        self.summary.models
+    fn models(&self) -> PyResult<u64> {
+        crate::errors::guarded_value(None, || self.summary.models)
     }
 
     /// Whether a step of the restore failed.
     #[getter]
-    fn failed(&self) -> bool {
-        self.summary.failed
+    fn failed(&self) -> PyResult<bool> {
+        crate::errors::guarded_value(None, || self.summary.failed)
     }
 }
 
 #[pymethods]
 impl Outcome {
     #[getter]
-    fn node_inspection(&self) -> Option<crate::node_inspection::NodeInspection> {
-        self.outcome
-            .node_inspection()
-            .map(crate::node_inspection::NodeInspection::new)
+    fn node_inspection(&self) -> PyResult<Option<crate::node_inspection::NodeInspection>> {
+        crate::errors::guarded_value(None, || {
+            self.outcome
+                .node_inspection()
+                .map(crate::node_inspection::NodeInspection::new)
+        })
     }
 
     #[getter]
-    fn drop_report(&self) -> Option<crate::command_reports::DropReport> {
-        self.outcome
-            .drop_report()
-            .map(crate::command_reports::DropReport::new)
+    fn drop_report(&self) -> PyResult<Option<crate::command_reports::DropReport>> {
+        crate::errors::guarded_value(None, || {
+            self.outcome
+                .drop_report()
+                .map(crate::command_reports::DropReport::new)
+        })
     }
 
     #[getter]
-    fn stop_report(&self) -> Option<crate::command_reports::StopReport> {
-        self.outcome
-            .stop_report()
-            .map(crate::command_reports::StopReport::new)
+    fn stop_report(&self) -> PyResult<Option<crate::command_reports::StopReport>> {
+        crate::errors::guarded_value(None, || {
+            self.outcome
+                .stop_report()
+                .map(crate::command_reports::StopReport::new)
+        })
     }
 
     #[getter]
-    fn entity_labels(&self) -> Option<crate::entity_labels::EntityLabelsInspection> {
-        self.outcome
-            .entity_labels()
-            .map(crate::entity_labels::EntityLabelsInspection::new)
+    fn entity_labels(&self) -> PyResult<Option<crate::entity_labels::EntityLabelsInspection>> {
+        crate::errors::guarded_value(None, || {
+            self.outcome
+                .entity_labels()
+                .map(crate::entity_labels::EntityLabelsInspection::new)
+        })
     }
 
     #[getter]
-    fn state_inspection(&self) -> Option<crate::inspection::Inspection> {
-        self.outcome
-            .state_inspection()
-            .map(crate::inspection::Inspection::new)
+    fn state_inspection(&self) -> PyResult<Option<crate::inspection::Inspection>> {
+        crate::errors::guarded_value(None, || {
+            self.outcome
+                .state_inspection()
+                .map(crate::inspection::Inspection::new)
+        })
     }
 
     #[getter]
-    fn disposition(&self) -> Disposition {
-        Disposition::from(self.outcome.disposition())
+    fn disposition(&self) -> PyResult<Disposition> {
+        crate::errors::guarded_value(None, || Disposition::from(self.outcome.disposition()))
     }
 
     /// The typed upload failure, or `None` for a completed upload or another command.
     #[getter]
-    fn upload_failure(&self) -> Option<UploadFailure> {
-        self.outcome.upload_failure().map(UploadFailure::from)
+    fn upload_failure(&self) -> PyResult<Option<UploadFailure>> {
+        crate::errors::guarded_value(None, || {
+            self.outcome.upload_failure().map(UploadFailure::from)
+        })
     }
 
     #[getter]
-    fn message(&self) -> &str {
-        &self.outcome.command().message
+    fn message(&self) -> PyResult<&str> {
+        crate::errors::guarded_value(None, || self.outcome.command().message.as_str())
     }
 
     /// The command's execution reference, when the server reported one.
     #[getter]
-    fn execution_reference(&self) -> Option<&str> {
-        let reference: &CommandExecutionReference =
-            self.outcome.command().execution_reference.as_ref()?;
-        Some(reference.as_str())
+    fn execution_reference(&self) -> PyResult<Option<&str>> {
+        crate::errors::guarded_value(None, || {
+            let reference: &CommandExecutionReference =
+                self.outcome.command().execution_reference.as_ref()?;
+            Some(reference.as_str())
+        })
     }
 
     #[getter]
-    fn diagnostics(&self) -> Vec<Diagnostic> {
-        self.outcome
-            .command()
-            .diagnostics
-            .iter()
-            .map(|diagnostic| Diagnostic {
-                message: diagnostic.message.clone(),
-                span: diagnostic.span,
-            })
-            .collect()
+    fn diagnostics(&self) -> PyResult<Vec<Diagnostic>> {
+        crate::errors::guarded_value(None, || {
+            self.outcome
+                .command()
+                .diagnostics
+                .iter()
+                .map(|diagnostic| Diagnostic {
+                    message: diagnostic.message.clone(),
+                    span: diagnostic.span,
+                })
+                .collect()
+        })
     }
 
     /// The subscription the command opened, or `None`.
     #[getter]
-    fn subscription(&self) -> Option<Subscription> {
-        let opened = self.outcome.command().subscription.as_ref()?;
-        Some(Subscription::of(&opened.subscription))
+    fn subscription(&self) -> PyResult<Option<Subscription>> {
+        crate::errors::guarded_value(None, || {
+            let opened = self.outcome.command().subscription.as_ref()?;
+            Some(Subscription::of(&opened.subscription))
+        })
     }
 
     /// The schema of the subscription the command opened, or `None`.
     #[getter]
-    fn schema(&self) -> Option<Schema> {
-        let schema = self.outcome.opened_schema()?;
-        Some(Schema::new(schema.clone()))
+    fn schema(&self) -> PyResult<Option<Schema>> {
+        crate::errors::guarded_value(None, || {
+            let schema = self.outcome.opened_schema()?;
+            Some(Schema::new(schema.clone()))
+        })
     }
 
     /// The archive a backup command left to download, or `None`.
     #[getter]
-    fn backup(&self) -> Option<Backup> {
-        let summary = self.outcome.command().backup.as_ref()?;
-        Some(Backup {
-            total_bytes: summary.total_bytes.get(),
-            digest: *summary.digest.as_bytes(),
+    fn backup(&self) -> PyResult<Option<Backup>> {
+        crate::errors::guarded_value(None, || {
+            let summary = self.outcome.command().backup.as_ref()?;
+            Some(Backup {
+                total_bytes: summary.total_bytes.get(),
+                digest: *summary.digest.as_bytes(),
+            })
         })
     }
 
     /// What a restore command did, or `None`.
     #[getter]
-    fn restore(&self) -> Option<Restore> {
-        let summary = self.outcome.restore_summary()?;
-        Some(Restore { summary })
+    fn restore(&self) -> PyResult<Option<Restore>> {
+        crate::errors::guarded_value(None, || {
+            let summary = self.outcome.restore_summary()?;
+            Some(Restore { summary })
+        })
     }
 }
 
@@ -807,54 +875,58 @@ pub(crate) struct Suggestion {
 #[pymethods]
 impl Suggestion {
     #[getter]
-    fn value(&self) -> &str {
-        &self.value
+    fn value(&self) -> PyResult<&str> {
+        crate::errors::guarded_value(None, || self.value.as_str())
     }
 
     #[getter]
-    fn kind(&self) -> CompletionKind {
-        self.kind
+    fn kind(&self) -> PyResult<CompletionKind> {
+        crate::errors::guarded_value(None, || self.kind)
     }
 
     /// The `(start, end)` byte offsets of the input the candidate replaces.
     #[getter]
-    fn span(&self) -> (u32, u32) {
-        (self.start, self.end)
+    fn span(&self) -> PyResult<(u32, u32)> {
+        crate::errors::guarded_value(None, || (self.start, self.end))
     }
 
     #[getter]
-    fn replacement(&self) -> &str {
-        &self.replacement
+    fn replacement(&self) -> PyResult<&str> {
+        crate::errors::guarded_value(None, || self.replacement.as_str())
     }
 }
 
 #[pymethods]
 impl Suggestions {
     #[getter]
-    fn status(&self) -> CompletionStatus {
-        CompletionStatus::from(host::CompletionStatus::from(self.page.outcome().status))
+    fn status(&self) -> PyResult<CompletionStatus> {
+        crate::errors::guarded_value(None, || {
+            CompletionStatus::from(host::CompletionStatus::from(self.page.outcome().status))
+        })
     }
 
     #[getter]
-    fn suggestions(&self) -> Vec<Suggestion> {
-        self.page
-            .outcome()
-            .suggestions
-            .iter()
-            .map(|suggestion| Suggestion {
-                value: suggestion.value.clone(),
-                kind: CompletionKind::from(host::CompletionKind::from(suggestion.kind)),
-                start: suggestion.edit.start,
-                end: suggestion.edit.end,
-                replacement: suggestion.edit.replacement.clone(),
-            })
-            .collect()
+    fn suggestions(&self) -> PyResult<Vec<Suggestion>> {
+        crate::errors::guarded_value(None, || {
+            self.page
+                .outcome()
+                .suggestions
+                .iter()
+                .map(|suggestion| Suggestion {
+                    value: suggestion.value.clone(),
+                    kind: CompletionKind::from(host::CompletionKind::from(suggestion.kind)),
+                    start: suggestion.edit.start,
+                    end: suggestion.edit.end,
+                    replacement: suggestion.edit.replacement.clone(),
+                })
+                .collect()
+        })
     }
 
     /// The token that continues with the next page, or `None` on the last page.
     #[getter]
-    fn continuation(&self) -> Option<&str> {
-        self.page.outcome().continuation.as_deref()
+    fn continuation(&self) -> PyResult<Option<&str>> {
+        crate::errors::guarded_value(None, || self.page.outcome().continuation.as_deref())
     }
 }
 

@@ -4057,7 +4057,7 @@ checksum = "5905ec755cc8386d7928353e4d356d2be3e89e81e5ca01fe630a1ca4d08dc175"
 [[package]]
 name = "fjall"
 version = "3.1.10"
-source = "git+https://github.com/glebpom/fjall.git?rev=f2fad4eeb774943c0ed03af6f1db0319b6af7db5#f2fad4eeb774943c0ed03af6f1db0319b6af7db5"
+source = "git+https://github.com/glebpom/fjall.git?rev=1c15795950cec32a130ac4fdf5a4c56469491d2b#1c15795950cec32a130ac4fdf5a4c56469491d2b"
 dependencies = [
  "byteorder-lite",
  "byteview",
@@ -8014,6 +8014,7 @@ version = "0.1.0-dev"
 dependencies = [
  "arch-into",
  "error-stack",
+ "futures-util",
  "meticulous",
  "nervix-model-harness",
  "nervix-models",
@@ -8304,6 +8305,7 @@ dependencies = [
  "error-stack",
  "futures-channel",
  "futures-util",
+ "libc",
  "loom",
  "meticulous",
  "nervix-primitives-macros",
@@ -8367,6 +8369,10 @@ dependencies = [
  "nervix-model-harness",
  "nervix-primitives",
 ]
+
+[[package]]
+name = "nervix-revision-installation"
+version = "0.1.0-dev"
 
 [[package]]
 name = "nervix-roto"
@@ -8610,6 +8616,7 @@ dependencies = [
  "nervix-primitives",
  "nervix-rate-limit",
  "nervix-recovery",
+ "nervix-revision-installation",
  "nervix-roto",
  "nervix-simd-kernels",
  "nervix-storage-keys",

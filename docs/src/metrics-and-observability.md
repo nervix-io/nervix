@@ -436,7 +436,8 @@ or `bulk` — and the execution class on admission series — `management`, `com
 `semaphore` names a CPU semaphore: `data_path`, `password` or `control`. Execution byte-limit
 series use `operation` values `relay_encoded`, `relay_decoded`, `relay_scratch` and `bulk_chunk`.
 On transport series, `operation` is the reserved request subquota: `shared`, `append`, `resource`, `snapshot`,
-`discovery`, `liveness`, `progress`, `admission`, `cancellation`, `terminal`, or `branch_table`.
+`discovery`, `liveness`, `progress`, `admission`, `cancellation`, `terminal`, `state_claim`,
+`branch_claim`, `branch_publication` or `branch_table`.
 
 Transport pools:
 
@@ -472,17 +473,18 @@ Relay admission:
   has not been retired, and transfer grants issued and not yet spent. These aggregate bounded
   authenticated peer owners. Ending a peer releases its protocol capacity immediately, including
   when the application still borrows an admitted intake; that intake's retained metadata stays
-  charged to relay memory until its last borrow ends. A delivery the receiver holds back because
-  its relay memory has no room for the delivery's acknowledgement watches stays an unresolved
-  attempt here, with its relay memory near `nervix_execution_memory_capacity_bytes`, and counts no
-  rejection until it is admitted
+  charged to relay memory until its last borrow ends. A delivery whose grant waits for relay memory
+  has no attempt here yet. It counts below as a grant refused for `memory` once that wait ends, with
+  the receiver's relay memory near `nervix_execution_memory_capacity_bytes`
 - `nervix_interconnect_relay_grant_refusals_total`: relay grants refused, by `direction` and
   `reason`. `direction="inbound"` counts the grants this node refused other nodes and
   `direction="outbound"` the refusals this node received for its own deliveries. The capacity
   reasons, `memory`, `queue_item`, `terminal_outcome` and `channel_busy`, hold the delivery back,
   and its sender asks again; a count of them that keeps rising on a sender means its deliveries are
   waiting for the receiver's room, and its ingestors are held with them. A stopping node also refuses
-  with `queue_item`, from the end of its relay intake until its interconnect stops. Every other reason
+  with `queue_item`, from the end of its relay intake until its interconnect stops. `receive_bounds`
+  asks the sender for the batch in smaller parts, because it exceeds the receiver's receive bounds or
+  because the receiver's whole relay memory could never hold the delivery. Every other reason
   fails the delivery at once. See [Held Deliveries](./interconnect.md#held-deliveries)
 - `nervix_interconnect_relay_admissions_total` and
   `nervix_interconnect_relay_admission_wait_seconds_total`: attempts resolved, by `outcome`
@@ -1250,8 +1252,8 @@ transition as `transition_from=<former owner> state_recovery=<outcome>`. A plann
 `complete`. A forced recovery reports `unverified` when it staged the checkpoints that survived, and
 `reset` when it recreated state, followed by `resets=` and each reset as `<component>:<cause>`. The
 components a replica keeps are `branch_aggregated`, `branch_lifecycle`, `deduplicator`,
-`kafka_offsets`, `materialized_relay`, `wasm_processor`, `window_processor` and `inferencer`. The
-components only an owner holds are `reorderer_rows`, `correlator_records`,
+`kafka_offsets`, `materialized_relay`, `wasm_processor`, `window_processor`, `inferencer` and
+`reorderer_rows`. The components only an owner holds are `correlator_records`,
 `required_wait_messages`, `emitter_uncommitted_records`, `iceberg_staged_rows` and
 `rate_limit_allowances`; [What Each Graph Node Keeps](control-plane.md#what-each-graph-node-keeps)
 lists them by kind. The causes are `missing_checkpoint`, `invalid_checkpoint`,

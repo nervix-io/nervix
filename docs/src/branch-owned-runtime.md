@@ -19,9 +19,17 @@ every moment while keys move. A key the new count places elsewhere stays with th
 until the unit of its new partition claims it, and the parametrizer's epoch keeps its transition
 while any unit still holds, claims or parks a key outside its partition. The leader retires the
 transition as soon as the nodes that run the parametrizer's keyed units answer that none does, as
-[Changing The Partition Count](relay.md#changing-the-partition-count) describes. [Partition
+[Changing The Partition Count](relay.md#changing-the-partition-count) describes. The owner of each
+partition then drops everything it kept for the transition. [Partition
 transitions and key claims](data-plane-concurrency.md#partition-transitions-and-key-claims)
 describes how a key moves.
+
+The partition's owner tells every node that follows the partition about each branch it creates or
+removes, and it answers the request that caused the change only after that. A node that misses such
+news, because it was out of reach, it restarted or the request ended too early, gets the complete
+table of branches as soon as the owner can reach it. So no node goes on with a branch the partition
+removed. [Parametrizer Partition Decisions](interconnect.md#parametrizer-partition-decisions)
+describes how the news travels.
 
 A replica promoted in place of a partition's owner keeps only the branches its copy of the
 partition's registry names, and the parts of every other branch end with their state. So the owner

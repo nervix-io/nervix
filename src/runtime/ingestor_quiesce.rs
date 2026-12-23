@@ -31,6 +31,7 @@ use super::{
     endpoint_pause::{EndpointPauseId, EndpointPauseReply, EndpointPauseWait},
     *,
 };
+use crate::runtime_drain_count::DrainCount;
 
 #[path = "ingestor_quiesce_buffer.rs"]
 mod retention;
@@ -583,6 +584,10 @@ pub(in crate::runtime) use arriving::ArrivingQuiesceIntake;
 mod endpoint_decision;
 pub(super) use endpoint_decision::EndpointPauseIntake;
 
+#[path = "ingestor_quiesce_reads.rs"]
+mod reads;
+pub(in crate::runtime) use reads::IngestorLoopRead;
+
 #[derive(Debug)]
 #[cfg_attr(
     nervix_lint,
@@ -599,6 +604,9 @@ pub(in crate::runtime) struct IngestorQuiesceControl {
     /// through `rcu`, deriving the replacement from the publication it replaces, so concurrent
     /// changes never overwrite one another.
     published: ArcSwap<IngestorQuiescePublication>,
+    /// The reads the ingestor's loops have underway. Each loop counts its read before it looks at
+    /// the published decision, and whoever publishes one looks at the count afterwards.
+    reads: DrainCount,
     /// Intake reaches the retained payloads only under a buffering decision, and replay only while
     /// `buffered_records` counts some.
     buffer: nervix_primitives::sync::blocking::Mutex<IngestorQuiesceBuffer>,
@@ -674,6 +682,7 @@ impl IngestorQuiesceControl {
         }
         Self {
             published: ArcSwap::from_pointee(publication),
+            reads: DrainCount::default(),
             buffer: nervix_primitives::sync::blocking::Mutex::new(buffer),
             changed: Notify::new(),
             buffered_records: AtomicUsize::new(0),
@@ -924,7 +933,7 @@ impl IngestorQuiesceControl {
             return;
         }
         if current.decision.cause().is_none()
-            && self.buffered_records.load(Ordering::SeqCst) != 0
+            && self.retains_payloads()
             && self.buffer.lock().can_take()
         {
             return;
@@ -992,6 +1001,13 @@ impl IngestorQuiesceControl {
         }
     }
 
+    /// Whether this unit retains a payload, out for delivery or not. The count changes only under
+    /// the buffer's lock, so it reflects every admission that completed before this read, which
+    /// takes no lock.
+    pub(in crate::runtime) fn retains_payloads(&self) -> bool {
+        self.buffered_records.load(Ordering::SeqCst) != 0
+    }
+
     /// Takes the oldest payload this unit retained out for delivery, unless this ingestor is
     /// quiesced or that payload is already out.
     pub(in crate::runtime) fn take_buffered(&self) -> Option<RetainedDelivery<'_>> {
@@ -999,9 +1015,8 @@ impl IngestorQuiesceControl {
             return None;
         }
         // Every ingestor asks on every loop turn, and payloads are retained only under a buffering
-        // decision, so one that retains none answers without the lock. The count changes only
-        // under that lock, so it reflects every admission that completed before this read.
-        if self.buffered_records.load(Ordering::SeqCst) == 0 {
+        // decision, so one that retains none answers without the lock.
+        if !self.retains_payloads() {
             return None;
         }
         let payload = { self.buffer.lock().take_oldest()? };
@@ -1608,6 +1623,10 @@ impl MemoryPressurePause {
 )]
 #[path = "ingestor_quiesce_endpoint_tests.rs"]
 mod endpoint_tests;
+
+#[cfg(all(test, feature = "loom"))]
+#[path = "ingestor_quiesce_endpoint_loom_models.rs"]
+mod endpoint_loom_models;
 
 #[cfg(test)]
 #[cfg_attr(
@@ -2220,6 +2239,7 @@ mod tests {
             key.clone(),
             IngestorRuntime {
                 shutdown: StdArc::new(shutdown_tx),
+                cut: CancellationToken::new(),
                 parametrized: Vec::new(),
                 tasks: vec![task],
                 endpoint_intake: None,

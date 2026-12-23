@@ -100,8 +100,8 @@ pub(super) struct FakeHost {
     active: bool,
     /// How many reads find the unit's allowance spent before it returns.
     pub(super) spent_reads: usize,
-    /// How many of the next polls taken in and payloads replayed fail.
-    pub(super) failed_intakes: usize,
+    /// How the next polls taken in and payloads replayed fail, in order.
+    pub(super) failed_intakes: VecDeque<IngestorIntakeError>,
     /// The node whose handle the loop hands its connector, which records what the connector did
     /// through it.
     connector: nervix_connector_fake::FakeIngestorHost,
@@ -129,7 +129,7 @@ impl FakeHost {
             wake_suspension: false,
             active: true,
             spent_reads: 0,
-            failed_intakes: 0,
+            failed_intakes: VecDeque::new(),
             connector: nervix_connector_fake::FakeIngestorHost::default(),
             held_memory: None,
             held_at_intake: Arc::new(Mutex::new(Vec::new())),
@@ -138,11 +138,10 @@ impl FakeHost {
 
     /// Fails the intake the test scripted to fail, as one whose first rows reached the open group.
     fn fail_scripted_intake(&mut self) -> IngestorIntakeResult<()> {
-        let Some(remaining) = self.failed_intakes.checked_sub(1) else {
-            return Ok(());
-        };
-        self.failed_intakes = remaining;
-        Err(Report::new(IngestorIntakeError::Dispatch))
+        match self.failed_intakes.pop_front() {
+            Some(failure) => Err(Report::new(failure)),
+            None => Ok(()),
+        }
     }
 
     /// Record what the node's line for ingest shows as a batch of `messages` is taken in.
@@ -382,8 +381,8 @@ impl PacedIngestorLoopServices for FakeHost {
         })
     }
 
-    fn should_skip_poll(&self) -> bool {
-        self.suspend_intake
+    fn begin_poll(&mut self) -> bool {
+        !self.suspend_intake
     }
 
     fn record_poll_error(&self, reason: String, hint: Option<nervix_connector::BackoffHint>) {
@@ -521,8 +520,9 @@ pub(super) fn empty_ingestor(observations: Arc<Mutex<IngestorLoopObservations>>)
 
 struct FailedCadence;
 
-struct SingleOccurrenceCadence {
-    occurrence: Option<Timestamp>,
+/// A cadence with one beat, after which none is ever due.
+pub(super) struct SingleOccurrenceCadence {
+    pub(super) occurrence: Option<Timestamp>,
 }
 
 #[async_trait]
@@ -1631,7 +1631,7 @@ async fn ingestor_loop_accepts_no_ack_messages_one_at_a_time() {
 /// Runs `policy` over three queued messages for a host whose intake of the second meets the
 /// ingestor's stop while it waits for its `RATE LIMIT` allowance.
 async fn run_policy_stopped_at_the_second_intake(
-    policy: IngestorAckPolicy,
+    policy: BrokerIngestorPolicy,
 ) -> Arc<Mutex<IngestorLoopObservations>> {
     let observations = Arc::new(Mutex::new(IngestorLoopObservations::default()));
     let mut connector = empty_ingestor(observations.clone());
@@ -1643,7 +1643,7 @@ async fn run_policy_stopped_at_the_second_intake(
     run_ingestor_instance_with_retry(
         connector,
         IngestorLoopHost::new(services),
-        replayable(policy),
+        policy,
         shutdown_rx,
         nervix_connector::RetryBackoffSettings::default(),
     )
@@ -1652,14 +1652,21 @@ async fn run_policy_stopped_at_the_second_intake(
     observations
 }
 
+/// The host reports the batch as left unconfirmed, for its transport to present again, except on a
+/// transport that keeps no position and so presents nothing again.
 #[nervix_primitives::test]
 async fn a_stop_during_an_intake_hold_leaves_the_batch_unconfirmed_and_ends_the_loop() {
-    for policy in [
-        IngestorAckPolicy::None,
-        IngestorAckPolicy::Sequential {
-            timeout: Duration::from_secs(1),
-            retry: retry_policy(),
-        },
+    let sequential = IngestorAckPolicy::Sequential {
+        timeout: Duration::from_secs(1),
+        retry: retry_policy(),
+    };
+    let settings = nervix_models::DataPlaneSettings::default();
+    let without_positions =
+        BrokerIngestorPolicy::new(IngestorAckPolicy::None, PositionClass::None, settings);
+    for (policy, unconfirmed) in [
+        (replayable(IngestorAckPolicy::None), vec![1]),
+        (replayable(sequential), vec![1]),
+        (without_positions, Vec::new()),
     ] {
         let observations = run_policy_stopped_at_the_second_intake(policy).await;
         let observations = observations.lock();
@@ -1673,7 +1680,7 @@ async fn a_stop_during_an_intake_hold_leaves_the_batch_unconfirmed_and_ends_the_
             observations.rejected.is_empty(),
             "a stop rejects nothing on the transport"
         );
-        assert_eq!(observations.unconfirmed_stops, vec![1]);
+        assert_eq!(observations.unconfirmed_stops, unconfirmed);
         assert!(
             observations.reported_errors.is_empty(),
             "a stop is no failure to report: {:?}",
@@ -2284,12 +2291,12 @@ fn broker_read_observation_follows_each_typed_answer_once() {
         let mut host = FakeHost::running(Arc::new(Mutex::new(IngestorLoopObservations::default())));
         host.expected_oversized = expected_oversized;
         let events = host.read_observations.clone();
-        let host = IngestorLoopHost::new(host);
+        let mut host = IngestorLoopHost::new(host);
         let _outcome = read::BrokerRead {
             batch: case.result,
             end: read::ReadEnd::Stopping,
         }
-        .into_outcome(&host);
+        .into_outcome(&mut host);
         assert_eq!(events.lock().reads, [case.expected]);
         assert_eq!(events.lock().oversized, expected_oversized);
     }

@@ -112,6 +112,7 @@ use nervix_primitives::{
     time::{Instant, sleep, sleep_until, timeout_at},
 };
 use nervix_recovery::{Discarded as _, NoReceiver as _};
+use nervix_revision_installation::RevisionInstallation;
 use nervix_roto::{UdfExecutor, UdfProgram};
 #[cfg(test)]
 use nervix_vm::VmInlineRowLimit;
@@ -149,7 +150,7 @@ use nervix_wasm::{
 use ordered_float::OrderedFloat;
 use sorted_vec::SortedSet;
 use thiserror::Error;
-use tracing::{debug, error, info, trace, warn};
+use tracing::{debug, info, trace, warn};
 use upon::Engine as TemplateEngine;
 
 #[cfg(test)]
@@ -181,14 +182,15 @@ use crate::{
         ParametrizedProcessorNodeSpec, ParametrizedProcessorOperationSpec,
         ParametrizedProcessorOutputSpec, ParametrizedProcessorOutputsSpec,
         ParametrizedProcessorSpec, PlannedClusterRevision, PlannedCodec, PlannedCodecWireFormat,
-        PlannedEntryRoute, PlannedRouteParametrization, PlannedSignalingProtocol,
-        PrometheusIngestorStartPlan, PrometheusQueryIngestorStartPlan, PulsarIngestorStartPlan,
-        PulsarTopicIngestorStartPlan, RabbitMqIngestorStartPlan, RabbitMqQueueIngestorStartPlan,
-        RedisIngestorStartPlan, RedisPubSubIngestorStartPlan, ReingestorInputPlan, ReingestorPlan,
-        SqsIngestorStartPlan, SqsQueueIngestorStartPlan, SwapStopOrder, SyslogIngestorStartPlan,
-        SyslogListenerIngestorStartPlan, TransportInputPlan, WasmModulePlan,
-        WebsocketsConnectionIngestorStartPlan, WebsocketsEndpointIngestorStartPlan,
-        WebsocketsIngestorStartPlan, ZeroMqIngestorStartPlan, ZeroMqPullIngestorStartPlan,
+        PlannedDomainChange, PlannedEntryRoute, PlannedRouteParametrization,
+        PlannedSignalingProtocol, PrometheusIngestorStartPlan, PrometheusQueryIngestorStartPlan,
+        PulsarIngestorStartPlan, PulsarTopicIngestorStartPlan, RabbitMqIngestorStartPlan,
+        RabbitMqQueueIngestorStartPlan, RedisIngestorStartPlan, RedisPubSubIngestorStartPlan,
+        ReingestorInputPlan, ReingestorPlan, SqsIngestorStartPlan, SqsQueueIngestorStartPlan,
+        SwapStopOrder, SyslogIngestorStartPlan, SyslogListenerIngestorStartPlan,
+        TransportInputPlan, WasmModulePlan, WebsocketsConnectionIngestorStartPlan,
+        WebsocketsEndpointIngestorStartPlan, WebsocketsIngestorStartPlan, ZeroMqIngestorStartPlan,
+        ZeroMqPullIngestorStartPlan,
     },
     resource::ResourceStore,
     runtime_ack::{
@@ -216,6 +218,7 @@ mod branch_buffering;
 mod branch_checkpoint_catalog;
 mod branch_key;
 mod branch_lifecycle_state;
+mod branch_listing;
 mod branch_lru_state;
 mod branch_runtime;
 mod capacity_attempt;
@@ -268,6 +271,10 @@ mod forced_recovery_decision;
 mod generator;
 mod held_batches;
 mod held_rows_journal;
+#[cfg(test)]
+pub(crate) mod hostname_fixtures;
+mod hostname_switch;
+pub(crate) use hostname_switch::HostnameSwitch;
 mod inferencer;
 mod inferencer_admission;
 #[cfg(test)]
@@ -378,9 +385,9 @@ mod relay_subscription;
 mod relay_transit;
 mod remote_ack_owner;
 mod remote_ack_registrar;
-mod remote_ack_watch_charge;
 mod remote_dispatch;
 mod reorderer;
+mod reorderer_state;
 mod replicated_branch_state;
 mod resources;
 #[cfg(feature = "testing")]
@@ -445,6 +452,7 @@ use branch_buffering::{
 };
 pub(crate) use branch_key::BranchScope;
 use branch_lifecycle_state::{BranchLifecycleCheckpoint, ReplicatedBranchLifecycle};
+use branch_listing::{ContinuedCopy, ListedLifetime, UnitBranchLists};
 use branch_lru_state::{
     BranchLruSnapshotError, decode_branch_lru_snapshot, encode_branch_lru_snapshot,
 };
@@ -641,7 +649,9 @@ use planning::{
     ProcessorPlanBindingContext, bind_published_processor_plans,
     materialize_ingestor_route_template, parse_branch_flush_policy, parse_input_collect_policy,
 };
-use processor_branch_restore::{PendingProcessorBranchRestore, ProcessorBranchRestoreAttempt};
+use processor_branch_restore::{
+    PendingProcessorBranchRestore, ProcessorBranchRestoreAttempt, report_lost_copies,
+};
 pub(in crate::runtime) use processor_branch_task::{
     HeldRowOrdering, ProcessorRuntimeContext, spawn_processor_node_runtime,
     spawn_processor_node_runtime_with_handoffs,
@@ -666,7 +676,7 @@ pub(crate) use processor_state_inspection::{
 };
 use processor_state_inspection::{
     BranchStateView, HandledEvents, HeldCorrelatorRecord, HeldReordererBatch, HeldRowsView,
-    SelectedStateBranches, answer_branch_state,
+    RouteFlush, SelectedStateBranches, answer_branch_state,
 };
 use processor_template::{
     MaterializedDependencyResolution, ProcessorInputFilterKind, ProcessorTemplateError,
@@ -694,9 +704,9 @@ use reingestor::{
 use relay_batch::build_stream_record_batch_preserving_acks;
 use relay_boundary::{
     BranchRelayDispatchGateLease, ConcreteRelayRuntime, ConcreteRelayRuntimeBuild, OwnerDelivery,
-    RelayBoundaryBuilder, RelayBoundaryFanout, RelayBoundaryFanoutMap, RelayBoundaryServices,
-    RelayOutboundSlot, RelayOwnerRoutes, RelayOwnerTask, RelayRuntimeFanIn, RemoteRuntimeConsumer,
-    addressable_count,
+    OwnerEntry, RelayBoundaryBuilder, RelayBoundaryFanout, RelayBoundaryFanoutMap,
+    RelayBoundaryServices, RelayOutboundSlot, RelayOwnerRoutes, RelayOwnerTask, RelayRuntimeFanIn,
+    RemoteRuntimeConsumer, addressable_count,
 };
 pub(in crate::runtime) use relay_channel::{
     OwnedRelayDispatchPermit, RelayDispatchGate, RelayDispatchGateHold, RelayDispatchGateLease,
@@ -709,14 +719,16 @@ use relay_processor_node::RelayProcessorError;
 pub(in crate::runtime) use relay_refusal::{RelayDispatchResult, RelayRefusal, RelayRejection};
 use relay_state_task::{RelayStateTask, RelayStateTaskSpec};
 use relay_transit::{
-    RelayAdmissions, RelayOwnerAdmission, RelayOwnerBatchCompletion, RelayRoutedAdmission,
+    RelayAdmissions, RelayOwnerAdmission, RelayOwnerBatchCompletion, RelayReceivedAdmission,
     RelayTransit,
 };
 use remote_ack_owner::RemoteDispatchRegistry;
 use remote_dispatch::{RemoteAckStorage, RemoteDispatcher, SharedRemoteAckTiming};
-use reorderer::{ReordererFlushContext, RowKey, flush_branch_reorderer_output};
+use reorderer::{
+    HeldRowsCopy, ReordererFlushContext, ResumedRowTarget, RowKey, flush_branch_reorderer_output,
+};
+use reorderer_state::{HeldRowSchemas, ReplicatedReordererState};
 pub(crate) use schedule_apply::CommittedRuntimeFacts;
-use schedule_apply::ScheduleApplication;
 use scheduled_node::{
     EmitterTaskBuildDeps, EmitterTaskDeps, ExecutionBuildDeps, PlacedNodeState, PlacementTasks,
     ScheduledNodePlacement, ScheduledNodeTask,
@@ -748,16 +760,17 @@ use test_fixtures::{
     accepted_work_after_cpu_room, accepted_zero_charge_work_after_cpu_room,
     assert_no_runtime_events, attach_loopback_cluster, batch_value, bind_ingestor_route_for_test,
     branch_key, branch_lifecycle_snapshot, construction, continuing_held_rows, domain,
-    execute_filter_map_for_test, expression, ingest_metadata_for_test,
+    end_test_domain_stop, execute_filter_map_for_test, expression, ingest_metadata_for_test,
     install_test_domain_execution, install_test_domain_revision, install_unpaced_test_domain,
     junction_branch_template, key_label, named, nonzero_capacity, offloaded_route_program,
     offloaded_vm_settings, paced_domain_state, parametrized_by, parametrizer_model,
     planned_entrypoints_for_test, processor_parametrized_by, publish_state_identity,
     publish_test_relay_routing, quiesce_test_batch, row_value, runtime_with_dns, scheduled_model,
     scheduled_unit_without_reads, single_unit_base, single_unit_target, string_branch_key,
-    test_domain_clock, test_domain_clock_authority, test_event_relays, test_execution_revision,
-    test_ingestor_quiesce_control, test_inherited_key_plan, test_junction, test_key_declaration,
-    test_key_plan, test_named_parametrization, test_optional_schema, test_parametrization,
+    tenant_parametrizer_schedule, test_domain_clock, test_domain_clock_authority,
+    test_event_relays, test_execution_revision, test_ingestor_quiesce_control,
+    test_inherited_key_plan, test_junction, test_key_declaration, test_key_plan,
+    test_named_parametrization, test_optional_schema, test_parametrization,
     test_relay_boundary_services, test_schema, test_topology_revision, u32_branch_key,
     unpaced_domain_state, unparametrized_subscription_definition, validate_wasm_test_output_groups,
     validate_wasm_test_outputs, vm_input_from_schema_rows, vm_input_from_test_rows,

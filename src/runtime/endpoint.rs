@@ -31,9 +31,13 @@ use super::{
     endpoint_pause::await_acknowledgement,
     ingest_group::IngestGroupError,
     ingestor_quiesce::EndpointPauseIntake,
+    signaling_protocols::DomainSignalingProtocols,
     *,
 };
-use crate::metrics::{EndpointIntakeOutcome, IngestorEndpointMetrics};
+use crate::{
+    metrics::{EndpointIntakeOutcome, IngestorEndpointMetrics},
+    registry::PlannedEndpoint,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct HttpRouteKey {
@@ -46,6 +50,46 @@ pub(super) struct EndpointRoute {
     pub(super) path: String,
     pub(super) hostnames: Vec<String>,
     pub(super) kind: nervix_models::EndpointKind<Arc<CompiledSignalingProtocol>>,
+}
+
+impl EndpointRoute {
+    /// What `planned` declares, opening with the protocol of `protocols` it names. None when they
+    /// hold no protocol under that name.
+    pub(super) fn declared(
+        planned: &PlannedEndpoint,
+        protocols: &DomainSignalingProtocols,
+    ) -> Option<Self> {
+        let kind = match &planned.kind {
+            nervix_models::EndpointKind::Http => nervix_models::EndpointKind::Http,
+            nervix_models::EndpointKind::Websockets { signaling_protocol } => {
+                let signaling_protocol = match signaling_protocol {
+                    None => None,
+                    Some(name) => Some(protocols.compiled(name)?.clone()),
+                };
+                nervix_models::EndpointKind::Websockets { signaling_protocol }
+            }
+        };
+        Some(Self {
+            path: planned.path.clone(),
+            hostnames: planned.hostnames.clone(),
+            kind,
+        })
+    }
+
+    /// The route of each hostname the endpoint is reached under, as requests resolve it.
+    pub(super) fn published(&self) -> impl Iterator<Item = (HttpRouteKey, RoutedEndpoint)> + '_ {
+        self.hostnames.iter().map(|host| {
+            (
+                HttpRouteKey {
+                    host: host.clone(),
+                    path: self.path.clone(),
+                },
+                RoutedEndpoint {
+                    kind: self.kind.clone(),
+                },
+            )
+        })
+    }
 }
 
 /// One instantiated endpoint route as inbound HTTP and WebSocket routing sees it, without the
@@ -80,10 +124,16 @@ pub(crate) struct EndpointGraphIntake {
     /// Consumes a body the ingestor's codec refuses.
     pub(super) decode_rejections: DecodeRejections,
     pub(super) unfolding_refused: prometheus::IntCounter,
-    /// The work the ingestor's execution unit admitted, which a payload its quiesce let dispatch
-    /// joins until it reached its graph, so a drain, an ownership handoff and a graceful stop wait
-    /// for it.
-    pub(super) work: Arc<NodeQuiesceCounters>,
+}
+
+/// What lets a request that went in live finish through a planned operation, held until the
+/// request's last rows are in the graph.
+struct AdmittedRequest {
+    /// Counts the request among its ingestor's work, which a drain, an ownership handoff and a
+    /// graceful stop wait for.
+    _work: NodeQuiesceWorkGuard,
+    /// Keeps the ingestor's routes alive while the ingestor ends.
+    _handoff: TaskTrackerToken,
 }
 
 impl EndpointIngestBinding {
@@ -379,14 +429,12 @@ pub(super) fn normalize_http_host(host: &str) -> Cow<'_, str> {
 }
 
 impl Runtime {
-    /// Ends `binding`, the intake of one copy of an endpoint ingestor bound to `keys`. A copy that
-    /// stops while its ingestor's quiesce is engaged hands over to a stand-in, so the endpoint keeps
-    /// its routes and a request follows the ingestor's quiesce until its next copy binds; any other
-    /// copy unbinds.
+    /// Ends `binding`, the intake of one copy of an endpoint ingestor. A copy that stops while its
+    /// ingestor's quiesce is engaged hands over to a stand-in, so the endpoint keeps its routes and a
+    /// request follows the ingestor's quiesce until its next copy binds; any other copy unbinds.
     pub(super) fn end_endpoint_intake(
         &self,
         binding: &endpoint_route_table::EndpointBinding<EndpointIngestBinding>,
-        keys: &[HttpRouteKey],
     ) {
         let stand_in = binding
             .intake()
@@ -396,9 +444,9 @@ impl Runtime {
             Some(stand_in) => {
                 self.inner
                     .endpoint_intake_routes
-                    .hand_over(binding, stand_in, keys);
+                    .hand_over(binding, stand_in);
             }
-            None => self.inner.endpoint_intake_routes.unbind(binding, keys),
+            None => self.inner.endpoint_intake_routes.unbind(binding),
         }
     }
 
@@ -673,7 +721,7 @@ impl Runtime {
                     Some(deadline),
                     protocol,
                 ) {
-                    EndpointPauseIntake::Live => (
+                    EndpointPauseIntake::Live(work) => (
                         EndpointRequestWindow::run_admitted_until(
                             async {
                                 nervix_primitives::select! {
@@ -692,7 +740,10 @@ impl Runtime {
                                 metadata,
                                 observed_at,
                                 protocol,
-                                handoff,
+                                AdmittedRequest {
+                                    _work: work,
+                                    _handoff: handoff,
+                                },
                             ),
                         )
                         .await,
@@ -735,8 +786,11 @@ impl Runtime {
             None,
             protocol,
         ) {
-            EndpointPauseIntake::Live => {
-                let _handoff = handoff;
+            EndpointPauseIntake::Live(work) => {
+                let _admitted = AdmittedRequest {
+                    _work: work,
+                    _handoff: handoff,
+                };
                 let graph = binding.graph.as_ref().assured(LIVE_INTAKE_HAS_A_GRAPH);
                 let payload = BufferedIngestPayload::new(
                     payload,
@@ -794,6 +848,11 @@ impl Runtime {
     /// message answers at once with the refusal, and one it refused partway answers with it once
     /// the messages before the failure were acknowledged; either is consumed as a decode
     /// rejection.
+    ///
+    /// `admitted` ends once the last message is dispatched, before the wait for the
+    /// acknowledgement: from then on the graph counts the request's messages, and a drain that does
+    /// not wait for what the graph holds, as a stop's does not wait for held work, does not wait for
+    /// the request either.
     async fn dispatch_acknowledged_endpoint_binding(
         &self,
         graph: &EndpointGraphIntake,
@@ -801,7 +860,7 @@ impl Runtime {
         metadata: IngestMetadataRow<'_>,
         observed_at: Timestamp,
         protocol: ConnectorKind,
-        handoff: TaskTrackerToken,
+        admitted: AdmittedRequest,
     ) -> EndpointRequestOutcome {
         let intake = &graph.intake;
         let context = &intake.context;
@@ -903,7 +962,7 @@ impl Runtime {
         if collector.input_refused() {
             return EndpointRequestOutcome::Refused(EndpointInputRefusal::Route);
         }
-        drop(handoff);
+        drop(admitted);
         nervix_primitives::select! {
             biased;
             outcome = await_acknowledgement(completion) => outcome.refused_after(refused),
@@ -915,15 +974,14 @@ impl Runtime {
     /// the normal size while the rest of it is decoded.
     ///
     /// A message waits when decoding needs a data-path permit or room for its next piece. The
-    /// caller holds the handoff token while this runs, so a graceful stop keeps the routes alive.
-    /// A body its codec refuses is consumed as a decode rejection.
+    /// caller holds the [`AdmittedRequest`] while this runs, so a drain waits for it and a graceful
+    /// stop keeps the routes alive. A body its codec refuses is consumed as a decode rejection.
     async fn dispatch_endpoint_binding(
         &self,
         graph: &EndpointGraphIntake,
         payload: BufferedIngestPayload,
         protocol: ConnectorKind,
     ) -> EndpointNoAckIntake {
-        let _admitted = NodeQuiesceWorkGuard::begin(graph.work.clone());
         let intake = &graph.intake;
         let context = &intake.context;
         // One request's builders are sized for the single payload this intake decodes; a payload
@@ -1036,9 +1094,9 @@ const LIVE_INTAKE_HAS_A_GRAPH: &str =
     "only a running copy's quiesce lets a request in live, and a running copy has its graph";
 
 /// How the ingestor's quiesce takes a complete request that reached `binding`. A running copy can
-/// let it in live. A stand-in never does: while the quiesce holds, the mode decides as it does for
-/// any request, and once the quiesce has ended an HTTP request waits in the pause buffer for the
-/// ingestor's next copy, which delivers it.
+/// let it in live, counted among its work. A stand-in never does: while the quiesce holds, the mode
+/// decides as it does for any request, and once the quiesce has ended an HTTP request waits in the
+/// pause buffer for the ingestor's next copy, which delivers it.
 fn endpoint_pause_intake<'a>(
     binding: &'a EndpointIngestBinding,
     payload: &[u8],
@@ -1047,10 +1105,14 @@ fn endpoint_pause_intake<'a>(
     deadline: Option<Instant>,
     protocol: ConnectorKind,
 ) -> EndpointPauseIntake<'a> {
-    match binding.graph {
-        Some(_) => binding
-            .quiesce
-            .pause_endpoint(payload, metadata, observed_at, deadline),
+    match &binding.graph {
+        Some(graph) => binding.quiesce.pause_endpoint(
+            &graph.intake.work,
+            payload,
+            metadata,
+            observed_at,
+            deadline,
+        ),
         None => binding.quiesce.hold_endpoint(
             payload,
             metadata,

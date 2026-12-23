@@ -112,11 +112,11 @@ mod syslog;
 #[cfg(test)]
 mod transforming_codec_properties;
 
-#[cfg(test)]
-pub(crate) use arrow_body::write_ipc_stream;
 pub(crate) use arrow_body::{
     ArrowBodyError, SNAPSHOT_SECTION_KEPT_BYTES_PER_ENCODED_BYTE, SectionDecoding, SectionEncoding,
 };
+#[cfg(test)]
+pub(crate) use arrow_body::{granted_relay_body, write_ipc_stream};
 pub(crate) use batch_container::{
     BatchContainerError, BatchMember, BatchMemberEncoding, BoundedBatchEncoding,
 };
@@ -726,10 +726,6 @@ pub(crate) enum CodecContractError {
         found: String,
         expected: String,
     },
-    /// The job that unfolded a payload behind the data-path semaphore panicked; the executor's
-    /// report of it is the cause beneath.
-    #[error("the payload's unfolding panicked behind the data-path semaphore")]
-    UnfoldingPanicked,
     /// A codec with an ON INGESTION program decodes a payload value by value through its
     /// payload decoding, never in one call.
     #[error("a codec with an ON INGESTION program decodes a payload through its payload decoding")]
@@ -1091,17 +1087,6 @@ impl CompiledCodec {
     /// `field` of this codec's schema failing to decode because of `issue`.
     fn field_decode_failure(&self, field: &str, issue: FieldDecodeError) -> Report<CodecError> {
         Report::new(issue).change_context(self.parse_field(field))
-    }
-
-    /// The job that unfolded a payload through this codec behind the node's data-path semaphore
-    /// panicking, with the executor's report of it beneath.
-    pub(crate) fn unfolding_panicked<C: error_stack::Context>(
-        &self,
-        panic: Report<C>,
-    ) -> Report<CodecError> {
-        panic
-            .change_context(CodecContractError::UnfoldingPanicked)
-            .change_context(self.invalid())
     }
 
     /// Whether this codec reads a payload in pieces: a JAQ JSON or CBOR codec with an ON INGESTION
@@ -7608,27 +7593,6 @@ mod tests {
                 format!("codec 'orders_codec' failed to encode field 'amount': {reason}")
             );
         }
-    }
-
-    #[test]
-    fn an_unfolding_that_panicked_keeps_its_failure_beneath_the_codec() {
-        let codec = compiled_syslog_codec();
-
-        let report = codec.unfolding_panicked(Report::new(io::Error::other("the worker stopped")));
-
-        assert!(matches!(
-            report.current_context(),
-            CodecError::InvalidCodec { codec } if codec == "syslog_codec"
-        ));
-        assert!(matches!(
-            report.downcast_ref::<CodecContractError>(),
-            Some(CodecContractError::UnfoldingPanicked)
-        ));
-        assert_eq!(
-            format!("{report:#}"),
-            "codec 'syslog_codec' is incompatible: the payload's unfolding panicked behind the \
-             data-path semaphore: the worker stopped"
-        );
     }
 
     /// One field of an Avro codec fixture: its name, internal type and optionality, and the wire

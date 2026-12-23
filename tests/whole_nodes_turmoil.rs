@@ -7,6 +7,8 @@
 
 #[path = "whole_nodes_turmoil/credential_reload.rs"]
 mod credential_reload;
+#[path = "whole_nodes_turmoil/hostname_handover.rs"]
+mod hostname_handover;
 #[path = "common/node_detection.rs"]
 mod node_detection;
 #[path = "common/presented_certificate.rs"]
@@ -27,6 +29,7 @@ use std::{
 };
 
 use arrow_array::{Int64Array, RecordBatch, StringArray};
+use hostname_handover::HandoverFault;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_core::{
     Client, CommandOutcome, ConnectOptions, DomainClockEvent, EmitterConsumer, Producer,
@@ -126,6 +129,36 @@ fn whole_nodes_answer_a_returning_node_from_one_committed_revision_after_snapsho
             .assured("the simulation provisions node directories and certificates")
             .run(run, Check::Registry(RegistryFault::SnapshotCatchUp))
     });
+}
+
+#[test]
+fn whole_nodes_hand_a_hostname_over_whole_on_a_node_that_returns() {
+    for (name, fault, fault_plan) in [
+        (
+            "a returning node hands a hostname over whole behind late progress reports",
+            HandoverFault::LateProgress,
+            "cut a follower off, move a hostname from one domain to another, hold every progress \
+             report and reply of the other follower, heal the partition, and release the reports \
+             once the follower waited behind them",
+        ),
+        (
+            "a returning node hands a hostname over whole while leadership moves",
+            HandoverFault::LeaderChange,
+            "the same, with leadership moved to the other follower before its reports are \
+             released, so that the new leader's own progress ends the wait",
+        ),
+    ] {
+        Scenario {
+            name,
+            fault_plan,
+            seeds: &[41],
+        }
+        .check(configuration, |run| {
+            Fixture::new()
+                .assured("the simulation provisions node directories and certificates")
+                .run(run, Check::Handover(fault))
+        });
+    }
 }
 
 #[test]
@@ -561,10 +594,10 @@ fn whole_nodes_keep_a_branch_on_another_node_until_its_delayed_removal_arrives()
 #[test]
 fn whole_nodes_name_the_state_no_replica_keeps_when_its_owner_is_lost() {
     Scenario {
-        name: "a failover names the rows and records no replica keeps",
+        name: "a failover names the records no replica keeps and continues the rows one keeps",
         fault_plan: "crash the node that owns a reorderer and a correlator holding rows of two \
-                     branches, and a junction beside them, while the leader and the third node \
-                     stay live",
+                     branches, and a junction beside them, once a replica holds a copy of what \
+                     replicas keep, while the leader and the third node stay live",
         seeds: &[41],
     }
     .check(configuration, |run| {
@@ -703,6 +736,7 @@ enum Check {
     Listener(ListenerFault),
     ClockAttachment(AttachmentFault),
     Registry(RegistryFault),
+    Handover(HandoverFault),
 }
 
 /// How a follower that crashed catches up again while a read through it waits.
@@ -1004,7 +1038,8 @@ impl Fixture {
             | Check::UnreplicatedState
             | Check::Listener(_)
             | Check::ClockAttachment(_)
-            | Check::Registry(_) => run.simulate_with_control(setup, move |simulation| {
+            | Check::Registry(_)
+            | Check::Handover(_) => run.simulate_with_control(setup, move |simulation| {
                 if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
                     fault.apply(simulation, &controls);
                     applied
@@ -1100,6 +1135,11 @@ impl Fixture {
                 },
             )
             .map_err(|report| io::Error::other(report.into_error()))?;
+        }
+        if check == Check::UnreplicatedState {
+            // Each unit has one replica, so only a state no replica keeps is lost with its owner.
+            settings.scheduling = nervix_server::application::SchedulingSettings::resolve(Some(1))
+                .map_err(|report| io::Error::other(report.into_error()))?;
         }
         if check == Check::BranchFollowing {
             settings.runtime.data_plane = nervix_models::DataPlaneSettings::resolve(
@@ -1298,6 +1338,10 @@ async fn exercise(
         }
         Check::Registry(fault) => {
             return registry_admission_plan(trace, faults, pauses, leader, fault).await;
+        }
+        Check::Handover(fault) => {
+            return hostname_handover::hostname_handover_plan(trace, faults, pauses, leader, fault)
+                .await;
         }
         Check::ClockAttachment(fault) => {
             return clock_attachment_plan(
@@ -3290,9 +3334,10 @@ const HOLDING_NODES: [(&str, &str, &str); 3] = [
 ];
 
 /// Loses the node that owns a reorderer, a correlator and a junction while the first two hold rows
-/// of two branches. The leader's status names the reorderer's rows and the correlator's records
-/// among the states the failover reset, because no replica keeps them, and names no such state for
-/// the junction, which keeps none.
+/// of two branches, once a replica holds a copy of every state replicas keep. The leader's status
+/// names the correlator's records, which no replica keeps, as the one state the failover reset, and
+/// names no reset for the reorderer and the junction. The nodes that took them over then hold every
+/// row of the reorderer and no record of the correlator.
 async fn unreplicated_state_plan(
     trace: SemanticTrace,
     sessions: [&Client; 3],
@@ -3341,47 +3386,42 @@ async fn unreplicated_state_plan(
         "observer",
         format!("the reorderer and the correlator on {owner} hold the rows of acme and beta"),
     );
+    // A changed state reaches its replica once a second, so each replica holds the last copy.
+    sleep(Duration::from_secs(5)).await;
     request(faults, Fault::Crash(owner)).await?;
     trace.record("observer", format!("crashed {owner}"));
     let transition = format!("transition_from={owner}");
-    for (kind, name, reset) in [
-        ("reorderer", "held", "reorderer_rows:no_replica"),
-        ("correlator", "pairs", "correlator_records:no_replica"),
-    ] {
-        wait_for_status_line(
+    let resets_by_node: [(&str, &str, &[&str]); 3] = [
+        ("reorderer", "held", &[]),
+        ("correlator", "pairs", &["correlator_records:no_replica"]),
+        ("junction", "route", &[]),
+    ];
+    for (kind, name, expected) in resets_by_node {
+        let line = wait_for_status_line(
             leader_session,
             kind,
             name,
-            &format!("taken over from {owner} resetting {reset}"),
-            |fields| {
-                fields.contains(&transition.as_str())
-                    && fields.contains(&"state_recovery=reset")
-                    && status_resets(fields).contains(&reset)
-            },
+            &format!("taken over from {owner}"),
+            |fields| fields.contains(&transition.as_str()),
         )
         .await?;
-    }
-    let junction = wait_for_status_line(
-        leader_session,
-        "junction",
-        "route",
-        &format!("taken over from {owner}"),
-        |fields| fields.contains(&transition.as_str()),
-    )
-    .await?;
-    let fields = junction.split_whitespace().collect::<Vec<_>>();
-    let unreplicated = status_resets(&fields)
-        .into_iter()
-        .filter(|reset| reset.ends_with(":no_replica"))
-        .collect::<Vec<_>>();
-    if !unreplicated.is_empty() {
-        return Err(io::Error::other(format!(
-            "the junction's failover names state no replica keeps: {unreplicated:?}"
-        )));
+        let fields = line.split_whitespace().collect::<Vec<_>>();
+        let resets = status_resets(&fields);
+        if resets != expected {
+            return Err(io::Error::other(format!(
+                "the failover of the {kind} {name} reset {resets:?} instead of {expected:?}"
+            )));
+        }
     }
     trace.record(
         "observer",
-        "the failover named the rows and records no replica kept, and nothing for the junction",
+        "the failover reset the correlator's records and nothing of the reorderer and the junction",
+    );
+    wait_for_held_rows(leader_session, "REORDERER held", "pending", 4).await?;
+    wait_for_held_rows(leader_session, "CORRELATOR pairs", "left", 0).await?;
+    trace.record(
+        "observer",
+        "the nodes that took over hold every row of the reorderer and no record of the correlator",
     );
     Ok(())
 }
@@ -3964,8 +4004,8 @@ async fn fault_plan(
                 "the move completed before its paused commit",
             ));
         }
-        Err(error) if !error.is_cancelled() => return Err(io::Error::other(error)),
-        Ok(_) | Err(_) => {}
+        // The abort ended the observer's wait, or the move ended without completing.
+        Ok(_) | Err(nervix_primitives::task::Cancelled) => {}
     }
     pauses.release_ownership_handoff_commit_pause(&domain);
     let elected = observe_leader(survivor, Some(&leader)).await?;

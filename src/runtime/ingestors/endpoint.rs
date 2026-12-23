@@ -140,7 +140,7 @@ impl EndpointIntake {
 
     fn unbind(&mut self) -> Option<EndpointBinding<EndpointIngestBinding>> {
         let binding = self.bound.take()?;
-        self.runtime.end_endpoint_intake(&binding, &self.routes);
+        self.runtime.end_endpoint_intake(&binding);
         Some(binding)
     }
 }
@@ -1737,3 +1737,7 @@ pub(super) mod tests {
         runtime.shutdown().await;
     }
 }
+
+#[cfg(all(test, feature = "shuttle"))]
+#[path = "endpoint_shuttle_tests.rs"]
+mod shuttle_tests;

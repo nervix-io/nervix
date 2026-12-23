@@ -77,8 +77,11 @@ impl ExecutionsStop {
 pub(in crate::runtime) enum ExecutionRoutes {
     /// Withdraws them and ends every lifetime still bound to them.
     Withdraw,
-    /// Keeps them published for the execution that replaces this one, whose installation replaces
-    /// them: the stop of a rebuild.
+    /// Ends every lifetime still bound to them and leaves them published, for the revision that ends
+    /// the domain to take away beside everything else it changes.
+    LeaveToRevision,
+    /// Keeps them published with the stand-ins on them, for the revision that installs the domain's
+    /// next execution to replace: the stop of a rebuild.
     KeepForReplacement,
 }
 
@@ -145,6 +148,7 @@ impl Runtime {
             outward_tls,
             dns,
             db,
+            database_failures,
             restore_staging_max_bytes,
             fault_injection,
             temp_dir,
@@ -157,7 +161,12 @@ impl Runtime {
         let (domain_status_changed, _) = watch::channel(0);
         let state_store = db
             .map(|db| {
-                RuntimeStateStore::from_database(db, executor.clone(), restore_staging_max_bytes)
+                RuntimeStateStore::from_database(
+                    db,
+                    executor.clone(),
+                    restore_staging_max_bytes,
+                    database_failures,
+                )
             })
             .transpose()?
             .map(Arc::new);
@@ -231,7 +240,7 @@ impl Runtime {
                 message_error_routes: DashMap::default(),
                 compiled_domain_udfs: DashMap::default(),
                 compiled_wasm_modules: DashMap::default(),
-                schedule_application: Mutex::new(ScheduleApplication::default()),
+                schedule_application: Mutex::new(RevisionInstallation::default()),
                 #[cfg(test)]
                 test_installed_schedule: Mutex::new(crate::registry::InstalledSchedule::default()),
                 domain_instantiation_errors: DashMap::default(),
@@ -507,13 +516,6 @@ impl Runtime {
     /// not know, such as the durable execution that owns a domain's mutation.
     pub(crate) fn fault_injection(&self) -> &ConfiguredFaultInjection {
         &self.inner.fault_injection
-    }
-
-    #[cfg(feature = "testing")]
-    pub(crate) fn take_forced_domain_drain_timeout(&self, domain: &DomainName) -> bool {
-        self.inner
-            .fault_injection
-            .take_forced_domain_drain_timeout(domain)
     }
 
     #[cfg(feature = "testing")]
@@ -1067,8 +1069,14 @@ impl Runtime {
         if enforced {
             self.inner.state_snapshot_tasks.abandon_last_writes(domain);
         }
-        if endpoints == ExecutionRoutes::Withdraw {
-            self.inner.endpoint_intake_routes.withdraw_domain(domain);
+        match endpoints {
+            ExecutionRoutes::Withdraw => {
+                self.inner.endpoint_intake_routes.withdraw_domain(domain);
+            }
+            ExecutionRoutes::LeaveToRevision => {
+                self.inner.endpoint_intake_routes.end_domain(domain);
+            }
+            ExecutionRoutes::KeepForReplacement => {}
         }
         for emitter_task in execution.emitter_tasks.values() {
             emitter_task.finish_by(emitter_finish_deadline);
@@ -1443,30 +1451,21 @@ impl Runtime {
             TaskStopOutcome::Enforced | TaskStopOutcome::LimitPassed => {
                 task.abort();
                 match task.await {
-                    Err(error) if error.is_cancelled() => return,
+                    Err(nervix_primitives::task::Cancelled) => return,
                     joined => joined,
                 }
             }
         };
-        let Err(error) = joined else {
+        // A task's panic ends the process; its join only ever ends in a cancellation.
+        let Err(nervix_primitives::task::Cancelled) = joined else {
             return;
         };
-        if error.is_cancelled() {
-            warn!(
-                domain = domain.as_str(),
-                ingestor = ingestor.map(|name| name.as_str()),
-                task_kind,
-                "shutdown task was cancelled"
-            );
-        } else {
-            error!(
-                domain = domain.as_str(),
-                ingestor = ingestor.map(|name| name.as_str()),
-                task_kind,
-                error = %error,
-                "shutdown task join failed"
-            );
-        }
+        warn!(
+            domain = domain.as_str(),
+            ingestor = ingestor.map(|name| name.as_str()),
+            task_kind,
+            "shutdown task was cancelled"
+        );
     }
 
     /// Waits for tasks of one kind, to which their domain's stop has already been published, all

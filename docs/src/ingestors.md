@@ -322,8 +322,10 @@ ingestor take nothing more from its transport, which keeps what the allowance ca
 - `ACK TIMEOUT` starts when a payload is admitted, so no hold times an acknowledgement out.
 - A quiesce change or a stop ends a hold before a read at once. A stop that meets a payload waiting
   for the allowance leaves its position unconfirmed, so its transport presents it again by its own
-  redelivery contract. A payload that `BUFFER` retains was admitted when it arrived, so replaying it
-  charges nothing again.
+  redelivery contract. A `RABBITMQ QUEUE` in `MODE NO ACK` has none: the broker counts the payload
+  as delivered, and the stop loses it. [Deliver a record that a rate limit holds back when a STOP, a
+  move or an alteration begins](https://app.clickup.com/t/1k5v1m796xp) records this. A payload that
+  `BUFFER` retains was admitted when it arrived, so replaying it charges nothing again.
 - A `CLIENT PRODUCER` batch waits for the allowance in the ingestor's request intake. Later batches
   wait in the endpoint's queue, and the endpoint reports admission as open. A batch no allowance
   can ever admit is answered `processing_failed` with cause `rejected`.
@@ -581,14 +583,14 @@ mode retained for a pause still open at the stop are discarded with the session 
 stop's answer as `discarded with the ingestor session`. The stopping domain's endpoints are
 withdrawn, so a request that arrives later is answered `404`; one that reached an endpoint without
 being admitted is answered `503`, and a request admitted before the stop gets its real answer once
-its message finishes. A stop that is called off publishes the endpoints again. `STOP` and
-`DROP INGESTOR` terminate the ingestor session. A `DROP INGESTOR` ends it at once and discards
-what the ingestor retained without admitting it, such as the payloads a `BUFFER` mode kept for a
-pause, which the drop's answer reports as retained payloads; what it already admitted travels on,
-and the acknowledgements it still owes its transport are left to the transport as its connector
-declares. Unexpected
-owner loss also terminates it immediately; volatile quiesce buffers and in-memory ACK state do not
-survive, so recovery depends on the external system's retention and redelivery contract.
+its message finishes. A stop that is called off publishes again the endpoints that the domain still
+declares. `STOP` and `DROP INGESTOR` terminate the ingestor session. A `DROP INGESTOR` ends it at
+once and discards what the ingestor retained without admitting it, such as the payloads a `BUFFER`
+mode kept for a pause, which the drop's answer reports as retained payloads; what it already admitted
+travels on, and the acknowledgements it still owes its transport are left to the transport as its
+connector declares. Unexpected owner loss also terminates it immediately; volatile quiesce buffers
+and in-memory ACK state do not survive, so recovery depends on the external system's retention and
+redelivery contract.
 
 Node drain, graceful-shutdown drain, placement relocation, and explicit relocation with
 `RELOCATE` use a planned ownership handoff.
@@ -4485,6 +4487,27 @@ so its client reaches the next run on a new connection. An ingestor whose input 
 replaces ends its quiesce instead, which refuses with 503 what it would have kept.
 Stopping a domain withdraws only its routes and intakes; the hostnames of its VHOSTs belong to no
 other domain. A withdrawn route returns HTTP 404.
+
+An endpoint that is declared but that no ingestor reads from returns HTTP 503. Once the endpoint, or
+its `VHOST`, is dropped, its paths return HTTP 404. This needs no other change in the domain.
+
+A hostname can move to another domain. One domain drops its endpoints and its `VHOST`, and another
+domain takes the same name for a `VHOST` of its own. A node can learn of both changes at once, for
+example after it was cut off for a while. It then answers every path of the hostname from the first
+domain until the ingestors of the second one run, and from then on every path from the second one. A
+request never finds some paths of each. An HTTP request that the first domain accepted finishes
+there, and a WebSocket connection opened there closes with 1013 on its next frame. A node that learns
+of the release first answers 404 for the hostname until the other domain takes it.
+
+The first domain can go on answering only as long as everything behind its ingestors is still there.
+If the same catch-up also stops or pauses that domain, drops a relay or an emitter that its requests
+reach, or changes it in a way that restarts its ingestors, the hostname answers 503 until the
+ingestors of the second domain run. The same holds for two domains that exchange hostnames, and for a
+statement that changes the graph of the first domain while a node still answers the hostname for it.
+
+A node can fail to install one domain of a change while it installs the others, and it tries again
+until it succeeds. Meanwhile the routes of that domain stay as they were, and so do all paths of a
+hostname that passes to it or from it. The routes of the other domains change at once.
 
 A node answers 404 only once it has installed a revision since it started. Before that, it cannot
 tell a route the cluster binds from one no domain declares. This happens, for example, when the
