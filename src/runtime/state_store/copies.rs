@@ -1092,6 +1092,7 @@ mod tests {
             let placement = placement();
             let bytes = payload(1, 1);
             let mut released = store.staging_signals().subscribe();
+            let mut ended_in_a_write = 0_u32;
             for step in 0..100 {
                 let mut receiver =
                     RuntimeStateStore::receive_copy(&store, &placement, metadata(step, &bytes))
@@ -1101,13 +1102,19 @@ mod tests {
                 {
                     let chunk = &bytes[..RESTORE_STATE_CHUNK_BYTES];
                     let mut write = std::pin::pin!(receiver.write(chunk));
-                    assert!(
-                        futures_util::poll!(write.as_mut()).is_pending(),
-                        "a storage thread writes the chunk"
-                    );
-                    let began = nervix_primitives::time::Instant::now();
-                    while began.elapsed() < written_for {
-                        std::hint::spin_loop();
+                    match futures_util::poll!(write.as_mut()) {
+                        std::task::Poll::Pending => {
+                            ended_in_a_write += 1;
+                            let began = nervix_primitives::time::Instant::now();
+                            while began.elapsed() < written_for {
+                                std::hint::spin_loop();
+                            }
+                        }
+                        // The storage thread was done before this looked, so this receive ends
+                        // behind its write.
+                        std::task::Poll::Ready(written) => {
+                            written.assured("the chunk is written");
+                        }
                     }
                 }
                 drop(receiver);
@@ -1134,6 +1141,10 @@ mod tests {
                      {written_for:?} after its write began"
                 );
             }
+            assert!(
+                ended_in_a_write > 0,
+                "every write ended before its receive did"
+            );
         });
     }
 

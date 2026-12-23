@@ -72,6 +72,17 @@ use crate::{
     },
 };
 
+/// How many units one cluster node takes over at the same time in a handoff.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "a node prepares every unit a handoff gives it under one lock, \
+                  `ownership_handoff_operations`, so one after another"
+    )
+)]
+const TAKE_OVERS_PER_NODE: usize = 1;
+
 /// A publication that failed behind its gates, as it was planned.
 pub(super) struct RehearsedPublication {
     domain: DomainName,
@@ -161,7 +172,9 @@ impl<'a> NodeRoom<'a> {
         let mut bounded = BTreeMap::new();
         for TakenOverUnit { nodes, .. } in taken_over {
             for node in nodes {
-                bounded.entry(node).or_insert_with(|| Semaphore::new(1));
+                bounded
+                    .entry(node)
+                    .or_insert_with(|| Semaphore::new(TAKE_OVERS_PER_NODE));
             }
         }
         Self { bounded }

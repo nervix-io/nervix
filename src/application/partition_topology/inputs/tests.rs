@@ -44,10 +44,11 @@ fn changed(change: impl FnOnce(&mut ScheduledDomain)) -> ScheduledDomain {
     scheduled
 }
 
+/// The one instance the ingestor declares.
 fn reader_unit() -> NodeUnitRef {
     NodeUnitRef::new(
         placement_member("reader", ModelKind::Ingestor),
-        Unit::SINGLE,
+        Unit::FIRST_INSTANCE,
     )
 }
 

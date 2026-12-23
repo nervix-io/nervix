@@ -547,6 +547,11 @@ impl RootCounts {
 
     /// Counts one step of the root everywhere it counts: `directly` on a tracker that holds it by
     /// itself, and `joined` where a wait for older roots counts it.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "runs the one step of the two counters that its caller in \
+                                   this type names; those local bodies remain checked")
+    )]
     fn count(&self, directly: impl Fn(&AckRootTracker), joined: impl Fn(&JoinedRoots)) {
         match self {
             Self::Untracked => {}
