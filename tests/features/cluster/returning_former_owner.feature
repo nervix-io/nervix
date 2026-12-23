@@ -8,7 +8,7 @@ Feature: A former owner's last list of branches belongs to its own time as owner
 
   Scenario: A branch that began while its former owner was away outlives the new owner
     # Snapshots and expiration scans an hour apart save no list of branches on a cadence. The new
-    # owner therefore goes on from the lists saved as "alpha" began, while every batch after that
+    # owners therefore go on from the lists saved as "alpha" began, while every batch after that
     # numbers the former owner's list one higher.
     Given a 3 node nervix-server process cluster is started with these command-line options
       | option                           | value |
@@ -20,13 +20,31 @@ Feature: A former owner's last list of branches belongs to its own time as owner
       """
       ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 1, RUNTIME_STATE_SNAPSHOT_INTERVAL = 1h,
         NODE_UNAVAILABILITY_TIMEOUT = 2m;
+      CORDON NODE {{successor}};
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA payment (tenant STRING, payment_id STRING);
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE SCHEMA payment_pair (tenant STRING, payments I64);
+      CREATE PLACEMENT first_home DOMAIN WIDE PREFER NODES WHERE node.name = '{{owner}}';
+      """
+    And client "app" is connected to server process node "{{steady}}"
+    # The parametrizer's partition goes to the owner of its relays when one transaction creates them
+    # together, and the cordon leaves only the steady node to keep its replica. So the owner's loss
+    # moves the partition to the steady node, and the window to the successor. The partition's list
+    # there is as old as "alpha", and numbers the window's next branch lower than the former owner's
+    # last list.
+    When client "app" executes these Plexus commands
+      """
+      BEGIN;
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY payments SCHEMA payment PARAMETRIZED BY tenants;
       CREATE RELAY payment_pairs SCHEMA payment_pair PARAMETRIZED BY tenants;
+      COMMIT;
+      """
+    And these Plexus commands are executed on the server process cluster
+      """
+      UNCORDON NODE {{successor}};
+      DROP PLACEMENT first_home;
       CREATE CLIENT PRODUCER INGESTOR payments_in FROM SCHEMA payment
         MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
@@ -36,14 +54,7 @@ Feature: A former owner's last list of branches belongs to its own time as owner
         WIDTH 2 MESSAGES STEP 2 MESSAGES PARAMETRIZED BY tenants
         TO payment_pairs SET tenant = FIRST(input.tenant), payments = COUNT(input.payment_id);
       CREATE PLACEMENT window_together FROM payment_window TO payment_pairs REQUIRE COLOCATION;
-      CREATE PLACEMENT first_home DOMAIN WIDE REQUIRE NODES WHERE node.name = '{{owner}}';
       START;
-      """
-    # The parametrizer's partition follows its relays onto the owner as the domain starts and stays
-    # there, so it is lost together with the window.
-    And the server process cluster is configured with these Plexus commands
-      """
-      DROP PLACEMENT first_home;
       RELOCATE INGESTOR payments_in, RELAY payments ONTO NODE {{steady}} IGNORE PREFERENCES;
       RELOCATE WINDOW PROCESSOR payment_window ONTO NODE {{successor}} IGNORE PREFERENCES;
       RELOCATE WINDOW PROCESSOR payment_window ONTO NODE {{owner}} IGNORE PREFERENCES;
@@ -54,7 +65,6 @@ Feature: A former owner's last list of branches belongs to its own time as owner
       """
       kind=window_processor | name=payment_window | owner={{owner}} | replicas={{successor}}
       """
-    Given client "app" is connected to server process node "{{steady}}"
     # Every batch completes a pair, so the window of "alpha" is empty after each of them.
     When within "60s" client "app" opens producer "payments" on ingestor "payments_in" expecting fields "tenant STRING, payment_id STRING"
     And producer "payments" completes 31 batches one after another, each with rows
@@ -70,6 +80,7 @@ Feature: A former owner's last list of branches belongs to its own time as owner
       """
       kind=window_processor | name=payment_window | owner={{successor}}
       """
+    And the log of server process node "{{steady}}" eventually contains 'node="parametrizer tenants" promoted_replica=' 1 times
     When producer "payments" submits batch "beta-first" with rows
       | tenant | payment_id |
       | beta   | first      |
@@ -81,8 +92,8 @@ Feature: A former owner's last list of branches belongs to its own time as owner
       kind=window_processor | name=payment_window | owner={{successor}} | replicas={{owner}}
       """
     # A replica takes the newest copy of a window about a second after its owner formed it. No
-    # public read shows what a replica holds.
-    When physical time passes for "10s"
+    # public read shows what a replica holds, so this wait leaves a busy host ample time.
+    When physical time passes for "20s"
     And server process node "{{successor}}" receives SIGKILL
     Then server process node "{{successor}}" is terminated by SIGKILL
     And within "60s" the server process cluster reports status with
