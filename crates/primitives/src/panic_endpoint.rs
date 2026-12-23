@@ -54,7 +54,7 @@ pub const RECORD_BUDGET: Duration = Duration::from_millis(25);
                   since the hook may not allocate"
     )
 )]
-const RECORD_BYTES: usize = 1024;
+pub(crate) const RECORD_BYTES: usize = 1024;
 
 /// What the record ends with, kept out of the room the fields may fill.
 const STATUS: &str = " status=1\n";
@@ -166,20 +166,6 @@ impl Record {
         }
     }
 
-    /// The room the fields may still fill, leaving the status's.
-    fn room(&self) -> usize {
-        let fields = crate::expect_lint!(
-            nervix::clamped_arithmetic,
-            "the status is shorter than the record, so the fields keep the rest of its room",
-            RECORD_BYTES.saturating_sub(STATUS.len())
-        );
-        crate::expect_lint!(
-            nervix::clamped_arithmetic,
-            "a record whose fields fill their room has none left, and pushing stops",
-            fields.saturating_sub(self.length)
-        )
-    }
-
     /// Appends `text`, cut at a character boundary when the record is full.
     fn push(&mut self, text: &str) {
         for character in text.chars() {
@@ -189,14 +175,14 @@ impl Record {
         }
     }
 
-    /// Appends one character if it fits, and says whether it did.
+    /// Appends one character if it fits beside the status, and says whether it did.
     fn push_char(&mut self, character: char) -> bool {
         let mut encoded = [0; 4];
         let encoded = character.encode_utf8(&mut encoded).as_bytes();
-        if encoded.len() > self.room() {
+        let end = self.length + encoded.len();
+        if end + STATUS.len() > RECORD_BYTES {
             return false;
         }
-        let end = self.length + encoded.len();
         self.bytes[self.length..end].copy_from_slice(encoded);
         self.length = end;
         true

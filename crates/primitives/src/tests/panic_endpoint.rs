@@ -60,6 +60,12 @@ fn child() {
             panic_endpoint::install().assured("a second installation keeps the first");
             panic!("a panic after a second installation");
         }
+        "long" => {
+            // A message the source fixed, longer than the whole record, with characters of two
+            // bytes so the cut has to fall between characters.
+            let message: &'static str = "ünïcödé fills the record ".repeat(64).leak();
+            std::panic::panic_any(message);
+        }
         _ => panic!("unknown endpoint case {case}"),
     }
     unreachable!("every case panics");
@@ -114,6 +120,26 @@ fn a_panic_with_a_fixed_message_ends_the_process_with_one_record_that_shows_it()
     assert!(
         !stderr.contains("panicked at"),
         "the endpoint replaces the standard report: {stderr}"
+    );
+}
+
+#[test]
+fn a_message_longer_than_the_record_is_cut_and_the_record_keeps_its_status() {
+    let (code, stderr) = run("long");
+    assert_eq!(code, Some(1), "{stderr}");
+    let records = records(&stderr);
+    assert_eq!(records.len(), 1, "{stderr}");
+    let record = records[0];
+    assert!(
+        record.contains(r#" message="ünïcödé fills the record ünïcödé"#),
+        "{record}"
+    );
+    assert!(record.ends_with(" status=1"), "{record}");
+    // The record and its newline fit the record's room.
+    assert!(
+        record.len() < panic_endpoint::RECORD_BYTES,
+        "{} bytes: {record}",
+        record.len()
     );
 }
 
