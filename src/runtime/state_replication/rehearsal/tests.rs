@@ -1,9 +1,9 @@
-//! Tests of the writes that stand in for a handoff of one unit's state and for its record.
+//! Tests of the reads and the writes that stand in for a handoff of one unit's state.
 //!
 //! Layer: test harness.
-//! - **Owns.** Coverage of how the readers of a rehearsed copy share its time, of how often a copy
-//!   and a record wait for stable storage, of what they leave in the store, and of units that have
-//!   nothing to copy.
+//! - **Owns.** Coverage of how the readers of a rehearsed copy share its time, of what a read of one
+//!   share takes, of how often a copy and a unit taken over wait for stable storage, of what they
+//!   leave in the store, and of units that have nothing to copy.
 //! - **Depends on.** The running reader of the suspended ingestor tests, and its state store.
 //! - **Must not know.** The leader that asks for a copy, or the interconnect.
 
@@ -139,33 +139,75 @@ impl SavedUnit {
 }
 
 /// A handoff reads the checkpoints of a unit one after another for each new unit, and all new units
-/// read at the same time. The rehearsal therefore takes one read for each checkpoint, however many
-/// readers it stands in for.
+/// read at the same time. The node that then takes a new unit over reads its shares of all running
+/// units at the same time. Either way the rehearsal takes one read for each checkpoint.
 #[cfg(feature = "testing")]
 #[nervix_primitives::test(start_paused = true)]
-async fn a_copy_takes_one_read_after_another_whatever_the_number_of_readers() {
+async fn only_the_checkpoints_of_one_unit_are_read_one_after_another() {
     use nervix_primitives::time::Instant;
 
     let saved = SavedUnit::start().await;
-    saved
-        .fixture
-        .runtime
+    let runtime = &saved.fixture.runtime;
+    let domain = &saved.fixture.domain;
+    runtime
         .fault_injection()
-        .delay_ownership_handoff_checkpoint_reads(
-            saved.fixture.domain.as_str(),
-            Duration::from_secs(10),
-        );
+        .delay_ownership_handoff_checkpoint_reads(domain.as_str(), Duration::from_secs(10));
+    let reads_since = |began: Instant| {
+        usize::try_from(began.elapsed().as_secs() / 10).assured("a few reads fit usize")
+    };
 
-    for readers in [1, 4] {
+    for count in [1, 4] {
         let began = Instant::now();
-        saved.rehearse(readers).await;
-        let reads = began.elapsed().as_secs() / 10;
+        saved.rehearse(count).await;
         assert_eq!(
-            usize::try_from(reads).assured("a few reads fit usize"),
+            reads_since(began),
             saved.checkpoints.len(),
-            "{readers} readers read side by side"
+            "{count} readers read side by side"
         );
     }
+
+    let both = [saved.unit.clone(), instance_of("source", 0)];
+    let began = Instant::now();
+    runtime
+        .rehearse_state_reads(domain, &both, readers(4))
+        .await;
+    assert_eq!(
+        reads_since(began),
+        saved.checkpoints.len(),
+        "the shares of both units are read side by side"
+    );
+}
+
+/// The node that takes a unit over gets one share of a checkpoint and not the whole of it. This test
+/// leaves enough memory free for a share of each checkpoint and too little for a chunk of one. The
+/// paused clock reaches the limit as soon as nothing can go on.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_read_takes_one_share_of_a_checkpoint_and_writes_nothing() {
+    let saved = SavedUnit::start().await;
+    let runtime = &saved.fixture.runtime;
+    let before = synchronizations(runtime);
+    let read = async {
+        let executor = &runtime.inner.executor;
+        let all = executor.snapshot().bulk_memory.capacity_bytes;
+        let _most = executor
+            .reserve(MemoryClass::Bulk, all - 1_000)
+            .await
+            .assured("the class can hold nearly all of itself");
+        runtime
+            .rehearse_state_reads(
+                &saved.fixture.domain,
+                std::slice::from_ref(&saved.unit),
+                readers(1_000),
+            )
+            .await;
+    };
+
+    nervix_primitives::time::timeout(Duration::from_secs(60), read)
+        .await
+        .assured("the read waits for more memory than a share takes");
+
+    assert_eq!(synchronizations(runtime), before);
+    assert!(runtime.take_restore_staging_work().released.is_empty());
 }
 
 /// One of the readers writes all it reads, and each other one an empty share. The copy of a
@@ -214,7 +256,7 @@ async fn a_copy_waits_for_stable_storage_once_for_each_checkpoint() {
     saved.rehearse(1).await;
     assert_eq!(synchronizations(runtime) - before, checkpoints);
 
-    // The other instance of the ingestor runs beside this one and saved nothing.
+    // Another instance of the ingestor runs beside this one and saved nothing.
     let before = synchronizations(runtime);
     runtime
         .rehearse_state_copy(&saved.fixture.domain, &instance_of("source", 0), readers(1))
@@ -226,51 +268,59 @@ async fn a_copy_waits_for_stable_storage_once_for_each_checkpoint() {
     );
 }
 
-/// A node keeps one record of each unit it takes over and waits until it is on stable storage. The
-/// node does not run these units yet, so nothing places state for them there.
+/// The node that takes a unit over writes the checkpoints it merged one after another and then its
+/// record, and waits for stable storage with each of them. It need not run the unit yet.
 #[nervix_primitives::test]
-async fn a_record_of_each_unit_waits_for_stable_storage_on_its_own() {
-    let fixture = SuspendedReaderDomain::start().await;
-    let runtime = &fixture.runtime;
-    runtime.take_restore_staging_work();
-    let units = [
-        instance_of("source", 0),
-        instance_of("source", 14),
-        instance_of("unknown", 3),
-    ];
+async fn a_unit_taken_over_waits_for_stable_storage_with_every_write() {
+    let saved = SavedUnit::start().await;
+    let runtime = &saved.fixture.runtime;
+    let domain = &saved.fixture.domain;
+    let checkpoints = u64::try_from(saved.checkpoints.len()).assured("a few checkpoints fit u64");
+    let selected = saved.selected().await;
+    let units = [saved.unit.clone(), instance_of("source", 14)];
 
-    let before = synchronizations(runtime);
-    runtime.rehearse_unit_records(&fixture.domain, &units).await;
+    for unit in &units {
+        let before = synchronizations(runtime);
+        runtime.rehearse_merged_state(domain, unit).await;
+        assert_eq!(synchronizations(runtime) - before, checkpoints);
 
-    assert_eq!(synchronizations(runtime) - before, 3);
+        let before = synchronizations(runtime);
+        runtime.rehearse_unit_record(domain, unit).await;
+        assert_eq!(synchronizations(runtime) - before, 1);
+    }
+
     let released = runtime.take_restore_staging_work().released;
-    assert_eq!(released.len(), units.len(), "no record is kept");
+    assert_eq!(released.len(), units.len(), "no write is kept");
     runtime
         .reclaim_released_copies(&released, &Cancellation::cooperative())
         .assured("the test store removes what nothing selects");
-    let left = runtime
-        .reclaim_restore_checkpoint_staging(|_, _| true, &Cancellation::cooperative())
-        .assured("the test store sweeps its chunks");
-    assert_eq!(left.reclaimed_bytes, 0, "the records left chunks behind");
-
-    Runtime::default()
-        .rehearse_unit_records(&fixture.domain, &units)
-        .await;
+    assert_eq!(saved.sweep(), 0, "the writes left chunks behind");
+    assert_eq!(saved.selected().await, selected);
 }
 
-/// A unit this node does not run and a node without a store have nothing to copy, and neither holds
-/// a rehearsal up.
+/// A graph node this node does not know and a node without a store have nothing to copy or to
+/// merge, and neither holds a rehearsal up.
 #[nervix_primitives::test]
 async fn a_unit_this_node_does_not_keep_has_nothing_to_copy() {
     let fixture = SuspendedReaderDomain::start().await;
     fixture.runtime.take_restore_staging_work();
 
-    fixture
-        .runtime
-        .rehearse_state_copy(&fixture.domain, &instance_of("unknown", 1), readers(1))
-        .await;
-    Runtime::default()
-        .rehearse_state_copy(&fixture.domain, &instance_of("source", 1), readers(1))
+    let storeless = Runtime::default();
+    for (runtime, unit) in [
+        (&fixture.runtime, instance_of("unknown", 1)),
+        (&storeless, instance_of("source", 1)),
+    ] {
+        let units = std::slice::from_ref(&unit);
+        runtime
+            .rehearse_state_copy(&fixture.domain, &unit, readers(1))
+            .await;
+        runtime
+            .rehearse_state_reads(&fixture.domain, units, readers(1))
+            .await;
+        runtime.rehearse_merged_state(&fixture.domain, &unit).await;
+    }
+    storeless
+        .rehearse_unit_record(&fixture.domain, &instance_of("source", 1))
         .await;
 
     assert!(

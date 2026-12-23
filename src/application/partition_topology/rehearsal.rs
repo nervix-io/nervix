@@ -18,8 +18,9 @@
 //! does not.
 //!
 //! A round that fits permits a single try, so a round has to take at least as long as the same work
-//! takes in the publication. It therefore makes every copy before a node writes its first record,
-//! although the publication records a unit as soon as the copies of that unit are made.
+//! takes in the publication. What follows each other there therefore follows each other here. Above
+//! all, a node prepares one unit at a time in a handoff, so it takes the units over one after
+//! another in a rehearsal too, with as many reads and as many waits for stable storage for each.
 //!
 //! A node takes over no unit that another planned move still holds, so a publication fails when it
 //! meets one. The first part therefore also waits until each such move let go.
@@ -36,14 +37,19 @@
     )
 )]
 
-use std::{collections::BTreeSet, convert::Infallible, future::pending, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    convert::Infallible,
+    future::pending,
+    time::Duration,
+};
 
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use nervix_interconnect::{
     EntityGatePurpose, PublicationRehearsalRequest, PublicationRehearsalStep,
     RehearsedParkedRecords, RemoteOperationFailure,
 };
-use nervix_models::{ClusterNodeName, DomainName, NodeRef};
+use nervix_models::{ClusterNodeName, DomainName, NodeRef, NodeUnitRef};
 use nervix_primitives::time::{Instant, timeout_at};
 use tracing::debug;
 
@@ -52,7 +58,10 @@ use crate::{
         entity_gate::{AskAgain, UnansweredDrain},
         session_service::SessionServiceImpl,
     },
-    registry::{CopyChain, CopyPhase, PublicationRehearsal, UnitCopy},
+    registry::{
+        CopyChain, CopyPhase, DividedState, PublicationRehearsal, TakenOverState, TakenOverUnit,
+        UnitCopy,
+    },
 };
 
 /// A publication that failed behind its gates, as it was planned.
@@ -86,13 +95,33 @@ trait RehearsalStage: Sync {
     /// Resolves once `copy` is made on the node that owns the state.
     fn copy_state(&self, copy: &UnitCopy) -> impl Future<Output = ()> + Send;
 
-    /// Resolves once every node wrote a record of each unit it would take over.
-    fn record_units(&self) -> impl Future<Output = ()> + Send;
+    /// Resolves once every holder of `divided` read one share of what it holds, all at the same
+    /// time.
+    fn read_shares(&self, divided: &DividedState) -> impl Future<Output = ()> + Send;
+
+    /// Resolves once `node` wrote what it would merge from its shares for `unit`.
+    fn merge_state(
+        &self,
+        node: &ClusterNodeName,
+        unit: &NodeUnitRef,
+    ) -> impl Future<Output = ()> + Send;
+
+    /// Resolves once `node` wrote its record of `unit`, which it would take over.
+    fn record_unit(
+        &self,
+        node: &ClusterNodeName,
+        unit: &NodeUnitRef,
+    ) -> impl Future<Output = ()> + Send;
 }
 
 /// Goes through what a publication waits for, round after round, and resolves after the first
-/// round whose parts each fitted the deadline while this node could commit.
-async fn until_a_round_fits(stage: &impl RehearsalStage, copies: &[CopyPhase]) {
+/// round whose parts each fitted the deadline while this node could commit. The handoff of the
+/// publication makes `copies` and then has every node take its units of `taken_over` over.
+async fn until_a_round_fits(
+    stage: &impl RehearsalStage,
+    copies: &[CopyPhase],
+    taken_over: &BTreeMap<ClusterNodeName, Vec<TakenOverUnit>>,
+) {
     loop {
         nervix_primitives::task::consume_budget().await;
         stage.can_commit().await;
@@ -114,7 +143,7 @@ async fn until_a_round_fits(stage: &impl RehearsalStage, copies: &[CopyPhase]) {
             nervix_primitives::task::consume_budget().await;
             copy_phase(stage, phase).await;
         }
-        stage.record_units().await;
+        take_units_over(stage, taken_over).await;
         let state = began.elapsed();
         if state > deadline {
             debug!(
@@ -160,6 +189,40 @@ async fn copy_chain(stage: &impl RehearsalStage, chain: &CopyChain) {
         while let Some(()) = copies.next().await {
             nervix_primitives::task::consume_budget().await;
         }
+    }
+}
+
+/// Has every node take over the units `taken_over` lists for it, each node beside the others.
+async fn take_units_over(
+    stage: &impl RehearsalStage,
+    taken_over: &BTreeMap<ClusterNodeName, Vec<TakenOverUnit>>,
+) {
+    let mut nodes = FuturesUnordered::new();
+    for (node, units) in taken_over {
+        nodes.push(take_over_on(stage, node, units));
+    }
+    while let Some(()) = nodes.next().await {
+        nervix_primitives::task::consume_budget().await;
+    }
+}
+
+/// Has `node` take `units` over, one after another: it gets the state of a unit, and records the
+/// unit before it turns to the next.
+async fn take_over_on(
+    stage: &impl RehearsalStage,
+    node: &ClusterNodeName,
+    units: &[TakenOverUnit],
+) {
+    for TakenOverUnit { unit, state } in units {
+        nervix_primitives::task::consume_budget().await;
+        match state {
+            TakenOverState::Moved(copy) => stage.copy_state(copy).await,
+            TakenOverState::Merged(divided) => {
+                stage.read_shares(divided).await;
+                stage.merge_state(node, unit).await;
+            }
+        }
+        stage.record_unit(node, unit).await;
     }
 }
 
@@ -233,17 +296,28 @@ impl RehearsalStage for ClusterStage<'_> {
         self.step_on(&copy.owner, step).await;
     }
 
-    async fn record_units(&self) {
-        let mut recording = FuturesUnordered::new();
-        for (node, units) in self.publication.waits.taken_over() {
-            let step = PublicationRehearsalStep::RecordUnits {
-                units: units.iter().cloned().collect(),
+    async fn read_shares(&self, divided: &DividedState) {
+        let mut reads = FuturesUnordered::new();
+        for (holder, units) in &divided.holders {
+            let step = PublicationRehearsalStep::ReadState {
+                units: units.clone(),
+                shares: divided.shares,
             };
-            recording.push(self.step_on(node, step));
+            reads.push(self.step_on(holder, step));
         }
-        while let Some(()) = recording.next().await {
+        while let Some(()) = reads.next().await {
             nervix_primitives::task::consume_budget().await;
         }
+    }
+
+    async fn merge_state(&self, node: &ClusterNodeName, unit: &NodeUnitRef) {
+        let step = PublicationRehearsalStep::MergeState { unit: unit.clone() };
+        self.step_on(node, step).await;
+    }
+
+    async fn record_unit(&self, node: &ClusterNodeName, unit: &NodeUnitRef) {
+        let step = PublicationRehearsalStep::RecordUnit { unit: unit.clone() };
+        self.step_on(node, step).await;
     }
 }
 
@@ -351,7 +425,7 @@ impl RehearsedPublication {
             service,
             publication: self,
         };
-        until_a_round_fits(&stage, self.waits.copies()).await;
+        until_a_round_fits(&stage, self.waits.copies(), self.waits.taken_over()).await;
     }
 }
 
@@ -397,8 +471,14 @@ impl SessionServiceImpl {
             PublicationRehearsalStep::CopyState { unit, readers } => {
                 runtime.rehearse_state_copy(domain, &unit, readers).await;
             }
-            PublicationRehearsalStep::RecordUnits { units } => {
-                runtime.rehearse_unit_records(domain, &units).await;
+            PublicationRehearsalStep::ReadState { units, shares } => {
+                runtime.rehearse_state_reads(domain, &units, shares).await;
+            }
+            PublicationRehearsalStep::MergeState { unit } => {
+                runtime.rehearse_merged_state(domain, &unit).await;
+            }
+            PublicationRehearsalStep::RecordUnit { unit } => {
+                runtime.rehearse_unit_record(domain, &unit).await;
             }
         }
     }

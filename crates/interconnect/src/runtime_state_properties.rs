@@ -1264,9 +1264,9 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                     parked,
                 },
             });
-            let readers =
+            let shares =
                 match std::num::NonZeroU32::new(u32::from(messages.arbitrary.entropy().byte())) {
-                    Some(readers) => readers,
+                    Some(shares) => shares,
                     None => std::num::NonZeroU32::MAX,
                 };
             let handed_over = (0..=messages.arbitrary.entropy().byte() % 3)
@@ -1282,23 +1282,31 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                     )
                 })
                 .collect::<Vec<_>>();
-            let rehearsed_copy = DrainWatch::PublicationRehearsal(PublicationRehearsalRequest {
-                coordination: coordination.clone(),
-                domain: domain.clone(),
-                revision: messages.number(),
-                step: PublicationRehearsalStep::CopyState {
-                    unit: handed_over
-                        .first()
-                        .verified("the range names at least one unit")
-                        .clone(),
-                    readers,
+            let first = handed_over
+                .first()
+                .verified("the range names at least one unit")
+                .clone();
+            let rehearsed_state = [
+                PublicationRehearsalStep::CopyState {
+                    unit: first.clone(),
+                    readers: shares,
                 },
-            });
-            let rehearsed_units = DrainWatch::PublicationRehearsal(PublicationRehearsalRequest {
-                coordination: coordination.clone(),
-                domain: domain.clone(),
-                revision: messages.number(),
-                step: PublicationRehearsalStep::RecordUnits { units: handed_over },
+                PublicationRehearsalStep::ReadState {
+                    units: handed_over,
+                    shares,
+                },
+                PublicationRehearsalStep::MergeState {
+                    unit: first.clone(),
+                },
+                PublicationRehearsalStep::RecordUnit { unit: first },
+            ]
+            .map(|step| {
+                DrainWatch::PublicationRehearsal(PublicationRehearsalRequest {
+                    coordination: coordination.clone(),
+                    domain: domain.clone(),
+                    revision: messages.number(),
+                    step,
+                })
             });
             let cancel = DrainQuestion::Cancel(coordination.clone());
             let publishing = EmitterPublishingDrainStatusEnvelope {
@@ -1424,9 +1432,10 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                     transition,
                     delivery,
                     rehearsed_records,
-                    rehearsed_copy,
-                    rehearsed_units,
-                ] {
+                ]
+                .into_iter()
+                .chain(rehearsed_state)
+                {
                     round_trip_drain_frame(&codec, DrainQuestion::Watch(watch)).await;
                 }
                 round_trip_drain_frame(&codec, cancel).await;

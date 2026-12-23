@@ -1259,8 +1259,10 @@ withdraws it:
   failed publishes those graph nodes held on the node have left. What reaches them later holds it
   up nowhere. The copy step settles once as many units as the publication's handoff divides one
   unit's state among each read what the node saved of it and had a share of every checkpoint on
-  stable storage. The recording step settles once the node wrote one record for each unit it would
-  take over, each on stable storage before the next. The answer carries no reading: the leader
+  stable storage. Three steps go through the takeover of one unit. The reading step settles once the
+  node read one share of what it saved for each unit named, the merging step once it wrote as many
+  checkpoints as the unit it would take over has, each on stable storage before the next, and the
+  recording step once it wrote its record of that unit. The answer carries no reading: the leader
   measures how long the steps took, because no node can tell from its own part whether all of them
   fit one deadline. A rehearsal has no operation ceiling. The leader withdraws its questions once an
   input of the publication changed or its leadership ended. [A Publication That

@@ -8,8 +8,12 @@ use nervix_models::{
     ClusterNodeName, Model, ModelKind, ModelName, NodeRef, NodeSchedule, NodeUnitRef,
     ScheduledDomain, SchemaFingerprint, Unit,
 };
+use nervix_primitives::sync::Arc;
 
-use super::{CopyChain, CopyPhase, PublicationRehearsal, UnitCopy};
+use super::{
+    CopyChain, CopyPhase, DividedState, PublicationRehearsal, TakenOverState, TakenOverUnit,
+    UnitCopy,
+};
 use crate::registry::{
     entity_gate::EntityGatePlan,
     test_fixtures::{ingestor, junction, named, relay},
@@ -82,11 +86,15 @@ fn domain(instances: &[&[&str]], route: &str) -> ScheduledDomain {
     )
 }
 
+fn count(count: u32) -> NonZeroU32 {
+    NonZeroU32::new(count).assured("the test counts at least one unit")
+}
+
 fn copy(unit: NodeUnitRef, owner: &str, readers: u32) -> UnitCopy {
     UnitCopy {
         unit,
         owner: cluster_node(owner),
-        readers: NonZeroU32::new(readers).assured("the test counts at least one reader"),
+        readers: count(readers),
     }
 }
 
@@ -97,14 +105,39 @@ fn chain(steps: &[&[UnitCopy]]) -> CopyChain {
 }
 
 /// The units each cluster node takes over, by cluster node.
-fn taken_over(
-    nodes: &[(&str, &[NodeUnitRef])],
-) -> BTreeMap<ClusterNodeName, BTreeSet<NodeUnitRef>> {
+fn taken_over(nodes: &[(&str, &[TakenOverUnit])]) -> BTreeMap<ClusterNodeName, Vec<TakenOverUnit>> {
     let mut taken_over = BTreeMap::new();
     for (name, units) in nodes {
-        taken_over.insert(cluster_node(name), units.iter().cloned().collect());
+        taken_over.insert(cluster_node(name), units.to_vec());
     }
     taken_over
+}
+
+/// The unit `index` of `reader`, whose state is merged from that of the running units, which
+/// `holders` lists by the cluster node that saved it.
+fn merged(index: u64, holders: &[(&str, &[u64])], shares: u32) -> TakenOverUnit {
+    let mut running = BTreeMap::new();
+    for (name, units) in holders {
+        running.insert(
+            cluster_node(name),
+            units.iter().copied().map(reader_unit).collect(),
+        );
+    }
+    TakenOverUnit {
+        unit: reader_unit(index),
+        state: TakenOverState::Merged(Arc::new(DividedState {
+            holders: running,
+            shares: count(shares),
+        })),
+    }
+}
+
+/// The `unit` that `owner` hands over as it is.
+fn moved(unit: NodeUnitRef, owner: &str) -> TakenOverUnit {
+    TakenOverUnit {
+        unit: unit.clone(),
+        state: TakenOverState::Moved(copy(unit, owner, 1)),
+    }
 }
 
 fn phase(chains: &[CopyChain]) -> CopyPhase {
@@ -113,11 +146,11 @@ fn phase(chains: &[CopyChain]) -> CopyPhase {
     }
 }
 
-/// The handoff saves every running unit at once, has each next unit read them one after another, and
-/// then has the owner and the replicas of a next unit take its state over in turn. Three next units
-/// read each running one at the same time. The owner and every replica record a unit they take over.
+/// The handoff saves every running unit at once and then divides them one after another, each among
+/// the three next units at the same time. After that the owner and every replica of a next unit take
+/// it over: each of them merges the unit's shares of all running units.
 #[test]
-fn a_regrouped_ingestor_is_saved_then_read_then_taken_over() {
+fn a_regrouped_ingestor_is_saved_then_divided_then_taken_over() {
     let running = domain(&[&["node-1", "node-4"], &["node-2"]], "node-1");
     let next = domain(
         &[
@@ -130,11 +163,6 @@ fn a_regrouped_ingestor_is_saved_then_read_then_taken_over() {
 
     let rehearsal = PublicationRehearsal::of(&running, &next, None, [0, 1, 2].map(reader_unit));
 
-    let both = [
-        copy(reader_unit(0), "node-1", 3),
-        copy(reader_unit(1), "node-2", 3),
-    ];
-    let [first, second] = both.clone();
     assert_eq!(
         rehearsal.copies(),
         [
@@ -142,22 +170,47 @@ fn a_regrouped_ingestor_is_saved_then_read_then_taken_over() {
                 copy(reader_unit(0), "node-1", 1),
                 copy(reader_unit(1), "node-2", 1),
             ]])]),
-            phase(&[chain(&[&[first], &[second]])]),
-            phase(&[chain(&[&both, &both, &both])]),
+            phase(&[chain(&[
+                &[copy(reader_unit(0), "node-1", 3)],
+                &[copy(reader_unit(1), "node-2", 3)],
+            ])]),
         ]
     );
     assert_eq!(
         rehearsal.handoff_nodes(),
         &cluster_nodes(&["node-1", "node-2", "node-3", "node-4"])
     );
-    let first_and_last = [reader_unit(0), reader_unit(2)];
+    let holders: &[(&str, &[u64])] = &[("node-1", &[0]), ("node-2", &[1])];
+    let first_and_last = [merged(0, holders, 3), merged(2, holders, 3)];
     assert_eq!(
         rehearsal.taken_over(),
         &taken_over(&[
             ("node-1", &first_and_last),
-            ("node-2", &[reader_unit(1)]),
-            ("node-3", &[reader_unit(2)]),
+            ("node-2", &[merged(1, holders, 3)]),
+            ("node-3", &[merged(2, holders, 3)]),
             ("node-4", &first_and_last),
+        ])
+    );
+}
+
+/// One cluster node often runs several units of an ingestor. It is then asked for the shares of all
+/// of them at once.
+#[test]
+fn a_cluster_node_reads_the_shares_of_all_its_units_together() {
+    let running = domain(&[&["node-1"], &["node-2"], &["node-1"]], "node-1");
+    let next = domain(
+        &[&["node-1"], &["node-2"], &["node-1"], &["node-2"]],
+        "node-1",
+    );
+
+    let rehearsal = PublicationRehearsal::of(&running, &next, None, [0, 1, 2, 3].map(reader_unit));
+
+    let holders: &[(&str, &[u64])] = &[("node-1", &[0, 2]), ("node-2", &[1])];
+    assert_eq!(
+        rehearsal.taken_over(),
+        &taken_over(&[
+            ("node-1", &[merged(0, holders, 4), merged(2, holders, 4)]),
+            ("node-2", &[merged(1, holders, 4), merged(3, holders, 4)]),
         ])
     );
 }
@@ -171,22 +224,24 @@ fn a_next_unit_without_an_owner_takes_nothing_over() {
 
     let rehearsal = PublicationRehearsal::of(&running, &next, None, [0, 1].map(reader_unit));
 
-    let read = copy(reader_unit(0), "node-1", 2);
     assert_eq!(
         rehearsal.copies(),
         [
             phase(&[chain(&[&[copy(reader_unit(0), "node-1", 1)]])]),
-            phase(&[chain(&[&[read.clone()]])]),
-            phase(&[chain(&[&[read]])]),
+            phase(&[chain(&[&[copy(reader_unit(0), "node-1", 2)]])]),
         ]
     );
     assert_eq!(
         rehearsal.handoff_nodes(),
         &cluster_nodes(&["node-1", "node-2"])
     );
+    let holders: &[(&str, &[u64])] = &[("node-1", &[0])];
     assert_eq!(
         rehearsal.taken_over(),
-        &taken_over(&[("node-1", &[reader_unit(0)]), ("node-2", &[reader_unit(1)])])
+        &taken_over(&[
+            ("node-1", &[merged(0, holders, 2)]),
+            ("node-2", &[merged(1, holders, 2)]),
+        ])
     );
 }
 
@@ -199,23 +254,25 @@ fn a_unit_that_only_changes_its_owner_is_saved_and_copied_once() {
 
     let rehearsal = PublicationRehearsal::of(&running, &next, None, [reader_unit(1), route_unit()]);
 
-    let moved = phase(&[
+    let captured = phase(&[
         chain(&[&[copy(route_unit(), "node-1", 1)]]),
         chain(&[&[copy(reader_unit(1), "node-2", 1)]]),
     ]);
-    let [freeze, capture, take_over] = rehearsal.copies() else {
-        panic!("a handoff has three parts");
+    let [freeze, capture] = rehearsal.copies() else {
+        panic!("a handoff captures the state in two parts");
     };
     assert_eq!(freeze, &CopyPhase::default());
-    assert_eq!(in_unit_order(capture), in_unit_order(&moved));
-    assert_eq!(in_unit_order(take_over), in_unit_order(&moved));
+    assert_eq!(in_unit_order(capture), in_unit_order(&captured));
     assert_eq!(
         rehearsal.handoff_nodes(),
         &cluster_nodes(&["node-1", "node-2", "node-3"])
     );
     assert_eq!(
         rehearsal.taken_over(),
-        &taken_over(&[("node-2", &[route_unit()]), ("node-3", &[reader_unit(1)])])
+        &taken_over(&[
+            ("node-2", &[moved(route_unit(), "node-1")]),
+            ("node-3", &[moved(reader_unit(1), "node-2")]),
+        ])
     );
 }
 
@@ -265,18 +322,15 @@ fn an_ingestor_with_an_unowned_instance_is_not_regrouped() {
 
     let rehearsal = PublicationRehearsal::of(&running, &next, None, [reader_unit(0)]);
 
-    let moved = phase(&[chain(&[&[copy(reader_unit(0), "node-1", 1)]])]);
-    assert_eq!(
-        rehearsal.copies(),
-        [CopyPhase::default(), moved.clone(), moved]
-    );
+    let captured = phase(&[chain(&[&[copy(reader_unit(0), "node-1", 1)]])]);
+    assert_eq!(rehearsal.copies(), [CopyPhase::default(), captured]);
     assert_eq!(
         rehearsal.handoff_nodes(),
         &cluster_nodes(&["node-1", "node-3"])
     );
     assert_eq!(
         rehearsal.taken_over(),
-        &taken_over(&[("node-3", &[reader_unit(0)])])
+        &taken_over(&[("node-3", &[moved(reader_unit(0), "node-1")])])
     );
 }
 

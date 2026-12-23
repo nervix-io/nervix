@@ -1,9 +1,9 @@
-//! Writing to a node's store what a planned handoff would write to it, while every unit keeps
-//! running, and leaving the store as it was.
+//! Reading and writing in a node's store what a planned handoff would read and write there, while
+//! every unit keeps running, and leaving the store as it was.
 //!
 //! Layer: data plane.
 //! - **Owns.** The reads and the writes that stand in for a handoff of one unit's state, which
-//!   placements they cover, and the writes that stand in for the records of units taken over.
+//!   placements they cover, and the writes that stand in for a unit this node would take over.
 //! - **Depends on.** The placements a handoff of the unit carries, and the checkpoints this node's
 //!   store selects for them.
 //! - **Must not know.** Who asks, how long the writes may take, or what follows from them.
@@ -16,6 +16,12 @@
 //! each one is on stable storage. It writes a share of every checkpoint for every unit that takes
 //! state over, also where the share or the whole checkpoint is empty. So a copy writes the empty
 //! ones too.
+//!
+//! The node that takes over a unit of a regrouped ingestor reads such shares, writes what it merged
+//! from them, one checkpoint after another, and then writes a record of the unit. The shares of
+//! running units were never made, so a read takes as many bytes of the saved checkpoint as a share
+//! has on average. This node does not know what it would merge, so a small write stands in for each
+//! merged checkpoint and for the record.
 //!
 //! The store names the chunks of a copy after its placement, its revision and its digest. A
 //! checkpoint that is stored in chunks is therefore copied onto itself, byte for byte. One that is
@@ -63,14 +69,51 @@ impl Runtime {
         readers: NonZeroU32,
     ) {
         if let Err(error) = self.copy_saved_state(domain, unit, readers).await {
-            tracing::warn!(
-                domain = domain.as_str(),
-                kind = unit.node.kind.as_str(),
-                identifier = unit.node.identifier.as_str(),
-                unit = ?unit.unit,
-                error = %format_args!("{error:#}"),
-                "the rehearsed copy of a unit's saved state failed"
-            );
+            log_failed_step(domain, unit, &error);
+        }
+    }
+
+    /// Reads one of `shares` equal shares of what this node saved of each of `units`, as the node
+    /// does that merges them for a unit it takes over: all units at the same time, and one
+    /// checkpoint after another for each.
+    ///
+    /// Resolves once that is done. The reads of a unit end early when one fails, which is logged.
+    pub(crate) async fn rehearse_state_reads(
+        &self,
+        domain: &DomainName,
+        units: &[NodeUnitRef],
+        shares: NonZeroU32,
+    ) {
+        let mut reads = FuturesUnordered::new();
+        for unit in units {
+            reads.push(async move {
+                if let Err(error) = self.read_saved_share(domain, unit, shares).await {
+                    log_failed_step(domain, unit, &error);
+                }
+            });
+        }
+        while let Some(()) = reads.next().await {
+            nervix_primitives::task::consume_budget().await;
+        }
+    }
+
+    /// Writes as many checkpoints as this node would merge for `unit` if it took it over, each on
+    /// stable storage before the next one, and keeps none.
+    ///
+    /// Resolves once that is done. A write that fails ends it early and is logged.
+    pub(crate) async fn rehearse_merged_state(&self, domain: &DomainName, unit: &NodeUnitRef) {
+        if let Err(error) = self.write_merged_state(domain, unit).await {
+            log_failed_step(domain, unit, &error);
+        }
+    }
+
+    /// Writes one record, as this node would keep it of `unit` if it took it over, waits until it
+    /// is on stable storage, and does not keep it.
+    ///
+    /// Resolves once that is done. A write that fails is logged.
+    pub(crate) async fn rehearse_unit_record(&self, domain: &DomainName, unit: &NodeUnitRef) {
+        if let Err(error) = self.write_for_unit_taken_over(domain, unit).await {
+            log_failed_step(domain, unit, &error);
         }
     }
 
@@ -107,6 +150,86 @@ impl Runtime {
         Ok(())
     }
 
+    /// Reads one of `shares` equal shares of each checkpoint this node saved of `unit`, one after
+    /// another. A checkpoint that was never saved costs only the look.
+    async fn read_saved_share(
+        &self,
+        domain: &DomainName,
+        unit: &NodeUnitRef,
+        shares: NonZeroU32,
+    ) -> OwnershipHandoffResult<()> {
+        let Some(store) = self.inner.state_store.as_ref() else {
+            return Ok(());
+        };
+        let scheduled = self.ownership_handoff_scheduled_node(domain, &unit.node)?;
+        for state in Self::states_of_a_whole_unit(&scheduled) {
+            nervix_primitives::task::consume_budget().await;
+            let placement = self.placement_of_a_whole_unit(domain, unit, state)?;
+            self.inner
+                .fault_injection
+                .delay_ownership_handoff_checkpoint_read_if_armed(domain)
+                .await;
+            let selected = store
+                .selected_copy(&placement)
+                .change_context(OwnershipHandoffError::Persistence)?;
+            let Some(selected) = selected else {
+                continue;
+            };
+            let source = CheckpointSource::stored(selected);
+            let share = source.length().div_ceil(u64::from(shares.get()));
+            self.read_held_source(source, share)
+                .await
+                .change_context(OwnershipHandoffError::Persistence)?;
+        }
+        Ok(())
+    }
+
+    async fn write_merged_state(
+        &self,
+        domain: &DomainName,
+        unit: &NodeUnitRef,
+    ) -> OwnershipHandoffResult<()> {
+        let scheduled = self.ownership_handoff_scheduled_node(domain, &unit.node)?;
+        for _ in Self::states_of_a_whole_unit(&scheduled) {
+            nervix_primitives::task::consume_budget().await;
+            self.write_for_unit_taken_over(domain, unit).await?;
+        }
+        Ok(())
+    }
+
+    /// The states `scheduled` keeps of a whole unit and hands over with it. An ingestor keeps no
+    /// others.
+    fn states_of_a_whole_unit(scheduled: &ExecutionNode) -> Vec<RuntimeStateKind> {
+        let mut states = Vec::new();
+        for (_, state) in Self::replicated_states(scheduled) {
+            if !state.is_branch_local() {
+                states.push(state);
+            }
+        }
+        states
+    }
+
+    /// Where this node saves `state` of the whole `unit`, which it runs.
+    fn placement_of_a_whole_unit(
+        &self,
+        domain: &DomainName,
+        unit: &NodeUnitRef,
+        state: RuntimeStateKind,
+    ) -> OwnershipHandoffResult<RuntimeStatePlacement> {
+        self.state_placement_for_unit(
+            domain,
+            state,
+            unit.node.kind,
+            unit.node.identifier.clone(),
+            unit.unit,
+            None,
+        )
+        .change_context_lazy(|| OwnershipHandoffError::StatePlacement {
+            kind: unit.node.kind,
+            identifier: unit.node.identifier.clone(),
+        })
+    }
+
     /// The branch lifecycle this node saved for `unit`, which names the branches whose state a
     /// handoff carries, or one that names none when the unit saved none yet. `None` for a unit that
     /// keeps no lifecycle.
@@ -119,19 +242,8 @@ impl Runtime {
         if !scheduled.keeps(OwnershipStateComponent::BranchLifecycle) {
             return Ok(None);
         }
-        let placement = self
-            .state_placement_for_unit(
-                domain,
-                RuntimeStateKind::BranchLru,
-                unit.node.kind,
-                unit.node.identifier.clone(),
-                unit.unit,
-                None,
-            )
-            .change_context_lazy(|| OwnershipHandoffError::StatePlacement {
-                kind: unit.node.kind,
-                identifier: unit.node.identifier.clone(),
-            })?;
+        let placement =
+            self.placement_of_a_whole_unit(domain, unit, RuntimeStateKind::BranchLru)?;
         let saved = self
             .read_stored_copy(&placement)
             .await
@@ -178,7 +290,8 @@ impl Runtime {
             let source = CheckpointSource::stored(selected);
             match share {
                 RehearsedShare::Empty => {
-                    self.read_held_source(source)
+                    let length = source.length();
+                    self.read_held_source(source, length)
                         .await
                         .change_context(OwnershipHandoffError::Persistence)?;
                     self.write_empty_state(store, placement).await?;
@@ -203,40 +316,26 @@ impl Runtime {
         Ok(())
     }
 
-    /// Writes as many records as this node would keep of `units` if it took them over, each on
-    /// stable storage before the next one, and keeps none.
-    ///
-    /// Resolves once that is done. A write that fails ends it early and is logged, as the copy of a
-    /// unit's state is.
-    pub(crate) async fn rehearse_unit_records(&self, domain: &DomainName, units: &[NodeUnitRef]) {
+    /// Writes something small under a name of `unit`'s own, waits until it is on stable storage,
+    /// and lets it go. This node may not run the unit yet, so nothing here places state for it.
+    async fn write_for_unit_taken_over(
+        &self,
+        domain: &DomainName,
+        unit: &NodeUnitRef,
+    ) -> OwnershipHandoffResult<()> {
         let Some(store) = self.inner.state_store.as_ref() else {
-            return;
+            return Ok(());
         };
-        for unit in units {
-            nervix_primitives::task::consume_budget().await;
-            // This node may not run the unit yet, so nothing here places state for it. Any small
-            // write under a name of the unit's own costs what its record would.
-            let record = RuntimeStatePlacement {
-                checkpoint_lineage: CheckpointLineage::new(0).into(),
-                domain: domain.clone(),
-                state: RuntimeState::BranchAggregated,
-                kind: unit.node.kind,
-                identifier: unit.node.identifier.clone(),
-                unit: unit.unit,
-                branch_key: None,
-            };
-            if let Err(error) = self.write_empty_state(store, &record).await {
-                tracing::warn!(
-                    domain = domain.as_str(),
-                    kind = unit.node.kind.as_str(),
-                    identifier = unit.node.identifier.as_str(),
-                    unit = ?unit.unit,
-                    error = %format_args!("{error:#}"),
-                    "the rehearsed record of a unit this node would take over failed"
-                );
-                return;
-            }
-        }
+        let placement = RuntimeStatePlacement {
+            checkpoint_lineage: CheckpointLineage::new(0).into(),
+            domain: domain.clone(),
+            state: RuntimeState::BranchAggregated,
+            kind: unit.node.kind,
+            identifier: unit.node.identifier.clone(),
+            unit: unit.unit,
+            branch_key: None,
+        };
+        self.write_empty_state(store, &placement).await
     }
 
     /// Writes the empty state of `placement` to `store`, waits until it is on stable storage, and
@@ -260,6 +359,18 @@ impl Runtime {
         drop(written);
         Ok(())
     }
+}
+
+/// Logs that this node could not go through what a handoff of `unit` would do here.
+fn log_failed_step(domain: &DomainName, unit: &NodeUnitRef, error: &Report<OwnershipHandoffError>) {
+    tracing::warn!(
+        domain = domain.as_str(),
+        kind = unit.node.kind.as_str(),
+        identifier = unit.node.identifier.as_str(),
+        unit = ?unit.unit,
+        error = %format_args!("{error:#}"),
+        "a step of a rehearsed handoff failed on this node"
+    );
 }
 
 #[cfg(test)]

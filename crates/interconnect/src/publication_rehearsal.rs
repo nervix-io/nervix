@@ -57,9 +57,18 @@ pub enum PublicationRehearsalStep {
         unit: NodeUnitRef,
         readers: NonZeroU32,
     },
-    /// The node wrote one record for each of `units`, the units it would take over, and each record
-    /// was on stable storage before the node wrote the next.
-    RecordUnits { units: Vec<NodeUnitRef> },
+    /// The node read one of `shares` equal shares of the state it saved for each of `units`: all
+    /// units at the same time, and one checkpoint after another for each.
+    ReadState {
+        units: Vec<NodeUnitRef>,
+        shares: NonZeroU32,
+    },
+    /// The node wrote as many checkpoints as `unit` has, a unit it would take over whose state it
+    /// would merge from such shares. Each was on stable storage before the node wrote the next.
+    MergeState { unit: NodeUnitRef },
+    /// The node wrote one record for `unit`, a unit it would take over, and has it on stable
+    /// storage.
+    RecordUnit { unit: NodeUnitRef },
 }
 
 /// Asks a node to carry out one step of a rehearsal, once it runs the domain as `revision` or a

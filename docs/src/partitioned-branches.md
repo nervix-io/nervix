@@ -366,8 +366,8 @@ A _rehearsal_ goes through what the failed try waited for while every reader kee
    another handoff still holds one of them, or one the node is to take over, the node first waits
    until that handoff lets it go.
 2. The nodes then do what the transfer would ask of their disks, in the transfer's own order. They
-   read the saved state of every unit, write it as often as the transfer would, and have each write
-   on stable storage before the next one. They keep none of these copies.
+   read the saved state of the units and write as often in a row as the transfer would, and have
+   each write on stable storage before the next one. They keep nothing of what they write.
 
 The leader measures how long each of the two parts takes across all nodes. The rehearsal fits when
 each part ends within the entity gate deadline and the leader can commit. Otherwise it starts over.
@@ -386,16 +386,18 @@ the leader's log names what the next try waits for. After the second one the new
 partitions stay unread until something the publication depends on changes. An operator who has
 repaired the cause can start the next try by setting another `ENTITY_GATE_DEADLINE`.
 
-A reader can feed several inherited parametrizers, and the leader watches its topics for each of
-them. When such a topic grows, each of these watchers has the same units to hand over, so they take
-turns. One of them publishes, and the others wait until it has ended and then find their topology
-published. If it fails, each of them makes tries of its own, up to two for each parametrizer.
+A reader can feed several inherited parametrizers, such as two of the same key with different
+`TTL`s, and the leader watches its topics for each of them. When such a topic grows, each of these
+watchers has the same units to hand over, so they take turns. One of them publishes, and the others
+wait until it has ended and then find their topology published. If it fails, each of them makes
+tries of its own, up to two for each parametrizer.
 
 A rehearsal tests what can be tested without pausing a reader:
 
-- It does not measure the network between the nodes, the closing of the gates, or how fast a node
-  takes in large state that another node owns today. If one of these is the slow part, a rehearsal
-  can fit too early, and the leader stops after the second failed try.
+- It does not measure the network between the nodes, the closing of the gates, how fast a node takes
+  in large state that another node owns today, or the work of dividing large state among new
+  instances and merging it there. If one of these is the slow part, a rehearsal can fit too early,
+  and the leader stops after the second failed try.
 - The readers go on during a rehearsal, so a newer record can release an older one that a try would
   wait for in vain: one a correlator keeps until its partner arrives, or one a WASM guest keeps back
   when it is asked to flush. A rehearsal then fits although no try can succeed. For a correlator,

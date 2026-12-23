@@ -1376,11 +1376,16 @@ too slow ends when the slow part does, and the next one begins at once. The rehe
 watcher owns. A first try on new inputs withdraws it and does not wait for its end, and a watcher
 that ends waits until its rehearsal ended.
 
-On a slow disk a handoff takes as long as the writes it waits for, whatever their size. Every unit of
-the new layout has a share of every old unit's checkpoints on stable storage, one checkpoint after
-another, and a node that takes a unit over then writes one record for it that no other write shares.
-A rehearsal therefore writes the same number of shares and records, those of empty state included. A
+On slow storage a handoff takes as long as the reads and the writes that follow one another,
+whatever their size, so a rehearsal goes through as many of them in a row. The state of the old
+units is divided one unit after another: every new unit gets its share at the same time, and has one
+checkpoint of it on stable storage before it turns to the next. Then the nodes take the new units
+over beside each other, and each node prepares one unit at a time. It reads the unit's shares of all
+old units at the same time, writes the checkpoints it merged from them one after another, and then
+writes its record of the unit. Every write waits for stable storage, that of empty state included. A
 round has to take at least as long as the handoff, because only one try follows the round that fits.
+Nothing is merged in a rehearsal, so the reads take a share's average size, and a small write stands
+in for each merged checkpoint.
 
 What a rehearsal cannot show is work that ends only while records keep coming. A correlator's record
 leaves when its partner arrives or its `MAX TIME` is over, and a flush moves neither it nor what a

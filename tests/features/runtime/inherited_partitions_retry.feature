@@ -645,11 +645,12 @@ Feature: Readers keep running while the cluster cannot publish their grown parti
       | {"tenant":"epsilon","seq":1} | none       | 14        |
     And the observed broker does not receive a payload within "500ms"
 
-  # One ingestor feeds two inherited parametrizers, and the leader watches its topic for each of
-  # them. Every checkpoint read of a handoff takes 500 ms, so the publication of the grown topic
-  # runs for several seconds, and the watcher of the other parametrizer finds the topic grown
-  # meanwhile. Its publication would hand over the same readers, so it waits until the running one
-  # ended and then finds nothing left to publish.
+  # One ingestor feeds two inherited parametrizers of the same key, which keep a tenant for five
+  # minutes and for an hour. The leader watches the ingestor's topic for each of them. Every
+  # checkpoint read of a handoff takes 100 ms, so the publication of the grown topic runs for
+  # several seconds, and the watcher of the other parametrizer finds the topic grown meanwhile. Its
+  # publication would hand over the same readers, so it waits until the running one ended and then
+  # finds nothing left to publish.
   Scenario Outline: An ingestor that feeds two inherited parametrizers is paused once for its grown topic
     Given Kafka is running
     And runtime replication is configured with replica count <replicas> and snapshot interval "100ms"
@@ -669,15 +670,14 @@ Feature: Readers keep running while the cluster cannot publish their grown parti
       CREATE SCHEMA event ( tenant STRING, region STRING, seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, region string, seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE SCHEMA regional ( region STRING, seq I64 );
-      CREATE WIRE JSON SCHEMA regional_wire MODE STRICT ( region string, seq integer );
-      CREATE WIRE JSON CODEC regional_codec FROM WIRE SCHEMA regional_wire TO SCHEMA regional;
+      CREATE SCHEMA visit ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA visit_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC visit_codec FROM WIRE SCHEMA visit_wire TO SCHEMA visit;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE SCHEMA region_key ( region STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
-      CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
+      CREATE PARAMETRIZER by_tenant_long SCHEMA tenant_key TTL 1h PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY tenant_events SCHEMA event PARAMETRIZED BY by_tenant;
-      CREATE RELAY region_events SCHEMA regional PARAMETRIZED BY by_region;
+      CREATE RELAY tenant_visits SCHEMA visit PARAMETRIZED BY by_tenant_long;
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR shared_reader
         FROM broker TOPIC 'shared_input_{{test_id}}'
@@ -686,25 +686,25 @@ Feature: Readers keep running while the cluster cannot publish their grown parti
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO tenant_events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE
-        TO region_events SET region = input.region, seq = input.seq
-        PARAMETRIZED BY by_region SET region = message.region
+        TO tenant_visits SET tenant = input.tenant, seq = input.seq
+        PARAMETRIZED BY by_tenant_long SET tenant = message.tenant
         FLUSH IMMEDIATE;
-      CREATE KAFKA TOPIC EMITTER tenant_writer FROM tenant_events INSTANCES PER PARTITION
+      CREATE KAFKA TOPIC EMITTER event_writer FROM tenant_events INSTANCES PER PARTITION
         TO broker TOPIC 'shared_output_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
         ENCODE USING event_codec PARTITION FROM BRANCH INHERIT ALL
         FLUSH IMMEDIATE;
-      CREATE KAFKA TOPIC EMITTER region_writer FROM region_events INSTANCES PER PARTITION
+      CREATE KAFKA TOPIC EMITTER visit_writer FROM tenant_visits INSTANCES PER PARTITION
         TO broker TOPIC 'shared_output_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING regional_codec PARTITION FROM BRANCH INHERIT ALL
+        ENCODE USING visit_codec PARTITION FROM BRANCH INHERIT ALL
         FLUSH IMMEDIATE;
       COMMIT;
       START;
       """
     Then within "60s" every instance of ingestor "shared_reader" reports running and ready on its scheduled owner
-    And within "60s" every instance of emitter "tenant_writer" reports running on its scheduled owner
-    And within "60s" every instance of emitter "region_writer" reports running on its scheduled owner
+    And within "60s" every instance of emitter "event_writer" reports running on its scheduled owner
+    And within "60s" every instance of emitter "visit_writer" reports running on its scheduled owner
     When Kafka message is published to topic "shared_input_{{test_id}}" partition 7
       """
       {"tenant":"alpha","region":"north","seq":1}
@@ -716,11 +716,11 @@ Feature: Readers keep running while the cluster cannot publish their grown parti
     Then within "30s" the observed broker receives exactly these partitioned messages
       | payload                                     | key base64 | partition |
       | {"tenant":"alpha","region":"north","seq":1} | none       | 7         |
-      | {"region":"north","seq":1}                  | none       | 7         |
+      | {"tenant":"alpha","seq":1}                  | none       | 7         |
       | {"tenant":"beta","region":"south","seq":1}  | none       | 2         |
-      | {"region":"south","seq":1}                  | none       | 2         |
+      | {"tenant":"beta","seq":1}                   | none       | 2         |
     And each node's ingestor quiesce cycles in domain "{{domain}}" are saved as "before_growth"
-    Given every ownership handoff checkpoint read in domain "{{domain}}" takes "500ms"
+    Given every ownership handoff checkpoint read in domain "{{domain}}" takes "100ms"
     # The statement runs in a session of its own, which holds no error from before the topic grew.
     When these Plexus commands are executed on the leader node
       """
@@ -734,15 +734,15 @@ Feature: Readers keep running while the cluster cannot publish their grown parti
       external partitions: 16
       partition epoch: 2
       """
-    And within "60s" DESCRIBE PARAMETRIZER "by_region" on node "{{topology_reader}}" contains
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant_long" on node "{{topology_reader}}" contains
       """
       partitions: 16
       external partitions: 16
       partition epoch: 2
       """
     And within "60s" every instance of ingestor "shared_reader" reports running and ready on its scheduled owner
-    And within "60s" every instance of emitter "tenant_writer" reports running on its scheduled owner
-    And within "60s" every instance of emitter "region_writer" reports running on its scheduled owner
+    And within "60s" every instance of emitter "event_writer" reports running on its scheduled owner
+    And within "60s" every instance of emitter "visit_writer" reports running on its scheduled owner
     And the active session observes no server error containing "partition topology could not be published" within "3s"
     # Each of the 12 readers was paused once.
     And the nodes added 12 ingestor quiesce cycles in domain "{{domain}}" to those saved as "before_growth"
@@ -757,9 +757,9 @@ Feature: Readers keep running while the cluster cannot publish their grown parti
     Then within "30s" the observed broker receives exactly these partitioned messages
       | payload                                     | key base64 | partition |
       | {"tenant":"alpha","region":"north","seq":2} | none       | 7         |
-      | {"region":"north","seq":2}                  | none       | 7         |
+      | {"tenant":"alpha","seq":2}                  | none       | 7         |
       | {"tenant":"gamma","region":"west","seq":1}  | none       | 14        |
-      | {"region":"west","seq":1}                   | none       | 14        |
+      | {"tenant":"gamma","seq":1}                  | none       | 14        |
     And the observed broker does not receive a payload within "500ms"
 
     Examples:

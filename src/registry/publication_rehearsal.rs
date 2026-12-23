@@ -25,6 +25,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     ClusterNodeName, ModelKind, NodeRef, NodeUnitRef, PlacedNode, ScheduledDomain,
 };
+use nervix_primitives::sync::Arc;
 
 use super::{entity_gate::EntityGatePlan, record_carriers::RecordCarriers};
 
@@ -52,13 +53,41 @@ pub(crate) struct CopyPhase {
     pub(crate) chains: Vec<CopyChain>,
 }
 
+/// The state of a regrouped ingestor. Every unit of the next schedule gets a share of what each
+/// running unit saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DividedState {
+    /// The running units, by the cluster node that saved their state.
+    pub(crate) holders: BTreeMap<ClusterNodeName, Vec<NodeUnitRef>>,
+    /// Among how many units the state of each is divided.
+    pub(crate) shares: NonZeroU32,
+}
+
+/// One unit of the next schedule that a cluster node takes over, as its owner or as one of its
+/// replicas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TakenOverUnit {
+    pub(crate) unit: NodeUnitRef,
+    pub(crate) state: TakenOverState,
+}
+
+/// Where a cluster node gets the state of a unit it takes over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TakenOverState {
+    /// The same unit runs elsewhere, and its state moves as it is.
+    Moved(UnitCopy),
+    /// The cluster node reads the unit's share of every running unit, all at the same time, and
+    /// then writes what it merged from them.
+    Merged(Arc<DividedState>),
+}
+
 /// What one publication waits for: first for everything its gates drain, then for the saved state
-/// its handoff copies, and then for the record of every unit a cluster node takes over.
+/// its handoff captures, and then for every cluster node to take its units over.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PublicationRehearsal {
     drained_work: RecordCarriers,
-    copies: [CopyPhase; 3],
-    taken_over: BTreeMap<ClusterNodeName, BTreeSet<NodeUnitRef>>,
+    copies: [CopyPhase; 2],
+    taken_over: BTreeMap<ClusterNodeName, Vec<TakenOverUnit>>,
     handed_over: BTreeSet<NodeRef>,
     handoff_nodes: BTreeSet<ClusterNodeName>,
 }
@@ -94,11 +123,10 @@ impl PublicationRehearsal {
                 .push(unit);
         }
         // The handoff freezes and saves every unit of the regrouped ingestors, then captures the
-        // state of every moved unit, and then has every receiving node take its state over.
+        // state of every moved unit, and then has every receiving node take its units over.
         let mut freeze = CopyPhase::default();
         let mut capture = CopyPhase::default();
-        let mut take_over = CopyPhase::default();
-        let mut taken_over = BTreeMap::<ClusterNodeName, BTreeSet<NodeUnitRef>>::new();
+        let mut taken_over = BTreeMap::<ClusterNodeName, Vec<TakenOverUnit>>::new();
         let mut handed_over = BTreeSet::new();
         let mut handoff_nodes = BTreeSet::new();
         for (graph_node, units) in moved_by_node {
@@ -111,12 +139,15 @@ impl PublicationRehearsal {
             if regroups_its_units(before, after) {
                 let regrouping = Regrouping::of(before, after, &units);
                 freeze.chains.push(regrouping.saves());
-                capture.chains.push(regrouping.reads());
-                take_over.chains.push(regrouping.transfers());
+                capture.chains.push(regrouping.projections());
                 handoff_nodes.extend(regrouping.participants());
+                let divided = Arc::new(regrouping.divided_state());
                 for Recipients { unit, nodes } in regrouping.recipients {
                     for node in nodes {
-                        taken_over.entry(node).or_default().insert(unit.clone());
+                        taken_over.entry(node).or_default().push(TakenOverUnit {
+                            unit: unit.clone(),
+                            state: TakenOverState::Merged(Arc::clone(&divided)),
+                        });
                     }
                 }
                 continue;
@@ -129,24 +160,26 @@ impl PublicationRehearsal {
                     continue;
                 };
                 handoff_nodes.extend([owner.clone(), destination.clone()]);
+                let copy = UnitCopy {
+                    unit: unit.clone(),
+                    owner: owner.clone(),
+                    readers: NonZeroU32::MIN,
+                };
+                capture.chains.push(CopyChain {
+                    steps: vec![vec![copy.clone()]],
+                });
                 taken_over
                     .entry(destination.clone())
                     .or_default()
-                    .insert(unit.clone());
-                let copy = CopyChain {
-                    steps: vec![vec![UnitCopy {
+                    .push(TakenOverUnit {
                         unit,
-                        owner: owner.clone(),
-                        readers: NonZeroU32::MIN,
-                    }]],
-                };
-                capture.chains.push(copy.clone());
-                take_over.chains.push(copy);
+                        state: TakenOverState::Moved(copy),
+                    });
             }
         }
         Self {
             drained_work: RecordCarriers::of_drained_work(running, &held, &closed),
-            copies: [freeze, capture, take_over],
+            copies: [freeze, capture],
             taken_over,
             handed_over,
             handoff_nodes,
@@ -173,14 +206,16 @@ impl PublicationRehearsal {
         graph_nodes
     }
 
-    /// The copies in the order the handoff makes them, one phase after another.
+    /// The copies through which the handoff captures the state, in its order, one phase after
+    /// another.
     pub(crate) fn copies(&self) -> &[CopyPhase] {
         &self.copies
     }
 
-    /// The units each cluster node takes over, as their owner or as one of their replicas. The
-    /// handoff has it write a record of every one of them, each on stable storage of its own.
-    pub(crate) fn taken_over(&self) -> &BTreeMap<ClusterNodeName, BTreeSet<NodeUnitRef>> {
+    /// The units each cluster node takes over once all state is captured. The cluster nodes do so
+    /// at the same time. Each of them takes over one unit after another and ends every unit with a
+    /// record of its own.
+    pub(crate) fn taken_over(&self) -> &BTreeMap<ClusterNodeName, Vec<TakenOverUnit>> {
         &self.taken_over
     }
 
@@ -203,8 +238,10 @@ fn regroups_its_units(before: PlacedNode<'_>, after: PlacedNode<'_>) -> bool {
 
 /// An ingestor whose next units take their state from all its running ones.
 struct Regrouping {
-    /// The state of each running unit, read by all next units at the same time.
+    /// The state of each running unit, divided among all next units at the same time.
     sources: Vec<UnitCopy>,
+    /// Among how many next units the state of each running unit is divided.
+    shares: NonZeroU32,
     recipients: Vec<Recipients>,
 }
 
@@ -218,17 +255,17 @@ impl Regrouping {
     /// The ingestor that runs as `before` and hands its state to its units `next_units` of
     /// `after`.
     fn of(before: PlacedNode<'_>, after: PlacedNode<'_>, next_units: &[NodeUnitRef]) -> Self {
-        let readers = u32::try_from(next_units.len())
+        let shares = u32::try_from(next_units.len())
             .assured("an ingestor is scheduled as fewer than 2^32 units");
-        let readers =
-            NonZeroU32::new(readers).verified("a graph node is listed with a unit it hands over");
+        let shares =
+            NonZeroU32::new(shares).verified("a graph node is listed with a unit it hands over");
         let mut sources = Vec::with_capacity(before.placement.units.len());
         for (unit, placed) in &before.placement.units {
             if let Some(owner) = placed.execution_node() {
                 sources.push(UnitCopy {
                     unit: NodeUnitRef::new(before.identity(), *unit),
                     owner: owner.clone(),
-                    readers,
+                    readers: shares,
                 });
             }
         }
@@ -243,6 +280,7 @@ impl Regrouping {
         }
         Self {
             sources,
+            shares,
             recipients,
         }
     }
@@ -267,9 +305,9 @@ impl Regrouping {
         CopyChain { steps: vec![saves] }
     }
 
-    /// Every next unit takes its share of the running units one after another, all of them in the
-    /// same order.
-    fn reads(&self) -> CopyChain {
+    /// The state of the running units is divided one unit after another. Every next unit gets its
+    /// share of one at the same time.
+    fn projections(&self) -> CopyChain {
         let mut steps = Vec::with_capacity(self.sources.len());
         for source in &self.sources {
             steps.push(vec![source.clone()]);
@@ -277,19 +315,19 @@ impl Regrouping {
         CopyChain { steps }
     }
 
-    /// The recipients of a next unit take its state over one after another, and each takes that of
-    /// all running units at the same time.
-    fn transfers(&self) -> CopyChain {
-        let mut steps = Vec::new();
-        let most = self
-            .recipients
-            .iter()
-            .map(|recipients| recipients.nodes.len())
-            .max();
-        if let Some(most) = most {
-            steps.resize(most, self.sources.clone());
+    /// What every cluster node reads its shares from that takes a next unit over.
+    fn divided_state(&self) -> DividedState {
+        let mut holders = BTreeMap::<ClusterNodeName, Vec<NodeUnitRef>>::new();
+        for source in &self.sources {
+            holders
+                .entry(source.owner.clone())
+                .or_default()
+                .push(source.unit.clone());
         }
-        CopyChain { steps }
+        DividedState {
+            holders,
+            shares: self.shares,
+        }
     }
 }
 

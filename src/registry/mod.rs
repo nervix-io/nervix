@@ -145,7 +145,10 @@ pub(crate) use processor_plan::{
 };
 #[cfg(any(test, feature = "benchmarks"))]
 pub(crate) use processor_plan::{PlannedModel, parametrized_node_specs_from_models};
-pub(crate) use publication_rehearsal::{CopyChain, CopyPhase, PublicationRehearsal, UnitCopy};
+pub(crate) use publication_rehearsal::{
+    CopyChain, CopyPhase, DividedState, PublicationRehearsal, TakenOverState, TakenOverUnit,
+    UnitCopy,
+};
 pub(crate) use rate_limit_plan::{
     IngestorRateLimitPlan, LoweredMeasure, RateLimitCharge, RateLimitClauseIssue,
     RateLimitClausePlan, clause_quota,

@@ -740,12 +740,17 @@ impl Runtime {
         Ok(receiver)
     }
 
-    /// Read every byte of `source`, a copy this node holds, one chunk at a time, and keep none.
+    /// Read the first `length` bytes of `source`, a copy this node holds that is at least as long,
+    /// one chunk at a time, and keep none.
     pub(super) async fn read_held_source(
         &self,
         source: CheckpointSource,
+        length: u64,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
-        let mut unread = self.chunks_of(source);
+        let mut unread = ChunkedSource {
+            length,
+            ..self.chunks_of(source)
+        };
         let _charge = self
             .inner
             .executor
