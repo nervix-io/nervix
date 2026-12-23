@@ -208,7 +208,10 @@ impl InterconnectRequest for BranchTablePageRequest {
 
 #[cfg(test)]
 mod properties {
+    use std::num::NonZeroUsize;
+
     use meticulous::{OptionExt as _, ResultExt as _};
+    use nervix_arbitrary::{Arbitrary, Domain};
     use nervix_execution::Executor;
     use nervix_models::{ModelKind, ModelName, NodeRef, RemoteRuntimeField, RemoteRuntimeValue};
 
@@ -466,6 +469,133 @@ mod properties {
                     assert_eq!(snapshot.management_memory.reserved_bytes, 0);
                     assert_eq!(snapshot.bulk_memory.reserved_bytes, 0);
                 })
+            });
+    }
+
+    /// Up to four changes a partition's owner made to its table, under keys of every type a field
+    /// can have.
+    fn publication(arbitrary: &mut Arbitrary<'_>) -> BranchPublicationRequest {
+        let subject = BranchPartitionSubject {
+            domain: arbitrary.name(),
+            parametrizer: arbitrary.name(),
+            unit: arbitrary.unit(),
+            epoch: PartitionEpochNumber::FIRST,
+        };
+        let mut changes = Vec::new();
+        for _ in 0..arbitrary.entropy().count(4) {
+            let kind = arbitrary.entropy().pick([
+                BranchDecisionKind::Create,
+                BranchDecisionKind::Keep,
+                BranchDecisionKind::Drain,
+                BranchDecisionKind::Remove,
+            ]);
+            changes.push(BranchDecisionChange {
+                key: arbitrary.remote_branch_key(),
+                incarnation: arbitrary.entropy().any_u64(),
+                kind,
+            });
+        }
+        BranchPublicationRequest::Publish(BranchTablePublication {
+            subject,
+            follows: arbitrary.entropy().any_u64(),
+            version: arbitrary.entropy().any_u64(),
+            changes,
+        })
+    }
+
+    /// One page of a table with up to four branches, under keys of every type a field can have.
+    fn table_page(arbitrary: &mut Arbitrary<'_>) -> BranchOwnershipResponse {
+        let mut entries = Vec::new();
+        for _ in 0..arbitrary.entropy().count(4) {
+            entries.push(BranchTableEntryWire {
+                key: arbitrary.remote_branch_key(),
+                incarnation: arbitrary.entropy().any_u64(),
+                draining: arbitrary.entropy().flag(),
+            });
+        }
+        BranchOwnershipResponse {
+            result: Ok(BranchOwnershipAnswer::Table {
+                version: arbitrary.entropy().any_u64(),
+                total: arbitrary.entropy().any_u64(),
+                entries,
+            }),
+        }
+    }
+
+    /// Cuts `encoded` short or changes up to four of its bytes.
+    fn damage(encoded: &mut Vec<u8>, arbitrary: &mut Arbitrary<'_>) {
+        if arbitrary.entropy().flag() {
+            let kept = arbitrary.entropy().count(encoded.len());
+            encoded.truncate(kept);
+        }
+        let Some(length) = NonZeroUsize::new(encoded.len()) else {
+            return;
+        };
+        for _ in 0..arbitrary.entropy().count(4) {
+            let at = arbitrary.entropy().index(length);
+            encoded[at] = arbitrary.entropy().byte();
+        }
+    }
+
+    /// Reads `message` after its bytes were damaged. The codec refuses it with a typed error or
+    /// reads another message, which it then keeps: a peer that passed it on would send the same
+    /// bytes. The bytes are compared because a damaged number of a key may be no number at all,
+    /// which equals nothing.
+    async fn assert_damage_is_refused_or_read<M: RkyvMessage>(
+        executor: &Executor,
+        message: M,
+        arbitrary: &mut Arbitrary<'_>,
+    ) {
+        let class = PoolClass::Commands;
+        let limit = class.payload_limit(executor);
+        let (mut encoded, _charge) = message
+            .encode_rkyv(executor.clone(), class, limit)
+            .await
+            .assured("a table record of four keys fits its class");
+        damage(&mut encoded, arbitrary);
+        let Ok((read, _charge)) = M::decode_rkyv(executor.clone(), class, encoded).await else {
+            return;
+        };
+        let (sent_on, _charge) = read
+            .encode_rkyv(executor.clone(), class, limit)
+            .await
+            .assured("a message that was read can be sent on");
+        let (read_again, _charge) = M::decode_rkyv(executor.clone(), class, sent_on.clone())
+            .await
+            .assured("the production encoder's message decodes");
+        let (sent_again, _charge) = read_again
+            .encode_rkyv(executor.clone(), class, limit)
+            .await
+            .assured("a message that was read can be sent on");
+        assert_eq!(sent_again, sent_on);
+    }
+
+    #[test]
+    fn bolero_damaged_branch_table_records_fail_typed() {
+        let runtime = nervix_primitives::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .assured("ordinary test runtime builds");
+        bolero::check!()
+            .with_iterations(256)
+            .with_max_len(1024)
+            .for_each(|bytes: &[u8]| {
+                let mut arbitrary = Arbitrary::new(bytes, Domain::Vocabulary);
+                runtime.block_on(async {
+                    let executor = Executor::default();
+                    if arbitrary.entropy().flag() {
+                        let sent = publication(&mut arbitrary);
+                        assert_damage_is_refused_or_read(&executor, sent, &mut arbitrary).await;
+                    } else {
+                        let sent = table_page(&mut arbitrary);
+                        assert_damage_is_refused_or_read(&executor, sent, &mut arbitrary).await;
+                    }
+                    let memory = executor.snapshot().commands_memory;
+                    assert_eq!(
+                        memory.reserved_bytes, 0,
+                        "a refused message gives back the memory it was read into"
+                    );
+                });
             });
     }
 }
