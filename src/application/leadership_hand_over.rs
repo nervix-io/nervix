@@ -206,13 +206,12 @@ impl<E: Electorate> LeadershipHandOver<E> {
 /// Hands leadership to a voter that runs graphs whenever this node leads without any.
 pub(super) fn spawn(
     progress: ApplicationProgressState,
-    consensus: Observer,
     administrator: Administrator,
     cluster: Arc<ClusterHandle>,
     shutdown: CancellationToken,
 ) -> JoinHandle<()> {
     let electorate = ClusterElectorate {
-        consensus,
+        consensus: administrator.observer(),
         administrator,
         cluster,
     };

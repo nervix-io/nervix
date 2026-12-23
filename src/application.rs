@@ -112,7 +112,7 @@ use nervix_primitives::{
     time::sleep,
 };
 use node_loss::NodeLossJudge;
-use observability_http::{ObservedNode, serve_observability_http};
+use observability_http::serve_observability_http;
 use partition_topology::run_partition_topology_watchers;
 use public_listener::PublicListener;
 use session::grpc::SessionGrpcService;
@@ -1289,12 +1289,7 @@ impl Application {
             listener_shutdown.clone(),
         );
         let observability_server = serve_observability_http(
-            ObservedNode {
-                consensus: consensus.observer(),
-                initialization: service.inner.initialization.clone(),
-                runtime_admission: service.inner.runtime_admission.clone(),
-                runtime: runtime.clone(),
-            },
+            service.inner.observed_node(),
             observability_listener,
             listener_shutdown.clone(),
         );
@@ -1592,15 +1587,11 @@ impl Application {
                         let member_runs = MemberRuns::of(topology, &run_evidence);
                         #[cfg(feature = "testing")]
                         {
+                            let gossip = service_for_reconcile.inner.cluster.gossip_state().await;
                             fault_injection_for_reconcile
                                 .pause_relayed_voter_scheduling_if_armed(
                                     consensus_for_reconcile.local_node_id(),
-                                    &service_for_reconcile
-                                        .inner
-                                        .cluster
-                                        .gossip_state()
-                                        .await
-                                        .dead_node_ids,
+                                    &gossip.dead_node_ids,
                                 )
                                 .await;
                             if MemberRuns::every_voter_is_judged(topology, &run_evidence) {
@@ -1833,7 +1824,6 @@ impl Application {
         ));
         background_tasks.push(leadership_hand_over::spawn(
             application_progress.clone(),
-            consensus.observer(),
             consensus.administrator(),
             cluster.clone(),
             shutdown.clone(),

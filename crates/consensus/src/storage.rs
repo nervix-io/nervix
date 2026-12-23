@@ -2643,13 +2643,9 @@ impl crate::ConsensusTestProbe {
         edit: impl FnOnce(&mut crate::LicensingRecord),
     ) -> io::Result<()> {
         Self::rewrite_stopped_state(path, |state, failures| {
-            let mut record = read_key::<crate::LicensingRecord>(
-                state,
-                failures,
-                STATE_MACHINE,
-                KEY_LICENSING,
-            )?
-            .ok_or_else(|| io::Error::other("current licensing singleton is absent"))?;
+            let mut record =
+                read_key::<crate::LicensingRecord>(state, failures, STATE_MACHINE, KEY_LICENSING)?
+                    .ok_or_else(|| io::Error::other("current licensing singleton is absent"))?;
             edit(&mut record);
             Self::put_stopped_record(state, KEY_LICENSING, &record)
         })
