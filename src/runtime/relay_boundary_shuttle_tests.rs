@@ -995,3 +995,124 @@ fn shuttle_a_swap_fence_never_waits_for_a_producer_that_waits_for_the_owner_buff
         1_000,
     );
 }
+
+/// A batch another node delivered to the relay's owner here is the relay's work from before this
+/// node reports its admission, which ends the sender's count of it. A hold that waits for the relay
+/// to empty, as each phase of an alteration engages one, lets the batch into the owner's buffer as
+/// what the relay already accepted. Whatever the interleaving of the delivery, the hold's
+/// engagement and the owner's hand-on, a drain reading the relay after the report counts the batch
+/// until the relay's consumer has taken it, and the consumer takes it while the hold stays engaged.
+#[test]
+fn shuttle_an_owner_delivery_counts_from_its_admission_and_enters_under_a_drain_hold() {
+    check_random(
+        || {
+            shuttle::future::block_on(async {
+                let owner_domain = domain("default");
+                let relay = named::<RelayName>("events");
+                let services = Arc::new(RelayBoundaryServices::new(
+                    RelayBoundaryFanout::direct_with_capacity(nervix_models::default_relay_buffer()),
+                    0,
+                    0,
+                    Vec::new(),
+                    None,
+                    RelayPartitioning::Whole,
+                    Arc::new(crate::runtime_ack::AckRootTracker::default()),
+                ));
+                let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
+                let metrics = crate::metrics::RuntimeMetrics::default().resolve_relay_metrics(
+                    &owner_domain,
+                    &relay,
+                    Unit::SINGLE,
+                    None,
+                    RELAY_BUFFER_DIRECTION_CONCRETE,
+                    None,
+                );
+                let (mut owner_receiver, _owner_buffer) =
+                    services.activate_owner_buffer(Unit::SINGLE, metrics);
+
+                // The owner takes the batch from its buffer and hands it on, as its task does: the
+                // relay counts the batch until the owner has fanned it out.
+                let handing_on = services.clone();
+                let (_owner_runs, owner_stop) = watch::channel(false);
+                let owner = nervix_primitives::task::spawn(async move {
+                    let batch = owner_receiver
+                        .recv()
+                        .await
+                        .assured("the owner buffer outlives the owner's loop");
+                    let _completion = handing_on.begin_owner_batch_completion(Unit::SINGLE);
+                    handing_on
+                        .fanout_owner_batch(
+                            &domain("default"),
+                            &named("events"),
+                            Unit::SINGLE,
+                            &batch,
+                            &ConfiguredFaultInjection::default(),
+                            &owner_stop,
+                        )
+                        .await
+                        .assured("the relay keeps its one attached consumer");
+                });
+
+                // The alteration's hold engages among the delivery's steps and stays engaged until
+                // the consumer has the batch.
+                let holding = services.clone();
+                let (release_hold, released) = oneshot::channel::<()>();
+                let hold = nervix_primitives::task::spawn(async move {
+                    let mut hold = RelayDispatchGateLease::engage_producers(
+                        holding.fanout.dispatch_gate(),
+                        Instant::now() + Duration::from_secs(86_400),
+                        "a phase of an alteration's hold",
+                    );
+                    let fenced = hold.wait_quiescent().await;
+                    released.await.assured("the check releases the hold");
+                    drop(hold);
+                    fenced
+                });
+
+                let (root, completion) = AckSet::root();
+                let mut batch = quiesce_test_batch();
+                batch.acks = vec![root];
+                let receiving = services.clone();
+                let (reported, report) = oneshot::channel();
+                let delivery = nervix_primitives::task::spawn(async move {
+                    let entering = receiving.inject_owner_delivery(Unit::SINGLE, &batch);
+                    // This node reports admission to the sender, which counts the batch no longer.
+                    reported.send(()).assured("the check waits for the report");
+                    let entered = entering.await;
+                    // The sender's own share, as its delivery resolves it once admitted.
+                    batch.ack_success();
+                    entered.is_ok()
+                });
+
+                report.await.assured("the delivery reports its admission");
+                assert!(
+                    services.fanout.outstanding_work_len() >= 1,
+                    "a drain reading the relay after the report counts the batch until its \
+                     consumer has taken it"
+                );
+                consumer
+                    .recv()
+                    .await
+                    .assured("the batch reaches the relay's consumer under the hold")
+                    .ack_success();
+                // The hold is released only now, so a batch the hold kept out of the owner's buffer
+                // would leave the consumer waiting for good.
+                release_hold
+                    .send(())
+                    .assured("the hold waits for its release");
+                assert!(
+                    hold.await.assured("the hold ends"),
+                    "the hold's fence completes"
+                );
+                assert!(
+                    delivery.await.assured("the delivery finishes"),
+                    "the owner's buffer takes the delivery"
+                );
+                owner.await.assured("the owner hands the batch on");
+                assert_eq!(completion.wait().await, AckOutcome::Ack);
+                assert_eq!(services.fanout.outstanding_work_len(), 0);
+            });
+        },
+        1_000,
+    );
+}
