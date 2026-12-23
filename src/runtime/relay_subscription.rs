@@ -2,15 +2,15 @@
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** The subscription fan-out of one relay, the row definition its subscribers were
-//!   attached under, and ending every subscriber before a batch of any other definition can reach
-//!   it.
-//! - **Depends on.** The relay fan-out channel, compiled schemas, and the resolved parametrization the
-//!   vocabulary describes.
+//! - **Owns.** The list of session subscribers one relay hands its batches to, the row definition
+//!   they were attached under, and ending every subscriber before a batch of any other definition
+//!   can reach it.
+//! - **Depends on.** The inbox each session reads, compiled schemas, and the resolved parametrization
+//!   the vocabulary describes.
 //! - **Must not know.** Sessions, clients, the wire encoding of rows, or why a relay was redefined.
 //!
 //! A subscriber announces the rows it delivers once, when it opens, and reads every later batch
-//! positionally against that announcement. The relay fan-out outlives rebuilds, so without a fence
+//! positionally against that announcement. The subscribers outlive rebuilds, so without a fence
 //! a relay redeclared with other fields, another parametrization, or a field that became sensitive would
 //! hand its new batches to subscribers that describe and redact them by the old definition.
 //! Declaring a different definition, or withdrawing the relay, therefore closes every subscriber
@@ -21,9 +21,9 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use nervix_primitives::sync::atomic::fence;
+use nervix_primitives::{publication::Guard, sync::atomic::fence};
 
-use super::*;
+use super::{relay_readers::SessionInbox, *};
 
 /// What the rows a subscriber announces depend on: the relay's payload fields with their types,
 /// nullability and sensitivity, and its parametrization with the fields of its branch key.
@@ -44,8 +44,9 @@ impl RelaySubscriptionDefinition {
         }
     }
 
-    pub(in crate::runtime) fn is_parametrized(&self) -> bool {
-        !self.parametrization.is_unparametrized()
+    /// The parametrizer whose branches the relay carries, or `None` for an unparametrized relay.
+    pub(in crate::runtime) fn parametrizer(&self) -> Option<&ParametrizerName> {
+        self.parametrization.parametrizer()
     }
 }
 
@@ -70,7 +71,7 @@ pub(in crate::runtime) enum RelaySubscriptionRefusal {
 /// The session subscribers of one relay.
 #[derive(Debug)]
 pub(in crate::runtime) struct RelaySubscriptions {
-    receivers: RelayBroadcast<RelayRecordBatch>,
+    attached: Arc<AttachedSessions>,
     /// The definition every current subscriber was attached under. `None` while this node does
     /// not declare the relay, when no subscriber can attach.
     definition: ArcSwapOption<RelaySubscriptionDefinition>,
@@ -87,7 +88,9 @@ pub(in crate::runtime) struct RelaySubscriptions {
 impl RelaySubscriptions {
     pub(in crate::runtime) fn new() -> Self {
         Self {
-            receivers: RelayBroadcast::with_capacity(NonZeroUsize::MIN),
+            attached: Arc::new(AttachedSessions {
+                list: ArcSwap::from_pointee(BTreeMap::new()),
+            }),
             definition: ArcSwapOption::empty(),
             epoch: AtomicU64::new(0),
         }
@@ -97,7 +100,7 @@ impl RelaySubscriptions {
     pub(in crate::runtime) fn attach(
         &self,
         expected: &RelaySubscriptionDefinition,
-    ) -> Result<RelaySubscriptionReceiver<RelayRecordBatch>, RelaySubscriptionRefusal> {
+    ) -> Result<RelaySubscriptionReceiver, RelaySubscriptionRefusal> {
         let epoch = self.epoch.load(Ordering::SeqCst);
         let declared = self.definition.load();
         let Some(declared) = declared.as_deref() else {
@@ -106,7 +109,7 @@ impl RelaySubscriptions {
         if declared != expected {
             return Err(RelaySubscriptionRefusal::Redefined);
         }
-        let receiver = self.receivers.new_receiver();
+        let receiver = AttachedSessions::attach(&self.attached);
         fence(Ordering::SeqCst);
         if self.epoch.load(Ordering::SeqCst) != epoch {
             return Err(RelaySubscriptionRefusal::Redefined);
@@ -143,25 +146,237 @@ impl RelaySubscriptions {
             })
             .assured("a relay is not redeclared 2^64 times on one node");
         fence(Ordering::SeqCst);
-        self.receivers.close_receivers();
+        for session in self.attached.list.swap(StdArc::default()).values() {
+            session.end();
+        }
     }
 
-    pub(in crate::runtime) fn receiver_count(&self) -> usize {
-        self.receivers.receiver_count()
+    /// The inboxes of the sessions attached now. Whoever stores a batch hands it to each of them. A
+    /// session that ended meanwhile takes nothing more.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "each stored batch goes to the sessions attached when it is stored"
+        )
+    )]
+    pub(super) fn sessions(&self) -> Guard<StdArc<SessionList>> {
+        self.attached.list.load()
     }
 
-    pub(in crate::runtime) async fn broadcast(&self, batch: RelayRecordBatch) {
-        self.receivers
-            .broadcast(batch)
-            .await
-            .means_peer_left("relay subscription");
-    }
-
-    /// The fan-out itself, for tests that attach receivers without a declared definition or
-    /// observe its capacity and waiting publishers.
+    /// Attaches a subscriber whatever this node declares, for tests of what a relay hands out.
     #[cfg(test)]
-    pub(in crate::runtime) fn receivers(&self) -> &RelayBroadcast<RelayRecordBatch> {
-        &self.receivers
+    pub(in crate::runtime) fn attach_undeclared(&self) -> RelaySubscriptionReceiver {
+        AttachedSessions::attach(&self.attached)
+    }
+}
+
+/// The inbox of each session attached to one relay, under the number it was attached with.
+pub(super) type SessionList = BTreeMap<u64, Arc<SessionInbox>>;
+
+/// The sessions attached to one relay. Attaching and leaving replace the list, so storing a batch
+/// reads it without a lock.
+#[derive(Debug)]
+struct AttachedSessions {
+    list: ArcSwap<SessionList>,
+}
+
+impl AttachedSessions {
+    fn attach(attached: &Arc<Self>) -> RelaySubscriptionReceiver {
+        let inbox = SessionInbox::new();
+        let before = attached.list.rcu(|current| {
+            let mut next = SessionList::clone(current);
+            next.insert(Self::number_after(current), inbox.clone());
+            next
+        });
+        RelaySubscriptionReceiver {
+            attached: attached.clone(),
+            number: Self::number_after(&before),
+            inbox,
+        }
+    }
+
+    /// The number of the session that attaches next to those of `list`.
+    fn number_after(list: &SessionList) -> u64 {
+        match list.last_key_value() {
+            Some((last, _)) => last
+                .checked_add(1)
+                .assured("a relay does not get 2^64 subscribers on one node"),
+            None => 0,
+        }
+    }
+
+    /// Takes the session `number` out, unless the relay closed it before and `inbox` left the list
+    /// with that. Another session may have the number since.
+    fn detach(&self, number: u64, inbox: &Arc<SessionInbox>) {
+        self.list.rcu(|current| {
+            let mut next = SessionList::clone(current);
+            if let Some(attached) = next.get(&number)
+                && Arc::ptr_eq(attached, inbox)
+            {
+                next.remove(&number);
+            }
+            next
+        });
+    }
+}
+
+/// What a session's subscription reads from its relay.
+#[derive(Debug)]
+pub(crate) enum SubscribedBatch {
+    /// A batch of a branch that goes on. The branch holds its next batch back until the session
+    /// took this one.
+    Due(RelayRecordBatch),
+    /// A batch whose branch ended before the session took it. Nothing waits for it, so the session
+    /// gets the rows it has room for now, and learns how many it did not get.
+    Offered(RelayRecordBatch),
+}
+
+/// One session subscription's end of a relay. Dropping it detaches the subscription, and what it
+/// has not read then holds nothing back.
+#[derive(Debug)]
+pub(crate) struct RelaySubscriptionReceiver {
+    attached: Arc<AttachedSessions>,
+    number: u64,
+    inbox: Arc<SessionInbox>,
+}
+
+impl RelaySubscriptionReceiver {
+    /// The next batch for the session, or nothing once the relay closed the subscription and
+    /// everything handed to it before was read.
+    pub(crate) async fn next(&mut self) -> Option<SubscribedBatch> {
+        nervix_primitives::task::consume_budget().await;
+        std::future::poll_fn(|cx| self.poll_next(cx)).await
+    }
+
+    /// The next batch whose branch ended before the session took it, for a session that waits for
+    /// room meanwhile. Nothing comes any more once the relay closed the subscription.
+    pub(crate) async fn next_offered(&mut self) -> Option<RelayRecordBatch> {
+        nervix_primitives::task::consume_budget().await;
+        std::future::poll_fn(|cx| self.inbox.poll_offered(cx)).await
+    }
+
+    fn poll_next(
+        &mut self,
+        cx: &std::task::Context<'_>,
+    ) -> std::task::Poll<Option<SubscribedBatch>> {
+        use std::task::Poll;
+
+        // What was offered came to the session before anything a later lifetime of the same branch
+        // hands it.
+        let offers_ended = match self.inbox.poll_offered(cx) {
+            Poll::Ready(Some(batch)) => return Poll::Ready(Some(SubscribedBatch::Offered(batch))),
+            Poll::Ready(None) => true,
+            Poll::Pending => false,
+        };
+        match self.inbox.poll_unread(cx) {
+            Poll::Ready(Some(batch)) => Poll::Ready(Some(SubscribedBatch::Due(batch))),
+            Poll::Ready(None) if offers_ended => Poll::Ready(None),
+            Poll::Ready(None) | Poll::Pending => Poll::Pending,
+        }
+    }
+
+    /// The next batch, whichever way it comes.
+    #[cfg(test)]
+    pub(crate) async fn recv(&mut self) -> Option<RelayRecordBatch> {
+        match self.next().await? {
+            SubscribedBatch::Due(batch) | SubscribedBatch::Offered(batch) => Some(batch),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_recv(&mut self) -> RelayTryRecv<RelayRecordBatch> {
+        let cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match self.poll_next(&cx) {
+            std::task::Poll::Ready(Some(
+                SubscribedBatch::Due(batch) | SubscribedBatch::Offered(batch),
+            )) => RelayTryRecv::Batch(batch),
+            std::task::Poll::Ready(None) => RelayTryRecv::Closed,
+            std::task::Poll::Pending => RelayTryRecv::Empty,
+        }
+    }
+
+    /// The batches of branches that go on which the session has not read.
+    #[cfg(test)]
+    pub(crate) fn pending_len(&self) -> usize {
+        self.inbox.len()
+    }
+}
+
+impl Drop for RelaySubscriptionReceiver {
+    fn drop(&mut self) {
+        self.attached.detach(self.number, &self.inbox);
+        self.inbox.abandon();
+    }
+}
+
+/// A relay that only sessions read, for tests of what a session does with the batches it gets.
+#[cfg(test)]
+pub(crate) struct SessionsOnlyRelay {
+    subscriptions: RelaySubscriptions,
+    places: nervix_relay_channel::Places,
+}
+
+#[cfg(test)]
+impl SessionsOnlyRelay {
+    /// A relay with one place, as one without a `CAPACITY` has it.
+    pub(crate) fn new() -> Self {
+        Self {
+            subscriptions: RelaySubscriptions::new(),
+            places: nervix_relay_channel::Places::new(NonZeroUsize::MIN),
+        }
+    }
+
+    pub(crate) fn subscribe(&self) -> RelaySubscriptionReceiver {
+        self.subscriptions.attach_undeclared()
+    }
+
+    /// Hands `batch` to every session once each took the one before it, and says whether there was
+    /// a session.
+    pub(crate) async fn publish(&self, batch: RelayRecordBatch) -> bool {
+        let place = self
+            .places
+            .take()
+            .await
+            .assured("nothing closes the place of a relay a test holds")
+            .occupy();
+        let sessions = self.subscriptions.sessions();
+        tests::hand_over(&sessions, batch, Some(place));
+        !sessions.is_empty()
+    }
+
+    /// Offers `batch` to every session, as the relay does once the branch of the batch ended.
+    pub(crate) fn offer(&self, batch: &RelayRecordBatch) {
+        for session in self.subscriptions.sessions().values() {
+            session.offer(batch.detached());
+        }
+    }
+
+    /// How many offered batches some session has not looked at.
+    pub(crate) fn unseen_offers(&self) -> usize {
+        let mut unseen = 0_usize;
+        for session in self.subscriptions.sessions().values() {
+            unseen = unseen
+                .checked_add(session.offered_len())
+                .assured("a test offers a handful of batches");
+        }
+        unseen
+    }
+
+    /// How many senders wait for the place.
+    pub(crate) fn waiting_senders(&self) -> usize {
+        self.places.usage().waiting
+    }
+
+    pub(crate) fn sessions(&self) -> usize {
+        self.subscriptions.sessions().len()
+    }
+}
+
+#[cfg(test)]
+impl Drop for SessionsOnlyRelay {
+    fn drop(&mut self) {
+        self.subscriptions.close_attached();
     }
 }
 
@@ -172,8 +387,22 @@ impl RelaySubscriptions {
 )]
 mod tests {
     use nervix_models::{CreateSchema, SchemaField};
+    use nervix_relay_channel::Place;
 
     use super::*;
+    use crate::runtime::relay_readers::StoredBatch;
+
+    /// Hands `batch` to every one of `sessions`, as the part that stores it does.
+    pub(super) fn hand_over(sessions: &SessionList, batch: RelayRecordBatch, place: Option<Place>) {
+        let stored = StoredBatch::new(batch, None);
+        for session in sessions.values() {
+            SessionInbox::hand_over(session, stored.clone(), place.clone());
+        }
+    }
+
+    fn publish(subscriptions: &RelaySubscriptions, batch: RelayRecordBatch) {
+        hand_over(&subscriptions.sessions(), batch, None);
+    }
 
     pub(super) fn definition(sensitive: bool) -> RelaySubscriptionDefinition {
         let schema = CreateSchema {
@@ -223,7 +452,7 @@ mod tests {
         let mut attached = subscriptions
             .attach(&definition(false))
             .assured("the subscriber describes the declared definition");
-        subscriptions.broadcast(batch("first")).await;
+        publish(&subscriptions, batch("first"));
         assert!(attached.recv().await.is_some());
     }
 
@@ -236,7 +465,7 @@ mod tests {
             .assured("the subscriber describes the declared definition");
 
         subscriptions.declare(definition(false));
-        subscriptions.broadcast(batch("after a rebuild")).await;
+        publish(&subscriptions, batch("after a rebuild"));
         assert!(
             attached.recv().await.is_some(),
             "a rebuild that keeps the definition keeps its subscribers"
@@ -250,10 +479,10 @@ mod tests {
         let mut attached = subscriptions
             .attach(&definition(false))
             .assured("the subscriber describes the declared definition");
-        subscriptions.broadcast(batch("public")).await;
+        publish(&subscriptions, batch("public"));
 
         subscriptions.declare(definition(true));
-        subscriptions.broadcast(batch("secret")).await;
+        publish(&subscriptions, batch("secret"));
         assert!(
             attached.recv().await.is_some(),
             "a subscriber drains what it received under its own definition"
@@ -283,6 +512,41 @@ mod tests {
             Some(RelaySubscriptionRefusal::NotDeclared)
         );
         subscriptions.withdraw();
+    }
+
+    #[nervix_primitives::test]
+    async fn a_batch_of_a_branch_that_ended_comes_ahead_and_holds_no_place() {
+        let relay = SessionsOnlyRelay::new();
+        let mut subscribed = relay.subscribe();
+        assert!(relay.publish(batch("due")).await);
+        relay.offer(&batch("offered"));
+
+        assert!(
+            matches!(subscribed.next().await, Some(SubscribedBatch::Offered(_))),
+            "nothing waits for the batch of a branch that ended, so the session hears of it first"
+        );
+        assert_eq!(subscribed.pending_len(), 1);
+        assert!(matches!(
+            subscribed.next().await,
+            Some(SubscribedBatch::Due(_))
+        ));
+        assert!(
+            relay.publish(batch("next")).await,
+            "the session freed the place"
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn a_session_that_leaves_frees_the_place_it_held() {
+        let relay = SessionsOnlyRelay::new();
+        let subscribed = relay.subscribe();
+        assert!(relay.publish(batch("unread")).await);
+        drop(subscribed);
+        assert_eq!(relay.sessions(), 0);
+        assert!(
+            !relay.publish(batch("nobody")).await,
+            "the place is free, and nobody is left to read"
+        );
     }
 }
 

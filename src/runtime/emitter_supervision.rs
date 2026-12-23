@@ -24,7 +24,10 @@ use error_stack::ResultExt as _;
 use nervix_connector::physical_time::PhysicalDeadline;
 
 use super::*;
-use crate::runtime_drain_count::DrainCount;
+use crate::{
+    emitter_execution_plan::{EmitterInputPlan, EmitterInputUnits},
+    runtime_drain_count::DrainCount,
+};
 
 pub(super) type EmitterReconfigureResult<T> = Result<T, Report<EmitterReconfigureError>>;
 
@@ -642,12 +645,44 @@ fn instance_index(unit: Unit) -> u64 {
     }
 }
 
-/// One relay consumer an emitter unit reads: the whole relay, or the audience of one relay unit
-/// it serves beside its other units of the same relay.
+/// One relay consumer an emitter unit reads: the whole relay, or one relay unit it serves beside
+/// its other units of the same relay.
 pub(in crate::runtime) struct EmitterInput {
     pub(in crate::runtime) relay: RelayName,
     pub(in crate::runtime) relay_unit: Option<Unit>,
     pub(in crate::runtime) fan_in: RelayRuntimeFanIn,
+}
+
+impl EmitterInput {
+    /// What `unit` of `emitter`, the graph node `reader`, reads from the relay of `input`. Each
+    /// input attaches to the registration the reader has there, or makes it.
+    pub(in crate::runtime) fn of_relay(
+        reader: &NodeRef,
+        emitter: &EmitterExecutionPlan,
+        unit: Unit,
+        input: &EmitterInputPlan,
+        fanout: &RelayBoundaryFanout,
+    ) -> Vec<Self> {
+        let relay_units = match emitter.input_units(unit, input) {
+            EmitterInputUnits::WholeRelay => {
+                return vec![Self {
+                    relay: input.relay.clone(),
+                    relay_unit: None,
+                    fan_in: fanout.register_reader(reader, emitter.mode),
+                }];
+            }
+            EmitterInputUnits::Units(relay_units) => relay_units,
+        };
+        let mut inputs = Vec::with_capacity(relay_units.len());
+        for relay_unit in relay_units {
+            inputs.push(Self {
+                relay: input.relay.clone(),
+                relay_unit: Some(relay_unit),
+                fan_in: fanout.register_unit_reader(reader, emitter.mode, relay_unit),
+            });
+        }
+        inputs
+    }
 }
 
 /// Registration ends with its emitter task. A replacement task owns different retained handles.

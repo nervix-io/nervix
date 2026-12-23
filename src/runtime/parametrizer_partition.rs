@@ -13,19 +13,23 @@
     )
 )]
 
-use std::{collections::BTreeSet, num::NonZeroUsize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
+};
 
 mod follow;
 mod install;
 mod lifecycle_offers;
 mod maintenance;
 mod parts;
+mod relay_parts;
 mod requests;
 
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 pub(super) use follow::FollowedPartition;
-use imbl::{GenericHashMap, GenericOrdMap, shared_ptr::DefaultSharedPtr};
+use imbl::{GenericHashMap, GenericOrdMap, ordmap::DiffItem, shared_ptr::DefaultSharedPtr};
 use meticulous::OptionExt as _;
 use nervix_interconnect::{
     BranchActivitySource, BranchDecisionChange, BranchDecisionKind, BranchOwnershipAnswer,
@@ -48,12 +52,15 @@ use nervix_primitives::{
     task::AbortOnDropHandle,
     time::Instant,
 };
-pub(super) use parts::{BranchParts, NodePart};
+pub(super) use parts::{BranchParts, BranchStanding, NodePart};
+pub(super) use relay_parts::Superseded;
 
 use super::{
     BranchKey, BranchRegistry, BranchSnapshotEntry, NodeSave, PersistedRuntimeStateEntry,
-    RelayPartitioning, Runtime, partition_claims::UnitPartitionTransition,
+    RelayPartitioning, Runtime,
+    partition_claims::UnitPartitionTransition,
     partition_holdings::HoldingsTracker,
+    relay_part::{PartUse, RelayPart},
 };
 use crate::{
     metrics::BranchEvictionReason,
@@ -285,29 +292,55 @@ impl BranchTableView {
     /// table no longer names stays, without a decision, while a part of it remains.
     fn adopting_parts(mut self, previous: &BranchTableView) -> Self {
         for (key, entry) in previous.branches.iter() {
-            match self.branches.get_mut(key) {
-                Some(next) if next.parts.incarnation() == entry.parts.incarnation() => {
-                    next.parts = entry.parts.clone();
+            self.adopt_parts(key, entry);
+        }
+        self
+    }
+
+    /// Take over the parts `entry` holds for `key`.
+    fn adopt_parts(&mut self, key: &ViewKey, entry: &BranchViewEntry) {
+        match self.branches.get_mut(key) {
+            Some(next) if next.parts.incarnation() == entry.parts.incarnation() => {
+                next.parts = entry.parts.clone();
+            }
+            Some(next) => {
+                if !entry.parts.is_empty() {
+                    next.parts = BranchParts::new(next.parts.incarnation(), Some(&entry.parts));
                 }
-                Some(next) => {
-                    if !entry.parts.is_empty() {
-                        next.parts = BranchParts::new(next.parts.incarnation(), Some(&entry.parts));
-                    }
-                }
-                None => {
-                    if !entry.parts.is_empty() {
-                        self.branches.insert(
-                            key.clone(),
-                            BranchViewEntry {
-                                decision: None,
-                                parts: entry.parts.clone(),
-                            },
-                        );
-                    }
+            }
+            None => {
+                if !entry.parts.is_empty() {
+                    self.branches.insert(
+                        key.clone(),
+                        BranchViewEntry {
+                            decision: None,
+                            parts: entry.parts.clone(),
+                        },
+                    );
                 }
             }
         }
-        self
+    }
+
+    /// This view, with the parts `previous` holds and this one does not reach: `previous` gained
+    /// them after one of the two was made from the other. A container this view made for the same
+    /// lifetime has held no part yet, so it gives way.
+    fn adopting_late_parts(&self, previous: &BranchTableView) -> Self {
+        let mut next = self.clone();
+        for (key, entry) in previous.branches.iter() {
+            if entry.parts.is_empty() {
+                continue;
+            }
+            let reached = self
+                .branches
+                .get(key)
+                .and_then(|own| own.parts.lifetime(entry.parts.incarnation()))
+                .is_some_and(|own| own.same(&entry.parts));
+            if !reached {
+                next.adopt_parts(key, entry);
+            }
+        }
+        next
     }
 
     /// This view without `key`, for a follower that visits the key again in its next pass.
@@ -327,6 +360,60 @@ impl BranchTableView {
         let mut next = self.clone();
         next.branches.remove(&key);
         Some(next)
+    }
+}
+
+/// One change of a node's view: what it held before, and what it holds since.
+struct ViewStep {
+    previous: StdArc<BranchTableView>,
+    next: StdArc<BranchTableView>,
+}
+
+impl ViewStep {
+    /// Tell the relay parts of every branch this step changed what the owner decided about it. An
+    /// entry leaves the view only when it holds no part, so nobody is left to tell about it.
+    fn tell_relay_parts(&self) {
+        for change in self.previous.branches.diff(&self.next.branches) {
+            let (removed, entry) = match change {
+                DiffItem::Add(_, entry) => (false, entry),
+                DiffItem::Update {
+                    old: (_, old),
+                    new: (_, entry),
+                } => (old.decision.is_some() && entry.decision.is_none(), entry),
+                DiffItem::Remove(..) => continue,
+            };
+            match entry.decision {
+                Some(decision) => {
+                    entry.parts.follow(if decision.draining {
+                        BranchStanding::Draining
+                    } else {
+                        BranchStanding::Held
+                    });
+                    entry.parts.end_earlier();
+                }
+                None if removed => {
+                    entry.parts.follow(BranchStanding::Ended);
+                    entry.parts.end_earlier();
+                }
+                // A unit holds a lifetime the owner has not decided about.
+                None => {}
+            }
+        }
+    }
+
+    /// Tell the relay parts of every branch the owner's complete table does not name that it
+    /// ended. A lifetime that a unit here claims meanwhile is told again by its decision, which
+    /// reaches this node before any of the branch's batches do.
+    fn tell_unnamed_relay_parts(&self) {
+        if StdArc::ptr_eq(&self.previous, &self.next) {
+            return;
+        }
+        for (_, entry) in self.next.branches.iter() {
+            if entry.decision.is_none() {
+                entry.parts.follow(BranchStanding::Ended);
+                entry.parts.end_earlier();
+            }
+        }
     }
 }
 
@@ -916,6 +1003,14 @@ pub(super) struct ParametrizerPartitionService {
     generation: u64,
     pub(super) owner: Mutex<Option<ParametrizerPartition>>,
     pub(super) view: ArcSwap<BranchTableView>,
+    /// Held by whoever adds a branch's container or a relay's part to the view, or takes one out.
+    /// An entry leaves the view because its container is empty, so nobody may put a part into that
+    /// container meanwhile. It is held for one synchronous change of the view at a time.
+    structure: blocking::Mutex<()>,
+    /// Held while the view takes in one decision of the owner and the relay parts are told about
+    /// it, so that the parts hear the decisions in the order the view took them in. It is taken
+    /// before `structure`, which a part takes again as it leaves its branch.
+    deciding: blocking::Mutex<()>,
     changed: watch::Sender<u64>,
     /// Set once a newer service of the same partition unit took this one's place on the node.
     /// Its followers then follow the newer one, whose view holds the same parts.
@@ -963,6 +1058,8 @@ impl ParametrizerPartitionService {
             generation,
             owner: Mutex::new(owner),
             view: ArcSwap::from(StdArc::new(view)),
+            structure: blocking::Mutex::new(()),
+            deciding: blocking::Mutex::new(()),
             changed: watch::channel(version).0,
             superseded: AtomicBool::new(false),
             created: watch::channel(0).0,
@@ -990,7 +1087,7 @@ impl ParametrizerPartitionService {
             return false;
         }
         let valid = std::cell::Cell::new(true);
-        self.view.rcu(|current| match current.apply(publication) {
+        self.decide(|current| match current.apply(publication) {
             Some(next) => {
                 // RCU may retry after another publication wins its compare-and-swap. The
                 // notification must describe the final attempt, not an earlier failed one.
@@ -1026,8 +1123,82 @@ impl ParametrizerPartitionService {
         valid.get()
     }
 
+    /// Take one decision of the owner into the view, and tell the relay parts of the branches it is
+    /// about.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the owner's decisions and the parts that hear them share one order",
+            key = "one partition unit's service on this node",
+            bound = "one published decision at a time; the guard never crosses an await"
+        )
+    )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "one synchronous computation of the partition's next view")
+    )]
+    fn decide(&self, next: impl Fn(&StdArc<BranchTableView>) -> StdArc<BranchTableView>) {
+        let _deciding = self.deciding.lock();
+        let step = self.change_view(next);
+        // The parts now belong to the newer service's view, whose own decisions they hear.
+        if !self.is_superseded() {
+            step.tell_relay_parts();
+        }
+    }
+
+    /// Take the owner's complete table into the view, which also ends every branch it does not
+    /// name.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the owner's decisions and the parts that hear them share one order",
+            key = "one partition unit's service on this node",
+            bound = "one published table at a time; the guard never crosses an await"
+        )
+    )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "one synchronous computation of the partition's next view")
+    )]
+    fn decide_all(&self, next: impl Fn(&StdArc<BranchTableView>) -> StdArc<BranchTableView>) {
+        let _deciding = self.deciding.lock();
+        let step = self.change_view(next);
+        if !self.is_superseded() {
+            step.tell_relay_parts();
+            step.tell_unnamed_relay_parts();
+        }
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "an entry leaves the view only while no part can enter its container",
+            key = "one partition unit's service on this node",
+            bound = "one synchronous change of the view at a time; the guard never crosses an \
+                     await"
+        )
+    )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "one synchronous computation of the partition's next view")
+    )]
+    fn change_view(
+        &self,
+        next: impl Fn(&StdArc<BranchTableView>) -> StdArc<BranchTableView>,
+    ) -> ViewStep {
+        let _structure = self.structure.lock();
+        let previous = self.view.rcu(next);
+        ViewStep {
+            previous,
+            next: self.view.load_full(),
+        }
+    }
+
     fn replace_view(&self, view: BranchTableView) {
-        self.view.rcu(|current| {
+        self.decide_all(|current| {
             if current.owner == view.owner && current.version > view.version {
                 current.clone()
             } else {
@@ -1048,15 +1219,78 @@ impl ParametrizerPartitionService {
     /// A full table from the currently scheduled owner supersedes the old owner's revision.
     /// A promoted replica can resume from a lower durable revision than a follower last saw.
     fn replace_view_after_handoff(&self, view: BranchTableView) {
-        self.view
-            .rcu(|current| StdArc::new(view.clone().adopting_parts(current)));
+        self.decide_all(|current| StdArc::new(view.clone().adopting_parts(current)));
         self.changed.send_replace(self.view.load().version);
+    }
+
+    /// Make this service the installed one of its partition unit, which `publish` does, in place of
+    /// `replaced`. That is a new service, or the previous one coming back after a schedule failed
+    /// to apply. It takes over the parts the other one's view gained since one of them was made
+    /// from the other, and tells every relay part what its own table says about the branch. Nobody
+    /// can bind to a part of either service meanwhile.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a committed schedule installs or replaces each partition unit's service once"
+        )
+    )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the installation's one synchronous publication of the service")
+    )]
+    fn begin(&self, replaced: Option<&Self>, publish: impl FnOnce()) {
+        let _deciding = self.deciding.lock();
+        self.superseded.store(false, Ordering::Release);
+        let previous = match replaced {
+            Some(replaced) => {
+                // No decision of the replaced service is being told any more, and none is after
+                // this.
+                let _replaced_deciding = replaced.deciding.lock();
+                let _replaced_structure = replaced.structure.lock();
+                let _structure = self.structure.lock();
+                let previous = replaced.view.load_full();
+                self.view
+                    .rcu(|current| StdArc::new(current.adopting_late_parts(&previous)));
+                publish();
+                replaced.supersede();
+                previous
+            }
+            None => {
+                publish();
+                StdArc::new(BranchTableView::default())
+            }
+        };
+        let step = ViewStep {
+            previous,
+            next: self.view.load_full(),
+        };
+        step.tell_relay_parts();
+        if step.next.owner.is_some() {
+            step.tell_unnamed_relay_parts();
+        }
     }
 
     /// The container of `key`'s branch in the lifetime `incarnation`. One the view does not name
     /// joins it without a decision: a unit restores or claims a lifetime before the owner's table
     /// reaches this node, or keeps one whose key moved to another partition.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "an entry leaves the view only while no part can enter its container",
+            key = "one partition unit's service on this node",
+            bound = "one synchronous change of the view at a time; the guard never crosses an \
+                     await"
+        )
+    )]
     pub(super) fn hold(&self, key: &BranchKey, incarnation: u64) -> BranchParts {
+        let _structure = self.structure.lock();
+        self.hold_while_locked(key, incarnation)
+    }
+
+    /// [`Self::hold`], for a caller that holds `structure`.
+    fn hold_while_locked(&self, key: &BranchKey, incarnation: u64) -> BranchParts {
         let view_key = ViewKey(key.clone());
         let mut held = None;
         self.view.rcu(|current| {
@@ -1089,7 +1323,18 @@ impl ParametrizerPartitionService {
 
     /// Let `key`'s entry leave this node's view once the owner removed it and its last part has
     /// stopped or been claimed.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "an entry leaves the view only while no part can enter its container",
+            key = "one partition unit's service on this node",
+            bound = "one synchronous change of the view at a time; the guard never crosses an \
+                     await"
+        )
+    )]
     pub(super) fn release_removed(&self, key: &BranchKey) {
+        let _structure = self.structure.lock();
         let released = std::cell::Cell::new(false);
         self.view
             .rcu(|current| match current.without_released(key) {
@@ -1222,7 +1467,7 @@ impl Runtime {
     }
 
     /// The service of one partition unit installed on this node.
-    fn installed_branch_partition(
+    pub(super) fn installed_branch_partition(
         &self,
         domain: &DomainName,
         parametrizer: &ParametrizerName,
@@ -1829,7 +2074,12 @@ impl Runtime {
             .map(|service| service.key().clone())
             .collect::<Vec<_>>();
         for key in keys {
-            self.retire_parametrizer_partition_service(&key, true).await;
+            let Some((_, service)) = self.inner.parametrizer_partitions.remove(&key) else {
+                continue;
+            };
+            service.stop_relay_parts();
+            self.retire_parametrizer_partition_service_handle(service, true)
+                .await;
         }
         self.retire_previous_parametrizer_partitions(Some(domain))
             .await;
@@ -1915,8 +2165,15 @@ impl Runtime {
         domain: &DomainName,
         previous: Vec<(DomainNodeUnitRef, Arc<ParametrizerPartitionService>)>,
     ) {
+        let mut replaced = BTreeMap::new();
+        for (key, service) in self.snapshot_parametrizer_partition_services(domain) {
+            replaced.insert(key, service);
+        }
         self.clear_parametrizer_partitions(domain).await;
         for (key, service) in previous {
+            let replaced = replaced
+                .remove(&key)
+                .filter(|replaced| !Arc::ptr_eq(replaced, &service));
             let was_staged = self
                 .inner
                 .previous_parametrizer_partitions
@@ -1933,9 +2190,11 @@ impl Runtime {
                 }
             }
             let has_owner = service.owner.lock().await.is_some();
-            self.inner
-                .parametrizer_partitions
-                .insert(key, service.clone());
+            service.begin(replaced.as_deref(), || {
+                self.inner
+                    .parametrizer_partitions
+                    .insert(key, service.clone());
+            });
             if has_owner && service.maintenance.lock().is_none() {
                 self.start_parametrizer_partition_maintenance(&service);
             }

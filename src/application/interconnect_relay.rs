@@ -2,7 +2,8 @@
 //!
 //! Layer: edges.
 //!
-//! - **Owns.** Admission, decoding and dispatch of one interconnect relay stream.
+//! - **Owns.** Handing every payload of the interconnect's relay streams to the runtime, beside the
+//!   others and off the ordered control lane.
 //! - **Depends on.** The runtime's relay boundary and the interconnect transport.
 //! - **Must not know.** Session commands, transactions or scheduling.
 
@@ -11,19 +12,20 @@
     nervix::layer(edge, reason = "owns the edges boundary declared above")
 )]
 
-use std::{collections::VecDeque, fmt};
+use std::fmt;
 
 use ahash::HashMap;
 use error_stack::{Report, ResultExt as _};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use nervix_interconnect::{ControlEnvelope, Envelope, RelayAdmission, RelayPayload};
-use nervix_models::{ClusterNodeName, DomainName, RelayName};
+use nervix_models::{ClusterNodeName, DomainName};
 use nervix_primitives::sync::{CancellationToken, mpsc};
 use tracing::{debug, warn};
 
 use super::session_service::SessionServiceImpl;
 use crate::runtime::{
-    BranchScope, DomainRoutingCache, Runtime, SharedDomainRouting, trace_relay_admission_step,
+    BranchKey, BranchScope, DomainRoutingCache, Runtime, SharedDomainRouting,
+    trace_relay_admission_step,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -39,33 +41,19 @@ pub(in crate::application) struct InterconnectRelayPayload {
     admission: RelayAdmission,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum InterconnectRelayBranch {
-    Valid(Option<crate::runtime::BranchKey>),
-    Invalid,
-}
+/// The branch of a delivery as a diagnostic span names it. Rendering it decodes the key, so only
+/// an enabled span pays for that.
+struct DeliveredScope<'a>(&'a RelayPayload);
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct InterconnectRelayChannel {
-    peer_node_id: ClusterNodeName,
-    kind: nervix_interconnect::RelayPayloadKind,
-    domain: DomainName,
-    relay: RelayName,
-    branch: InterconnectRelayBranch,
-}
-
-impl InterconnectRelayChannel {
-    fn from_message(message: &InterconnectRelayPayload) -> Self {
-        let branch = match crate::runtime::BranchKey::from_remote_key(message.payload.key.clone()) {
-            Ok(branch) => InterconnectRelayBranch::Valid(branch),
-            Err(_) => InterconnectRelayBranch::Invalid,
+impl fmt::Display for DeliveredScope<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let key = match &self.0.branch {
+            Some(branch) => BranchKey::from_remote_key(branch.clone().into_key()),
+            None => Ok(None),
         };
-        Self {
-            peer_node_id: message.peer_node_id.clone(),
-            kind: message.payload.route.kind(),
-            domain: message.payload.domain.clone(),
-            relay: message.payload.relay.clone(),
-            branch,
+        match key {
+            Ok(key) => fmt::Display::fmt(&BranchScope::from(&key), formatter),
+            Err(_) => formatter.write_str("invalid branch"),
         }
     }
 }
@@ -75,7 +63,7 @@ pub(in crate::application) struct InterconnectRelayPayloadLane {
 }
 
 struct InterconnectRelayCompletion {
-    channel: InterconnectRelayChannel,
+    domain: DomainName,
     routing: Option<SharedDomainRouting>,
     cache: Option<DomainRoutingCache>,
     result: Result<(), Report<crate::runtime::RuntimeError>>,
@@ -88,9 +76,11 @@ impl InterconnectRelayPayloadLane {
         (Self { sender }, receiver)
     }
 
-    /// Moves relay payload work off the ordered control lane without awaiting it. The dedicated
-    /// receiver preserves arrival order within each authenticated logical channel and runs
-    /// different channels concurrently, while gate release and status controls remain runnable.
+    /// Moves relay payload work off the ordered control lane without awaiting it, so gate release
+    /// and status controls remain runnable. The dedicated receiver handles every payload beside the
+    /// others. The payloads one node sends for one branch keep their order all the same: that node
+    /// sends the next one once this node has decided the one before it, and the branch's own part
+    /// of the relay takes them in that order.
     pub(in crate::application) fn route(
         &self,
         peer_node_id: &ClusterNodeName,
@@ -124,24 +114,24 @@ impl InterconnectRelayPayloadLane {
         level = "debug",
         skip_all,
         fields(
-            source_node = %channel.peer_node_id,
+            source_node = %message.peer_node_id,
             target_node = %target_node,
-            domain = %channel.domain,
-            relay = %channel.relay,
-            scope = %channel.branch,
+            domain = %message.payload.domain,
+            relay = %message.payload.relay,
+            scope = %DeliveredScope(&message.payload),
             delivery = ?message.payload.delivery,
-            route = ?channel.kind,
+            route = ?message.payload.route,
         )
     )]
     async fn handle(
         runtime: Runtime,
         target_node: &ClusterNodeName,
-        channel: InterconnectRelayChannel,
         message: InterconnectRelayPayload,
         routing: Option<SharedDomainRouting>,
         cache: Option<DomainRoutingCache>,
     ) -> InterconnectRelayCompletion {
         debug!(target: "nervix_relay_admission", "relay application handling started");
+        let domain = message.payload.domain.clone();
         let routing = match routing {
             Some(routing) => routing,
             None => {
@@ -170,7 +160,7 @@ impl InterconnectRelayPayloadLane {
                                 &message.payload.relay,
                             ));
                         return InterconnectRelayCompletion {
-                            channel,
+                            domain,
                             routing: None,
                             cache: None,
                             result: Err(error),
@@ -184,7 +174,7 @@ impl InterconnectRelayPayloadLane {
             .handle_remote_stream(message.payload, message.admission, &mut cache)
             .await;
         InterconnectRelayCompletion {
-            channel,
+            domain,
             routing: Some(routing),
             cache: Some(cache),
             result,
@@ -197,15 +187,6 @@ impl InterconnectRelayPayloadLane {
         target_node: ClusterNodeName,
         shutdown: CancellationToken,
     ) {
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "remote relay delivery queues payloads per branch; deliver them through the branch's own relay channel in https://app.clickup.com/t/86bd1z226"
-            )
-        )]
-        let mut queued =
-            HashMap::<InterconnectRelayChannel, VecDeque<InterconnectRelayPayload>>::default();
         let mut routing_by_domain = HashMap::<DomainName, SharedDomainRouting>::default();
         let mut routing_cache_pool = HashMap::<DomainName, Vec<DomainRoutingCache>>::default();
         let mut active = FuturesUnordered::new();
@@ -223,18 +204,11 @@ impl InterconnectRelayPayloadLane {
                         receiving = false;
                         continue;
                     };
-                    let channel = InterconnectRelayChannel::from_message(&message);
-                    if let Some(channel_queue) = queued.get_mut(&channel) {
-                        channel_queue.push_back(message);
-                        continue;
-                    }
-                    queued.insert(channel.clone(), VecDeque::new());
-                    let routing = routing_by_domain.get(&channel.domain).cloned();
-                    let cache = routing_cache_pool
-                        .get_mut(&channel.domain)
-                        .and_then(Vec::pop);
+                    let domain = &message.payload.domain;
+                    let routing = routing_by_domain.get(domain).cloned();
+                    let cache = routing_cache_pool.get_mut(domain).and_then(Vec::pop);
                     active.push(Self::handle(
-                        runtime.clone(), &target_node, channel, message, routing, cache,
+                        runtime.clone(), &target_node, message, routing, cache,
                     ));
                 }
                 completed = active.next(), if !active.is_empty() => {
@@ -242,7 +216,7 @@ impl InterconnectRelayPayloadLane {
                         continue;
                     };
                     let InterconnectRelayCompletion {
-                        channel,
+                        domain,
                         routing,
                         cache,
                         result,
@@ -253,29 +227,16 @@ impl InterconnectRelayPayloadLane {
                             "failed to process remote relay payload"
                         );
                     }
-                    let next = queued
-                        .get_mut(&channel)
-                        .and_then(VecDeque::pop_front);
-                    if let Some(payload) = next {
-                        active.push(Self::handle(
-                            runtime.clone(),
-                            &target_node,
-                            channel,
-                            payload,
-                            routing,
-                            cache,
-                        ));
-                    } else {
-                        if let Some(routing) = routing {
-                            routing_by_domain.insert(channel.domain.clone(), routing);
+                    if let Some(cache) = cache {
+                        match routing_cache_pool.get_mut(&domain) {
+                            Some(pool) => pool.push(cache),
+                            None => {
+                                routing_cache_pool.insert(domain.clone(), vec![cache]);
+                            }
                         }
-                        if let Some(cache) = cache {
-                            routing_cache_pool
-                                .entry(channel.domain.clone())
-                                .or_default()
-                                .push(cache);
-                        }
-                        queued.remove(&channel);
+                    }
+                    if let Some(routing) = routing {
+                        routing_by_domain.entry(domain).or_insert(routing);
                     }
                 }
             }
@@ -296,15 +257,6 @@ impl SessionServiceImpl {
             .change_context(ControlDispatchError::Send {
                 node: node_id.clone(),
             })
-    }
-}
-
-impl fmt::Display for InterconnectRelayBranch {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Valid(key) => fmt::Display::fmt(&BranchScope::from(key), formatter),
-            Self::Invalid => formatter.write_str("invalid branch"),
-        }
     }
 }
 
@@ -354,13 +306,17 @@ mod tests {
                 channel_incarnation: [1; 16],
                 sequence: 0,
             },
-            route: nervix_interconnect::RelayPayloadRoute::Routed(
-                nervix_interconnect::RelayMessagePosition::new([1; 16], 0),
-            ),
+            route: nervix_interconnect::RelayPayloadRoute::Routed(Box::new(
+                nervix_interconnect::RoutedRelayBatch {
+                    first: nervix_interconnect::RelayMessagePosition::new([1; 16], 0),
+                    readers: Vec::new(),
+                    sessions: nervix_interconnect::RoutedSessions::ReadAlong,
+                },
+            )),
             domain: DomainName::parse("default").expect("valid domain"),
             relay: named("incoming"),
             unit: nervix_models::Unit::SINGLE,
-            key: nervix_models::RemoteBranchKey::Unparametrized,
+            branch: None,
             batch_ipc: nervix_execution::Executor::default()
                 .try_charge_owned(MemoryClass::Relay, Vec::new())
                 .expect("an empty test body always fits the relay class"),

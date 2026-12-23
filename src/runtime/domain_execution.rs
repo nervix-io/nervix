@@ -323,13 +323,13 @@ pub(super) struct DomainExecution {
     pub(super) placement_tasks: HashMap<NodeUnitRef, PlacementTasks>,
     /// The task maintaining each locally owned unit of a materialized relay, keyed by that unit.
     pub(super) relay_state_tasks: BTreeMap<RelayUnitRef, RelayStateTask>,
-    /// The buffer-and-fan-out task of every relay unit this cluster node owns: a relay without
-    /// partitions has one, and a partitioned relay one for each partition this node owns.
-    pub(super) relay_owner_tasks: BTreeMap<RelayUnitRef, RelayOwnerTask>,
+    /// Every relay unit this cluster node owns: a relay without partitions has one, and a
+    /// partitioned relay one for each partition this node owns.
+    pub(super) relay_unit_owners: BTreeMap<RelayUnitRef, RelayUnitOwner>,
     pub(super) tasks: Vec<JoinHandle<()>>,
 }
 
-/// One unit of one relay of a domain execution: the key its owner and state tasks run under.
+/// One unit of one relay of a domain execution: the key of its ownership and its state task.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(super) struct RelayUnitRef {
     pub(super) relay: RelayName,
@@ -353,20 +353,20 @@ impl RelayUnitRef {
 }
 
 impl DomainExecution {
-    /// Removes the owner task of every unit of `relay` this execution runs, in unit order.
-    pub(super) fn take_relay_owner_tasks(&mut self, relay: &RelayName) -> Vec<RelayOwnerTask> {
+    /// Takes this node's ownership of every unit of `relay` out of the execution, in unit order.
+    pub(super) fn take_relay_unit_owners(&mut self, relay: &RelayName) -> Vec<RelayUnitOwner> {
         let units = self
-            .relay_owner_tasks
+            .relay_unit_owners
             .range(RelayUnitRef::units_of(relay))
             .map(|(key, _)| key.clone())
             .collect::<Vec<_>>();
-        let mut tasks = Vec::with_capacity(units.len());
+        let mut owners = Vec::with_capacity(units.len());
         for key in units {
-            if let Some(task) = self.relay_owner_tasks.remove(&key) {
-                tasks.push(task);
+            if let Some(owner) = self.relay_unit_owners.remove(&key) {
+                owners.push(owner);
             }
         }
-        tasks
+        owners
     }
 
     /// Removes the state task of every unit of `relay` this execution runs, in unit order.
@@ -887,14 +887,7 @@ impl Runtime {
                 .await;
             relay_builders.insert(
                 relay.name.clone(),
-                RelayBoundaryBuilder {
-                    fanout,
-                    attached_runtime_consumer_count: 0,
-                    detached_runtime_consumer_count: 0,
-                    unit_runtime_consumer_counts: BTreeMap::new(),
-                    partitioning,
-                    remote_runtime_consumers: Vec::new(),
-                },
+                RelayBoundaryBuilder::new(fanout, partitioning),
             );
             relay_parametrizations.insert(relay.name.clone(), relay.parametrization.clone());
             relay_schemas.insert(relay.name.clone(), relay.schema.clone());
@@ -931,6 +924,7 @@ impl Runtime {
         }
 
         for emitter in emitter_plans.emitters() {
+            let reader = NodeRef::new(ModelKind::Emitter, ModelName::from(&emitter.name));
             let units = emitter
                 .units
                 .units()
@@ -941,48 +935,35 @@ impl Runtime {
                 }
                 let mut inputs = Vec::new();
                 for input in &emitter.inputs {
-                    let Some(relay) = relay_builders.get_mut(&input.relay) else {
+                    let Some(relay) = relay_builders.get(&input.relay) else {
                         return Err(Report::new(ExecutionBuildError::MissingInputRelay {
-                            node: NodeRef::new(ModelKind::Emitter, ModelName::from(&emitter.name)),
+                            node: reader,
                             relay: input.relay.clone(),
                         })
                         .change_context(build()));
                     };
-                    match emitter.input_units(unit, input) {
-                        crate::emitter_execution_plan::EmitterInputUnits::WholeRelay => {
-                            inputs.push(super::emitter_supervision::EmitterInput {
-                                relay: input.relay.clone(),
-                                relay_unit: None,
-                                fan_in: relay.runtime_consumer_fan_in_for_mode(emitter.mode),
-                            });
-                        }
-                        crate::emitter_execution_plan::EmitterInputUnits::Units(relay_units) => {
-                            for relay_unit in relay_units {
-                                inputs.push(super::emitter_supervision::EmitterInput {
-                                    relay: input.relay.clone(),
-                                    relay_unit: Some(relay_unit),
-                                    fan_in: relay
-                                        .runtime_consumer_fan_in_for_unit(emitter.mode, relay_unit),
-                                });
-                            }
-                        }
-                    }
+                    inputs.extend(super::emitter_supervision::EmitterInput::of_relay(
+                        &reader,
+                        emitter,
+                        unit,
+                        input,
+                        relay.fanout(),
+                    ));
                 }
                 emitter_specs.push((emitter.as_ref().clone(), unit, inputs));
             }
         }
         for plan in entrypoints.reingestors() {
+            let reader = NodeRef::new(ModelKind::Reingestor, ModelName::from(&plan.name));
             for input in &plan.inputs {
-                let relay = relay_builders.get_mut(&input.relay).verified(
+                let relay = relay_builders.get(&input.relay).verified(
                     "the entrypoint plan resolved every input relay against the activation plan \
                      these relay boundaries were built from",
                 );
                 reingestor_inputs.push(PlannedReingestorInput {
                     plan: plan.clone(),
                     input: input.clone(),
-                    consumer: ReingestorInputConsumer::Registered(
-                        relay.runtime_consumer_fan_in_for_mode(plan.mode),
-                    ),
+                    receiver: relay.fanout().register_reader(&reader, plan.mode),
                 });
             }
         }
@@ -997,7 +978,7 @@ impl Runtime {
             for unit in node.units.keys().copied() {
                 let mut inputs = Vec::new();
                 for input_relay in &node_spec.spec.input_relays {
-                    let Some(relay) = relay_builders.get_mut(input_relay) else {
+                    let Some(relay) = relay_builders.get(input_relay) else {
                         return Err(Report::new(ExecutionBuildError::MissingInputRelay {
                             node: NodeRef::new(
                                 node_spec.spec.kind,
@@ -1009,7 +990,9 @@ impl Runtime {
                     };
                     inputs.push((
                         input_relay.clone(),
-                        relay.runtime_consumer_fan_in_for_unit(node_spec.spec.mode, unit),
+                        relay
+                            .fanout()
+                            .register_unit_reader(&identity, node_spec.spec.mode, unit),
                     ));
                 }
                 processor_input_specs.push((NodeUnitRef::new(identity.clone(), unit), inputs));
@@ -1021,38 +1004,18 @@ impl Runtime {
             .map(|(identifier, relay)| {
                 (
                     identifier,
-                    Arc::new(
-                        RelayBoundaryServices::new(
-                            relay.fanout,
-                            relay.attached_runtime_consumer_count,
-                            relay.detached_runtime_consumer_count,
-                            relay.remote_runtime_consumers,
-                            None,
-                            relay.partitioning,
-                            self.domain_ack_root_tracker(domain),
-                        )
-                        .with_unit_runtime_consumer_counts(relay.unit_runtime_consumer_counts),
-                    ),
+                    Arc::new(relay.build(None, self.domain_ack_root_tracker(domain))),
                 )
             })
             .collect::<HashMap<_, _>>();
         // An unplaced graph owns every unit of every relay on this node.
-        let mut relay_owner_tasks = BTreeMap::new();
+        let mut relay_unit_owners = BTreeMap::new();
         for (relay, services) in &relay_services {
-            let parametrizer = relay_parametrizations
-                .get(relay)
-                .and_then(|parametrization| parametrization.parametrizer().cloned());
             for unit in services.partitioning.units() {
-                let task = self
-                    .spawn_relay_owner_task(
-                        domain,
-                        relay,
-                        unit,
-                        services.clone(),
-                        parametrizer.clone(),
-                    )
+                let owner = self
+                    .own_relay_unit(domain, relay, unit, services)
                     .change_context_lazy(build)?;
-                relay_owner_tasks.insert(RelayUnitRef::new(relay.clone(), unit), task);
+                relay_unit_owners.insert(RelayUnitRef::new(relay.clone(), unit), owner);
             }
         }
 
@@ -1248,7 +1211,7 @@ impl Runtime {
                 reingestor_tasks,
                 placement_tasks: HashMap::default(),
                 relay_state_tasks: BTreeMap::default(),
-                relay_owner_tasks,
+                relay_unit_owners,
                 tasks,
             },
         );

@@ -48,8 +48,13 @@ mod client_endpoints;
 pub mod domain_stop;
 pub mod entity_drop;
 mod relay_message_span;
+mod relay_payload_route;
 mod relay_slicing;
 pub use relay_message_span::{RelayMessagePosition, RelayMessageSpan};
+pub use relay_payload_route::{
+    RelayPayloadBranch, RelayPayloadRoute, RoutedReader, RoutedRelayBatch, RoutedSessions,
+    SessionHandOver,
+};
 #[doc(hidden)]
 pub use relay_slicing::RelaySliceCursor;
 mod connection;
@@ -299,7 +304,8 @@ pub struct RelayPayload {
     /// of a partitioned parametrizer, and the relay's one `Single` unit otherwise. An owner admits
     /// an ingress payload only for a unit it owns whose key lands there.
     pub unit: Unit,
-    pub key: nervix_models::RemoteBranchKey,
+    /// The branch the records belong to, or `None` for a relay outside any parametrization.
+    pub branch: Option<RelayPayloadBranch>,
     /// The batch's Arrow IPC body, encoded once and shared. Every destination in a fanout and
     /// every retry of one delivery carries this same allocation, charged once, and writes a slice
     /// of it to its socket.
@@ -428,42 +434,6 @@ impl RelayGrantRefusal {
 pub enum RelayAdmissionDecision {
     Admitted,
     Cancelled,
-}
-
-#[derive(
-    Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash,
-)]
-pub enum RelayPayloadKind {
-    Routed,
-    SubscriptionFanout,
-    Ingress,
-}
-
-/// Where a relay payload goes, with the original message position for runtime fan-out.
-#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub enum RelayPayloadRoute {
-    Routed(#[rkyv(with = rkyv::with::AsBox)] RelayMessagePosition),
-    SubscriptionFanout,
-    Ingress,
-}
-
-impl RelayPayloadRoute {
-    /// The per-destination delivery channel class. Positions within a batch share this channel.
-    pub const fn kind(self) -> RelayPayloadKind {
-        match self {
-            Self::Routed(_) => RelayPayloadKind::Routed,
-            Self::SubscriptionFanout => RelayPayloadKind::SubscriptionFanout,
-            Self::Ingress => RelayPayloadKind::Ingress,
-        }
-    }
-
-    /// Preserve the original positions when the peer's receive bound splits a batch.
-    pub fn at_offset(self, rows: u64) -> Option<Self> {
-        match self {
-            Self::Routed(first) => Some(Self::Routed(first.offset(rows)?)),
-            Self::SubscriptionFanout | Self::Ingress => Some(self),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, IntoStaticStr)]

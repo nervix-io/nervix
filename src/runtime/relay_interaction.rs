@@ -584,9 +584,9 @@ impl RelayInputCollection {
 }
 
 impl RelayInteractionSource {
-    /// Leaves the relay's fan-out as the drop that destroys its consumer does, and releases as
-    /// done every batch this source collected or the relay delivered to it, counting their rows
-    /// as `kind`. The consumer's registration was removed before, so no publication counts it.
+    /// Leaves the relay as the drop that destroys its reader does, and releases as done every batch
+    /// this source collected or that still waits for it in the relay, counting their rows as
+    /// `kind`.
     fn release_as_done(
         &mut self,
         kind: DiscardedWorkKind,
@@ -631,16 +631,6 @@ struct RelayInteractionSource {
     receiver: RelayRuntimeFanIn,
     collection: RelayInputCollection,
     closed: bool,
-}
-
-impl Drop for RelayInteractionSource {
-    fn drop(&mut self) {
-        while let RelayTryRecv::Batch(batch) = self.receiver.try_recv() {
-            batch
-                .merged_acks()
-                .no_ack("relay interaction dropped queued input");
-        }
-    }
 }
 
 struct RelayInteractionInputs {

@@ -5,13 +5,16 @@
 //! - **Owns.** One branch incarnation's parts on this node, one for each graph node that serves
 //!   the partition here, and the earlier incarnations' parts of the same key that this node is
 //!   still stopping or holding for a claimant.
-//! - **Depends on.** The processor and generator parts it holds.
+//! - **Depends on.** The processor, generator and relay parts it holds.
 //! - **Must not know.** Another branch, the partition's decisions, or how a part runs.
 //!
 //! A branch is the owner of everything that exists for its key. Its entry in the node's view of
 //! the partition's table holds this container, so a unit reaches its branch's part only through
-//! the partition. Each part is changed only by the unit of its graph node; the container's lock
-//! orders those units' short accesses and is never held across an await.
+//! the partition. A processor's or generator's part is changed only by the unit of its graph node.
+//! A relay has no unit of its own that works for a branch: whoever sends into the branch or reads
+//! it here first installs the relay's part, and its senders, an entry point's routes among them,
+//! and the relay's forwarders change it. The container's lock orders all of their short accesses
+//! and is never held across an await.
 
 #![cfg_attr(
     nervix_lint,
@@ -23,7 +26,9 @@ use nervix_models::NodeRef;
 use nervix_primitives::sync::{Arc, blocking};
 
 use super::super::{
-    generator::GeneratorBranchTaskState, processor_partition_moves::ProcessorBranchPart,
+    generator::GeneratorBranchTaskState,
+    processor_partition_moves::ProcessorBranchPart,
+    relay_part::{PartUse, RelayEnd, RelayPart},
 };
 
 /// The parts one cluster node runs for one incarnation of one branch. Cloning shares the same
@@ -33,11 +38,12 @@ use super::super::{
     nervix_lint,
     nervix::context(
         bounded,
-        reason = "the branch owns its parts; each graph node's unit changes only its own part, \
-                  and the lock orders those units' accesses to the one container",
+        reason = "the branch owns its parts; each graph node's unit changes only its own part, a \
+                  relay's senders and forwarders resolve its part once, and the lock orders their \
+                  accesses to the one container",
         key = "one branch incarnation on this node",
-        bound = "one synchronous access by a unit serving the branch at a time, at most one per \
-                 graph node of its subgraph; the guard never crosses an await"
+        bound = "one synchronous access by a unit serving the branch, or by one binding to a \
+                 relay's part, at a time; the guard never crosses an await"
     )
 )]
 pub(in crate::runtime) struct BranchParts(Arc<BranchPartsInner>);
@@ -47,8 +53,32 @@ struct BranchPartsInner {
     held: blocking::Mutex<HeldParts>,
 }
 
+/// What the owner's table, as this node last read it, says about one lifetime of a branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum BranchStanding {
+    /// A unit here holds the lifetime, and no table named it yet: the unit restored or claimed it
+    /// before the owner's decision reached this node.
+    Undecided,
+    /// The owner holds the branch in this lifetime.
+    Held,
+    /// The owner holds the branch, which takes in nothing new any more.
+    Draining,
+    /// The owner removed the branch, or holds its key in another lifetime. So does a lifetime
+    /// stand that nothing on this node holds and no table names, until a decision names it.
+    Ended,
+}
+
+impl BranchStanding {
+    /// Whether the branch goes on, so that whatever reads it may still hold it back.
+    pub(in crate::runtime) fn goes_on(self) -> bool {
+        match self {
+            Self::Undecided | Self::Held => true,
+            Self::Draining | Self::Ended => false,
+        }
+    }
+}
+
 /// What one branch incarnation holds on this node.
-#[derive(Default)]
 struct HeldParts {
     /// One part for each graph node that serves the partition on this node and has instantiated
     /// its part. The container is already one branch, so the graph node alone keys its parts.
@@ -56,12 +86,28 @@ struct HeldParts {
     /// The parts of an earlier incarnation of the same key that this node still holds, newest
     /// first. Each container links the one before it, so no list of incarnations exists.
     earlier: Option<BranchParts>,
+    /// What the relay parts of this incarnation were last told, and what a new one starts from.
+    standing: BranchStanding,
+}
+
+impl HeldParts {
+    /// The relays that have a part here.
+    fn relays(&self) -> Vec<NodeRef> {
+        let mut relays = Vec::new();
+        for (node, part) in &self.by_node {
+            if part.relay().is_some() {
+                relays.push(node.clone());
+            }
+        }
+        relays
+    }
 }
 
 /// One graph node's part of a branch.
 pub(in crate::runtime) enum NodePart {
     Processor(ProcessorBranchPart),
     Generator(GeneratorBranchTaskState),
+    Relay(RelayPart),
 }
 
 impl NodePart {
@@ -69,7 +115,7 @@ impl NodePart {
     pub(in crate::runtime) fn processor(&mut self) -> &mut ProcessorBranchPart {
         let part = match self {
             Self::Processor(part) => Some(part),
-            Self::Generator(_) => None,
+            Self::Generator(_) | Self::Relay(_) => None,
         };
         part.assured("only a processor unit installs a part under a processor's graph node")
     }
@@ -78,9 +124,17 @@ impl NodePart {
     pub(in crate::runtime) fn generator(&mut self) -> &mut GeneratorBranchTaskState {
         let state = match self {
             Self::Generator(state) => Some(state),
-            Self::Processor(_) => None,
+            Self::Processor(_) | Self::Relay(_) => None,
         };
         state.assured("only a generator unit installs a part under a generator's graph node")
+    }
+
+    /// The relay part held under a relay's graph node.
+    fn relay(&self) -> Option<&RelayPart> {
+        match self {
+            Self::Relay(part) => Some(part),
+            Self::Processor(_) | Self::Generator(_) => None,
+        }
     }
 }
 
@@ -94,6 +148,7 @@ impl BranchParts {
             held: blocking::Mutex::new(HeldParts {
                 by_node: ahash::HashMap::default(),
                 earlier,
+                standing: BranchStanding::Undecided,
             }),
         }))
     }
@@ -222,32 +277,113 @@ impl BranchParts {
 
     /// The newest incarnation before this one in which `node` holds a part.
     pub(in crate::runtime) fn earlier_holding(&self, node: &NodeRef) -> Option<BranchParts> {
-        let earlier = self.0.held.lock().earlier.clone()?;
-        earlier.holding(node)
+        self.earlier()?.holding(node)
     }
 
-    /// Drop the links to earlier incarnations that hold nothing any more, so their containers
-    /// are released once no unit refers to them.
-    pub(in crate::runtime) fn unlink_empty_earlier(&self) {
-        let mut current = self.clone();
-        loop {
-            let next = {
-                let mut held = current.0.held.lock();
-                while let Some(earlier) = held.earlier.clone() {
-                    let earlier_held = earlier.0.held.lock();
-                    if !earlier_held.by_node.is_empty() {
-                        break;
-                    }
-                    let skipped = earlier_held.earlier.clone();
-                    drop(earlier_held);
-                    held.earlier = skipped;
+    /// The container of the incarnation linked behind this one.
+    pub(in crate::runtime) fn earlier(&self) -> Option<BranchParts> {
+        self.0.held.lock().earlier.clone()
+    }
+
+    /// The part `relay` holds in this incarnation.
+    pub(in crate::runtime) fn relay_part(&self, relay: &NodeRef) -> Option<RelayPart> {
+        self.0.held.lock().by_node.get(relay)?.relay().cloned()
+    }
+
+    /// Use the part `relay` holds in this incarnation, installing the one `create` makes when it
+    /// holds none or one that has already left its branch. The new part starts from what the
+    /// container knows about the branch. The container's lock is held meanwhile, so `create` must
+    /// not wait.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "one binding's synchronous creation of the relay's part under the branch's \
+                      bounded lock"
+        )
+    )]
+    pub(in crate::runtime) fn use_or_install_relay_part(
+        &self,
+        relay: &NodeRef,
+        create: impl FnOnce(BranchStanding) -> RelayPart,
+    ) -> PartUse {
+        let mut held = self.0.held.lock();
+        if let Some(part) = held.by_node.get(relay).and_then(NodePart::relay)
+            && let Some(used) = part.begin_use()
+        {
+            return used;
+        }
+        let part = create(held.standing);
+        let used = part
+            .begin_use()
+            .assured("a part made here has not been in its branch yet, so it cannot have left it");
+        let left = held.by_node.insert(relay.clone(), NodePart::Relay(part));
+        drop(held);
+        // The part that left its branch may have been the last handle to what it still held.
+        drop(left);
+        used
+    }
+
+    /// Take exactly `part`, which `relay` holds in this incarnation or an earlier one, out of its
+    /// container.
+    pub(in crate::runtime) fn take_relay_part(&self, relay: &NodeRef, part: &RelayPart) {
+        let mut current = Some(self.clone());
+        while let Some(parts) = current {
+            let taken = {
+                let mut held = parts.0.held.lock();
+                let holds = held
+                    .by_node
+                    .get(relay)
+                    .and_then(NodePart::relay)
+                    .is_some_and(|stored| stored.same(part));
+                if holds {
+                    held.by_node.remove(relay)
+                } else {
+                    None
                 }
-                held.earlier.clone()
             };
-            let Some(next) = next else {
+            if taken.is_some() {
                 return;
-            };
-            current = next;
+            }
+            current = parts.earlier();
+        }
+    }
+
+    /// Take in what the owner's table says about this incarnation now, and tell its relay parts.
+    /// Each part is told outside the container's lock, because one that nothing uses any more
+    /// leaves its container at once.
+    pub(in crate::runtime) fn follow(&self, standing: BranchStanding) {
+        let relays = {
+            let mut held = self.0.held.lock();
+            if held.standing == standing {
+                return;
+            }
+            held.standing = standing;
+            held.relays()
+        };
+        for relay in relays {
+            if let Some(part) = self.relay_part(&relay) {
+                part.follow(standing);
+            }
+        }
+    }
+
+    /// End every relay part of this incarnation as `end` says. They stay here until the container
+    /// goes, and each is ended outside its lock, as in [`Self::follow`].
+    pub(super) fn end_relay_parts(&self, end: RelayEnd) {
+        let relays = self.0.held.lock().relays();
+        for relay in relays {
+            if let Some(part) = self.relay_part(&relay) {
+                part.end(end);
+            }
+        }
+    }
+
+    /// Tell every incarnation before this one that it ended.
+    pub(in crate::runtime) fn end_earlier(&self) {
+        let mut current = self.earlier();
+        while let Some(parts) = current {
+            parts.follow(BranchStanding::Ended);
+            current = parts.earlier();
         }
     }
 }

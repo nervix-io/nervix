@@ -30,31 +30,12 @@ pub(super) enum ReingestorError {
     AcceptedInputClock,
 }
 
-/// Where the task of one reingestor input reads its relay's batches from.
-pub(super) enum ReingestorInputConsumer {
-    /// A consumer the relay boundary builder of a new execution registered for the input.
-    Registered(RelayRuntimeFanIn),
-    /// The services of a running relay, which register the input's consumer only once every input
-    /// of the start is bound. A relay refuses attached delivery while a registered consumer has no
-    /// receiver, so a start that fails must not register one.
-    Deferred(Arc<RelayBoundaryServices>),
-}
-
-impl ReingestorInputConsumer {
-    fn attach(self, mode: AckMode) -> RelayRuntimeFanIn {
-        match self {
-            Self::Registered(receiver) => receiver,
-            Self::Deferred(services) => services.add_local_runtime_consumer(mode),
-        }
-    }
-}
-
 /// One reingestor input this node runs, before its programs are bound: the reingestor's plan, the
-/// input relay, and where its task reads that relay's batches from.
+/// input relay, and the registration its task reads that relay's batches through.
 pub(super) struct PlannedReingestorInput {
     pub(super) plan: Arc<ReingestorPlan>,
     pub(super) input: ReingestorInputPlan,
-    pub(super) consumer: ReingestorInputConsumer,
+    pub(super) receiver: RelayRuntimeFanIn,
 }
 
 /// The parametrized entrypoints and input tasks of the reingestors one build started.
@@ -584,7 +565,7 @@ impl Runtime {
     /// one task per input relay with that input's programs bound.
     ///
     /// Every entrypoint template is prepared and every input bound before anything starts, so a
-    /// start that fails leaves no entrypoint or task running and registers no deferred consumer.
+    /// start that fails leaves no entrypoint or task running.
     pub(super) fn start_reingestor_runtimes(
         &self,
         deps: ExecutionBuildDeps<'_>,
@@ -592,10 +573,10 @@ impl Runtime {
         relays: RelayRuntimeHandles<'_>,
         inputs: Vec<PlannedReingestorInput>,
     ) -> error_stack::Result<ReingestorRuntimes, EntrypointBindingError> {
-        /// One input bound for this node, with where its task will read its relay.
+        /// One input bound for this node, with the registration its task will read its relay through.
         struct BoundInput {
             bound: BoundReingestorInput,
-            consumer: ReingestorInputConsumer,
+            receiver: RelayRuntimeFanIn,
         }
 
         let mut templates_by_reingestor =
@@ -604,7 +585,7 @@ impl Runtime {
         for PlannedReingestorInput {
             plan,
             input,
-            consumer,
+            receiver,
         } in inputs
         {
             if !templates_by_reingestor.contains_key(&plan.name) {
@@ -622,7 +603,7 @@ impl Runtime {
                 &input,
                 self.data_plane_settings().immediate_flush_minimum(),
             )?;
-            bound_inputs.push(BoundInput { bound, consumer });
+            bound_inputs.push(BoundInput { bound, receiver });
         }
 
         let mut runtimes = ReingestorRuntimes::default();
@@ -637,7 +618,7 @@ impl Runtime {
                 .insert(identifier, entrypoints.runtimes);
             senders_by_reingestor.insert(reingestor, entrypoints.senders);
         }
-        for BoundInput { bound, consumer } in bound_inputs {
+        for BoundInput { bound, receiver } in bound_inputs {
             let senders = senders_by_reingestor
                 .get(&bound.reingestor)
                 .verified("the entrypoints of every bound reingestor were started above");
@@ -649,7 +630,6 @@ impl Runtime {
                 );
                 route_senders.insert(route.route.relay.clone(), sender.clone());
             }
-            let receiver = consumer.attach(bound.mode);
             let identity = NodeRef::new(ModelKind::Reingestor, ModelName::from(&bound.reingestor));
             let task = self.spawn_reingestor_task(
                 deps.domain,

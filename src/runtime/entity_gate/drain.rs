@@ -27,7 +27,7 @@ use crate::runtime_drain_count::DrainCountObserver;
 struct DrainOwners {
     counters: Vec<Arc<NodeQuiesceCounters>>,
     roots: Vec<Arc<AckRootTracker>>,
-    /// What the relays hold in transit on this node, and the relays whose readers free room.
+    /// What the relays hold in transit on this node, and the relays whose readers take batches.
     transits: Vec<Arc<RelayTransit>>,
     relays: Vec<RelayBoundaryFanout>,
 }
@@ -73,6 +73,9 @@ impl DrainOwners {
         }
         for transit in &self.transits {
             counts.push(transit.drain_count().observe());
+        }
+        for relay in &self.relays {
+            counts.push(relay.shared().unread().observe());
         }
         counts
     }
@@ -184,17 +187,6 @@ impl Runtime {
             let owners = self.entity_drain_owners(scope);
             let mut last_flush = None;
             let counts = owners.observe(purpose);
-            let consumer_releases = owners
-                .relays
-                .iter()
-                .flat_map(|relay| {
-                    let consumers = relay.consumers();
-                    [
-                        consumers.attached_runtime_consumers.observe_releases(),
-                        consumers.detached_runtime_consumers.observe_releases(),
-                    ]
-                })
-                .collect::<Vec<_>>();
             loop {
                 nervix_primitives::task::consume_budget().await;
                 let ended = operation.lease_changed.notified();
@@ -204,11 +196,6 @@ impl Runtime {
                 let mut changed = counts
                     .iter()
                     .map(|count| count.signal().notified())
-                    .chain(
-                        consumer_releases
-                            .iter()
-                            .map(|releases| releases.signal().notified()),
-                    )
                     .collect::<FuturesUnordered<_>>();
 
                 require_authority(purpose, coordination, domain)?;
@@ -217,9 +204,6 @@ impl Runtime {
                 // publisher can see the registration and wake the wait.
                 for count in &counts {
                     count.synchronize();
-                }
-                for releases in &consumer_releases {
-                    releases.synchronize();
                 }
                 let status = {
                     let current = self.inner.entity_gate_holds.get(coordination);

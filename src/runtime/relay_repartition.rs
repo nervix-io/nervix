@@ -2,12 +2,12 @@
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Deciding which installed relays a revision repartitions, ending their owner tasks,
-//!   building their services for the new unit set on the same fan-out with the same subscribers,
-//!   installing them in the domain's routing and starting the owner task of each unit of the new
-//!   count this node owns.
-//! - **Depends on.** The installed execution and its relay services, the revision's activation
-//!   plan, branch presences and the relay owner task.
+//! - **Owns.** Deciding which installed relays a revision repartitions, ending this node's
+//!   ownership of their units, building their services for the new unit set on the same fan-out with
+//!   the same subscribers, installing them in the domain's routing and taking ownership of each unit
+//!   of the new count this node owns.
+//! - **Depends on.** The installed execution and its relay services, and the revision's activation
+//!   plan.
 //! - **Must not know.** Plexus text, transaction planning, consensus, or how keys move between
 //!   units after the activation.
 
@@ -28,7 +28,7 @@ use std::collections::BTreeSet;
 
 use error_stack::ResultExt as _;
 use meticulous::OptionExt as _;
-use nervix_models::{ClusterNodeName, DomainName, ModelKind, ModelName, NodeRef, RelayName, Unit};
+use nervix_models::{ClusterNodeName, DomainName, ModelKind, ModelName, NodeRef, RelayName};
 use nervix_primitives::sync::Arc;
 
 use super::{
@@ -57,50 +57,11 @@ pub(super) fn relay_transitions(
     transitions
 }
 
-/// The relay consumers the installed execution registered, as a swap withdraws them from the
-/// services they count in before their replacements register.
-pub(super) struct InstalledRegistrations<'a> {
-    installed: Option<&'a ExecutionRevision>,
-    repartitioned: &'a BTreeSet<RelayName>,
-}
-
-impl<'a> InstalledRegistrations<'a> {
-    pub(super) fn new(
-        installed: Option<&'a ExecutionRevision>,
-        repartitioned: &'a BTreeSet<RelayName>,
-    ) -> Self {
-        Self {
-            installed,
-            repartitioned,
-        }
-    }
-
-    /// Whether the installed consumer of `relay` registered for `unit` of `entity`, or for the
-    /// whole relay when `unit` is absent, still counts in the relay's current services. A
-    /// repartitioned relay's services replaced the ones it counted in, and a unit holding only
-    /// keys the previous count placed there read a dormant audience counted by none.
-    pub(super) fn counts(&self, relay: &RelayName, entity: &NodeRef, unit: Option<Unit>) -> bool {
-        if self.repartitioned.contains(relay) {
-            return false;
-        }
-        let Some(unit) = unit else {
-            return true;
-        };
-        match self
-            .installed
-            .and_then(|installed| installed.nodes.get(entity))
-        {
-            Some(node) => !node.is_holding_unit(unit),
-            None => true,
-        }
-    }
-}
-
 impl Runtime {
     /// Gives every relay whose parametrizer's partition count `revision` changes new boundary
     /// services for the new count, and returns those relays. The swap's gate holds every producer
-    /// and consumer of them; the swap replaces those entities next, and they register with the new
-    /// services.
+    /// and consumer of them; the swap replaces those entities next, and moves their registrations to
+    /// the units of the new count.
     pub(super) async fn repartition_relays(
         &self,
         domain: &DomainName,
@@ -136,43 +97,14 @@ impl Runtime {
         for (relay, previous) in repartitioned {
             nervix_primitives::task::consume_budget().await;
             let step = journal.record(RelayRepartitionSwap::new(relay.name.clone()));
-            let owner_tasks = {
+            let owners = {
                 let Some(mut execution) = self.inner.executions.get_mut(domain) else {
                     return Err(execution_unavailable());
                 };
-                let units = execution
-                    .relay_owner_tasks
-                    .keys()
-                    .filter(|owned| owned.relay == relay.name)
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let mut tasks = Vec::with_capacity(units.len());
-                for owned in units {
-                    if let Some(task) = execution.relay_owner_tasks.remove(&owned) {
-                        tasks.push((owned.unit, task));
-                    }
-                }
-                tasks
+                execution.take_relay_unit_owners(&relay.name)
             };
-            // Every owner ends, even after one fails as it drains: each is waited for until it has
-            // ended, and a restore starts each of them again.
-            let mut drain_failure = None;
-            for (unit, task) in owner_tasks {
-                nervix_primitives::task::consume_budget().await;
-                let stopped = task.stop(self.graceful_task_stop()).await;
-                journal.step(step).record_owner_stopped(unit);
-                if let Err(error) = stopped
-                    && drain_failure.is_none()
-                {
-                    drain_failure = Some(error);
-                }
-            }
-            if let Some(error) = drain_failure {
-                return Err(error
-                    .change_context(ExecutionBuildError::DrainRelay {
-                        relay: relay.name.clone(),
-                    })
-                    .change_context(build()));
+            for owner in owners {
+                journal.step(step).record_owner_stopped(owner.unit());
             }
             let node = revision
                 .nodes
@@ -216,21 +148,15 @@ impl Runtime {
                 if !services.declares_unit(unit) {
                     continue;
                 }
-                let task = self
-                    .spawn_relay_owner_task(
-                        domain,
-                        &relay.name,
-                        unit,
-                        services.clone(),
-                        relay.parametrization.parametrizer().cloned(),
-                    )
+                let owner = self
+                    .own_relay_unit(domain, &relay.name, unit, &services)
                     .change_context_lazy(build)?;
                 let Some(mut execution) = self.inner.executions.get_mut(domain) else {
                     return Err(execution_unavailable());
                 };
                 execution
-                    .relay_owner_tasks
-                    .insert(RelayUnitRef::new(relay.name.clone(), unit), task);
+                    .relay_unit_owners
+                    .insert(RelayUnitRef::new(relay.name.clone(), unit), owner);
                 journal.step(step).record_owner_started(unit);
             }
             replaced.insert(relay.name.clone());

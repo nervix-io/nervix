@@ -21,9 +21,9 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::{Arbitrary, Domain, Entropy};
 use nervix_execution::{ChargedBytes, Executor, MemoryClass};
 use nervix_models::{
-    ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, DomainName, RelayName,
-    RemoteAckOutcome, RemoteAckRegistration, RemoteAckResolution, RemoteRuntimeElementValue,
-    RemoteRuntimeField, RemoteRuntimeRecordMetadata, RemoteRuntimeValue,
+    AckMode, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, DomainName, ModelName, NodeRef,
+    RelayName, RemoteAckOutcome, RemoteAckRegistration, RemoteAckResolution,
+    RemoteRuntimeElementValue, RemoteRuntimeField, RemoteRuntimeRecordMetadata, RemoteRuntimeValue,
 };
 use nervix_primitives::sync::StdArc;
 use rkyv::{rancor::Error as RkyvError, util::AlignedVec};
@@ -36,7 +36,8 @@ use super::{
 };
 use crate::{
     PoolClass, RelayAdmissionStatus, RelayDelivery, RelayGrantRefusal, RelayMessagePosition,
-    RelayPayload, RelayPayloadKind, RelayPayloadRoute, TransportError,
+    RelayPayload, RelayPayloadBranch, RelayPayloadRoute, RoutedReader, RoutedRelayBatch,
+    RoutedSessions, SessionHandOver, TransportError,
 };
 
 /// Decode `bytes` as a receiver does: within room for the decoded value as large as the body,
@@ -64,6 +65,9 @@ const CASE_BYTES: usize = 2048;
 
 /// The most rows one generated relay payload describes.
 const ROWS: usize = 6;
+
+/// The most readers one generated routed payload names.
+const READERS: usize = 3;
 
 /// The most fields one generated branch key holds.
 const KEY_FIELDS: usize = 3;
@@ -272,11 +276,24 @@ impl ExactValue {
             }
         }
     }
+}
 
-    /// A whole branch key, field by field in its order.
-    fn key(key: &nervix_models::RemoteBranchKey) -> nervix_models::BranchKeyFields<(String, Self)> {
-        key.clone()
-            .map_fields(|field| (field.name, Self::of(&field.value)))
+/// A payload's branch with its key field by field, in the fields' order.
+#[derive(Debug, PartialEq)]
+struct ExactBranch {
+    incarnation: u64,
+    key: nervix_models::BranchKeyFields<(String, ExactValue)>,
+}
+
+impl ExactBranch {
+    fn of(branch: &RelayPayloadBranch) -> Self {
+        Self {
+            incarnation: branch.incarnation(),
+            key: branch
+                .clone()
+                .into_key()
+                .map_fields(|field| (field.name, ExactValue::of(&field.value))),
+        }
     }
 }
 
@@ -292,7 +309,7 @@ fn assert_same_metadata(actual: &RelayMetadata, expected: &RelayMetadata) {
     );
     assert_eq!(
         actual.route, expected.route,
-        "the payload role and message position are kept"
+        "what the receiver does with the payload is kept"
     );
     assert_eq!(actual.domain, expected.domain, "the domain is kept");
     assert_eq!(actual.relay, expected.relay, "the relay is kept");
@@ -301,9 +318,9 @@ fn assert_same_metadata(actual: &RelayMetadata, expected: &RelayMetadata) {
         "the concrete relay unit is kept"
     );
     assert_eq!(
-        ExactValue::key(&actual.key),
-        ExactValue::key(&expected.key),
-        "the branch key is kept to the bit"
+        actual.branch.as_ref().map(ExactBranch::of),
+        expected.branch.as_ref().map(ExactBranch::of),
+        "the branch keeps its lifetime, and its key to the bit"
     );
     assert_eq!(
         actual.metadata, expected.metadata,
@@ -357,15 +374,17 @@ impl WireCase {
         let status_choice = arbitrary.entropy().byte() % 8;
         let outcome_choice = arbitrary.entropy().byte() % 4;
         let answer_accepts = arbitrary.entropy().flag();
-        let kind = arbitrary.entropy().pick([
-            RelayPayloadKind::Routed,
-            RelayPayloadKind::SubscriptionFanout,
-            RelayPayloadKind::Ingress,
+        let route = arbitrary.entropy().pick([
+            GeneratedRoute::Ingress,
+            GeneratedRoute::Routed(RoutedSessions::ReadAlong),
+            GeneratedRoute::Routed(RoutedSessions::Served),
+            GeneratedRoute::SubscriptionFanout(SessionHandOver::Awaited),
+            GeneratedRoute::SubscriptionFanout(SessionHandOver::Offered),
         ]);
         let class = arbitrary.entropy().pick(PoolClass::ALL);
         let slot = usize::from(arbitrary.entropy().byte()) % class.connections_per_peer();
         let binding_sequence = arbitrary.entropy().any_u64();
-        let key = branch_key(arbitrary);
+        let branch = payload_branch(arbitrary);
         let rows = arbitrary.entropy().count(ROWS);
         let mut metadata = Vec::with_capacity(rows);
         let mut acks = Vec::with_capacity(rows);
@@ -394,13 +413,21 @@ impl WireCase {
             nervix_models::RemoteAckTiming::from_parameters(&arbitrary.cluster_parameter_values());
         let decoded_bytes = arbitrary.entropy().any_u64();
         let delivery = delivery(arbitrary.entropy());
-        let route = match kind {
-            RelayPayloadKind::Routed => RelayPayloadRoute::Routed(RelayMessagePosition::new(
-                delivery.channel_incarnation,
-                delivery.sequence,
-            )),
-            RelayPayloadKind::SubscriptionFanout => RelayPayloadRoute::SubscriptionFanout,
-            RelayPayloadKind::Ingress => RelayPayloadRoute::Ingress,
+        let route = match route {
+            GeneratedRoute::Ingress => RelayPayloadRoute::Ingress,
+            GeneratedRoute::Routed(sessions) => {
+                RelayPayloadRoute::Routed(Box::new(RoutedRelayBatch {
+                    first: RelayMessagePosition::new(
+                        delivery.channel_incarnation,
+                        delivery.sequence,
+                    ),
+                    readers: readers(arbitrary),
+                    sessions,
+                }))
+            }
+            GeneratedRoute::SubscriptionFanout(hand_over) => {
+                RelayPayloadRoute::SubscriptionFanout(hand_over)
+            }
         };
         let payload = RelayPayload {
             ack_timing,
@@ -410,7 +437,7 @@ impl WireCase {
             domain: arbitrary.rule_name::<DomainName>(),
             relay: arbitrary.rule_name::<RelayName>(),
             unit: arbitrary.unit(),
-            key,
+            branch,
             batch_ipc: executor
                 .try_charge_owned(MemoryClass::Relay, body)
                 .assured("a bounded body fits the relay budget"),
@@ -521,13 +548,41 @@ fn registration(arbitrary: &mut Arbitrary<'_>) -> RemoteAckRegistration {
     }
 }
 
-/// A branch key as the wire carries it, or none. The wire carries whatever a peer wrote, so a
-/// field may hold any name, any datetime text, any decimal digits and any float bit pattern; the
-/// receiving runtime validates the key against what a branch is.
-fn branch_key(arbitrary: &mut Arbitrary<'_>) -> nervix_models::RemoteBranchKey {
-    if !arbitrary.entropy().flag() {
-        return nervix_models::RemoteBranchKey::Unparametrized;
+/// What a generated payload's route asks of its receiver, chosen before the parts that name it.
+#[derive(Clone, Copy)]
+enum GeneratedRoute {
+    Ingress,
+    Routed(RoutedSessions),
+    SubscriptionFanout(SessionHandOver),
+}
+
+/// The graph nodes a routed payload names, none included: the wire carries whatever a peer wrote.
+fn readers(arbitrary: &mut Arbitrary<'_>) -> Vec<RoutedReader> {
+    let count = arbitrary.entropy().count(READERS);
+    let mut readers = Vec::with_capacity(count);
+    for _ in 0..count {
+        let kind = arbitrary.model_kind();
+        let mode = if arbitrary.entropy().flag() {
+            AckMode::Attached
+        } else {
+            AckMode::Detached
+        };
+        readers.push(RoutedReader {
+            node: NodeRef::new(kind, arbitrary.rule_name::<ModelName>()),
+            mode,
+        });
     }
+    readers
+}
+
+/// The branch of a payload as the wire carries it, or none. The wire carries whatever a peer wrote,
+/// so a field may hold any name, any datetime text, any decimal digits and any float bit pattern;
+/// the receiving runtime validates the key against what a branch is.
+fn payload_branch(arbitrary: &mut Arbitrary<'_>) -> Option<RelayPayloadBranch> {
+    if !arbitrary.entropy().flag() {
+        return None;
+    }
+    let incarnation = arbitrary.entropy().any_u64();
     let count = arbitrary.entropy().count(KEY_FIELDS);
     let mut fields = Vec::with_capacity(count);
     for _ in 0..count {
@@ -536,23 +591,20 @@ fn branch_key(arbitrary: &mut Arbitrary<'_>) -> nervix_models::RemoteBranchKey {
             value: remote_value(arbitrary, VALUE_DEPTH),
         });
     }
-    if arbitrary.entropy().flag() {
-        nervix_models::RemoteBranchKey::Direct(fields.into())
+    let origin = if arbitrary.entropy().flag() {
+        None
     } else {
-        nervix_models::RemoteBranchKey::Inherited(Box::new(
-            nervix_models::InheritedRemoteBranchKey {
-                fields: fields.into(),
-                origin: nervix_models::InheritedPartitionOrigin {
-                    unit: arbitrary.unit(),
-                    partition: nervix_models::ExternalPartition::new(
-                        u32::try_from(arbitrary.entropy().up_to(u64::from(u32::MAX)))
-                            .verified("the draw is within u32"),
-                    ),
-                    epoch: nervix_models::PartitionEpochNumber::new(arbitrary.positive_u64()),
-                },
-            },
-        ))
-    }
+        Some(nervix_models::InheritedPartitionOrigin {
+            unit: arbitrary.unit(),
+            partition: nervix_models::ExternalPartition::new(
+                u32::try_from(arbitrary.entropy().up_to(u64::from(u32::MAX)))
+                    .verified("the draw is within u32"),
+            ),
+            epoch: nervix_models::PartitionEpochNumber::new(arbitrary.positive_u64()),
+        })
+    };
+    let key = nervix_models::RemoteBranchKey::parametrized(fields.into(), origin);
+    RelayPayloadBranch::new(key, incarnation)
 }
 
 fn remote_value(arbitrary: &mut Arbitrary<'_>, depth: u8) -> RemoteRuntimeValue {
@@ -911,11 +963,11 @@ fn a_grant_request_refused_for_a_registrar_frees_the_registrations_read_before_i
         metadata: RelayMetadata {
             ack_timing: nervix_models::RemoteAckTiming::default(),
             decoded_bytes: 0,
-            route: RelayPayloadRoute::Routed(RelayMessagePosition::new([1; 16], 0)),
+            route: RelayPayloadRoute::Ingress,
             domain: DomainName::parse("orders").assured("a literal domain name"),
             relay: RelayName::parse("accepted").assured("a literal relay name"),
             unit: nervix_models::Unit::SINGLE,
-            key: nervix_models::RemoteBranchKey::Unparametrized,
+            branch: None,
             metadata: Vec::new(),
             acks: vec![
                 Some(registered_by(1, "registrar-read-before-the-refused-one")),

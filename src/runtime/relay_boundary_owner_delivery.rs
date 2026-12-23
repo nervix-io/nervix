@@ -1,19 +1,20 @@
-//! Delivery of a relay batch to the owner of its relay unit on another node, and the gates a
-//! batch passes on its way into an owner's buffer.
+//! Delivery of a relay batch to the owner of its relay unit on another node.
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** How a batch passes the relay's gates into an owner's buffer: as a batch a producer
-//!   here made, or as one the relay already accepted, which another node delivered to the owner
-//!   here. One owner delivery of such a batch to an owner on another node, from its dispatch gates
-//!   through the storage of its acknowledgement records to its admission, and how it ends:
-//!   admitted, failed, or carried on to the unit's owner on its current route, after a route
-//!   change replaced the one it was sent on or the owner that route names returned to the cluster
-//!   it had left.
-//! - **Depends on.** The relay boundary's channels, routes and dispatch gates, the remote
+//! - **Owns.** One owner delivery of a batch a producer here made, from its turn on the branch's
+//!   channel through the relay's gates and the storage of its acknowledgement records to its
+//!   admission, and how it ends: admitted, failed, or carried on to the unit's owner on its current
+//!   route, after a route change replaced the one it was sent on or the owner that route names
+//!   returned to the cluster it had left.
+//! - **Depends on.** The relay part's channel to its owner, the unit's gates and routes, the remote
 //!   dispatcher, the interconnect's report of whether a send reached its receiver and of whether
 //!   membership lists that receiver, and whether this node's intake closed because it stops.
 //! - **Must not know.** Plexus text, placement policy, transactions or connector internals.
+//!
+//! Such a delivery holds no permit of a gate: it only starts none while a gate is closed. One that is
+//! under way when a hold closes the gates waits at the owner's own gates, and a hold that moves the
+//! owner ends its channel, after which the batch goes on to the owner that replaces it.
 
 #![cfg_attr(
     nervix_lint,
@@ -32,7 +33,9 @@
 )]
 
 use super::*;
-use crate::runtime::{relay_channel::RelayDispatchPermit, remote_dispatch::RemoteDispatchError};
+use crate::runtime::{
+    relay_sending::Sending, relay_unit::OwnerRoute, remote_dispatch::RemoteDispatchError,
+};
 
 /// How a delivery of a batch to the owner of its relay unit on another node ended.
 #[derive(Debug)]
@@ -48,15 +51,15 @@ pub(in crate::runtime) enum OwnerDelivery {
     Rerouted(Box<RelayRecordBatch>),
 }
 
-/// What ended the wait of a delivery whose owner left the cluster before any send of the delivery
-/// reached that owner.
-enum DepartedOwnerWait {
-    /// The delivery's channel ended: the route change that replaces the owner retired it, or the
+/// What ended the wait of a delivery whose receiver left the cluster before any send of the delivery
+/// reached that node.
+pub(in crate::runtime) enum DepartedReceiverWait {
+    /// The delivery's channel ended: the route change that replaces the receiver retired it, or the
     /// delivery's producer ended.
     ChannelEnded,
-    /// Membership lists the owner live again.
-    OwnerReturned,
-    /// This node is stopping. No route that replaces the owner is awaited: when every node stops,
+    /// Membership lists the receiver live again.
+    ReceiverReturned,
+    /// This node is stopping. No route that replaces the receiver is awaited: when every node stops,
     /// failover publishes none, and a stopping node's save holds its installation turn, so none
     /// would reach the node while it saves.
     NodeStopping,
@@ -64,123 +67,12 @@ enum DepartedOwnerWait {
     BoundPassed,
 }
 
-/// How a batch passes the relay's gates on its way into an owner's buffer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::runtime) enum OwnerEntry {
-    /// A producer's batch, which every engaged gate holds back.
-    Produced,
-    /// A batch another node delivered to the relay's owner here and was told this node took in.
-    /// The relay already accepted it, so it passes the gates as the owner's own fan-out does: only
-    /// a hold that changes the routes the relay hands its batches on by keeps it back, and a hold
-    /// that waits for the relay to empty lets it through, so the relay empties by taking it in and
-    /// handing it on.
-    Accepted,
-}
-
-/// The permits a batch holds while it passes the relay's gates, as its [`OwnerEntry`] takes them.
-pub(super) enum OwnerEntryPermits<'gate> {
-    Produced {
-        _unit: Option<RelayDispatchPermit<'gate>>,
-        _relay: RelayDispatchPermit<'gate>,
-        _branches: Vec<OwnedRelayDispatchPermit>,
-    },
-    Accepted {
-        _permits: OwnerHandOnPermits,
-    },
-}
-
-/// Where the batch of one delivery to an owner on another node comes from. A producer's lifetime
-/// belongs only to a batch a producer here made, so a batch the relay already accepted never
-/// carries one.
-#[derive(Clone, Copy)]
-enum OwnerDeliverySource<'token> {
-    /// A producer here made the batch. When the producer has a lifetime of its own, its end also
-    /// ends the delivery's waits for the relay's gates and for its channel.
-    Producer {
-        lifetime: Option<&'token CancellationToken>,
-    },
-    /// Another node delivered the batch to the relay's owner here, and the relay accepted it; a
-    /// route change moved the owner before this node's buffer took it in. No producer here can end
-    /// the delivery's waits.
-    Accepted,
-}
-
-impl<'token> OwnerDeliverySource<'token> {
-    /// How the batch passes the relay's gates on this node.
-    fn entry(self) -> OwnerEntry {
-        match self {
-            Self::Producer { .. } => OwnerEntry::Produced,
-            Self::Accepted => OwnerEntry::Accepted,
-        }
-    }
-
-    /// The producer lifetime that also ends the delivery's waits, when the batch has one.
-    fn producer_lifetime(self) -> Option<&'token CancellationToken> {
-        match self {
-            Self::Producer { lifetime } => lifetime,
-            Self::Accepted => None,
-        }
-    }
-}
-
 impl RelayBoundaryServices {
-    /// Takes the permits `entry` passes the relay's gates with on its way into the owner's buffer
-    /// of `unit`, on this node or on another: a producer's batch enters the gate of `unit`, the
-    /// relay's gate `relay_gate` and the gates of its branch, and a batch the relay already accepted
-    /// takes the hand-on of the first two, as the owner's fan-out does.
-    pub(super) async fn pass_owner_gates<'gate>(
-        &'gate self,
-        relay_gate: &'gate RelayDispatchGate,
-        unit: Unit,
-        key: &Option<BranchKey>,
-        entry: OwnerEntry,
-    ) -> OwnerEntryPermits<'gate> {
-        match entry {
-            OwnerEntry::Produced => {
-                let unit_permit = match self.unit_dispatch_gate(unit) {
-                    Some(gate) => Some(gate.acquire_dispatch().await),
-                    None => None,
-                };
-                let relay_permit = relay_gate.acquire_dispatch().await;
-                let branch_permits = self.fanout.acquire_branch_dispatch_gates(key).await;
-                OwnerEntryPermits::Produced {
-                    _unit: unit_permit,
-                    _relay: relay_permit,
-                    _branches: branch_permits,
-                }
-            }
-            OwnerEntry::Accepted => {
-                let permits = self
-                    .acquire_owner_hand_on(unit, None)
-                    .await
-                    .verified("a wait that no owner's stop ends returns only once it took hand-on");
-                OwnerEntryPermits::Accepted { _permits: permits }
-            }
-        }
-    }
-
-    /// Takes in a batch another node delivered to this relay's owner here, as a node's handler of
-    /// that delivery does: what counts the batch before the handler reports its admission, and its
-    /// entry into the owner's buffer once it has.
-    #[cfg(all(test, feature = "shuttle"))]
-    pub(super) fn inject_owner_delivery<'a>(
-        &'a self,
-        unit: Unit,
-        batch: &'a RelayRecordBatch,
-    ) -> impl std::future::Future<Output = RelayDispatchResult> + 'a {
-        let received = self.begin_received_admission(unit);
-        async move {
-            let _received = received;
-            self.enqueue_owner_batch_as(batch, unit, OwnerEntry::Accepted)
-                .await
-        }
-    }
-
-    /// Delivers `batch` to the owner of `unit` on another node.
+    /// Delivers a producer's batch to the owner that `route` names on another node.
     ///
     /// The owner reports the batch's records alive to their sources once it has admitted them, and
     /// not before. Until then this node holds them on their sources' behalf, so it reports them
-    /// alive itself while the delivery waits for its gates, its channel, the storage of its
+    /// alive itself while the delivery waits for its channel, the relay's gates, the storage of its
     /// records, a grant, the owner's admission or the route that replaces an owner that left the
     /// cluster before the delivery reached it. An ingestor's `ACK TIMEOUT` therefore measures how
     /// long its records make no progress, not how long they take to reach their owner.
@@ -190,132 +82,70 @@ impl RelayBoundaryServices {
             bounded,
             reason = "the retained channel serializes sequence and publication changes",
             key = "delivery channel incarnation and sequence",
-            bound = "one admitted delivery is serialized against channel replacement and its \
-                     dispatch gate"
+            bound = "one admitted delivery is serialized against channel replacement"
         )
     )]
-    pub(in crate::runtime) async fn dispatch_to_owner(
+    pub(in crate::runtime) async fn deliver_to_owner(
         &self,
-        domain: &DomainName,
-        relay: &RelayName,
-        batch: &RelayRecordBatch,
-        unit: Unit,
-    ) -> OwnerDelivery {
-        let branch = self.channels.bind_relay(&batch.key, unit);
-        self.dispatch_to_owner_through(domain, relay, unit, batch, &branch, None)
-            .await
-    }
-
-    /// Moves `batch` on to the owner of `unit` on another node: another node delivered it to the
-    /// relay's owner here, and the route moved the owner before this node's buffer took it in. The
-    /// relay already accepted the batch, so it passes this node's gates as the owner's fan-out does,
-    /// see [`OwnerEntry::Accepted`], and this node counts it until the owner it moves on to has
-    /// counted it in turn.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            bounded,
-            reason = "the retained channel serializes sequence and publication changes",
-            key = "delivery channel incarnation and sequence",
-            bound = "one admitted delivery is serialized against channel replacement and its \
-                     dispatch gate"
-        )
-    )]
-    pub(in crate::runtime) async fn forward_accepted_to_owner(
-        &self,
-        domain: &DomainName,
-        relay: &RelayName,
-        batch: &RelayRecordBatch,
-        unit: Unit,
-    ) -> OwnerDelivery {
-        let branch = self.channels.bind_relay(&batch.key, unit);
-        self.remote_ack_timing
-            .keep_alive_while_pending(
-                batch,
-                self.deliver_to_owner(
-                    domain,
-                    relay,
-                    unit,
-                    batch,
-                    &branch,
-                    OwnerDeliverySource::Accepted,
-                ),
-            )
-            .await
-    }
-
-    /// Delivers `batch` to the owner of `unit` on another node through the channels of the branch
-    /// incarnation `branch`, as [`Self::dispatch_to_owner`] does, for the producer whose own
-    /// lifetime `producer_lifetime` names when it has one.
-    pub(super) async fn dispatch_to_owner_through(
-        &self,
-        domain: &DomainName,
-        relay: &RelayName,
-        unit: Unit,
-        batch: &RelayRecordBatch,
-        branch: &RelayBranchChannels,
-        producer_lifetime: Option<&CancellationToken>,
+        sending: Sending<'_>,
+        route: &StdArc<OwnerRoute>,
     ) -> OwnerDelivery {
         self.remote_ack_timing
-            .keep_alive_while_pending(
-                batch,
-                self.deliver_to_owner(
-                    domain,
-                    relay,
-                    unit,
-                    batch,
-                    branch,
-                    OwnerDeliverySource::Producer {
-                        lifetime: producer_lifetime,
-                    },
-                ),
-            )
+            .keep_alive_while_pending(sending.batch, self.send_to_owner(sending, route))
             .await
     }
 
-    async fn deliver_to_owner(
+    async fn send_to_owner(
         &self,
-        domain: &DomainName,
-        relay: &RelayName,
-        unit: Unit,
-        batch: &RelayRecordBatch,
-        branch: &RelayBranchChannels,
-        source: OwnerDeliverySource<'_>,
+        sending: Sending<'_>,
+        route: &StdArc<OwnerRoute>,
     ) -> OwnerDelivery {
+        let Sending {
+            domain,
+            relay,
+            part,
+            batch,
+            producer,
+            ..
+        } = sending;
         // A batch on its way to the relay's owner on another node waits for that owner to take
         // it, through every gate, encoding and attempt, until the delivery ends.
-        let _waiting = self.fanout.held_messages().wait_for_room(batch);
-        let dispatch_gate = self.fanout.dispatch_gate();
-        let producer_lifetime = source.producer_lifetime();
-        let permits = self.pass_owner_gates(&dispatch_gate, unit, &batch.key, source.entry());
-        let permits = match producer_lifetime {
-            Some(lifetime) => lifetime.run_until_cancelled(permits).await,
-            None => Some(permits.await),
-        };
-        let Some(permits) = permits else {
-            return reject_owner_delivery(batch, RelayRefusal::ProducerLifetimeEnded);
-        };
-        let Some(owner_node) = self.owner_of(unit) else {
-            return reject_owner_delivery(batch, RelayRefusal::OwnerUnavailable);
-        };
+        let _waiting = part.unit().relay().held_messages().wait_for_room(batch);
         let Some(dispatcher) = &self.remote_dispatcher else {
             return reject_owner_delivery(batch, RelayRefusal::OwnerDispatcherUnavailable);
         };
-        if owner_node == *dispatcher.local_node_id() {
-            // A route change that the gates held this delivery back for moved the unit to this
-            // node. Its owner buffer here takes the batch.
-            return OwnerDelivery::Rerouted(Box::new(batch.clone()));
-        }
-        // The channel is taken under the gates, so it belongs to the route the owner above was
-        // read from, including a route change the gates held this delivery back for.
-        let ingress_slot = branch.ingress();
-        let channel = RelayDeliveryChannel::new(&ingress_slot, producer_lifetime);
-        let Some(slot) = channel
+        let slot = part.ingress(route);
+        let channel = RelayDeliveryChannel::new(&slot, producer);
+        // The delivery keeps its turn on the channel until it ends, so the branch's batches reach
+        // their owner in the order in which their senders got here.
+        let Some(_turn) = channel
             .while_producer_lives(channel.slot.lock_for_delivery())
             .await
             .flatten()
         else {
-            return self.end_unsent_owner_delivery(unit, branch, batch, channel);
+            return end_unsent_owner_delivery(batch, channel);
+        };
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            // A closed gate starts no delivery. No permit is kept on the way: whoever closed a
+            // gate would wait for a delivery that itself waits for the owner.
+            let closed = match part.unit().try_pass_gates(part.fingerprint()) {
+                Ok(_) => break,
+                Err(closed) => closed,
+            };
+            nervix_primitives::select! {
+                biased;
+                () = channel.cancelled() => return end_unsent_owner_delivery(batch, channel),
+                () = closed.wait_open() => {}
+            }
+        }
+        if channel.is_cancelled() {
+            return end_unsent_owner_delivery(batch, channel);
+        }
+        // A graph change that closed the gates installs the unit's owner before it opens them, so a
+        // unit without one now has none.
+        let Some(owner_node) = route.owner() else {
+            return reject_owner_delivery(batch, RelayRefusal::OwnerUnavailable);
         };
         // The delivery's records are stored before its body is encoded, so a delivery that waits
         // for room to store them holds no encoded body meanwhile.
@@ -327,13 +157,7 @@ impl RelayBoundaryServices {
             .map(RemoteDispatcher::forwarded_ack)
             .collect();
         let storage = dispatcher
-            .store_pending_acks(
-                &owner_node,
-                forwarded,
-                deadline,
-                timing,
-                channel.cancelled(),
-            )
+            .store_pending_acks(owner_node, forwarded, deadline, timing, channel.cancelled())
             .await;
         let mut remote_acks = match storage {
             Ok(RemoteAckStorage::Stored(registrations)) => registrations,
@@ -344,7 +168,7 @@ impl RelayBoundaryServices {
                 for forwarded in unstored {
                     forwarded.ack_success();
                 }
-                return self.end_unsent_owner_delivery(unit, branch, batch, channel);
+                return end_unsent_owner_delivery(batch, channel);
             }
             Err(error) => {
                 warn!(
@@ -381,7 +205,7 @@ impl RelayBoundaryServices {
         let delivery = channel.slot.next_delivery_with_policy(remote_acks.timing());
         let admission_result = dispatcher
             .dispatch_sliced_relay_payload(
-                &owner_node,
+                owner_node,
                 RelayPayload {
                     ack_timing: remote_acks.timing(),
                     decoded_bytes: crate::runtime_schema::batch_payload_bytes(batch.batch.batch()),
@@ -389,8 +213,8 @@ impl RelayBoundaryServices {
                     route: RelayPayloadRoute::Ingress,
                     domain: domain.clone(),
                     relay: relay.clone(),
-                    unit,
-                    key: BranchKey::to_remote_key(&batch.key),
+                    unit: part.unit().unit(),
+                    branch: part.payload_branch(batch),
                     batch_ipc,
                     metadata: batch.metadata.to_remote(),
                     acks: remote_acks.registrations().to_vec(),
@@ -425,23 +249,20 @@ impl RelayBoundaryServices {
             // it, and this node has not installed the route that replaces that owner yet, which
             // failover publishes and every node installs on its own. Nothing of the delivery
             // reached the owner, so it waits for that route, or for the owner's return, within its
-            // admission bound, unless this node is stopping. It gives its channel and its dispatch
-            // gates back first: the installation of that route, or of any other change, takes
-            // them without waiting for this delivery.
-            drop(slot);
-            drop(permits);
+            // admission bound, unless this node is stopping. It keeps its turn meanwhile, so the
+            // batches behind it stay behind it. No installation waits for the turn.
             match dispatcher
-                .wait_for_departed_owner(&owner_node, channel, deadline)
+                .wait_for_departed_receiver(owner_node, channel, deadline)
                 .await
             {
-                DepartedOwnerWait::ChannelEnded => {}
-                DepartedOwnerWait::OwnerReturned => owner_returned = true,
-                DepartedOwnerWait::NodeStopping => {
+                DepartedReceiverWait::ChannelEnded => {}
+                DepartedReceiverWait::ReceiverReturned => owner_returned = true,
+                DepartedReceiverWait::NodeStopping => {
                     error = error.change_context(RemoteDispatchError::ReceiverLeftWhileStopping {
                         target: owner_node.clone(),
                     });
                 }
-                DepartedOwnerWait::BoundPassed => {
+                DepartedReceiverWait::BoundPassed => {
                     error = error.change_context(RemoteDispatchError::AdmissionTotalTimeout {
                         target: owner_node.clone(),
                         timeout: timing.remote_relay_total_timeout,
@@ -449,14 +270,13 @@ impl RelayBoundaryServices {
                 }
             }
         }
-        if let RemoteDispatchError::Unreached { .. } = error.current_context()
+        if error.current_context().nothing_admitted()
             && (channel.slot.cancellation().is_cancelled() || owner_returned)
             && !channel.producer_ended()
-            && branch.is_live()
         {
             // A route change retired the channel, or the owner the delivery had named returned to
-            // the cluster it had left, while nothing of the delivery reached that owner. The rows
-            // no owner admitted go to the unit's owner on its current route instead.
+            // the cluster it had left, and that owner certainly admitted none of these rows. They go
+            // to the unit's owner on its current route instead.
             debug!(
                 domain = domain.as_str(),
                 relay = relay.as_str(),
@@ -464,7 +284,7 @@ impl RelayBoundaryServices {
                 named_owner = %owner_node,
                 owner_returned,
                 rows = remaining,
-                "relay batch that reached no owner goes to its unit's owner on the current route"
+                "relay batch that no owner admitted goes to its unit's owner on the current route"
             );
             remote_acks.release_unadmitted();
             return OwnerDelivery::Rerouted(unadmitted);
@@ -487,44 +307,26 @@ impl RelayBoundaryServices {
         let cause = error.change_context(RelayRefusal::RemoteAdmission);
         OwnerDelivery::Failed(RelayRejection::new(*unadmitted, cause))
     }
-
-    /// Ends a delivery whose channel ended before the delivery sent anything on it. While a route
-    /// change is being installed for the unit of a live branch, and the producer still lives, the
-    /// batch goes to the owner that change installs: the change holds the unit's dispatch gate, so
-    /// the next delivery waits for it there. Otherwise the producer, the channel's branch or its
-    /// relay ended, and the batch fails.
-    fn end_unsent_owner_delivery(
-        &self,
-        unit: Unit,
-        branch: &RelayBranchChannels,
-        batch: &RelayRecordBatch,
-        channel: RelayDeliveryChannel<'_>,
-    ) -> OwnerDelivery {
-        if !channel.producer_ended() && branch.is_live() && self.dispatch_is_fenced(unit) {
-            return OwnerDelivery::Rerouted(Box::new(batch.clone()));
-        }
-        reject_owner_delivery(batch, channel.cancellation_refusal())
-    }
 }
 
 impl RemoteDispatcher {
-    /// Waits, for a delivery that found `owner` gone from membership before any send of the
-    /// delivery reached that owner, until the delivery can carry on or must end: `channel` ends,
-    /// as the route change that replaces the owner or the end of the delivery's producer ends it,
-    /// membership lists `owner` live again, this node is stopping, or `deadline`, the delivery's
+    /// Waits, for a delivery that found `receiver` gone from membership before any send of the
+    /// delivery reached that node, until the delivery can carry on or must end: `channel` ends, as
+    /// the route change that replaces the receiver or the end of the delivery's producer ends it,
+    /// membership lists `receiver` live again, this node is stopping, or `deadline`, the delivery's
     /// admission bound, passes. A node already stopping ends the wait at once.
-    async fn wait_for_departed_owner(
+    pub(in crate::runtime) async fn wait_for_departed_receiver(
         &self,
-        owner: &ClusterNodeName,
+        receiver: &ClusterNodeName,
         channel: RelayDeliveryChannel<'_>,
         deadline: nervix_primitives::time::Instant,
-    ) -> DepartedOwnerWait {
+    ) -> DepartedReceiverWait {
         nervix_primitives::select! {
             biased;
-            () = channel.cancelled() => DepartedOwnerWait::ChannelEnded,
-            () = self.interconnect.target_returned(owner) => DepartedOwnerWait::OwnerReturned,
-            () = self.node_stops() => DepartedOwnerWait::NodeStopping,
-            () = nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", nervix_primitives::time::sleep_until(deadline)) => DepartedOwnerWait::BoundPassed,
+            () = channel.cancelled() => DepartedReceiverWait::ChannelEnded,
+            () = self.interconnect.target_returned(receiver) => DepartedReceiverWait::ReceiverReturned,
+            () = self.node_stops() => DepartedReceiverWait::NodeStopping,
+            () = nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", nervix_primitives::time::sleep_until(deadline)) => DepartedReceiverWait::BoundPassed,
         }
     }
 
@@ -540,6 +342,18 @@ impl RemoteDispatcher {
              seen is not needed",
         );
     }
+}
+
+/// Ends a delivery whose channel ended before the delivery sent anything on it. The batch goes to the
+/// owner that the unit's current route names, unless the producer itself ended.
+fn end_unsent_owner_delivery(
+    batch: &RelayRecordBatch,
+    channel: RelayDeliveryChannel<'_>,
+) -> OwnerDelivery {
+    if channel.producer_ended() {
+        return reject_owner_delivery(batch, RelayRefusal::ProducerLifetimeEnded);
+    }
+    OwnerDelivery::Rerouted(Box::new(batch.clone()))
 }
 
 /// Fails every record of an owner delivery for `refusal` and gives them back with it, as

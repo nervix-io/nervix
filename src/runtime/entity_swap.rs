@@ -31,18 +31,33 @@ use super::{
     },
     ingestor_start::RetiringIngestorInput,
     partition_claims::UnitPartitionTransition,
-    relay_repartition::InstalledRegistrations,
     *,
 };
 
-/// What every per-kind replacement of one swap reads: the domain, the revision it applies, the
-/// registrations installed before it and this node's identity.
+/// What every per-kind replacement of one swap reads: the domain, the revision it applies, the one
+/// it replaces and this node's identity.
 #[derive(Clone, Copy)]
-pub(super) struct EntitySwapContext<'s, 'r> {
+pub(super) struct EntitySwapContext<'s> {
     pub(super) domain: &'s DomainName,
     pub(super) revision: &'s Arc<ExecutionRevision>,
-    pub(super) registrations: &'s InstalledRegistrations<'r>,
+    /// The revision the domain's execution ran before the swap.
+    pub(super) installed: Option<&'s ExecutionRevision>,
     pub(super) local_node_id: Option<&'s ClusterNodeName>,
+}
+
+impl EntitySwapContext<'_> {
+    /// What `owner` read on this node before the swap.
+    pub(super) fn inputs_before(&self, owner: &NodeUnitRef) -> UnitInputs {
+        match self.installed {
+            Some(installed) => UnitInputs::of(installed, owner, self.local_node_id),
+            None => UnitInputs::none(owner.node.clone()),
+        }
+    }
+
+    /// What `owner` reads on this node once the swap has replaced it.
+    pub(super) fn inputs_after(&self, owner: &NodeUnitRef) -> UnitInputs {
+        UnitInputs::of(self.revision, owner, self.local_node_id)
+    }
 }
 
 /// What a swap finishes only once nothing else of it can fail: deleting state that only the
@@ -66,9 +81,9 @@ enum SwapStatePurge {
 pub(super) struct ProcessorUnitAttach {
     owner: NodeUnitRef,
     step: EntitySwapStepIndex<ProcessorUnitSwap>,
-    had_old_task: bool,
+    before: UnitInputs,
+    after: UnitInputs,
     replacement: Option<ProcessorReplacementPlan>,
-    old_spec: Arc<ParametrizedProcessorNodeSpec>,
 }
 
 /// The replacement a processor unit starts where it runs on this node.
@@ -160,7 +175,6 @@ impl Runtime {
     pub(super) fn complete_deferred_swap_work(
         &self,
         domain: &DomainName,
-        registrations: &InstalledRegistrations<'_>,
         deferred: DeferredSwapWork,
         journal: &mut EntitySwapJournal,
     ) -> error_stack::Result<(), RuntimeError> {
@@ -190,7 +204,7 @@ impl Runtime {
             }
         }
         for attach in processor_units {
-            self.attach_processor_unit(domain, registrations, attach, journal)?;
+            self.attach_processor_unit(domain, attach, journal)?;
         }
         Ok(())
     }
@@ -199,7 +213,7 @@ impl Runtime {
     /// placement follow whether `revision` materializes the relay.
     pub(super) async fn swap_relay_entity(
         &self,
-        context: EntitySwapContext<'_, '_>,
+        context: EntitySwapContext<'_>,
         entity: &NodeRef,
         journal: &mut EntitySwapJournal,
         deferred: &mut DeferredSwapWork,
@@ -207,7 +221,7 @@ impl Runtime {
         let EntitySwapContext {
             domain,
             revision,
-            registrations,
+            installed: _,
             local_node_id,
         } = context;
         let build = || RuntimeError::build_domain_execution(domain);
@@ -303,15 +317,14 @@ impl Runtime {
         // has ended, and a restore starts each of them again.
         let mut stop_failure = None;
         for task in previous_state_task {
-            let unit = task.unit;
+            let owner = NodeUnitRef::new(entity.clone(), task.unit);
             let stopped = task.stop(self.graceful_task_stop()).await;
-            let withdrawn = registrations.counts(&relay, entity, Some(unit));
-            if withdrawn {
-                services.remove_local_unit_runtime_consumer(AckMode::Detached, unit);
-            }
-            journal
-                .step(step)
-                .record_state_task_stopped(unit, withdrawn);
+            journal.step(step).record_state_task_stopped(owner.unit);
+            self.withdraw_unit_inputs(
+                domain,
+                &context.inputs_before(&owner),
+                &context.inputs_after(&owner),
+            );
             if let Err(error) = stopped
                 && stop_failure.is_none()
             {
@@ -383,13 +396,12 @@ impl Runtime {
                 .cloned();
             let mut state_tasks = Vec::with_capacity(states.len());
             for (unit, state) in states {
-                let (receiver, registered) = if desired_node.is_holding_unit(unit) {
-                    (services.dormant_unit_fan_in(AckMode::Detached, unit), None)
+                let receiver = if desired_node.is_holding_unit(unit) {
+                    services.fanout.dormant_fan_in()
                 } else {
-                    (
-                        services.add_local_unit_runtime_consumer(AckMode::Detached, unit),
-                        Some(services.clone()),
-                    )
+                    services
+                        .fanout
+                        .register_unit_reader(entity, AckMode::Detached, unit)
                 };
                 let task = self.spawn_relay_state_task(
                     domain,
@@ -401,10 +413,10 @@ impl Runtime {
                         parametrizer: parametrizer.clone(),
                         receiver,
                         transition: UnitPartitionTransition::of(desired_node, unit),
-                        parked_capacity: services.owner_capacity(),
+                        parked_capacity: services.capacity().get(),
                     },
                 );
-                state_tasks.push((unit, task, registered));
+                state_tasks.push((unit, task));
             }
             if let Some(mut execution) = self.inner.executions.get_mut(domain) {
                 for (unit, tasks) in placement.tasks {
@@ -413,13 +425,14 @@ impl Runtime {
                         .insert(NodeUnitRef::new(entity.clone(), unit), tasks);
                     journal.step(step).record_installed(unit);
                 }
-                for (unit, task, registered) in state_tasks {
+                for (unit, task) in state_tasks {
                     execution
                         .relay_state_tasks
                         .insert(RelayUnitRef::new(relay.clone(), unit), task);
+                    let owner = NodeUnitRef::new(entity.clone(), unit);
                     journal
                         .step(step)
-                        .record_state_task_started(unit, registered);
+                        .record_state_task_started(unit, context.inputs_after(&owner));
                 }
             }
         }
@@ -438,7 +451,7 @@ impl Runtime {
     /// starts only once this node holds what it reads from, such as its Kafka DOMAIN offsets.
     pub(super) async fn swap_ingestor_entity(
         &self,
-        context: EntitySwapContext<'_, '_>,
+        context: EntitySwapContext<'_>,
         entity: &NodeRef,
         retiring_ingestors: &mut BTreeMap<IngestorName, RetiringIngestorInput>,
         journal: &mut EntitySwapJournal,
@@ -477,7 +490,7 @@ impl Runtime {
     /// and its routes finish their deliveries, with no limit of their own. The swap has already
     /// held the reingestor's input relays, so nothing new reaches it, and holds none of the relays
     /// it delivers into: it stops the reingestors it replaces upstream first, before its main
-    /// hold.
+    /// hold. Its registrations stay, for its replacement to read on through.
     pub(super) async fn stop_swapped_reingestor(
         &self,
         domain: &DomainName,
@@ -511,17 +524,17 @@ impl Runtime {
                 })
                 .change_context(build()));
             };
-            let Some(old_plan) = execution
+            if execution
                 .revision
                 .entrypoints
                 .reingestor(&reingestor)
-                .cloned()
-            else {
+                .is_none()
+            {
                 return Err(Report::new(ExecutionBuildError::MissingInstalledNode {
                     node: entity.clone(),
                 })
                 .change_context(build()));
-            };
+            }
             let old_tasks = execution
                 .reingestor_tasks
                 .remove(entity)
@@ -532,16 +545,6 @@ impl Runtime {
                 .unwrap_or_default();
             if !old_tasks.is_empty() || !old_entrypoints.is_empty() {
                 journal.step(step).record_previous_stopped();
-            }
-            // The swap repartitions no relay before its main hold, so the consumer each task
-            // registered still counts in the current services of its input relay.
-            if !old_tasks.is_empty() {
-                for input in &old_plan.inputs {
-                    if let Some(services) = execution.relay_services.get(&input.relay) {
-                        services.remove_local_runtime_consumer(old_plan.mode);
-                        journal.step(step).record_withdrawn(input.relay.clone());
-                    }
-                }
             }
             RetiredReingestor {
                 tasks: old_tasks,
@@ -564,12 +567,16 @@ impl Runtime {
     /// where this node runs it. The swap stopped the previous reingestor before its main hold.
     pub(super) async fn swap_reingestor_entity(
         &self,
-        domain: &DomainName,
+        context: EntitySwapContext<'_>,
         entity: &NodeRef,
-        revision: &Arc<ExecutionRevision>,
-        local_node_id: Option<&ClusterNodeName>,
         journal: &mut EntitySwapJournal,
     ) -> error_stack::Result<(), RuntimeError> {
+        let EntitySwapContext {
+            domain,
+            revision,
+            installed: _,
+            local_node_id,
+        } = context;
         let build = || RuntimeError::build_domain_execution(domain);
         let entrypoints = &revision.entrypoints;
         let reingestor = ReingestorName::from(&entity.identifier);
@@ -594,7 +601,11 @@ impl Runtime {
         self.hold_or_fail_entity_swap(domain, entity, local_node_id)
             .await?;
 
+        let owner = NodeUnitRef::new(entity.clone(), Unit::SINGLE);
+        let after = context.inputs_after(&owner);
+        self.withdraw_unit_inputs(domain, &context.inputs_before(&owner), &after);
         if Self::scheduled_node_executes_locally(desired_node, local_node_id) {
+            journal.step(step).record_replacement(after);
             let (routing, shutdown) = {
                 let Some(execution) = self.inner.executions.get(domain) else {
                     return Err(reingestor_swap_unavailable());
@@ -602,7 +613,6 @@ impl Runtime {
                 (execution.routing.staged(), execution.shutdown.clone())
             };
             let mut inputs = Vec::with_capacity(desired_plan.inputs.len());
-            let mut registered = Vec::with_capacity(desired_plan.inputs.len());
             for input in &desired_plan.inputs {
                 let Some(services) = routing.relay_services.get(&input.relay) else {
                     return Err(Report::new(ExecutionBuildError::MissingRelayBoundary {
@@ -610,11 +620,10 @@ impl Runtime {
                     })
                     .change_context(build()));
                 };
-                registered.push(services.clone());
                 inputs.push(PlannedReingestorInput {
                     plan: desired_plan.clone(),
                     input: input.clone(),
-                    consumer: ReingestorInputConsumer::Deferred(services.clone()),
+                    receiver: services.fanout.register_reader(entity, desired_plan.mode),
                 });
             }
             let runtimes = self
@@ -628,9 +637,6 @@ impl Runtime {
                 )
                 .change_context(ExecutionBuildError::StartReingestors)
                 .change_context_lazy(build)?;
-            journal
-                .step(step)
-                .record_replacement(desired_plan.mode, registered);
             let Some(mut execution) = self.inner.executions.get_mut(domain) else {
                 return Err(reingestor_swap_unavailable());
             };
@@ -774,7 +780,7 @@ impl Runtime {
     /// this node.
     pub(super) async fn swap_processor_entity(
         &self,
-        context: EntitySwapContext<'_, '_>,
+        context: EntitySwapContext<'_>,
         entity: &NodeRef,
         state_purges: &BTreeMap<NodeRef, Vec<nervix_models::StatePurge>>,
         replace_all: bool,
@@ -784,7 +790,7 @@ impl Runtime {
         let EntitySwapContext {
             domain,
             revision,
-            registrations,
+            installed: _,
             local_node_id,
         } = context;
         let build = || RuntimeError::build_domain_execution(domain);
@@ -810,7 +816,7 @@ impl Runtime {
         else {
             return Err(missing_desired());
         };
-        let old_spec = {
+        let installed_here = {
             let Some(execution) = self.inner.executions.get(domain) else {
                 return Err(processor_swap_unavailable());
             };
@@ -818,14 +824,14 @@ impl Runtime {
                 .revision
                 .processors
                 .processor(entity.kind, &entity.identifier)
-                .cloned()
+                .is_some()
         };
-        let Some(old_spec) = old_spec else {
+        if !installed_here {
             return Err(Report::new(ExecutionBuildError::MissingInstalledNode {
                 node: entity.clone(),
             })
             .change_context(build()));
-        };
+        }
         // The change aspects own which node-local state a swap invalidates, so the runtime
         // applies that contract rather than re-deriving it per processor kind. A purge deletes
         // state the previous task reads, so it waits until nothing else of the swap can fail, and
@@ -947,47 +953,50 @@ impl Runtime {
                 holding: desired_node.is_holding_unit(unit),
             });
             let attach = ProcessorUnitAttach {
+                before: context.inputs_before(&owner),
+                after: context.inputs_after(&owner),
                 owner,
                 step,
-                had_old_task,
                 replacement,
-                old_spec: old_spec.clone(),
             };
             if purges_state {
                 deferred.attach_later(attach);
             } else {
-                self.attach_processor_unit(domain, registrations, attach, journal)?;
+                self.attach_processor_unit(domain, attach, journal)?;
             }
         }
         Ok(())
     }
 
-    /// Starts the replacement of a processor unit whose previous task handed its branches over:
-    /// the unit's input registrations move to the replacement, which takes those branches.
+    /// Starts the replacement of a processor unit whose previous task handed its branches over. The
+    /// replacement takes those branches, and reads on through the registrations the unit keeps.
     pub(super) fn attach_processor_unit(
         &self,
         domain: &DomainName,
-        registrations: &InstalledRegistrations<'_>,
         attach: ProcessorUnitAttach,
         journal: &mut EntitySwapJournal,
     ) -> error_stack::Result<(), RuntimeError> {
         let build = || RuntimeError::build_domain_execution(domain);
+        let unavailable = || {
+            Report::new(ExecutionBuildError::ExecutionUnavailable {
+                step: ExecutionStep::ProcessorSwap,
+            })
+            .change_context(build())
+        };
         let ProcessorUnitAttach {
             owner,
             step,
-            had_old_task,
+            before,
+            after,
             replacement,
-            old_spec,
         } = attach;
-        let Some(mut execution) = self.inner.executions.get_mut(domain) else {
-            return Err(Report::new(ExecutionBuildError::ExecutionUnavailable {
-                step: ExecutionStep::ProcessorSwap,
-            })
-            .change_context(build()));
-        };
+        // Every input has its relay before any registration moves.
         let replacement = match replacement {
             Some(plan) => {
-                let mut boundaries = Vec::with_capacity(plan.spec.spec.input_relays.len());
+                let Some(execution) = self.inner.executions.get(domain) else {
+                    return Err(unavailable());
+                };
+                let mut fanouts = Vec::with_capacity(plan.spec.spec.input_relays.len());
                 for relay in &plan.spec.spec.input_relays {
                     let Some(services) = execution.relay_services.get(relay) else {
                         return Err(Report::new(ExecutionBuildError::MissingRelayBoundary {
@@ -995,49 +1004,39 @@ impl Runtime {
                         })
                         .change_context(build()));
                     };
-                    boundaries.push((relay.clone(), services.clone()));
+                    fanouts.push((relay.clone(), services.fanout.clone()));
                 }
-                Some((plan, boundaries))
+                Some((plan, fanouts))
             }
             None => None,
         };
-        let unit_swap = journal.step(step);
-        if had_old_task {
-            for relay in &old_spec.spec.input_relays {
-                if let Some(services) = execution.relay_services.get(relay)
-                    && registrations.counts(relay, &owner.node, Some(owner.unit))
-                {
-                    services.remove_local_unit_runtime_consumer(old_spec.spec.mode, owner.unit);
-                    unit_swap.record_withdrawn(relay.clone());
-                }
-            }
-        }
-        let Some((plan, boundaries)) = replacement else {
+        self.withdraw_unit_inputs(domain, &before, &after);
+        let Some((plan, fanouts)) = replacement else {
             return Ok(());
         };
+        journal.step(step).record_replacement(after);
         let mode = plan.spec.spec.mode;
-        let mut inputs = Vec::with_capacity(boundaries.len());
-        let mut registered = Vec::with_capacity(boundaries.len());
-        for (relay, services) in boundaries {
+        let mut inputs = Vec::with_capacity(fanouts.len());
+        for (relay, fanout) in fanouts {
             let input = if plan.holding {
-                services.dormant_unit_fan_in(mode, owner.unit)
+                fanout.dormant_fan_in()
             } else {
-                let input = services.add_local_unit_runtime_consumer(mode, owner.unit);
-                registered.push(services);
-                input
+                fanout.register_unit_reader(&owner.node, mode, owner.unit)
             };
             inputs.push((relay, input));
         }
+        let Some(mut execution) = self.inner.executions.get_mut(domain) else {
+            return Err(unavailable());
+        };
         let task = spawn_processor_node_runtime_with_handoffs(
             ProcessorRuntimeContext::new(self.clone(), domain.clone()),
             &execution.shutdown,
             plan.template,
             inputs,
-            unit_swap.take_handoffs(),
+            journal.step(step).take_handoffs(),
             self.inner.branch_expiration_scan_interval,
         );
         execution.node_tasks.insert(owner, task);
-        unit_swap.record_replacement(mode, registered);
         Ok(())
     }
 }

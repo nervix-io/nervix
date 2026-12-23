@@ -375,7 +375,7 @@ Feature: A stop waits for every part of the graph it ends, however long that par
       """
 
   @unit_stop_waits_enforced
-  Scenario Outline: STOP ENFORCE AFTER 0s ends a relay's owner tasks at once, however long they would take to end, on <cluster_size> nodes
+  Scenario Outline: STOP ENFORCE AFTER 0s ends deduplicator branches at once, however long they would take to finish, on <cluster_size> nodes
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -424,8 +424,8 @@ Feature: A stop waits for every part of the graph it ends, however long that par
       key={"tenant":"acme"} | "id":"a1"
       key={"tenant":"globex"} | "id":"g1"
       """
-    # The owner tasks would take five minutes to end, far longer than any grace a task had.
-    When every owner task of relay "readings" takes "5m" to end its stop
+    # The branches would take five minutes to finish, far longer than any grace a task had.
+    When every branch of deduplicator "unique_ids" takes "5m" to finish its stop
     When within "20s" these Plexus commands complete on the leader node
       """
       STOP ENFORCE AFTER 0s;

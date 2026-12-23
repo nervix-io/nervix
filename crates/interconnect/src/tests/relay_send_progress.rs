@@ -26,11 +26,11 @@ fn progress_payload(sender: &ClusterNodeName, sequence: u64) -> RelayPayload {
             channel_incarnation: [93; 16],
             sequence,
         },
-        route: crate::RelayPayloadRoute::Routed(crate::RelayMessagePosition::new([1; 16], 0)),
+        route: crate::RelayPayloadRoute::Ingress,
         domain: DomainName::parse("progress").expect("the fixture domain is valid"),
         relay: RelayName::parse("records").expect("the fixture relay is valid"),
         unit: nervix_models::Unit::SINGLE,
-        key: nervix_models::RemoteBranchKey::Unparametrized,
+        branch: None,
         batch_ipc: Executor::default()
             .try_charge_owned(MemoryClass::Relay, vec![7; 8])
             .expect("an eight-byte body fits the relay budget"),

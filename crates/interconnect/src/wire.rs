@@ -37,7 +37,7 @@ use rkyv::{
 
 use super::{
     PoolClass, RelayAdmissionStatus, RelayDelivery, RelayGrantRefusal, RelayPayload,
-    RelayPayloadRoute, TransportError,
+    RelayPayloadBranch, RelayPayloadRoute, TransportError,
 };
 
 #[cfg_attr(
@@ -60,8 +60,8 @@ const INITIAL_MESSAGE_CHARGE: u64 = 4 * 1024;
     )
 )]
 pub const WIRE_CONTRACT: WireContractFingerprint = WireContractFingerprint::from_digest([
-    0x81, 0x47, 0xb5, 0x1a, 0x75, 0xed, 0x01, 0x11, 0xae, 0xc7, 0x8c, 0xa3, 0xe5, 0x0a, 0xe4, 0xed,
-    0x5b, 0xf2, 0x2e, 0x5b, 0x3e, 0xb2, 0x2d, 0x50, 0x84, 0x3c, 0xb9, 0xae, 0xa8, 0xde, 0xd5, 0xc1,
+    0x99, 0xe2, 0xa7, 0x2b, 0xa0, 0x1f, 0xeb, 0x5f, 0xe5, 0xe4, 0x28, 0x00, 0x64, 0x1b, 0xef, 0x0b,
+    0x00, 0x27, 0xba, 0xdd, 0xba, 0xa9, 0xc8, 0xfd, 0x9b, 0x99, 0xe3, 0xad, 0x3b, 0xc4, 0xa6, 0xda,
 ]);
 
 /// The first message of every connection: who dials, for which pool, and everything the dialing
@@ -201,7 +201,7 @@ pub(crate) struct RelayMetadata {
     pub(crate) domain: nervix_models::DomainName,
     pub(crate) relay: nervix_models::RelayName,
     pub(crate) unit: nervix_models::Unit,
-    pub(crate) key: nervix_models::RemoteBranchKey,
+    pub(crate) branch: Option<RelayPayloadBranch>,
     pub(crate) metadata: Vec<nervix_models::RemoteRuntimeRecordMetadata>,
     pub(crate) acks: Vec<Option<nervix_models::RemoteAckRegistration>>,
     pub(crate) admission: Option<nervix_models::RemoteAckRegistration>,
@@ -212,11 +212,11 @@ impl RelayMetadata {
         Self {
             ack_timing: payload.ack_timing,
             decoded_bytes: payload.decoded_bytes,
-            route: payload.route,
+            route: payload.route.clone(),
             domain: payload.domain.clone(),
             relay: payload.relay.clone(),
             unit: payload.unit,
-            key: payload.key.clone(),
+            branch: payload.branch.clone(),
             metadata: payload.metadata.clone(),
             acks: payload.acks.clone(),
             admission: payload.admission.clone(),
@@ -236,7 +236,7 @@ impl RelayMetadata {
             domain: self.domain,
             relay: self.relay,
             unit: self.unit,
-            key: self.key,
+            branch: self.branch,
             batch_ipc,
             metadata: self.metadata,
             acks: self.acks,

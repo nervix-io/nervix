@@ -34,8 +34,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use nervix_interconnect::entity_drop::{DropReportAnswer, DroppedRelayMessages, NodeDropReport};
 use nervix_models::{DiscardedWork, DiscardedWorkKind, NodeRef};
 
-use super::{relay_repartition::InstalledRegistrations, scheduled_node::PlacementTasks, *};
-use crate::emitter_execution_plan::EmitterInputUnits;
+use super::{scheduled_node::PlacementTasks, *};
 
 /// What one dropped entity's runtime on this node released as done when it was destroyed,
 /// counted by kind. A kind it held nothing of is absent.
@@ -253,10 +252,10 @@ impl Runtime {
     /// Destroys at once every entity this node's running execution of `domain` runs that
     /// `desired` no longer declares, and records what each discarded under `revision`.
     ///
-    /// Each entity leaves the relays it reads before it is destroyed, so no publication counts it
-    /// any more, and its share of every message it held, or that reaches it until it has left, is
-    /// released as done. A dropped relay goes last: the registry drops every producer and consumer
-    /// of a relay with it. The entities that stay keep running; nothing here pauses, drains or
+    /// Each entity leaves the relays it reads as it is destroyed, and its share of every message it
+    /// held, or that still reaches it, is released as done. A dropped relay goes last: the registry
+    /// drops every producer and consumer of a relay with it, and the relay reports the messages
+    /// none of them had taken. The entities that stay keep running; nothing here pauses, drains or
     /// flushes them.
     pub(in crate::runtime) async fn destroy_dropped_entities(
         &self,
@@ -296,19 +295,17 @@ impl Runtime {
             entities = dropped.len(),
             "destroying the entities a revision dropped"
         );
-        let unchanged = BTreeSet::new();
-        let registrations = InstalledRegistrations::new(Some(installed.as_ref()), &unchanged);
         let mut discarded = NodeDropReport::default();
         for entity in &dropped {
             nervix_primitives::task::consume_budget().await;
             let released = match entity.kind {
                 ModelKind::Emitter => {
-                    self.destroy_dropped_emitter(domain, &installed, entity, &registrations)
+                    self.destroy_dropped_emitter(domain, &installed, entity)
                         .await
                 }
                 ModelKind::Ingestor => self.destroy_dropped_ingestor(domain, desired, entity).await,
                 ModelKind::Reingestor => {
-                    self.destroy_dropped_reingestor(domain, &installed, entity, &registrations)
+                    self.destroy_dropped_reingestor(domain, &installed, entity)
                         .await
                 }
                 ModelKind::Generator => self.destroy_dropped_generator(domain, entity).await,
@@ -324,7 +321,7 @@ impl Runtime {
                 }
                 ModelKind::Lookup => self.destroy_dropped_lookup(domain, entity),
                 _ => {
-                    self.destroy_dropped_processor(domain, &installed, entity, &registrations)
+                    self.destroy_dropped_processor(domain, &installed, entity)
                         .await
                 }
             };
@@ -332,7 +329,7 @@ impl Runtime {
             self.stop_message_error_routes_of_node(domain, entity).await;
             self.forget_dropped_entity(domain, entity);
         }
-        self.withdraw_dropped_destinations(domain, &installed, &dropped);
+        self.withdraw_dropped_destinations(domain, dropped);
         if let Some(revision) = revision {
             self.record_drop(domain, revision, discarded);
         }
@@ -359,18 +356,28 @@ impl Runtime {
         tasks
     }
 
+    /// Ends what `owner`, a unit a drop destroyed, read under `installed` on this node.
+    fn withdraw_dropped_unit(
+        &self,
+        domain: &DomainName,
+        installed: &ExecutionRevision,
+        owner: &NodeUnitRef,
+    ) {
+        let dispatcher = self.inner.remote_dispatcher.load();
+        let local_node_id = dispatcher.as_deref().map(RemoteDispatcher::local_node_id);
+        self.withdraw_dropped_unit_inputs(
+            domain,
+            &UnitInputs::of(installed, owner, local_node_id),
+        );
+    }
+
     async fn destroy_dropped_processor(
         &self,
         domain: &DomainName,
         installed: &ExecutionRevision,
         entity: &NodeRef,
-        registrations: &InstalledRegistrations<'_>,
     ) -> DiscardedWorkCounts {
         let mut released = DiscardedWorkCounts::default();
-        let spec = installed
-            .processors
-            .processor(entity.kind, &entity.identifier)
-            .cloned();
         let (tasks, placements) = {
             let Some(mut execution) = self.inner.executions.get_mut(domain) else {
                 return released;
@@ -383,25 +390,14 @@ impl Runtime {
             }
             let mut tasks = Vec::with_capacity(owners.len());
             for owner in owners {
-                // The unit leaves its relays' counts before its task leaves their fan-outs.
-                if let Some(spec) = &spec {
-                    for relay in &spec.spec.input_relays {
-                        let Some(services) = execution.relay_services.get(relay) else {
-                            continue;
-                        };
-                        if registrations.counts(relay, entity, Some(owner.unit)) {
-                            services
-                                .remove_dropped_unit_runtime_consumer(spec.spec.mode, owner.unit);
-                        }
-                    }
-                }
                 if let Some(task) = execution.node_tasks.remove(&owner) {
-                    tasks.push(task);
+                    tasks.push((owner, task));
                 }
             }
             (tasks, Self::take_placement_tasks(&mut execution, entity))
         };
-        for task in tasks {
+        for (owner, task) in tasks {
+            nervix_primitives::task::consume_budget().await;
             match task.discard().await {
                 Ok(unit_released) => released.merge(unit_released),
                 Err(error) => warn!(
@@ -411,6 +407,7 @@ impl Runtime {
                     "a dropped processor unit ended without reporting what it released"
                 ),
             }
+            self.withdraw_dropped_unit(domain, installed, &owner);
         }
         for placement in placements {
             placement.abort().await;
@@ -423,13 +420,8 @@ impl Runtime {
         domain: &DomainName,
         installed: &ExecutionRevision,
         entity: &NodeRef,
-        registrations: &InstalledRegistrations<'_>,
     ) -> DiscardedWorkCounts {
         let mut released = DiscardedWorkCounts::default();
-        let plan = installed
-            .emitters
-            .emitter(&EmitterName::from(&entity.identifier))
-            .cloned();
         let tasks = {
             let Some(mut execution) = self.inner.executions.get_mut(domain) else {
                 return released;
@@ -442,35 +434,14 @@ impl Runtime {
             }
             let mut tasks = Vec::with_capacity(owners.len());
             for owner in owners {
-                // The unit leaves its relays' counts before its task leaves their fan-outs.
-                if let Some(plan) = &plan {
-                    for input in &plan.inputs {
-                        let Some(services) = execution.relay_services.get(&input.relay) else {
-                            continue;
-                        };
-                        if !registrations.counts(&input.relay, entity, None) {
-                            continue;
-                        }
-                        match plan.input_units(owner.unit, input) {
-                            EmitterInputUnits::WholeRelay => services
-                                .remove_dropped_unit_runtime_consumer(plan.mode, Unit::SINGLE),
-                            EmitterInputUnits::Units(relay_units) => {
-                                for relay_unit in relay_units {
-                                    services.remove_dropped_unit_runtime_consumer(
-                                        plan.mode, relay_unit,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
                 if let Some(task) = execution.emitter_tasks.remove(&owner) {
-                    tasks.push(task);
+                    tasks.push((owner, task));
                 }
             }
             tasks
         };
-        for task in tasks {
+        for (owner, task) in tasks {
+            nervix_primitives::task::consume_budget().await;
             match task.discard(self.graceful_task_stop()).await {
                 Some(unit_released) => released.merge(unit_released),
                 None => warn!(
@@ -479,6 +450,7 @@ impl Runtime {
                     "a dropped emitter unit ended without reporting what it released"
                 ),
             }
+            self.withdraw_dropped_unit(domain, installed, &owner);
         }
         released
     }
@@ -488,32 +460,13 @@ impl Runtime {
         domain: &DomainName,
         installed: &ExecutionRevision,
         entity: &NodeRef,
-        registrations: &InstalledRegistrations<'_>,
     ) -> DiscardedWorkCounts {
-        let plan = installed
-            .entrypoints
-            .reingestor(&ReingestorName::from(&entity.identifier))
-            .cloned();
         let (tasks, routes) = {
             let Some(mut execution) = self.inner.executions.get_mut(domain) else {
                 return DiscardedWorkCounts::default();
             };
-            // The reingestor's tasks leave their relays' counts before they leave the fan-outs.
-            let tasks = execution.reingestor_tasks.remove(entity);
-            if tasks.is_some()
-                && let Some(plan) = &plan
-            {
-                for input in &plan.inputs {
-                    let Some(services) = execution.relay_services.get(&input.relay) else {
-                        continue;
-                    };
-                    if registrations.counts(&input.relay, entity, None) {
-                        services.remove_dropped_unit_runtime_consumer(plan.mode, Unit::SINGLE);
-                    }
-                }
-            }
             (
-                tasks,
+                execution.reingestor_tasks.remove(entity),
                 execution
                     .parametrized_entrypoints
                     .remove(&entity.identifier),
@@ -523,9 +476,12 @@ impl Runtime {
         let released = self
             .discard_reingestor_tasks(domain, entity, tasks, self.graceful_task_stop())
             .await;
+        let owner = NodeUnitRef::new(entity.clone(), Unit::SINGLE);
+        self.withdraw_dropped_unit(domain, installed, &owner);
         // The reingestor's routes publish what they already built, as an entry point's routes do
         // when it ends, with no limit of their own.
         for route in routes.into_iter().flatten() {
+            nervix_primitives::task::consume_budget().await;
             route.stop(RouteStop::Finish).await;
         }
         released
@@ -624,28 +580,25 @@ impl Runtime {
         entity: &NodeRef,
     ) -> Vec<RelayMessageSpan> {
         let relay = RelayName::from(&entity.identifier);
-        let fanout = DomainNodeRef::new(domain.clone(), entity.clone());
-        let discarded = if let Some((_, fanout)) = self.inner.relay_boundary_fanouts.remove(&fanout)
-        {
-            let spans = fanout.held_messages().discard();
-            // The relay no longer exists, so its session subscriptions end here, as they end
-            // when a rebuild finds a relay no longer declared.
-            fanout.subscriptions().withdraw();
-            spans
-        } else {
-            Vec::new()
+        let key = DomainNodeRef::new(domain.clone(), entity.clone());
+        let Some((_, fanout)) = self.inner.relay_boundary_fanouts.remove(&key) else {
+            return Vec::new();
         };
-        let (owner_tasks, state_tasks, placements, services) = {
+        let discarded = fanout.held_messages().discard();
+        // The relay no longer exists, so its session subscriptions end here, as they end when a
+        // rebuild finds a relay no longer declared.
+        fanout.subscriptions().withdraw();
+        let (owners, state_tasks, placements) = {
             let Some(mut execution) = self.inner.executions.get_mut(domain) else {
+                fanout.end_execution(RelayEnd::Dropped);
                 return discarded;
             };
-            let owner_tasks = execution.take_relay_owner_tasks(&relay);
+            let owners = execution.take_relay_unit_owners(&relay);
             let state_tasks = execution.take_relay_state_tasks(&relay);
             let placements = Self::take_placement_tasks(&mut execution, entity);
             // The services stay registered, marked dropped, until the execution is rebuilt: a batch
             // another node sent before it applied the drop finds them and counts as done.
-            let services = execution.routing.relay_services.get(&relay).cloned();
-            if let Some(services) = &services {
+            if let Some(services) = execution.routing.relay_services.get(&relay) {
                 services.mark_dropped();
             }
             execution.routing.materialized_stream_specs.remove(&relay);
@@ -655,23 +608,13 @@ impl Runtime {
                 .materialized_stream_owner_nodes
                 .remove(&relay);
             execution.routing.relay_transitions.remove(&relay);
-            (owner_tasks, state_tasks, placements, services)
+            (owners, state_tasks, placements)
         };
+        drop(owners);
         // A drop is a hard operation: everything the relay held is already discarded and counted
-        // above, its services count a late batch as done, and its consumers left its fan-outs
-        // with their own drop, so its owner and state tasks hold nothing the drop waits for. They
-        // end at once, wherever they are, as an enforced stop ends them.
-        for task in owner_tasks {
-            nervix_primitives::task::consume_budget().await;
-            if let Err(error) = task.stop(TaskStopWait::Now).await {
-                warn!(
-                    domain = domain.as_str(),
-                    relay = relay.as_str(),
-                    error = %format_args!("{error:#}"),
-                    "a dropped relay's owner task did not stop cleanly"
-                );
-            }
-        }
+        // above, its services count a late batch as done, and its readers left it with their own
+        // drop, so its state tasks hold nothing the drop waits for. They end at once, wherever
+        // they are, as an enforced stop ends them.
         for task in state_tasks {
             nervix_primitives::task::consume_budget().await;
             if let Err(error) = task.stop(TaskStopWait::Now).await {
@@ -686,9 +629,9 @@ impl Runtime {
         for placement in placements {
             placement.abort().await;
         }
-        if let Some(services) = services {
-            services.retire_channels();
-        }
+        // Whoever still holds one of the relay's batches, or has one on its way to it, learns here
+        // that the relay counts it as done.
+        fanout.end_execution(RelayEnd::Dropped);
         discarded
     }
 
@@ -713,34 +656,17 @@ impl Runtime {
             .retain(|key, _| !(&key.entity.domain == domain && key.entity.node == *entity));
     }
 
-    /// Withdraws, from every relay this node owns, the remote consumers `dropped` names, so an
-    /// owner here stops routing to consumers a drop destroyed on another node. What it still
-    /// routes to is computed from the `installed` revision, so nothing else of the revision that
-    /// drops them is installed early: a unit it moves, or a consumer it adds or alters, waits for
-    /// the schedule application that installs it behind its dispatch fence. Owner routes stay as
-    /// they are for the same reason.
-    fn withdraw_dropped_destinations(
-        &self,
-        domain: &DomainName,
-        installed: &ExecutionRevision,
-        dropped: &[NodeRef],
-    ) {
-        let dispatcher = self.inner.remote_dispatcher.load_full();
-        let Some(local_node_id) = dispatcher.as_deref().map(RemoteDispatcher::local_node_id) else {
-            return;
-        };
-        let left_out = dropped.iter().cloned().collect::<HashSet<_>>();
-        let remaining =
-            Self::remote_runtime_consumers_leaving_out(installed, local_node_id, &left_out);
+    /// Ends, for every relay on this node, the routes to the readers `dropped` names on other nodes,
+    /// so nothing more is sent to a reader a drop destroyed there. Nothing else of the revision
+    /// that drops them is installed early: a unit it moves, or a reader it adds or alters, waits for
+    /// the schedule application that installs it behind the relays' gates.
+    fn withdraw_dropped_destinations(&self, domain: &DomainName, dropped: Vec<NodeRef>) {
+        let dropped = dropped.into_iter().collect::<HashSet<_>>();
         let Some(execution) = self.inner.executions.get(domain) else {
             return;
         };
-        for (relay, services) in &execution.relay_services {
-            let relay_remaining = match remaining.get(relay) {
-                Some(consumers) => consumers.clone(),
-                None => Vec::new(),
-            };
-            services.withdraw_dropped_remote_runtime_consumers(relay_remaining);
+        for services in execution.relay_services.values() {
+            services.withdraw_dropped_remote_runtime_consumers(&dropped);
         }
     }
 }

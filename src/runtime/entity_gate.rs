@@ -1292,13 +1292,13 @@ impl Runtime {
         relays
     }
 
-    /// Engages the whole-relay gate of every relay in `relays`, holding back what `hold` names.
+    /// Closes this node's gates before every relay in `relays`, for what `hold` keeps back.
     pub(in crate::runtime) fn engage_entity_gates(
         &self,
         domain: &DomainName,
         relays: &[RelayName],
         lease: EntityGateLease<'_>,
-        hold: RelayDispatchGateHold,
+        hold: RelayHold,
     ) -> EntityGateHold {
         let EntityGateLease { deadline, reason } = lease;
         let mut gates = Vec::with_capacity(relays.len());
@@ -1312,8 +1312,7 @@ impl Runtime {
             else {
                 continue;
             };
-            let gate = fanout.dispatch_gate();
-            gates.push(Self::engage_relay_gate(gate, deadline, reason, hold));
+            gates.extend(fanout.engage_hold(None, hold, deadline, reason));
         }
         EntityGateHold {
             gates,
@@ -1329,7 +1328,7 @@ impl Runtime {
         relays: &[RelayName],
         targets: &EntityGateTargets,
         lease: EntityGateLease<'_>,
-        hold: RelayDispatchGateHold,
+        hold: RelayHold,
     ) -> EntityGateHold {
         let EntityGateTargets::Units(_) = targets else {
             return self.engage_entity_gates(domain, relays, lease, hold);
@@ -1354,39 +1353,15 @@ impl Runtime {
             };
             if let Some(selected) = selected {
                 for unit in selected {
-                    let gate = fanout
-                        .unit_dispatch_gate(unit)
-                        .verified("a partition has its own dispatch gate");
-                    gates.push(Self::engage_relay_gate(gate, deadline, reason, hold));
+                    gates.extend(fanout.engage_hold(Some(unit), hold, deadline, reason));
                 }
             } else {
-                gates.push(Self::engage_relay_gate(
-                    fanout.dispatch_gate(),
-                    deadline,
-                    reason,
-                    hold,
-                ));
+                gates.extend(fanout.engage_hold(None, hold, deadline, reason));
             }
         }
         EntityGateHold {
             gates,
             branch_gates: Vec::new(),
-        }
-    }
-
-    fn engage_relay_gate(
-        gate: Arc<RelayDispatchGate>,
-        deadline: Instant,
-        reason: &str,
-        hold: RelayDispatchGateHold,
-    ) -> RelayDispatchGateLease {
-        match hold {
-            RelayDispatchGateHold::Producers => {
-                RelayDispatchGateLease::engage_producers(gate, deadline, reason)
-            }
-            RelayDispatchGateHold::ProducersAndHandOn => {
-                RelayDispatchGateLease::engage(gate, deadline, reason)
-            }
         }
     }
 
@@ -1568,7 +1543,7 @@ impl Runtime {
                 gates
             }
             // A coordinated hold waits for the relays to empty before any node changes a route,
-            // so it holds producers only: what the relays accepted goes on to its consumers.
+            // so it closes them for what enters them only: what they took goes on to its readers.
             EntityGatePurpose::OwnershipHandoff => self.engage_entity_unit_gates(
                 domain,
                 &scope.relays,
@@ -1577,7 +1552,7 @@ impl Runtime {
                     deadline,
                     reason: &reason,
                 },
-                RelayDispatchGateHold::Producers,
+                RelayHold::Entries,
             ),
             EntityGatePurpose::ModelAlteration | EntityGatePurpose::PartitionChange => self
                 .engage_entity_gates(
@@ -1587,7 +1562,7 @@ impl Runtime {
                         deadline,
                         reason: &reason,
                     },
-                    RelayDispatchGateHold::Producers,
+                    RelayHold::Entries,
                 ),
         };
         if !gates.wait_quiescent().await {

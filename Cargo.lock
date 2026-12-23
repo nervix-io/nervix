@@ -8610,6 +8610,7 @@ dependencies = [
  "nervix-primitives",
  "nervix-rate-limit",
  "nervix-recovery",
+ "nervix-relay-channel",
  "nervix-roto",
  "nervix-simd-kernels",
  "nervix-storage-keys",

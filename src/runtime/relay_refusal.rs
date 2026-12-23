@@ -17,7 +17,7 @@
 use error_stack::Report;
 use thiserror::Error;
 
-use super::RelayRecordBatch;
+use super::{RelayPartitionError, RelayRecordBatch};
 
 /// The outcome of handing a batch to a relay: every row taken, or the rows the relay did not take
 /// and why.
@@ -30,20 +30,14 @@ pub(in crate::runtime) type RelayDispatchResult = Result<(), Box<RelayRejection>
 /// shares answers them with this description as the reason.
 #[derive(Debug, Error)]
 pub(in crate::runtime) enum RelayRefusal {
-    #[error("runtime consumer unavailable for attached delivery")]
-    AttachedConsumerUnavailable,
     #[error("no attached consumer of the relay runs on the node the batch was routed to")]
     NoAttachedConsumerOnNode,
-    #[error("relay owner buffer is unavailable")]
-    OwnerBufferUnavailable,
-    #[error("relay partition routing changed before owner fan-out")]
-    PartitionRoutingChangedBeforeOwnerFanOut,
-    #[error("relay routing changed before owner fan-out")]
-    RoutingChangedBeforeOwnerFanOut,
-    #[error("relay partition routing changed before routed delivery")]
-    PartitionRoutingChangedBeforeRoutedDelivery,
+    #[error("the relay's reader ended before it took the batch")]
+    ReaderEnded,
     #[error("the batch's relay partition cannot be resolved")]
     Partition,
+    #[error("the batch's branch cannot be resolved on this node")]
+    Branch,
     #[error("relay producer lifetime ended")]
     ProducerLifetimeEnded,
     #[error("relay channel was retired")]
@@ -102,6 +96,22 @@ impl RelayRejection {
             ack.no_ack(reason.clone());
         }
         Self::new(batch.clone(), Report::new(refusal))
+    }
+
+    /// Refuses every row of `batch`, whose part of the relay could not be found for `cause`. A key
+    /// that belongs to no partition is told to the rows' sources as such.
+    pub(in crate::runtime) fn unplaced(
+        batch: &RelayRecordBatch,
+        cause: Report<RelayRefusal>,
+    ) -> Box<Self> {
+        let reason = match cause.downcast_ref::<RelayPartitionError>() {
+            Some(partition) => partition.to_string(),
+            None => cause.current_context().to_string(),
+        };
+        for ack in &batch.acks {
+            ack.no_ack(reason.clone());
+        }
+        Self::new(batch.clone(), cause)
     }
 
     /// The dispatch outcome that refuses every row of `batch` for `refusal`, answering its shares

@@ -182,12 +182,11 @@ impl Runtime {
         service: &Arc<ParametrizerPartitionService>,
         replaced: Option<&ParametrizerPartitionService>,
     ) {
-        self.inner
-            .parametrizer_partitions
-            .insert(partition_key(&service.subject), service.clone());
-        if let Some(replaced) = replaced {
-            replaced.supersede();
-        }
+        service.begin(replaced, || {
+            self.inner
+                .parametrizer_partitions
+                .insert(partition_key(&service.subject), service.clone());
+        });
     }
 
     #[cfg_attr(

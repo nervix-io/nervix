@@ -1628,7 +1628,7 @@ mod interrupted_body_tests {
     use nervix_primitives::time::{sleep, timeout};
 
     use super::*;
-    use crate::{RelayMessagePosition, RelayPayloadRoute};
+    use crate::RelayPayloadRoute;
 
     fn payload(sender: &ClusterNodeName, sequence: u64) -> RelayPayload {
         RelayPayload {
@@ -1638,11 +1638,11 @@ mod interrupted_body_tests {
                 channel_incarnation: [73; 16],
                 sequence,
             },
-            route: RelayPayloadRoute::Routed(RelayMessagePosition::new([1; 16], 0)),
+            route: RelayPayloadRoute::Ingress,
             domain: DomainName::parse("interrupted").expect("valid domain"),
             relay: RelayName::parse("records").expect("valid relay"),
             unit: nervix_models::Unit::SINGLE,
-            key: nervix_models::RemoteBranchKey::Unparametrized,
+            branch: None,
             batch_ipc: Executor::default()
                 .try_charge_owned(MemoryClass::Relay, vec![7; 8])
                 .expect("body fits the fixture budget"),

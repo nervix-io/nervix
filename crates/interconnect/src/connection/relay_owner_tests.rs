@@ -230,11 +230,11 @@ impl PeerFixture {
         let metadata = wire::RelayMetadata {
             ack_timing: timing,
             decoded_bytes: 0,
-            route: crate::RelayPayloadRoute::Routed(crate::RelayMessagePosition::new([1; 16], 0)),
+            route: crate::RelayPayloadRoute::Ingress,
             domain: nervix_models::DomainName::parse("test").assured("the fixture domain is valid"),
             relay: nervix_models::RelayName::parse("records").assured("the fixture relay is valid"),
             unit: nervix_models::Unit::SINGLE,
-            key: nervix_models::RemoteBranchKey::Unparametrized,
+            branch: None,
             metadata: Vec::new(),
             acks: Vec::new(),
             admission: Some(registration),
@@ -514,6 +514,25 @@ fn a_held_intake_observes_the_cancellation_of_its_attempt() {
     assert!(held.cancelled().now_or_never().is_some());
     assert_eq!(withdrawn_intake.admit(), RelayAdmissionDecision::Cancelled);
     assert_eq!(held.admit(), RelayAdmissionDecision::Cancelled);
+}
+
+/// An intake that admitted its batch and puts off the answer learns that its sender stopped waiting
+/// for it. The batch stays admitted, and the sender is told so.
+#[test]
+fn an_admitted_intake_observes_that_its_sender_stopped_waiting() {
+    use futures_util::FutureExt as _;
+
+    let fixture = PeerFixture::new(2);
+    let record = fixture.register(1, 1);
+    let intake = RelayAdmission {
+        record: record.clone(),
+    };
+    assert_eq!(intake.admit(), RelayAdmissionDecision::Admitted);
+    assert!(intake.cancelled().now_or_never().is_none());
+
+    assert_eq!(record.cancel(), RelayAdmissionStatus::Admitted);
+    assert!(intake.cancelled().now_or_never().is_some());
+    assert_eq!(intake.admit(), RelayAdmissionDecision::Admitted);
 }
 
 #[test]

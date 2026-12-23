@@ -60,7 +60,7 @@ use nervix_execution::{ChargedBytes, Executor};
 use nervix_interconnect::{
     EntityDrainStep, EntityGatePurpose, Envelope, InterconnectRequest, RelayAdmission,
     RelayAdmissionDecision, RelayAdmissionStatus, RelayCancellationGuard, RelayDelivery,
-    RelayMessagePosition, RelayMessageSpan, RelayPayload, RelayPayloadKind, RelayPayloadRoute,
+    RelayMessagePosition, RelayMessageSpan, RelayPayload, RelayPayloadRoute,
     Transport, WasmStateResetTarget,
 };
 use nervix_models::{
@@ -361,22 +361,30 @@ mod reconnect_backoff;
 mod record_metadata;
 mod reingestor;
 mod relay_batch;
+mod relay_binding;
 mod relay_boundary;
 mod relay_channel;
+mod relay_forwarding;
 mod relay_held_messages;
+mod relay_inputs;
 mod relay_interaction;
 #[cfg(feature = "benchmarks")]
 #[doc(hidden)]
 pub mod relay_interaction_benchmark;
 mod relay_memory_hold;
+mod relay_part;
 mod relay_processor_node;
+mod relay_readers;
+mod relay_receiving;
 mod relay_refusal;
 mod relay_repartition;
 mod relay_send_attempts;
+mod relay_sending;
 mod relay_slicing;
 mod relay_state_task;
 mod relay_subscription;
 mod relay_transit;
+mod relay_unit;
 mod remote_ack_owner;
 mod remote_ack_registrar;
 mod remote_ack_watch_charge;
@@ -691,30 +699,29 @@ use processors::{
 };
 pub(in crate::runtime) use reconnect_backoff::{AcknowledgementKeepalive, RuntimeReconnectBackoff};
 use record_metadata::RecordMetadataColumns;
-use reingestor::{
-    PlannedReingestorInput, ReingestorInputConsumer, ReingestorRuntimes, ReingestorTask,
-};
+use reingestor::{PlannedReingestorInput, ReingestorRuntimes, ReingestorTask};
 use relay_batch::build_stream_record_batch_preserving_acks;
+use relay_binding::BranchesOwner;
 use relay_boundary::{
-    BranchRelayDispatchGateLease, ConcreteRelayRuntime, ConcreteRelayRuntimeBuild, OwnerDelivery,
-    OwnerEntry, RelayBoundaryBuilder, RelayBoundaryFanout, RelayBoundaryFanoutMap,
-    RelayBoundaryServices, RelayOutboundSlot, RelayOwnerRoutes, RelayOwnerTask, RelayRuntimeFanIn,
-    RemoteRuntimeConsumer, addressable_count,
+    BranchRelayDispatchGateLease, ConcreteRelayRuntime, ConcreteRelayRuntimeBuild,
+    RelayBoundaryBuilder, RelayBoundaryFanout, RelayBoundaryFanoutMap, RelayBoundaryServices,
+    RelayDeliveryChannel, RelayOutboundSlot, RelayOwnerRoutes, RelayShared, RelayUnitOwner,
+    ReadUnits, RemoteRuntimeConsumers, addressable_count,
 };
 pub(in crate::runtime) use relay_channel::{
-    OwnedRelayDispatchPermit, RelayDispatchGate, RelayDispatchGateHold, RelayDispatchGateLease,
-    RelayTryRecv,
+    OwnedRelayDispatchPermit, RelayDispatchGate, RelayDispatchGateLease,
 };
+use relay_inputs::UnitInputs;
 use relay_interaction::{
     RelayInteraction, RelayInteractionCommand, RelayInteractionEvent, RelayInteractionInput,
 };
+use relay_part::{PartUse, RelayEnd, RelayPart};
 use relay_processor_node::RelayProcessorError;
+use relay_readers::{ReaderBacklog, RelayRuntimeFanIn, RelayTryRecv};
 pub(in crate::runtime) use relay_refusal::{RelayDispatchResult, RelayRefusal, RelayRejection};
 use relay_state_task::{RelayStateTask, RelayStateTaskSpec};
-use relay_transit::{
-    RelayAdmissions, RelayOwnerAdmission, RelayOwnerBatchCompletion, RelayReceivedAdmission,
-    RelayTransit,
-};
+use relay_transit::{RelayAdmissions, RelayTransit};
+use relay_unit::{RelayHold, RouteChange};
 use remote_ack_owner::RemoteDispatchRegistry;
 use remote_dispatch::{RemoteAckStorage, RemoteDispatcher, SharedRemoteAckTiming};
 use reorderer::{ReordererFlushContext, RowKey, flush_branch_reorderer_output};
@@ -1139,8 +1146,11 @@ pub(crate) use observability::{
 };
 pub(crate) use ownership_handoff_error::{OwnershipHandoffError, OwnershipHandoffResult};
 pub(crate) use relay_batch::{RelayMessage, RelayRecordBatch};
-pub(crate) use relay_channel::{RelayBroadcast, RelayReceiver as RelaySubscriptionReceiver};
-pub(crate) use relay_subscription::RelaySubscriptionDefinition;
+#[cfg(test)]
+pub(crate) use relay_subscription::SessionsOnlyRelay;
+pub(crate) use relay_subscription::{
+    RelaySubscriptionDefinition, RelaySubscriptionReceiver, SubscribedBatch,
+};
 use relay_subscription::{RelaySubscriptionRefusal, RelaySubscriptions};
 pub(crate) use remote_dispatch::trace_relay_admission_step;
 pub(crate) use runtime_settings::RuntimeEnvironment;

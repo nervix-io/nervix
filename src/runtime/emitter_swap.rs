@@ -25,10 +25,10 @@ use error_stack::ResultExt as _;
 use super::{
     emitter_supervision::EmitterInput,
     entity_swap::EntitySwapContext,
-    entity_swap_restore::{EmitterInputRegistration, EmitterUnitSwap, EntitySwapJournal},
+    entity_swap_restore::{EmitterUnitSwap, EntitySwapJournal},
     *,
 };
-use crate::emitter_execution_plan::EmitterInputUnits;
+use crate::emitter_execution_plan::EmitterInputPlan;
 
 impl Runtime {
     /// Replaces the tasks of `entity`'s units in `domain` with tasks of the emitter `revision`
@@ -36,7 +36,7 @@ impl Runtime {
     /// whose local placement changed, so the other instances keep their tasks and connectors.
     pub(super) async fn swap_emitter_entity(
         &self,
-        context: EntitySwapContext<'_, '_>,
+        context: EntitySwapContext<'_>,
         entity: &NodeRef,
         replace_all: bool,
         journal: &mut EntitySwapJournal,
@@ -44,7 +44,7 @@ impl Runtime {
         let EntitySwapContext {
             domain,
             revision,
-            registrations,
+            installed: _,
             local_node_id,
         } = context;
         let build = || RuntimeError::build_domain_execution(domain);
@@ -65,19 +65,17 @@ impl Runtime {
             })
             .change_context(build())
         };
-        let old_emitter = {
+        {
             let Some(execution) = self.inner.executions.get(domain) else {
                 return Err(emitter_swap_unavailable());
             };
-            let Some(old_emitter) = execution.revision.emitters.emitter(&emitter_name).cloned()
-            else {
+            if execution.revision.emitters.emitter(&emitter_name).is_none() {
                 return Err(Report::new(ExecutionBuildError::MissingInstalledNode {
                     node: entity.clone(),
                 })
                 .change_context(build()));
-            };
-            old_emitter
-        };
+            }
+        }
         let units =
             self.processor_units_to_swap(domain, entity, revision, replace_all, local_node_id);
         for unit in units {
@@ -118,153 +116,83 @@ impl Runtime {
             let executes_locally =
                 Self::scheduled_unit_executes_locally(desired_node, unit, local_node_id)
                     && !desired_emitter.is_idle(unit);
-            /// What spawning the swapped emitter unit's task needs from the domain
-            /// execution, taken while it is borrowed so the spawn itself runs without
-            /// holding that borrow.
-            struct EmitterSpawnInputs {
+            /// What starting the swapped emitter unit's task needs from the domain execution, taken
+            /// while it is borrowed so that everything after it runs without holding that borrow.
+            struct EmitterReplacement<'plan> {
                 shutdown: watch::Sender<bool>,
                 codecs: HashMap<CodecName, Arc<CompiledCodec>>,
                 deps: EmitterTaskDeps,
-                inputs: Vec<EmitterInput>,
+                relays: Vec<(&'plan EmitterInputPlan, RelayBoundaryFanout)>,
             }
 
-            let spawn = {
-                let Some(execution) = self.inner.executions.get_mut(domain) else {
+            // Every input of the replacement has its relay, and its dependencies bind, before any
+            // registration moves, so neither failure leaves a relay with a reader that does not
+            // run.
+            let replacement = if executes_locally {
+                let Some(execution) = self.inner.executions.get(domain) else {
                     return Err(emitter_swap_unavailable());
                 };
-                // Every input of the replacement has its relay boundary, and its dependencies
-                // bind, before any registration moves, so neither failure leaves a relay counting
-                // a consumer that has no receiver.
-                let replacement = if executes_locally {
-                    let mut boundaries = Vec::with_capacity(desired_emitter.inputs.len());
-                    for input in &desired_emitter.inputs {
-                        let Some(services) = execution.relay_services.get(&input.relay) else {
-                            return Err(Report::new(ExecutionBuildError::MissingRelayBoundary {
-                                relay: input.relay.clone(),
-                            })
-                            .change_context(build()));
-                        };
-                        boundaries.push((input, services.clone()));
-                    }
-                    let deps = self
-                        .emitter_task_deps(
-                            ExecutionBuildDeps::from_routing(
-                                domain,
-                                &execution,
-                                self.inner.vm_settings,
-                            ),
-                            &desired_emitter,
-                        )
-                        .change_context_lazy(build)?;
-                    Some((boundaries, deps))
-                } else {
-                    None
-                };
-                if had_old_task {
-                    for input in &old_emitter.inputs {
-                        let Some(services) = execution.relay_services.get(&input.relay) else {
-                            continue;
-                        };
-                        // A relay this swap repartitioned replaced the services the old consumers
-                        // counted in.
-                        if !registrations.counts(&input.relay, entity, None) {
-                            continue;
-                        }
-                        match old_emitter.input_units(unit, input) {
-                            EmitterInputUnits::WholeRelay => {
-                                services.remove_local_runtime_consumer(old_emitter.mode);
-                                journal
-                                    .step(step)
-                                    .record_withdrawn(EmitterInputRegistration::new(
-                                        input.relay.clone(),
-                                        None,
-                                    ));
-                            }
-                            EmitterInputUnits::Units(relay_units) => {
-                                for relay_unit in relay_units {
-                                    services.remove_local_unit_runtime_consumer(
-                                        old_emitter.mode,
-                                        relay_unit,
-                                    );
-                                    journal.step(step).record_withdrawn(
-                                        EmitterInputRegistration::new(
-                                            input.relay.clone(),
-                                            Some(relay_unit),
-                                        ),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-                match replacement {
-                    None => None,
-                    Some((boundaries, deps)) => {
-                        let mut inputs = Vec::new();
-                        for (input, services) in boundaries {
-                            match desired_emitter.input_units(unit, input) {
-                                EmitterInputUnits::WholeRelay => {
-                                    let fan_in =
-                                        services.add_local_runtime_consumer(desired_emitter.mode);
-                                    journal.step(step).record_registered(
-                                        desired_emitter.mode,
-                                        services.clone(),
-                                        None,
-                                    );
-                                    inputs.push(EmitterInput {
-                                        relay: input.relay.clone(),
-                                        relay_unit: None,
-                                        fan_in,
-                                    });
-                                }
-                                EmitterInputUnits::Units(relay_units) => {
-                                    for relay_unit in relay_units {
-                                        let fan_in = services.add_local_unit_runtime_consumer(
-                                            desired_emitter.mode,
-                                            relay_unit,
-                                        );
-                                        journal.step(step).record_registered(
-                                            desired_emitter.mode,
-                                            services.clone(),
-                                            Some(relay_unit),
-                                        );
-                                        inputs.push(EmitterInput {
-                                            relay: input.relay.clone(),
-                                            relay_unit: Some(relay_unit),
-                                            fan_in,
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                        Some(EmitterSpawnInputs {
-                            shutdown: execution.shutdown.clone(),
-                            codecs: execution.codecs.clone(),
-                            deps,
-                            inputs,
+                let mut relays = Vec::with_capacity(desired_emitter.inputs.len());
+                for input in &desired_emitter.inputs {
+                    let Some(services) = execution.relay_services.get(&input.relay) else {
+                        return Err(Report::new(ExecutionBuildError::MissingRelayBoundary {
+                            relay: input.relay.clone(),
                         })
-                    }
+                        .change_context(build()));
+                    };
+                    relays.push((input, services.fanout.clone()));
                 }
+                let deps = self
+                    .emitter_task_deps(
+                        ExecutionBuildDeps::from_routing(
+                            domain,
+                            &execution,
+                            self.inner.vm_settings,
+                        ),
+                        &desired_emitter,
+                    )
+                    .change_context_lazy(build)?;
+                Some(EmitterReplacement {
+                    shutdown: execution.shutdown.clone(),
+                    codecs: execution.codecs.clone(),
+                    deps,
+                    relays,
+                })
+            } else {
+                None
             };
-            if let Some(spawn) = spawn {
+            let after = context.inputs_after(&owner);
+            self.withdraw_unit_inputs(domain, &context.inputs_before(&owner), &after);
+            if let Some(replacement) = replacement {
+                journal.step(step).record_registered(after);
+                let mut inputs = Vec::new();
+                for (input, fanout) in replacement.relays {
+                    inputs.extend(EmitterInput::of_relay(
+                        entity,
+                        &desired_emitter,
+                        unit,
+                        input,
+                        &fanout,
+                    ));
+                }
                 let task = self
                     .spawn_emitter_task(
                         EmitterTaskBuildDeps {
                             domain,
-                            shutdown_tx: &spawn.shutdown,
-                            codecs: &spawn.codecs,
-                            deps: spawn.deps,
+                            shutdown_tx: &replacement.shutdown,
+                            codecs: &replacement.codecs,
+                            deps: replacement.deps,
                         },
                         desired_emitter.as_ref().clone(),
                         unit,
-                        spawn.inputs,
+                        inputs,
                     )
                     .change_context_lazy(build)?;
                 let Some(mut execution) = self.inner.executions.get_mut(domain) else {
                     return Err(emitter_swap_unavailable());
                 };
                 execution.emitter_tasks.insert(owner, task);
-                journal.step(step).record_started(desired_emitter.mode);
+                journal.step(step).record_started();
             }
             #[cfg(feature = "testing")]
             if had_old_task && !executes_locally {

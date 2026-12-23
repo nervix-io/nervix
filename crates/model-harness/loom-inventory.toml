@@ -378,31 +378,27 @@ path = "src/runtime/entity_gate.rs"
 weakened = "self.admitted.load(Ordering::Relaxed)"
 
 [[invariant]]
-claim = "A batch a consumer takes from a relay while a drain observes the domain is never missing from the observation: the consumer's node counts the batch before the consumer returns the relay's admission, the observation reads the relay before the node, and returning the admission releases the node's count to the observation that acquires it."
+claim = "A batch a reader takes from a relay while a drain observes the domain is never missing from the observation: the reader's node counts the batch before the relay stops counting it as unread, the observation reads the relay before the node, and taking the batch out of the unread count releases the node's count to the observation that acquires it."
 id = "runtime.local-drain.taken-batch"
 package = "nervix-server"
-test = "runtime::local_drain::loom_models::loom_a_batch_a_consumer_takes_while_a_drain_observes_is_never_missing_from_it"
+test = "runtime::local_drain::loom_models::loom_a_batch_a_reader_takes_while_a_drain_observes_is_never_missing_from_it"
 
 [[qualification]]
-failure = "a drain observation reported no work while a consumer took a batch from a relay"
+failure = "a drain observation reported no work while a reader took a batch from a relay"
 id = "runtime.local-drain.relaxed-take"
 invariant = "runtime.local-drain.taken-batch"
-original = """
-        self.admitted
-            .fetch_sub(1, Ordering::AcqRel)"""
-path = "src/runtime/relay_channel.rs"
-weakened = """
-        self.admitted
-            .fetch_sub(1, Ordering::Relaxed)"""
+original = "self.word.fetch_sub(items, Ordering::AcqRel);"
+path = "src/runtime_drain_count.rs"
+weakened = "self.word.fetch_sub(items, Ordering::Relaxed);"
 
 [[invariant]]
-claim = "A batch a relay's owner hands on to its consumer while a drain observes the domain is never missing from the observation: the consumer admits the batch before the owner hands it on, the observation reads the relay's transit before its consumers' queues, and handing on releases the consumer's admission to the observation that acquires it."
+claim = "A batch a relay hands on to its reader while a drain observes the domain is never missing from the observation: the batch counts as unread before the relay hands it on, the observation reads the relay's transit before its unread batches, and handing on releases the unread count to the observation that acquires it."
 id = "runtime.local-drain.handed-on-batch"
 package = "nervix-server"
-test = "runtime::local_drain::loom_models::loom_a_batch_its_owner_hands_on_while_a_drain_observes_is_never_missing_from_it"
+test = "runtime::local_drain::loom_models::loom_a_batch_a_relay_hands_on_while_a_drain_observes_is_never_missing_from_it"
 
 [[qualification]]
-failure = "a drain observation reported no work while a relay handed a batch on to its consumer"
+failure = "a drain observation reported no work while a relay handed a batch on to its reader"
 id = "runtime.local-drain.relaxed-hand-on"
 invariant = "runtime.local-drain.handed-on-batch"
 original = "self.handed_on.hand_on(Ordering::Release);"

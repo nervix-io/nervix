@@ -4,18 +4,18 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** The invariants that a drain observation acquires what moving work released: a batch
-//!   a node publishes into a relay, a batch a consumer takes from a relay, and a batch a relay's
-//!   owner hands on to its consumer are each visible to an observation that saw the move's source
-//!   let the batch go, a message a force flush resumed is visible to an observation that saw the
-//!   flush complete, and a batch that reached what a node keeps until a flush is counted for an
-//!   observation made after it did.
-//! - **Depends on.** The production observation order, relay fan-out and transit, node quiesce
-//!   counters, and the Loom runner of `nervix-model-harness`.
+//!   a node publishes into a relay, a batch a reader takes from a relay, and a batch a relay hands
+//!   on to its reader are each visible to an observation that saw the move's source let the batch
+//!   go, a message a force flush resumed is visible to an observation that saw the flush complete,
+//!   and a batch that reached what a node keeps until a flush is counted for an observation made
+//!   after it did.
+//! - **Depends on.** The production observation order, the relay's transit and its readers' unread
+//!   batches, node quiesce counters, and the Loom runner of `nervix-model-harness`.
 //! - **Must not know.** What the work is, which relay or node holds it, or why the node drains.
 //!
 //! One thread moves the work and the main thread observes, so the only synchronization between
-//! them is the counts' own. A consumer's queue is a real lock-free queue outside the model, which
-//! only the moving thread touches; the counts the observation reads beside it are Loom's.
+//! them is the counts' own. A reader's inbox is behind a real lock outside the model, which only
+//! the moving thread takes; the counts the observation reads beside it are Loom's.
 //! `just test-loom` runs the models, and `just test-loom-qualification` shows that weakening the
 //! release or the acquire each model depends on makes it fail.
 
@@ -40,6 +40,7 @@ use nervix_primitives::{
 use super::{
     LocalDomainDrainStatus, NodeQuiesceWorkGuard, OneRelayAndNode, OutputBufferQuiesceGauge, domain,
 };
+use crate::runtime::relay_transit::RelayTransitStay;
 
 const MOVING_BATCH: InvariantId = InvariantId::new("runtime.local-drain.moving-batch");
 const TAKEN_BATCH: InvariantId = InvariantId::new("runtime.local-drain.taken-batch");
@@ -58,64 +59,65 @@ fn loom_a_batch_published_while_a_drain_observes_is_never_missing_from_it() {
         output.add_batch();
         let publishing_sources = Arc::clone(&sources);
         let publishing = spawn(move || {
-            publishing_sources.fanout.begin_owner_admission().accept();
+            let stay = RelayTransitStay::begin(publishing_sources.fanout.transit().clone());
             output.remove_batches(1);
+            stay
         });
         let status = LocalDomainDrainStatus::observe(domain("default"), &*sources);
-        publishing
+        let stay = publishing
             .join()
             .assured("the publishing side only moves one batch into the relay");
         assert!(
             status.holds_admitted_work(),
             "a drain observation reported no work while a batch moved from a node into a relay"
         );
+        drop(stay);
     });
 }
 
 #[test]
-fn loom_a_batch_a_consumer_takes_while_a_drain_observes_is_never_missing_from_it() {
+fn loom_a_batch_a_reader_takes_while_a_drain_observes_is_never_missing_from_it() {
     explore(TAKEN_BATCH, || {
         let sources = Arc::new(OneRelayAndNode::new());
-        let mut consumer = sources.attach_consumer();
-        sources.deliver_to_consumers();
+        let mut reader = sources.attach_reader();
+        sources.hand_to_readers();
         let counters = Arc::clone(&sources.counters);
         let taking = spawn(move || {
-            let taken = consumer.try_recv_with_quiesce(Some(&counters));
-            (consumer, taken)
+            let taken = reader.try_recv_with_quiesce(Some(&counters));
+            (reader, taken)
         });
         let status = LocalDomainDrainStatus::observe(domain("default"), &*sources);
         let taken = taking
             .join()
-            .assured("the consuming side only takes one batch");
+            .assured("the reading side only takes one batch");
         assert!(
             status.holds_admitted_work(),
-            "a drain observation reported no work while a consumer took a batch from a relay"
+            "a drain observation reported no work while a reader took a batch from a relay"
         );
         drop(taken);
     });
 }
 
 #[test]
-fn loom_a_batch_its_owner_hands_on_while_a_drain_observes_is_never_missing_from_it() {
+fn loom_a_batch_a_relay_hands_on_while_a_drain_observes_is_never_missing_from_it() {
     explore(HANDED_ON_BATCH, || {
         let sources = Arc::new(OneRelayAndNode::new());
-        let consumer = sources.attach_consumer();
-        sources.fanout.begin_owner_admission().accept();
-        let owner_sources = Arc::clone(&sources);
+        let reader = sources.attach_reader();
+        let stay = RelayTransitStay::begin(sources.fanout.transit().clone());
+        let relay_sources = Arc::clone(&sources);
         let handing_on = spawn(move || {
-            let completion = owner_sources.fanout.begin_owner_batch_completion();
-            owner_sources.deliver_to_consumers();
-            drop(completion);
+            relay_sources.hand_to_readers();
+            drop(stay);
         });
         let status = LocalDomainDrainStatus::observe(domain("default"), &*sources);
         handing_on
             .join()
-            .assured("the owner side only hands one batch on");
+            .assured("the relay only hands one batch on");
         assert!(
             status.holds_admitted_work(),
-            "a drain observation reported no work while a relay handed a batch on to its consumer"
+            "a drain observation reported no work while a relay handed a batch on to its reader"
         );
-        drop(consumer);
+        drop(reader);
     });
 }
 
@@ -198,7 +200,7 @@ fn loom_an_arrival_in_a_flushed_buffer_is_counted_by_a_drain_or_wakes_it() {
             output
         });
         let admitted = sources.counters.admitted_count().observe();
-        let transit = sources.fanout.transit.drain_count().observe();
+        let transit = sources.fanout.transit().drain_count().observe();
         while !arrived.load(Ordering::Relaxed) {
             yield_now();
         }

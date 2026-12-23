@@ -2,8 +2,7 @@
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** The table of each relay unit's owner as the committed schedule places it, and which
-//!   units' owners differ between two such tables.
+//! - **Owns.** The table of each relay unit's owner as the committed schedule places it.
 //! - **Depends on.** Cluster node names and relay units.
 //! - **Must not know.** Schedules, placement policy, channels or deliveries.
 
@@ -56,15 +55,5 @@ impl RelayOwnerRoutes {
     /// placed by the same schedule, so either every unit has an owner here or none has.
     pub(in crate::runtime) fn is_placed(&self) -> bool {
         !self.by_unit.is_empty()
-    }
-
-    /// The units whose owner differs between this table and `other`.
-    pub(super) fn changed_units(&self, other: &Self) -> Vec<Unit> {
-        let mut units = self.by_unit.keys().copied().collect::<BTreeSet<_>>();
-        units.extend(other.by_unit.keys().copied());
-        units
-            .into_iter()
-            .filter(|unit| self.by_unit.get(unit) != other.by_unit.get(unit))
-            .collect()
     }
 }

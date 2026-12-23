@@ -23,10 +23,12 @@ use error_stack::ResultExt as _;
 use super::{
     entity_gate::EntityGateHold,
     entity_swap::{DeferredSwapWork, EntitySwapContext},
-    entity_swap_restore::{EntitySwapJournal, EntitySwapStep, IngestorSwap, ReboundNodeSwap},
+    entity_swap_restore::{
+        EntitySwapJournal, EntitySwapStep, EntitySwapStepIndex, IngestorSwap, ReboundNodeSwap,
+    },
     ingestor_start::RetiringIngestorInput,
     partition_claims::UnitPartitionTransition,
-    relay_repartition::InstalledRegistrations,
+    relay_state_task::RelayStateTaskStopError,
     swap_stops::{ReingestorStops, UpstreamStops},
     *,
 };
@@ -534,13 +536,17 @@ impl Runtime {
     /// the schedule did not reassign are never touched.
     pub(super) async fn rebind_reassigned_nodes(
         &self,
-        domain: &DomainName,
-        revision: &ExecutionRevision,
+        context: EntitySwapContext<'_>,
         reassignments: &[NodeRef],
-        local_node_id: Option<&ClusterNodeName>,
         repartitioned: &BTreeSet<RelayName>,
         journal: &mut EntitySwapJournal,
     ) -> error_stack::Result<bool, RuntimeError> {
+        let EntitySwapContext {
+            domain,
+            revision,
+            installed: _,
+            local_node_id,
+        } = context;
         let Some(local_node_id) = local_node_id else {
             return Ok(false);
         };
@@ -666,42 +672,24 @@ impl Runtime {
             } else {
                 None
             };
-            // A relay the swap repartitions has its owner and state tasks replaced with its
+            // A relay the swap repartitions has its owners and state tasks replaced with its
             // services, by the repartition and the swap's relay transition.
             let repartitioned_relay = entity.kind == ModelKind::Relay
                 && repartitioned.contains(&RelayName::from(&entity.identifier));
 
             if entity.kind == ModelKind::Relay && !repartitioned_relay {
                 let relay = RelayName::from(&entity.identifier);
-                // Every leaving unit's owner ends, even after one fails as it drains: each is
-                // waited for until it has ended, and a restore starts each again.
-                let mut drain_failure = None;
                 for unit in previous_local_units.difference(&desired_local_units) {
-                    let previous =
-                        self.inner
-                            .executions
-                            .get_mut(domain)
-                            .and_then(|mut execution| {
-                                execution
-                                    .relay_owner_tasks
-                                    .remove(&RelayUnitRef::new(relay.clone(), *unit))
-                            });
-                    if let Some(task) = previous {
-                        let stopped = task.stop(self.graceful_task_stop()).await;
+                    let owner = match self.inner.executions.get_mut(domain) {
+                        Some(mut execution) => execution
+                            .relay_unit_owners
+                            .remove(&RelayUnitRef::new(relay.clone(), *unit)),
+                        None => None,
+                    };
+                    // What the unit's parts still hold stays here for the readers it is for.
+                    if owner.is_some() {
                         journal.step(step).record_owner_stopped(*unit);
-                        if let Err(error) = stopped
-                            && drain_failure.is_none()
-                        {
-                            drain_failure = Some(error);
-                        }
                     }
-                }
-                if let Some(error) = drain_failure {
-                    return Err(error
-                        .change_context(ExecutionBuildError::DrainRelay {
-                            relay: relay.clone(),
-                        })
-                        .change_context(build()));
                 }
             }
             let previous_tasks = if let Some(mut execution) = self.inner.executions.get_mut(domain)
@@ -802,31 +790,11 @@ impl Runtime {
             {
                 let mut stop_failure = None;
                 for unit in previous_local_units.intersection(&desired_local_units) {
-                    let previous =
-                        self.inner
-                            .executions
-                            .get_mut(domain)
-                            .and_then(|mut execution| {
-                                execution
-                                    .relay_state_tasks
-                                    .remove(&RelayUnitRef::new(relay.clone(), *unit))
-                            });
-                    let Some(task) = previous else {
-                        continue;
-                    };
-                    let stopped = task.stop(self.graceful_task_stop()).await;
-                    let withdrawn = if let Some(services) = relay_services.as_ref()
-                        && !desired_node.is_holding_unit(*unit)
-                    {
-                        services.remove_local_unit_runtime_consumer(AckMode::Detached, *unit);
-                        true
-                    } else {
-                        false
-                    };
-                    journal
-                        .step(step)
-                        .placement()
-                        .record_state_task_stopped(*unit, withdrawn);
+                    nervix_primitives::task::consume_budget().await;
+                    let owner = NodeUnitRef::new(entity.clone(), *unit);
+                    let stopped = self
+                        .stop_rebound_state_task(context, &owner, step, journal)
+                        .await;
                     if let Err(error) = stopped
                         && stop_failure.is_none()
                     {
@@ -888,34 +856,15 @@ impl Runtime {
                 // with the originator its new assignment generation issued.
                 let mut stop_failure = None;
                 for unit in previous_local_units.difference(&desired_local_units) {
-                    let previous =
-                        self.inner
-                            .executions
-                            .get_mut(domain)
-                            .and_then(|mut execution| {
-                                execution
-                                    .relay_state_tasks
-                                    .remove(&RelayUnitRef::new(relay.clone(), *unit))
-                            });
-                    if let Some(task) = previous {
-                        let stopped = task.stop(self.graceful_task_stop()).await;
-                        let withdrawn = if let Some(services) = services.as_ref()
-                            && !desired_node.is_holding_unit(*unit)
-                        {
-                            services.remove_local_unit_runtime_consumer(AckMode::Detached, *unit);
-                            true
-                        } else {
-                            false
-                        };
-                        journal
-                            .step(step)
-                            .placement()
-                            .record_state_task_stopped(*unit, withdrawn);
-                        if let Err(error) = stopped
-                            && stop_failure.is_none()
-                        {
-                            stop_failure = Some(error);
-                        }
+                    nervix_primitives::task::consume_budget().await;
+                    let owner = NodeUnitRef::new(entity.clone(), *unit);
+                    let stopped = self
+                        .stop_rebound_state_task(context, &owner, step, journal)
+                        .await;
+                    if let Err(error) = stopped
+                        && stop_failure.is_none()
+                    {
+                        stop_failure = Some(error);
                     }
                 }
                 if let Some(error) = stop_failure {
@@ -938,13 +887,12 @@ impl Runtime {
                         })
                         .change_context(build()));
                     };
-                    let (receiver, registered) = if desired_node.is_holding_unit(*unit) {
-                        (services.dormant_unit_fan_in(AckMode::Detached, *unit), None)
+                    let receiver = if desired_node.is_holding_unit(*unit) {
+                        services.fanout.dormant_fan_in()
                     } else {
-                        (
-                            services.add_local_unit_runtime_consumer(AckMode::Detached, *unit),
-                            Some(services.clone()),
-                        )
+                        services
+                            .fanout
+                            .register_unit_reader(entity, AckMode::Detached, *unit)
                     };
                     let task = self.spawn_relay_state_task(
                         domain,
@@ -962,7 +910,7 @@ impl Runtime {
                                 .cloned(),
                             receiver,
                             transition: UnitPartitionTransition::of(desired_node, *unit),
-                            parked_capacity: services.owner_capacity(),
+                            parked_capacity: services.capacity().get(),
                         },
                     );
                     if let Some(mut execution) = self.inner.executions.get_mut(domain) {
@@ -970,10 +918,11 @@ impl Runtime {
                             .relay_state_tasks
                             .insert(RelayUnitRef::new(relay.clone(), *unit), task);
                     }
+                    let owner = NodeUnitRef::new(entity.clone(), *unit);
                     journal
                         .step(step)
                         .placement()
-                        .record_state_task_started(*unit, registered);
+                        .record_state_task_started(*unit, context.inputs_after(&owner));
                 }
                 if let Some(mut execution) = self.inner.executions.get_mut(domain) {
                     execution.materialized_stream_owner_nodes.insert(
@@ -996,26 +945,49 @@ impl Runtime {
                     if !services.declares_unit(*unit) {
                         continue;
                     }
-                    let parametrizer = activation_plan
-                        .relays
-                        .get(&relay)
-                        .verified("the domain plan covers every scheduled relay")
-                        .parametrization
-                        .parametrizer()
-                        .cloned();
-                    let task = self
-                        .spawn_relay_owner_task(domain, &relay, *unit, services, parametrizer)
+                    let owner = self
+                        .own_relay_unit(domain, &relay, *unit, &services)
                         .change_context_lazy(build)?;
                     if let Some(mut execution) = self.inner.executions.get_mut(domain) {
                         execution
-                            .relay_owner_tasks
-                            .insert(RelayUnitRef::new(relay.clone(), *unit), task);
+                            .relay_unit_owners
+                            .insert(RelayUnitRef::new(relay.clone(), *unit), owner);
                     }
                     journal.step(step).record_owner_started(*unit);
                 }
             }
         }
         Ok(relay_states_moved)
+    }
+
+    /// Stops the state task of the relay unit `owner`, if one runs here. What the task leaves unread
+    /// waits for the one that follows it, or is refused where the unit is not read here any more.
+    async fn stop_rebound_state_task(
+        &self,
+        context: EntitySwapContext<'_>,
+        owner: &NodeUnitRef,
+        step: EntitySwapStepIndex<ReboundNodeSwap>,
+        journal: &mut EntitySwapJournal,
+    ) -> error_stack::Result<(), RelayStateTaskStopError> {
+        let relay = RelayUnitRef::new(RelayName::from(&owner.node.identifier), owner.unit);
+        let task = match self.inner.executions.get_mut(context.domain) {
+            Some(mut execution) => execution.relay_state_tasks.remove(&relay),
+            None => None,
+        };
+        let Some(task) = task else {
+            return Ok(());
+        };
+        let stopped = task.stop(self.graceful_task_stop()).await;
+        journal
+            .step(step)
+            .placement()
+            .record_state_task_stopped(owner.unit);
+        self.withdraw_unit_inputs(
+            context.domain,
+            &context.inputs_before(owner),
+            &context.inputs_after(owner),
+        );
+        stopped
     }
 
     pub(super) async fn swap_scheduled_nodes(
@@ -1129,10 +1101,10 @@ impl Runtime {
         if let Err(error) = outcome {
             return Err(Box::pin(self.fail_swap(domain, journal, holds, error)).await);
         }
-        // The swap changes the routes an owner's fan-out reads, so it holds that hand-on back too.
-        // The fan-out waits for the swap rather than being refused: nothing the swap waits for
-        // waits for that fan-out. A producer enters the relay only once the owner's buffer has
-        // room for its batch, so the fence never waits for one that waits for the owner.
+        // The swap changes the readers of these relays and the routes to them, so it holds back
+        // what enters a relay here and what arrives from its owner on another node. Either waits at
+        // the gate, where it holds nothing the swap waits for: a batch takes the gate's permit only
+        // once its turn has come, and keeps it only while it is stored.
         let mut local_gate_hold = self.engage_entity_unit_gates(
             domain,
             &relays,
@@ -1141,15 +1113,10 @@ impl Runtime {
                 deadline: Instant::now() + self.entity_gate_deadline(),
                 reason: "local scheduled node swap",
             },
-            RelayDispatchGateHold::ProducersAndHandOn,
+            RelayHold::EntriesAndArrivals,
         );
-        if let Some(local_node_id) = local_node_id {
-            self.fence_forced_recovery_routes(
-                domain,
-                &revision,
-                forced_recovery_relays,
-                local_node_id,
-            );
+        if local_node_id.is_some() {
+            self.end_lost_owner_routes(domain, &revision, forced_recovery_relays, &mut journal);
         }
         let fenced = local_gate_hold.wait_quiescent().await;
         holds.push(local_gate_hold);
@@ -1188,23 +1155,12 @@ impl Runtime {
         // Nothing of the swap can fail any more, so the inputs it replaced give up what they kept
         // at their brokers, before the revision publishes and its ingestors start.
         Box::pin(self.retire_swapped_ingestor_inputs(entities, &mut retiring_ingestors)).await;
+        if let Some(local_node_id) = local_node_id {
+            self.install_relay_routes(domain, &revision, forced_recovery_relays, local_node_id)
+                .await;
+        }
         let mut routing_published = false;
         if let Some(mut execution) = self.inner.executions.get_mut(domain) {
-            if let Some(local_node_id) = local_node_id {
-                let remote_consumers =
-                    Self::remote_runtime_consumers_for_revision(&revision, local_node_id);
-                for (relay, services) in &execution.relay_services {
-                    let relay_node = NodeRef::new(ModelKind::Relay, ModelName::from(relay));
-                    let owners = match revision.nodes.get(&relay_node) {
-                        Some(node) => RelayOwnerRoutes::new(node.unit_execution_nodes()),
-                        None => RelayOwnerRoutes::default(),
-                    };
-                    services.replace_owner_routes(owners);
-                    services.replace_remote_runtime_consumers(
-                        remote_consumers.get(relay).cloned().unwrap_or_default(),
-                    );
-                }
-            }
             execution
                 .mqtt_ingestor_clients
                 .retain(|name, prepared| prepared.agrees_with(name, &revision));
@@ -1340,23 +1296,20 @@ impl Runtime {
             .await?;
         let repartitioned =
             Box::pin(self.repartition_relays(domain, revision, local_node_id, journal)).await?;
-        let registrations = InstalledRegistrations::new(installed, &repartitioned);
-        let mut materialized_routing_changed = Box::pin(self.rebind_reassigned_nodes(
+        let context = EntitySwapContext {
             domain,
             revision,
-            &placement_changes,
+            installed,
             local_node_id,
+        };
+        let mut materialized_routing_changed = Box::pin(self.rebind_reassigned_nodes(
+            context,
+            &placement_changes,
             &repartitioned,
             journal,
         ))
         .await?;
 
-        let context = EntitySwapContext {
-            domain,
-            revision,
-            registrations: &registrations,
-            local_node_id,
-        };
         let mut deferred = DeferredSwapWork::default();
         for entity in entities {
             nervix_primitives::task::consume_budget().await;
@@ -1381,14 +1334,7 @@ impl Runtime {
                         .await?;
                 }
                 ModelKind::Reingestor => {
-                    Box::pin(self.swap_reingestor_entity(
-                        domain,
-                        entity,
-                        revision,
-                        local_node_id,
-                        journal,
-                    ))
-                    .await?;
+                    Box::pin(self.swap_reingestor_entity(context, entity, journal)).await?;
                 }
                 ModelKind::Generator => {
                     Box::pin(self.swap_generator_entity(
@@ -1469,7 +1415,7 @@ impl Runtime {
         };
         // Last: the state only the previous execution reads is deleted once nothing else can
         // fail, and the units whose state it was start their replacements after it.
-        self.complete_deferred_swap_work(domain, &registrations, deferred, journal)?;
+        self.complete_deferred_swap_work(domain, deferred, journal)?;
         Ok(SwapPublication {
             processor_plans,
             error_arms,
@@ -1506,37 +1452,74 @@ impl Runtime {
         Ok(layouts)
     }
 
-    /// Close only changing routing generations selected by the forced-recovery plan. Closing
-    /// precedes the gate wait: otherwise a remote admission held by the former owner retains the
-    /// very permit that installation needs. The normal publication below opens new generations.
-    fn fence_forced_recovery_routes(
+    /// Ends the routes to the owners a forced recovery replaces, because their nodes are gone.
+    /// Whoever waits for such an owner waits for nothing that comes back, and the swap may have to
+    /// wait for whoever waits. The routes to the next owners open with the swap's publication.
+    fn end_lost_owner_routes(
         &self,
         domain: &DomainName,
         desired: &ExecutionRevision,
         relays: &[RelayName],
-        local_node_id: &ClusterNodeName,
+        journal: &mut EntitySwapJournal,
     ) {
         if relays.is_empty() {
             return;
         }
-        let consumers = Self::remote_runtime_consumers_for_revision(desired, local_node_id);
         let Some(execution) = self.inner.executions.get(domain) else {
             return;
         };
+        journal.record_step(EntitySwapStep::LostOwners {
+            relays: relays.to_vec(),
+        });
         for relay in relays {
-            let Some(services) = execution.relay_services.get(relay) else {
-                continue;
+            if let Some(services) = execution.relay_services.get(relay) {
+                services.end_lost_owner_routes(&Self::scheduled_relay_owners(desired, relay));
+            }
+        }
+    }
+
+    /// Installs where `revision` places the owners and the readers of every relay. The swap holds
+    /// the gates of each relay whose owner or readers change, so nothing enters one meanwhile, and
+    /// what a reader that left its node had not taken goes on to where that reader runs now.
+    async fn install_relay_routes(
+        &self,
+        domain: &DomainName,
+        revision: &ExecutionRevision,
+        forced_recovery_relays: &[RelayName],
+        local_node_id: &ClusterNodeName,
+    ) {
+        let mut relays = Vec::new();
+        if let Some(execution) = self.inner.executions.get(domain) {
+            for (relay, services) in &execution.relay_services {
+                relays.push((relay.clone(), services.clone()));
+            }
+        }
+        let forced = forced_recovery_relays.iter().collect::<BTreeSet<_>>();
+        let mut readers = Self::remote_runtime_consumers_for_revision(revision, local_node_id);
+        for (relay, services) in relays {
+            nervix_primitives::task::consume_budget().await;
+            let change = if forced.contains(&relay) {
+                RouteChange::Forced
+            } else {
+                RouteChange::Planned
             };
-            let node = NodeRef::new(ModelKind::Relay, ModelName::from(relay));
-            let owners = match desired.nodes.get(&node) {
-                Some(node) => RelayOwnerRoutes::new(node.unit_execution_nodes()),
-                None => RelayOwnerRoutes::default(),
-            };
-            let destinations = match consumers.get(relay) {
-                Some(destinations) => destinations.as_slice(),
-                None => &[],
-            };
-            services.fence_routing_change(&owners, destinations);
+            services.replace_owner_routes(&Self::scheduled_relay_owners(revision, &relay), change);
+            let readers = readers.remove(&relay).unwrap_or_default();
+            services
+                .replace_remote_runtime_consumers(domain, &relay, &readers, change)
+                .await;
+        }
+    }
+
+    /// Where `revision` places the owner of each unit of `relay`.
+    pub(super) fn scheduled_relay_owners(
+        revision: &ExecutionRevision,
+        relay: &RelayName,
+    ) -> RelayOwnerRoutes {
+        let node = NodeRef::new(ModelKind::Relay, ModelName::from(relay));
+        match revision.nodes.get(&node) {
+            Some(node) => RelayOwnerRoutes::new(node.unit_execution_nodes()),
+            None => RelayOwnerRoutes::default(),
         }
     }
 

@@ -248,7 +248,7 @@ impl Runtime {
                         deadline: Instant::now() + self.entity_gate_deadline(),
                         reason: "local scheduled node swap",
                     },
-                    RelayDispatchGateHold::ProducersAndHandOn,
+                    RelayHold::EntriesAndArrivals,
                 );
                 let fenced = hold.wait_quiescent().await;
                 holds.push(hold);

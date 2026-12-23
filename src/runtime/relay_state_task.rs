@@ -36,18 +36,30 @@ use super::{
     },
     parametrizer_partition::FollowedBranch,
     partition_claims::UnitPartitionTransition,
-    relay_boundary::{RelayTaskKind, RelayTaskStopError, until_branch_partition_change},
+    relay_boundary::until_branch_partition_change,
     relay_interaction::RELAY_INTERACTION_COMMAND_CAPACITY,
     *,
 };
+
+/// Why a materialized relay unit's state task did not stop cleanly.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub(super) enum RelayStateTaskStopError {
+    #[error("relay state task failed")]
+    Join,
+    #[error(
+        "relay state task was still finishing the work it holds when the limit of its stop passed, \
+         and was ended"
+    )]
+    LimitPassed,
+}
 
 /// One materialized relay unit's runtime task: the relay and unit it serves, the replicated state
 /// it maintains, the parametrizer whose partition decides its branches, and the fan-in it
 /// consumes.
 pub(super) struct RelayStateTaskSpec {
     pub(super) relay: RelayName,
-    /// The unit whose keys this task materializes. Its fan-in registers with this partition's
-    /// fixed audience, so sibling partitions occupy none of its queue capacity.
+    /// The unit whose keys this task materializes. Its fan-in registers with this partition alone,
+    /// so it reads no batch of a sibling partition.
     pub(super) unit: Unit,
     pub(super) partitioning: RelayPartitioning,
     pub(super) state: MaterializedRelayStateOriginator,
@@ -57,8 +69,8 @@ pub(super) struct RelayStateTaskSpec {
     pub(super) receiver: RelayRuntimeFanIn,
     /// The partition transition the unit executes in, while its parametrizer is in one.
     pub(super) transition: Option<UnitPartitionTransition>,
-    /// The `CAPACITY` of the relay's owner buffers, which bounds the batches the unit parks while
-    /// their keys' rows are claimed.
+    /// The relay's `CAPACITY`, which bounds the batches the unit parks while their keys' rows are
+    /// claimed.
     pub(super) parked_capacity: usize,
 }
 
@@ -77,7 +89,7 @@ impl RelayStateTask {
     pub(super) async fn stop(
         mut self,
         wait: TaskStopWait,
-    ) -> error_stack::Result<(), RelayTaskStopError> {
+    ) -> error_stack::Result<(), RelayStateTaskStopError> {
         self.shutdown.send_replace(true);
         let unit = self.unit;
         let stopped = wait
@@ -100,15 +112,11 @@ impl RelayStateTask {
             TaskStopOutcome::LimitPassed => {
                 self.task.abort();
                 self.task.join_after_shutdown("relay state").await;
-                return Err(Report::new(RelayTaskStopError::LimitPassed {
-                    task: RelayTaskKind::State,
-                }));
+                return Err(Report::new(RelayStateTaskStopError::LimitPassed));
             }
         };
         joined.map_err(|error| {
-            Report::new(error).change_context(RelayTaskStopError::Join {
-                task: RelayTaskKind::State,
-            })
+            Report::new(error).change_context(RelayStateTaskStopError::Join)
         })
     }
 }

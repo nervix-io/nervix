@@ -1986,7 +1986,7 @@ mod tests {
         *,
     };
     use crate::{
-        runtime::{RelayBroadcast, RelaySubscriptionReceiver},
+        runtime::{RelaySubscriptionReceiver, SessionsOnlyRelay},
         runtime_schema::{CompiledSchema, RuntimeValue, test_runtime_row},
         subscription_row::SubscriptionRowOpening,
     };
@@ -2047,7 +2047,7 @@ mod tests {
         delivery: &SessionDelivery,
         name: &str,
         relay: &str,
-        receiver: RelaySubscriptionReceiver<RelayRecordBatch>,
+        receiver: RelaySubscriptionReceiver,
     ) -> PendingSubscription {
         let domain = default_domain();
         let relay = named::<RelayName>(relay);
@@ -2444,14 +2444,14 @@ mod tests {
         let TestService { service, path, .. } = build_test_service(false).await;
         let (delivery, _frames) = session_delivery();
         let mut subscriptions = SessionSubscriptions::new();
-        let events = RelayBroadcast::with_capacity(NonZeroUsize::MIN);
+        let events = SessionsOnlyRelay::new();
         let pending = pending_subscription(
             &service,
             &mut subscriptions,
             &delivery,
             "live_events",
             "events",
-            events.new_receiver(),
+            events.subscribe(),
         )
         .await;
         let first_generation = pending.subscription.handle.generation;
@@ -2479,7 +2479,7 @@ mod tests {
         assert_eq!(removed.domain, default_domain());
         assert_eq!(removed.handle.generation, first_generation);
         assert_eq!(
-            events.receiver_count(),
+            events.sessions(),
             0,
             "a withdrawn generation leaves its relay"
         );
@@ -2505,7 +2505,7 @@ mod tests {
         let relay = named::<RelayName>("events");
         let (delivery, _frames) = session_delivery();
         let mut subscriptions = SessionSubscriptions::new();
-        let events = RelayBroadcast::with_capacity(NonZeroUsize::MIN);
+        let events = SessionsOnlyRelay::new();
         for name in ["first", "second"] {
             let pending = pending_subscription(
                 &service,
@@ -2513,7 +2513,7 @@ mod tests {
                 &delivery,
                 name,
                 "events",
-                events.new_receiver(),
+                events.subscribe(),
             )
             .await;
             subscriptions.activate(pending).await;
@@ -2560,7 +2560,7 @@ mod tests {
         let relay = named::<RelayName>("events");
         let (delivery, mut frames) = session_delivery();
         let mut subscriptions = SessionSubscriptions::new();
-        let events = RelayBroadcast::with_capacity(NonZeroUsize::MIN);
+        let events = SessionsOnlyRelay::new();
         let schema = user_id_schema();
         let pending = pending_subscription(
             &service,
@@ -2568,14 +2568,14 @@ mod tests {
             &delivery,
             "never_announced",
             "events",
-            events.new_receiver(),
+            events.subscribe(),
         )
         .await;
         assert!(
-            events.publish_for_test(user_id_batch(&schema, 1)).await,
+            events.publish(user_id_batch(&schema, 1)).await,
             "an unannounced generation takes the relay's batches rather than holding the relay"
         );
-        assert!(events.publish_for_test(user_id_batch(&schema, 2)).await);
+        assert!(events.publish(user_id_batch(&schema, 2)).await);
 
         timeout(WAIT, pending.abandon())
             .await
@@ -2584,7 +2584,7 @@ mod tests {
             service.inner.subscription_interests.leases(&domain, &relay),
             0
         );
-        assert_eq!(events.receiver_count(), 0);
+        assert_eq!(events.sessions(), 0);
         assert!(subscriptions.view().subscription_names.is_empty());
 
         drop(delivery);
@@ -2604,7 +2604,7 @@ mod tests {
         let relay = named::<RelayName>("events");
         let (delivery, mut frames) = session_delivery();
         let mut subscriptions = SessionSubscriptions::new();
-        let events = Arc::new(RelayBroadcast::with_capacity(NonZeroUsize::MIN));
+        let events = Arc::new(SessionsOnlyRelay::new());
         let schema = user_id_schema();
         let pending = pending_subscription(
             &service,
@@ -2612,7 +2612,7 @@ mod tests {
             &delivery,
             "blocked",
             "events",
-            events.new_receiver(),
+            events.subscribe(),
         )
         .await;
         subscriptions.activate(pending).await;
@@ -2625,22 +2625,18 @@ mod tests {
             .assured("the lane capacity is a small constant");
         for user_id in 0..absorbed {
             let user_id = u32::try_from(user_id).assured("a few test rows fit in u32");
-            let published = timeout(
-                WAIT,
-                events.publish_for_test(user_id_batch(&schema, user_id)),
-            )
-            .await
-            .assured("the subscription has room for this batch");
+            let published = timeout(WAIT, events.publish(user_id_batch(&schema, user_id)))
+                .await
+                .assured("the subscription has room for this batch");
             assert!(published);
         }
         let held_schema = schema.clone();
         let held = events.clone();
         let held_publisher = nervix_primitives::task::spawn(async move {
-            held.publish_for_test(user_id_batch(&held_schema, 999))
-                .await
+            held.publish(user_id_batch(&held_schema, 999)).await
         });
         timeout(WAIT, async {
-            while events.waiting_publishers() == 0 {
+            while events.waiting_senders() == 0 {
                 nervix_primitives::task::yield_now().await;
             }
         })
@@ -2672,13 +2668,81 @@ mod tests {
     }
 
     #[nervix_primitives::test]
+    async fn a_blocking_subscription_learns_what_an_ended_branch_left_unread_before_its_next_rows()
+    {
+        let TestService { service, path, .. } = build_test_service(false).await;
+        let (delivery, mut frames) = session_delivery();
+        let mut subscriptions = SessionSubscriptions::new();
+        let events = SessionsOnlyRelay::new();
+        let schema = user_id_schema();
+        let pending = pending_subscription(
+            &service,
+            &mut subscriptions,
+            &delivery,
+            "stopped_reading",
+            "events",
+            events.subscribe(),
+        )
+        .await;
+        subscriptions.activate(pending).await;
+
+        // The client reads nothing. The lane fills, the delivery waits with the next frame, and one
+        // more batch holds the relay's place.
+        let queued = nervix_models::SessionCapabilities::default().queue_capacity();
+        let held = queued
+            .checked_add(2)
+            .assured("the lane capacity is a small constant");
+        for user_id in 0..held {
+            let user_id = u32::try_from(user_id).assured("a few test rows fit in u32");
+            let published = timeout(WAIT, events.publish(user_id_batch(&schema, user_id)))
+                .await
+                .assured("the subscription has room for this batch");
+            assert!(published);
+        }
+        events.offer(&user_id_batch(&schema, 1_000));
+        events.offer(&user_id_batch(&schema, 1_001));
+        timeout(WAIT, async {
+            while events.unseen_offers() > 0 {
+                nervix_primitives::task::yield_now().await;
+            }
+        })
+        .await
+        .assured("a delivery that waits for its client still takes what an ended branch left");
+
+        // The client reads again: what was queued and the frame that waited come first.
+        for _ in 0..=queued {
+            let ServerEvent::SubscriptionRows(rows) = next_event(&mut frames).await else {
+                panic!("the rows queued before the loss are delivered first");
+            };
+            assert_eq!(rows.batch().len(), 1);
+        }
+        let ServerEvent::SubscriptionDeliveryLost(lost) = next_event(&mut frames).await else {
+            panic!("the loss is reported before the rows that follow it");
+        };
+        assert_eq!(lost.dropped_rows.get(), 2);
+        let ServerEvent::SubscriptionRows(rows) = next_event(&mut frames).await else {
+            panic!("the batch that held the relay's place is delivered after the report");
+        };
+        assert_eq!(rows.batch().len(), 1);
+
+        // With room on the lane, the rows of a branch that ended are delivered like any others.
+        events.offer(&user_id_batch(&schema, 1_002));
+        let ServerEvent::SubscriptionRows(rows) = next_event(&mut frames).await else {
+            panic!("an offered batch the lane has room for is delivered");
+        };
+        assert_eq!(rows.batch().len(), 1);
+        subscriptions.stop_all().await;
+        remove_test_directory(path);
+    }
+
+    #[nervix_primitives::test]
     async fn a_closed_relay_ends_the_subscription_with_a_typed_reason_as_its_last_frame() {
         let TestService { service, path, .. } = build_test_service(false).await;
         let domain = default_domain();
         let relay = named::<RelayName>("events");
         let (delivery, mut frames) = session_delivery();
         let mut subscriptions = SessionSubscriptions::new();
-        let events = RelayBroadcast::with_capacity(NonZeroUsize::MIN);
+        let events = SessionsOnlyRelay::new();
         let schema = user_id_schema();
         let pending = pending_subscription(
             &service,
@@ -2686,12 +2750,12 @@ mod tests {
             &delivery,
             "live_events",
             "events",
-            events.new_receiver(),
+            events.subscribe(),
         )
         .await;
         let handle = pending.subscription.handle.clone();
         subscriptions.activate(pending).await;
-        assert!(events.publish_for_test(user_id_batch(&schema, 7)).await);
+        assert!(events.publish(user_id_batch(&schema, 7)).await);
 
         drop(events);
         let ServerEvent::SubscriptionRows(rows) = next_event(&mut frames).await else {

@@ -1,0 +1,191 @@
+//! The relays' parts in the branches of one parametrizer partition.
+//!
+//! Layer: data plane.
+//!
+//! - **Owns.** How a relay's part enters its branch on this node and leaves it, and going over the
+//!   parts one relay has in the partition's branches.
+//! - **Depends on.** The partition's view on this node and the container each branch has in it.
+//! - **Must not know.** What a relay's part holds, who sends into it or reads it.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
+)]
+
+use nervix_models::NodeRef;
+use nervix_primitives::sync::atomic::{Ordering, fence};
+
+use super::{BranchKey, BranchParts, BranchStanding, ParametrizerPartitionService, ViewKey};
+use crate::runtime::relay_part::{PartUse, RelayEnd, RelayPart};
+
+/// A newer service of the same partition unit took this one's place, so a binding resolves that
+/// one and asks it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) struct Superseded;
+
+impl ParametrizerPartitionService {
+    /// Use `relay`'s part of `key`'s branch in the lifetime `incarnation`, making the part when it
+    /// does not exist on this node yet. `create` gets the part of the lifetime before it, and what
+    /// is known about the branch.
+    ///
+    /// A lifetime that nothing here holds and the table does not name has ended as far as this node
+    /// knows, so its part goes with its last use. A decision that names it later keeps the part.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "a binding resolves its branch's part once, and an entry leaves the view \
+                      only while no part can enter its container",
+            key = "one partition unit's service on this node",
+            bound = "one synchronous binding at a time; the guard never crosses an await"
+        )
+    )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "one binding's synchronous creation of the relay's part")
+    )]
+    pub(in crate::runtime) fn bind_relay_part(
+        &self,
+        relay: &NodeRef,
+        key: &BranchKey,
+        incarnation: u64,
+        create: impl FnOnce(Option<RelayPart>, BranchStanding) -> RelayPart,
+    ) -> Result<PartUse, Superseded> {
+        // A part that is there and in use stays there, whichever service holds its container.
+        if let Some(parts) = self.view.load().parts(key)
+            && let Some(lifetime) = parts.lifetime(incarnation)
+            && let Some(part) = lifetime.relay_part(relay)
+            && let Some(used) = part.begin_use()
+        {
+            return Ok(used);
+        }
+        let _structure = self.structure.lock();
+        if self.is_superseded() {
+            return Err(Superseded);
+        }
+        let known = self
+            .view
+            .load()
+            .parts(key)
+            .and_then(|parts| parts.lifetime(incarnation));
+        let parts = match known {
+            Some(parts) => parts,
+            None => {
+                let parts = self.hold_while_locked(key, incarnation);
+                // The container is new, so it has no relay part to tell.
+                parts.follow(BranchStanding::Ended);
+                parts
+            }
+        };
+        let earlier = parts
+            .earlier_holding(relay)
+            .and_then(|earlier| earlier.relay_part(relay));
+        Ok(parts.use_or_install_relay_part(relay, |standing| create(earlier, standing)))
+    }
+
+    /// Whether this node's view answers what became of `key`'s lifetime `incarnation`: it holds that
+    /// lifetime, or the owner decided on it or a later one.
+    pub(in crate::runtime) fn knows_lifetime(&self, key: &BranchKey, incarnation: u64) -> bool {
+        let view = self.view.load();
+        let Some(entry) = view.branches.get(&ViewKey(key.clone())) else {
+            return false;
+        };
+        if let Some(decision) = entry.decision
+            && decision.incarnation >= incarnation
+        {
+            return true;
+        }
+        entry.parts.lifetime(incarnation).is_some()
+    }
+
+    /// Take `part`, which nothing uses any more, out of `key`'s branch, and the branch's entry out
+    /// of the view when that was the last part of a removed branch.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "an entry leaves the view only while no part can enter its container",
+            key = "one partition unit's service on this node",
+            bound = "one synchronous change of the view at a time; the guard never crosses an \
+                     await"
+        )
+    )]
+    pub(in crate::runtime) fn release_relay_part(
+        &self,
+        key: &BranchKey,
+        relay: &NodeRef,
+        part: &RelayPart,
+    ) {
+        {
+            let _structure = self.structure.lock();
+            let Some(parts) = self.view.load().parts(key) else {
+                return;
+            };
+            parts.take_relay_part(relay, part);
+        }
+        self.release_removed(key);
+    }
+
+    /// Go over the parts `relay` has in the partition's branches on this node, those of earlier
+    /// lifetimes included. No lock is held while `visit` runs.
+    ///
+    /// Whoever changes something all of them follow changes it first and then goes over them. A part
+    /// that enters its branch meanwhile may be missed, so whoever made it reads the change once the
+    /// part is there. The fence here and the one after a part entered keep both from missing.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a graph change, a capacity change or a drop goes over one relay's parts once"
+        )
+    )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "a graph change goes over the parts of one relay unit")
+    )]
+    pub(in crate::runtime) fn visit_relay_parts(
+        &self,
+        relay: &NodeRef,
+        visit: impl Fn(&RelayPart),
+    ) {
+        fence(Ordering::SeqCst);
+        self.visit_lifetimes(|parts| {
+            if let Some(part) = parts.relay_part(relay) {
+                visit(&part);
+            }
+        });
+    }
+
+    /// End every relay part of the partition's branches here, because the domain's execution stops.
+    /// No part enters a branch afterwards, so whoever still binds finds the partition gone.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a domain stop ends the relay parts of its branches once"
+        )
+    )]
+    pub(super) fn stop_relay_parts(&self) {
+        {
+            let _structure = self.structure.lock();
+            self.supersede();
+        }
+        self.visit_lifetimes(|parts| parts.end_relay_parts(RelayEnd::Stopped));
+    }
+
+    /// Go over the containers of every branch in the view, each lifetime's of a branch in turn.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "a graph change goes over the branches of one partition unit")
+    )]
+    fn visit_lifetimes(&self, visit: impl Fn(&BranchParts)) {
+        let view = self.view.load_full();
+        for entry in view.branches.values() {
+            let mut current = Some(entry.parts.clone());
+            while let Some(parts) = current {
+                visit(&parts);
+                current = parts.earlier();
+            }
+        }
+    }
+}

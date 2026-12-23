@@ -170,11 +170,25 @@ impl RelayMessageHold {
         self.span.first()
     }
 
-    pub(super) fn record_departure(&self) {
-        self.owner.departures.rcu(|current| {
+    /// Counts the `rows` messages after the first `taken` as a batch of their own, which carries
+    /// `bytes`. Nothing once a drop destroyed the relay, which reported them already.
+    pub(super) fn rest_after(&self, taken: u64, rows: u64, bytes: u64) -> Option<Arc<Self>> {
+        let span = self
+            .first()
+            .offset(taken)
+            .and_then(|first| first.span(rows))
+            .verified("the rest of a batch lies within the range the batch was admitted with");
+        RelayHeldMessages::admit_routed(&self.owner, span, bytes)
+    }
+
+    /// Records that a reader the relay's own drop destroys gave the messages up, so the relay
+    /// reports them. Says whether a drop is destroying the relay at all.
+    pub(super) fn record_departure(&self) -> bool {
+        let before = self.owner.departures.rcu(|current| {
             let departed = current.as_ref()?;
             Some(StdArc::new(departed.update(self.span)))
         });
+        before.is_some()
     }
 }
 

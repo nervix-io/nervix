@@ -1,12 +1,11 @@
-//! The relay owner's routes to the runtime consumers of its relays on other nodes.
+//! The graph nodes that read a relay on other cluster nodes, and how a schedule replaces them.
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Delivering an owner's batch to each remote consumer destination of its unit, and
-//!   replacing those destinations when a schedule publishes them.
-//! - **Depends on.** The relay's routing channels, the interconnect dispatcher and the remote
-//!   acknowledgement registrations.
-//! - **Must not know.** Plexus text, transactions, consensus operations, or connector internals.
+//! - **Owns.** Where one schedule runs the readers a relay has outside this cluster node, and moving
+//!   what waits for them when the next schedule is installed.
+//! - **Depends on.** The relay's units, the parts of its branches and their runs to other nodes.
+//! - **Must not know.** How a batch travels between nodes, placement policy, or why a reader moved.
 
 #![cfg_attr(
     nervix_lint,
@@ -16,399 +15,198 @@
     nervix_lint,
     nervix::context(
         lifecycle,
-        reason = "relay membership and channel installation establish retained branch and \
-                  delivery handles"
+        reason = "the readers of a relay on other nodes are replaced when a schedule is installed"
     )
 )]
 
-use super::*;
+use super::{
+    super::relay_unit::{ReadersElsewhere, RemoteRoute, UnplacedReaders},
+    *,
+};
+
+/// The units of a relay that one of its readers takes on one cluster node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::runtime) enum ReadUnits {
+    /// The relay whole, however it is divided.
+    Every,
+    Only(BTreeSet<Unit>),
+}
+
+impl ReadUnits {
+    pub(in crate::runtime) fn one(unit: Unit) -> Self {
+        Self::Only([unit].into())
+    }
+
+    fn contains(&self, unit: Unit) -> bool {
+        match self {
+            Self::Every => true,
+            Self::Only(units) => units.contains(&unit),
+        }
+    }
+
+    fn add(&mut self, more: Self) {
+        match (&mut *self, more) {
+            (Self::Every, _) => {}
+            (Self::Only(_), Self::Every) => *self = Self::Every,
+            (Self::Only(units), Self::Only(more)) => units.extend(more),
+        }
+    }
+}
+
+/// One graph node that reads a relay on another cluster node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RemoteRuntimeConsumer {
+    mode: AckMode,
+    units: ReadUnits,
+}
+
+/// The graph nodes that read one relay outside this cluster node, as one schedule places them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(in crate::runtime) struct RemoteRuntimeConsumers {
+    placed: BTreeMap<ClusterNodeName, BTreeMap<NodeRef, RemoteRuntimeConsumer>>,
+    /// The readers the schedule has no cluster node for at the moment.
+    unplaced: BTreeMap<NodeRef, ReadUnits>,
+}
+
+impl RemoteRuntimeConsumers {
+    /// Adds the graph node `reader`, which takes `units` of the relay on `node`, or takes them
+    /// nowhere while the schedule has no node for it.
+    pub(in crate::runtime) fn add(
+        &mut self,
+        node: Option<&ClusterNodeName>,
+        reader: &NodeRef,
+        mode: AckMode,
+        units: ReadUnits,
+    ) {
+        let Some(node) = node else {
+            match self.unplaced.get_mut(reader) {
+                Some(unplaced) => unplaced.add(units),
+                None => {
+                    self.unplaced.insert(reader.clone(), units);
+                }
+            }
+            return;
+        };
+        let readers = match self.placed.get_mut(node) {
+            Some(readers) => readers,
+            None => self.placed.entry(node.clone()).or_default(),
+        };
+        match readers.get_mut(reader) {
+            Some(consumer) => consumer.units.add(units),
+            None => {
+                readers.insert(reader.clone(), RemoteRuntimeConsumer { mode, units });
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn is_empty(&self) -> bool {
+        self.placed.is_empty() && self.unplaced.is_empty()
+    }
+
+    /// Where the readers of `unit` run.
+    pub(in crate::runtime) fn of_unit(&self, unit: Unit) -> ReadersElsewhere {
+        let mut by_node = BTreeMap::new();
+        for (node, consumers) in &self.placed {
+            let mut readers = BTreeMap::new();
+            for (reader, consumer) in consumers {
+                if consumer.units.contains(unit) {
+                    readers.insert(reader.clone(), consumer.mode);
+                }
+            }
+            if !readers.is_empty() {
+                by_node.insert(node.clone(), readers);
+            }
+        }
+        let mut unplaced = BTreeSet::new();
+        for (reader, units) in &self.unplaced {
+            if units.contains(unit) {
+                unplaced.insert(reader.clone());
+            }
+        }
+        ReadersElsewhere {
+            by_node,
+            unplaced: UnplacedReaders::Only(unplaced),
+        }
+    }
+}
+
+/// One relay unit some of whose readers left the node they ran on.
+struct MovedReaders {
+    unit: Arc<RelayUnit>,
+    left: Vec<Arc<RemoteRoute>>,
+}
 
 impl RelayBoundaryServices {
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            bounded,
-            reason = "the retained channel serializes sequence and publication changes",
-            key = "delivery channel incarnation and sequence",
-            bound = "one admitted delivery is serialized against channel replacement and its \
-                     dispatch gate"
-        )
-    )]
-    pub(super) async fn dispatch_remote_runtime_consumers(
+    /// Installs where the relay's readers run on other cluster nodes, and sends what waited for a
+    /// reader that left its node on to where that reader runs now.
+    ///
+    /// The caller holds the relay's gates closed and has registered the readers that run here, so
+    /// nothing is stored meanwhile and every batch finds its reader wherever that one is. A batch on
+    /// its way to a node a reader left is withdrawn first. That node answers at once whether it had
+    /// admitted the batch, so this waits for no reader.
+    pub(in crate::runtime) async fn replace_remote_runtime_consumers(
         &self,
         domain: &DomainName,
-        unit: Unit,
-        batch: &RelayRecordBatch,
-    ) -> RelayDispatchResult {
-        let remote_runtime_consumers = self.remote_runtime_consumers.load_full();
-        if remote_runtime_consumers.is_empty() {
-            return Ok(());
-        }
-        let direct_hold;
-        let first_message = if let Some(hold) = &batch.relay_hold {
-            hold.first()
-        } else {
-            let Some(hold) = RelayHeldMessages::admit_local(
-                self.fanout.held_messages(),
-                batch.message_count(),
-                batch.held_bytes(),
-            ) else {
-                return Ok(());
-            };
-            direct_hold = hold;
-            direct_hold.first()
-        };
-        // A consumer's node reports the batch's records alive to their sources once it has admitted
-        // them, and not before, so this node reports them alive while their deliveries wait.
-        self.remote_ack_timing
-            .keep_alive_while_pending(
-                batch,
-                self.deliver_to_remote_runtime_consumers(
-                    domain,
-                    unit,
-                    batch,
-                    first_message,
-                    &remote_runtime_consumers,
-                ),
-            )
-            .await
-    }
-
-    async fn deliver_to_remote_runtime_consumers(
-        &self,
-        domain: &DomainName,
-        unit: Unit,
-        batch: &RelayRecordBatch,
-        first_message: RelayMessagePosition,
-        remote_runtime_consumers: &[RemoteRuntimeConsumer],
-    ) -> RelayDispatchResult {
-        let Some(dispatcher) = &self.remote_dispatcher else {
-            if remote_runtime_consumers
-                .iter()
-                .any(|consumer| consumer.mode_for(unit) == Some(AckMode::Attached))
-            {
-                return RelayRejection::refuse(batch, RelayRefusal::RemoteDispatcherUnavailable);
-            }
-            return Ok(());
-        };
-        // Every consumer of this relay receives the same columns; only the acknowledgement
-        // obligations differ, so the body is encoded once for the whole fanout and each
-        // destination carries a handle to that one allocation.
-        //
-        // The encode happens inside the first destination's outbound slot rather than ahead of
-        // the loop. A destination's slot is what orders the batches published to it, and an
-        // encode is long enough that hoisting it out lets a later batch finish serializing first
-        // and reach the slot ahead of an earlier one, delivering the relay out of order.
-        let mut encoded_body: Option<(ChargedBytes, u64)> = None;
-        for consumer in remote_runtime_consumers.iter() {
-            let Some(mode) = consumer.mode_for(unit) else {
-                continue;
-            };
-            nervix_primitives::task::consume_budget().await;
-            let outbound_slot = self.outbound_slot(
-                &consumer.node_id,
-                &consumer.relay,
-                RelayPayloadKind::Routed,
-                &batch.key,
-                unit,
-            );
-            let Some(_slot) = outbound_slot.lock_for_delivery().await else {
-                return RelayRejection::refuse(batch, RelayRefusal::ChannelLifetimeEnded);
-            };
-            let remote_batch = match mode {
-                AckMode::Attached => batch.attached(),
-                AckMode::Detached => batch.detached(),
-            };
-            // The records are stored before the body is encoded, so the first destination that
-            // waits for room to store them holds no encoded body meanwhile.
-            let timing = dispatcher.registry.timing();
-            let deadline = dispatcher.delivery_deadline(timing);
-            let mut registration_owner = if mode == AckMode::Attached {
-                let storage = dispatcher
-                    .store_pending_acks(
-                        &consumer.node_id,
-                        remote_batch.acks.to_vec(),
-                        deadline,
-                        timing,
-                        outbound_slot.cancellation().cancelled(),
-                    )
-                    .await;
-                match storage {
-                    Ok(RemoteAckStorage::Stored(owner)) => Some(owner),
-                    Ok(RemoteAckStorage::Cancelled { unstored }) => {
-                        let refusal = RelayRefusal::ChannelLifetimeEnded;
-                        let reason = refusal.to_string();
-                        for ack in unstored.iter().chain(batch.acks.iter()) {
-                            ack.no_ack(reason.clone());
-                        }
-                        return Err(RelayRejection::new(batch.clone(), Report::new(refusal)));
-                    }
-                    Err(error) => {
-                        let reason = format!("{error:#}");
-                        for ack in &remote_batch.acks {
-                            ack.no_ack(reason.clone());
-                        }
-                        let cause = error.change_context(RelayRefusal::RemoteAcknowledgements);
-                        return Err(RelayRejection::new(batch.clone(), cause));
-                    }
-                }
-            } else {
-                None
-            };
-            let (batch_ipc, decoded_bytes) = match encoded_body.clone() {
-                Some(bytes) => bytes,
-                None => match batch.batch.encode_arrow_ipc(dispatcher.executor()).await {
-                    Ok(bytes) => {
-                        let bytes = (
-                            bytes.held_as(&dispatcher.held_deliveries),
-                            crate::runtime_schema::batch_payload_bytes(batch.batch.batch()),
-                        );
-                        encoded_body = Some(bytes.clone());
-                        bytes
-                    }
-                    Err(error) => {
-                        if let Some(owner) = &registration_owner {
-                            for registration in owner.registrations().iter().flatten() {
-                                dispatcher.clear_pending_ack(registration);
-                            }
-                        }
-                        if remote_runtime_consumers
-                            .iter()
-                            .any(|consumer| consumer.mode_for(unit) == Some(AckMode::Attached))
-                        {
-                            for ack in batch.acks.iter() {
-                                ack.no_ack(format!("{error:#}"));
-                            }
-                            let cause = error.change_context(RelayRefusal::RemoteEncoding);
-                            return Err(RelayRejection::new(batch.clone(), cause));
-                        }
-                        warn!(
-                            error = %format_args!("{error:#}"),
-                            "failed to serialize detached remote relay batch"
-                        );
-                        return Ok(());
-                    }
-                },
-            };
-            let remote_acks = match &registration_owner {
-                Some(owner) => owner.registrations().to_vec(),
-                None => vec![None; remote_batch.acks.len()],
-            };
-            let delivery = outbound_slot.next_delivery_with_policy(timing);
-            let result = dispatcher
-                .dispatch_sliced_relay_payload(
-                    &consumer.node_id,
-                    routed_payload(RoutedDelivery {
-                        ack_timing: timing,
-                        decoded_bytes,
-                        delivery,
-                        first_message,
-                        domain,
-                        unit,
-                        consumer,
-                        batch: &remote_batch,
-                        batch_ipc: batch_ipc.clone(),
-                        acks: remote_acks.clone(),
-                    }),
-                    &remote_batch.batch,
-                    RelayDeliveryChannel::new(&outbound_slot, None),
-                    deadline,
-                    registration_owner.as_mut(),
-                )
-                .await;
-
-            match (mode, result) {
-                (AckMode::Attached, Ok(())) => {}
-                (AckMode::Attached, Err(error)) => {
-                    let reason = format!("{error:#}");
-                    let admitted = registration_owner
-                        .as_ref()
-                        .verified("attached delivery has a registration owner")
-                        .admitted_rows();
-                    for (ack_set, remote_ack) in remote_batch.acks[admitted..]
-                        .iter()
-                        .zip(remote_acks[admitted..].iter())
-                    {
-                        if let Some(remote_ack) = remote_ack {
-                            dispatcher.clear_pending_ack(remote_ack);
-                        }
-                        ack_set.no_ack(reason.clone());
-                    }
-                    let cause = error.change_context(RelayRefusal::RemoteAdmission);
-                    return Err(RelayRejection::new(batch.clone(), cause));
-                }
-                (AckMode::Detached, Err(error)) => {
-                    warn!(
-                        error = %format_args!("{error:#}"),
-                        target_node = %consumer.node_id,
-                        "detached remote delivery failed"
-                    );
-                }
-                (AckMode::Detached, Ok(())) => {}
-            }
-        }
-
-        Ok(())
-    }
-
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "schedule publication replaces the relay's consumer routes"
-        )
-    )]
-    pub(in crate::runtime) fn replace_remote_runtime_consumers(
-        &self,
-        consumers: Vec<RemoteRuntimeConsumer>,
+        relay: &RelayName,
+        consumers: &RemoteRuntimeConsumers,
+        change: RouteChange,
     ) {
-        let current = self.remote_runtime_consumers.load();
-        if *current.as_ref() == consumers {
+        let mut moved = Vec::new();
+        for unit in self.fanout.units() {
+            // No reader takes a unit that an earlier partition count had.
+            let readers = if self.declares_unit(unit.unit()) {
+                consumers.of_unit(unit.unit())
+            } else {
+                ReadersElsewhere {
+                    by_node: BTreeMap::new(),
+                    unplaced: UnplacedReaders::All,
+                }
+            };
+            let left = unit.replace_remote_readers(readers);
+            if left.is_empty() {
+                continue;
+            }
+            for route in &left {
+                route.withdraw(change);
+            }
+            moved.push(MovedReaders { unit, left });
+        }
+        if moved.is_empty() {
             return;
         }
-        self.channels
-            .replace_owner_of(&self.changed_consumer_units(&current, &consumers));
-        self.remote_runtime_consumers.store(StdArc::new(consumers));
+        // Every route was withdrawn above, so all their deliveries settle at the same time.
+        for moved in &moved {
+            for route in &moved.left {
+                nervix_primitives::task::consume_budget().await;
+                route.settled().await;
+            }
+        }
+        let subscribers = self.subscribed_nodes(domain, relay);
+        for moved in &moved {
+            let remote = moved.unit.remote_readers();
+            self.fanout.visit_parts(&moved.unit, |part| {
+                part.reassign_forwards(&remote, &subscribers);
+            });
+        }
+        // A run first waits for what an earlier lifetime of its branch still has for the same node,
+        // so none starts before every part has been gone over.
+        for moved in &moved {
+            self.fanout.visit_parts(&moved.unit, |part| {
+                self.start_forwards(domain, relay, part, part.take_idle_runs());
+            });
+        }
     }
 
-    /// Stops routing new batches to the remote consumers a drop destroyed, by installing
-    /// `remaining`, this relay's remote consumers without them. It is installed only when it
-    /// withdraws destinations and changes nothing else: every destination it keeps for a unit was
-    /// routed that unit before, with the same mode or detached where it was attached. Any other
-    /// change waits for the schedule application that installs it behind its dispatch fence.
-    ///
-    /// No routing generation is replaced, so no channel of a destination that stays is
-    /// interrupted, and a fan-out that already holds a withdrawn destination's channel delivers
-    /// there, where the share of a consumer the drop destroyed counts as done. A withdrawn
-    /// destination's idle channels end with their branch or with the unit's next routing
-    /// generation.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "a drop withdraws the relay's routes to the consumers it destroyed"
-        )
-    )]
+    /// Sends nothing more to the graph nodes `dropped` on other cluster nodes, which a drop
+    /// destroyed. A delivery under way is left alone: the node it reaches counts the share of a
+    /// dropped reader as done.
     pub(in crate::runtime) fn withdraw_dropped_remote_runtime_consumers(
         &self,
-        remaining: Vec<RemoteRuntimeConsumer>,
+        dropped: &HashSet<NodeRef>,
     ) {
-        let current = self.remote_runtime_consumers.load_full();
-        if *current == remaining {
-            return;
+        for unit in self.units.values() {
+            unit.withdraw_dropped_remote_readers(dropped);
         }
-        if !self.only_withdraws(&current, &remaining) {
-            return;
-        }
-        self.remote_runtime_consumers.store(StdArc::new(remaining));
-    }
-
-    /// Whether `next` routes each unit to a subset of the destinations `current` routes it to,
-    /// each with the mode it had there or detached where it was attached.
-    fn only_withdraws(
-        &self,
-        current: &[RemoteRuntimeConsumer],
-        next: &[RemoteRuntimeConsumer],
-    ) -> bool {
-        #[derive(PartialEq, Eq, PartialOrd, Ord)]
-        struct Destination<'a> {
-            node_id: &'a ClusterNodeName,
-            relay: &'a RelayName,
-        }
-        let mut routed = BTreeMap::new();
-        for consumer in current {
-            let destination = Destination {
-                node_id: &consumer.node_id,
-                relay: &consumer.relay,
-            };
-            routed.insert(destination, consumer);
-        }
-        let units = self.partitioning.units();
-        for consumer in next {
-            let destination = Destination {
-                node_id: &consumer.node_id,
-                relay: &consumer.relay,
-            };
-            let Some(before) = routed.get(&destination) else {
-                return false;
-            };
-            for unit in &units {
-                let Some(after) = consumer.mode_for(*unit) else {
-                    continue;
-                };
-                match (before.mode_for(*unit), after) {
-                    (Some(AckMode::Attached), _) | (Some(AckMode::Detached), AckMode::Detached) => {
-                    }
-                    (Some(AckMode::Detached), AckMode::Attached) | (None, _) => return false,
-                }
-            }
-        }
-        true
-    }
-
-    pub(super) fn changed_consumer_units(
-        &self,
-        current: &[RemoteRuntimeConsumer],
-        next: &[RemoteRuntimeConsumer],
-    ) -> Vec<Unit> {
-        self.partitioning
-            .units()
-            .into_iter()
-            .filter(|unit| {
-                let before = current.iter().filter_map(|consumer| {
-                    consumer
-                        .mode_for(*unit)
-                        .map(|mode| (&consumer.node_id, &consumer.relay, mode))
-                });
-                let after = next.iter().filter_map(|consumer| {
-                    consumer
-                        .mode_for(*unit)
-                        .map(|mode| (&consumer.node_id, &consumer.relay, mode))
-                });
-                !before.eq(after)
-            })
-            .collect()
-    }
-
-    /// Destinations a forced swap removes from changing units that keep their relay owner.
-    /// A destination that still receives the unit retains its settlement obligation, including
-    /// when its acknowledgement mode changes or another destination on that unit moves.
-    pub(super) fn removed_consumer_routes(
-        current: &[RemoteRuntimeConsumer],
-        next: &[RemoteRuntimeConsumer],
-        units: &[Unit],
-        moved_owners: &[Unit],
-    ) -> Vec<(Unit, RelayOutboundChannel)> {
-        let remaining = next
-            .iter()
-            .map(|consumer| ((&consumer.node_id, &consumer.relay), consumer))
-            .collect::<BTreeMap<_, _>>();
-        let mut removed = Vec::new();
-        for &unit in units {
-            if moved_owners.binary_search(&unit).is_ok() {
-                continue;
-            }
-            for consumer in current
-                .iter()
-                .filter(|consumer| consumer.mode_for(unit).is_some())
-            {
-                let destination = (&consumer.node_id, &consumer.relay);
-                if remaining
-                    .get(&destination)
-                    .is_some_and(|next| next.mode_for(unit).is_some())
-                {
-                    continue;
-                }
-                removed.push((
-                    unit,
-                    RelayOutboundChannel {
-                        node_id: consumer.node_id.clone(),
-                        relay: consumer.relay.clone(),
-                        kind: RelayPayloadKind::Routed,
-                    },
-                ));
-            }
-        }
-        removed
     }
 }

@@ -61,6 +61,7 @@ loom = [
   "nervix-model-harness/loom",
   "nervix-primitives/loom",
   "nervix-rate-limit/loom",
+  "nervix-relay-channel/loom",
 ]
 # Selects Shuttle's primitives for the whole graph through nervix-primitives. Sockets and the edge
 # I/O modules remain Tokio's real implementations, outside every model.
@@ -96,6 +97,7 @@ shuttle = [
   "nervix-model-harness/shuttle",
   "nervix-primitives/shuttle",
   "nervix-rate-limit/shuttle",
+  "nervix-relay-channel/shuttle",
   "nervix-wasm/shuttle",
 ]
 # Test-only feature used by the standard test recipes for fault injection, random multinode
@@ -226,6 +228,7 @@ nervix-plexus = { workspace = true }
 nervix-primitives = { workspace = true, features = ["native"] }
 nervix-rate-limit = { workspace = true }
 nervix-recovery = { workspace = true }
+nervix-relay-channel = { workspace = true }
 nervix-roto = { workspace = true }
 nervix-simd-kernels = { workspace = true }
 nervix-storage-keys = { workspace = true }
@@ -763,6 +766,7 @@ nervix-primitives = { package = "nervix-primitives", path = "crates/primitives" 
 nervix-primitives-macros = { package = "nervix-primitives-macros", path = "crates/primitives/macros" }
 nervix-rate-limit = { package = "nervix-rate-limit", path = "crates/rate-limit" }
 nervix-recovery = { package = "nervix-recovery", path = "crates/recovery" }
+nervix-relay-channel = { package = "nervix-relay-channel", path = "crates/relay-channel" }
 nervix-roto = { package = "nervix-roto", path = "crates/nervix-roto" }
 nervix-server = { package = "nervix-server", path = "." }
 nervix-simd-kernels = { package = "nervix-simd-kernels", path = "crates/simd-kernels" }

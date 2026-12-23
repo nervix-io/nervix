@@ -130,8 +130,6 @@ pub(crate) enum ExecutionBuildError {
     PrepareMaterializedRestore { relay: RelayName },
     #[error("failed to refresh promoted materialized relay replica '{relay}'")]
     RefreshPromotedReplica { relay: RelayName },
-    #[error("failed to drain relay '{relay}' before its reassignment")]
-    DrainRelay { relay: RelayName },
     #[error("failed to stop the state task of relay '{relay}'")]
     StopRelayStateTask { relay: RelayName },
     #[error("failed to bind the domain clock")]

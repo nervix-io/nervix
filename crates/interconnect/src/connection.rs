@@ -880,10 +880,11 @@ impl std::fmt::Debug for RelayAdmission {
 }
 
 impl RelayAdmission {
-    /// Resolves once this attempt can no longer be admitted: its sender cancelled it, its peer
-    /// ended or changed process, or the transport rejected it. An application that holds the
-    /// received batch back before it decides admission stops holding it then; [`Self::admit`]
-    /// reports the same verdict.
+    /// Resolves once nobody waits for this attempt's answer any more: its sender cancelled it, its
+    /// peer ended or changed process, or the transport rejected it. An application that holds the
+    /// received batch back before it decides admission stops holding it then, and
+    /// [`Self::admit`] reports the same verdict. One that admitted the batch before keeps it: the
+    /// sender learns of the admission, and the application stops putting off its answer.
     pub async fn cancelled(&self) {
         self.record.cancellation.cancelled().await;
     }
@@ -1054,8 +1055,10 @@ impl RelayAdmissionRecord {
         let state = self.state.lock();
         if self.choice.cancel() {
             self.observe(RelayAdmissionOutcome::Cancelled);
-            self.cancellation.cancel();
         }
+        // An attempt the application admitted before keeps its verdict. Its sender still stopped
+        // waiting for the answer.
+        self.cancellation.cancel();
         self.status_under_guard(&state)
     }
 

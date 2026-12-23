@@ -171,11 +171,11 @@ fn routed_delivery(channel: u8, registrar: &ClusterNodeName) -> RelayPayload {
             channel_incarnation: [channel; 16],
             sequence: 0,
         },
-        route: crate::RelayPayloadRoute::Routed(crate::RelayMessagePosition::new([1; 16], 0)),
+        route: crate::RelayPayloadRoute::Ingress,
         domain: DomainName::parse("test").expect("test domain should be valid"),
         relay: RelayName::parse("relay").expect("test relay should be valid"),
         unit: nervix_models::Unit::SINGLE,
-        key: nervix_models::RemoteBranchKey::Unparametrized,
+        branch: None,
         batch_ipc: Executor::default()
             .try_charge_owned(MemoryClass::Relay, vec![1])
             .expect("the test relay body should fit its budget"),

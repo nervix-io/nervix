@@ -50,19 +50,6 @@ async fn given_processor_branches_take_long_to_finish_their_stop(
         .delay_processor_branch_finish(processor, step_duration(&delay));
 }
 
-#[given(expr = "every owner task of relay {string} takes {string} to end its stop")]
-#[when(expr = "every owner task of relay {string} takes {string} to end its stop")]
-async fn given_relay_owner_tasks_take_long_to_end_their_stop(
-    world: &mut ScenarioWorld,
-    relay: String,
-    delay: String,
-) {
-    let relay = domain_entity(world, ModelKind::Relay, &relay);
-    world
-        .fault_injection
-        .delay_relay_owner_end(relay, step_duration(&delay));
-}
-
 #[given(expr = "every state task of relay {string} takes {string} to end its stop")]
 #[when(expr = "every state task of relay {string} takes {string} to end its stop")]
 async fn given_relay_state_tasks_take_long_to_end_their_stop(

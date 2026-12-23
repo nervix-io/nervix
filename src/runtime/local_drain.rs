@@ -39,7 +39,7 @@
 )]
 
 #[cfg(all(test, any(feature = "shuttle", feature = "loom")))]
-use super::relay_boundary::RelayConsumerFanout;
+use super::{relay_boundary::test_held_memory, relay_readers::StoredBatch};
 use super::*;
 
 /// Whether this node still admits new work into its graphs.
@@ -395,7 +395,7 @@ mod tests {
 #[cfg(all(test, any(feature = "shuttle", feature = "loom")))]
 struct OneRelayAndNode {
     relay: DomainNodeRef,
-    fanout: RelayConsumerFanout,
+    fanout: RelayBoundaryFanout,
     counters: Arc<NodeQuiesceCounters>,
 }
 
@@ -408,7 +408,7 @@ impl OneRelayAndNode {
                 ModelKind::Relay,
                 named::<RelayName>("orders"),
             ),
-            fanout: RelayConsumerFanout::with_capacity(NonZeroUsize::MIN),
+            fanout: RelayBoundaryFanout::unparametrized(NonZeroUsize::MIN, &test_held_memory()),
             counters: Arc::new(NodeQuiesceCounters::default()),
         }
     }
@@ -424,30 +424,18 @@ impl OneRelayAndNode {
         .assured("a one-field test row matches its one-field test schema")
     }
 
-    /// Registers the relay's one attached consumer, as a node that runs it does.
-    fn attach_consumer(&self) -> RelayRuntimeFanIn {
-        RelayRuntimeFanIn::new(
-            self.fanout
-                .runtime_consumer_receiver_for_mode(AckMode::Attached),
-        )
+    /// Registers the relay's one reader, as the node that runs it does.
+    fn attach_reader(&self) -> RelayRuntimeFanIn {
+        let reader = NodeRef::new(ModelKind::Junction, named::<ModelName>("orders_reader"));
+        self.fanout.register_reader(&reader, AckMode::Attached)
     }
 
-    /// Delivers a batch to the relay's attached consumers, as its owner task fans one out. The one
-    /// consumer has room, so the delivery completes without waiting.
-    fn deliver_to_consumers(&self) {
-        let delivery = std::pin::pin!(
-            self.fanout
-                .attached_runtime_consumers
-                .broadcast(Self::batch())
-        );
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        let delivered = match delivery.poll(&mut context) {
-            std::task::Poll::Ready(delivered) => Some(delivered),
-            std::task::Poll::Pending => None,
-        };
-        delivered
-            .assured("a consumer with room admits the batch without waiting")
-            .assured("the relay's consumer stays registered while the batch is delivered");
+    /// Hands a batch to the relay's readers, as the part that stores a batch does.
+    fn hand_to_readers(&self) {
+        let stored = StoredBatch::new(Self::batch(), None);
+        for reader in self.fanout.shared().readers().load().readers() {
+            reader.inbox.hand_over(stored.clone(), reader.mode, None);
+        }
     }
 }
 
@@ -459,7 +447,7 @@ impl LocalDomainDrainSources for OneRelayAndNode {
 
     fn relay_admissions(&self) -> RelayAdmissions {
         let mut admissions = RelayAdmissions::default();
-        admissions.record(self.relay.clone(), self.fanout.transit.clone());
+        admissions.record(self.relay.clone(), self.fanout.transit().clone());
         admissions
     }
 

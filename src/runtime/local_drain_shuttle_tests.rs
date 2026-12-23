@@ -4,8 +4,8 @@
 //!
 //! - **Owns.** The invariant that one drain observation never reports a domain empty while work
 //!   it held when the observation began is still moving through it.
-//! - **Depends on.** The production observation order, relay fan-out and transit, node quiesce
-//!   counters, and the model harness's Shuttle runner.
+//! - **Depends on.** The production observation order, the relay's transit and its readers' unread
+//!   batches, node quiesce counters, and the model harness's Shuttle runner.
 //! - **Must not know.** What the work is, which relay or node holds it, or why the node drains.
 //!
 //! The counts are Shuttle's atomics, so every read and adjustment is a scheduling point, and a
@@ -23,6 +23,7 @@ use nervix_primitives::sync::Arc;
 use super::{
     LocalDomainDrainStatus, NodeQuiesceWorkGuard, OneRelayAndNode, OutputBufferQuiesceGauge, domain,
 };
+use crate::runtime::relay_transit::{RelayTransit, RelayTransitStay};
 
 #[test]
 fn shuttle_a_partition_admission_remains_visible_to_the_whole_domain_drain() {
@@ -30,23 +31,24 @@ fn shuttle_a_partition_admission_remains_visible_to_the_whole_domain_drain() {
         || {
             shuttle::future::block_on(async {
                 let sources = Arc::new(OneRelayAndNode::new());
-                let partition = Arc::new(super::super::RelayTransit::within(
-                    sources.fanout.transit.clone(),
-                ));
+                let partition =
+                    Arc::new(RelayTransit::within(sources.fanout.transit().clone()));
                 let mut output = OutputBufferQuiesceGauge::new(sources.counters.clone());
                 output.add_batch();
                 let publishing = nervix_primitives::task::spawn(async move {
-                    super::super::RelayOwnerAdmission::new(partition).accept();
+                    let stay = RelayTransitStay::begin(partition);
                     output.remove_batches(1);
+                    stay
                 });
                 let status = LocalDomainDrainStatus::observe(domain("default"), &*sources);
-                publishing
+                let stay = publishing
                     .await
                     .assured("the publisher moves one batch from output to its partition");
                 assert!(
                     status.holds_admitted_work(),
                     "the aggregate admission sequence must see a batch entering any partition"
                 );
+                drop(stay);
             });
         },
         Some(128),
@@ -66,75 +68,76 @@ fn shuttle_a_batch_published_while_a_drain_observes_is_never_missing_from_it() {
             output.add_batch();
             let publishing_sources = sources.clone();
             let publishing = nervix_primitives::task::spawn(async move {
-                publishing_sources.fanout.begin_owner_admission().accept();
+                let stay = RelayTransitStay::begin(publishing_sources.fanout.transit().clone());
                 output.remove_batches(1);
+                stay
             });
             let status = LocalDomainDrainStatus::observe(domain("default"), &*sources);
-            publishing
+            let stay = publishing
                 .await
                 .assured("the publishing side only moves one batch into the relay");
             assert!(
                 status.holds_admitted_work(),
                 "a drain observation reported no work while a batch moved from a node into a relay"
             );
+            drop(stay);
         });
     });
 }
 
-/// A consumer takes a batch from a relay into its node while a drain observes the domain. The node
+/// A reader takes a batch from a relay into its node while a drain observes the domain. The node
 /// counts the batch before the relay lets it go, so the observation has to show it in one or the
 /// other.
 #[test]
-fn shuttle_a_batch_a_consumer_takes_while_a_drain_observes_is_never_missing_from_it() {
+fn shuttle_a_batch_a_reader_takes_while_a_drain_observes_is_never_missing_from_it() {
     check_random_and_pct(|| {
         shuttle::future::block_on(async {
             let sources = Arc::new(OneRelayAndNode::new());
-            let mut consumer = sources.attach_consumer();
-            sources.deliver_to_consumers();
+            let mut reader = sources.attach_reader();
+            sources.hand_to_readers();
             let counters = sources.counters.clone();
             let taking = nervix_primitives::task::spawn(async move {
-                let taken = consumer.try_recv_with_quiesce(Some(&counters));
-                (consumer, taken)
+                let taken = reader.try_recv_with_quiesce(Some(&counters));
+                (reader, taken)
             });
             let status = LocalDomainDrainStatus::observe(domain("default"), &*sources);
             let taken = taking
                 .await
-                .assured("the consuming side only takes one batch");
+                .assured("the reading side only takes one batch");
             assert!(
                 status.holds_admitted_work(),
-                "a drain observation reported no work while a consumer took a batch from a relay"
+                "a drain observation reported no work while a reader took a batch from a relay"
             );
             drop(taken);
         });
     });
 }
 
-/// A relay's owner hands a batch it admitted on to the relay's consumer while a drain observes the
-/// domain. The consumer counts the batch before the owner hands it on, so the observation has to
-/// show it in the relay's transit or in the consumer's queue.
+/// A relay hands a batch it admitted on to its reader while a drain observes the domain. The batch
+/// counts as unread before the relay stops counting it as on its way, so the observation has to
+/// show it in one or the other.
 #[test]
-fn shuttle_a_batch_its_owner_hands_on_while_a_drain_observes_is_never_missing_from_it() {
+fn shuttle_a_batch_a_relay_hands_on_while_a_drain_observes_is_never_missing_from_it() {
     check_random_and_pct(|| {
         shuttle::future::block_on(async {
             let sources = Arc::new(OneRelayAndNode::new());
-            let consumer = sources.attach_consumer();
-            sources.fanout.begin_owner_admission().accept();
-            let owner_sources = sources.clone();
+            let reader = sources.attach_reader();
+            let stay = RelayTransitStay::begin(sources.fanout.transit().clone());
+            let relay_sources = sources.clone();
             let handing_on = nervix_primitives::task::spawn(async move {
-                let completion = owner_sources.fanout.begin_owner_batch_completion();
-                owner_sources.deliver_to_consumers();
-                drop(completion);
+                relay_sources.hand_to_readers();
+                drop(stay);
             });
             let status = LocalDomainDrainStatus::observe(domain("default"), &*sources);
             handing_on
                 .await
-                .assured("the owner side only hands one batch on");
+                .assured("the relay only hands one batch on");
             assert!(
                 status.holds_admitted_work(),
                 "a drain observation reported no work while a relay handed a batch on to its \
-                 consumer"
+                 reader"
             );
-            drop(consumer);
+            drop(reader);
         });
     });
 }

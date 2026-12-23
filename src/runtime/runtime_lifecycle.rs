@@ -1064,18 +1064,6 @@ impl Runtime {
             emitter_task.finish_by(emitter_finish_deadline);
         }
         execution.shutdown.send_replace(true);
-        for (owned, task) in execution.relay_owner_tasks {
-            nervix_primitives::task::consume_budget().await;
-            if let Err(reason) = task.stop(wait).await {
-                warn!(
-                    domain = domain.as_str(),
-                    relay = owned.relay.as_str(),
-                    unit = ?owned.unit,
-                    reason = %format_args!("{reason:#}"),
-                    "relay owner task did not stop cleanly"
-                );
-            }
-        }
         for (owned, task) in execution.relay_state_tasks {
             nervix_primitives::task::consume_budget().await;
             if let Err(reason) = task.stop(wait).await {
@@ -1158,6 +1146,25 @@ impl Runtime {
         for task in execution.tasks {
             Self::await_shutdown_task(task, wait, domain, None, "domain execution").await;
         }
+        // A reingestor's routes have no limit of their own: each finishes the delivery of every
+        // branch, or ends them at once when the stop is enforced. They end while the domain's
+        // partitions still hold the branches they deliver to.
+        for (identifier, runtimes) in execution.parametrized_entrypoints {
+            for runtime in runtimes {
+                nervix_primitives::task::consume_budget().await;
+                runtime.stop(route_stop).await;
+                info!(
+                    domain = domain.as_str(),
+                    entrypoint = identifier.as_str(),
+                    "stopped parametrized entrypoint runtime"
+                );
+            }
+        }
+        self.stop_message_error_routes_for_domain(domain).await;
+        // Whatever publishes into the domain's relays has ended, so what they still hand to
+        // readers on other nodes is all there is, and it goes there before the relays end.
+        let relays = &execution.routing.relay_services;
+        Self::finish_relay_deliveries(domain, relays, wait).await;
         // The partition's maintenance task retains the runtime for periodic expiry and
         // replication. End it with this execution, then write its last activity order before
         // the domain waits for final checkpoint writes. Otherwise it can keep a stopped node's
@@ -1188,22 +1195,13 @@ impl Runtime {
         for key in quiesce_keys {
             self.inner.node_quiesce_counters.remove(&key);
         }
-        // A reingestor's routes have no limit of their own: each finishes the delivery of every
-        // branch, or ends them at once when the stop is enforced.
-        for (identifier, runtimes) in execution.parametrized_entrypoints {
-            for runtime in runtimes {
-                runtime.stop(route_stop).await;
-                info!(
-                    domain = domain.as_str(),
-                    entrypoint = identifier.as_str(),
-                    "stopped parametrized entrypoint runtime"
-                );
-            }
+        // What the relays still hold here has no reader left, and is answered now. A delivery that
+        // was still on its way to another node is withdrawn, and ends once that node said whether
+        // it had taken the batch.
+        for services in relays.values() {
+            services.fanout.end_execution(RelayEnd::Stopped);
         }
-        self.stop_message_error_routes_for_domain(domain).await;
-        for services in execution.routing.relay_services.values() {
-            services.retire_channels();
-        }
+        Self::finish_relay_deliveries(domain, relays, wait).await;
         // The teardown of a stopped domain ended: every task ended, each emitter finished what its
         // client held and the final snapshot is written. Only now does this node report what the
         // stop cut, so the stop answers after every node's teardown.
@@ -1213,6 +1211,37 @@ impl Runtime {
         }
         if !self.inner.domains.contains_key(domain) {
             self.clear_runtime_state_for_domain(domain);
+        }
+    }
+
+    /// Waits, as `wait` asks, until no relay of `relays` has a batch on its way to a reader on
+    /// another node.
+    async fn finish_relay_deliveries(
+        domain: &DomainName,
+        relays: &HashMap<RelayName, Arc<RelayBoundaryServices>>,
+        wait: TaskStopWait,
+    ) {
+        for (relay, services) in relays {
+            nervix_primitives::task::consume_budget().await;
+            let finished = wait
+                .wait(services.fanout.settle_forwards(), |waited| {
+                    warn!(
+                        domain = domain.as_str(),
+                        relay = relay.as_str(),
+                        waited = %humantime::format_duration(waited),
+                        "a stopping relay still delivers batches to readers on other nodes; \
+                         waiting for them"
+                    );
+                })
+                .await;
+            if let TaskStopOutcome::LimitPassed = finished {
+                warn!(
+                    domain = domain.as_str(),
+                    relay = relay.as_str(),
+                    "a stopping relay still delivered batches to readers on other nodes when the \
+                     limit of its stop passed"
+                );
+            }
         }
     }
 
