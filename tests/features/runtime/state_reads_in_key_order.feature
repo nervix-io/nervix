@@ -101,29 +101,29 @@ Feature: State reads in key order
     # bring new branches. A payment takes the order it pays out of the correlator, and the third
     # record of a branch pushes the first one out of its window.
     Given these records are ready to arrive at node "node-1" for host "key-order-{{test_id}}.example.com"
-      | /events                                                                                    | /payments                                                   |
-      | [{"tenant":"acme","user_id":1,"txn_id":201},{"tenant":"beta","user_id":2,"txn_id":202}]     | [{"tenant":"acme","user_id":3,"txn_id":102,"amount":5}]     |
-      | [{"tenant":"acme","user_id":0,"txn_id":203},{"tenant":"zeta","user_id":4,"txn_id":204}]     |                                                             |
-      | [{"tenant":"acme","user_id":-2,"txn_id":205},{"tenant":"beta","user_id":10,"txn_id":206}]   | [{"tenant":"beta","user_id":1,"txn_id":115,"amount":5}]     |
-      | [{"tenant":"acme-west","user_id":3,"txn_id":207},{"tenant":"beta","user_id":1,"txn_id":208}] |                                                             |
-      | [{"tenant":"acme","user_id":10,"txn_id":209},{"tenant":"beta","user_id":-5,"txn_id":210}]   | [{"tenant":"acme","user_id":10,"txn_id":104,"amount":5}]    |
-      | [{"tenant":"acme","user_id":3,"txn_id":211},{"tenant":"beta","user_id":2,"txn_id":212}]     |                                                             |
-      | [{"tenant":"aaron","user_id":7,"txn_id":213},{"tenant":"zeta","user_id":4,"txn_id":214}]    | [{"tenant":"beta","user_id":10,"txn_id":101,"amount":5}]    |
-      | [{"tenant":"acme","user_id":1,"txn_id":215},{"tenant":"beta","user_id":10,"txn_id":216}]    |                                                             |
-      | [{"tenant":"acme","user_id":0,"txn_id":217},{"tenant":"beta","user_id":1,"txn_id":218}]     |                                                             |
-      | [{"tenant":"acme","user_id":-2,"txn_id":219},{"tenant":"zeta","user_id":4,"txn_id":220}]    |                                                             |
-      | [{"tenant":"acme","user_id":10,"txn_id":221},{"tenant":"beta","user_id":2,"txn_id":222}]    |                                                             |
-      | [{"tenant":"aaron","user_id":7,"txn_id":223},{"tenant":"beta","user_id":-5,"txn_id":224}]   |                                                             |
-      | [{"tenant":"acme","user_id":3,"txn_id":225},{"tenant":"zeta","user_id":4,"txn_id":226}]     |                                                             |
-      | [{"tenant":"acme","user_id":1,"txn_id":227},{"tenant":"beta","user_id":10,"txn_id":228}]    |                                                             |
+      | /events                                                                                      | /payments                                                |
+      | [{"tenant":"acme","user_id":1,"txn_id":201},{"tenant":"beta","user_id":2,"txn_id":202}]      | [{"tenant":"acme","user_id":3,"txn_id":102,"amount":5}]  |
+      | [{"tenant":"acme","user_id":0,"txn_id":203},{"tenant":"zeta","user_id":4,"txn_id":204}]      |                                                          |
+      | [{"tenant":"acme","user_id":-2,"txn_id":205},{"tenant":"beta","user_id":10,"txn_id":206}]    | [{"tenant":"beta","user_id":1,"txn_id":115,"amount":5}]  |
+      | [{"tenant":"acme-west","user_id":3,"txn_id":207},{"tenant":"beta","user_id":1,"txn_id":208}] |                                                          |
+      | [{"tenant":"acme","user_id":10,"txn_id":209},{"tenant":"beta","user_id":-5,"txn_id":210}]    | [{"tenant":"acme","user_id":10,"txn_id":104,"amount":5}] |
+      | [{"tenant":"acme","user_id":3,"txn_id":211},{"tenant":"beta","user_id":2,"txn_id":212}]      |                                                          |
+      | [{"tenant":"aaron","user_id":7,"txn_id":213},{"tenant":"zeta","user_id":4,"txn_id":214}]     | [{"tenant":"beta","user_id":10,"txn_id":101,"amount":5}] |
+      | [{"tenant":"acme","user_id":1,"txn_id":215},{"tenant":"beta","user_id":10,"txn_id":216}]     |                                                          |
+      | [{"tenant":"acme","user_id":0,"txn_id":217},{"tenant":"beta","user_id":1,"txn_id":218}]      |                                                          |
+      | [{"tenant":"acme","user_id":-2,"txn_id":219},{"tenant":"zeta","user_id":4,"txn_id":220}]     |                                                          |
+      | [{"tenant":"acme","user_id":10,"txn_id":221},{"tenant":"beta","user_id":2,"txn_id":222}]     |                                                          |
+      | [{"tenant":"aaron","user_id":7,"txn_id":223},{"tenant":"beta","user_id":-5,"txn_id":224}]    |                                                          |
+      | [{"tenant":"acme","user_id":3,"txn_id":225},{"tenant":"zeta","user_id":4,"txn_id":226}]      |                                                          |
+      | [{"tenant":"acme","user_id":1,"txn_id":227},{"tenant":"beta","user_id":10,"txn_id":228}]     |                                                          |
     Then within "2m" these state tables are read to their end in replies of 3 rows through every node in turn, while a line of those records arrives before each further reply
-      | state table                                | row    | follows     |
-      | RELAY incoming MATERIALIZED STATE record   |        |             |
-      | DEDUPLICATOR seen_txns STATE keys          | txn_id | seen_at     |
-      | REORDERER held_events STATE pending        | txn_id | received_at |
-      | CORRELATOR match_orders STATE left         | txn_id | received_at |
-      | WINDOW PROCESSOR recent_events STATE rows  | txn_id | sequence    |
-      | INFERENCER running STATE state             |        |             |
+      | state table                               | row    | follows     |
+      | RELAY incoming MATERIALIZED STATE record  |        |             |
+      | DEDUPLICATOR seen_txns STATE keys         | txn_id | seen_at     |
+      | REORDERER held_events STATE pending       | txn_id | received_at |
+      | CORRELATOR match_orders STATE left        | txn_id | received_at |
+      | WINDOW PROCESSOR recent_events STATE rows | txn_id | sequence    |
+      | INFERENCER running STATE state            |        |             |
 
     Examples:
       | cluster_size |
@@ -278,21 +278,21 @@ Feature: State reads in key order
     And within "30s" a client of every node sees relay "events" hold 11 materialized rows
     Given client "reader" is connected to node "node-1"
     Then client "reader" reads these state tables by examining only the branches listed
-      | state table                               | condition                                                               | rows | branches |
-      | RELAY events MATERIALIZED STATE record    | branch.tenant = 'acme'                                                  | 5    | 5        |
-      | RELAY events MATERIALIZED STATE record    | branch.tenant = 'acme' AND branch.user_id >= 2 AND branch.user_id < 4   | 2    | 2        |
-      | RELAY events MATERIALIZED STATE record    | branch.tenant = 'acme' AND branch.user_id BETWEEN 3 AND 9               | 3    | 3        |
-      | RELAY events MATERIALIZED STATE record    | branch.tenant = 'acme' AND branch.user_id = 3                           | 1    | 1        |
-      | RELAY events MATERIALIZED STATE record    | branch.tenant = 'acme' AND state.seq = 9                                | 1    | 5        |
-      | RELAY events MATERIALIZED STATE record    | branch.tenant > 'acme' AND branch.tenant < 'zeta'                       | 5    | 5        |
-      | RELAY events MATERIALIZED STATE record    | branch.tenant = 'nobody'                                                | 0    | 0        |
-      | RELAY events MATERIALIZED STATE record    | branch.user_id = 3                                                      | 4    | 11       |
-      | DEDUPLICATOR seen_events STATE keys       | branch.tenant = 'acme'                                                  | 5    | 5        |
-      | DEDUPLICATOR seen_events STATE keys       | branch.tenant = 'acme' AND branch.user_id >= 2 AND branch.user_id < 4   | 2    | 2        |
-      | REORDERER held_events STATE pending       | branch.tenant = 'acme'                                                  | 5    | 5        |
-      | REORDERER held_events STATE pending       | branch.tenant = 'acme' AND branch.user_id >= 2 AND branch.user_id < 4   | 2    | 2        |
-      | WINDOW PROCESSOR recent_events STATE rows | branch.tenant = 'acme'                                                  | 5    | 5        |
-      | WINDOW PROCESSOR recent_events STATE rows | branch.tenant = 'acme' AND branch.user_id >= 2 AND branch.user_id < 4   | 2    | 2        |
+      | state table                               | condition                                                             | rows | branches |
+      | RELAY events MATERIALIZED STATE record    | branch.tenant = 'acme'                                                | 5    | 5        |
+      | RELAY events MATERIALIZED STATE record    | branch.tenant = 'acme' AND branch.user_id >= 2 AND branch.user_id < 4 | 2    | 2        |
+      | RELAY events MATERIALIZED STATE record    | branch.tenant = 'acme' AND branch.user_id BETWEEN 3 AND 9             | 3    | 3        |
+      | RELAY events MATERIALIZED STATE record    | branch.tenant = 'acme' AND branch.user_id = 3                         | 1    | 1        |
+      | RELAY events MATERIALIZED STATE record    | branch.tenant = 'acme' AND state.seq = 9                              | 1    | 5        |
+      | RELAY events MATERIALIZED STATE record    | branch.tenant > 'acme' AND branch.tenant < 'zeta'                     | 5    | 5        |
+      | RELAY events MATERIALIZED STATE record    | branch.tenant = 'nobody'                                              | 0    | 0        |
+      | RELAY events MATERIALIZED STATE record    | branch.user_id = 3                                                    | 4    | 11       |
+      | DEDUPLICATOR seen_events STATE keys       | branch.tenant = 'acme'                                                | 5    | 5        |
+      | DEDUPLICATOR seen_events STATE keys       | branch.tenant = 'acme' AND branch.user_id >= 2 AND branch.user_id < 4 | 2    | 2        |
+      | REORDERER held_events STATE pending       | branch.tenant = 'acme'                                                | 5    | 5        |
+      | REORDERER held_events STATE pending       | branch.tenant = 'acme' AND branch.user_id >= 2 AND branch.user_id < 4 | 2    | 2        |
+      | WINDOW PROCESSOR recent_events STATE rows | branch.tenant = 'acme'                                                | 5    | 5        |
+      | WINDOW PROCESSOR recent_events STATE rows | branch.tenant = 'acme' AND branch.user_id >= 2 AND branch.user_id < 4 | 2    | 2        |
 
     Examples:
       | cluster_size |
