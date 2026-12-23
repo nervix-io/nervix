@@ -665,6 +665,7 @@ CHAOS_PYTHON_IMAGE="${chaos_python_image}" \
 CHAOS_BINDING_IMAGE="${test_image_id}" \
 CHAOS_POSTGRES_IMAGE="${chaos_postgres_image}" \
 CHAOS_ENDPOINT_DIR="${tmp_dir}" \
+CHAOS_ANSWERS_DIR="${tmp_dir}" \
 CHAOS_LIFE_LOAD_FILE="${expected}" \
 CHAOS_LIFE_LOAD_INTERVAL_MS="500" \
 CHAOS_SUBSCRIBED_LOAD_FILE="${expected}" \
@@ -679,7 +680,8 @@ CHAOS_NODE_2_ADDRESS="10.213.7.12" \
 CHAOS_NODE_3_ADDRESS="10.213.7.13" \
     docker compose -f "${chaos_dir}/compose.yaml" --profile tools --profile three-node --profile rolling \
     --profile stateful --profile paced --profile endpoints --profile paused-endpoint --profile stopped-requests \
-    --profile lifetimes --profile paused-subscriber --profile events --profile credential-renewal config --format json >"${compose_json}"
+    --profile lifetimes --profile paused-subscriber --profile events \
+    --profile stopped-poll --profile credential-renewal config --format json >"${compose_json}"
 
 jq -e --arg image "${placeholder_image}" \
     --arg heartbeat "${CHAOS_RAFT_HEARTBEAT_INTERVAL:-250ms}" \
@@ -708,8 +710,9 @@ jq -e --arg image "${placeholder_image}" \
     and .services["endpoint-websocket"].labels["io.nervix.chaos.role"] == "load"
     and .services["paused-endpoint-load"].labels["io.nervix.chaos.role"] == "load"
     and .services["stopped-requests-load"].labels["io.nervix.chaos.role"] == "load"
+    and .services.prometheus.labels["io.nervix.chaos.role"] == "load"
     and ([.services["endpoint-load"], .services["endpoint-websocket"], .services["paused-endpoint-load"],
-          .services["stopped-requests-load"]]
+          .services["stopped-requests-load"], .services.prometheus]
          | all(.volumes | all(.read_only == true)))
     and .services.observer.labels["io.nervix.chaos.role"] == "observer"
     and ([.services.admin, .services.probe, .services["certificate-probe"]]
@@ -742,8 +745,9 @@ jq -e --arg nervix "${placeholder_image}" \
     and [.services.probe.image, .services.observer.image] == [$probe, $probe]
     and [.services["endpoint-load"].image, .services["endpoint-websocket"].image,
          .services["paused-endpoint-load"].image, .services["stopped-requests-load"].image,
+         .services.prometheus.image,
          .services["certificate-probe"].image]
-        == [$python, $python, $python, $python, $python]
+        == [$python, $python, $python, $python, $python, $python]
     and .services.postgres.image == $postgres
     and ([.services[].image] | all(. == $nervix or . == $kafka or . == $kcat or . == $probe or . == $python or . == $postgres))
 ' "${compose_json}" >/dev/null || fail "Compose does not start every tool service from its pinned image"
@@ -788,6 +792,7 @@ CHAOS_AWS_CLI_IMAGE="${chaos_aws_cli_image}" \
 CHAOS_ICEBERG_CATALOG_IMAGE="${chaos_iceberg_catalog_image}" \
 CHAOS_STAGING_DIR="${tmp_dir}/storage" \
 CHAOS_ENDPOINT_DIR="${tmp_dir}" \
+CHAOS_ANSWERS_DIR="${tmp_dir}" \
 CHAOS_ENDPOINT_INTERVAL_MS="250" \
 CHAOS_STATE_LOAD_FILE="${expected}" \
 CHAOS_STATE_LOAD_INTERVAL_MS="1000" \
@@ -852,6 +857,7 @@ CHAOS_PYTHON_IMAGE="${chaos_python_image}" \
 CHAOS_BINDING_IMAGE="${test_image_id}" \
 CHAOS_POSTGRES_IMAGE="${chaos_postgres_image}" \
 CHAOS_ENDPOINT_DIR="${tmp_dir}" \
+CHAOS_ANSWERS_DIR="${tmp_dir}" \
 CHAOS_ENDPOINT_INTERVAL_MS="250" \
 CHAOS_STATE_LOAD_FILE="${expected}" \
 CHAOS_STATE_LOAD_INTERVAL_MS="1000" \
@@ -1077,6 +1083,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/correctness-harness-self-test.sh"
 "${script_dir}/graceful-stop-self-test.sh"
 "${script_dir}/stopped-intake-self-test.sh"
+"${script_dir}/stopped-poll-self-test.sh"
 "${script_dir}/alteration-handover-self-test.sh"
 "${script_dir}/acknowledgements-self-test.sh"
 "${script_dir}/key-failures-self-test.sh"
