@@ -1507,6 +1507,29 @@ pub(super) fn test_event_relays(relays: &[&str]) -> Vec<NodeSchedule> {
     nodes
 }
 
+/// The parametrizer `by_tenant` with the schema of its one text field, as a schedule carries them.
+pub(super) fn tenant_parametrizer() -> Vec<NodeSchedule> {
+    let key_schema = nervix_models::Model::Schema(nervix_models::CreateSchema {
+        labels: Default::default(),
+        name: named("tenant_key"),
+        fields: vec![nervix_models::SchemaField {
+            name: named("tenant"),
+            ty: ParseAsType::String,
+            optional: false,
+            sensitive: false,
+        }],
+    });
+    let parametrizer = nervix_models::Model::Parametrizer(nervix_models::CreateParametrizer {
+        labels: Default::default(),
+        name: named("by_tenant"),
+        schema: named("tenant_key"),
+        ttl: "5m".to_string(),
+        partitions: nervix_models::ParametrizerPartitions::ONE,
+        max_branches: nonzero_ext::nonzero!(1024u64),
+    });
+    vec![scheduled_model(key_schema), scheduled_model(parametrizer)]
+}
+
 pub(super) fn install_test_domain_execution(
     runtime: &Runtime,
     domain: &DomainName,
