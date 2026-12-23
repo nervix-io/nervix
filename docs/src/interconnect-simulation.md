@@ -415,9 +415,10 @@ For each seed, the driver writes a record marked running, then starts the test b
 exact test name, `--exact --include-ignored --test-threads=1 --nocapture`, and the attempt's
 request. That process runs the case once and writes back its outcome and trace. The driver waits for
 the run's real-time bound plus 30 seconds, then kills the process. A process that ends without
-writing its result yields an unreported outcome holding its ending and the last 40 lines of its
-output. A process that passes without running the requested case is a driver error, because the test
-and case names no longer match. After both attempts pass and agree, the record is removed.
+writing its result yields an unreported outcome holding its ending and two parts of its output: 40
+lines from its first panic, if it panicked, and its last 40 lines. A process that passes without
+running the requested case is a driver error, because the test and case names no longer match. After
+both attempts pass and agree, the record is removed.
 
 ## Failure Records
 
