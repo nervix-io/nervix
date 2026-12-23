@@ -280,7 +280,8 @@ struct BranchDispatchCompletion {
     key: Option<BranchKey>,
     admission: BranchAdmission,
     acks: Vec<AckSet>,
-    result: Result<Option<Timestamp>, nervix_primitives::task::JoinError>,
+    /// What the dispatch task returned, or its cancellation. Its panic ends the process.
+    result: Result<Option<Timestamp>, nervix_primitives::task::Cancelled>,
 }
 
 type PendingBranchDispatch = BoxFuture<'static, BranchDispatchCompletion>;
@@ -2382,21 +2383,14 @@ impl BranchExecutionRuntime {
         let Some(task) = task else {
             return;
         };
+        // A task's panic ends the process; its join only ever ends in a cancellation.
         match task.await {
             Ok(()) => {}
-            Err(error) if error.is_cancelled() => {
+            Err(nervix_primitives::task::Cancelled) => {
                 warn!(
                     domain = self.domain.as_str(),
                     ingestor = self.ingestor.as_str(),
                     "parametrized ingestor task was cancelled"
-                );
-            }
-            Err(error) => {
-                warn!(
-                    domain = self.domain.as_str(),
-                    ingestor = self.ingestor.as_str(),
-                    error = %error,
-                    "parametrized ingestor task join failed"
                 );
             }
         }

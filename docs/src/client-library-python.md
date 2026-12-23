@@ -12,7 +12,7 @@ an example that stops working fails a test.
 
 The rules a host must follow are stated normatively in the
 [Client Implementation Manual](client-implementation-manual.md#using-the-python-package) as N-1 to
-N-5; this chapter links them where they apply.
+N-6; this chapter links them where they apply.
 
 ## Install
 
@@ -643,9 +643,14 @@ the class or the kind, never on the message, which is the whole chain of the fai
 | `ClosedError` | `CLOSED` | The session or the endpoint ended, or its `with` block released it. Open a new one. |
 | `ConsumerInterruptedError` | `INTERRUPTED` | The consumer's session was lost: output may have been missed, and the consumer is restored. Keep reading. |
 | `ReopenRequiredError` | `REOPEN_REQUIRED` | The endpoint changed and has to be opened again; `reopen` says why. |
+| `FatalError` | `FATAL` | A defect in the Nervix client, never an outcome of the call. The session is poisoned: every call on it, and on what was opened on it, raises `FatalError`. Release what you hold, and stop the program (N-6). |
 
 `execution_reference` names the command an uncertain, cancelled or timed-out call concerns, and is
 `None` otherwise; `open_refusal` is the `OpenRefusal` of a refused open, and `None` otherwise.
+
+A fatal error is never expected. The package never ends the interpreter for one: another session
+keeps working, and the program can clean up before it stops ([Fatal Client
+Errors](./client-host-bindings.md#fatal-client-errors)).
 
 ## Threads, Cancellation And Deadlines
 

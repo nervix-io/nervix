@@ -229,6 +229,17 @@ fn panic_reason(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
+/// Runs one export of the guest and answers the host with its code. A guest's own panic is its
+/// documented failure: the wrapper latches the guest's error state with the panic's reason and
+/// answers with the error-state code, and the host treats it as a guest failure.
+#[cfg_attr(
+    nervix_lint,
+    nervix::panic_boundary(
+        guest,
+        reason = "the guest's export entry turns the guest's own panic into its latched error \
+                  state, a documented guest failure the host handles"
+    )
+)]
 fn guarded(
     check_error_state: bool,
     f: impl FnOnce(&mut RuntimeCore) -> Result<i32, GuestError>,

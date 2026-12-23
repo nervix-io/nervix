@@ -530,8 +530,11 @@ real primitives in [Execution Primitives](docs/src/execution-primitives.md).
   through its own optional `turmoil` feature. Ordinary graphs with or without defaults exclude
   checkers, simulators, modeled wrappers, detectors, modes and paused clocks. Ordinary builds
   re-export directly with zero added allocations, wrappers, dispatch, locks, refcounts or
-  scheduling points. Only modeled and diagnostic builds adapt while preserving library
-  semantics and stating their observations.
+  scheduling points. The one exception is the task join: `task::JoinHandle`, `JoinSet` and
+  `AbortOnDropHandle` wrap the runtime's own in every build so a join never hands back a panic,
+  with one branch when a join completes and no allocation, lock, refcount or scheduling point
+  ([Panics and recovery](#panics-and-recovery)). Only modeled and diagnostic builds otherwise
+  adapt while preserving library semantics and stating their observations.
 - **Targets.** Atomics and shared ownership work in the browser. Other families need `native`.
   Unsupported modes or capabilities fail with the boundary diagnostic first. Vocabulary and
   browser graphs contain no async runtime or network library. Release-image binaries declare
@@ -1624,6 +1627,23 @@ Only `nervix-scenarios` under `tests/` depends on `httparse`.
 
 ### Panics and recovery
 
+- A panic ends the process where it starts. Each executable calls
+  `nervix_primitives::panic_endpoint::install` among its first steps; the endpoint writes one
+  record and exits with status 1 before anything unwinds. Below that top level, never catch,
+  re-raise or hook a panic: no `catch_unwind` (a future's or stream's included), `resume_unwind`,
+  panic hook or reading of a task's panic. A `nervix_primitives::task` join re-raises a task's
+  panic in its awaiting task, and its only error is `Cancelled`. Only a function declaring
+  `nervix::panic_boundary(process | client | guest | join, reason = "...")` on itself observes a
+  panic: the endpoint and the browser console's `main`, a client binding's entry and the client
+  host's session call (which poison the session and raise the fatal client error), the WASM guest
+  SDK's export wrapper and the task join. `nervix::caught_panic` and `just validate-panic-boundaries`, which reads inactive `cfg`
+  code and macro bodies as text, enforce this in non-test code; harnesses keep their catches. A
+  test whose evidence is a dying program runs a real process
+  ([Panics End The Process](docs/src/errors-and-diagnostics.md#panics-end-the-process)).
+- A genuine host invariant failure is fatal whether it is a panic or a typed impossibility: a
+  typed impossibility ends the process through the fatal stop, with a cause naming the work.
+  Malformed external input, validation refusals and guest traps stay typed outcomes and are never
+  implemented with a panic.
 - Replace bare `unwrap` and `expect` with `meticulous`'s `ResultExt` and `OptionExt`, imported as
   `use meticulous::{OptionExt as _, ResultExt as _};` to avoid colliding with `error-stack`'s
   `ResultExt`. The method says why failure cannot happen: `assured` (by construction or target
