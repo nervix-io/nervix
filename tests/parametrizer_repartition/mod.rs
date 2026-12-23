@@ -252,6 +252,27 @@ async fn then_within_duration_describe_parametrizer_reports_no_transition(
     .await;
 }
 
+/// Lines of the description the leader of a real-process cluster gives, each with the owner it names.
+#[then(
+    expr = "within {string} DESCRIBE PARAMETRIZER {string} on the server process cluster contains"
+)]
+async fn then_server_process_cluster_describe_parametrizer_contains(
+    world: &mut ScenarioWorld,
+    duration: String,
+    parametrizer: String,
+    #[step] step: &Step,
+) {
+    let lines = expected_describe_lines(world, step);
+    wait_for_describe_parametrizer(
+        world,
+        &duration,
+        &parametrizer,
+        DescribeParametrizerReader::ServerProcessLeader,
+        DescribeParametrizerExpectation::Lines(lines),
+    )
+    .await;
+}
+
 /// The moves of a parametrizer's units as the leader of a real-process cluster reports them.
 #[then(
     expr = "within {string} DESCRIBE PARAMETRIZER {string} on the server process cluster reports \
