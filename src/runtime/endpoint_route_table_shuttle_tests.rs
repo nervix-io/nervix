@@ -226,8 +226,9 @@ fn shuttle_endpoint_a_request_racing_a_switch_finds_the_whole_set_of_one_owner()
 }
 
 /// Invariant: the next owner's source ends while the hostname switches to it. Either the hostname
-/// switched, and publishes the next owner's routes, or it still waits, and the previous owner still
-/// answers. It never leaves the previous owner without having reached the next one.
+/// switched before, and publishes the next owner's routes, or it still waits, and the previous owner
+/// still answers. A hostname that waits once the source ended never switches on what was read before
+/// that end, so it never leaves the previous owner without having reached the next one.
 fn a_switch_racing_the_end_of_the_next_owners_source_leaves_one_whole_set() {
     let routes = Arc::new(EndpointIntakeRoutes::default());
     let keys = [key("/events")];
@@ -236,19 +237,26 @@ fn a_switch_racing_the_end_of_the_next_owners_source_leaves_one_whole_set() {
     routes.install_revision(&handover(&keys));
     let next = routes.bind(identity_in(next_domain()), 2, &keys);
     let ending_routes = routes.clone();
-    let ending = thread::spawn(move || ending_routes.unbind(&next));
+    let ending = thread::spawn(move || {
+        ending_routes.unbind(&next);
+        ending_routes.held_hosts()
+    });
     let switching_routes = routes.clone();
     let switching = thread::spawn(move || switching_routes.switch());
-    ending.join().assured(JOINS);
+    let waiting = ending.join().assured(JOINS);
     let switched = switching.join().assured(JOINS);
     let found = whole_set(&routes.current.load());
-    if switched.is_empty() {
-        assert_eq!(found, BTreeMap::from([("/events".to_owned(), vec![1])]));
-        assert_eq!(routes.held_hosts(), BTreeSet::from([HOST.to_owned()]));
-    } else {
+    if waiting.is_empty() {
+        assert_eq!(switched, BTreeSet::from([HOST.to_owned()]));
         assert_eq!(found, BTreeMap::from([("/events".to_owned(), Vec::new())]));
-        assert!(routes.held_hosts().is_empty());
+    } else {
+        assert!(
+            switched.is_empty(),
+            "no source of the next owner answers any more"
+        );
+        assert_eq!(found, BTreeMap::from([("/events".to_owned(), vec![1])]));
     }
+    assert_eq!(routes.held_hosts(), waiting);
     assert_eq!(
         previous.intake().as_deref(),
         Some(&1),
