@@ -833,6 +833,9 @@ pub(in crate::application) async fn build_test_service_inner(
         raft_timings: RaftTimings::resolve(Some(Duration::from_millis(25)))
             .expect("the fixture's Raft heartbeat is valid"),
         raft_retention: RaftRetentionSettings::default(),
+        database_failures: nervix_models::LocalDatabaseFailures::unowned(
+            nervix_models::LocalDatabase::Consensus,
+        ),
         largest_membership: crate::cluster::LARGEST_MEMBERSHIP,
     };
     #[cfg(feature = "testing")]
