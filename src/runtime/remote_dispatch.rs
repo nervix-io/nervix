@@ -1189,7 +1189,7 @@ impl RemoteDispatcher {
         domain: &DomainName,
         relay: &RelayName,
         unit: Unit,
-        batch: &RelayRecordBatch,
+        batch: &mut RelayRecordBatch,
         excluded_nodes: &BTreeSet<ClusterNodeName>,
     ) {
         let local_node_id = self.local_node_id();
@@ -1204,6 +1204,9 @@ impl RemoteDispatcher {
         let Some(interested_nodes) = interest_index.nodes(domain.as_str(), relay.as_str()) else {
             return;
         };
+        // The wait for another node's sessions keeps no branch alive, as this node's sessions
+        // keep none.
+        batch.leave_to_sessions();
         // One encode for the whole fanout. Every interested node carries this same allocation,
         // and the first one serializes it inside its own outbound slot: the slot is what orders
         // the batches a node receives, so an encode performed ahead of it lets a later batch
@@ -2237,7 +2240,7 @@ impl Runtime {
             ) => branch,
         };
         let rows = RowAcks::unanswered(remote.acks.len(), branch);
-        let batch = RelayRecordBatch::from_runtime_batch(
+        let mut batch = RelayRecordBatch::from_runtime_batch(
             schema,
             decoded.key,
             decoded.batch,
@@ -2252,7 +2255,7 @@ impl Runtime {
                     &remote.relay,
                 ))
         })?;
-        let dispatch = services.fanout_local_subscriptions(&batch);
+        let dispatch = services.fanout_local_subscriptions(&mut batch);
         if let Some(admission) = admission {
             if admission.transport.admit() == RelayAdmissionDecision::Cancelled {
                 return Ok(());

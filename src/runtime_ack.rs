@@ -140,10 +140,21 @@ pub struct AckHandle {
 ///
 /// While the message is outside a batch, the set also keeps it counted in its branch. A batch
 /// counts its rows together, so a row's set in a batch keeps no count of its own.
+///
+/// Every row of every batch has a set, and each consumer of a batch gets a copy of all of them. So
+/// a set takes three words, and one without a share is copied and dropped without the heap.
 #[derive(Debug, Clone, Default)]
 pub struct AckSet {
-    handles: Vec<AckHandle>,
+    shares: Option<Box<AckShares>>,
     work: BranchHolds,
+}
+
+/// The shares of a set that has any.
+#[derive(Debug, Clone)]
+enum AckShares {
+    One(AckHandle),
+    /// One answer resolves the shares of several messages.
+    Several(Vec<AckHandle>),
 }
 
 #[derive(Debug, Default)]
@@ -570,10 +581,6 @@ impl AckHandle {
         )
     }
 
-    pub fn clone_attached(&self) -> Self {
-        self.clone_attached_for_receivers(1)
-    }
-
     fn increment_ownership_handoff_trackers(&self) {
         for tracker in &self.root.root_trackers {
             tracker.ownership_handoff_outstanding.add(1);
@@ -901,7 +908,7 @@ impl AckParkGuard {
     pub(crate) fn new<'a>(sets: impl IntoIterator<Item = &'a AckSet>) -> Self {
         let mut handles = Vec::new();
         for set in sets {
-            for handle in &set.handles {
+            for handle in set.handles() {
                 if handle.park_share() {
                     handles.push(handle.clone());
                 }
@@ -919,6 +926,48 @@ impl Drop for AckParkGuard {
     }
 }
 
+impl AckShares {
+    fn handles(&self) -> &[AckHandle] {
+        match self {
+            Self::One(handle) => std::slice::from_ref(handle),
+            Self::Several(handles) => handles,
+        }
+    }
+
+    fn handles_mut(&mut self) -> &mut [AckHandle] {
+        match self {
+            Self::One(handle) => std::slice::from_mut(handle),
+            Self::Several(handles) => handles,
+        }
+    }
+
+    /// Further shares of the same messages, one of each for each of `receivers` consumers.
+    fn attached_for_receivers(&self, receivers: usize) -> Self {
+        match self {
+            Self::One(handle) => Self::One(handle.clone_attached_for_receivers(receivers)),
+            Self::Several(handles) => Self::Several(
+                handles
+                    .iter()
+                    .map(|handle| handle.clone_attached_for_receivers(receivers))
+                    .collect(),
+            ),
+        }
+    }
+
+    /// Takes in the shares of further messages, which the same answer resolves from now on.
+    fn join(&mut self, further: Self) {
+        let mut handles = match std::mem::replace(self, Self::Several(Vec::new())) {
+            Self::One(handle) => vec![handle],
+            Self::Several(handles) => handles,
+        };
+        match further {
+            Self::One(handle) => handles.push(handle),
+            Self::Several(further) => handles.extend(further),
+        }
+        *self = Self::Several(handles);
+    }
+}
+
 impl AckSet {
     pub fn empty() -> Self {
         Self::default()
@@ -926,9 +975,22 @@ impl AckSet {
 
     fn of_handle(handle: AckHandle) -> Self {
         Self {
-            handles: vec![handle],
+            shares: Some(Box::new(AckShares::One(handle))),
             work: BranchHolds::None,
         }
+    }
+
+    fn handles(&self) -> &[AckHandle] {
+        match &self.shares {
+            Some(shares) => shares.handles(),
+            None => &[],
+        }
+    }
+
+    fn attached_shares(&self, receivers: usize) -> Option<Box<AckShares>> {
+        self.shares
+            .as_ref()
+            .map(|shares| Box::new(shares.attached_for_receivers(receivers)))
     }
 
     /// The branches that count the message this set stands for, while it is outside a batch.
@@ -960,7 +1022,10 @@ impl AckSet {
         hold: &BranchHold,
         latest: &mut Option<AwaitingBranches>,
     ) {
-        for handle in &mut self.handles {
+        let Some(shares) = &mut self.shares else {
+            return;
+        };
+        for handle in shares.handles_mut() {
             let before = handle.awaited_by.take();
             let shared = latest
                 .as_ref()
@@ -979,7 +1044,7 @@ impl AckSet {
     /// in its branch.
     pub(crate) fn detached(&self) -> Self {
         Self {
-            handles: Vec::new(),
+            shares: None,
             work: self.work.clone(),
         }
     }
@@ -1032,27 +1097,24 @@ impl AckSet {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.handles.is_empty()
+        self.shares.is_none()
     }
 
     pub fn attached(&self) -> Self {
-        Self {
-            handles: self.handles.iter().map(AckHandle::clone_attached).collect(),
-            work: self.work.clone(),
-        }
+        self.attached_for_receivers(1)
     }
 
     /// Another share of the message for readers that keep no branch alive: the message's source
     /// waits for this share's answer, but no branch does.
     pub(crate) fn attached_for_readers(&self) -> Self {
-        let mut handles = Vec::with_capacity(self.handles.len());
-        for handle in &self.handles {
-            let mut share = handle.clone_attached();
-            share.awaited_by = None;
-            handles.push(share);
+        let mut shares = self.attached_shares(1);
+        if let Some(shares) = &mut shares {
+            for handle in shares.handles_mut() {
+                handle.awaited_by = None;
+            }
         }
         Self {
-            handles,
+            shares,
             work: BranchHolds::None,
         }
     }
@@ -1085,11 +1147,7 @@ impl AckSet {
     /// which resolves its own share exactly once.
     pub fn attached_for_receivers(&self, receivers: usize) -> Self {
         Self {
-            handles: self
-                .handles
-                .iter()
-                .map(|handle| handle.clone_attached_for_receivers(receivers))
-                .collect(),
+            shares: self.attached_shares(receivers),
             work: self.work.clone(),
         }
     }
@@ -1110,20 +1168,25 @@ impl AckSet {
     {
         let mut merged = Self::empty();
         for set in sets {
-            merged.handles.extend(set.handles);
+            if let Some(further) = set.shares {
+                match &mut merged.shares {
+                    Some(shares) => shares.join(*further),
+                    None => merged.shares = Some(further),
+                }
+            }
             merged.work.extend(set.work);
         }
         merged
     }
 
     pub fn ack_success(&self) {
-        for handle in &self.handles {
+        for handle in self.handles() {
             handle.ack_success();
         }
     }
 
     pub fn ack_alive(&self) {
-        for handle in &self.handles {
+        for handle in self.handles() {
             handle.ack_alive();
         }
     }
@@ -1135,7 +1198,7 @@ impl AckSet {
     )]
     pub fn no_ack(&self, reason: impl Into<String>) {
         let reason = reason.into();
-        for handle in &self.handles {
+        for handle in self.handles() {
             handle.no_ack(reason.clone());
         }
     }
@@ -1150,6 +1213,15 @@ mod tests {
     use super::{AckOutcome, AckProgress, AckRootTracker, AckSet, AckWaitOutcome};
 
     const STOPPED_WAITING: &str = "node stopped while waiting for required materialized state";
+
+    /// Every row of every batch has a set, so its size is part of what each row costs.
+    #[test]
+    fn a_set_takes_three_words() {
+        assert_eq!(
+            std::mem::size_of::<AckSet>(),
+            3 * std::mem::size_of::<usize>()
+        );
+    }
 
     #[nervix_primitives::test]
     async fn root_completes_after_manual_ack() {
@@ -1541,7 +1613,7 @@ mod shuttle_tests {
         fn tracked(trackers: Vec<Arc<AckRootTracker>>) -> (AckSet, Self) {
             let (root, completion) = AckSet::tracked_roots(trackers);
             let observer = root
-                .handles
+                .handles()
                 .first()
                 .assured("a root set holds the handle of the root it creates")
                 .clone();

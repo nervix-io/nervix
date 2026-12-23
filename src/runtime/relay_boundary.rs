@@ -930,10 +930,14 @@ impl RelayConsumerFanout {
         }
     }
 
-    pub(super) async fn fanout_subscriptions(&self, batch: &RelayRecordBatch) {
+    /// Hands an answered batch to the sessions that read the relay on this node. A session that
+    /// blocks keeps the batch here for as long as it likes, so once one reads it, the batch keeps
+    /// no branch alive.
+    pub(super) async fn fanout_subscriptions(&self, batch: &mut RelayRecordBatch) {
         if self.subscriptions.receiver_count() == 0 {
             return;
         }
+        batch.leave_to_sessions();
         self.subscriptions.broadcast(batch.for_sessions()).await;
     }
 
@@ -1050,7 +1054,7 @@ impl BranchCollapseNode {
         self.fanout.runtime_consumer_receiver_for_mode(mode)
     }
 
-    pub(super) async fn fanout_subscriptions(&self, batch: &RelayRecordBatch) {
+    pub(super) async fn fanout_subscriptions(&self, batch: &mut RelayRecordBatch) {
         self.fanout.fanout_subscriptions(batch).await;
     }
 
@@ -1303,7 +1307,7 @@ impl RelayBoundaryFanout {
         }
     }
 
-    pub(super) async fn fanout_subscriptions(&self, batch: &RelayRecordBatch) {
+    pub(super) async fn fanout_subscriptions(&self, batch: &mut RelayRecordBatch) {
         match self {
             Self::Direct(fanout) => fanout.fanout_subscriptions(batch).await,
             Self::BranchCollapse(branch_collapse) => {
@@ -1843,7 +1847,7 @@ impl RelayBoundaryServices {
         metrics.observe_buffer(len, capacity);
     }
 
-    pub(super) async fn fanout_local_subscriptions(&self, batch: &RelayRecordBatch) {
+    pub(super) async fn fanout_local_subscriptions(&self, batch: &mut RelayRecordBatch) {
         self.fanout.fanout_subscriptions(batch).await;
     }
 
@@ -1852,7 +1856,7 @@ impl RelayBoundaryServices {
         domain: &DomainName,
         relay: &RelayName,
         unit: Unit,
-        batch: &RelayRecordBatch,
+        batch: &mut RelayRecordBatch,
     ) {
         let Some(dispatcher) = &self.remote_dispatcher else {
             return;
@@ -2187,7 +2191,6 @@ impl RelayBoundaryServices {
             .await
             .map_err(RelayRejection::uncounted);
         batch.ack_success();
-        batch.leave_to_sessions();
         self.fanout_local_subscriptions(batch).await;
         self.fanout_remote_subscriptions(domain, relay, unit, batch)
             .await;
@@ -2264,7 +2267,6 @@ impl RelayBoundaryServices {
             .await
             .map_err(RelayRejection::uncounted);
         batch.ack_success();
-        batch.leave_to_sessions();
         self.fanout_local_subscriptions(batch).await;
         dispatched
     }

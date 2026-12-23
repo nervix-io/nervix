@@ -410,17 +410,17 @@ impl BranchHold {
         self.0.branch.is(&other.0.branch)
     }
 
-    /// One hold for the messages of both, when they belong to one branch. The branch stays counted
-    /// for as long as either would have kept it, by the accepted hold if there is one.
-    pub(crate) fn covering(self, other: Self) -> Result<Self, (Self, Self)> {
+    /// Has this hold stand for the messages of `other` too, when both count in one branch. The
+    /// branch stays counted for as long as either would have kept it, by the accepted hold if there
+    /// is one. The hold of another branch comes back.
+    pub(crate) fn cover(&mut self, other: Self) -> Result<(), Self> {
         if !self.counts_in_the_branch_of(&other) {
-            return Err((self, other));
+            return Err(other);
         }
-        Ok(if other.0.origin > self.0.origin {
-            other
-        } else {
-            self
-        })
+        if other.0.origin > self.0.origin {
+            *self = other;
+        }
+        Ok(())
     }
 }
 
@@ -433,43 +433,49 @@ pub(crate) enum BranchHolds {
     #[default]
     None,
     One(BranchHold),
-    Several(Vec<BranchHold>),
+    /// On the heap, because the acknowledgement set of every row has room for this type.
+    Several(Box<HoldsOfBranches>),
+}
+
+/// The holds of messages of several branches.
+#[derive(Debug, Clone)]
+pub(crate) struct HoldsOfBranches {
+    earlier: Vec<BranchHold>,
+    /// The latest one. Messages of one batch follow one another, so their one hold is met again
+    /// here.
+    last: BranchHold,
 }
 
 impl BranchHolds {
-    fn as_slice(&self) -> &[BranchHold] {
-        match self {
-            Self::None => &[],
-            Self::One(hold) => std::slice::from_ref(hold),
-            Self::Several(holds) => holds,
-        }
-    }
-
     /// Whether one of the messages came of what its branch accepted. `None` when no branch counts
     /// them.
     pub(crate) fn origin(&self) -> Option<WorkOrigin> {
-        self.as_slice().iter().map(BranchHold::origin).max()
+        self.iter().map(BranchHold::origin).max()
     }
 
-    pub(crate) fn iter(&self) -> std::slice::Iter<'_, BranchHold> {
-        self.as_slice().iter()
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &BranchHold> {
+        let (earlier, last): (&[BranchHold], _) = match self {
+            Self::None => (&[], None),
+            Self::One(hold) => (&[], Some(hold)),
+            Self::Several(holds) => (&holds.earlier, Some(&holds.last)),
+        };
+        earlier.iter().chain(last)
     }
 
     pub(crate) fn add(&mut self, hold: BranchHold) {
         *self = match std::mem::take(self) {
             Self::None => Self::One(hold),
-            Self::One(first) => match first.covering(hold) {
-                Ok(both) => Self::One(both),
-                Err((first, hold)) => Self::Several(vec![first, hold]),
+            Self::One(mut first) => match first.cover(hold) {
+                Ok(()) => Self::One(first),
+                Err(hold) => Self::Several(Box::new(HoldsOfBranches {
+                    earlier: vec![first],
+                    last: hold,
+                })),
             },
             Self::Several(mut holds) => {
-                // Messages of one batch follow one another, so their one hold is met again here.
-                match holds.pop() {
-                    Some(last) => match last.covering(hold) {
-                        Ok(both) => holds.push(both),
-                        Err((last, hold)) => holds.extend([last, hold]),
-                    },
-                    None => holds.push(hold),
+                if let Err(hold) = holds.last.cover(hold) {
+                    let earlier = std::mem::replace(&mut holds.last, hold);
+                    holds.earlier.push(earlier);
                 }
                 Self::Several(holds)
             }
@@ -481,9 +487,11 @@ impl BranchHolds {
             Self::None => {}
             Self::One(hold) => self.add(hold),
             Self::Several(holds) => {
-                for hold in holds {
+                let HoldsOfBranches { earlier, last } = *holds;
+                for hold in earlier {
                     self.add(hold);
                 }
+                self.add(last);
             }
         }
     }

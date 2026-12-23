@@ -144,8 +144,7 @@ impl RowAcks {
         Self::unanswered(self.rows.len(), self.branch().cloned())
     }
 
-    /// Leaves the rows to such readers, once they were answered for. It copies nothing, so a batch
-    /// that nobody reads any further costs no more than its end does.
+    /// Leaves the rows to such readers, once they were answered for.
     pub(crate) fn leave_to_readers(&mut self) {
         self.rows.fill(AckSet::empty());
         self.branch = RowsBranch::watched(self.branch().cloned());
@@ -317,12 +316,12 @@ impl RowAcks {
         for part in parts {
             let (rows, work) = part.into_parts();
             shared = match (shared, work) {
-                (Some(own), Some(other)) => match own.covering(other) {
-                    Ok(both) => {
+                (Some(mut own), Some(other)) => match own.cover(other) {
+                    Ok(()) => {
                         joined.extend(rows);
-                        Some(both)
+                        Some(own)
                     }
-                    Err((own, other)) => {
+                    Err(other) => {
                         joined = Self::new(joined, Some(own)).into_rows();
                         joined.extend(Self::new(rows, Some(other)).into_rows());
                         None

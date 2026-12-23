@@ -498,7 +498,13 @@ fn revision_with(processors: Vec<NodeSchedule>) -> Arc<ExecutionRevision> {
             materialized_state: None,
         })));
     }
-    nodes.push(scheduled_model(Model::Schema(parcel)));
+    for schema in [
+        parcel,
+        schema_of("order", "rank", ParseAsType::I64),
+        schema_of("identity", "rank", ParseAsType::I64),
+    ] {
+        nodes.push(scheduled_model(Model::Schema(schema)));
+    }
     nodes.extend(processors);
     test_execution_revision(&subject().domain, nodes)
 }
@@ -542,7 +548,7 @@ fn deduplicator_model(name: &str) -> Model {
         from: ProcessorInputs::single(named("incoming")),
         output_routes: ProcessorOutputs::single(named("outgoing")),
         parametrized_by: NodeParametrization::unparametrized(),
-        deduplicate_on: test_key_declaration("identity", "INHERIT id"),
+        deduplicate_on: test_key_declaration("identity", "INHERIT rank"),
         max_time: "1h".to_string(),
         mode: AckMode::Attached,
         filter_where: None,
