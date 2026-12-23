@@ -16,6 +16,7 @@
 use std::{ops::Bound, path::Path, time::Duration};
 
 use ahash::HashMap;
+use arrow_array::RecordBatch;
 use arrow_schema::Schema;
 use indexmap::IndexMap;
 use meticulous::{OptionExt as _, ResultExt as _};
@@ -29,12 +30,12 @@ use nervix_models::{
 };
 use nervix_primitives::{
     sync::{Arc, StdArc, mpsc, watch},
-    time::Instant,
+    time::{Instant, timeout},
 };
 
 use super::{
-    ReadProgress, StateTablePage, StateTablePageBounds, StateTableRead, StateTableReply,
-    StateTableSeek, keys::PageBranches,
+    ReadProgress, RemoteStateTableReply, StateTablePage, StateTablePageBounds, StateTableRead,
+    StateTableReply, StateTableSeek, keys::PageBranches,
 };
 use crate::{
     registry::{
@@ -54,6 +55,7 @@ use crate::{
         processor_branch_task::PROCESSOR_UNIT_READ_CAPACITY,
         processor_state_inspection::ProcessorStateTableFilter,
         publish_state_identity,
+        state_inspection_exchange::stream_state_table_page,
         state_store::generation::CheckpointMetadata,
         state_table_filter::{CompiledStateTableFilter, StateTableScopes},
         string_branch_key, test_execution_revision, test_parametrization, test_schema,
@@ -63,6 +65,9 @@ use crate::{
 
 /// How long a page has that is not to run out of time. No test waits for it to pass.
 const AMPLE: Duration = Duration::from_secs(600);
+
+/// How long anything a test waits for may take on a busy host.
+pub(in crate::runtime) const PATIENCE: Duration = Duration::from_secs(30);
 
 /// The schema identity every test node is installed with.
 const SCHEMA: [u8; 32] = [7; 32];
@@ -548,6 +553,61 @@ impl TableNode {
             .read_state_table_page(executor, read, &ReadProgress::default())
             .await
             .assured("the fixture's owner answers a page")
+    }
+
+    /// The page `read` asks for, within a share of the bulk memory that begins with `initial` bytes
+    /// and grows as an owner's does.
+    pub(in crate::runtime) async fn page_within(
+        &self,
+        executor: &Executor,
+        initial: u64,
+        read: &StateTableRead<'_>,
+    ) -> StateTablePage {
+        executor
+            .within_allowance(MemoryClass::Bulk, initial, |share| async move {
+                self.runtime
+                    .read_state_table_page(&share, read, &ReadProgress::default())
+                    .await
+            })
+            .await
+            .assured("a share within the class is granted")
+            .assured("a page with room for its first row is read")
+    }
+
+    /// The page `read` asks for, and the bulk memory it holds.
+    pub(in crate::runtime) async fn charged_page(
+        &self,
+        read: &StateTableRead<'_>,
+    ) -> (StateTablePage, u64) {
+        let executor = self.runtime.inspection_executor();
+        let idle = executor.memory(MemoryClass::Bulk).reserved_bytes;
+        let page = self.page(executor, read).await;
+        let charged = executor
+            .memory(MemoryClass::Bulk)
+            .reserved_bytes
+            .checked_sub(idle)
+            .assured("the page holds what it was charged");
+        (page, charged)
+    }
+
+    /// Reads the page `read` asks for as another node gets it, and encodes its reply while nothing
+    /// is left of the bulk memory but what the page set aside. Tells how many rows it sent.
+    pub(in crate::runtime) async fn rows_sent_alone(&self, mut read: StateTableRead<'_>) -> usize {
+        let executor = self.runtime.inspection_executor();
+        let reply = RemoteStateTableReply::new(executor, u32::MAX, u32::MAX)
+            .assured("the default bounds hold a page");
+        read.bounds.reply = StateTableReply::Remote(reply);
+        let page = self.page(executor, &read).await;
+        let rows = page.batches.iter().map(RecordBatch::num_rows).sum();
+        let _held = hold_bulk_but(executor, 0);
+        let sent = timeout(
+            PATIENCE,
+            stream_state_table_page(executor, Ok(page), u64::MAX),
+        )
+        .await
+        .assured("a page never waits for memory it set aside");
+        assert!(sent.is_ok(), "the reply is encoded within its own memory");
+        rows
     }
 
     /// Reads the table from `read` on, page after page as its owner answers them.

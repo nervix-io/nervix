@@ -612,28 +612,28 @@ impl RunningProcessor {
             .expect("the processor keeps its response")
     }
 
-    /// The branches the processor names for an inspection that reads `selection`, in the order it
-    /// names them, or its refusal.
+    /// The keys of the branches the processor says it runs, sorted by their text, or its refusal
+    /// to tell.
     async fn inspected_branches(
         &self,
-        selection: nervix_models::StateInspectionBranchSelection,
     ) -> error_stack::Result<Vec<Option<BranchKey>>, BranchStateReadError> {
         let (response, answer) = oneshot::channel();
         self.reads
-            .send(ProcessorUnitRead::SelectStateBranches {
-                selection,
-                response,
-            })
+            .send(ProcessorUnitRead::ListStateBranches { response })
             .await
             .expect("the processor takes its read");
-        let selected = timeout(WAIT, answer)
+        let running = timeout(WAIT, answer)
             .await
             .expect("the processor answers its read")
             .expect("the processor keeps its response")?;
-        let mut keys = Vec::with_capacity(selected.branches.len());
-        for branch in selected.branches {
+        let mut keys = Vec::with_capacity(running.len());
+        for branch in running {
             keys.push(branch.key);
         }
+        keys.sort_by(|one, other| {
+            let text = |key: &Option<BranchKey>| key.as_ref().map(|key| key.as_str().to_owned());
+            text(one).cmp(&text(other))
+        });
         Ok(keys)
     }
 
@@ -923,8 +923,6 @@ async fn a_retired_transition_runs_the_input_its_processor_unit_parked() {
 #[nervix_primitives::test]
 async fn a_claimed_branch_that_finds_the_bulk_class_full_waits_for_a_place_while_its_unit_answers()
 {
-    use nervix_models::StateInspectionBranchSelection as Selection;
-
     let mut fixture = OpenWindowFixture::new();
     let unit = Unit::partition(5);
     let partitions = |count: u16| {
@@ -1048,7 +1046,7 @@ async fn a_claimed_branch_that_finds_the_bulk_class_full_waits_for_a_place_while
     .await
     .expect("the claimed branch's window waits for room in the full bulk memory class");
     let inspected = processor
-        .inspected_branches(Selection::All)
+        .inspected_branches()
         .await
         .expect("a unit whose claimed branch waits for a place still names its branches");
     assert_eq!(
@@ -1074,7 +1072,7 @@ async fn a_claimed_branch_that_finds_the_bulk_class_full_waits_for_a_place_while
     timeout(WAIT, async {
         loop {
             let inspected = processor
-                .inspected_branches(Selection::All)
+                .inspected_branches()
                 .await
                 .expect("the unit names its branches");
             if inspected == vec![beta.clone()] {
@@ -1219,8 +1217,6 @@ async fn a_resumed_branch_is_installed_only_while_its_released_slot_holds_its_li
 /// checkpoint and by every later inspection.
 #[nervix_primitives::test]
 async fn a_new_keys_branch_that_waits_for_capacity_lets_its_processor_answer_inspections() {
-    use nervix_models::StateInspectionBranchSelection as Selection;
-
     let fixture = OpenWindowFixture::new();
     let directory = tempfile::tempdir().expect("the state directory opens");
     let executor = single_worker_executor();
@@ -1271,7 +1267,7 @@ async fn a_new_keys_branch_that_waits_for_capacity_lets_its_processor_answer_ins
     .expect("the new branch's build waits for room in the full bulk memory class");
     assert_eq!(
         processor
-            .inspected_branches(Selection::All)
+            .inspected_branches()
             .await
             .expect("a processor whose new branch waits for capacity still names its branches"),
         Vec::new(),
@@ -1303,7 +1299,7 @@ async fn a_new_keys_branch_that_waits_for_capacity_lets_its_processor_answer_ins
     // Reads go on beside the build the checkpoint waits for.
     assert_eq!(
         processor
-            .inspected_branches(Selection::All)
+            .inspected_branches()
             .await
             .expect("a processor whose checkpoint waits for a build still names its branches"),
         Vec::new(),
@@ -1332,7 +1328,7 @@ async fn a_new_keys_branch_that_waits_for_capacity_lets_its_processor_answer_ins
         .expect("the processor checkpoints its branches again");
     assert_eq!(
         processor
-            .inspected_branches(Selection::All)
+            .inspected_branches()
             .await
             .expect("the processor names its branches"),
         vec![alpha.clone()],
@@ -2165,8 +2161,6 @@ async fn a_failed_restore_holds_the_processor_until_a_later_attempt_installs_eve
 /// once, without a later attempt.
 #[nervix_primitives::test]
 async fn a_restore_that_finds_the_bulk_class_full_waits_for_a_place_while_its_processor_answers() {
-    use nervix_models::StateInspectionBranchSelection as Selection;
-
     let fixture = OpenWindowFixture::new();
     let directory = tempfile::tempdir().expect("the state directory opens");
     let executor = single_worker_executor();
@@ -2209,7 +2203,7 @@ async fn a_restore_that_finds_the_bulk_class_full_waits_for_a_place_while_its_pr
         "the checkpoint names the unrestored processor, found {refused:?}"
     );
     let inspection = processor
-        .inspected_branches(Selection::All)
+        .inspected_branches()
         .await
         .expect_err("a processor whose restore waits names none of its branches");
     assert!(
@@ -2683,23 +2677,17 @@ async fn a_lifecycle_that_names_no_branch_restores_at_once_and_installs_nothing(
 }
 
 /// The branches a pending restore has not installed hold rows no branch task can copy yet, so the
-/// processor refuses to name the branches any inspection reads, selecting none of them, rather than
-/// answering with fewer branches than its lifecycle names. Once a later attempt installs every
-/// branch, it names them in canonical order and exactly the branch a read selects.
+/// processor refuses to name the branches an inspection reads rather than answering with fewer
+/// branches than its lifecycle names. Once a later attempt installs every branch, it names all of
+/// them, and tells for one key whether it runs a branch.
 #[nervix_primitives::test]
 async fn a_processor_restoring_its_branches_refuses_to_name_the_branches_an_inspection_reads() {
-    use nervix_models::StateInspectionBranchSelection as Selection;
-
     let fixture = OpenWindowFixture::new();
     let directory = tempfile::tempdir().expect("the state directory opens");
     let executor = single_worker_executor();
     let (runtime, domain) = fixture.runtime(executor.clone(), &directory);
     let alpha = string_branch_key("tenant", "alpha");
     let beta = string_branch_key("tenant", "beta");
-    let beta_fingerprint = beta
-        .as_ref()
-        .expect("a string branch key is concrete")
-        .fingerprint();
     fixture
         .store_checkpoints(
             &runtime,
@@ -2723,20 +2711,14 @@ async fn a_processor_restoring_its_branches_refuses_to_name_the_branches_an_insp
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
 
-    for selection in [
-        Selection::All,
-        Selection::Unparametrized,
-        Selection::Branch(beta_fingerprint),
-    ] {
-        let refusal = processor
-            .inspected_branches(selection)
-            .await
-            .expect_err("a processor that has not restored its branches names none of them");
-        assert!(
-            matches!(refusal.current_context(), BranchStateReadError::Unrestored),
-            "the selection is refused as unrestored, found {refusal:?}"
-        );
-    }
+    let refusal = processor
+        .inspected_branches()
+        .await
+        .expect_err("a processor that has not restored its branches names none of them");
+    assert!(
+        matches!(refusal.current_context(), BranchStateReadError::Unrestored),
+        "the question for every branch is refused as unrestored, found {refusal:?}"
+    );
     let refusal = processor
         .runs_branch(&beta)
         .await
@@ -2765,27 +2747,11 @@ async fn a_processor_restoring_its_branches_refuses_to_name_the_branches_an_insp
     );
     assert_eq!(
         processor
-            .inspected_branches(Selection::All)
+            .inspected_branches()
             .await
             .expect("a restored processor names its branches"),
         vec![alpha.clone(), beta.clone()],
-        "a read of all branches names every restored branch in canonical order"
-    );
-    assert_eq!(
-        processor
-            .inspected_branches(Selection::Branch(beta_fingerprint))
-            .await
-            .expect("a restored processor names the branch a read selects"),
-        vec![beta.clone()],
-        "a read of one branch names exactly that branch"
-    );
-    assert_eq!(
-        processor
-            .inspected_branches(Selection::Unparametrized)
-            .await
-            .expect("a restored processor answers a read of its unparametrized state"),
-        Vec::<Option<BranchKey>>::new(),
-        "a parametrized processor holds no unparametrized state"
+        "a read of all branches names every restored branch"
     );
     for (key, runs) in [
         (&alpha, true),

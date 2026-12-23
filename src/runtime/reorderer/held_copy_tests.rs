@@ -26,7 +26,6 @@ use crate::{
         checked_add_duration_to_timestamp, compile_reorderer_program, domain,
         install_unpaced_test_domain, junction_branch_template, named,
         processor_branch_task::{PreparedProcessorBranch, ProcessorBranchLifetime},
-        processor_state_inspection::{BranchStateRead, read_branch_state},
         processors::ReordererOutputBuffer,
         publish_state_identity,
         published_generation::Generation,
@@ -614,16 +613,10 @@ async fn rows_whose_key_ended_leave_once_their_partition_lists_the_branch() {
         panic!("the branch continued with rows and awaits its listing");
     };
     let held = async || {
-        let every_row = BranchStateRead {
-            skip: 0,
-            max_rows: usize::MAX,
-            max_bytes: u64::MAX,
-        };
-        read_branch_state(&next, every_row)
+        next.inspected()
             .await
             .assured("the running branch answers its unit")
-            .held
-            .rows
+            .rows()
     };
 
     HeldRowOrdering::end(&unit);

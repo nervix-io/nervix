@@ -13,7 +13,7 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::{num::NonZeroUsize, time::Duration};
+use std::num::NonZeroUsize;
 
 use arrow_array::{Array as _, cast::AsArray as _, types::TimestampNanosecondType};
 use meticulous::{OptionExt as _, ResultExt as _};
@@ -24,12 +24,9 @@ use nervix_models::{
 use nervix_primitives::{sync::watch, time::timeout};
 
 use super::{
-    super::{
-        RemoteStateTableReply, StateTableReply,
-        fixtures::{
-            RecordedRelay, TableNode, column, hold_bulk_but, layout, persistent_runtime, tenant,
-            tenant_of, text_record, text_schema,
-        },
+    super::fixtures::{
+        PATIENCE, RecordedRelay, TableNode, column, layout, persistent_runtime, tenant, tenant_of,
+        text_record, text_schema,
     },
     *,
 };
@@ -37,14 +34,10 @@ use crate::{
     runtime::{
         RelayBoundaryFanout, RelayBoundaryServices, RelayPartitioning, RelayRecordBatch,
         RelayRuntimeFanIn, RelayStateTaskSpec, TaskStopWait,
-        state_inspection_exchange::stream_state_table_page,
     },
     runtime_ack::{AckRootTracker, AckSet},
     runtime_schema::{RuntimeRecordMetadata, RuntimeValue},
 };
-
-/// How long anything a test waits for may take on a busy host.
-const PATIENCE: Duration = Duration::from_secs(30);
 
 /// The columns of the table: the relay's own, then the two it adds.
 fn columns() -> [SchemaField; 3] {
@@ -361,16 +354,9 @@ async fn a_page_is_charged_what_its_records_allocate() {
     const BYTES: usize = 64 * 1024;
     let tenants = ["acme", "beta", "gamma"];
     let relay = RecordedRelay::of_texts(Runtime::default(), tenants, BYTES).await;
-    let executor = relay.node.runtime.inspection_executor();
-    let idle = executor.memory(MemoryClass::Bulk).reserved_bytes;
     let read = relay.node.read(&relay.table, &layout(&columns()));
-    let page = relay.node.page(executor, &read).await;
+    let (page, charged) = relay.node.charged_page(&read).await;
     assert_eq!(listed(&page).len(), tenants.len());
-    let charged = executor
-        .memory(MemoryClass::Bulk)
-        .reserved_bytes
-        .checked_sub(idle)
-        .assured("the page holds what it was charged");
     let columns = page.batches[0].columns();
     page_memory::assert_buffers(columns.iter(), charged);
     let texts = u64::try_from(tenants.len() * BYTES).assured("three texts have a length");
@@ -386,18 +372,6 @@ async fn a_page_is_charged_what_its_records_allocate() {
 async fn a_page_for_another_node_is_encoded_from_what_it_set_aside() {
     let tenants = ["acme", "beta", "gamma"];
     let relay = RecordedRelay::of_texts(Runtime::default(), tenants, 64 * 1024).await;
-    let executor = relay.node.runtime.inspection_executor();
-    let mut read = relay.node.read(&relay.table, &layout(&columns()));
-    let reply = RemoteStateTableReply::new(executor, u32::MAX, u32::MAX)
-        .assured("the default bounds hold a page");
-    read.bounds.reply = StateTableReply::Remote(reply);
-    let page = relay.node.page(executor, &read).await;
-    assert_eq!(listed(&page).len(), tenants.len());
-
-    let _held = hold_bulk_but(executor, 0);
-    let sent = stream_state_table_page(executor, Ok(page), u64::MAX);
-    let sent = timeout(PATIENCE, sent)
-        .await
-        .assured("a page never waits for memory it set aside");
-    assert!(sent.is_ok(), "the reply is encoded within its own memory");
+    let read = relay.node.read(&relay.table, &layout(&columns()));
+    assert_eq!(relay.node.rows_sent_alone(read).await, tenants.len());
 }
