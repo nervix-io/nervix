@@ -624,6 +624,23 @@ impl Runtime {
         BackupCaptureFence::publication(&self.backup_capture_fence(domain))
     }
 
+    /// Registers a publication that must not enter a cut of `domain` that asked for its instant
+    /// before it. The caller waits until that cut has ended.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "a guest registers each save before it hands its state over"
+        )
+    )]
+    pub(super) async fn backup_publication_after_cuts(
+        &self,
+        domain: &DomainName,
+    ) -> BackupPublication {
+        let fence = self.backup_capture_fence(domain);
+        BackupCaptureFence::publication_after_cuts(&fence).await
+    }
+
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1820,9 +1837,22 @@ mod tests {
     use nervix_models::{ClusterNodeName, ModelKind, SchemaFingerprint, WasmStateGeneration};
 
     use super::*;
-    use crate::runtime::encode_branch_lru_snapshot;
+    use crate::runtime::{backup_capture_fence, encode_branch_lru_snapshot};
 
     mod guest_saves;
+
+    impl Runtime {
+        /// Takes the instant of a quiesced cut of `domain` and keeps it, so that a test sees what
+        /// waits for the cut to end.
+        pub(in crate::runtime) fn hold_backup_cut(
+            &self,
+            domain: &DomainName,
+        ) -> backup_capture_fence::BackupCut {
+            let fence = self.backup_capture_fence(domain);
+            BackupCaptureFence::close(&fence, &Cancellation::cooperative())
+                .assured("a cooperative cut is never cancelled")
+        }
+    }
 
     #[test]
     fn connector_diagnostics_name_the_kafka_backup_offsets() {

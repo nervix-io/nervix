@@ -1,7 +1,8 @@
 //! The per-domain publication boundary used by a quiesced backup cut.
 //!
 //! Layer: data plane.
-//! - **Owns.** Ordering branch-task state publications against the database view a backup opens.
+//! - **Owns.** Ordering branch-task state publications against the database view a backup opens, and
+//!   the wait of the publications that must not enter a cut once it asked for that view.
 //! - **Depends on.** The shared atomic primitive boundary, and the cancellation of the job that takes
 //!   a cut.
 //! - **Must not know.** Archive sections, domain mutation leases, or the interconnect.
@@ -24,7 +25,7 @@
 use nervix_execution::{Cancellation, Cancelled};
 use nervix_primitives::{
     sync::{
-        Arc,
+        Arc, Notify,
         atomic::{AtomicU64, Ordering},
     },
     thread,
@@ -52,6 +53,13 @@ const ACTIVE: u64 = CLOSED - 1;
 #[derive(Debug, Default)]
 pub(super) struct BackupCaptureFence {
     state: AtomicU64,
+    /// The cuts that asked for this fence and have not ended, whether they wait for it or hold it.
+    ///
+    /// The count makes no other write visible, so its accesses are relaxed. A publisher that finds
+    /// it at zero still registers with `state`, and one that waits is woken by `cut_ended`.
+    cuts: AtomicU64,
+    /// Announces the end of such a cut.
+    cut_ended: Notify,
 }
 
 /// A publisher registers before it begins encoding or changing its branch-owned checkpoint.
@@ -60,18 +68,62 @@ pub(super) struct BackupPublication {
     fence: Arc<BackupCaptureFence>,
 }
 
-/// The exclusive storage-view interval of one quiesced cut.
-pub(super) struct BackupCut {
+/// A cut from the moment it asks for the fence until it ends, taken or given up.
+struct RequestedCut {
     fence: Arc<BackupCaptureFence>,
 }
 
+/// The exclusive storage-view interval of one quiesced cut.
+pub(super) struct BackupCut {
+    // Dropped after the cut reopened the fence, so the publishers it kept waiting find it open.
+    requested: RequestedCut,
+}
+
 impl BackupCaptureFence {
+    /// Registers a publisher that enters while a cut waits for the fence.
     pub(super) fn publication(fence: &Arc<Self>) -> BackupPublication {
+        loop {
+            if let Some(publication) = Self::try_publication(fence) {
+                return publication;
+            }
+            thread::yield_now();
+        }
+    }
+
+    /// Registers a publisher that must not enter a cut that asked for the fence before it.
+    ///
+    /// A cut reads some of an owner's state before it asks for the fence, as the rows its windows
+    /// hold. What leaves there afterwards must not be in the cut a second time, where it arrived. So
+    /// this publisher waits until every such cut has ended. It gives its worker thread up for that,
+    /// because a publisher the cut waits for can need the thread to go on.
+    pub(super) async fn publication_after_cuts(fence: &Arc<Self>) -> BackupPublication {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if let Some(publication) = Self::try_publication_after_cuts(fence) {
+                return publication;
+            }
+            let ended = fence.cut_ended.notified();
+            if let Some(publication) = Self::try_publication_after_cuts(fence) {
+                return publication;
+            }
+            ended.await;
+        }
+    }
+
+    /// Registers a publisher unless a cut has asked for the fence and not ended.
+    fn try_publication_after_cuts(fence: &Arc<Self>) -> Option<BackupPublication> {
+        if fence.cuts.load(Ordering::Relaxed) != 0 {
+            return None;
+        }
+        Self::try_publication(fence)
+    }
+
+    /// Registers a publisher unless a cut holds the fence.
+    fn try_publication(fence: &Arc<Self>) -> Option<BackupPublication> {
         loop {
             let state = fence.state.load(Ordering::Relaxed);
             if state & CLOSED != 0 {
-                thread::yield_now();
-                continue;
+                return None;
             }
             assert!(
                 state & ACTIVE < ACTIVE,
@@ -84,9 +136,9 @@ impl BackupCaptureFence {
                 .compare_exchange_weak(state, state + 1, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
-                return BackupPublication {
+                return Some(BackupPublication {
                     fence: fence.clone(),
-                };
+                });
             }
         }
     }
@@ -106,10 +158,11 @@ impl BackupCaptureFence {
         fence: &Arc<Self>,
         cancellation: &Cancellation,
     ) -> Result<BackupCut, Cancelled> {
+        let requested = RequestedCut::of(fence);
         loop {
+            cancellation.check()?;
             let state = fence.state.load(Ordering::Relaxed);
             if state & (CLOSED | ACTIVE) != 0 {
-                cancellation.check()?;
                 thread::yield_now();
                 continue;
             }
@@ -121,9 +174,7 @@ impl BackupCaptureFence {
                 .compare_exchange_weak(state, state | CLOSED, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
-                return Ok(BackupCut {
-                    fence: fence.clone(),
-                });
+                return Ok(BackupCut { requested });
             }
         }
     }
@@ -132,6 +183,22 @@ impl BackupCaptureFence {
     #[cfg(test)]
     pub(super) fn publications(&self) -> u64 {
         self.state.load(Ordering::Acquire) & ACTIVE
+    }
+}
+
+impl RequestedCut {
+    fn of(fence: &Arc<BackupCaptureFence>) -> Self {
+        fence.cuts.fetch_add(1, Ordering::Relaxed);
+        Self {
+            fence: fence.clone(),
+        }
+    }
+}
+
+impl Drop for RequestedCut {
+    fn drop(&mut self) {
+        self.fence.cuts.fetch_sub(1, Ordering::Relaxed);
+        self.fence.cut_ended.notify_waiters();
     }
 }
 
@@ -144,9 +211,14 @@ impl Drop for BackupPublication {
 impl Drop for BackupCut {
     fn drop(&mut self) {
         // This relaxed RMW extends close()'s release sequence: a publisher that acquires the
-        // opened generation also sees the cut's preceding writes. It advances the generation and
-        // clears CLOSED in one atomic operation; no publisher can enter between those events.
-        let previous = self.fence.state.fetch_add(CLOSED, Ordering::Relaxed);
+        // opened generation also sees what was written before the cut closed. It advances the
+        // generation and clears CLOSED in one atomic operation; no publisher can enter between
+        // those events.
+        let previous = self
+            .requested
+            .fence
+            .state
+            .fetch_add(CLOSED, Ordering::Relaxed);
         assert_eq!(previous & (CLOSED | ACTIVE), CLOSED);
     }
 }
@@ -157,8 +229,11 @@ impl Drop for BackupCut {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
+    use std::pin::pin;
+
+    use futures_util::FutureExt as _;
     use meticulous::ResultExt as _;
-    use nervix_execution::{Cancelled, ExecutionConfig, Executor, MemoryClass};
+    use nervix_execution::{Cancellation, Cancelled, ExecutionConfig, Executor, MemoryClass};
     use nervix_primitives::sync::{Arc, oneshot};
 
     use super::BackupCaptureFence;
@@ -191,6 +266,26 @@ mod tests {
 
         assert_eq!(end.await.assured("the cut's job ends"), Err(Cancelled));
         drop(BackupCaptureFence::publication(&fence));
+        drop(BackupCaptureFence::publication_after_cuts(&fence).await);
+        assert_eq!(fence.publications(), 1);
+        drop(publication);
+    }
+
+    /// This test's only thread takes the cut, polls the publisher behind it and ends the cut.
+    #[nervix_primitives::test]
+    async fn a_publisher_behind_a_cut_gives_its_thread_up() {
+        let fence = Arc::new(BackupCaptureFence::default());
+        let cut = BackupCaptureFence::close(&fence, &Cancellation::cooperative())
+            .assured("a cooperative cut is never cancelled");
+        let mut behind = pin!(BackupCaptureFence::publication_after_cuts(&fence));
+        assert!(
+            behind.as_mut().now_or_never().is_none(),
+            "the publisher waits for the cut"
+        );
+
+        drop(cut);
+
+        let publication = behind.await;
         assert_eq!(fence.publications(), 1);
         drop(publication);
     }
@@ -213,7 +308,7 @@ mod shuttle_tests {
         thread,
     };
 
-    use super::BackupCaptureFence;
+    use super::{BackupCaptureFence, CLOSED};
 
     fn publication_and_cut() {
         let fence = Arc::new(BackupCaptureFence::default());
@@ -311,6 +406,52 @@ mod shuttle_tests {
     #[test]
     fn shuttle_a_cut_waits_for_the_one_before_it() {
         check_spinning_interleavings(cuts_that_overlap);
+    }
+
+    /// A guest saves what a window handed on after the cut had read the window's rows and asked for
+    /// the fence. An earlier publisher keeps the cut waiting for as long as the schedule likes.
+    fn a_publisher_behind_a_cut() {
+        let fence = Arc::new(BackupCaptureFence::default());
+        let saved = Arc::new(AtomicUsize::new(0));
+        let earlier = BackupCaptureFence::publication(&fence);
+        let cut = thread::spawn({
+            let (fence, saved) = (fence.clone(), saved.clone());
+            move || {
+                let cut = BackupCaptureFence::close(&fence, &Cancellation::cooperative())
+                    .assured("a cooperative cut is never cancelled");
+                assert_eq!(
+                    saved.load(Ordering::Relaxed),
+                    0,
+                    "a save that began after the cut asked is in the cut"
+                );
+                drop(cut);
+            }
+        });
+        let guest = thread::spawn({
+            let fence = fence.clone();
+            move || {
+                // The closed flag, and the generation above it, show a cut that has gone on since.
+                while fence.cuts.load(Ordering::Relaxed) == 0
+                    && fence.state.load(Ordering::Relaxed) < CLOSED
+                {
+                    thread::yield_now();
+                }
+                let _publication =
+                    shuttle::future::block_on(BackupCaptureFence::publication_after_cuts(&fence));
+                saved.store(1, Ordering::Relaxed);
+            }
+        });
+        drop(earlier);
+        cut.join().assured("the cut completes");
+        guest
+            .join()
+            .assured("the guest saves once the cut has ended");
+    }
+
+    /// The guest also has to be woken at the cut's end, or the check ends in a deadlock.
+    #[test]
+    fn shuttle_a_save_that_begins_after_a_cut_asked_is_not_in_it() {
+        check_spinning_interleavings(a_publisher_behind_a_cut);
     }
 }
 

@@ -1,5 +1,7 @@
 //! Which save of each guest a backup cut archives, and when it reads it.
 
+use futures_util::FutureExt as _;
+
 use super::*;
 use crate::runtime::{string_branch_key, test_fixtures::CountingGuest};
 
@@ -251,6 +253,59 @@ async fn a_quiesced_cut_waits_for_a_guest_that_is_saving() {
         "the archive holds the save the cut waited for"
     );
     assert_eq!(save.payload, [7]);
+    runtime.shutdown().await;
+}
+
+/// A window can hand a result on after a quiesced cut has read the window's rows. The archive would
+/// hold those rows beside a guest that counted their result, and the restored domain would count it
+/// twice. So a guest that has not begun to save when the cut asks for its instant saves only once
+/// the cut has ended, and gives its worker thread up until then.
+#[nervix_primitives::test]
+async fn a_guest_saves_only_after_a_cut_that_asked_before_it() {
+    let dir = tempfile::tempdir().assured("state directory opens");
+    let runtime = persisted_runtime(dir.path());
+    let domain = DomainName::parse("orders").assured("domain is valid");
+    let processor = ModelName::parse("accumulator").assured("processor is valid");
+    let entities = [NodeRef::new(ModelKind::WasmProcessor, processor.clone())];
+    schedule_onto_this_node(&runtime, &domain, entities).await;
+    let lifecycle = lifecycle_of(&domain, ModelKind::WasmProcessor, &processor);
+    let state = runtime
+        .replicated_wasm_processor_state(guest_of(&lifecycle, "saving"))
+        .assured("a new guest state starts empty");
+    state.save(b"before the result".to_vec());
+    let before_the_result = state.held_revision();
+    let guest = CountingGuest::compile(
+        runtime.executor(),
+        "i32.const 0",
+        "i32.const 1024 i32.const 7 i32.store8 i32.const 1",
+    )
+    .await;
+    let mut live = guest.instance(runtime.executor()).await;
+
+    let cut = runtime.hold_backup_cut(&domain);
+    let mut saving = std::pin::pin!(crate::runtime::save_wasm_guest_for_handoff(
+        &runtime,
+        &processor,
+        &state,
+        &mut live,
+        Timestamp::from_unix_nanos(0),
+    ));
+    assert!(
+        saving.as_mut().now_or_never().is_none(),
+        "the guest waits for the cut"
+    );
+    assert_eq!(
+        state.held_revision(),
+        before_the_result,
+        "the cut finds the save from before the result"
+    );
+
+    drop(cut);
+
+    saving
+        .await
+        .assured("the guest saves once the cut has ended");
+    assert_ne!(state.held_revision(), before_the_result);
     runtime.shutdown().await;
 }
 

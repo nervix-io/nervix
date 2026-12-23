@@ -304,13 +304,19 @@ impl WasmCallbackCompletion<'_> {
 /// taken between the two would archive those rows where they arrived beside the guest from before it
 /// emitted them, and the restored guest would emit them again. So the save registers with the cut
 /// before the guest is asked for it, and a cut waits for a guest that is saving.
+///
+/// A save that has not registered when a cut asks for its instant waits until the cut has ended.
+/// The cut has read the windows by then, so a result one of them hands on since is still among its
+/// archived rows, and a guest archived with it would count it again after a restore.
 async fn save_wasm_instance(
     runtime: &Runtime,
     state: &ReplicatedWasmProcessorState,
     live: &mut WasmLiveInstance,
     execution_now: Timestamp,
 ) -> error_stack::Result<(), WasmInstanceError> {
-    let _publication = runtime.backup_publication(&state.placement().domain);
+    let _publication = runtime
+        .backup_publication_after_cuts(&state.placement().domain)
+        .await;
     if let Err(error) = runtime.check_wasm_state_authority(state) {
         state.record_failed_save();
         return Err(live.module.authority_failure(error));
