@@ -2,9 +2,10 @@
 //!
 //! Layer: decisions.
 //! - **Owns.** The lanes a state table is read in, the units that can hold the branches of a lane
-//!   while keys move between partitions, and which of several copies of a branch counts.
-//! - **Depends on.** Execution units, partition layouts and epochs, and the copies of its keys a
-//!   unit can be asked for.
+//!   while keys move between partitions, which of several copies of a branch counts, and the lanes
+//!   a continued read has left.
+//! - **Depends on.** The committed schedule, execution units, partition layouts and epochs, and the
+//!   copies of its keys a unit can be asked for.
 //! - **Must not know.** Where a unit runs, how its page is fetched, a branch key's values, rows or
 //!   time.
 //!
@@ -27,7 +28,9 @@ use std::collections::BTreeSet;
 
 use nervix_interconnect::StateTableCopies;
 use nervix_models::{
-    PartitionEpochNumber, PartitionSeed, ResolvedParametrizerPartitions, StateTableLane, Unit,
+    DomainSchedule, PartitionEpochNumber, PartitionSeed, ResolvedParametrization,
+    ResolvedParametrizerPartitions, ScheduledNode, StateTableBranchPosition, StateTableLane,
+    StateTablePosition, StateTableReach, Unit,
 };
 
 use crate::application::observation::state_table_plan::PartitionLookup;
@@ -66,6 +69,14 @@ pub(super) struct Lane {
     pub(super) sources: Vec<LaneSource>,
 }
 
+/// The lanes a read has not come to the end of, in the order they are read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct UnreadLanes {
+    pub(super) lanes: Vec<Lane>,
+    /// Where the read continues in the first of them, or nothing when it begins there.
+    pub(super) after: Option<StateTableBranchPosition>,
+}
+
 /// One unit of a lane, and which copies of its keys belong to the lane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct LaneSource {
@@ -97,18 +108,84 @@ pub(super) enum CopyRank {
 }
 
 impl TablePartitions {
-    /// The lanes of a table whose entity is scheduled as `units`, in the order they are read.
+    /// How the branches of `node` are divided in its domain's `schedule`, while the domain is
+    /// `running` or not.
+    pub(super) fn of(schedule: &DomainSchedule, node: &ScheduledNode, running: bool) -> Self {
+        let mut partitions = Self {
+            epoch: PartitionEpochNumber::FIRST,
+            keys: KeyMovement::Settled,
+        };
+        let parametrizer = match &node.resolved_parametrization {
+            Some(parametrization) => ResolvedParametrization::parametrizer(parametrization),
+            None => None,
+        };
+        let Some(parametrizer) = parametrizer else {
+            return partitions;
+        };
+        let Some(epoch) = schedule.partition_epochs.get(parametrizer) else {
+            return partitions;
+        };
+        partitions.epoch = epoch.number;
+        if let Some(transition) = &epoch.transition
+            && node.keeps_state_per_key()
+        {
+            partitions.keys = KeyMovement::Moving {
+                previous: transition.previous,
+                current: epoch.partitions,
+                running,
+            };
+        }
+        partitions
+    }
+
+    /// Whether a branch can still be in another unit than the one it belongs to.
+    pub(super) fn are_moving(self) -> bool {
+        self.keys != KeyMovement::Settled
+    }
+
+    /// The lanes a read has left of a table whose entity is scheduled as `units`: every lane for a
+    /// read that begins, and those from `position` on for one that continues. Nothing when the read
+    /// has come to a lane the table does not have.
     ///
     /// A condition that selects one partition leaves out the others. That holds only while every
-    /// branch is where it belongs, since the partition a row names is the one it was read from. A
-    /// read that `resumed` in the one lane of an inherited table keeps to that lane after the keys
-    /// have settled.
-    pub(super) fn lanes(
+    /// branch is where it belongs, since the partition a row names is the one it was read from.
+    pub(super) fn unread(
         self,
         units: &BTreeSet<Unit>,
         partition: PartitionLookup,
-        resumed: Option<StateTableLane>,
-    ) -> Vec<Lane> {
+        position: Option<&StateTablePosition>,
+    ) -> Option<UnreadLanes> {
+        let resumed = position.map(|position| position.lane);
+        let mut lanes = self.lanes(units, resumed);
+        let mut after = None;
+        if let Some(StateTablePosition { lane, reached }) = position {
+            // The lanes are read in the order of what they are named by.
+            let at = lanes.binary_search_by_key(lane, |lane| lane.id).ok()?;
+            lanes.drain(..at);
+            match reached {
+                StateTableReach::End => {
+                    lanes.remove(0);
+                }
+                StateTableReach::Branch(position) => after = Some(position.clone()),
+            }
+        }
+        if self.keys == KeyMovement::Settled {
+            let next = lanes.first().map(|lane| lane.id);
+            for lane in &mut lanes {
+                lane.sources
+                    .retain(|source| partition.matches_unit(source.unit));
+            }
+            lanes.retain(|lane| !lane.sources.is_empty());
+            if lanes.first().map(|lane| lane.id) != next {
+                after = None;
+            }
+        }
+        Some(UnreadLanes { lanes, after })
+    }
+
+    /// Every lane of the table, in the order they are read. A read that `resumed` in the one lane
+    /// of an inherited table keeps to that lane after the keys have settled.
+    fn lanes(self, units: &BTreeSet<Unit>, resumed: Option<StateTableLane>) -> Vec<Lane> {
         match self.keys {
             KeyMovement::Moving {
                 previous,
@@ -137,15 +214,13 @@ impl TablePartitions {
             KeyMovement::Settled => {
                 let mut lanes = Vec::new();
                 for &unit in units {
-                    if partition.matches_unit(unit) {
-                        lanes.push(Lane {
-                            id: StateTableLane::Unit(unit),
-                            sources: vec![LaneSource {
-                                unit,
-                                copies: StateTableCopies::Held,
-                            }],
-                        });
-                    }
+                    lanes.push(Lane {
+                        id: StateTableLane::Unit(unit),
+                        sources: vec![LaneSource {
+                            unit,
+                            copies: StateTableCopies::Held,
+                        }],
+                    });
                 }
                 lanes
             }
@@ -235,6 +310,7 @@ mod tests {
     use std::num::NonZeroU16;
 
     use meticulous::OptionExt as _;
+    use nervix_models::{BranchKeyPosition, StateTableBranchRows};
 
     use super::*;
 
@@ -280,6 +356,15 @@ mod tests {
         }
     }
 
+    /// The lanes of a read that begins, without a condition.
+    fn begun(table: TablePartitions, units: &BTreeSet<Unit>) -> Vec<Lane> {
+        let UnreadLanes { lanes, after } = table
+            .unread(units, PartitionLookup::All, None)
+            .assured("a read that begins has every lane left");
+        assert_eq!(after, None);
+        lanes
+    }
+
     /// The units each lane asks, by the lanes' order.
     fn asked(lanes: &[Lane]) -> Vec<(StateTableLane, Vec<LaneSource>)> {
         lanes
@@ -294,7 +379,7 @@ mod tests {
 
     #[test]
     fn settled_keys_are_read_one_partition_after_the_other() {
-        let lanes = settled().lanes(&partitions(12), PartitionLookup::All, None);
+        let lanes = begun(settled(), &partitions(12));
         let expected: Vec<_> = (0..12)
             .map(Unit::partition)
             .map(|unit| {
@@ -310,31 +395,92 @@ mod tests {
 
     #[test]
     fn a_condition_on_the_partition_leaves_out_the_others() {
-        let lanes = settled().lanes(&partitions(4), PartitionLookup::Only(2), None);
+        let selected = |units: &BTreeSet<Unit>, partition| {
+            settled()
+                .unread(units, partition, None)
+                .assured("a read that begins has every lane left")
+                .lanes
+        };
         assert_eq!(
-            asked(&lanes),
+            asked(&selected(&partitions(4), PartitionLookup::Only(2))),
             vec![(
                 StateTableLane::Unit(Unit::partition(2)),
                 vec![source(Unit::partition(2), StateTableCopies::Held)],
             )]
         );
         let single = BTreeSet::from([Unit::SINGLE]);
-        assert!(
-            settled()
-                .lanes(&single, PartitionLookup::Only(1), None)
-                .is_empty()
+        assert!(selected(&single, PartitionLookup::Only(1)).is_empty());
+        assert!(selected(&partitions(4), PartitionLookup::Empty).is_empty());
+    }
+
+    #[test]
+    fn a_continued_read_has_its_lane_and_those_after_it_left() {
+        let units = partitions(12);
+        let branch = StateTableBranchPosition {
+            branch: Some(BranchKeyPosition::new(b"acme".to_vec())),
+            rows: StateTableBranchRows::All,
+        };
+        let at = |reached| StateTablePosition {
+            lane: StateTableLane::Unit(Unit::partition(9)),
+            reached,
+        };
+        let unread = |partition, position: &StateTablePosition| {
+            let UnreadLanes { lanes, after } = settled()
+                .unread(&units, partition, Some(position))
+                .assured("the table has the lane the read came to");
+            let lanes: Vec<_> = lanes.into_iter().map(|lane| lane.id).collect();
+            (lanes, after)
+        };
+        let lane = |index| StateTableLane::Unit(Unit::partition(index));
+
+        let within = at(StateTableReach::Branch(branch.clone()));
+        assert_eq!(
+            unread(PartitionLookup::All, &within),
+            (vec![lane(9), lane(10), lane(11)], Some(branch.clone()))
         );
-        assert!(
-            settled()
-                .lanes(&partitions(4), PartitionLookup::Empty, None)
-                .is_empty()
+        let past = at(StateTableReach::End);
+        assert_eq!(
+            unread(PartitionLookup::All, &past),
+            (vec![lane(10), lane(11)], None)
         );
+        // The lane a condition leaves out was read while its branches still moved.
+        assert_eq!(
+            unread(PartitionLookup::Only(11), &within),
+            (vec![lane(11)], None)
+        );
+        assert_eq!(
+            unread(PartitionLookup::Only(9), &within),
+            (vec![lane(9)], Some(branch))
+        );
+        assert_eq!(unread(PartitionLookup::Only(3), &within), (vec![], None));
+    }
+
+    #[test]
+    fn a_read_cannot_continue_in_a_lane_its_table_does_not_have() {
+        for lane in [
+            StateTableLane::Unit(Unit::SINGLE),
+            StateTableLane::Unit(Unit::partition(4)),
+        ] {
+            let position = StateTablePosition {
+                lane,
+                reached: StateTableReach::End,
+            };
+            let unread = settled().unread(&partitions(4), PartitionLookup::All, Some(&position));
+            assert_eq!(unread, None);
+        }
+        let position = StateTablePosition {
+            lane: StateTableLane::Unit(Unit::partition(0)),
+            reached: StateTableReach::End,
+        };
+        let moving = moving(inherited(2), inherited(4), true);
+        let unread = moving.unread(&partitions(4), PartitionLookup::All, Some(&position));
+        assert_eq!(unread, None);
     }
 
     #[test]
     fn a_moving_branch_is_looked_for_where_it_was_before_where_it_goes() {
         let grown = moving(direct(4), direct(8), true);
-        let lanes = grown.lanes(&partitions(8), PartitionLookup::All, None);
+        let lanes = begun(grown, &partitions(8));
         assert_eq!(lanes.len(), 8);
         // Partition 5 of 8 takes its keys from partition 1 of 4.
         let copies = StateTableCopies::PlacedIn(Unit::partition(5));
@@ -355,7 +501,7 @@ mod tests {
         assert!(!lanes[1].names_every_branch());
 
         let shrunk = moving(direct(8), direct(4), true);
-        let lanes = shrunk.lanes(&partitions(8), PartitionLookup::All, None);
+        let lanes = begun(shrunk, &partitions(8));
         assert_eq!(lanes.len(), 4);
         assert_eq!(
             lanes[1].sources,
@@ -369,7 +515,7 @@ mod tests {
     #[test]
     fn a_unit_the_schedule_no_longer_has_is_not_asked() {
         let shrunk = moving(direct(8), direct(4), true);
-        let lanes = shrunk.lanes(&partitions(4), PartitionLookup::All, None);
+        let lanes = begun(shrunk, &partitions(4));
         let copies = StateTableCopies::PlacedIn(Unit::partition(1));
         assert_eq!(lanes[1].sources, vec![source(Unit::partition(1), copies)]);
     }
@@ -378,7 +524,7 @@ mod tests {
     fn the_first_partitions_take_their_keys_from_the_single_unit() {
         let mut units = partitions(3);
         units.insert(Unit::SINGLE);
-        let lanes = moving(direct(1), direct(3), true).lanes(&units, PartitionLookup::All, None);
+        let lanes = begun(moving(direct(1), direct(3), true), &units);
         for (index, lane) in (0..3).zip(&lanes) {
             let target = Unit::partition(index);
             let copies = StateTableCopies::PlacedIn(target);
@@ -396,7 +542,7 @@ mod tests {
         units.insert(Unit::SINGLE);
         let waiting = StateTableCopies::AwaitingClaim;
         let claimed = StateTableCopies::Claimed;
-        let lanes = grown.lanes(&units, PartitionLookup::All, None);
+        let lanes = begun(grown, &units);
         assert_eq!(
             asked(&lanes),
             vec![(
@@ -413,7 +559,7 @@ mod tests {
         );
 
         let stopped = moving(inherited(1), inherited(2), false);
-        let lanes = stopped.lanes(&units, PartitionLookup::All, None);
+        let lanes = begun(stopped, &units);
         assert_eq!(lanes.len(), 1);
         let asked: Vec<_> = lanes[0].sources.iter().map(|source| source.unit).collect();
         assert_eq!(asked, units.iter().copied().collect::<Vec<_>>());
@@ -427,14 +573,33 @@ mod tests {
 
     #[test]
     fn a_read_that_began_in_the_one_lane_ends_in_it() {
-        let lanes = settled().lanes(
-            &partitions(3),
-            PartitionLookup::All,
-            Some(StateTableLane::Merged),
-        );
+        let position = StateTablePosition {
+            lane: StateTableLane::Merged,
+            reached: StateTableReach::Branch(StateTableBranchPosition {
+                branch: Some(BranchKeyPosition::new(b"acme".to_vec())),
+                rows: StateTableBranchRows::All,
+            }),
+        };
+        let unread = |partition| {
+            settled()
+                .unread(&partitions(3), partition, Some(&position))
+                .assured("a read can end in the lane it began in")
+        };
+        let UnreadLanes { lanes, after } = unread(PartitionLookup::All);
+        assert!(after.is_some());
         assert_eq!(lanes.len(), 1);
         assert_eq!(lanes[0].id, StateTableLane::Merged);
         assert_eq!(lanes[0].sources.len(), 3);
+        // The branches have settled, so a condition on the partition leaves out the other units.
+        let UnreadLanes { lanes, after } = unread(PartitionLookup::Only(1));
+        assert!(after.is_some());
+        assert_eq!(
+            asked(&lanes),
+            vec![(
+                StateTableLane::Merged,
+                vec![source(Unit::partition(1), StateTableCopies::Held)],
+            )]
+        );
     }
 
     #[test]

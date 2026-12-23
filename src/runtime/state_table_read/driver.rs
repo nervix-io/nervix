@@ -115,7 +115,7 @@ pub(in crate::runtime) trait StateTableSource:
 #[derive(Debug, Clone, Copy)]
 pub(in crate::runtime) struct OpenLimits {
     pub(in crate::runtime) charging: Charging,
-    /// The instant the examination ends at.
+    /// The instant the page stops waiting for the branch.
     pub(in crate::runtime) deadline: Instant,
 }
 
@@ -321,6 +321,7 @@ pub(in crate::runtime) async fn read_page<S: StateTableSource>(
         condition: Condition::of::<S>(read),
         names_every_branch: read.names_every_branch,
         deadline: read.deadline,
+        begins_by: read.begins_by,
         page: PageRows::begin(executor, read.bounds)?,
         chunk: Chunk::empty(executor),
         judged_together: 1,
@@ -526,7 +527,10 @@ struct Examination<'a, S: StateTableSource> {
     executor: &'a Executor,
     condition: Condition<'a>,
     names_every_branch: bool,
+    /// The instant the page stops looking for rows.
     deadline: Instant,
+    /// The instant it stops waiting for what it needs to examine anything.
+    begins_by: Instant,
     page: PageRows<S>,
     chunk: Chunk<S>,
     /// How many rows the condition is asked about at once. The number doubles with each answer, so
@@ -605,9 +609,10 @@ impl<S: StateTableSource> Examination<'_, S> {
                 }
             }
         }
+        let charging = self.charging();
         let limits = OpenLimits {
-            charging: self.charging(),
-            deadline: self.deadline,
+            charging,
+            deadline: self.waits_until(charging),
         };
         let branch = match source.open(self.executor, &key, limits).await? {
             Opened::Held(branch) => branch,
@@ -698,6 +703,15 @@ impl<S: StateTableSource> Examination<'_, S> {
             self.examined.charging()
         } else {
             Charging::Optional
+        }
+    }
+
+    /// The instant a wait ends at that comes with a charge of this kind. A page with nothing to
+    /// answer with yet waits longer than one that can end with what it has.
+    fn waits_until(&self, charging: Charging) -> Instant {
+        match charging {
+            Charging::Required => self.begins_by,
+            Charging::Optional => self.deadline,
         }
     }
 
@@ -885,7 +899,7 @@ impl<S: StateTableSource> Examination<'_, S> {
             deadline,
             "Bounds the wait of a condition for the data path by the read's time limit",
             timeout_at(
-                self.deadline,
+                self.waits_until(charging),
                 chunk.evaluate(self.executor, memory, condition.now)
             ),
         )

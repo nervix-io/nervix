@@ -87,6 +87,8 @@ pub(crate) struct StateTableRead<'a> {
     pub(crate) bounds: StateTablePageBounds,
     /// The instant the page stops examining rows. It then answers with what it has.
     pub(crate) deadline: Instant,
+    /// The instant a page that has examined nothing stops waiting for what it needs to begin.
+    pub(crate) begins_by: Instant,
 }
 
 impl Runtime {

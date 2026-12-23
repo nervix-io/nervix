@@ -70,7 +70,11 @@ pub struct ReadStateTablePage {
     pub preferred_body_bytes: u32,
     /// How long the owner may go on examining rows. It then answers with what it found, so the
     /// reader waits for that answer for as long as the owner lives.
-    pub remaining: Duration,
+    pub examines_for: Duration,
+    /// How long a page that has examined nothing yet may wait for what it needs to begin, such as
+    /// memory. It is no shorter than `examines_for`: a reader that shares its time among several
+    /// units still waits for each of them as long as it waits at all.
+    pub begins_within: Duration,
     pub target: ClusterNodeIdentity,
 }
 
@@ -356,7 +360,8 @@ mod tests {
             preferred_body_bytes: u32::from_le_bytes(std::array::from_fn(|_| {
                 arbitrary.entropy().byte()
             })),
-            remaining: Duration::from_nanos(arbitrary.entropy().any_u64()),
+            examines_for: Duration::from_nanos(arbitrary.entropy().any_u64()),
+            begins_within: Duration::from_nanos(arbitrary.entropy().any_u64()),
             target: ClusterNodeIdentity::new(
                 arbitrary.name(),
                 ClusterNodeIncarnation::new(arbitrary.positive_u64().get()),
