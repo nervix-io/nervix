@@ -1,0 +1,102 @@
+BEGIN;
+
+CREATE SCHEMA guest_record (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  branch_index I64,
+  dedup_key STRING,
+  content STRING
+);
+CREATE SCHEMA guest_count (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  branch_index I64,
+  dedup_key STRING,
+  content STRING,
+  branch_count I64
+);
+CREATE SCHEMA guest_key (
+  branch_name STRING
+);
+
+CREATE WIRE JSON SCHEMA guest_record_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  branch_index INTEGER,
+  dedup_key STRING,
+  content STRING
+);
+CREATE WIRE JSON SCHEMA guest_count_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  branch_index INTEGER,
+  dedup_key STRING,
+  content STRING,
+  branch_count INTEGER
+);
+CREATE WIRE JSON CODEC guest_record_json
+  FROM WIRE SCHEMA guest_record_wire
+  TO SCHEMA guest_record;
+CREATE WIRE JSON CODEC guest_count_json
+  FROM WIRE SCHEMA guest_count_wire
+  TO SCHEMA guest_count;
+
+CREATE PARAMETRIZER by_guest_key SCHEMA guest_key TTL 1h MAX BRANCHES 3 EVICT LRU;
+CREATE RELAY guest_records SCHEMA guest_record PARAMETRIZED BY by_guest_key CAPACITY 16;
+CREATE RELAY chaos_counted SCHEMA guest_count PARAMETRIZED BY by_guest_key CAPACITY 16;
+
+CREATE KAFKA CLIENT guest_source
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092'
+  }
+  INGESTOR {
+    'session.timeout.ms' = '6000',
+    'heartbeat.interval.ms' = '500'
+  };
+CREATE KAFKA CLIENT guest_destination
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092',
+    'enable.idempotence' = 'true'
+  };
+
+CREATE KAFKA TOPIC INGESTOR guest_reader
+  FROM guest_source TOPIC 'chaos_reset_input' OFFSET BY CONSUMER GROUP 'chaos_reset_records' START AT EARLIEST MODE ACK SEQUENTIAL ACK TIMEOUT 1h RETRY POLICY BACKOFF 200ms MAX 1s ON QUIESCE SUSPEND
+  DECODE USING guest_record_json
+  TO guest_records
+    INHERIT ALL
+    PARAMETRIZED BY by_guest_key SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE WASM PROCESSOR guest_counter
+  FROM guest_records
+  ATTACHED
+  USING RESOURCE chaos_counter_guest VERSION 1
+  FILE 'processors/branch-counter.wat'
+  MAX FUEL 100000000
+  MAX MEMORY 16MiB
+  MAX TABLE ELEMENTS 0
+  PARAMETRIZED BY by_guest_key
+  TO chaos_counted
+    SET event_id = event_id,
+        branch_name = branch_name,
+        sequence = sequence,
+        branch_index = branch_index,
+        dedup_key = dedup_key,
+        content = content,
+        branch_count = branch_count
+  ON REJECTED STATE PRESERVE;
+
+CREATE KAFKA TOPIC EMITTER counts_out
+  FROM chaos_counted
+  ATTACHED
+  TO guest_destination TOPIC 'chaos_reset_output'
+    MODE ACK SEQUENTIAL ACK TIMEOUT 1m RETRY POLICY BACKOFF 200ms MAX 1s
+    ENCODE USING guest_count_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+COMMIT;
