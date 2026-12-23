@@ -995,6 +995,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/lifetimes-self-test.sh"
 "${script_dir}/correctness-harness-self-test.sh"
 "${script_dir}/graceful-stop-self-test.sh"
+"${script_dir}/stopped-intake-self-test.sh"
 "${script_dir}/alteration-handover-self-test.sh"
 "${script_dir}/acknowledgements-self-test.sh"
 "${script_dir}/key-failures-self-test.sh"

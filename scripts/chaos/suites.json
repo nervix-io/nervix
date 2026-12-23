@@ -759,6 +759,20 @@
           "run": ["graceful-stop"]
         },
         {
+          "id": "stopped-intake-1",
+          "shard": 1,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of records lost by a STOP while their ingestor held them",
+          "run": ["stopped-intake", "--nodes", "1"]
+        },
+        {
+          "id": "stopped-intake-3",
+          "shard": 8,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of records lost by a STOP while their ingestor held them",
+          "run": ["stopped-intake", "--nodes", "3"]
+        },
+        {
           "id": "correlator-comparison",
           "shard": 17,
           "budget_minutes": 12,
@@ -821,7 +835,7 @@
         },
         {
           "id": "state-defaults",
-          "shard": 1,
+          "shard": 10,
           "budget_minutes": 8,
           "note": "the chaos reproduction of Conversions 04; budget estimated before the first CI measurement",
           "run": ["state-defaults", "--nodes", "3"]

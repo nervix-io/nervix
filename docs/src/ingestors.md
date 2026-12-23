@@ -100,8 +100,9 @@ At runtime, the ingestor:
 - decodes inbound payloads into runtime records; a JAQ-backed codec may
   [unfold](schemas-and-codecs.md#unfolding-payloads) one payload into zero or more records
 - collects decoded records into a bounded ingest group that closes once it holds 1,024 or
-  more messages, or earlier when the ingestor goes quiet for 5 ms. With a `JAQ JSON` or `JAQ CBOR`
-  codec, a payload whose records fill the group closes it at once, and the rest of the payload goes
+  more messages, or earlier when the ingestor goes quiet for 5 ms, is quiesced, or waits to try a
+  failed transport again. With a `JAQ JSON` or `JAQ CBOR` codec, a payload whose records fill the
+  group closes it at once, and the rest of the payload goes
   on into the next group; only one value's records always stay together, so a value that unfolds
   past the remaining room closes its group above 1,024. With every other codec the records of one
   payload always join one group together, so a payload that unfolds past the remaining room closes
@@ -633,9 +634,9 @@ already answered or its ingestor has moved past it, so when its codec's `ON INGE
 transformation finds every data-path permit held, or no room in the relay class, the payload waits
 for them. It stays ahead of work that asks later and keeps its place at the front of the buffer. A
 new quiesce or a shutdown before its first messages enter their group ends the wait and leaves the
-payload there. From then on the payload has left the buffer and finishes as work in motion. A
-payload its codec refuses leaves the buffer as a decode rejection, after the messages before the
-failure. See
+payload there. From then on the payload has left the buffer and finishes as work in motion, which a
+graceful stop, a shutdown drain and an ownership handoff wait for. A payload its codec refuses
+leaves the buffer as a decode rejection, after the messages before the failure. See
 [When The Codec Refuses A Payload](#when-the-codec-refuses-a-payload).
 
 Memory pressure never adds buffered bytes. During memory-pressure quiesce, a `BUFFER` push ingestor
@@ -838,8 +839,10 @@ While a payload waits, its ingestor keeps its transport within the transport's o
 
 A wait never delays a stop or a new quiesce beyond their own limits. A graceful stop, a shutdown
 drain and an ownership handoff wait for a payload that waits for a permit, as for any other work in
-motion, because the payload counts as work its ingestor admitted. When the ingestor stops while
-the payload waits, the rest of it is not delivered and its positions stay unconfirmed, so a
+motion, because the payload counts as work its ingestor admitted. In `MODE NO ACK` they also wait
+until the records decoded from it have left the ingestor for their routes, because its transport
+presents none of them again. When the ingestor stops while the payload waits, the rest of it is not
+delivered and its positions stay unconfirmed, so a
 transport that keeps positions presents it again: a Kafka offset is not committed, and a Pulsar or
 RabbitMQ acknowledgement is not sent. A transport that keeps no positions loses it with the rest of
 the ingestor's in-flight input; see [Shutdown And Recovery](shutdown.md#connector-contracts). A new
