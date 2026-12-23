@@ -1052,7 +1052,7 @@ impl AttemptRequest {
         };
         let lines: Vec<&str> = output.lines().collect();
         let (earlier, end) = lines.split_at(lines.len().saturating_sub(OUTPUT_EXCERPT_LINES));
-        let mut excerpt = Vec::new();
+        let mut excerpt: Vec<&str> = Vec::new();
         if let Some(first) = earlier
             .iter()
             .position(|line| line.contains(" panicked at "))
