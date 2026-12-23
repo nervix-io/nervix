@@ -8,6 +8,9 @@
 # what it met, a sampler records the broker boundaries and every node's Docker state and memory
 # throughout, and the final verdicts judge trace completeness, coverage, resources and the ledger.
 
+# shellcheck source=utc-time.sh
+source "${script_dir}/utc-time.sh"
+
 # shellcheck source=recovery-scenario.sh
 source "${script_dir}/recovery-scenario.sh"
 # shellcheck source=node-faults.sh
@@ -71,7 +74,7 @@ mixed_trace_record() {
     local step="$2"
     shift 2
     jq -nc --arg event "${event}" --argjson step "${step}" \
-        --arg at "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" --argjson at_ms "$(epoch_ms)" \
+        --arg at "$(utc_now_rfc3339_ms)" --argjson at_ms "$(epoch_ms)" \
         "$@" '$ARGS.named' >>"${mixed_trace}"
 }
 
@@ -236,7 +239,7 @@ mixed_observe() {
               owners: {ingestor: $ingestor, relay: $relay, emitter: $emitter}}')")
     done
     printf '%s\n' "${records[@]}" | jq -s \
-        --arg observed_at "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" '
+        --arg observed_at "$(utc_now_rfc3339_ms)" '
         {observed_at: $observed_at, leader: .[0].leader, term: .[0].term,
          last_log_index: .[0].last_log_index, owners: .[0].owners, nodes: .,
          agreed: (map({leader, term, last_log_index, owners}) | unique | length == 1)}' \

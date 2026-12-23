@@ -6122,6 +6122,11 @@ test-chaos-relocated-chain:
 test-chaos-credential-renewal:
     exec bash scripts/chaos/tests/credential-renewal-self-test.sh
 
+# Run the database-failure option checks, its deployment overlays and its verdict without the other
+# external harness checks; rendering the overlays needs the Compose plugin but no daemon.
+test-chaos-database-failure:
+    exec bash scripts/chaos/tests/database-failure-self-test.sh
+
 # Run the observed-handoff option checks, its record generator and its verdict without the other
 # external harness checks.
 test-chaos-observed-handoff:
@@ -6141,6 +6146,17 @@ test-chaos-paused-endpoint:
 # verdict without the other external harness checks.
 test-chaos-stopped-requests:
     exec bash scripts/chaos/tests/stopped-requests-self-test.sh
+
+# Run the iceberg-commit-drop option checks, its record generator, its summaries of the endpoint's
+# answers and the drop's answer, its verdict, its Iceberg catalog client against a stub catalog and
+# the argument rules of its storage stall, without the other external harness checks or Docker.
+test-chaos-iceberg-commit-drop:
+    exec bash scripts/chaos/tests/iceberg-commit-drop-self-test.sh
+
+# Run the crowded-relays option checks, its record generator, its graph and placement, its readings of
+# the small server and its verdict without the other external harness checks.
+test-chaos-crowded-relays:
+    exec bash scripts/chaos/tests/crowded-relays-self-test.sh
 
 # Retain shell coverage of the lifetimes verifier controls.
 coverage-chaos-lifetimes-verifiers:

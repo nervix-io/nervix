@@ -123,14 +123,6 @@ fn scheduled_peers(
         .collect()
 }
 
-fn retain_scheduled_peers(owner: &mut ParametrizerPartition, peers: &[ClusterNodeName]) {
-    for peer in peers {
-        if !owner.peers.contains(peer) {
-            owner.peers.push(peer.clone());
-        }
-    }
-}
-
 impl Runtime {
     /// Apply a changed share before a scheduled owner resumes. A new owner has no local view yet;
     /// an existing owner publishes its removals after the registry has been persisted.
@@ -323,7 +315,6 @@ impl Runtime {
             owner.last_persisted_lsm = lsm;
             self.release_restored_branch_lru_snapshot(restored);
         }
-        owner.needs_resync = true;
         owner.transition = UnitPartitionTransition::of(node, subject.unit);
         if let Some(transition) = owner.transition.as_ref() {
             owner.holdings = Some(HoldingsTracker::begin(
@@ -375,12 +366,11 @@ impl Runtime {
             {
                 current.limit = partition.limit;
                 current.ttl = partition.ttl;
-                current.needs_resync = true;
                 current.limit_needs_trim = true;
                 // An ingress node can keep using an existing branch without another place request.
                 // Keep its publication subscription across a revision that leaves this owner in
                 // place.
-                retain_scheduled_peers(current, peers);
+                current.followers.reschedule(peers);
                 return self.enforce_installed_partition_limit(current, Some(existing));
             }
             if goes_on && !runs_here && current.is_none() {

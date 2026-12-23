@@ -25,7 +25,10 @@ use std::{
 
 use futures_util::{future::join, poll};
 use nervix_execution::Executor;
-use nervix_interconnect::{EntityGatePurpose, OwnershipHandoffSelection, RequestError, Transport};
+use nervix_interconnect::{
+    BranchPublicationResponse, EntityGatePurpose, OwnershipHandoffSelection, RequestError,
+    Transport,
+};
 use nervix_models::{
     AckMode, ClusterNodeIncarnation, ClusterSchedule, CoordinationIdentity, CreateParametrizer,
     CreateSchema, DataPlaneSettings, EntityGateTargets, Model, NodeSchedule, NodeUnitRef,
@@ -619,6 +622,18 @@ impl AskingNode {
         )
         .expect("a runtime without a state store starts");
         attach_loopback_cluster_over(&runtime, &named("node-3"), transport.clone()).await;
+        let following = runtime.clone();
+        transport
+            .register_handler::<BranchPublicationRequest, _, _>(move |context, request| {
+                let following = following.clone();
+                let peer = context.peer_node_id().clone();
+                async move {
+                    BranchPublicationResponse {
+                        result: following.answer_branch_publication(&peer, request).await,
+                    }
+                }
+            })
+            .expect("node-3 takes the news of its partitions' owners once");
         let members = BTreeSet::from([named("node-1"), named("node-3")]);
         owner.replace_live_nodes(&members);
         transport.replace_live_nodes(&members);

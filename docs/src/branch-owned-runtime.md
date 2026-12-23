@@ -23,6 +23,13 @@ transition as soon as the nodes that run the parametrizer's keyed units answer t
 transitions and key claims](data-plane-concurrency.md#partition-transitions-and-key-claims)
 describes how a key moves.
 
+The partition's owner tells every node that follows the partition about each branch it creates or
+removes, and it answers the request that caused the change only after that. A node that misses such
+news, because it was out of reach, it restarted or the request ended too early, gets the complete
+table of branches as soon as the owner can reach it. So no node goes on with a branch the partition
+removed. [Parametrizer Partition Decisions](interconnect.md#parametrizer-partition-decisions)
+describes how the news travels.
+
 A planned move gives a partition to another cluster node, as when a node is drained. The next owner
 starts from a copy of the partition's registry. From that copy to the end of the move the owner
 decides about no branch, so the next owner misses no decision. A key that first appears meanwhile

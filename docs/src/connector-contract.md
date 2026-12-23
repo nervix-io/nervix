@@ -2590,7 +2590,7 @@ row outcomes and an exact generation identity. Admission refusal or cancellation
 returns the share negatively; admitted records remain pending through keepalives and required
 waits until their terminal outcome, or until the receiving node leaves the cluster or the run of it
 that admitted them ends. A delivery that finds no relay memory for
-it, on the receiving node for its grant or its acknowledgement watches, or on the sending node for
+it, on the receiving node for its grant, or on the sending node for
 its acknowledgement records, is held back rather than refused, within one five-minute bound;
 [Ingestor loops while a delivery is held](#ingestor-loops-while-a-delivery-is-held) describes what that
 means for the ingestor. Relay construction retains the domain's
@@ -2809,12 +2809,12 @@ ZeroMQ entities state how often the driver retries a refused connection.
 
 ### Ingestor loops while a delivery is held
 
-A remote delivery waits, instead of failing, while relay memory has no room for it. The receiving
-node holds an unadmitted delivery back while its relay memory has no room for the delivery's
-acknowledgement watches; the sending node holds a delivery back while the receiver refuses its
-grant for capacity; and the sending node waits for room in its own relay memory to store the
-delivery's acknowledgement records. The host's dispatch waits through each of these within the
-delivery's five-minute bound, as [Held Deliveries](./interconnect.md#held-deliveries) describes.
+A remote delivery waits, instead of failing, while relay memory has no room for it. The sending node
+holds a delivery back while the receiver refuses its grant for capacity, and it waits for room in
+its own relay memory to store the delivery's acknowledgement records. A delivery the receiver has
+granted holds all the relay memory it needs there. The host's dispatch waits through each of these
+within the delivery's five-minute bound, as [Held Deliveries](./interconnect.md#held-deliveries)
+describes.
 
 A held delivery is relay backpressure like any other. An ingestor in `MODE NO ACK` stops reading while
 its delivery is held, and its output is delivered once the room returns rather than lost; only a
@@ -5100,10 +5100,14 @@ scheduled, so a capped hint reads shorter there.
   twice. A failed commit keeps its staged rows, their acknowledgements, its catalog client and the
   data files it finished writing, so the host's retry on the emitter's backoff writes only the
   groups it had not. A commit that publishes reports the rows and staged bytes it published and
-  their latest domain time, with what an earlier attempt published before it failed, and removes
-  each staging file once no staged batch holds it. That removal goes through Tokio's file system,
-  on the runtime's blocking pool outside the executor, and the staging directory, with any staging
-  file still in it, is removed by whichever thread drops the emitter.
+  their latest domain time, with what an earlier attempt published before it failed or before the
+  host ended it, and removes each staging file once no staged batch holds it. Before it waits for
+  the first removal, it acknowledges the rows it published, forgets them as staged and keeps their
+  report, because the host can end the commit at that wait, as a drop or a stop deadline does. A
+  drop that ends it there finds none of those rows staged, so it neither releases nor counts them as
+  undelivered, and after a stop deadline the next commit reports them. That removal goes through
+  Tokio's file system, on the runtime's blocking pool outside the executor, and the staging
+  directory, with any staging file still in it, is removed by whichever thread drops the emitter.
 
   The entity declares `MODE ACK` with its `RETRY POLICY` as its only mode, a single instance,
   because one writer stages the rows and commits each snapshot of the table, an optional `BATCH`

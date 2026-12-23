@@ -43,22 +43,21 @@ impl Runtime {
             }
         }
         if let Err(error) = self.persist_partition_registry(owner) {
-            owner.needs_resync = true;
+            // Nobody was told of the removal, this node's view included. All of them are behind
+            // the owner's table now, and get it whole once the registry is stored.
             self.events().report_error(format!(
                 "failed to persist parametrizer partition removal: {error:#}"
             ));
             return false;
         }
-        service.publish(&publication);
         if let Err(error) = nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
-            "each persisted partition removal reaches its scheduled followers or triggers a \
-             full-table retry",
-            self.send_partition_publication(owner, publication),
+            "each persisted partition removal is sent once to this partition's followers, and one \
+             that did not take it gets the complete table later",
+            service.publish_table(owner, Some(&publication), self),
         )
         .await
         {
-            owner.needs_resync = true;
             self.events().report_error(format!(
                 "failed to publish parametrizer partition removal: {error}"
             ));
@@ -261,23 +260,18 @@ impl Runtime {
                     ));
                     continue;
                 }
-                if owner.needs_resync {
-                    service.replace_from_owner(owner);
-                    match nervix_primitives::expect_lint!(
+                if !service.table_is_current(owner, &runtime)
+                    && let Err(error) = nervix_primitives::expect_lint!(
                         nervix::lifecycle_call,
-                        "a missed expiry publication makes this owner retry one full follower \
-                         snapshot on the next maintenance tick",
-                        runtime.send_partition_table_snapshot(owner),
+                        "a follower that missed a branch-table revision, or was out of reach for \
+                         it, gets the complete table on the next maintenance tick",
+                        service.publish_table(owner, None, &runtime),
                     )
                     .await
-                    {
-                        Ok(()) => owner.needs_resync = false,
-                        Err(error) => runtime.events().report_error(format!(
-                            "failed to resynchronize parametrizer partition followers: {error}"
-                        )),
-                    }
-                }
-                if owner.needs_resync {
+                {
+                    runtime.events().report_error(format!(
+                        "failed to resynchronize parametrizer partition followers: {error}"
+                    ));
                     // The old holder keeps a moved key until the new owner's complete
                     // table is visible to every running follower.
                     continue;

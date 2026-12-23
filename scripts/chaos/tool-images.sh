@@ -4,9 +4,12 @@
 # 1.7.1 producer and consumer, the Alpine 3.22.6 probe, observer and event-marker image, the Python
 # 3.13.18 Alpine image that runs the endpoint client, the PostgreSQL 17.11 Alpine server that the
 # lifetimes scenario's pooled emitters write to, and the qualified fault injectors, Pumba 1.2.1 and
-# the nettools helper published with it. Kafka, Alpine, Python, PostgreSQL, Pumba and nettools are
-# pinned by multi-architecture index digest; kcat 1.7.1 is published for linux/amd64 only, so its
-# digest names that single manifest.
+# the nettools helper published with it. The iceberg-commit-drop scenario adds its Iceberg
+# destination, the RustFS 1.1.0 object store, the AWS CLI 2.17.65 that creates its bucket and the
+# Iceberg 1.10.1 REST catalog fixture, and the Ubuntu 24.04 image whose mkfs.ext4, mount and
+# fsfreeze the storage stall's privileged helper runs. Every one of them except kcat is pinned by
+# multi-architecture index digest; kcat 1.7.1 is published for linux/amd64 only, so its digest names
+# that single manifest.
 
 # shellcheck disable=SC2034
 chaos_kafka_image="docker.io/apache/kafka@sha256:4ceccc577f03f51f6af8dbfda55194d0d892f4fa7913ffbded567ce3895622ed"
@@ -22,3 +25,11 @@ chaos_python_image="docker.io/library/python@sha256:bbc0290146ebe0a8b9a8ed07d3f2
 chaos_pumba_image="ghcr.io/alexei-led/pumba@sha256:780505fe261932765921c94a23e24bda107c72927654c26a5893a238d7708bf0"
 # shellcheck disable=SC2034
 chaos_nettools_image="ghcr.io/alexei-led/pumba-alpine-nettools@sha256:bdcfacdd0c42f64cd280319d6dd5d3911f33425ce4a5168bb1b7de9570b72cd1"
+# shellcheck disable=SC2034
+chaos_object_store_image="docker.io/rustfs/rustfs@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620"
+# shellcheck disable=SC2034
+chaos_aws_cli_image="docker.io/amazon/aws-cli@sha256:0b87fc99cea4a0ea8512b80a297264af7685414f3b6c8c385b57d7fc817b67c7"
+# shellcheck disable=SC2034
+chaos_iceberg_catalog_image="docker.io/apache/iceberg-rest-fixture@sha256:f7d679d30ac9c640bdeb2c015dff533cd3c8f1c7d491ebcb5d436f9a42db1d6f"
+# shellcheck disable=SC2034
+chaos_storage_image="docker.io/library/ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09"

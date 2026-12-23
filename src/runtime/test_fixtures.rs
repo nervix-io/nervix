@@ -415,6 +415,31 @@ pub(super) fn branch_mappings(fields: &[&str]) -> Vec<Assignment> {
         .collect()
 }
 
+/// The domain revision that schedules the parametrizer `test_branch` and its key schema, as a
+/// node resolves a computed key's partition through it.
+pub(super) fn tenant_parametrizer_schedule() -> Vec<NodeSchedule> {
+    vec![
+        scheduled_model(nervix_models::Model::Schema(CreateSchema {
+            labels: Default::default(),
+            name: named("test_branch_schema"),
+            fields: vec![nervix_models::SchemaField {
+                name: named("tenant"),
+                ty: ParseAsType::String,
+                optional: false,
+                sensitive: false,
+            }],
+        })),
+        scheduled_model(nervix_models::Model::Parametrizer(CreateParametrizer {
+            labels: Default::default(),
+            name: named("test_branch"),
+            schema: named("test_branch_schema"),
+            ttl: "5m".to_string(),
+            partitions: nervix_models::ParametrizerPartitions::ONE,
+            max_branches: nonzero_ext::nonzero!(1024u64),
+        })),
+    ]
+}
+
 pub(super) fn parametrizer_model(schema: &str, relay: &str, _fields: &[&str]) -> PlannedModel {
     let parametrizer = named::<ParametrizerName>(&format!("by_{relay}"));
     PlannedModel {
