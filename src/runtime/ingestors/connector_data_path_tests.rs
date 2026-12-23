@@ -54,7 +54,7 @@ pub(super) const PACED_INTAKE: IngestorIntakePolicy = IngestorIntakePolicy::decl
 /// The intake of a broker ingestor nothing acknowledges, as a NATS subject declares it: its input
 /// passes through its quiesce control, and its rows wait in the open ingest group until the group is
 /// full or its idle close is due.
-const GROUPED_INTAKE: IngestorIntakePolicy = IngestorIntakePolicy::declared(
+pub(super) const GROUPED_INTAKE: IngestorIntakePolicy = IngestorIntakePolicy::declared(
     nervix_models::IngestorEntityKind::Nats(nervix_models::NatsIngestorEntity::Subject)
         .capabilities(),
     IngestorAckPolicy::None,
@@ -72,7 +72,7 @@ const HELD_TRANSPORT_POLICY: ParsedRetryPolicy = ParsedRetryPolicy {
 /// feeds.
 pub(super) struct UnfoldingDomain {
     pub(super) runtime: Runtime,
-    executor: Executor,
+    pub(super) executor: Executor,
     pub(super) domain: DomainName,
     pub(super) ingestor: IngestorName,
     delivered: RelaySubscriptionReceiver<RelayRecordBatch>,
@@ -244,7 +244,7 @@ impl UnfoldingDomain {
 
     /// The work the fixture's ingestor unit has admitted in the node's quiesce accounting, which
     /// a drain, an ownership handoff and a graceful stop wait for.
-    fn admitted_work(&self) -> usize {
+    pub(super) fn admitted_work(&self) -> usize {
         self.runtime
             .unit_quiesce_counters(
                 &self.domain,
@@ -280,7 +280,7 @@ impl UnfoldingDomain {
 
     /// Waits until a payload's unfolding reaches the fully held data-path semaphore. It charges the
     /// payload's memory before it asks the semaphore for a permit, and the fill charges none.
-    async fn reach_unfolding(&self) {
+    pub(super) async fn reach_unfolding(&self) {
         nervix_primitives::time::timeout(Duration::from_secs(10), async {
             loop {
                 let snapshot = self.executor.snapshot();
@@ -922,7 +922,7 @@ async fn the_host_services_the_transport_while_a_batch_waits_for_a_data_path_per
 }
 
 /// Hands `host` one unacknowledged batch carrying `{"user_id":<user_id>}`.
-async fn take_in_unacknowledged(
+pub(super) async fn take_in_unacknowledged(
     host: &mut RuntimeIngestorHost,
     user_id: i64,
 ) -> IngestorIntakeResult<()> {
@@ -1423,7 +1423,7 @@ async fn a_batch_whose_ingestor_bypasses_the_quiesce_control_waits_on_through_a_
 
 /// Hands `host` one acknowledged batch carrying `{"user_id":<user_id>}`, and returns the
 /// acknowledgement the intake answered with.
-async fn take_in_acknowledged(
+pub(super) async fn take_in_acknowledged(
     host: &mut RuntimeIngestorHost,
     user_id: i64,
 ) -> IngestorIntakeResult<IngestorBatchAcknowledgement> {

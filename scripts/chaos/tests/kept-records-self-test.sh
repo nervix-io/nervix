@@ -91,6 +91,7 @@ env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
     CHAOS_STATE_LOAD_FILE="${tmp_dir}/load" CHAOS_STATE_LOAD_INTERVAL_MS=1000 \
     CHAOS_PACED_LOAD_FILE="${tmp_dir}/load" CHAOS_PACED_LOAD_INTERVAL_MS=250 \
     CHAOS_LIFE_LOAD_FILE="${tmp_dir}/load" CHAOS_LIFE_LOAD_INTERVAL_MS=500 \
+    CHAOS_SUBSCRIBED_LOAD_FILE="${tmp_dir}/load" CHAOS_SUBSCRIBED_LOAD_INTERVAL_MS=200 \
     CHAOS_ENDPOINT_DIR="${tmp_dir}" CHAOS_ENDPOINT_INTERVAL_MS=250 CHAOS_ANSWERS_DIR="${tmp_dir}" \
     CHAOS_KEPT_RECORDS_LOAD_FILE="${tmp_dir}/input.ndjson" CHAOS_KEPT_RECORDS_LOAD_INTERVAL_MS=7 \
     docker compose -f "${chaos_dir}/compose.yaml" -f "${chaos_dir}/compose.kept-records.yaml" --profile tools \

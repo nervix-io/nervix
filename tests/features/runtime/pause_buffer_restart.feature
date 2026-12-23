@@ -169,3 +169,88 @@ Feature: The records an ingestor keeps during a pause reach its next copy
       | nodes |
       | 1     |
       | 3     |
+
+  # A pause that reaches its limit before the statement went on leaves the copy that runs in place,
+  # and it delivers what it kept itself. A stream's batch is an ingest group of its own, while what a
+  # pause kept waits in the open group for the idle time this scenario stretches. So the message read
+  # next finds the kept ones still there.
+  Scenario Outline: A NATS STREAM ingestor delivers what a pause kept before the message it reads next on <nodes> nodes
+    Given NATS is running
+    And node-1 starts with runtime-ingest-group-idle-flush = 60s
+    And node-2 starts with runtime-ingest-group-idle-flush = 60s
+    And node-3 starts with runtime-ingest-group-idle-flush = 60s
+    And a <nodes> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And NATS JetStream stream "kept_{{test_id}}" exists for subject "kept_{{test_id}}"
+    And NATS JetStream durable pull consumer "nervix_{{test_id}}" exists on stream "kept_{{test_id}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE WIRE JSON CODEC next_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE NATS CLIENT broker CONFIG {
+        'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
+      } INGESTOR { 'max_pull_bytes' = 1048576 };
+      CREATE NATS STREAM INGESTOR source
+        FROM broker STREAM 'kept_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE BUFFER MAX SIZE 1MiB ON OVERFLOW DROP OLDEST DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      START;
+      ALTER CLUSTER SET ENTITY_GATE_DEADLINE = 20s;
+      CREATE SUBSCRIPTION observed TO events;
+      """
+    Then within "30s" DESCRIBE INGESTOR "source" on the leader node contains
+      """
+      ready: true
+      """
+    And the last command output owner is saved as placeholder "source_owner"
+    When NATS JetStream message is published to subject "kept_{{test_id}}"
+      """
+      {"tenant":"acme","seq":1}
+      """
+    Then within "30s" the relay subscription receives the "seq" values of each "tenant" exactly once in order
+      """
+      acme: 1
+      """
+    Given the entity gate for domain "{{domain}}" pauses after engagement
+    When these Plexus commands begin executing in the background
+      """
+      ALTER NATS STREAM INGESTOR source SET DECODE USING next_codec;
+      """
+    Then the entity gate pause for domain "{{domain}}" is reached
+    When NATS JetStream message is published to subject "kept_{{test_id}}"
+      """
+      {"tenant":"acme","seq":2}
+      """
+    And NATS JetStream message is published to subject "kept_{{test_id}}"
+      """
+      {"tenant":"acme","seq":3}
+      """
+    Then within "15s" node "{{source_owner}}" eventually reports describe ingestor "source" as "nervix_ingestor_quiesce_buffered_records: 2"
+    # The pause reaches its limit, and the copy that still runs takes the two out of the buffer.
+    And within "60s" node "{{source_owner}}" eventually reports describe ingestor "source" as "nervix_ingestor_quiesce_buffered_records: 0"
+    When NATS JetStream message is published to subject "kept_{{test_id}}"
+      """
+      {"tenant":"acme","seq":4}
+      """
+    Then within "20s" the relay subscription receives the "seq" values of each "tenant" exactly once in order
+      """
+      acme: 2 3 4
+      """
+    When the entity gate pause for domain "{{domain}}" is released
+    Then within "90s" the background Plexus execution reaches a terminal outcome
+    And within "30s" NATS JetStream consumer "nervix_{{test_id}}" of stream "kept_{{test_id}}" delivers each of its 4 messages once and acknowledges them all
+
+    Examples:
+      | nodes |
+      | 1     |
+      | 3     |

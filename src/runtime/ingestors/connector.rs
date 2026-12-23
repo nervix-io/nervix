@@ -2941,6 +2941,10 @@ mod metadata_tests;
 mod poll_tests;
 
 #[cfg(test)]
+#[path = "connector_retained_tests.rs"]
+mod retained_tests;
+
+#[cfg(test)]
 #[path = "connector_cadence_tests.rs"]
 mod cadence_tests;
 
