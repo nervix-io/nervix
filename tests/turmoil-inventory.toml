@@ -47,6 +47,7 @@ tests = [
 ignored = ["failing_check_after_the_simulation", "process_dependent_trace"]
 name = "interconnect-simulation"
 tests = [
+  "a_completed_run_ends_a_hosts_software_on_its_host",
   "bounded_cpu_job_runs_on_the_simulated_scheduler",
   "diverged_and_panicked_runs_leave_records",
   "injected_failure_is_recorded_and_replayed_in_a_fresh_process",
