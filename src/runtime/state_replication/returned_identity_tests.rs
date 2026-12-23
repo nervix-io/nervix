@@ -461,3 +461,158 @@ async fn a_wasm_processor_created_again_saves_its_guest_state() {
         "the processor created again saves its guest state"
     );
 }
+
+/// The processors of [`keyed_schedule`], whose key is part of their identity.
+fn keyed_processors() -> [NodeRef; 2] {
+    [
+        NodeRef::new(ModelKind::Deduplicator, named::<ModelName>("dedup_orders")),
+        NodeRef::new(ModelKind::Reorderer, named::<ModelName>("sorted_orders")),
+    ]
+}
+
+/// A deduplicator and a reorderer that node-1 runs and node-2 keeps the copies of, both with
+/// `field` of their input as the key. `fingerprint` is the identity that key gives them.
+fn keyed_schedule(
+    domain: &DomainName,
+    field: &str,
+    fingerprint: SchemaFingerprint,
+) -> ScheduledDomain {
+    let schema = |name: &str, fields: &[&str]| {
+        scheduled_model(nervix_models::Model::Schema(CreateSchema {
+            labels: Default::default(),
+            name: named(name),
+            fields: fields
+                .iter()
+                .map(|field| SchemaField {
+                    name: named(field),
+                    ty: ParseAsType::I64,
+                    optional: false,
+                    sensitive: false,
+                })
+                .collect(),
+        }))
+    };
+    let relay = |name: &str| {
+        scheduled_model(nervix_models::Model::Relay(CreateRelay {
+            labels: Default::default(),
+            name: named(name),
+            schema: named("order"),
+            buffer: nonzero!(2usize),
+            parametrization: RelayParametrization::unparametrized(),
+            materialized_state: None,
+        }))
+    };
+    let routes = |relay: &str| {
+        with_inherit_all(nervix_models::ProcessorOutputs::single(named(relay)))
+            .with_flush_policy(nervix_models::FlushPolicy::Immediate)
+    };
+    let copied = |model| {
+        NodeSchedule::new(model, fingerprint)
+            .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()))
+            .placed_on(Some(owner()), vec![owner(), replica()])
+    };
+    let key = test_key_declaration("seen_key", &format!("SET seen = input.{field}"));
+    ScheduledDomain::new(
+        domain.clone(),
+        vec![
+            schema("order", &["order_id", "device_id"]),
+            schema("seen_key", &["seen"]),
+            relay("orders"),
+            relay("unique_orders"),
+            relay("ordered_orders"),
+            copied(nervix_models::Model::Deduplicator(
+                nervix_models::CreateDeduplicator {
+                    labels: Default::default(),
+                    name: named("dedup_orders"),
+                    from: nervix_models::ProcessorInputs::single(named("orders")),
+                    output_routes: routes("unique_orders"),
+                    parametrized_by: nervix_models::NodeParametrization::unparametrized(),
+                    deduplicate_on: key.clone(),
+                    max_time: "10m".to_string(),
+                    mode: nervix_models::AckMode::Attached,
+                    filter_where: None,
+                    materialized_state: Vec::new(),
+                    error_arms: nervix_models::ErrorArms::NONE,
+                },
+            )),
+            copied(nervix_models::Model::Reorderer(
+                nervix_models::CreateReorderer {
+                    labels: Default::default(),
+                    name: named("sorted_orders"),
+                    from: nervix_models::ProcessorInputs::single(named("orders")),
+                    output_routes: routes("ordered_orders"),
+                    parametrized_by: nervix_models::NodeParametrization::unparametrized(),
+                    order_by: key,
+                    max_time: "10m".to_string(),
+                    mode: nervix_models::AckMode::Attached,
+                    filter_where: None,
+                    materialized_state: Vec::new(),
+                    error_arms: nervix_models::ErrorArms::NONE,
+                },
+            )),
+        ],
+        Vec::new(),
+    )
+}
+
+/// The key of a deduplicator or a reorderer changes while the rest of the domain runs on. The node
+/// that keeps the copies runs nothing of the processor, and follows the key all the same: the list
+/// of branches that the owner offers under the new key finds this node ready, and so does the list
+/// under the first key once the change is taken back. Nothing here goes on following the key
+/// before.
+#[nervix_primitives::test]
+async fn a_node_follows_the_key_of_a_processor_whose_copies_it_keeps() {
+    let runtime = Runtime::default();
+    attach_loopback_cluster(&runtime, &replica()).await;
+    let domain = domain("default");
+    let domains = BTreeMap::from([(domain.clone(), unpaced_domain_state(domain.as_str()))]);
+    let changes = [
+        keyed_schedule(&domain, "order_id", first_schema()),
+        keyed_schedule(&domain, "device_id", altered_schema()),
+        keyed_schedule(&domain, "order_id", first_schema()),
+    ];
+    let mut followed = Vec::new();
+    for (revision, schedule) in (1..).zip(changes) {
+        runtime
+            .apply_cluster_state(
+                &replica(),
+                revision,
+                &domains,
+                &BTreeMap::new(),
+                &ClusterSchedule::from_iter([schedule]),
+            )
+            .await
+            .expect("the node applies the schedule");
+        let mut unready = Vec::new();
+        let mut lists = Vec::new();
+        for processor in keyed_processors() {
+            let list = runtime
+                .state_placement(
+                    &domain,
+                    RuntimeStateKind::BranchLru,
+                    processor.kind,
+                    &processor.identifier,
+                    None,
+                )
+                .expect("the schedule names the processor's list of branches");
+            match runtime.branch_lifecycle(&list) {
+                Some(lifecycle) => lists.push(lifecycle),
+                None => unready.push(processor),
+            }
+        }
+        assert_eq!(
+            unready,
+            Vec::<NodeRef>::new(),
+            "after revision {revision} the node takes every list the owner offers"
+        );
+        for before in std::mem::replace(&mut followed, lists) {
+            timeout(Duration::from_secs(10), async {
+                while !Arc::is_unique(&before) {
+                    nervix_primitives::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("nothing goes on following a list of the key before");
+        }
+    }
+}
