@@ -105,6 +105,7 @@ shuttle = [
 testing = [
   "nervix-interconnect/testing",
   "dep:nervix-connector-fake",
+  "nervix-connector-iceberg/testing",
   "nervix-connector-kafka/testing",
   "nervix-connector-syslog/testing",
   "nervix-consensus/testing",

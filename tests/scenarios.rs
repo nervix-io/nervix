@@ -45648,6 +45648,7 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
                 world.fault_injection.release_all_held_applications();
                 let backup_gates_released = world.fault_injection.release_all_backup_cut_pauses();
                 world.fault_injection.release_all_wasm_checkpoint_pauses();
+                world.fault_injection.release_all_iceberg_staging_removals();
                 // A step that failed while any semaphore was held full leaves no node's work parked
                 // behind its shutdown.
                 world.fault_injection.release_all_execution();

@@ -67,7 +67,7 @@ names it. The contracts its scenarios verify stay with the chapters that own the
 | Turmoil ([Deterministic Interconnect Simulation](./interconnect-simulation.md)) | The production transport on simulated hosts | Interconnect deadlines, reconciliation and fencing under scheduled link faults, with seeded replay | Whole nodes, consensus, storage, a real kernel |
 | Shuttle and Loom ([Data-Plane Concurrency](./data-plane-concurrency.md)) | Production owners under a model checker | In-process interleavings and memory-ordering claims | Anything across processes or hosts |
 | Deloxide lanes | Diagnostic nodes in the scenario harness | Active and potential deadlocks among tracked locks in the exercised workloads | The packaged image under real faults |
-| External chaos on the release image | The packaged image as a Compose cluster under Pumba faults | That the image a release ships keeps delivery, ownership, consensus, state and domain time through real process, pause and network faults on a real kernel | Exhaustive fault timing, host power loss, storage corruption, a network of several hosts |
+| External chaos on the release image | The packaged image as a Compose cluster under Pumba faults and storage stalls | That the image a release ships keeps delivery, ownership, consensus, state and domain time through real process, pause and network faults on a real kernel | Exhaustive fault timing, host power loss, storage corruption, a network of several hosts |
 | External chaos on the diagnostic image | The same scenarios on the Deloxide image of the same revision | That no process the faults start, stop, pause or kill reports an active deadlock, an unreviewed potential cycle or lost evidence | An untracked path, an interleaving the run did not take |
 
 No method substitutes for another. A passing suite discharges no Shuttle, Loom, Turmoil, Cucumber or
@@ -84,6 +84,7 @@ Bolero obligation, and none of those discharges a suite.
 | `scripts/chaos/*-scenario.sh` | Each scenario's faults, observations and verdicts |
 | `label-probe.sh` | The [label probe](#the-label-probe) of the restart, recovery and follower-partition scenarios: its owners, edits, reads through every node and verdict |
 | `node-faults.sh`, `network-faults.sh`, `link-degradation.sh`, `link-ping-helper.sh`, `link-rate-helper.sh` | The fault primitives: process faults through Pumba and Docker, and one netem effect on a container's egress toward chosen addresses; partition plans, rules, effect matrices, preflight and healing; link degradation and its ICMP and transfer probes |
+| `storage-faults.sh` | The [storage stall](#storage-faults): a filesystem of its own for each node's temporary files, its freeze and thaw with their proofs, the preflight that proves the stall on the worker, and its healing and release |
 | `mixed-plan.sh`, `mixed-plan.jq` | Seeded plan generation, plan validation and default coverage |
 | `verify-*.sh` | The external verifiers: ledgers, the strict delivery verdict, load pacing, Docker events, and crash, pause, partition, degraded-link, recovery, restart, drain, state, repartition, state inspection, clock, mixed, endpoint, lifetimes, graceful-stop, correlator-comparison, outward TLS, node-settings and diagnostic evidence |
 | `cluster-status-units.jq`, `ingestor-units.jq` | The units `SHOW CLUSTER STATUS` reports, with their owners, replicas and ownership transitions, and the units `DESCRIBE INGESTOR` reports, with their nodes, readiness and transient errors, as the [repartition](#repartition) scenario and its verifier read them |
@@ -92,7 +93,8 @@ Bolero obligation, and none of those discharges a suite.
 | `outward-tls.sh`, `tls-probe.py`, `tls-probe-openssl.cnf` | The three-node leader crash's outward TLS observations, the restricted TLS probe that runs inside the pinned Python image, and the probe's OpenSSL configuration |
 | `continuous-load.sh`, `observe-nodes.sh`, `observe-clock.sh` | The paced producer, the listener observer and the domain-clock observer, each running inside a container |
 | `connector-metrics.sh`, `connector_metrics.py` | The held input boundary and maintained-parser evidence checks for fresh connector counters and progress after an owner crash |
-| `endpoint-client.py` | The [endpoints](#endpoints) scenario's HTTP and WebSocket client and the posts of the [paused-endpoint](#paused-endpoint) and [stopped-requests](#stopped-requests) scenarios, which run inside the pinned Python image and write their ledgers to their logs |
+| `endpoint-client.py` | The [endpoints](#endpoints) scenario's HTTP and WebSocket client and the posts of the [paused-endpoint](#paused-endpoint), [stopped-requests](#stopped-requests) and [iceberg-commit-drop](#iceberg-commit-drop) scenarios, which run inside the pinned Python image and write their ledgers to their logs |
+| `iceberg-catalog.py` | The [iceberg-commit-drop](#iceberg-commit-drop) scenario's Iceberg REST catalog client, which runs inside the pinned Python image: the catalog's readiness, the namespace and table the run provisions, and what the table's current snapshot holds |
 | `binding_client.py`, `binding_evidence.py`, `binding-scenario.sh`, `binding-image.sh`, `install_binding.py` | The binding endpoint scenario's Python-package producer/consumer, its exact effect and settlement verdict, fault coordination, source/wheel identity checks and offline image preparation |
 | `docker-event-recording.sh` | The run's live Docker event recording and its marker windows |
 | `output-boundary.sh`, `consumer-group.sh`, `startup-status.sh`, `image-package-check.sh`, `image-identity.sh`, `tool-images.sh`, `select-subnet.sh`, `require-jq.sh` | Kafka end-offset observations and the output boundary, the ingestor consumer group's members and the nodes that run them, startup status publication, the image-package check, image identity rules, the tool image pins, network selection and the jq requirement |
@@ -100,7 +102,7 @@ Bolero obligation, and none of those discharges a suite.
 | `sessions.sh` | The sessions in which a controller starts its runs and its verifier self-check, and the end of what such a session leaves |
 | `cleanup.sh` | Removal of one run's labeled resources, with optional evidence capture |
 | `suite.sh`, `suites.json`, `suite-report.jq` | The suites: catalog, shard budgets, runs, verdict records, summaries and suite cleanup |
-| `compose.yaml`, `compose.diagnostic.yaml`, `compose.outward-tls.yaml`, `compose.node-settings.yaml` | The deployment, its diagnostic overlay, the outward TLS overlay of a three-node leader crash and the [node-settings](#node-setting-changes) overlay |
+| `compose.yaml`, `compose.diagnostic.yaml`, `compose.outward-tls.yaml`, `compose.node-settings.yaml`, `compose.iceberg-commit-drop.yaml` | The deployment, its diagnostic overlay, the outward TLS overlay of a three-node leader crash, the [node-settings](#node-setting-changes) overlay, and the [iceberg-commit-drop](#iceberg-commit-drop) overlay, which gives each node a staging filesystem of its own and starts the Iceberg destination |
 | `node-launch.sh` | The launcher a node-settings run starts every node through, which applies the settings the controller chose for that node's next process |
 | `compose.fresh-cluster.yaml`, `compose.fresh-cluster.diagnostic.yaml` | The second cluster that a [fresh-cluster restore](#restore-into-a-fresh-cluster) starts, and its diagnostic overlay |
 | `fixtures/` | The Plexus graphs, record generators, the WASM guest, the ONNX model and an explicit mixed plan |
@@ -174,10 +176,14 @@ digest:
 | Apache Kafka | 3.9.1 | Multi-architecture index digest | The broker, and topic and consumer-group administration |
 | kcat | 1.7.1 | Its single linux/amd64 manifest, the only one published | The continuous loads, the baseline producer and the topic readers |
 | Alpine | 3.22.6 | Multi-architecture index digest | Listener, readiness and metrics probes, the listener observer, link probes and Docker event markers |
-| Python | 3.13.18 on Alpine 3.24 | Multi-architecture index digest | The [endpoints](#endpoints) scenario's HTTP and WebSocket client and the three-node [leader crash](#crash-scenarios)'s TLS probe, which use only the standard library |
+| Python | 3.13.18 on Alpine 3.24 | Multi-architecture index digest | The [endpoints](#endpoints) scenario's HTTP and WebSocket client, the three-node [leader crash](#crash-scenarios)'s TLS probe and the [iceberg-commit-drop](#iceberg-commit-drop) scenario's catalog client, which use only the standard library |
 | PostgreSQL | 17.11 on Alpine 3.24 | Multi-architecture index digest | The [lifetimes](#lifetimes) scenario's database for its pooled table emitters, with its data on a tmpfs |
 | Pumba | 1.2.1 | Multi-architecture index digest | Every process and network fault |
 | Pumba nettools | The helper published with Pumba 1.2.1 | Multi-architecture index digest | `tc` and `iptables` inside a node's network namespace |
+| RustFS | 1.1.0 | Multi-architecture index digest | The [iceberg-commit-drop](#iceberg-commit-drop) scenario's S3 object store, which holds its Iceberg table's files |
+| AWS CLI | 2.17.65 | Multi-architecture index digest | The creation of that object store's bucket |
+| Apache Iceberg REST catalog fixture | 1.10.1 | Multi-architecture index digest | The same scenario's Iceberg REST catalog |
+| Ubuntu | 24.04 | Multi-architecture index digest | The privileged helper of the [storage stall](#storage-faults), whose `mkfs.ext4`, `mount`, `fsfreeze` and `umount` prepare, freeze, thaw and release a node's staging filesystem |
 
 Preflight makes each tool image the scenario uses local. It does so before it resolves the Nervix
 image and before it creates any container, pulling a missing image once within a bound, and it
@@ -316,6 +322,12 @@ A run needs a Linux Docker host with the following.
   - GitHub-hosted `ubuntu-24.04` workers qualify once the job has loaded `sch_prio`, `sch_sfq` and
     `sch_netem`. The repository's CI shards run on them, and their job loads those modules before it
     pulls the image and stops the shard there when the kernel cannot provide one.
+- **Storage fault support.** The [iceberg-commit-drop](#iceberg-commit-drop) scenario keeps each
+  node's temporary files on a filesystem of its own, an ext4 image in the run directory that a
+  privileged container mounts through a loop device. It needs loop devices, privileged containers
+  and shared mount propagation on the filesystem that holds the run directory, so the mount appears
+  on the host and in the node that binds it. Each run proves the stall on the worker before it
+  creates a node; see [Storage Faults](#storage-faults).
 
 A host may run several runs and suites at once. Each run owns its Compose project, network, volumes
 and labels, and runs share nothing but the Docker daemon and the host's capacity. Concurrent runs
@@ -352,6 +364,11 @@ half of the range. The manifest records the subnet, the dynamic range and the no
 | `observer` | Alpine | The independent listener observer |
 | `clock-observer` | Nervix | One domain-clock observer per node |
 | `events-observer` | Nervix | One [error-event observer](#error-events) per node |
+| `object-store` | RustFS | The [iceberg-commit-drop](#iceberg-commit-drop) scenario's S3 object store, which holds its Iceberg table's data and metadata files |
+| `object-store-init` | AWS CLI | Creates that object store's bucket once it answers, then exits |
+| `catalog` | Iceberg REST catalog fixture | The same scenario's Iceberg REST catalog, which writes the table's metadata to the object store |
+| `iceberg-catalog-client` | Python | Disposable catalog requests: readiness, the table the run provisions and its current snapshot |
+| `iceberg-commit-drop-load` | Python | The same scenario's posts, each record posted once |
 
 The shared `admin` and `probe` containers start with the broker and end in the run's labeled
 cleanup. They hold no client sessions between commands. Every CLI and probe process has closed
@@ -425,7 +442,7 @@ Every container, network and volume a run owns carries `io.nervix.chaos.run=<run
 of a [verifier self-check](#the-verifier-self-check) label theirs with run IDs of their own, which
 the check records for its controller.
 `io.nervix.chaos.role` names each container's role, such as `node`, `broker`, `admin`, `load`,
-`observer`, `fault` or `deadlock-report`, and node containers also carry
+`observer`, `destination`, `fault` or `deadlock-report`, and node containers also carry
 `io.nervix.chaos.target=true`. The run label serves three purposes:
 
 - Pumba's exact target selector
@@ -454,7 +471,7 @@ take.
 | Option | Applies to | Range and default |
 | --- | --- | --- |
 | `--image IMAGE` | Every scenario | Required |
-| `--nodes 1\|3` | Every scenario. Only `baseline`, `backup`, `backup-cycles`, `rolling-restart`, `leader-crash`, `cluster-restart`, `stateful`, `endpoints`, `binding-endpoints`, `lifetimes`, `domain-time`, `stopped-intake`, `alteration-handover`, `correlator-comparison`, `returning-branch`, `moved-branch`, `paused-endpoint` and `stopped-requests` accept `--nodes 1` | Default 3 |
+| `--nodes 1\|3` | Every scenario. The scenarios whose [catalog](#scenario-catalog) row names one node accept `--nodes 1` | Default 3 |
 | `--binding-image IMAGE` | Required by `binding-endpoints`. On a suite, applies to its binding entries only | Already prepared image of the product source revision |
 | `--records N` | Every scenario | 1 to 1,000; mixed instability 1 to 20,000. Defaults are in the [catalog](#scenario-catalog) |
 | `--timeout SECONDS` | Every scenario | 120 to 3,600; mixed instability from its duration plus 600 through 21,600. Defaults are in the catalog |
@@ -474,7 +491,7 @@ take.
 | `--max-backlog N`, `--min-throughput-pct N` | `degraded-links` | 1 to 1,000, default 200; 1 to 100, default 50 |
 | `--max-recovery-backlog N`, `--max-memory-bytes N`, `--max-pending N` | `degraded-links`, `mixed-instability` | 0 to `--max-backlog`, default 20; at least 1 MiB, default 1 GiB; at least 1, default 128 |
 | `--seed N`, `--duration D`, `--policy POLICY`, `--coverage LIST`, `--plan FILE` | `mixed-instability` | See [Mixed Instability](#mixed-instability) |
-| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `stopped-intake`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `inferencer-errors`, `window-result`, `window-terminal`, `returning-branch`, `moved-branch`, `relocated-chain`, `relay-holds`, `observed-handoff`, `paused-endpoint` and `stopped-requests` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
+| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `stopped-intake`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `inferencer-errors`, `window-result`, `window-terminal`, `returning-branch`, `moved-branch`, `relocated-chain`, `relay-holds`, `observed-handoff`, `paused-endpoint`, `stopped-requests` and `iceberg-commit-drop` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
 
 The focused checks run parts of the runner on their own:
 
@@ -515,6 +532,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-relocated-chain` | The option rules of [relocated-chain](#relocated-chain), its burst generator, the results it expects from accepted readings, three at a time per branch with an incomplete window left out, and its verdict on exact ledgers, readings either window passed over, a last result that is missing, a result produced twice, a window without results, negative outcomes and a refused move |
 | `just test-chaos-relay-holds` | The option rules of [relay-holds](#relay-holds), its burst generator, its choice of two branches for each partition, when a burst has settled and when it runs low, the refusals it counts in a node's log, and its verdict on exact outputs, on a lost and on repeated records, each given to its step, and on an error event |
 | `just test-chaos-observed-handoff` | The option rules of [observed-handoff](#observed-handoff), its record generator, the transaction it makes, the changes that count as exercised, and its verdict on an exact ledger, a stalled reader whose change was reported as failed, a record delivered twice, a committed change reported as failed although its records arrived, and a change refused before its commit |
+| `just test-chaos-iceberg-commit-drop` | The option rules of [iceberg-commit-drop](#iceberg-commit-drop), its record generator, where it places the emitter, its summaries of the endpoint's answers and of the drop's answer, when a run caught the commit, and its verdict on posts that were all answered 200 and on refused, unanswered, unrecorded and unexpected posts, missing and repeated records, a refused drop and a drop that discarded records. Also its catalog client against a stub catalog, and the argument rules of the storage stall, without Docker |
 | `just verify-chaos-clock ARGS` | The clock verifier over retained observer transcripts |
 | `just coverage-chaos-*` | The same controls under kcov, keeping their shell coverage under `target/chaos-*-coverage/` |
 | `just coverage-chaos-baseline IMAGE [NODES] [TIMEOUT] [RUN_ID]` | The complete baseline controller under kcov against a prebuilt image; use a fresh run ID for each collection |
@@ -685,8 +703,8 @@ load](#burst-loads) declares no interval, so it has no pacing verdict.
 
 ### Common Rules
 
-**Faults.** Every fault comes from a digest-pinned Pumba container, or from Docker itself for an
-explicit start.
+**Faults.** Every fault comes from a digest-pinned Pumba container, from the pinned storage helper
+for a [storage stall](#storage-faults), or from Docker itself for an explicit start.
 
 **Targets.**
 
@@ -953,6 +971,39 @@ existing evidence directory, so a stale launch cidfile can never become cleanup 
 `just coverage-chaos-network-preflight IMAGE` adds the public runner's setup-error projection
 against a built image, which ends before any node starts.
 
+### Storage Faults
+
+A storage stall holds every write to one node's temporary files inside the kernel. It touches
+neither the node's process nor its image. `storage-faults.sh` owns it, and the
+[iceberg-commit-drop](#iceberg-commit-drop) scenario uses it.
+
+**The filesystem.** Before the nodes start, each node gets a filesystem of its own, a 64 MiB ext4
+image in the run directory's `storage/`. A privileged helper of the pinned Ubuntu image mounts it
+through a loop device with `noatime`. The helper binds `storage/` with shared propagation, so the
+mount appears on the host. The node binds the filesystem's `node` directory as its temporary
+directory, `--node-temp-directory`, where an Iceberg emitter stages its rows. The run reads the
+image's own user and gives it the `node` directory. The `probe` directory beside it belongs to the
+runner.
+
+**Freeze and thaw.** The helper freezes a node's filesystem with `fsfreeze`. From then on every
+write to it, a file's removal included, waits in the kernel, while reads go on. The freeze is
+proven when the kernel refuses a second freeze of the same filesystem as busy. The thaw is proven
+when the kernel refuses a second thaw as invalid and the probe directory then takes a write and a
+removal. A stall that is not proven fails the run as an injection failure.
+
+**Preflight.** Before the run creates its first node, the preflight proves the stall on this
+worker within 180 seconds. It prepares a filesystem, writes a file in it from a container of the
+probe image, freezes it and starts a second container that removes the file. Three seconds later
+that removal must still be waiting, with the file in place, and it must complete within ten seconds
+of the thaw. `diagnostics/storage-preflight/` keeps each step's output and `result.json`. A worker
+without loop devices, privileged containers or shared mount propagation fails there, with a setup
+error.
+
+**Healing.** On every kind of exit, the exit trap thaws every filesystem of the run before it reads
+or stops a node, and records `diagnostics/storage-heal.txt`. Once the run's containers are gone,
+`just chaos cleanup` thaws, unmounts and removes every filesystem of the run that the host still has
+mounted, so a run interrupted before its own trap leaves none behind either.
+
 ### The Live Docker Event Recording
 
 Docker's buffer of recent events holds the daemon's most recent 256 events and is shared by every
@@ -1031,6 +1082,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `observed-handoff` | 3 | None; 25 ms on every link between two nodes while one transaction moves a Kafka reader's 32 instances and makes the leader observe their topic again, three times | 1 s, and a burst of one record per partition before and after every change | 180, 1,200 s |
 | `paused-endpoint` | 1 or 3 | None; thirty statements, one at a time, that each pause the domain of an HTTP endpoint and rebuild it | 1 s, and HTTP posts at about 200 a second, each sent once | 180, 1,200 s |
 | `stopped-requests` | 1 or 3 | None; twelve `STOP`s of the domain of an HTTP endpoint, each while every node decodes a request whose sender waits for its outcome, with a `START` after each but the last | 1 s, and one HTTP request after another from each of three senders | 1,000, 1,200 s |
+| `iceberg-commit-drop` | 1 or 3 | A [storage stall](#storage-faults) of the Iceberg emitter's node, during which the catalog applies the commit of every record and `DROP EMITTER` follows | 1 s, and eight HTTP posts at once, each sent once and waiting for the table | 300, 1,200 s |
 
 A fixture runs out when the load has produced its last record, so its size bounds how long faults
 can be observed:
@@ -4403,6 +4455,96 @@ hand. It also keeps the accepted, delivered and judged ledgers, `delivery.json` 
 the option rules, the record generator, when a round makes its `STOP`, the reading of the answers,
 when a run exercised the stop, and the verdict, without Docker.
 
+### Iceberg Commit Drop
+
+```bash
+just chaos run iceberg-commit-drop --image nervix:al2023
+just chaos run iceberg-commit-drop --image nervix:al2023 --nodes 1
+just chaos run iceberg-commit-drop --image <image of the base revision> --nodes 3 \
+    --expect-failure committed-records-refused
+```
+
+This is the chaos reproduction of [Graceful Lifecycle: Settle Iceberg acknowledgements after the
+outcome is known when an emitter is dropped](https://app.clickup.com/t/1k5v1m7901n). Once the
+Iceberg catalog has applied a commit, its rows belong to the table. Every sender waiting for them
+must hear that they arrived, even when `DROP EMITTER` lands while the emitter still removes the
+local staging file of that commit.
+
+**The graph.** `fixtures/iceberg-commit-drop.plexus` runs in its own domain, `chaos_iceberg_drop`.
+An `HTTP ENDPOINT` ingestor in `MODE ACK` answers each post once its records' graph acknowledgement
+completes: 200 once the table holds them, and 503 when anything downstream answered that they
+failed. Its relay is parametrized by branch. An Iceberg table emitter in `MODE ACK` stages every
+record in a file of its node's temporary directory, and commits what it staged 20 seconds after the
+first of it, with `COMMIT EACH 20s`.
+
+**The destination.** The destination runs beside the cluster: a RustFS object store, the bucket the
+AWS CLI creates in it and an Iceberg REST catalog. Nervix creates no external entity, so the run
+provisions the namespace `chaos_iceberg_drop` and the table `records` in the catalog before it
+installs the graph.
+
+**Placement.** On three nodes, `RELOCATE` places the emitter on `node-3` while the posts reach
+`node-1`, so the records cross nodes. On one node everything runs on `node-1`.
+
+**The client.** `endpoint-client.py posts` runs in the pinned Python image. It posts all eight
+records at once, one worker each, and each record once and never again, so each answer is the
+endpoint's verdict on its record. A post waits up to ten minutes for its answer.
+
+**The sequence.**
+
+1. The destination starts within 180 seconds, and the table is provisioned. The graph is installed
+   and `START` follows. Within 60 seconds `DESCRIBE EMITTER` names the emitter's owner and reports
+   its status `OK`.
+2. The client posts the eight records. Within 60 seconds the owner's
+   `nervix_emitter_work_messages{state="staged"}` reports all of them staged.
+3. The [storage stall](#storage-faults) freezes the owner's staging filesystem, and the table must
+   still be empty.
+4. Within 90 seconds the table's current snapshot must hold every record. The catalog has applied
+   the commit, whose removal of its staging file now waits in the kernel.
+5. `DROP EMITTER` begins at once, and the run waits up to 180 seconds for every post to end.
+6. The staging is thawed. The drop must answer within 300 seconds, and every post must end within
+   180 seconds of the thaw.
+
+A run judges nothing unless it caught the commit. Every record was staged before the freeze, the
+freeze and the thaw were proven, the table was empty once the freeze held and full while it held,
+and the drop began while it held. A run that misses any of them fails as an injection failure.
+
+**The verdict.** `verify-iceberg-commit-drop.jq` judges the answer to every post, what the table
+holds after the drop and the drop's own answer:
+
+| Symptom | When |
+| --- | --- |
+| `committed-records-refused` | A post was answered 503 with the outcome `processing_failed`, although the table holds every record |
+| `unanswered-posts` | A post ended without an answer, or the client recorded no end for it |
+| `unexpected-answers` | A post was answered with any other status or outcome |
+| `missing-records`, `duplicate-records` | The table holds fewer or more records than were posted |
+| `drop-refused` | `DROP EMITTER` failed |
+| `committed-records-discarded` | The drop reported undelivered records the emitter discarded, although the catalog had applied them |
+
+The table's count is the only reading of its records; see [Guarantees And
+Limits](#guarantees-and-limits).
+
+**On the base revision.** The emitter answered the acknowledgements of a committed batch only after
+it had removed the batch's staging file. The drop ends the emitter's commit at that removal, which
+the freeze holds, so the acknowledgements were dropped unanswered. About a second after `DROP
+EMITTER`, the endpoint answered every post 503, `{"outcome":"processing_failed","cause":"rejected"}`,
+while the table held all eight records and the drop reported that it discarded nothing. On a
+developer worker, a run against the image of the base revision on three nodes and one on one node
+both refused every post this way, so the red run expects `committed-records-refused`.
+
+**Evidence.** `iceberg-commit-drop/` keeps the following:
+
+- the table's provisioning, the graph's installation and the emitter's description
+- the owner's metric scrapes in `staged.ndjson`, and the storage stall's records
+- the table's snapshots at the freeze, while the freeze held and after the drop
+- the drop's answer in `drop.txt` and `drop.json`
+- the ledger of posts and the answers by status in `answers.json`
+- `exercise.json` and `verdict.json`
+
+`results/iceberg-commit-drop-progress.json` summarizes them. `just test-chaos-iceberg-commit-drop`
+checks the option rules, the record generator, where the emitter is placed, the answers by status,
+the drop's answer, when a run caught the commit, the verdict, the catalog client against a stub
+catalog and the storage stall's argument rules, without Docker.
+
 ### Keeping Two Saves Apart
 
 A processor saves the list of its branches one `RUNTIME_STATE_SNAPSHOT_INTERVAL` after its last save,
@@ -4716,10 +4858,11 @@ Each run writes bounded evidence under `ARTIFACTS/RUN_ID/`, by default `target/c
 | `traffic/` | Accepted input, observed output, every Kafka end-offset read, the output-boundary polls, consumer groups, load timestamps and producer results |
 | `results/` | The verdicts: the scenario's result and progress, the ledger, the output boundary, load pacing, container images, a diagnostic run's evidence verdict, `finding.json`, and the symptoms of a scenario whose verdict names them, `symptoms.json`. Also the verifier self-check's output, `verifier-self-test.txt`, and in a run of a suite the record it adopted, `verifier-self-check.json` |
 | `diagnostics/` | The live event recording and its bounds, container inspection, Compose logs (a fresh-cluster restore adds `fresh-compose-ps.json` and `fresh-compose.log` for its second project), the image-package and startup-status records, preflight and healing records, cleanup output. Also `verifier-self-test/`, the evidence of a [verifier self-check](#the-verifier-self-check) that did not pass or left something behind |
-| `backup/`, `backup-cycles/`, `backup-fault/`, `restore-fresh/`, `restore-fault/`, `restore-volume/`, `restarts/`, `crash/`, `pauses/`, `partitions/`, `degraded/`, `stale/`, `former-owner/`, `restart/`, `capability-roll/`, `parameter-return/`, `parameter-live/`, `prerequisite-refusal/`, `credential-renewal/`, `stateful/`, `domain-time/`, `graceful-stop/`, `stopped-intake/`, `observed-handoff/`, `stopped-requests/`, `mixed/` | Each scenario's own evidence, in catalog order: `restarts/` belongs to rolling restarts and `restart/` to cluster restarts |
+| `backup/`, `backup-cycles/`, `backup-fault/`, `restore-fresh/`, `restore-fault/`, `restore-volume/`, `restarts/`, `crash/`, `pauses/`, `partitions/`, `degraded/`, `stale/`, `former-owner/`, `restart/`, `capability-roll/`, `parameter-return/`, `parameter-live/`, `prerequisite-refusal/`, `credential-renewal/`, `stateful/`, `domain-time/`, `graceful-stop/`, `stopped-intake/`, `observed-handoff/`, `stopped-requests/`, `iceberg-commit-drop/`, `mixed/` | Each scenario's own evidence, in catalog order: `restarts/` belongs to rolling restarts and `restart/` to cluster restarts |
 | `node-launch/` | A node-settings run's launch settings: each node's `settings.env` and every change to them in `changes.ndjson` |
 | `deadlock/` | A diagnostic run's per-node evidence files, their inspections and qualifications, in `node-N/` for the run's nodes and `fresh-N/` for a fresh-cluster restore's |
 | `tls/` | The run's certificates. The private keys are removed when the run ends |
+| `storage/` | The staging filesystems of an [iceberg-commit-drop](#iceberg-commit-drop) run, which cleanup unmounts and removes |
 
 The manifest's `artifact_limits` record the bounds that keep a run directory small:
 
@@ -4947,11 +5090,11 @@ shards:
 | 8 | `stateful-1` 20; `stateful-1-cluster-restart` 22; `stateful-3` 20; `stateful-3-owner-crash` 20; `stopped-intake-3` 12 |
 | 9 | `stateful-3-owner-pause` 20; `stateful-3-owner-partition` 25; `stateful-3-cluster-restart` 22; `domain-time-3-voter-partition` 25 |
 | 10 | `backup-cycles-1` 10; `backup-cycles-3` 12; `restore-into-fresh-cluster` 12; `backup-under-owner-crash` 14; `restore-under-leader-crash` 12; `restore-under-owner-crash` 11; `restore-staging-volume` 11; `stopped-requests-3` 12 |
-| 11 | `backup-under-leader-crash` 14; `backup-under-partition` 15; `rolling-restart-during-backup-stream` 20; `restore-under-leader-partition` 20; `restore-reclamation-under-owner-crash` 19 |
-| 12 | `endpoints-1` 10; `endpoints-1-cluster-restart` 12; `endpoints-3` 10; `endpoints-3-owner-crash`, `endpoints-3-owner-partition`, `endpoints-3-cluster-restart` 12 each; `repartition-group-claimant-crash` (`--partitioning inherited-group --fault claimant-crash`) 21 |
+| 11 | `backup-under-leader-crash` 14; `backup-under-partition` 15; `rolling-restart-during-backup-stream` 20; `restore-under-leader-partition` 20; `restore-reclamation-under-owner-crash` 19; `iceberg-commit-drop-3` 8 |
+| 12 | `endpoints-1` 10; `endpoints-1-cluster-restart` 12; `endpoints-3` 10; `endpoints-3-owner-crash`, `endpoints-3-owner-partition`, `endpoints-3-cluster-restart` 12 each; `repartition-group-claimant-crash` (`--partitioning inherited-group --fault claimant-crash`) 21; `relay-holds` 20 |
 | 13 | `lifetimes-1` 20; `lifetimes-1-cluster-restart` 22; `lifetimes-3` 22; `repartition-inherited-holder-crash` (`--partitioning inherited --fault holder-crash`) 20; `returning-branch` 15 |
 | 14 | `lifetimes-3-owner-crash`, `lifetimes-3-owner-partition`, `lifetimes-3-cluster-restart` 25 each; `repartition-sequential-group-holder-crash` (`--partitioning inherited-group --growth sequential --fault holder-crash`) 23; `credential-renewal` 8 |
-| 15 | `stateful-partitions-3-owner-crash` 25; `inspection-partitions-3-owner-crash` 30; `alteration-handover` 12; `repartition-holder-crash` 20; `relay-holds` 20 |
+| 15 | `stateful-partitions-3-owner-crash` 25; `inspection-partitions-3-owner-crash` 30; `alteration-handover` 12; `repartition-holder-crash` 20; `iceberg-commit-drop-1` 8 |
 | 16 | `binding-endpoints-1` 10; `binding-endpoints-3-owner-stop`, `binding-endpoints-3-owner-crash`, `binding-endpoints-1-cluster-restart` 12 each; `key-failures` 10; `repartition-claimant-crash` 21; `repartition-sequential-leader-crash` (`--partitioning inherited --growth sequential --fault leader-crash`) 20 |
 | 17 | `ingestor-metrics-owner-crash`, `emitter-metrics-owner-crash` 10 each; `graceful-stop` 12; `correlator-comparison` 12; `alteration-handover-error-arm` (`--replaces error-arm`) 12; `inspection-3-owner-crash` 30; `repartition-sequential-holder-crash` (`--partitioning inherited --growth sequential --fault holder-crash`) 22; `stateful-3-owner-restart-then-crash` 12 |
 | 18 | `capability-roll` 10; `parameter-return` 9; `parameter-live` 7; `prerequisite-refusal` 10; `acknowledgements` 15; `inferencer-errors` 8; `repartition-holder-loss` (`--fault holder-crash --state-replicas 0`) 24; `stopped-requests-1` 12 |
@@ -5022,6 +5165,14 @@ A few soak entries need explanation:
   of the base revision took five to six minutes, about four of them the verifier self-check, which a
   suite runs once for every entry. The first runs on the CI worker against the image of the fix
   measure them again.
+- **`iceberg-commit-drop-1` and `iceberg-commit-drop-3`.** The chaos reproduction of [Graceful
+  Lifecycle: Settle Iceberg acknowledgements after the outcome is known when an emitter is
+  dropped](https://app.clickup.com/t/1k5v1m7901n), on one node and on three, so a sender told that
+  records the table holds failed cannot return unnoticed. They join soak shards 15 and 11, the
+  lightest, with 8 minutes each. On a developer worker, runs against the release image of the fix
+  took about two minutes without the verifier self-check, which a suite runs once for every entry.
+  The budget leaves room for a slower CI worker, and the first runs on the CI worker measure them
+  again.
 - **The repartition entries.** The [repartition](#repartition) runs join smoke shard 4 and soak
   shards 12, 13 and 15 to 18 with about two and a half times their duration.
   `repartition-holder-crash` first took 7 minutes 58 seconds on the CI worker, so it has 20
@@ -5379,6 +5530,13 @@ Its limits:
   domain's traffic.
 - **Pause.** A pause is Docker's freeze of a container's processes; it is not a signal the process
   observes.
+- **Storage stalls.** A [storage stall](#storage-faults) holds the writes to one node's temporary
+  files in the kernel until the thaw. It is neither a slow nor a failing disk, and it holds no
+  other storage of the node.
+- **Iceberg tables.** No pinned tool reads an Iceberg table's Parquet files, so the
+  [iceberg-commit-drop](#iceberg-commit-drop) verdict counts the records the table's current
+  snapshot reports. It finds a missing or repeated record by that count alone, so a loss and a
+  repeat in one table would hide each other.
 - **State publication.** A stateful run's durability verdicts for the deduplicator, window and
   materialized relay rest on a drained and held boundary, because the image exposes no publication
   milestone for them.

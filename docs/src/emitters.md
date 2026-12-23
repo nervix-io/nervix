@@ -1518,8 +1518,11 @@ discarded, wherever they are: held for a `REQUIRED WAIT`, waiting for the emitte
 ordering group or envelope to run or for one of its error arms, buffered, waiting for a retry, cut
 off in an attempt, given up or staged for a commit. The emitter's share of each is counted as done:
 a source whose record the relay's other consumers delivered hears it acknowledged. The answer
-reports them as undelivered records. The [connector contract](connector-contract.md) describes what
-the host does with each emitter's client.
+reports them as undelivered records. A record the emitter already knows its destination took is
+delivered, not discarded, even when the drop arrives while the emitter is still cleaning up after
+it, as when an Iceberg emitter removes the staging files of a commit its catalog applied: its
+source hears it acknowledged and the answer does not count it. The
+[connector contract](connector-contract.md) describes what the host does with each emitter's client.
 
 ## Altering emitters
 
