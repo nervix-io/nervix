@@ -349,13 +349,18 @@ impl StoringSave {
     }
 }
 
-/// A unit saves its lifecycle without a key it forgot, while its node installs a later history of
-/// the same owner and answers a replica. The lifecycle held before still names the key, and it goes
+/// A unit saves its lifecycle without a key it forgot, while a later history of the same owner
+/// begins and its node answers a replica. The lifecycle held before still names the key, and it goes
 /// on into the later history until the saved one takes its place. An answer that has just read it
 /// there stores it, because the store holds nothing of the later history yet. The saved one, stored
 /// in the earlier history, would give way to it, and a crash would bring the key back after its
 /// forget was confirmed. So once a save has ended, the store keeps what was saved, whatever else it
 /// is asked to keep.
+///
+/// The later history begins with the two steps of its installation that a save can meet: the unit's
+/// placement names it, and then the held lifecycles go on into it. The answer follows at once. Put
+/// into the complete installation, which the checks above run, these steps lie so far apart that
+/// hardly any schedule fits them all into the short while a save leaves them.
 fn a_lifecycle_stored_as_a_later_owner_history_begins(save: StoringSave) {
     shuttle::future::block_on(async move {
         let unit = OwnedUnit::new();
@@ -367,24 +372,8 @@ fn a_lifecycle_stored_as_a_later_owner_history_begins(save: StoringSave) {
                 unit.formed(SAVED - 1),
             )
             .expect("nothing stands in the way of the unit's first save");
+        let lifecycle = unit.lifecycle();
 
-        let answering = nervix_primitives::task::spawn({
-            let unit = unit.clone();
-            let store = Arc::clone(&store);
-            async move {
-                // What a replica's question has the node do where its store is behind.
-                let held = unit
-                    .lifecycle()
-                    .held()
-                    .assured("the node holds the unit's first lifecycle");
-                let revision = held.newest.revision();
-                if store.kept() < revision {
-                    store
-                        .keep(&unit.placement, held.newest.snapshot())
-                        .assured("the modeled store takes every write");
-                }
-            }
-        });
         let saving = nervix_primitives::task::spawn({
             let unit = unit.clone();
             let store = Arc::clone(&store);
@@ -400,8 +389,17 @@ fn a_lifecycle_stored_as_a_later_owner_history_begins(save: StoringSave) {
                 ended
             }
         });
-        unit.begin_later_history();
-        answering.await.assured(MODEL_TASK_JOINS);
+        unit.placement.checkpoint_lineage.store(LATER_HISTORY);
+        lifecycle.advance_lineage(LATER_HISTORY);
+        // What a replica's question has the node do where its store is behind.
+        let held = lifecycle
+            .held()
+            .assured("the node holds the unit's first lifecycle");
+        if store.kept() < held.newest.revision() {
+            store
+                .keep(&unit.placement, held.newest.snapshot())
+                .assured("the modeled store takes every write");
+        }
         let ended = saving.await.assured(MODEL_TASK_JOINS);
         unit.end_announcers().await;
 
