@@ -709,10 +709,8 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     built = until_built(&mut pending_build), if pending_build.is_some() => {
                         UnitEvent::Built(built.map(Box::new))
                     }
-                    () = until_partition_moved(&mut resting), if resting.is_some() => {
-                        UnitEvent::AskAgain
-                    }
-                    () = told_to_end.cancelled(), if resting.is_some() => UnitEvent::AskAgain,
+                    () = until_input_asks_again(&mut resting, &told_to_end),
+                        if resting.is_some() => UnitEvent::AskAgain,
                     next = interaction.next_with_command_drain(wake.clone(), receive_input, command_drain),
                         if takes_events => UnitEvent::Relay(next),
                     woke = wake.wait(), if !takes_events => match woke {

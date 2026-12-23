@@ -3,8 +3,9 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** The places, reports, claims and maintenance that reach an owner between that copy
-//!   and the end of the move, whether the move is committed or given up, and what a processor unit
-//!   does while one of its batches waits for that end.
+//!   and the end of the move, whether the move is committed or given up, what a processor unit does
+//!   while one of its batches waits for that end, also when the unit itself ends meanwhile, and what
+//!   a node knows of the next owner while the rest of the committed schedule waits or fails there.
 //! - **Depends on.** The production hold, copy, installation and release of one node's runtime, a
 //!   state store, a loopback cluster of one node, a second node that asks the first one, and the
 //!   production loop of a processor unit on it.
@@ -26,15 +27,14 @@ use futures_util::{future::join, poll};
 use nervix_execution::Executor;
 use nervix_interconnect::{EntityGatePurpose, OwnershipHandoffSelection, RequestError, Transport};
 use nervix_models::{
-    ClusterNodeIncarnation, ClusterSchedule, CoordinationIdentity, CreateParametrizer,
-    CreateSchema, DataPlaneSettings, EntityGateTargets, Model, NodeUnitRef,
+    AckMode, ClusterNodeIncarnation, ClusterSchedule, CoordinationIdentity, CreateParametrizer,
+    CreateSchema, DataPlaneSettings, EntityGateTargets, Model, NodeSchedule, NodeUnitRef,
     OwnershipStateRecoveryOutcome, OwnershipTransition, ParametrizerPartitionEpoch,
     ParametrizerPartitions, ParseAsType, PartitionTransition, ResolvedParametrization,
     ResolvedParametrizerPartitions, ScheduledDomain, SchemaField, StateInspectionBranchSelection,
 };
 use nervix_primitives::{
     sync::{mpsc, oneshot},
-    task::JoinHandle,
     time::{sleep, timeout},
 };
 use nonzero_ext::nonzero;
@@ -45,16 +45,17 @@ use super::super::{
 };
 use crate::{
     application::test_fixtures::{TestCertificateAuthority, test_interconnect},
-    registry::OwnershipFingerprints,
+    registry::{EntitySwapExecution, OwnershipFingerprints, SwapStopOrder},
     runtime::{
-        BranchTemplate, EntityGateLease, ProcessorNodeCommand, ProcessorRuntimeContext,
-        ProcessorUnitRead, RelayBroadcast, RelayRecordBatch, RelayRuntimeFanIn, RuntimeEnvironment,
-        RuntimeSettings, decode_branch_lru_snapshot,
-        processor_branch_task::{ProcessorNodeChannels, run_processor_node_runtime},
+        BranchTemplate, EntityGateLease, ProcessorRuntimeContext, ProcessorUnitRead,
+        RelayBroadcast, RelayDispatchGate, RelayRecordBatch, RelayRuntimeFanIn, RuntimeEnvironment,
+        RuntimeSettings, ScheduledNodeTask, decode_branch_lru_snapshot,
+        processor_branch_task::spawn_processor_node_runtime,
         test_fixtures::{
             ReleaseQuestions, attach_loopback_cluster_over, connect_transports, domain,
             junction_branch_template, named, nonzero_capacity, publish_state_identity,
-            scheduled_model, serve_handoff_releases, test_schema, unpaced_domain_state,
+            scheduled_model, scheduled_statement, serve_handoff_releases, test_junction,
+            test_schema, unpaced_domain_state,
         },
     },
     runtime_ack::{AckCompletion, AckOutcome, AckProgress, AckSet},
@@ -179,11 +180,13 @@ impl Registry {
     }
 }
 
-/// What a schedule says about `by_tenant`.
+/// What a schedule says about `by_tenant`, and what else its domain runs.
 #[derive(Clone, Copy)]
 struct Declaration {
     partitions: Partitions,
     max_branches: NonZeroU64,
+    /// The mode of a junction that passes payments on, in a domain that has one.
+    payments: Option<AckMode>,
 }
 
 impl Declaration {
@@ -191,6 +194,7 @@ impl Declaration {
         Self {
             partitions,
             max_branches: nonzero!(1024u64),
+            payments: None,
         }
     }
 
@@ -237,11 +241,11 @@ impl Declaration {
                 resets: Vec::new(),
             });
         }
-        let schedule = ScheduledDomain::new(
-            domain("default"),
-            vec![scheduled_model(Model::Schema(key)), parametrizer],
-            Vec::new(),
-        );
+        let mut nodes = vec![scheduled_model(Model::Schema(key)), parametrizer];
+        if let Some(mode) = self.payments {
+            nodes.extend(payments_passed_on_in(mode));
+        }
+        let schedule = ScheduledDomain::new(domain("default"), nodes, Vec::new());
         match self.partitions.epoch() {
             Some(epoch) => {
                 schedule.with_partition_epochs(BTreeMap::from([(named("by_tenant"), epoch)]))
@@ -249,6 +253,21 @@ impl Declaration {
             None => schedule,
         }
     }
+}
+
+/// A junction that passes payments on in `mode`, with its schema and its relays, on `node-1`.
+fn payments_passed_on_in(mode: AckMode) -> Vec<NodeSchedule> {
+    let mut junction = test_junction("pass_payments", "payments", "passed_payments");
+    let Model::Junction(config) = junction.node.config.as_mut() else {
+        panic!("the fixture schedules a junction");
+    };
+    config.mode = mode;
+    vec![
+        scheduled_statement("CREATE SCHEMA payment (amount I64)"),
+        scheduled_statement("CREATE RELAY payments SCHEMA payment UNPARAMETRIZED"),
+        scheduled_statement("CREATE RELAY passed_payments SCHEMA payment UNPARAMETRIZED"),
+        junction,
+    ]
 }
 
 /// The node `node-1`, which owns every partition of `by_tenant` in `default`, and a planned move of
@@ -341,6 +360,28 @@ impl PlannedMove {
                 .branch_partition_service(&self.subject(unit))
                 .expect("this node has a service of every partition"),
         }
+    }
+
+    /// What this node publishes about the state of the partition the move takes: under which
+    /// identity it is stored, and which nodes store it.
+    fn state_assignment(&self) -> Option<StdArc<ScheduledStateAssignment>> {
+        self.runtime
+            .state_assignment_for_unit(&partition_key(&self.subject(self.moving)))
+            .load_full()
+    }
+
+    /// What lets batches into the relay `payments` on this node.
+    fn payments_gate(&self) -> Arc<RelayDispatchGate> {
+        self.runtime
+            .inner
+            .executions
+            .get(&domain("default"))
+            .expect("the node runs the domain")
+            .relay_services
+            .get(&named::<RelayName>("payments"))
+            .expect("the domain has the relay")
+            .fanout
+            .dispatch_gate()
     }
 
     /// Asks for a branch of `key`, as an entry point does with the first record of the key in hand.
@@ -636,15 +677,13 @@ impl AskingNode {
     }
 }
 
-/// The running unit of a junction that `by_tenant` parametrizes. It reports every batch it takes to
-/// the partition of the batch's key.
+/// The running unit of a junction that `by_tenant` parametrizes, a part of the domain its node runs.
+/// It reports every batch it takes to the partition of the batch's key.
 struct ReportingUnit {
+    runtime: Runtime,
+    unit: NodeUnitRef,
     input: RelayBroadcast<RelayRecordBatch>,
     reads: mpsc::Sender<ProcessorUnitRead>,
-    shutdown: watch::Sender<bool>,
-    /// The unit takes commands for as long as somebody can send them.
-    _commands: mpsc::Sender<ProcessorNodeCommand>,
-    task: JoinHandle<()>,
 }
 
 impl ReportingUnit {
@@ -660,33 +699,44 @@ impl ReportingUnit {
             parametrizer: Some(named("by_tenant")),
             ..junction_branch_template(junction.as_str(), "orders")
         };
+        let unit = template.owner.clone();
         let input = RelayBroadcast::with_capacity(nonzero_capacity(1));
-        let (shutdown, shutdown_rx) = watch::channel(false);
-        let (commands, command_rx) = mpsc::channel(1);
-        let (reads, read_rx) = mpsc::channel(1);
-        let task = nervix_primitives::task::spawn(run_processor_node_runtime(
+        let mut execution = runtime
+            .inner
+            .executions
+            .get_mut(&domain("default"))
+            .expect("the node runs the domain");
+        let task = spawn_processor_node_runtime(
             ProcessorRuntimeContext::new(runtime.clone(), domain("default")),
+            &execution.shutdown,
             template,
             vec![(
                 named("orders"),
                 RelayRuntimeFanIn::new(input.new_receiver()),
             )],
-            shutdown_rx,
-            ProcessorNodeChannels {
-                commands: command_rx,
-                reads: read_rx,
-                claim_reports: None,
-            },
-            Vec::new(),
             Duration::from_secs(3_600),
-        ));
+        );
+        let reads = task.reads.clone();
+        execution.node_tasks.insert(unit.clone(), task);
+        drop(execution);
         Self {
+            runtime: runtime.clone(),
+            unit,
             input,
             reads,
-            shutdown,
-            _commands: commands,
-            task,
         }
+    }
+
+    /// Takes the unit out of its domain, as the change that ends it does first.
+    fn leave_its_domain(&self) -> ScheduledNodeTask {
+        self.runtime
+            .inner
+            .executions
+            .get_mut(&domain("default"))
+            .expect("the node runs the domain")
+            .node_tasks
+            .remove(&self.unit)
+            .expect("the unit is a part of the domain until it ends")
     }
 
     /// Hands the unit a batch of one record of `key`. Returns what the record's source is told.
@@ -728,13 +778,99 @@ impl ReportingUnit {
         keys
     }
 
-    async fn stop(self) {
-        self.shutdown.send_replace(true);
-        timeout(WAIT, self.task)
-            .await
-            .expect("the unit stops")
-            .expect("the unit's task joins");
+    /// Stops the domain on this node, which waits for the unit to end.
+    async fn stop(&self) {
+        timeout(
+            WAIT,
+            self.runtime
+                .abort_domain_execution_start(&domain("default")),
+        )
+        .await
+        .expect("the domain's stop ends the unit");
     }
+}
+
+/// A processor unit on `node-3` that holds a batch for a partition whose owner rests, with another
+/// batch of the same key behind it.
+struct WaitingUnit {
+    planned: PlannedMove,
+    /// The owner that rests, on `node-1`.
+    resting: TestBranchPartition,
+    /// What the partition's next owner starts from.
+    copied: Registry,
+    asking: AskingNode,
+    unit: ReportingUnit,
+    waiting: AckCompletion,
+    behind_it: AckCompletion,
+}
+
+impl WaitingUnit {
+    async fn start() -> Self {
+        let authority = TestCertificateAuthority::generate();
+        let transport = authority.interconnect("test", &named("node-1")).await;
+        let planned = PlannedMove::over(
+            transport.clone(),
+            Declaration::of(Partitions::One),
+            Unit::SINGLE,
+            settings(),
+        )
+        .await;
+        let resting = planned.partition(planned.moving);
+        let asking = AskingNode::beside(&planned, &transport, &authority).await;
+        let acme = tenant("acme");
+        asking
+            .place(&acme, at(1))
+            .await
+            .expect("the owner places a key before the move");
+        let unit = ReportingUnit::start(&asking.runtime);
+        let copied = planned.copy().await;
+
+        let waiting = unit.hand(&acme).await;
+        timeout(WAIT, asking.until_waiting_for_a_release())
+            .await
+            .expect("the unit's node follows the releases of the node whose owner rests");
+        let behind_it = unit.hand(&acme).await;
+        Self {
+            planned,
+            resting,
+            copied,
+            asking,
+            unit,
+            waiting,
+            behind_it,
+        }
+    }
+
+    /// Checks that no batch was refused, and that the owner that rested recorded neither.
+    async fn assert_both_batches_passed(self) {
+        for told in [self.waiting, self.behind_it] {
+            nervix_primitives::task::consume_budget().await;
+            assert_eq!(
+                told_in_the_end(told).await,
+                AckOutcome::Ack,
+                "a unit that ends refuses no batch it holds"
+            );
+        }
+        assert_eq!(
+            Registry::of(&self.resting).await,
+            self.copied,
+            "the owner records no activity once its registry was copied for a move"
+        );
+    }
+}
+
+/// What the source of a batch is told in the end.
+async fn told_in_the_end(mut told: AckCompletion) -> AckOutcome {
+    timeout(WAIT, async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if let AckProgress::Complete(outcome) = told.wait_for_progress().await {
+                return outcome;
+            }
+        }
+    })
+    .await
+    .expect("the batch is answered")
 }
 
 /// Settings under which no maintenance pass falls due while a test runs.
@@ -1005,17 +1141,11 @@ async fn a_processor_unit_answers_reads_while_its_batch_waits_for_a_moving_parti
     );
 
     planned.give_up().await;
-    let outcome = timeout(WAIT, async {
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            if let AckProgress::Complete(outcome) = told.wait_for_progress().await {
-                return outcome;
-            }
-        }
-    })
-    .await
-    .expect("the end of the move wakes the waiting batch");
-    assert_eq!(outcome, AckOutcome::Ack, "the batch passes the unit");
+    assert_eq!(
+        told_in_the_end(told).await,
+        AckOutcome::Ack,
+        "the end of the move wakes the batch, and it passes the unit"
+    );
     assert_eq!(unit.branches().await, [Some(acme.clone())]);
     let recorded = Registry::of(&partition).await;
     assert!(
@@ -1023,6 +1153,210 @@ async fn a_processor_unit_answers_reads_while_its_batch_waits_for_a_moving_parti
         "the owner that stays records the batch's activity: {recorded:?}"
     );
     unit.stop().await;
+}
+
+/// A node that stops installs no schedule any more, so the end of a move may never reach a batch
+/// that waits there. The unit that holds the batch ends all the same, and with it every batch.
+#[nervix_primitives::test]
+async fn a_unit_ends_with_its_domain_while_its_batch_waits_for_a_moving_partition() {
+    let waiting = WaitingUnit::start().await;
+    waiting.unit.stop().await;
+    waiting.assert_both_batches_passed().await;
+}
+
+/// A committed move replaces the owner a unit asks, and only the schedule names the next one. A
+/// node that stops before it installs that schedule never learns of it.
+#[nervix_primitives::test]
+async fn a_unit_ends_with_its_domain_though_its_node_never_learns_of_the_next_owner() {
+    let waiting = WaitingUnit::start().await;
+    waiting.planned.commit().await;
+    let mut refused = waiting.asking.refused.clone();
+    timeout(WAIT, refused.wait_for(|refused| *refused > 2))
+        .await
+        .expect("the end of the move wakes the batch, and the owner it replaced refuses it")
+        .expect("node-1 answers its partitions' askers for as long as the test runs");
+    waiting.unit.stop().await;
+    waiting.assert_both_batches_passed().await;
+}
+
+/// A node can install a move and the drop of a processor in one step. It drops the processor first
+/// if nothing else has to come first, and that waits until the unit has ended.
+#[nervix_primitives::test]
+async fn a_dropped_unit_ends_while_its_batch_waits_for_a_moving_partition() {
+    let waiting = WaitingUnit::start().await;
+    timeout(WAIT, waiting.unit.leave_its_domain().discard())
+        .await
+        .expect("the drop waits for no move")
+        .expect("the unit answers the drop");
+    waiting.assert_both_batches_passed().await;
+}
+
+/// A change of a processor hands its branches to the unit's next task. The change can be on its way
+/// when a move copies the partition, and the node installs the move only after it.
+#[nervix_primitives::test]
+async fn a_unit_hands_over_while_its_batch_waits_for_a_moving_partition() {
+    let waiting = WaitingUnit::start().await;
+    let handed_over = timeout(WAIT, waiting.unit.leave_its_domain().handoff())
+        .await
+        .expect("the handover waits for no move")
+        .expect("the unit answers the handover");
+    assert_eq!(handed_over.len(), 1, "the branch of the batches goes on");
+    waiting.assert_both_batches_passed().await;
+}
+
+/// A node takes a domain's execution away first and then waits for its parts to end. A part that
+/// still holds a record asks about the record's key until then.
+#[nervix_primitives::test]
+async fn a_key_is_decided_about_until_the_parts_of_its_domain_have_ended() {
+    for (partitions, unit) in [
+        (Partitions::One, Unit::SINGLE),
+        (Partitions::FourGrownFromTwo, Unit::partition(0)),
+    ] {
+        nervix_primitives::task::consume_budget().await;
+        let planned = PlannedMove::of(Declaration::of(partitions), unit).await;
+        planned
+            .runtime
+            .inner
+            .executions
+            .remove(&domain("default"))
+            .expect("the node runs the domain until then");
+
+        let acme = tenant("acme");
+        let incarnation = planned
+            .place(&acme, at(1))
+            .await
+            .expect("the owner places the key");
+        planned
+            .report(&acme, incarnation, at(2))
+            .await
+            .expect("the owner records the key's activity");
+        assert_eq!(
+            planned
+                .runtime
+                .entrypoint_branch_incarnation(&domain("default"), &named("by_tenant"), &acme)
+                .expect("this node follows the partition's table"),
+            Some(incarnation)
+        );
+    }
+}
+
+/// One change can move a partition and replace a processor. What the replacement waits for on a
+/// node, here a batch on its way into the processor's relay, can itself wait for the partition. So
+/// the node learns of the next owner before anything else.
+#[nervix_primitives::test]
+async fn a_key_asks_the_next_owner_while_the_rest_of_the_change_waits() {
+    let declaration = Declaration {
+        payments: Some(AckMode::Attached),
+        ..Declaration::of(Partitions::One)
+    };
+    let planned = PlannedMove::of(declaration, Unit::SINGLE).await;
+    let replaced = planned.partition(planned.moving);
+    let copied = planned.copy().await;
+    let gate = planned.payments_gate();
+    let on_its_way = gate.acquire_dispatch().await;
+    let mut placing = pin!(planned.place(&tenant("acme"), at(1)));
+    assert!(
+        poll!(placing.as_mut()).is_pending(),
+        "the key waits until the move ends"
+    );
+
+    let changed = Declaration {
+        payments: Some(AckMode::Detached),
+        ..declaration
+    };
+    let mut installing = pin!(planned.install(changed.schedule(Some(planned.moving))));
+    let refused = timeout(WAIT, async {
+        nervix_primitives::select! {
+            () = installing.as_mut() => panic!("the change waits for the batch on its way"),
+            refused = placing.as_mut() => refused,
+        }
+    })
+    .await
+    .expect("the key's node learns of the next owner before the change is through")
+    .expect_err("node-2 does not run in this test");
+    assert!(
+        went_to_the_next_owner(&refused),
+        "the key asks node-2, which cannot answer: {refused:#}"
+    );
+    assert_eq!(Registry::of(&replaced).await, copied);
+
+    drop(on_its_way);
+    timeout(WAIT, installing)
+        .await
+        .expect("the change goes on once the batch is through");
+}
+
+/// A partition's next owner decides as soon as its node installed it. The rest of the change can
+/// still fail on that node, which then tries it again: neither may take back what was decided.
+#[nervix_primitives::test]
+async fn a_change_that_fails_keeps_the_next_owner_and_what_it_decided() {
+    let planned = PlannedMove::of(Declaration::of(Partitions::One), Unit::SINGLE).await;
+    planned
+        .install(planned.declaration.schedule(Some(planned.moving)))
+        .await;
+    let elsewhere = planned.state_assignment();
+
+    // The next change brings the partition back, and names a junction that it does not plan.
+    let back = ExecutionRevision::from_scheduled(&planned.declaration.schedule(None))
+        .expect("the schedule forms a complete revision");
+    let failing = EntitySwapExecution {
+        entities: vec![NodeRef::new(
+            ModelKind::Junction,
+            named::<ModelName>("unplanned"),
+        )],
+        reassignments: Vec::new(),
+        dynamic_updates: Vec::new(),
+        state_purges: BTreeMap::new(),
+        gate_relays: Vec::new(),
+        forced_recovery_relays: Vec::new(),
+        stop_order: SwapStopOrder::default(),
+    };
+    planned
+        .runtime
+        .install_moved_partitions(&back, &named("node-1"))
+        .await
+        .expect("the node installs the partition's next owner");
+    let here = planned.state_assignment();
+    assert_ne!(here, elsewhere, "another node stores the partition now");
+    let acme = tenant("acme");
+    let incarnation = planned
+        .place(&acme, at(1))
+        .await
+        .expect("the next owner decides at once");
+    let decided = Registry::of(&planned.partition(planned.moving)).await;
+
+    for attempt in 1..=2 {
+        nervix_primitives::task::consume_budget().await;
+        planned
+            .runtime
+            .install_moved_partitions(&back, &named("node-1"))
+            .await
+            .expect("the node has the partition's next owner");
+        planned
+            .runtime
+            .swap_scheduled_nodes(&domain("default"), back.clone(), &failing)
+            .await
+            .expect_err("the change replaces a junction that it does not plan");
+        assert_eq!(
+            Registry::of(&planned.partition(planned.moving)).await,
+            decided,
+            "attempt {attempt} keeps the next owner"
+        );
+        assert_eq!(
+            planned.state_assignment(),
+            here,
+            "attempt {attempt} keeps where the next owner's state is stored"
+        );
+    }
+    planned.install(planned.declaration.schedule(None)).await;
+    assert_eq!(
+        planned
+            .place(&acme, at(2))
+            .await
+            .expect("the owner knows the key"),
+        incarnation,
+        "the key keeps its branch"
+    );
 }
 
 /// While a count change moves keys between partitions, a partition that is itself on its way to

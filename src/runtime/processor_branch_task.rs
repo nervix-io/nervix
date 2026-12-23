@@ -554,17 +554,23 @@ async fn until_restore_progresses(attempt: &mut Option<ProcessorBranchRestoreAtt
     }
 }
 
-/// The end of the move that keeps a partition from recording the waiting input; pending while the
-/// input waits for nothing of the kind.
-async fn until_partition_moved(resting: &mut Option<PartitionMoveWait>) {
+/// When the waiting input asks its partition's owner again: the move that kept the owner from
+/// recording it ended, or the unit was told to end. Pending while the input waits for no move.
+async fn until_input_asks_again(
+    resting: &mut Option<PartitionMoveWait>,
+    told_to_end: &CancellationToken,
+) {
     match resting {
         Some(partition_move) => {
-            nervix_primitives::expect_lint!(
-                nervix::lifecycle_call,
-                "input waits here only when it meets a partition that is moving to another node",
-                partition_move.ended()
-            )
-            .await;
+            nervix_primitives::select! {
+                biased;
+                () = told_to_end.cancelled() => {}
+                () = nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "input waits here only when it meets a partition that is moving to another node",
+                    partition_move.ended()
+                ) => {}
+            }
         }
         None => std::future::pending().await,
     }
@@ -614,10 +620,10 @@ impl ProcessorNodeDispatchContext<'_> {
     /// Reports `batch` to the partition's owner as activity of the branch `incarnation` of its key,
     /// and asks again until the owner has answered for that branch.
     ///
-    /// A unit that was told to end asks once more. If the owner rests for a move, was replaced or
-    /// has left, the batch goes to its branch all the same: this node may install the partition's
-    /// next owner only once the unit has ended, or not at all. The branch's idle time then runs
-    /// from the activity its owner recorded last.
+    /// A unit that was told to end asks once more after a refusal. If the owner then rests for a
+    /// move, was replaced or has left, the batch goes to its branch all the same: this node may
+    /// install the partition's next owner only once the unit has ended, or not at all. The branch's
+    /// idle time then runs from the activity its owner recorded last.
     async fn report_input_activity(
         &self,
         parametrizer: &ParametrizerName,
@@ -634,10 +640,10 @@ impl ProcessorNodeDispatchContext<'_> {
             ..
         } = *self;
         let mut watched = None;
+        // Whether the unit had been told to end when it asked.
+        let mut ends = false;
         loop {
             nervix_primitives::task::consume_budget().await;
-            // Read before the question, so a unit that is told to end during one asks once more.
-            let ends = told_to_end.is_cancelled();
             let refusal = match runtime_handle
                 .report_branch_activity(
                     domain,
@@ -652,6 +658,10 @@ impl ProcessorNodeDispatchContext<'_> {
                 Ok(()) => return ReportedActivity::Recorded,
                 Err(refusal) => refusal,
             };
+            if !ends && told_to_end.is_cancelled() {
+                ends = true;
+                continue;
+            }
             // An owner whose partition moves records nothing until the move ends. The batch waits
             // for that beside the unit's reads, its steps and its maintenance.
             let error = if ends {
