@@ -24,12 +24,9 @@ use nervix_models::{
 };
 
 use super::*;
-use crate::{
-    captured_logs::CapturedLogs,
-    runtime::hostname_fixtures::{
-        DEPOT, Node, PATHS, Reader, SHOP, claimed, claimed_answers, given, given_answers,
-        given_unavailable, graph, hostnames, running_domains, shared,
-    },
+use crate::runtime::hostname_fixtures::{
+    DEPOT, Node, PATHS, Reader, SHOP, claimed, claimed_answers, given, given_answers,
+    given_unavailable, graph, hostnames, running_domains, shared,
 };
 
 /// The steps the control plane takes on one node: it installs revisions, switches the hostnames they
@@ -225,6 +222,22 @@ impl Node {
             .expect("the domain's relay takes a subscriber")
     }
 
+    /// The ingestors whose branches the node saved, as `<domain>/<ingestor>`.
+    fn ingestors_with_saved_branches(&self) -> BTreeSet<String> {
+        let mut saved = BTreeSet::new();
+        for lifecycle in self.runtime.inner.replicated_branch_lifecycles.iter() {
+            let placement = lifecycle.key();
+            if placement.kind == ModelKind::Ingestor {
+                saved.insert(format!(
+                    "{}/{}",
+                    placement.domain.as_str(),
+                    placement.identifier.as_str()
+                ));
+            }
+        }
+        saved
+    }
+
     /// The ingestors that run on the node, as `<domain>/<ingestor>`.
     fn running_ingestors(&self) -> BTreeSet<String> {
         let mut running = BTreeSet::new();
@@ -350,10 +363,11 @@ async fn a_hostname_passes_whole_to_the_domain_that_takes_it_over() {
     }
 }
 
-/// The previous owner's ingestors answer for a while although the revision dropped them. Nothing
-/// starts them again, so no start needs their branches, and the node reports no failure to save any.
+/// An ingestor saves its branches when it ends, for the one that starts after it. Nothing starts an
+/// ingestor again that a revision dropped, so those that answer for a hostname until their end save
+/// none. Here a statement ends them, and the end of the node ends their successor, which does save.
 #[nervix_primitives::test]
-async fn a_dropped_ingestor_that_still_answers_reports_no_failed_save() {
+async fn a_dropped_ingestor_that_still_answers_saves_no_branches() {
     let node = Node::start().await;
     node.install(1, &[graph("orders", &given(SHOP)), graph("billing", &[])])
         .await;
@@ -364,23 +378,23 @@ async fn a_dropped_ingestor_that_still_answers_reports_no_failed_save() {
     ];
     node.install(2, &revision).await;
 
-    let logs = CapturedLogs::default();
-    // `#[nervix_primitives::test]` runs every task of the node on this thread, so the thread-local
-    // default the guard installs also captures what the ingestors log.
-    let guard = tracing::subscriber::set_default(logs.subscriber());
-    // The request opens a branch, which an ingestor saves with its last activity when it ends.
+    // An accepted request opens a branch, so there is one to save.
     assert!(node.accepts(&node.route(SHOP, "/given"), 1).await);
+    assert!(node.accepts(&node.route(SHOP, "/shared"), 2).await);
+    let coordination = node
+        .engage_gates("orders", EntityGatePurpose::ModelAlteration)
+        .await;
+    assert_eq!(node.running_ingestors(), BTreeSet::new());
+    assert_eq!(node.ingestors_with_saved_branches(), BTreeSet::new());
+    node.release_gates("orders", &coordination).await;
+
     assert_eq!(node.switch(2).await, switched(&[SHOP]));
-    node.install(2, &revision).await;
-    drop(guard);
-    let logs = logs.contents();
-    assert_eq!(
-        logs.matches("stopped ingestor instance").count(),
-        2,
-        "both ingestors of the previous owner end in this pass:\n{logs}"
-    );
-    assert!(!logs.contains("failed to persist"), "{logs}");
+    assert!(node.accepts(&node.route(SHOP, "/claimed"), 3).await);
     node.runtime.shutdown().await;
+    assert_eq!(
+        node.ingestors_with_saved_branches(),
+        BTreeSet::from(["billing/shop_claimed_intake".to_string()])
+    );
 }
 
 /// The next owner also declares an ingestor for a hostname nobody had. The hostname that passes does
