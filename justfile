@@ -6181,6 +6181,12 @@ test-chaos-iceberg-commit-drop:
 test-chaos-state-defaults:
     exec bash scripts/chaos/tests/state-defaults-self-test.sh
 
+# Run the slow-replica option checks, its overlay, its expected results, its readings of the graph's
+# placement, the checkpoints and the hold, its strict verdict and the size rule of its storage
+# without the other external harness checks. Rendering the overlay needs the Docker CLI but no daemon.
+test-chaos-slow-replica:
+    exec bash scripts/chaos/tests/slow-replica-self-test.sh
+
 # Run the crowded-relays option checks, its record generator, its graph and placement, its readings of
 # the small server and its verdict without the other external harness checks.
 test-chaos-crowded-relays:

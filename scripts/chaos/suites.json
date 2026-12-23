@@ -904,6 +904,13 @@
           "run": ["state-defaults", "--nodes", "3"]
         },
         {
+          "id": "slow-replica",
+          "shard": 11,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of WASM State 2",
+          "run": ["slow-replica", "--nodes", "3"]
+        },
+        {
           "id": "returning-branch",
           "shard": 13,
           "budget_minutes": 15,

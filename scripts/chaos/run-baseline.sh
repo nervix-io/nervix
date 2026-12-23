@@ -185,6 +185,8 @@ declare -A scenario_verdict_symptoms=(
         fatal-exit-unreported'
     [state-defaults]='duplicate-records missing-records changed-records unexpected-records
         negative-acknowledgements emitter-failures error-events'
+    [slow-replica]='duplicate-records missing-records changed-records unexpected-records
+        negative-acknowledgements emitter-failures'
     [credential-renewal]='reload-outcome-missing reload-outcome-repeated unchanged-reload-changed
         renewal-presented-early renewal-not-applied renewal-not-presented refused-reload-not-reported
         refusal-changed-certificate output-stalled node-restarted cluster-not-whole ownership-moved
@@ -338,6 +340,11 @@ while [[ "$#" -gt 0 ]]; do
             elif [[ "${scenario}" == state-defaults ]]; then
                 # The load, one record a second, outlasts the settle bound, which an image that
                 # refuses the default uses up. The final boundary ends the load early.
+                record_count=1000
+                overall_timeout=1200
+            elif [[ "${scenario}" == slow-replica ]]; then
+                # The load, one record a second, outlasts the hold and both waits around it. The
+                # final boundary ends the load early.
                 record_count=1000
                 overall_timeout=1200
             elif [[ "${scenario}" == capability-roll || "${scenario}" == parameter-return \
@@ -640,6 +647,7 @@ case "${scenario}" in
     baseline | rolling-restart | leader-crash | follower-crash | ingestor-owner-crash | ingestor-instances-owner-crash | emitter-owner-crash | pause-resume | partition-recovery | degraded-links | backup | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | graceful-stop | stopped-intake | stopped-poll | alteration-handover | key-failures) ;;
     correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | iceberg-commit-drop | acknowledgements | inferencer-errors | state-defaults | crowded-relays) ;;
     capability-roll | parameter-return | parameter-live | prerequisite-refusal | repartition | database-failure | credential-renewal) ;;
+    slow-replica) ;;
     *) setup_error "unknown scenario: ${scenario}" ;;
 esac
 # The node-settings scenarios start every node through node-launch.sh, which applies the settings
@@ -723,6 +731,7 @@ case "${scenario}" in
     stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-poll | alteration-handover | key-failures) recovery_scenario=true ;;
     correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | iceberg-commit-drop | acknowledgements | inferencer-errors | state-defaults | crowded-relays) recovery_scenario=true ;;
     repartition | database-failure | credential-renewal) recovery_scenario=true ;;
+    slow-replica) recovery_scenario=true ;;
 esac
 if [[ "${node_settings_scenario}" == true ]]; then
     recovery_scenario=true
@@ -754,6 +763,7 @@ esac
 uses_pumba=true
 case "${scenario}" in
     baseline | backup | backup-cycles | restore-fresh-cluster | restore-volume | stopped-intake | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | traded-keys | new-keys | paused-endpoint | stopped-requests | iceberg-commit-drop | parameter-live | acknowledgements | inferencer-errors | state-defaults | credential-renewal | crowded-relays) uses_pumba=false ;;
+    slow-replica) uses_pumba=false ;;
 esac
 if [[ "${scenario}" != baseline && "${scenario}" != backup && "${scenario}" != backup-cycles && "${scenario}" != rolling-restart && "${scenario}" != leader-crash && "${scenario}" != cluster-restart && "${scenario}" != stateful && "${scenario}" != endpoints && "${scenario}" != binding-endpoints && "${scenario}" != lifetimes && "${scenario}" != domain-time && "${scenario}" != stopped-intake && "${scenario}" != stopped-poll && "${scenario}" != alteration-handover && "${scenario}" != correlator-comparison && "${scenario}" != returning-branch && "${scenario}" != moved-branch && "${scenario}" != traded-keys && "${scenario}" != paused-endpoint && "${scenario}" != stopped-requests && "${scenario}" != iceberg-commit-drop && "${node_count}" != 3 ]]; then
     setup_error "${scenario} requires --nodes 3"
@@ -1072,8 +1082,9 @@ export CHAOS_OBJECT_STORE_IMAGE="${chaos_object_store_image}"
 export CHAOS_AWS_CLI_IMAGE="${chaos_aws_cli_image}"
 export CHAOS_ICEBERG_CATALOG_IMAGE="${chaos_iceberg_catalog_image}"
 export CHAOS_STORAGE_IMAGE="${chaos_storage_image}"
-# The filesystems storage-faults.sh prepares for the nodes' temporary files, one directory each,
-# which the iceberg-commit-drop overlay binds into its node.
+# The filesystems storage-faults.sh prepares, one directory for each node: the nodes' temporary files,
+# which the iceberg-commit-drop overlay binds, or their databases, which the slow-replica overlay
+# binds.
 storage_dir="${artifact_dir}/storage"
 export CHAOS_STORAGE_DIR="${storage_dir}"
 export CHAOS_LOAD_FILE="${artifact_dir}/fixtures/input.ndjson"
@@ -1104,6 +1115,10 @@ case "${scenario}" in
         # One record a second keeps the bounded fixture flowing through the slowest case.
         load_interval_ms=1000
         ;;
+    slow-replica)
+        # One record a second keeps the bounded fixture flowing through the hold.
+        load_interval_ms=1000
+        ;;
     mixed-instability)
         # One record a second keeps the fixture flowing through a long timeline of disturbances; a
         # replay produces at the interval its run recorded.
@@ -1126,6 +1141,14 @@ if [[ "${scenario}" == database-failure ]]; then
     # volume holds them, as every node's must.
     export CHAOS_DATABASE_VOLUME_BYTES=256m
     export CHAOS_DATABASE_RESOURCE_QUOTA=64MiB
+fi
+if [[ "${scenario}" == slow-replica ]]; then
+    # The size of the filesystem that holds each node's database, enough for a run's few checkpoints,
+    # and the resource quotas the bootstrapping node seeds so that the database's filesystem holds
+    # them, as every node's must. One state replica is the node whose database the run freezes.
+    storage_size_mib=256
+    export CHAOS_DATABASE_RESOURCE_QUOTA=64MiB
+    export CHAOS_REPLICA_COUNT=1
 fi
 if [[ "${scenario}" == stateful || "${scenario}" == lifetimes || "${scenario}" == database-failure ]]; then
     # Ordinary state options: a one-second snapshot interval publishes runtime checkpoints several
@@ -1432,6 +1455,10 @@ if [[ "${scenario}" == database-failure && "${fault}" == node-volume ]]; then
     compose_args+=(--file "${script_dir}/compose.database-failure.yaml")
 elif [[ "${scenario}" == database-failure ]]; then
     compose_args+=(--file "${script_dir}/compose.consensus-failure.yaml")
+fi
+# A slow-replica run keeps every node's database on a filesystem of its own, which it can freeze.
+if [[ "${scenario}" == slow-replica ]]; then
+    compose_args+=(--file "${script_dir}/compose.slow-replica.yaml")
 fi
 # A three-node leader crash also qualifies the committed outward TLS policy through its failover.
 if [[ "${scenario}" == leader-crash && "${node_count}" == "3" ]]; then
@@ -1768,8 +1795,8 @@ finish() {
         chaos_verifier_end "${artifact_dir}/diagnostics/verifier-self-test" \
             || printf 'cleanup could not remove what the verifier self-check left; see diagnostics/verifier-self-test/cleanup\n' >&2
     fi
-    if [[ "${scenario}" == iceberg-commit-drop ]]; then
-        # A frozen filesystem holds every process that writes to it, so every node's staging is thawed
+    if [[ "${scenario}" == iceberg-commit-drop || "${scenario}" == slow-replica ]]; then
+        # A frozen filesystem holds every process that writes to it, so every node's storage is thawed
         # before anything else reads or stops the nodes. cleanup.sh unmounts it once the nodes are gone.
         if [[ -n "${iceberg_drop_pid:-}" ]]; then
             kill "${iceberg_drop_pid}" 2>/dev/null
@@ -1779,7 +1806,7 @@ finish() {
             --image "${CHAOS_STORAGE_IMAGE}" --directory "${storage_dir}" \
             --output "${artifact_dir}/diagnostics/storage-heal.txt" \
             >"${artifact_dir}/diagnostics/storage-heal-status.txt" 2>&1 \
-            || printf 'the staging of a node could not be thawed; see diagnostics/storage-heal.txt\n' >&2
+            || printf 'the storage of a node could not be thawed; see diagnostics/storage-heal.txt\n' >&2
     fi
     if [[ "${scenario}" == mixed-instability ]]; then
         # The sampler and every pause the controller still waits for end before anything is healed.
@@ -2107,11 +2134,11 @@ finish() {
                 reproducer+="$(printf ' --outage-seconds %q' "${outage_seconds}")"
             fi
         elif [[ "${scenario}" == graceful-stop || "${scenario}" == key-failures || "${scenario}" == observed-handoff \
-            || "${scenario}" == state-defaults || "${scenario}" == credential-renewal \
-            || "${scenario}" == crowded-relays ]]; then
-            # A graceful stop, the key failures, an observed handoff, the state defaults, a
-            # credential renewal and the crowded relays run only on three nodes, and an expected
-            # failure is part of their run.
+            || "${scenario}" == state-defaults || "${scenario}" == slow-replica \
+            || "${scenario}" == credential-renewal || "${scenario}" == crowded-relays ]]; then
+            # A graceful stop, the key failures, an observed handoff, the state defaults, a slow
+            # replica, a credential renewal and the crowded relays run only on three nodes, and an
+            # expected failure is part of their run.
             reproducer="$(printf 'just chaos run %q --image %q --records %q' \
                 "${scenario}" "${reproducer_image}" "${record_count}")"
             if ((${#expected_failure_symptoms[@]} > 0)); then
@@ -2262,7 +2289,7 @@ finish() {
             done
             local case_directory
             for case_directory in stale former-owner restart stateful stateful/database-failure repartition endpoints lifetimes domain-time mixed graceful-stop \
-                stopped-intake stopped-poll alteration-handover key-failures correlator-comparison window-result window-terminal returning-branch moved-branch observed-handoff relocated-chain traded-keys new-keys paused-endpoint stopped-requests iceberg-commit-drop inferencer-errors state-defaults crowded-relays capability-roll parameter-return \
+                stopped-intake stopped-poll alteration-handover key-failures correlator-comparison window-result window-terminal returning-branch moved-branch observed-handoff relocated-chain traded-keys new-keys paused-endpoint stopped-requests iceberg-commit-drop inferencer-errors state-defaults slow-replica crowded-relays capability-roll parameter-return \
                 parameter-live prerequisite-refusal credential-renewal; do
                 [[ -d "${artifact_dir}/${case_directory}" ]] || continue
                 while IFS= read -r evidence_path; do
@@ -2787,6 +2814,8 @@ if [[ "${scenario}" == iceberg-commit-drop ]]; then
     resolve_tool_image object_store "${CHAOS_OBJECT_STORE_IMAGE}"
     resolve_tool_image aws_cli "${CHAOS_AWS_CLI_IMAGE}"
     resolve_tool_image iceberg_catalog "${CHAOS_ICEBERG_CATALOG_IMAGE}"
+fi
+if [[ "${scenario}" == iceberg-commit-drop || "${scenario}" == slow-replica ]]; then
     resolve_tool_image storage "${CHAOS_STORAGE_IMAGE}"
 fi
 if [[ -n "${binding_image_ref}" ]]; then
@@ -2906,7 +2935,7 @@ if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || 
         setup_error "network fault preflight failed: ${network_preflight_reason}; see ${artifact_dir}/diagnostics/network-preflight.txt and network-preflight/"
     fi
 fi
-if [[ "${scenario}" == iceberg-commit-drop ]]; then
+if [[ "${scenario}" == iceberg-commit-drop || "${scenario}" == slow-replica ]]; then
     # The storage stall must take effect on this worker: a privileged helper mounts a loop-backed
     # filesystem that the host and an unprivileged container then see, and a removal there waits
     # while it is frozen and completes once it is thawed.
@@ -2915,7 +2944,7 @@ if [[ "${scenario}" == iceberg-commit-drop ]]; then
         --directory "${storage_dir}" --output "${artifact_dir}/diagnostics/storage-preflight" \
         >"${artifact_dir}/diagnostics/storage-preflight.txt" 2>&1 \
         || setup_error "storage fault preflight failed; see ${artifact_dir}/diagnostics/storage-preflight.txt and storage-preflight/"
-    # Each node's temporary directory belongs to the user the image runs its server as.
+    # What each node keeps on its filesystem belongs to the user the image runs its server as.
     storage_owner="$(run_bounded 30 docker run --rm --network none --label "io.nervix.chaos.run=${run_id}" \
         --label io.nervix.chaos.role=admin --entrypoint /bin/sh "${image_id}" -c 'printf "%s:%s\n" "$(id -u)" "$(id -g)"')" \
         || setup_error 'the user of the Nervix image could not be read'
@@ -2927,9 +2956,10 @@ if [[ "${scenario}" == iceberg-commit-drop ]]; then
     for storage_host in "${storage_hosts[@]}"; do
         run_bounded 180 "${script_dir}/storage-faults.sh" prepare --run-id "${run_id}" \
             --image "${tool_image_ids[storage]}" --directory "${storage_dir}" --name "${storage_host}" \
-            --owner "${storage_owner}" --output "${artifact_dir}/diagnostics/storage-prepare-${storage_host}.txt" \
+            --owner "${storage_owner}" ${storage_size_mib:+--size-mib "${storage_size_mib}"} \
+            --output "${artifact_dir}/diagnostics/storage-prepare-${storage_host}.txt" \
             >>"${artifact_dir}/diagnostics/storage-prepare.txt" 2>&1 \
-            || setup_error "the temporary-file storage of ${storage_host} could not be prepared; see ${artifact_dir}/diagnostics/storage-prepare.txt"
+            || setup_error "the storage of ${storage_host} could not be prepared; see ${artifact_dir}/diagnostics/storage-prepare.txt"
     done
 fi
 
@@ -2981,6 +3011,13 @@ elif [[ "${scenario}" == database-failure ]]; then
         --arg fault "${fault}" --arg replicas "${CHAOS_REPLICA_COUNT:-0}" \
         --arg interval "${CHAOS_STATE_SNAPSHOT_INTERVAL:-30s}" \
         --arg volume "${CHAOS_DATABASE_VOLUME_BYTES}" --arg quota "${CHAOS_DATABASE_RESOURCE_QUOTA}"
+elif [[ "${scenario}" == slow-replica ]]; then
+    # The dollars in this jq filter are jq variables, not shell expansion.
+    # shellcheck disable=SC2016
+    update_manifest '.deployment = {replica_count: ($replicas | tonumber),
+        database_filesystem: {size_mib: ($size | tonumber), resource_quota_seeds: $quota}}' \
+        --arg replicas "${CHAOS_REPLICA_COUNT}" --arg size "${storage_size_mib}" \
+        --arg quota "${CHAOS_DATABASE_RESOURCE_QUOTA}"
 elif [[ -n "${restore_guest_bytes}" ]]; then
     # The dollars in this jq filter are jq variables, not shell expansion.
     # shellcheck disable=SC2016
@@ -3169,6 +3206,8 @@ elif [[ "${scenario}" == inferencer-errors ]]; then
         chaos_inferencer_score chaos_inferencer_audit chaos_inferencer_errors)
 elif [[ "${scenario}" == state-defaults ]]; then
     scenario_topics=(chaos_defaults_acked_input chaos_defaults_unacked_input chaos_defaults_output)
+elif [[ "${scenario}" == slow-replica ]]; then
+    scenario_topics=(chaos_slow_input chaos_slow_output)
 elif [[ "${backup_state_graph}" == true ]]; then
     scenario_topics=(chaos_unique_output chaos_window_output)
     if [[ -n "${restore_guest_bytes}" ]]; then
@@ -3673,6 +3712,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=state-defaults-scenario.sh
         source "${script_dir}/state-defaults-scenario.sh"
         run_state_defaults
+    elif [[ "${scenario}" == slow-replica ]]; then
+        # shellcheck source=slow-replica-scenario.sh
+        source "${script_dir}/slow-replica-scenario.sh"
+        run_slow_replica
     elif [[ "${node_settings_scenario}" == true ]]; then
         # shellcheck source=node-settings-scenario.sh
         source "${script_dir}/node-settings-scenario.sh"
@@ -3785,17 +3828,18 @@ observed_count="$(wc -l <"${artifact_dir}/traffic/observed-output.ndjson")"
 phase "external ledger verification"
 ledger_args=()
 # The graceful stop, stopped intake, stopped poll, alteration handover, key failures, correlator
-# comparison, inferencer errors, state defaults, window result, observed handoff, traded keys, new
-# keys, paused endpoint, stopped requests, Iceberg commit drop and crowded relays scenarios use
-# their own domains, so their baseline paths keep a strict ledger. The node-settings scenarios crash
-# no node. Their graceful stops or parameter changes retain every accepted payload, so their ledger
-# is strict too, as is a credential renewal's, which only retires connections.
+# comparison, inferencer errors, state defaults, slow replica, window result, observed handoff,
+# traded keys, new keys, paused endpoint, stopped requests, Iceberg commit drop and crowded relays
+# scenarios use their own domains, so their baseline paths keep a strict ledger. The node-settings
+# scenarios crash no node. Their graceful stops or parameter changes retain every accepted payload,
+# so their ledger is strict too, as is a credential renewal's, which only retires connections.
 if [[ "${scenario}" == *-crash || "${scenario}" == pause-resume || "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${backup_graph}" == true || "${recovery_scenario}" == true ]] \
     && [[ "${scenario}" != graceful-stop && "${scenario}" != stopped-intake \
         && "${scenario}" != stopped-poll \
         && "${scenario}" != alteration-handover && "${scenario}" != key-failures \
         && "${scenario}" != correlator-comparison && "${scenario}" != window-result \
         && "${scenario}" != inferencer-errors && "${scenario}" != state-defaults \
+        && "${scenario}" != slow-replica \
         && "${scenario}" != observed-handoff \
         && "${scenario}" != traded-keys && "${scenario}" != new-keys \
         && "${scenario}" != paused-endpoint && "${scenario}" != stopped-requests \
