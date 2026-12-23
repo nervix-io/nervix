@@ -85,6 +85,7 @@ Bolero obligation, and none of those discharges a suite.
 | `label-probe.sh` | The [label probe](#the-label-probe) of the restart, recovery and follower-partition scenarios: its owners, edits, reads through every node and verdict |
 | `node-faults.sh`, `network-faults.sh`, `link-degradation.sh`, `link-ping-helper.sh`, `link-rate-helper.sh` | The fault primitives: process faults through Pumba and Docker, and one netem effect on a container's egress toward chosen addresses; partition plans, rules, effect matrices, preflight and healing; link degradation and its ICMP and transfer probes |
 | `storage-faults.sh` | The [storage stall](#storage-stalls): a filesystem of its own for each node's temporary files or node database, its freeze and thaw with their proofs, the preflight that proves the stall on the worker, and its healing and release |
+| `held-volume.sh` | Fills and heals the size-limited volumes used by [database failure](#database-failure) and [node-owned file failure](#node-owned-file-failure) |
 | `mixed-plan.sh`, `mixed-plan.jq` | Seeded plan generation, plan validation and default coverage |
 | `verify-*.sh` | The external verifiers: ledgers, the strict delivery verdict, load pacing, Docker events, and crash, pause, partition, degraded-link, recovery, restart, drain, state, repartition, state inspection, clock, mixed, endpoint, lifetimes, graceful-stop, correlator-comparison, database-failure, outward TLS, node-settings and diagnostic evidence |
 | `cluster-status-units.jq`, `ingestor-units.jq` | The units `SHOW CLUSTER STATUS` reports, with their owners, replicas and ownership transitions, and the units `DESCRIBE INGESTOR` reports, with their nodes, readiness and transient errors, as the [repartition](#repartition) scenario and its verifier read them |
@@ -1075,15 +1076,15 @@ mounted, so a run interrupted before its own trap leaves none behind either.
 #### Full Volumes
 
 The [database-failure](#database-failure) scenario isolates one local database of `nervix-3` on a
-size-limited tmpfs volume of its own, which the run-owned `volume-holder` container keeps mounted.
-Docker discards a tmpfs volume once no container uses it, so without the holder the database would
-not survive the node's exit; with it, the database survives the exit and the restart as a disk
-volume does across a process exit. A power loss of the host is outside the claim.
+size-limited tmpfs volume. [Node-owned file failure](#node-owned-file-failure) gives each node
+separate volumes for resources and staging. The run-owned `volume-holder` container keeps the
+volumes mounted across a node's exit and restart. Docker discards the contents of a tmpfs once
+its last container releases it. These runs qualify recovery after a node process exits.
 
 - **Fill.** A Docker exec in the holder writes one file into the volume with `dd` until the kernel
   refuses another byte. The fill must end with `No space left on device`, and the holder's
-  filesystem statistics must then report no free block. Only that volume fills: every other node,
-  the other databases of `nervix-3` and its resource store keep their own volumes.
+  filesystem statistics must then report no free block. The holder targets one run-owned volume
+  by name.
 - **Heal.** A Docker exec removes the file, and the volume must report free blocks again before
   the run starts the node. A run that ends any other way removes the file in its exit trap, before
   it starts a stopped node or captures diagnostics.
@@ -1150,6 +1151,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `credential-renewal` | 3 | None; four SIGHUP file reloads: unchanged files, interconnect credentials renewed from the run's authority, a key that does not match its certificate, and its correction | 1 s | 1,000, 1,800 s |
 | `stateful` | 1 or 3; one node only with no fault or a cluster restart; `--inspect-state` three nodes with an owner crash | None, or a crash, pause or partition of the state owner, or a cluster restart | 1 s, and `state-load` at 1 s | 1,000, 2,700 s |
 | `database-failure` | 3 | The stateful graph on `nervix-3` while its node database volume, or with `--fault consensus-volume` its consensus database volume, is filled; a node that keeps running is observed, then killed as planned | 1 s, and `state-load` at 1 s | 1,000, 2,700 s |
+| `node-file-failure` | 3 | Full resource and staging volumes during a resource upload, a replica fetch and a restore upload, with one failed node at a time | 1 s | 1,000, 2,400 s |
 | `repartition` | 3 | A change of the stateful parametrizer's partition count, declared or inherited, then none, or a crash of the node holding the moving keys or of the node claiming them before the change retires; or inherited sources grown one after the other, with a crash of that holder, that claimant or the leader while their counts disagree | 1 s, and `state-load` at 1 s | 1,000, 2,700 s |
 | `endpoints` | 1 or 3; one node only with no fault or a cluster restart | None, or a crash or partition of the endpoint owner, or a cluster restart | 1 s, and HTTP endpoint intake at 250 ms | 1,000, 1,800 s |
 | `binding-endpoints` | 1 or 3; one node only with no fault or a cluster restart | None, graceful owner stop/restart, owner crash/restart, or cluster restart | 1 s, and typed package submissions at 250 ms | 1,000 baseline records plus 400 binding records, 1,800 s |
@@ -4303,6 +4305,36 @@ A red run on the image of the base revision records
 `--expect-failure node-kept-running,durable-progress-stalled`; the fix then passes without it. The
 scenario is in no suite.
 
+### Node-Owned File Failure
+
+Run `just chaos run node-file-failure --image IMAGE` on the packaged release image and the matching
+diagnostic image. The scenario fills one volume at a time while the other volumes hold their data.
+It sends a resource upload to the leader, publishes a resource for a follower to fetch, and streams
+a backup archive to the leader for restore. The controller chooses the current leader before each
+operation, so a new election can change which server takes the next fault.
+
+The run disables runtime state replicas so background checkpoint copies leave the restore's
+staging volume alone. Resource replicas still fetch from the resource store.
+
+The overlay gives each server a 32 MiB tmpfs for resources and a 256 MiB tmpfs for staging. The
+larger staging volume leaves room for the healthy backup's snapshot reservations. Each volume
+shares a mount with the holder container. At zero free blocks, the filesystem can still create
+the empty staging file. The first write fails with
+`No space left on device`. The verdict requires that write, the expected file family in the
+`node-owned file failed` record, and one spontaneous exit with status 1. The controller records the
+node's exit, logs and Docker events before it touches the filler or restarts the node.
+
+While the failed node is down, the remaining nodes agree on a leader, commit a new domain and
+deliver a record produced during the outage. After freeing the volume, the controller starts the
+same container with the same volumes and waits for the cluster to settle. It verifies the resource
+copies and runs a healthy backup and restore before the faults and again after recovery. Each
+restore preserves the archived branch state and Kafka positions.
+
+The `node-file-failure/` directory contains each operation's fill, exit, live traffic and recovery
+evidence. `results/node-file-failure.json` includes the three outcomes and the traffic ledger.
+`just test-chaos-node-file-failure` checks the mount wiring and verifies that the verdict rejects
+the wrong operation, a killed process or an exit from a different process incarnation.
+
 ### Moved Branch
 
 ```bash
@@ -6414,7 +6446,7 @@ shards:
 | 13 | `lifetimes-1` 20; `lifetimes-1-cluster-restart` 22; `lifetimes-3` 22; `repartition-inherited-holder-crash` (`--partitioning inherited --fault holder-crash`) 20; `returning-branch` 15; `reset-guest-copy` 10 |
 | 14 | `lifetimes-3-owner-crash`, `lifetimes-3-owner-partition`, `lifetimes-3-cluster-restart` 25 each; `repartition-sequential-group-holder-crash` (`--partitioning inherited-group --growth sequential --fault holder-crash`) 23; `credential-renewal` 8 |
 | 15 | `stateful-partitions-3-owner-crash` 25; `inspection-partitions-3-owner-crash` 30; `alteration-handover` 12; `repartition-holder-crash` 20; `iceberg-commit-drop-1` 8; `held-rows` 12 |
-| 16 | `binding-endpoints-1` 10; `binding-endpoints-3-owner-stop`, `binding-endpoints-3-owner-crash`, `binding-endpoints-1-cluster-restart` 12 each; `key-failures` 10; `repartition-claimant-crash` 21; `repartition-sequential-leader-crash` (`--partitioning inherited --growth sequential --fault leader-crash`) 20; `missing-copy` 10 |
+| 16 | `binding-endpoints-1` 10; `binding-endpoints-3-owner-stop`, `binding-endpoints-3-owner-crash`, `binding-endpoints-1-cluster-restart` 12 each; `key-failures` 10; `repartition-claimant-crash` 21; `repartition-sequential-leader-crash` (`--partitioning inherited --growth sequential --fault leader-crash`) 20; `missing-copy` 10; `node-file-failure` 12 |
 | 17 | `ingestor-metrics-owner-crash`, `emitter-metrics-owner-crash` 10 each; `graceful-stop` 12; `correlator-comparison` 12; `alteration-handover-error-arm` (`--replaces error-arm`) 12; `inspection-3-owner-crash` 30; `repartition-sequential-holder-crash` (`--partitioning inherited --growth sequential --fault holder-crash`) 22; `stateful-3-owner-restart-then-crash` 12 |
 | 18 | `capability-roll` 10; `parameter-return` 9; `parameter-live` 7; `prerequisite-refusal` 10; `acknowledgements` 15; `inferencer-errors` 8; `repartition-holder-loss` (`--fault holder-crash --state-replicas 0`) 24; `new-keys` 12; `stopped-requests-1` 12 |
 

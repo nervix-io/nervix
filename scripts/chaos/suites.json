@@ -1021,6 +1021,13 @@
           "budget_minutes": 20,
           "note": "the chaos reproduction of Fatal Stops 02 on the consensus database",
           "run": ["database-failure", "--fault", "consensus-volume"]
+        },
+        {
+          "id": "node-file-failure",
+          "shard": 16,
+          "budget_minutes": 12,
+          "note": "qualifies fatal writes to the resource store and restore staging on packaged images",
+          "run": ["node-file-failure"]
         }
       ]
     }
