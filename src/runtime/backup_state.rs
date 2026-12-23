@@ -596,6 +596,7 @@ impl Runtime {
                 | RuntimeStateKind::Inferencer => Some(RestoreStagingKind::BranchState),
                 RuntimeStateKind::BranchAggregated
                 | RuntimeStateKind::Correlator
+                | RuntimeStateKind::Reorderer
                 | RuntimeStateKind::KafkaOffset
                 | RuntimeStateKind::BranchLru => None,
             };
@@ -998,8 +999,11 @@ impl Runtime {
                             ),
                     });
                 }
-                // A cut carries neither: `OwnershipStateComponent::is_archived` says why.
-                RuntimeStateKind::BranchAggregated | RuntimeStateKind::Correlator => {}
+                // A backup leaves out the rows a reorderer holds and the records a correlator keeps
+                // waiting, as the declarations of their states say.
+                RuntimeStateKind::BranchAggregated
+                | RuntimeStateKind::Correlator
+                | RuntimeStateKind::Reorderer => {}
             }
         }
         let materialized = match status {

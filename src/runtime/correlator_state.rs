@@ -4,8 +4,8 @@
 //! - **Owns.** The copy a correlator branch published last, when its branch task publishes,
 //!   withdraws or hands one over, saving a copy whole or in pieces, and making the records of a
 //!   stored copy wait again.
-//! - **Depends on.** The branch's waiting records, the shared snapshot owner, the state store and
-//!   bounded execution.
+//! - **Depends on.** The branch's waiting records, the shared snapshot owner, the hold until the
+//!   branch's partition lists it, the state store and bounded execution.
 //! - **Must not know.** Correlator programs, graph configuration, or placement decisions.
 
 #![cfg_attr(
@@ -36,8 +36,9 @@ use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use nervix_branches::{BranchLifetime, PublishedLifetime, StateOpening, StateRemoval};
 use nervix_execution::{CooperativeUnits, Executor, HeldBytes, HeldLine, MemoryClass, Reservation};
-use nervix_models::{CheckpointRevision, CorrelatorSide, Timestamp};
+use nervix_models::{CheckpointRevision, CorrelatorSide, DomainName, ModelName, Timestamp};
 use nervix_primitives::sync::Arc;
+use tracing::info;
 
 pub(in crate::runtime) use self::layout::{CorrelatorStateLayout, ObservedRelay};
 use self::{
@@ -49,6 +50,7 @@ use super::{
     HeldRowsSnapshot, NewRowRoots, PersistedRuntimeStateEntry, RelayMessage,
     RuntimePersistenceError, RuntimeStateOperationError, RuntimeStatePlacement, RuntimeStateResult,
     RuntimeStateStore,
+    branch_listing::{BranchListing, HeldRelease},
     materialized_snapshot::{ContainerOpening, RestoredMaterializedSnapshot, RestoredRows},
     published_generation::{Generation, PublishedGenerations},
     replicated_branch_state::{BranchSnapshotCodec, ReplicatedBranchState},
@@ -369,54 +371,35 @@ impl ReplicatedCorrelatorState {
         .await
     }
 
-    /// The copy published last, encoded whole, when its revision is after `after_lsm`. A requester
-    /// that already holds that revision costs no encoding.
-    pub(super) async fn snapshot_after(
+    /// Makes `store` hold the copy published last and returns its revision, which the store does
+    /// not hold when it has a later one.
+    ///
+    /// A replica and a handoff read a copy from the store alone, in pieces, so a branch can keep
+    /// more records waiting than any memory class of its node holds and still be copied.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a replica's request and a handoff persist an immutable generation before \
+                      they read it back"
+        )
+    )]
+    pub(super) async fn store_newest(
         &self,
-        after_lsm: Option<u64>,
+        store: &RuntimeStateStore,
         executor: &Executor,
-    ) -> Result<Option<PersistedRuntimeStateEntry>, Report<RuntimePersistenceError>> {
-        let Some(published) = self.generations.load_after(after_lsm) else {
-            return Ok(None);
-        };
-        let revision = self.revision_of(&published);
-        let payload = match &published.value {
-            None => frame::empty_copy(revision.lsm, executor),
-            Some(PublishedCorrelatorRecords::Sealed(copy)) => Ok(copy.bytes.clone()),
-            Some(PublishedCorrelatorRecords::Live(records)) => {
-                self.encode_whole(records, revision, executor).await
-            }
-        }
-        .change_context(RuntimePersistenceError::CorrelatorSnapshot)?;
-        Ok(Some(PersistedRuntimeStateEntry {
-            lineage: revision.lineage,
-            lsm: revision.lsm,
-            payload,
-        }))
-    }
-
-    async fn encode_whole(
-        &self,
-        records: &WaitingRecords,
-        revision: CheckpointRevision,
-        executor: &Executor,
-    ) -> Result<Vec<u8>, Report<CorrelatorSnapshotError>> {
-        // Records that retain more than the whole bulk budget can never be held whole, so they
-        // are refused before a section is encoded for nothing.
-        let capacity = executor.memory(MemoryClass::Bulk).capacity_bytes;
-        let Some(retained) = records.retained_within(capacity).await else {
-            return Err(Report::new(CorrelatorSnapshotError::Admission));
-        };
-        let copy = self.collect(records, revision).await?;
-        let copy = &copy;
-        let share = whole_copy_share(retained, executor);
-        executor
-            .within_allowance(MemoryClass::Bulk, share, |bulk| async move {
-                let (payload, _charge) = copy.encode(&bulk).await?;
-                Ok(payload)
-            })
+        staging: &SnapshotStaging,
+    ) -> RuntimeStateResult<CheckpointRevision> {
+        let newest = self.published_revision();
+        let stored = self
+            .store_after(None, store, executor, staging)
             .await
-            .change_context(CorrelatorSnapshotError::Admission)?
+            .change_context(RuntimeStateOperationError::Persistence)?;
+        if let Some(stored) = stored {
+            self.generations.record_persisted(stored.lsm);
+            return Ok(stored);
+        }
+        Ok(newest)
     }
 
     /// Makes `store` hold the copy published last when its revision is after `after_lsm`, and
@@ -530,8 +513,23 @@ impl BranchSnapshotCodec for CorrelatorSnapshotCodec {
     }
 }
 
+/// What a branch may still publish of the records it keeps waiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Publishing {
+    /// Every record that waits.
+    Waiting,
+    /// Nothing for now. A planned move carries the empty copy the branch published for it. The
+    /// records that still wait are cut once the move is committed, and are published again when it
+    /// is abandoned.
+    HandedOver,
+    /// Nothing. The branch ended: it published that no record waits any more, or an enforced stop
+    /// left its last copy as it was.
+    Ended,
+}
+
 /// The task-side half of a correlator branch's saved copies: what its branch task publishes of the
-/// records it keeps waiting, and when it takes the last copy back.
+/// records it keeps waiting, when it takes the last copy back, and whether the records that came
+/// back from one may leave the branch.
 ///
 /// Only a running branch leaves its records behind, for the branch that continues it after its
 /// server was lost. A branch that ends in order cuts and reports the records it holds, so it
@@ -541,9 +539,26 @@ pub(in crate::runtime) struct WaitingRecordsPublisher {
     publication: Arc<ReplicatedCorrelatorState>,
     layout: Arc<CorrelatorStateLayout>,
     incarnation: u64,
+    publishing: Publishing,
+    release: HeldRelease,
 }
 
 impl WaitingRecordsPublisher {
+    /// The publisher of a branch of `incarnation` before any record waits in it.
+    fn new(
+        publication: Arc<ReplicatedCorrelatorState>,
+        layout: Arc<CorrelatorStateLayout>,
+        incarnation: u64,
+    ) -> Self {
+        Self {
+            publication,
+            layout,
+            incarnation,
+            publishing: Publishing::Waiting,
+            release: HeldRelease::default(),
+        }
+    }
+
     /// The publisher of a branch of `incarnation`, whose records from the copy published last wait
     /// again in `state`, in the order they arrived and with the time they arrived at.
     ///
@@ -556,6 +571,9 @@ impl WaitingRecordsPublisher {
     /// The domain can have started again at an earlier time than the copy was taken at. A record
     /// that arrived later than `clock` reads now then counts as arriving now, so it waits for its
     /// partner no longer than a record that arrives now does.
+    ///
+    /// The partition can have removed the branch since its copy was taken. None of the records
+    /// that came back leaves the branch before its unit found it in the partition's list.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -572,11 +590,9 @@ impl WaitingRecordsPublisher {
         clock: &DomainClock,
         executor: &Executor,
     ) -> Result<Self, Report<CorrelatorSnapshotError>> {
-        let publisher = Self {
-            publication,
-            layout,
-            incarnation,
-        };
+        // Records the previous task for the branch took in and never published ended with it.
+        publication.generations.discard_live_changes();
+        let mut publisher = Self::new(publication, layout, incarnation);
         let published = publisher.publication.generations.load();
         let Some(copy) = &published.value else {
             return Ok(publisher);
@@ -615,7 +631,27 @@ impl WaitingRecordsPublisher {
                 waiting.resume(CorrelatorSide::Right, opened.right).await;
             }
         }
+        // Only a parametrized branch can have been removed since its copy was taken.
+        let parametrized = publisher.publication.placement.branch_key.is_some();
+        if parametrized && state.waiting_records() > 0 {
+            publisher.release.await_listing();
+        }
         Ok(publisher)
+    }
+
+    /// Whether a waiting record may leave the branch, in a pair or through its timeout action.
+    pub(in crate::runtime) fn may_release(&self) -> bool {
+        self.release.is_open()
+    }
+
+    /// The signal the waiting records wait for, while none of them may leave.
+    pub(in crate::runtime) fn awaited_listing(&self) -> Option<BranchListing> {
+        self.release.awaited_listing()
+    }
+
+    /// The branch's partition lists the branch, so the records it continued with are its own.
+    pub(in crate::runtime) fn listed(&mut self) {
+        self.release.open();
     }
 
     pub(in crate::runtime) fn publication(&self) -> &Arc<ReplicatedCorrelatorState> {
@@ -627,8 +663,10 @@ impl WaitingRecordsPublisher {
         BranchLifetime::new(Some(self.incarnation))
     }
 
-    /// Starts a branch whose key just appeared: a copy an earlier lifetime left is withdrawn.
-    pub(in crate::runtime) fn begin(&self) {
+    /// Starts a branch whose key just appeared: a copy another lifetime of the key left is
+    /// withdrawn. The partition's list names a branch before a unit creates it.
+    pub(in crate::runtime) fn begin(&mut self) {
+        self.listed();
         let published = self.publication.generations.load();
         let Some(copy) = &published.value else {
             return;
@@ -646,8 +684,18 @@ impl WaitingRecordsPublisher {
 
     /// Publishes the records that wait now. A branch that holds none publishes that once, also when
     /// it never published before: a server that takes over then finds a copy that names no record,
-    /// and reports only a branch whose copy is missing. An idle branch writes nothing.
+    /// and reports only a branch whose copy is missing. An idle branch writes nothing, and neither
+    /// does one that ended. One that handed over its records stays changed until
+    /// [`Self::take_back`].
     pub(in crate::runtime) fn publish(&self, state: &mut CorrelatorBranchState) {
+        match self.publishing {
+            Publishing::Waiting => {}
+            Publishing::HandedOver => return,
+            Publishing::Ended => {
+                self.publication.generations.discard_live_changes();
+                return;
+            }
+        }
         let published = self.publication.generations.load();
         if let Some(copy) = &published.value
             && self.lifetime().sees(copy.lifetime()) == PublishedLifetime::Later
@@ -675,8 +723,8 @@ impl WaitingRecordsPublisher {
     }
 
     /// Publishes that no record is left, unless nothing is published or the copy belongs to a
-    /// later lifetime of the key. It is the last publication of a branch that ends in order.
-    pub(in crate::runtime) fn withdraw(&self) {
+    /// later lifetime of the key.
+    fn withdraw(&self) {
         let published = self.publication.generations.load();
         if let Some(copy) = &published.value
             && self.lifetime().removal(copy.lifetime()) == StateRemoval::Withdraw
@@ -687,13 +735,38 @@ impl WaitingRecordsPublisher {
         self.publication.generations.discard_live_changes();
     }
 
+    /// Withdraws the copy as the last publication of a branch that ends in order or that its
+    /// partition removed. The branch cuts and reports the records it still holds, so none of them
+    /// may come back from a copy.
+    pub(in crate::runtime) fn end(&mut self) {
+        self.publishing = Publishing::Ended;
+        self.withdraw();
+    }
+
+    /// Leaves the last copy as it is and publishes nothing more. An enforced stop ended the branch,
+    /// and the next branch of its key continues with the records of that copy.
+    pub(in crate::runtime) fn leave(&mut self) {
+        self.publishing = Publishing::Ended;
+        self.publication.generations.discard_live_changes();
+    }
+
     /// Withdraws the copy for the handoff that captures it next, since the branch cuts and reports
-    /// its records when the move commits. Records that still wait in `state` stay to be published,
-    /// so a branch that keeps running after all saves them again.
-    pub(in crate::runtime) fn hand_over(&self, state: &CorrelatorBranchState) {
+    /// its records when the move commits. The branch publishes nothing more while its unit is
+    /// frozen, so no later copy brings back a record the move cuts. It stays changed while records
+    /// wait in `state`, for [`Self::take_back`].
+    pub(in crate::runtime) fn hand_over(&mut self, state: &CorrelatorBranchState) {
+        self.publishing = Publishing::HandedOver;
         self.withdraw();
         if state.waiting_records() > 0 {
             self.changed();
+        }
+    }
+
+    /// The branch's unit takes work again, so the planned move the branch handed its records over
+    /// for was abandoned: its next publication holds them again.
+    pub(in crate::runtime) fn take_back(&mut self) {
+        if self.publishing == Publishing::HandedOver {
+            self.publishing = Publishing::Waiting;
         }
     }
 
@@ -925,4 +998,56 @@ impl WaitingAgain<'_> {
             self.state.wait_on(side, record.key, pending);
         }
     }
+}
+
+/// Report at `info` that a restore of `correlator` in `domain` continued `branches` branches with
+/// the waiting records of their last copies.
+///
+/// A copy lacks the records its branch took in after it. A source that was not answered for them
+/// sends them again, and those of any other source are lost.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        lifecycle,
+        reason = "one processor restore reports the branches it continued once"
+    )
+)]
+pub(super) fn report_continued_branches(
+    domain: &DomainName,
+    correlator: &ModelName,
+    branches: usize,
+) {
+    if branches == 0 {
+        return;
+    }
+    info!(
+        domain = domain.as_str(),
+        correlator = correlator.as_str(),
+        branches,
+        "correlator branches continued with the waiting records of their last copies; a record a \
+         branch took in after its copy is lost unless its source sends it again"
+    );
+}
+
+/// Report at `info` the `branches` branches of `correlator` in `domain` that ended although a
+/// restore had brought them back with waiting records, because their parametrizer partition's list
+/// of branches does not name them.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        lifecycle,
+        reason = "one processor restore compares its branches with their partition's list once"
+    )
+)]
+pub(super) fn report_lost_branches(domain: &DomainName, correlator: &ModelName, branches: usize) {
+    if branches == 0 {
+        return;
+    }
+    info!(
+        domain = domain.as_str(),
+        correlator = correlator.as_str(),
+        branches,
+        "correlator branches ended because their parametrizer's list of branches does not name \
+         them; every waiting record their copies held is lost"
+    );
 }

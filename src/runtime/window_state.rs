@@ -1575,7 +1575,7 @@ mod restore_tests;
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
-mod tests {
+pub(super) mod tests {
     use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
     use meticulous::ResultExt as _;
     use nervix_models::{ParseAsType, SettingDefinition as _};
@@ -2184,7 +2184,10 @@ mod tests {
 
     /// `payload` damaged once at a generated position: a flipped bit, a cut, appended bytes, or a
     /// four-byte little-endian length overwritten with a boundary value.
-    fn damaged(arbitrary: &mut nervix_arbitrary::Arbitrary<'_>, mut payload: Vec<u8>) -> Vec<u8> {
+    pub(in crate::runtime) fn damaged(
+        arbitrary: &mut nervix_arbitrary::Arbitrary<'_>,
+        mut payload: Vec<u8>,
+    ) -> Vec<u8> {
         use meticulous::{OptionExt as _, ResultExt as _};
 
         let length = u64::try_from(payload.len()).assured("a payload length fits in u64");

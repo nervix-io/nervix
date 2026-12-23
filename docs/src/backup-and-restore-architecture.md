@@ -348,7 +348,11 @@ stored as a second source of truth.
 The coordinator sends one capture request, naming the domain, the cut revision and whether the cut
 is quiesced, to every node the committed schedule names as the primary of a placement whose state
 the archive captures: a WASM guest save, Kafka domain offsets, the branch lifecycle of an ingestor,
-a reingestor or a processor, a materialized relay, a deduplicator keyspace or a window. A live cut
+a reingestor or a processor, a materialized relay, a deduplicator keyspace or a window. The rows a
+reorderer holds are the one state of a branch task that is replicated and not captured: after a
+restore their source sends again every row it was not answered for, so an archived row would come
+out twice. [Graceful Lifecycle 05](https://app.clickup.com/t/86bd1jrzn) archives them together with
+their acknowledgements. A live cut
 holds no lease, so the schedule can move a placement while it runs; it sends the request to every
 other live node as well, and each owner stages what its own applied schedule assigns it. A cut
 whose scheduled state owner the cluster does not report live fails, naming the domain, the entity

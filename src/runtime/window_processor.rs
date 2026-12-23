@@ -411,6 +411,11 @@ impl WindowRecoveries {
         };
     }
 
+    /// Whether any branch continued from a running copy.
+    pub(super) fn any(&self) -> bool {
+        self.oldest.is_some()
+    }
+
     /// Report the restore of `window` in `domain` at `info`, and count it, when any branch
     /// continued from a running copy. The oldest copy's age is measured in the domain's time, and
     /// left out when the domain's clock cannot be read or stands before the copy.

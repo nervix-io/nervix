@@ -350,11 +350,13 @@ impl ProcessorBranchFixture {
                 },
             )),
         );
-        if matches!(kind, ModelKind::Deduplicator | ModelKind::Correlator) {
+        if matches!(
+            kind,
+            ModelKind::Deduplicator | ModelKind::Reorderer | ModelKind::Correlator
+        ) {
             // Schedule application publishes the identity a stateful branch's replicated state is
-            // keyed by, with the checkpoint lineage of the owner run the schedule committed, before
-            // any branch binds it; a fixture branch needs the same. Outside unit tests a branch
-            // opens no state whose lineage names no committed run, so the fixture names the first.
+            // keyed by before any branch binds it; a fixture branch needs the same. A build outside
+            // the tests refuses a state whose owner run no schedule committed, so the run is not 0.
             runtime.publish_state_assignment(
                 DomainNodeRef::node_in(domain.clone(), kind, processor.clone()),
                 ScheduledStateAssignment {

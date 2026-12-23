@@ -227,8 +227,9 @@ struct MaterializedRecordLayout {
 pub(in crate::runtime) enum RestoredRows {
     /// A relay's materialized records, within the resolved relay memory budget.
     Relay,
-    /// The rows one branch of a window or a correlator retains, which its own model bounds: as many
-    /// as the state-read memory class holds while the branch reopens.
+    /// The rows a processor branch keeps, which its processor's own model bounds: a window's retained
+    /// rows, the records a correlator keeps waiting, or the rows a reorderer holds and their order.
+    /// As many as the state-read memory class holds while the branch reopens.
     Window,
 }
 
@@ -1390,9 +1391,9 @@ impl RestoredMaterializedSnapshot {
         .await
     }
 
-    /// Opens one of the two containers of a window's or a correlator's checkpoint, held in memory by
-    /// its owner, within `share`, the state-read memory its owner admitted for what `opening` says
-    /// its rows keep.
+    /// Opens one of the two containers of a window's, a reorderer's or a correlator's checkpoint,
+    /// held in memory by its owner, within `share`, the state-read memory its owner admitted for
+    /// what `opening` says its rows keep.
     ///
     /// Each section's bytes and its decoder's scratch are one bulk charge, which the opening takes
     /// while it holds nothing else of the bulk class. So it never waits for state-read memory, and

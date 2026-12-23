@@ -712,10 +712,10 @@ impl Runtime {
     /// Sends `request` to the owner of `unit` of `entity`, answering it here when this node owns
     /// the unit.
     ///
-    /// A parametrizer's partition asks while it holds its owner's lock, and placements and activity
-    /// reports wait for that lock. The holder of a processor's or relay's key can wait for such a
-    /// report before it answers. So the two travel on streams of their own: were they to share
-    /// them, a partition could wait for a stream that only its own answer frees.
+    /// A parametrizer's partition can ask for a placement, which holds a shared stream until the
+    /// partition answers it. The holder of a processor's or relay's key can need a shared stream to
+    /// report activity before it answers. So the two travel on streams of their own: were they to
+    /// share them, a partition could wait for a stream that only its own answer frees.
     async fn send_partition_request(
         &self,
         domain: &DomainName,
@@ -1014,10 +1014,10 @@ mod tests {
         .assured("one field forms a branch key")
     }
 
-    /// A partition's owner claims a key while placements and activity reports wait for that owner.
-    /// The holder of a processor's or a relay's state may wait for such a report before it answers.
-    /// So the two claims must not take streams from each other, and travel as different requests.
-    /// Each node here answers only the one it should get.
+    /// A placement holds a shared stream while its partition claims the key from another one. The
+    /// holder of a processor's or a relay's state may need such a stream to report activity before
+    /// it answers. So the two claims must not take streams from each other, and travel as different
+    /// requests. Each node here answers only the one it should get.
     #[nervix_primitives::test]
     async fn a_claim_on_a_partition_and_a_claim_on_state_travel_as_different_requests() {
         let nodes = OwnerAndFollower::start().await;

@@ -1,10 +1,12 @@
+use std::collections::BTreeSet;
+
 use meticulous::ResultExt as _;
 use nervix_models::{
     DomainSchedule, IngestorName, ModelKind, ModelName, NodeRef, RelayName, ScheduledNode,
     SchemaFingerprint,
 };
 
-use super::SwapStopOrder;
+use super::{RecordFlow, SwapStopOrder};
 use crate::registry::test_fixtures::example_graph_models;
 
 /// The relays, schemas and endpoint every shape below builds on.
@@ -249,5 +251,31 @@ fn reingestors_linked_by_a_nodes_own_error_arm_stop_upstream_first_whatever_thei
             node(ModelKind::Reingestor, "a_downstream"),
         ],
         "the failed rows z_upstream holds reach a_downstream's input as z_upstream stops"
+    );
+}
+
+#[test]
+fn what_an_ingestors_rows_reach_lies_behind_it_through_every_route_and_node() {
+    let shape = format!(
+        "{} {} CREATE JUNCTION checked FROM a UNPARAMETRIZED TO b INHERIT ALL FLUSH IMMEDIATE ON \
+         ANY ERROR SEND TO failed SET k = input.k, v = input.v; CREATE REINGESTOR onward FROM b \
+         TO c INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE; CREATE JUNCTION beside FROM m \
+         UNPARAMETRIZED TO sa INHERIT ALL FLUSH IMMEDIATE;",
+        ingestor_into("intake", "ingress", "a"),
+        ingestor_into("elsewhere", "other_ingress", "m"),
+    );
+    let scheduled = schedule("behind", &shape);
+
+    let behind = RecordFlow::of(&scheduled).downstream_of(&node(ModelKind::Ingestor, "intake"));
+
+    let [a, b, c, failed] = ["a", "b", "c", "failed"].map(relay);
+    assert_eq!(behind.relays, BTreeSet::from([&a, &b, &c, &failed]));
+    assert_eq!(
+        behind.readers,
+        BTreeSet::from([
+            node(ModelKind::Junction, "checked"),
+            node(ModelKind::Reingestor, "onward"),
+        ]),
+        "the other ingestor and the junction that only it feeds lie elsewhere"
     );
 }

@@ -453,42 +453,36 @@ impl Runtime {
     /// freeze has just made current: it reflects every input the source admitted before the hold,
     /// while the store holds at most the last periodic snapshot. The capture encodes that
     /// publication, and falls back to the store only for a branch without a routed state, as in a
-    /// stopped domain. A correlator branch keeps its waiting records there as well: a branch the
-    /// source ran hands over that none of them wait, and a branch it never built hands over the
-    /// copy it was restored with. Every other placement carries the newest checkpoint on this
-    /// node's storage.
+    /// stopped domain. A reorderer branch keeps its held rows the same way, and a correlator branch
+    /// its waiting records, and both store their newest publication first. Every other placement carries the newest checkpoint on this node's storage.
     pub(super) async fn uncaptured_handoff_checkpoint(
         &self,
         placement: &RuntimeStatePlacement,
     ) -> OwnershipHandoffResult<Option<PersistedRuntimeStateEntry>> {
-        if matches!(
-            placement.state.kind(),
-            RuntimeStateKind::Inferencer | RuntimeStateKind::Correlator
-        ) {
-            let routed = self
+        if placement.state.kind() == RuntimeStateKind::Inferencer {
+            let state = self
                 .inner
                 .state_replication_routing
                 .resolve(placement)
                 .and_then(|route| route.state());
-            match routed.as_deref() {
-                Some(ReplicatedState::Inferencer(state)) => {
-                    return state
-                        .snapshot_after(None, &self.inner.executor)
-                        .await
-                        .change_context(OwnershipHandoffError::Persistence);
-                }
-                Some(ReplicatedState::Correlator(state)) => {
-                    return state
-                        .snapshot_after(None, &self.inner.executor)
-                        .await
-                        .change_context(OwnershipHandoffError::Persistence);
-                }
-                _ => {}
+            if let Some(state) = state
+                && let ReplicatedState::Inferencer(state) = state.as_ref()
+            {
+                return state
+                    .snapshot_after(None, &self.inner.executor)
+                    .await
+                    .change_context(OwnershipHandoffError::Persistence);
             }
         }
         let Some(store) = self.inner.state_store.as_ref() else {
             return Ok(None);
         };
+        if matches!(
+            placement.state.kind(),
+            RuntimeStateKind::Reorderer | RuntimeStateKind::Correlator
+        ) {
+            return self.held_rows_handoff_checkpoint(placement, store).await;
+        }
         store
             .latest_snapshot(placement)
             .change_context(OwnershipHandoffError::Persistence)

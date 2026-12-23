@@ -112,6 +112,7 @@ use nervix_primitives::{
     time::{Instant, sleep, sleep_until, timeout_at},
 };
 use nervix_recovery::{Discarded as _, NoReceiver as _};
+use nervix_revision_installation::RevisionInstallation;
 use nervix_roto::{UdfExecutor, UdfProgram};
 #[cfg(test)]
 use nervix_vm::VmInlineRowLimit;
@@ -181,14 +182,15 @@ use crate::{
         ParametrizedProcessorNodeSpec, ParametrizedProcessorOperationSpec,
         ParametrizedProcessorOutputSpec, ParametrizedProcessorOutputsSpec,
         ParametrizedProcessorSpec, PlannedClusterRevision, PlannedCodec, PlannedCodecWireFormat,
-        PlannedEntryRoute, PlannedRouteParametrization, PlannedSignalingProtocol,
-        PrometheusIngestorStartPlan, PrometheusQueryIngestorStartPlan, PulsarIngestorStartPlan,
-        PulsarTopicIngestorStartPlan, RabbitMqIngestorStartPlan, RabbitMqQueueIngestorStartPlan,
-        RedisIngestorStartPlan, RedisPubSubIngestorStartPlan, ReingestorInputPlan, ReingestorPlan,
-        SqsIngestorStartPlan, SqsQueueIngestorStartPlan, SwapStopOrder, SyslogIngestorStartPlan,
-        SyslogListenerIngestorStartPlan, TransportInputPlan, WasmModulePlan,
-        WebsocketsConnectionIngestorStartPlan, WebsocketsEndpointIngestorStartPlan,
-        WebsocketsIngestorStartPlan, ZeroMqIngestorStartPlan, ZeroMqPullIngestorStartPlan,
+        PlannedDomainChange, PlannedEntryRoute, PlannedRouteParametrization,
+        PlannedSignalingProtocol, PrometheusIngestorStartPlan, PrometheusQueryIngestorStartPlan,
+        PulsarIngestorStartPlan, PulsarTopicIngestorStartPlan, RabbitMqIngestorStartPlan,
+        RabbitMqQueueIngestorStartPlan, RedisIngestorStartPlan, RedisPubSubIngestorStartPlan,
+        ReingestorInputPlan, ReingestorPlan, SqsIngestorStartPlan, SqsQueueIngestorStartPlan,
+        SwapStopOrder, SyslogIngestorStartPlan, SyslogListenerIngestorStartPlan,
+        TransportInputPlan, WasmModulePlan, WebsocketsConnectionIngestorStartPlan,
+        WebsocketsEndpointIngestorStartPlan, WebsocketsIngestorStartPlan, ZeroMqIngestorStartPlan,
+        ZeroMqPullIngestorStartPlan,
     },
     resource::ResourceStore,
     runtime_ack::{
@@ -216,9 +218,9 @@ mod backup_state;
 mod branch_aggregated_state;
 mod branch_buffering;
 mod branch_checkpoint_catalog;
-mod branch_confirmation;
 mod branch_key;
 mod branch_lifecycle_state;
+mod branch_listing;
 mod branch_lru_state;
 mod branch_runtime;
 mod capacity_attempt;
@@ -272,6 +274,10 @@ mod forced_recovery_decision;
 mod generator;
 mod held_batches;
 mod held_rows_journal;
+#[cfg(test)]
+pub(crate) mod hostname_fixtures;
+mod hostname_switch;
+pub(crate) use hostname_switch::HostnameSwitch;
 mod inferencer;
 mod inferencer_admission;
 #[cfg(test)]
@@ -384,6 +390,7 @@ mod remote_ack_owner;
 mod remote_ack_registrar;
 mod remote_dispatch;
 mod reorderer;
+mod reorderer_state;
 mod replicated_branch_state;
 mod resources;
 #[cfg(feature = "testing")]
@@ -448,6 +455,7 @@ use branch_buffering::{
 };
 pub(crate) use branch_key::BranchScope;
 use branch_lifecycle_state::{BranchLifecycleCheckpoint, ReplicatedBranchLifecycle};
+use branch_listing::{ContinuedCopy, ListedLifetime, UnitBranchLists};
 use branch_lru_state::{
     BranchLruSnapshotError, decode_branch_lru_snapshot, encode_branch_lru_snapshot,
 };
@@ -648,7 +656,7 @@ use planning::{
     materialize_ingestor_route_template, parse_branch_flush_policy, parse_input_collect_policy,
 };
 use processor_branch_restore::{
-    ListComparison, PendingProcessorBranchRestore, ProcessorBranchRestoreAttempt,
+    PendingProcessorBranchRestore, ProcessorBranchRestoreAttempt, report_lost_copies,
 };
 pub(in crate::runtime) use processor_branch_task::{
     HeldRowOrdering, ProcessorRuntimeContext, spawn_processor_node_runtime,
@@ -674,7 +682,7 @@ pub(crate) use processor_state_inspection::{
 };
 use processor_state_inspection::{
     BranchStateView, HandledEvents, HeldCorrelatorRecord, HeldReordererBatch, HeldRowsView,
-    SelectedStateBranches, answer_branch_state,
+    RouteFlush, SelectedStateBranches, answer_branch_state,
 };
 use processor_template::{
     MaterializedDependencyResolution, ProcessorInputFilterKind, ProcessorTemplateError,
@@ -713,7 +721,7 @@ pub(in crate::runtime) use relay_channel::{
 use relay_interaction::{
     RelayInteraction, RelayInteractionCommand, RelayInteractionEvent, RelayInteractionInput,
 };
-use relay_processor_node::{LiveStatePublication, RelayProcessorError};
+use relay_processor_node::RelayProcessorError;
 pub(in crate::runtime) use relay_refusal::{RelayDispatchResult, RelayRefusal, RelayRejection};
 use relay_state_task::{RelayStateTask, RelayStateTaskSpec};
 use relay_transit::{
@@ -722,9 +730,11 @@ use relay_transit::{
 };
 use remote_ack_owner::RemoteDispatchRegistry;
 use remote_dispatch::{RemoteAckStorage, RemoteDispatcher, SharedRemoteAckTiming};
-use reorderer::{ReordererFlushContext, RowKey, flush_branch_reorderer_output};
+use reorderer::{
+    HeldRowsCopy, ReordererFlushContext, ResumedRowTarget, RowKey, flush_branch_reorderer_output,
+};
+use reorderer_state::{HeldRowSchemas, ReplicatedReordererState};
 pub(crate) use schedule_apply::CommittedRuntimeFacts;
-use schedule_apply::ScheduleApplication;
 use scheduled_node::{
     EmitterTaskBuildDeps, EmitterTaskDeps, ExecutionBuildDeps, PlacedNodeState, PlacementTasks,
     ScheduledNodePlacement, ScheduledNodeTask,

@@ -108,6 +108,14 @@ the copies their branches saved. A captured record would come back beside the on
 again after a restore. [Graceful Lifecycle 06](https://app.clickup.com/t/86bd1jt22) adds these
 records to the archive.
 
+The rows a reorderer holds back are not in the archive yet, although its node and replicas save
+them. A quiesced cut waits until the reorderer has released them, as it waits for every message in
+motion, or fails at its `TIMEOUT`. An archive taken `WITHOUT PAUSE` lacks the rows held at that
+moment, and the archive of a domain whose stop was enforced lacks the rows of its last snapshot.
+Such a row is in the restored domain only when its source sends it again, as a Kafka source does
+for every message that was not acknowledged. [Graceful Lifecycle
+05](https://app.clickup.com/t/86bd1jrzn) adds these rows to the archive.
+
 An unavailable emitter keeps its publish and ACK counts outstanding until `TIMEOUT` expires; the
 failed backup reports those counts and resumes the domain. A leader change during a cut refuses
 that cut. The next leader resumes the domain and runs the backup again under the same execution

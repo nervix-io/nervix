@@ -89,6 +89,7 @@ impl RestorableBranchLifecycle {
 mod forced_recovery;
 mod handoff;
 mod handoff_capture;
+mod held_rows_state;
 mod ingestor_unit_layout;
 mod preparation;
 mod published_branch_state;
@@ -787,7 +788,8 @@ impl Runtime {
             RuntimeStateKind::Deduplicator
             | RuntimeStateKind::WasmProcessor
             | RuntimeStateKind::WindowProcessor
-            | RuntimeStateKind::Inferencer => {
+            | RuntimeStateKind::Inferencer
+            | RuntimeStateKind::Reorderer => {
                 return Err(OwnershipHandoffError::state(format!(
                     "cannot synthesize empty branch-local {:?} state without a branch lifecycle \
                      checkpoint",
@@ -1307,8 +1309,10 @@ impl Runtime {
                 )
                 .map_err(|error| OwnershipHandoffError::state(error.to_string()))?;
             }
-            // A sealed window snapshot is opened only when its branch restores the window.
-            RuntimeStateKind::WasmProcessor | RuntimeStateKind::WindowProcessor => {}
+            // A sealed window or held-rows snapshot is opened only when its branch restores it.
+            RuntimeStateKind::WasmProcessor
+            | RuntimeStateKind::WindowProcessor
+            | RuntimeStateKind::Reorderer => {}
             // Native frames travel opaquely after transport length/digest verification. Their
             // bounded decoder and exact tensor-plan check run when the branch restores.
             RuntimeStateKind::Inferencer => {}
@@ -1893,6 +1897,15 @@ impl Runtime {
         if !self.holds_transferred_copy(placement) {
             return Ok(None);
         }
+        self.read_selected_copy(placement).await
+    }
+
+    /// The copy of `placement` this node's store selects, whoever left it there, read as
+    /// [`Self::read_transferred_copy`] reads one. `None` when the store holds none.
+    async fn read_selected_copy(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) -> error_stack::Result<Option<ResumedCopy>, RuntimePersistenceError> {
         let Some(store) = self.inner.state_store.as_ref() else {
             return Ok(None);
         };
@@ -2078,7 +2091,8 @@ impl Runtime {
 
     /// What the live state `state` publishes for `placement` when its revision is after
     /// `after_lsm`, encoded from its current generation. Materialized state travels as a sealed
-    /// stream and guest saves are already held, so neither has one.
+    /// stream, guest saves are already held, and a reorderer's held rows and a correlator's waiting
+    /// records are read from the store, so none of them has one.
     async fn live_state_snapshot(
         &self,
         placement: &RuntimeStatePlacement,
@@ -2098,10 +2112,6 @@ impl Runtime {
                     .change_context_lazy(capture)?;
                 Ok(snapshot.after(after_lsm))
             }
-            ReplicatedState::Correlator(state) => state
-                .snapshot_after(after_lsm, &self.inner.executor)
-                .await
-                .change_context_lazy(capture),
             ReplicatedState::Inferencer(state) => state
                 .snapshot_after(after_lsm, &self.inner.executor)
                 .await
@@ -2126,7 +2136,12 @@ impl Runtime {
                 };
                 Ok(held.snapshot().clone().after(after_lsm))
             }
-            ReplicatedState::WasmProcessor(_) | ReplicatedState::MaterializedRelay(_) => Ok(None),
+            // Held rows and waiting records can exceed what one memory class holds, so they are
+            // stored in pieces and never encoded here.
+            ReplicatedState::WasmProcessor(_)
+            | ReplicatedState::Correlator(_)
+            | ReplicatedState::MaterializedRelay(_)
+            | ReplicatedState::Reorderer(_) => Ok(None),
         }
     }
 
@@ -2776,44 +2791,6 @@ impl Runtime {
         Ok(state)
     }
 
-    /// The waiting records of `placement` on this node: from `resumed`, the copy a transfer left
-    /// that the unit starting here read with [`Self::read_transferred_copy`], or else from a copy a
-    /// transfer left, the state its route already holds, or what this node's store holds.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "installs a retained correlator state when a branch is created"
-        )
-    )]
-    pub(in crate::runtime) fn resumed_correlator_state(
-        &self,
-        placement: RuntimeStatePlacement,
-        resumed: Option<PersistedRuntimeStateEntry>,
-    ) -> error_stack::Result<Arc<ReplicatedCorrelatorState>, RuntimePersistenceError> {
-        let transferred = self.take_transferred_runtime_state(&placement, resumed)?;
-        if transferred.is_none()
-            && let Some(route) = self.inner.state_replication_routing.resolve(&placement)
-            && let Some(existing) = route.state()
-            && let ReplicatedState::Correlator(state) = existing.as_ref()
-        {
-            return Ok(state.clone());
-        }
-        let initial = match transferred {
-            Some(snapshot) => Some(snapshot),
-            None => self.stored_runtime_state_snapshot(&placement)?,
-        };
-        let catalog = self.branch_checkpoint_catalog(&placement);
-        let state = ReplicatedCorrelatorState::counted(placement.clone(), initial, self)
-            .change_context(RuntimePersistenceError::CorrelatorSnapshot)?;
-        let state = Arc::new(state.cataloged(&catalog));
-        self.publish_state_replication_route(
-            &placement,
-            ReplicatedState::Correlator(state.clone()),
-        );
-        Ok(state)
-    }
-
     /// The window processor state of `placement`, as [`Self::resumed_window_processor_state`]
     /// builds it when no copy was read for its unit, for tests.
     #[cfg(test)]
@@ -2961,6 +2938,13 @@ mod tests;
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod inferencer_handoff_tests;
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod held_rows_handoff_tests;
 
 #[cfg(all(test, not(feature = "loom")))]
 mod schedule_installation_tests;

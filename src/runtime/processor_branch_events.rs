@@ -59,14 +59,15 @@ impl CheckpointsWithoutLiveState {
     pub(super) fn of(kind: nervix_models::ModelKind) -> Self {
         use nervix_models::ModelKind;
         match kind {
-            // These publish nothing for a checkpoint of either purpose.
-            ModelKind::Junction | ModelKind::Reorderer => Self {
+            // A junction publishes nothing for a checkpoint of either purpose.
+            ModelKind::Junction => Self {
                 backup_cut: true,
                 ownership_handoff: true,
             },
-            // A backup leaves a correlator's waiting records out. A handoff ends their copies, so
-            // it waits for the event that may still change which records wait.
-            ModelKind::Correlator => Self {
+            // An archive leaves out the rows a reorderer holds and the records a correlator keeps
+            // waiting, so a backup's cut needs nothing of them. A handoff publishes that the branch
+            // holds nothing more, which has to follow everything the running event publishes.
+            ModelKind::Reorderer | ModelKind::Correlator => Self {
                 backup_cut: true,
                 ownership_handoff: false,
             },

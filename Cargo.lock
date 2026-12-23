@@ -8371,6 +8371,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "nervix-revision-installation"
+version = "0.1.0-dev"
+
+[[package]]
 name = "nervix-roto"
 version = "0.1.0-dev"
 dependencies = [
@@ -8612,6 +8616,7 @@ dependencies = [
  "nervix-primitives",
  "nervix-rate-limit",
  "nervix-recovery",
+ "nervix-revision-installation",
  "nervix-roto",
  "nervix-simd-kernels",
  "nervix-storage-keys",

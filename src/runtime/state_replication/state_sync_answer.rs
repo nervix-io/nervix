@@ -8,7 +8,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use super::*;
+use super::{held_rows_state::HeldRowsState, *};
 
 impl Runtime {
     /// Complete the request through the exact handle selected at admission: with the newest
@@ -17,9 +17,7 @@ impl Runtime {
     /// A guest save is the save the WASM state holds, which is on stable storage before it is
     /// published. Every other kind is answered from this node's store: when the live state the
     /// handle publishes is newer than what the store holds, that revision is stored first, so no
-    /// revision is offered to another node before it is stored. The waiting records of a correlator
-    /// branch can exceed the bulk budget, so their copy is written as the branch's own saves are, in
-    /// pieces when it is large, and never held whole for a requester.
+    /// revision is offered to another node before it is stored.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -76,29 +74,14 @@ impl Runtime {
         let Some(store) = self.inner.state_store.as_ref() else {
             return Ok(None);
         };
+        if let Some(state) = request.state.as_ref()
+            && let Some(held) = HeldRowsState::of(state)
+        {
+            return self.answer_held_rows_request(&held, store, after).await;
+        }
         // A placement with live state is answered with that state's revision only, never with
         // another revision the store happens to hold; the revision is stored first when the store
         // does not hold it yet.
-        if let Some(state) = request.state.as_ref()
-            && let ReplicatedState::Correlator(state) = state.as_ref()
-        {
-            if after.is_some_and(|after| state.published_revision() <= after) {
-                return Ok(None);
-            }
-            let stored = state
-                .store_after(
-                    None,
-                    store,
-                    &self.inner.executor,
-                    &self.inner.snapshot_staging,
-                )
-                .await
-                .change_context_lazy(capture)?;
-            let Some(revision) = stored else {
-                return Ok(None);
-            };
-            return stored_revision(store, placement, revision).change_context_lazy(capture);
-        }
         if let Some(state) = request.state.as_ref()
             && !matches!(state.as_ref(), ReplicatedState::MaterializedRelay(_))
         {
@@ -122,7 +105,16 @@ impl Runtime {
                     .change_context_lazy(capture)?;
             }
             drop(live);
-            return stored_revision(store, placement, revision).change_context_lazy(capture);
+            // Only the revision the live state holds answers the request.
+            let selected = store
+                .selected_copy(placement)
+                .change_context_lazy(capture)?;
+            return match selected {
+                Some(copy) if copy.metadata.revision() == revision => {
+                    Ok(Some(CheckpointSource::stored(copy)))
+                }
+                _ => Ok(None),
+            };
         }
         let selected = store
             .selected_copy(placement)
@@ -136,20 +128,5 @@ impl Runtime {
             return Ok(None);
         }
         Ok(Some(CheckpointSource::stored(copy)))
-    }
-}
-
-/// The copy of `placement` that `store` holds, while that is the one at `revision`: only the
-/// revision a live state holds answers for it.
-fn stored_revision(
-    store: &RuntimeStateStore,
-    placement: &RuntimeStatePlacement,
-    revision: nervix_models::CheckpointRevision,
-) -> Result<Option<CheckpointSource>, Report<RuntimePersistenceError>> {
-    match store.selected_copy(placement)? {
-        Some(copy) if copy.metadata.revision() == revision => {
-            Ok(Some(CheckpointSource::stored(copy)))
-        }
-        _ => Ok(None),
     }
 }

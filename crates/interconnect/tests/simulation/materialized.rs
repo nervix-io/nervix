@@ -1,11 +1,12 @@
 //! Layer: test harness outside the product layer order.
-//! Owns: typed materialized, collected-window, inferencer and correlator branch state transfer
-//!   across a partition, repair and transport-owner replacement. Native frame properties qualify
-//!   their representation; the window fixture additionally compares complete nested Arrow lists.
+//! Owns: typed materialized, collected-window, inferencer, correlator and held-row branch state
+//!   transfer across a partition, repair and transport-owner replacement. Native frame properties
+//!   qualify their representation; the window fixture additionally compares complete nested Arrow
+//!   lists, and the reorderer fixture every held row with its place and its order key.
 //! May depend on: the production interconnect, shared simulation driver and Arrow fixtures.
 //! Must not know: server graphs, materialized snapshot decoding or disk durability.
 
-use arrow_array::{Array as _, ArrayRef, FixedSizeListArray, Int64Array, StringArray};
+use arrow_array::{Array as _, ArrayRef, FixedSizeListArray, Int64Array, StringArray, UInt64Array};
 use error_stack::Report;
 use futures_util::stream;
 use nervix_interconnect::{
@@ -61,6 +62,7 @@ enum CheckpointFixture {
     Inferencer,
     Correlator,
     Window,
+    Reorderer,
 }
 impl CheckpointFixture {
     fn placement(self, tenant: &str) -> StatePlacementEnvelope {
@@ -90,6 +92,13 @@ impl CheckpointFixture {
                 placement.kind = ModelKind::WindowProcessor;
                 placement.identifier = ModelName::parse("collected").assured("valid window name");
             }
+            Self::Reorderer => {
+                placement.state = RuntimeState::Reorderer {
+                    schema: SchemaFingerprint::from_digest([7; 32]),
+                };
+                placement.kind = ModelKind::Reorderer;
+                placement.identifier = ModelName::parse("by_time").assured("valid reorderer name");
+            }
         }
         placement
     }
@@ -102,16 +111,42 @@ impl CheckpointFixture {
                 payload[..size_of::<u64>()].copy_from_slice(&revision.to_le_bytes());
                 payload
             }
-            Self::Window => {
-                let batch = Self::window_batch(tenant, revision);
-                let mut payload = Vec::new();
-                let mut writer = StreamWriter::try_new(&mut payload, &batch.schema())
-                    .assured("the fixture has a complete Arrow schema");
-                writer.write(&batch).assured("the fixture lists encode");
-                writer.finish().assured("the fixture stream finishes");
-                payload
-            }
+            Self::Window => Self::encoded(&Self::window_batch(tenant, revision)),
+            Self::Reorderer => Self::encoded(&Self::held_rows_batch(tenant, revision)),
         }
+    }
+
+    fn encoded(batch: &RecordBatch) -> Vec<u8> {
+        let mut payload = Vec::new();
+        let mut writer = StreamWriter::try_new(&mut payload, &batch.schema())
+            .assured("the fixture has a complete Arrow schema");
+        writer.write(batch).assured("the fixture columns encode");
+        writer.finish().assured("the fixture stream finishes");
+        payload
+    }
+
+    /// The rows one reorderer branch holds at one generation, in the order they arrived, each with
+    /// what orders it. The second generation released the branch's first row and holds a new one.
+    /// Padding ensures the transport fault interrupts a multi-chunk stream.
+    fn held_rows_batch(tenant: &str, revision: u64) -> RecordBatch {
+        let (arrivals, keys) = match (tenant, revision) {
+            ("acme", 1) => ([0_u64, 1, 2], [30_i64, 10, 20]),
+            ("acme", 2) => ([1, 2, 3], [10, 20, 15]),
+            ("beta", 1) => ([0, 1, 2], [3000, 2000, 1000]),
+            ("beta", 2) => ([1, 2, 3], [2000, 1000, 500]),
+            _ => unreachable!("the fixture has two branches and two generations"),
+        };
+        let schema = StdArc::new(Schema::new(vec![
+            Field::new("held.arrival_sequence", DataType::UInt64, false),
+            Field::new("key.sequence", DataType::Int64, true),
+            Field::new("body", DataType::Utf8, false),
+        ]));
+        let arrivals: ArrayRef = StdArc::new(UInt64Array::from(arrivals.to_vec()));
+        let bodies = keys.map(|key| format!("{key}:").repeat(300_000));
+        let keys: ArrayRef = StdArc::new(Int64Array::from(keys.to_vec()));
+        let bodies: ArrayRef = StdArc::new(StringArray::from(bodies.to_vec()));
+        RecordBatch::try_new(schema, vec![arrivals, keys, bodies])
+            .assured("every held row has its arrival, its key and its body")
     }
 
     /// The complete scalar and list-argument sequences, distinct at each branch and generation.
@@ -171,17 +206,22 @@ impl CheckpointFixture {
             .assured("all sequence columns describe one complete window")
     }
 
-    fn assert_window_payload(self, payload: &[u8], tenant: &str, revision: u64) {
-        if let Self::Window = self {
-            let mut reader = StreamReader::try_new(Cursor::new(payload), None)
-                .assured("a transferred window keeps its Arrow framing");
-            let batch = reader
-                .next()
-                .assured("the window has one batch")
-                .assured("all scalar and nested columns decode");
-            assert_eq!(batch, Self::window_batch(tenant, revision));
-            assert!(reader.next().is_none(), "no window rows are duplicated");
-        }
+    /// Asserts that `payload` decodes to the complete rows of the branch at the generation, for a
+    /// fixture whose payload holds a processor's rows.
+    fn assert_retained_rows(self, payload: &[u8], tenant: &str, revision: u64) {
+        let expected = match self {
+            Self::Window => Self::window_batch(tenant, revision),
+            Self::Reorderer => Self::held_rows_batch(tenant, revision),
+            Self::Materialized | Self::MaterializedPage | Self::Inferencer => return,
+        };
+        let mut reader = StreamReader::try_new(Cursor::new(payload), None)
+            .assured("a transferred copy keeps its Arrow framing");
+        let batch = reader
+            .next()
+            .assured("the copy has one batch")
+            .assured("all scalar and nested columns decode");
+        assert_eq!(batch, expected);
+        assert!(reader.next().is_none(), "no retained rows are duplicated");
     }
 }
 
@@ -540,7 +580,7 @@ fn exchange_fixture(run: ScenarioRun, fixture: CheckpointFixture) -> Result<(), 
                                 "the typed state payload transfers unchanged"
                             );
                             assert_eq!(*blake3::hash(&payload).as_bytes(), snapshot.digest);
-                            fixture.assert_window_payload(&payload, tenant, revision);
+                            fixture.assert_retained_rows(&payload, tenant, revision);
                             if let CheckpointFixture::Materialized
                             | CheckpointFixture::MaterializedPage = fixture
                             {
@@ -646,5 +686,19 @@ fn collected_window_sequences_survive_partition_and_owner_replacement() {
     }
     .check(checkpoint_config, |run| {
         exchange_fixture(run, CheckpointFixture::Window)
+    });
+}
+
+#[test]
+fn rows_a_reorderer_holds_survive_partition_and_owner_replacement() {
+    Scenario {
+        name: "reorderer held rows owner replacement",
+        fault_plan: "interrupt a multi-chunk copy of held rows under partition, repair and \
+                     replace its transport owner, then compare every row, its arrival sequence \
+                     and its order key for both branches at both generations",
+        seeds: &[67, 71],
+    }
+    .check(checkpoint_config, |run| {
+        exchange_fixture(run, CheckpointFixture::Reorderer)
     });
 }

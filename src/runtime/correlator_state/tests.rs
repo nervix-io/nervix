@@ -461,7 +461,7 @@ async fn a_branch_continues_only_from_a_copy_of_its_own_lifetime() {
         let reopened = correlator
             .publication(0, Some(copy.clone()), &executor)
             .assured("a stored copy opens");
-        let branch = correlator
+        let mut branch = correlator
             .branch(&reopened, incarnation, &executor)
             .await
             .assured("a branch opens beside a copy of any lifetime");
@@ -509,18 +509,28 @@ async fn a_branch_takes_its_copy_back_as_it_ends_and_saves_it_again_when_it_keep
         "the records that still wait are saved again unless the branch leaves"
     );
     branch.publish();
+    assert_eq!(
+        publication.published_revision(),
+        handed_over,
+        "a branch publishes nothing while a move holds it"
+    );
+    assert!(publication.generations.is_live_dirty());
+    branch.publisher.take_back();
+    branch.publish();
     assert!(publication.generations.load().value.is_some());
 
-    branch.publisher.withdraw();
+    branch.publisher.end();
     let withdrawn = publication.published_revision();
     assert!(withdrawn > handed_over);
     assert!(publication.generations.load().value.is_none());
     assert!(!publication.generations.is_live_dirty());
-    branch.publisher.withdraw();
+    branch.publisher.changed();
+    branch.publish();
+    branch.publisher.end();
     assert_eq!(
         publication.published_revision(),
         withdrawn,
-        "a copy is taken back once"
+        "a copy is taken back once, and a branch that ended publishes nothing"
     );
 }
 
@@ -544,7 +554,7 @@ async fn an_ending_branch_leaves_the_copy_of_a_later_lifetime_alone() {
     assert_eq!(publication.published_revision(), published);
     assert!(!publication.generations.is_live_dirty());
     earlier.publisher.hand_over(&earlier.state);
-    earlier.publisher.withdraw();
+    earlier.publisher.end();
     assert_eq!(publication.published_revision(), published);
     let copy = copy_of(&publication, &executor).await;
     let reopened = correlator

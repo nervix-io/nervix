@@ -200,10 +200,8 @@ impl OwnershipStateComponent {
             | Self::WasmProcessor
             | Self::WindowProcessor
             | Self::Inferencer
+            | Self::ReordererRows
             | Self::CorrelatorRecords => StateReplication::Replicated,
-            Self::ReordererRows => StateReplication::HeldWithoutReplica {
-                repair: "https://app.clickup.com/t/1k5v1m77hfx",
-            },
             Self::RequiredWaitMessages => StateReplication::HeldWithoutReplica {
                 repair: "https://app.clickup.com/t/86bd1jt5r",
             },
@@ -270,18 +268,19 @@ impl OwnershipStateComponent {
     }
 
     /// Whether a backup archive carries this state. A state no replica keeps has no saved form, so
-    /// no archive carries it either. Branch-aggregated metrics are never archived: a restored
-    /// entity starts its metrics afresh.
-    ///
-    /// The records a correlator holds are the one recorded exception to the rule that a state
-    /// replicas keep has its archive section: an archived record would come back beside the one its
-    /// source sends again after the restore. <https://app.clickup.com/t/86bd1jt22> changes what a
-    /// planned operation does with held records, and gives them their section.
+    /// no archive carries it either, and an archive leaves out three states that replicas do keep.
+    /// Branch-aggregated metrics are never archived: a restored entity starts its metrics afresh.
+    /// The rows a reorderer holds are left out until Graceful Lifecycle 05
+    /// (<https://app.clickup.com/t/86bd1jrzn>) archives them together with their acknowledgements,
+    /// and the records a correlator holds until Graceful Lifecycle 06
+    /// (<https://app.clickup.com/t/86bd1jt22>) does: a source sends a row it was never answered for
+    /// again after a restore, so an archived copy would come out beside it.
     pub fn is_archived(self) -> bool {
         match self.replication() {
-            StateReplication::Replicated => {
-                !matches!(self, Self::BranchAggregated | Self::CorrelatorRecords)
-            }
+            StateReplication::Replicated => !matches!(
+                self,
+                Self::BranchAggregated | Self::ReordererRows | Self::CorrelatorRecords
+            ),
             StateReplication::HeldWithoutReplica { .. } => false,
         }
     }

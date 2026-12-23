@@ -1252,8 +1252,8 @@ transition as `transition_from=<former owner> state_recovery=<outcome>`. A plann
 `complete`. A forced recovery reports `unverified` when it staged the checkpoints that survived, and
 `reset` when it recreated state, followed by `resets=` and each reset as `<component>:<cause>`. The
 components a replica keeps are `branch_aggregated`, `branch_lifecycle`, `deduplicator`,
-`kafka_offsets`, `materialized_relay`, `wasm_processor`, `window_processor`, `inferencer` and
-`correlator_records`. The components only an owner holds are `reorderer_rows`,
+`kafka_offsets`, `materialized_relay`, `wasm_processor`, `window_processor`, `inferencer`,
+`reorderer_rows` and `correlator_records`. The components only an owner holds are
 `required_wait_messages`, `emitter_uncommitted_records`, `iceberg_staged_rows` and
 `rate_limit_allowances`; [What Each Graph Node Keeps](control-plane.md#what-each-graph-node-keeps)
 lists them by kind. The causes are `missing_checkpoint`, `invalid_checkpoint`,

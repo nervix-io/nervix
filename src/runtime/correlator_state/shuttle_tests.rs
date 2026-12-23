@@ -165,7 +165,7 @@ impl Store {
 /// ends in order once its batches are through: it stops answering, takes its copy back, and only
 /// then lets its snapshot task save what was published last.
 async fn branch_task(
-    publisher: WaitingRecordsPublisher,
+    mut publisher: WaitingRecordsPublisher,
     mut state: CorrelatorBranchState,
     roots: NewRowRoots,
     mut batches: VecDeque<Batch>,
@@ -197,7 +197,7 @@ async fn branch_task(
             .send(Ok(()))
             .discarded("a snapshot task that was stopped no longer waits for the answer");
     }
-    publisher.withdraw();
+    publisher.end();
     stop.send_replace(true);
 }
 
@@ -273,11 +273,7 @@ fn saved_copies_racing_batches_and_an_orderly_end(correlator: &Correlator, batch
         correlator.placement(0),
         PublishedGenerations::restored(0, None),
     ));
-    let publisher = WaitingRecordsPublisher {
-        publication: publication.clone(),
-        layout: correlator.layout.clone(),
-        incarnation: 1,
-    };
+    let publisher = WaitingRecordsPublisher::new(publication.clone(), correlator.layout.clone(), 1);
     let tracker = Arc::new(AckRootTracker::default());
     let roots = NewRowRoots::new(tracker.clone());
     let mut state = CorrelatorBranchState::default();

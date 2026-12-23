@@ -1557,12 +1557,14 @@ impl Model {
         }
     }
 
-    /// Whether this model keeps durable state per branch key: a deduplicator, window or WASM
-    /// processor, an inferencer that declares state, or a materialized relay. A change of its
-    /// parametrizer's partition count moves that state between the model's units.
+    /// Whether this model keeps durable state per branch key that a change of its parametrizer's
+    /// partition count moves between the model's units: a deduplicator, window or WASM processor,
+    /// an inferencer that declares state, or a materialized relay.
     ///
-    /// The records a correlator holds are not such state, although each branch saves a copy of
-    /// them: a count change waits until no correlator holds a record, so none is left to move.
+    /// The rows a reorderer holds and the records a correlator holds are durable too, but such a
+    /// change moves neither. It cuts a reorderer's rows, as every planned operation does until
+    /// Graceful Lifecycle 05 (<https://app.clickup.com/t/86bd1jrzn>) carries them along, and it
+    /// waits until no correlator holds a record, so none is left to move.
     pub fn keeps_state_per_key(&self) -> bool {
         match self {
             Self::Deduplicator(_)

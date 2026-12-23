@@ -496,6 +496,11 @@ impl ActiveGraph {
                         .assured("correlator keys are plain serde structures with string keys"),
                 ))
             }
+            Some(Model::Reorderer(reorderer)) => Some((
+                b"nervix/reorderer-state/order".as_slice(),
+                serde_json::to_vec(&reorderer.order_by)
+                    .assured("processor keys are plain serde structures with string keys"),
+            )),
             _ => None,
         };
         let mut pending = vec![index];
@@ -1574,6 +1579,53 @@ mod tests {
                 };
             })
         );
+    }
+
+    /// The rows a reorderer saved carry the keys its ordering gave them, so another construction of
+    /// the same key schema starts a new state lifetime rather than merging rows ordered two ways.
+    /// How long it holds a row is no part of what the saved rows mean.
+    #[test]
+    fn another_ordering_changes_its_reorderers_state_fingerprint() {
+        fn fingerprint(order: &str, max_time: &str) -> SchemaFingerprint {
+            let registry = Registry::new();
+            let domain = DomainName::parse("default").expect("valid domain");
+            let two_strings = |name: &str| {
+                let Model::Schema(mut event) = schema(name) else {
+                    unreachable!("the schema fixture constructs a schema");
+                };
+                let mut second = event.fields[0].clone();
+                second.name = named("second");
+                event.fields.push(second);
+                Model::Schema(event)
+            };
+            let reorderer = nervix_plexus::reorderer::parse_create_reorderer(&format!(
+                "CREATE REORDERER release FROM incoming BY SCHEMA release_order SET value = \
+                 {order} MAX TIME {max_time} UNPARAMETRIZED TO outgoing INHERIT ALL FLUSH \
+                 IMMEDIATE;"
+            ))
+            .expect("the fixture reorderer parses")
+            .body;
+            registry
+                .apply_batch(
+                    &domain,
+                    vec![
+                        two_strings("event"),
+                        schema("release_order"),
+                        explicitly_unparametrized_relay("incoming", "event"),
+                        explicitly_unparametrized_relay("outgoing", "event"),
+                        Model::Reorderer(reorderer),
+                    ],
+                )
+                .expect("reorderer graph should validate");
+            let graph = registry.active_graph(&domain).expect("graph should exist");
+            let node = NodeRef::new(ModelKind::Reorderer, named::<ModelName>("release"));
+            let index = graph.indices[&node];
+            graph.schema_fingerprint_for_index(index)
+        }
+
+        let declared = fingerprint("input.value", "1h");
+        assert_ne!(declared, fingerprint("input.second", "1h"));
+        assert_eq!(declared, fingerprint("input.value", "2h"));
     }
 
     /// The state schema lays out an inferencer's carried record field by field in its declared

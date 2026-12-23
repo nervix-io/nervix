@@ -29,10 +29,10 @@ fn a_kind_keeps_state_exactly_when_it_is_a_graph_node() {
     }
 }
 
-/// The replicated states each kind keeps, written out beside the declaration: a kind that keeps
-/// another set recovers, hands off, backs up or describes itself otherwise.
+/// The replicated states each kind keeps: a kind that keeps another set recovers, hands off, backs
+/// up or describes itself otherwise.
 #[test]
-fn every_kind_keeps_exactly_its_own_replicated_states() {
+fn every_kind_keeps_exactly_its_replicated_states() {
     for kind in ModelKind::iter() {
         let kept = kind.kept_states();
         let branch_metrics =
@@ -71,6 +71,7 @@ fn every_kind_keeps_exactly_its_own_replicated_states() {
             }
             ModelKind::Inferencer => BTreeSet::from([OwnershipStateComponent::Inferencer]),
             ModelKind::Correlator => BTreeSet::from([OwnershipStateComponent::CorrelatorRecords]),
+            ModelKind::Reorderer => BTreeSet::from([OwnershipStateComponent::ReordererRows]),
             ModelKind::Relay => BTreeSet::from([OwnershipStateComponent::MaterializedRelay]),
             ModelKind::Ingestor => BTreeSet::from([OwnershipStateComponent::KafkaOffsets]),
             ModelKind::Schema
@@ -87,7 +88,6 @@ fn every_kind_keeps_exactly_its_own_replicated_states() {
             | ModelKind::Reingestor
             | ModelKind::Lookup
             | ModelKind::Junction
-            | ModelKind::Reorderer
             | ModelKind::Emitter
             | ModelKind::Placement
             | ModelKind::Udf => BTreeSet::new(),
@@ -110,10 +110,6 @@ fn the_states_held_without_a_replica_are_exactly_the_known_gaps() {
         gaps,
         [
             (
-                OwnershipStateComponent::ReordererRows,
-                "https://app.clickup.com/t/1k5v1m77hfx"
-            ),
-            (
                 OwnershipStateComponent::RequiredWaitMessages,
                 "https://app.clickup.com/t/86bd1jt5r"
             ),
@@ -133,12 +129,13 @@ fn the_states_held_without_a_replica_are_exactly_the_known_gaps() {
     );
 }
 
-/// Every state replicas keep has its archive section, but two: branch metrics, which a restored
-/// entity starts afresh, and the records a correlator holds, the one recorded exception, which
-/// <https://app.clickup.com/t/86bd1jt22> ends. A replicated state added without its section fails
-/// here.
+/// Every state replicas keep has its archive section, but three: branch metrics, which a restored
+/// entity starts afresh, and the rows a reorderer holds and the records a correlator holds, which
+/// Graceful Lifecycle 05 (<https://app.clickup.com/t/86bd1jrzn>) and 06
+/// (<https://app.clickup.com/t/86bd1jt22>) archive with their acknowledgements. A replicated state
+/// added without its section fails here.
 #[test]
-fn a_backup_archives_every_replicated_state_but_branch_metrics_and_correlator_records() {
+fn a_backup_archives_every_replicated_state_but_branch_metrics_and_held_rows() {
     let mut archived = BTreeSet::new();
     for component in OwnershipStateComponent::iter() {
         if component.is_archived() {

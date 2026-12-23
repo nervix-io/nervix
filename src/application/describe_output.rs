@@ -1871,11 +1871,11 @@ mod tests {
         assert_eq!(EmitterInstanceStatus::Stopped.to_string(), "stopped");
     }
 
-    /// A reorderer's held rows live only in its running branch tasks, while a correlator's branch
-    /// saves the records it keeps waiting, on its own node and on its replicas. Each description
-    /// says which of the two an operator can count on after a server is lost.
+    /// A reorderer's branch saves the rows it holds and a correlator's the records it keeps waiting,
+    /// on their own node and on their replicas. Each description says so, so an operator can count on
+    /// them after a server is lost.
     #[test]
-    fn a_correlator_describes_its_waiting_records_as_replicated_and_a_reorderer_its_rows_as_not() {
+    fn a_reorderer_and_a_correlator_describe_what_they_hold_as_persisted_and_replicated() {
         let entropy = [0_u8; 256];
         let mut arbitrary =
             nervix_arbitrary::Arbitrary::new(&entropy, nervix_arbitrary::Domain::Plexus);
@@ -1884,18 +1884,14 @@ mod tests {
             format_reorderer_describe_output(name.clone(), &arbitrary.create_reorderer(), None);
         let correlator =
             format_correlator_describe_output(name, &arbitrary.create_correlator(), None);
-        for (description, state) in [
-            (
-                reorderer,
-                "branch-local: true\npersistent state: false\nreplicated state: false\n",
-            ),
-            (
-                correlator,
-                "branch-local: true\npersistent state: true\nreplicated state: true\n",
-            ),
-        ] {
+        for description in [reorderer, correlator] {
             let description = description.assured("a generated model renders as canonical Plexus");
-            assert!(description.contains(state), "{description}");
+            assert!(
+                description.contains(
+                    "branch-local: true\npersistent state: true\nreplicated state: true\n"
+                ),
+                "{description}"
+            );
         }
     }
 

@@ -18,23 +18,23 @@ use std::{num::NonZeroUsize, time::Duration};
 
 use ahash::HashMap;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
-use error_stack::Report;
+use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::{Arbitrary, Entropy};
 use nervix_execution::{ExecutionConfig, Executor, MemoryClass, OperationLimits};
 use nervix_models::{
-    CheckpointLineage, CorrelationTimeoutAction, CorrelationTimeoutPolicy, CorrelatorMatchPolicy,
-    CorrelatorSide, LocalDatabase, LocalDatabaseFailures, ModelKind, ModelName, NodeRef,
-    NodeUnitRef, ParseAsType, RelayName, SchemaFingerprint, SettingDefinition as _, Timestamp,
-    Unit,
+    CheckpointLineage, CheckpointRevision, CorrelationTimeoutAction, CorrelationTimeoutPolicy,
+    CorrelatorMatchPolicy, CorrelatorSide, LocalDatabase, LocalDatabaseFailures, ModelKind,
+    ModelName, NodeRef, NodeUnitRef, ParseAsType, RelayName, SchemaFingerprint,
+    SettingDefinition as _, Timestamp, Unit,
 };
 use nervix_primitives::sync::{Arc, StdArc};
 use tempfile::TempDir;
 use ubyte::ByteUnit;
 
 use super::{
-    CorrelatorSnapshotError, CorrelatorStateLayout, ObservedRelay, ReplicatedCorrelatorState,
-    WaitingRecordsPublisher,
+    CorrelatorSnapshotError, CorrelatorStateLayout, ObservedRelay, PublishedCorrelatorRecords,
+    ReplicatedCorrelatorState, WaitingRecords, WaitingRecordsPublisher, frame, whole_copy_share,
 };
 use crate::{
     runtime::{
@@ -43,7 +43,8 @@ use crate::{
         PersistedRuntimeStateEntry, RelayBoundaryServices, RelayMessage,
         RelayProcessorOperationTemplate, RelayProcessorOutputsTemplate,
         RelayProcessorRelayTemplate, RelayRecordBatch, ReorderKeyPart, RestoreStagingMaxBytes,
-        Runtime, RuntimeState, RuntimeStatePlacement, RuntimeStateStore, VmTypedArray,
+        Runtime, RuntimePersistenceError, RuntimeState, RuntimeStatePlacement, RuntimeStateStore,
+        VmTypedArray,
         arrow_column_cases::{generated_columns, generated_schema_type},
         compile_correlator_key_programs,
         processor_key_columns::named_key_part,
@@ -745,6 +746,58 @@ impl Storage {
             staging,
             _directories: [state, staged],
         }
+    }
+}
+
+impl ReplicatedCorrelatorState {
+    /// The copy published last, encoded whole, when its revision is after `after_lsm`. A requester
+    /// that already holds that revision costs no encoding.
+    pub(super) async fn snapshot_after(
+        &self,
+        after_lsm: Option<u64>,
+        executor: &Executor,
+    ) -> Result<Option<PersistedRuntimeStateEntry>, Report<RuntimePersistenceError>> {
+        let Some(published) = self.generations.load_after(after_lsm) else {
+            return Ok(None);
+        };
+        let revision = self.revision_of(&published);
+        let payload = match &published.value {
+            None => frame::empty_copy(revision.lsm, executor),
+            Some(PublishedCorrelatorRecords::Sealed(copy)) => Ok(copy.bytes.clone()),
+            Some(PublishedCorrelatorRecords::Live(records)) => {
+                self.encode_whole(records, revision, executor).await
+            }
+        }
+        .change_context(RuntimePersistenceError::CorrelatorSnapshot)?;
+        Ok(Some(PersistedRuntimeStateEntry {
+            lineage: revision.lineage,
+            lsm: revision.lsm,
+            payload,
+        }))
+    }
+
+    async fn encode_whole(
+        &self,
+        records: &WaitingRecords,
+        revision: CheckpointRevision,
+        executor: &Executor,
+    ) -> Result<Vec<u8>, Report<CorrelatorSnapshotError>> {
+        // Records that retain more than the whole bulk budget can never be held whole, so they
+        // are refused before a section is encoded for nothing.
+        let capacity = executor.memory(MemoryClass::Bulk).capacity_bytes;
+        let Some(retained) = records.retained_within(capacity).await else {
+            return Err(Report::new(CorrelatorSnapshotError::Admission));
+        };
+        let copy = self.collect(records, revision).await?;
+        let copy = &copy;
+        let share = whole_copy_share(retained, executor);
+        executor
+            .within_allowance(MemoryClass::Bulk, share, |bulk| async move {
+                let (payload, _charge) = copy.encode(&bulk).await?;
+                Ok(payload)
+            })
+            .await
+            .change_context(CorrelatorSnapshotError::Admission)?
     }
 }
 

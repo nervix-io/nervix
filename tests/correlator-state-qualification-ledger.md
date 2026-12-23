@@ -18,7 +18,7 @@ just test-scenarios --input tests/features/cluster/unreplicated_state_failover.f
 just test-lib runtime::correlator_state
 just test-bolero runtime-correlator-snapshots
 just test-shuttle correlator_state
-just test-shuttle branch_confirmation
+just test-shuttle branch_listing
 just test-turmoil-simulation transport::materialized::correlator_branch_state_transfers_reconnect_to_the_replacement_owner
 just test-turmoil-nodes whole_nodes_keep_the_records_a_correlator_holds_across_a_partition_and_failover
 just chaos run correlator-takeover --image <image>

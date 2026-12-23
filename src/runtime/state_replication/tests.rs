@@ -299,7 +299,7 @@ async fn surviving_authority_reconciles_a_dead_coordinators_preparation() {
 
     let surviving_authority = CoordinationIdentity::new(named("coordinator-b"), 12, 1);
     let schedule = ClusterSchedule::from_iter([fixture.base_schedule.clone()]);
-    let revision_plan = PlannedClusterRevision::between(None, &schedule)
+    let revision_plan = PlannedClusterRevision::of(&schedule)
         .assured("the handoff fixture has a complete cluster revision");
     assert_eq!(
         runtime
@@ -383,7 +383,7 @@ async fn committed_preparation_survives_coordinator_failure_and_destination_rest
         prepared_destination_incarnation
     );
     let committed_schedule = ClusterSchedule::from_iter([fixture.target_schedule.clone()]);
-    let committed_revision = PlannedClusterRevision::between(None, &committed_schedule)
+    let committed_revision = PlannedClusterRevision::of(&committed_schedule)
         .assured("the committed handoff fixture has a complete cluster revision");
     let surviving_authority = CoordinationIdentity::new(named("coordinator-b"), 12, 1);
     assert_eq!(
@@ -2184,7 +2184,7 @@ fn a_replaced_owners_in_flight_state_keeps_its_original_history() {
         .inner
         .checkpoint_lineages
         .insert(unit.clone(), placement.checkpoint_lineage.clone());
-    let revision_plan = PlannedClusterRevision::between(None, &ClusterSchedule::default())
+    let revision_plan = PlannedClusterRevision::of(&ClusterSchedule::default())
         .expect("an empty schedule has a complete revision plan");
     let local = ClusterNodeName::parse("node-1").expect("the local node name is valid");
 
@@ -2253,7 +2253,8 @@ async fn forced_recovery_reads_a_durable_lifecycle_before_the_replica_task_loads
 #[case::correlator(ModelKind::Correlator)]
 #[case::deduplicator(ModelKind::Deduplicator)]
 #[case::window(ModelKind::WindowProcessor)]
-fn an_owner_lists_the_branch_checkpoints_of_the_states_it_owns(#[case] kind: ModelKind) {
+#[nervix_primitives::test]
+async fn an_owner_lists_the_branch_checkpoints_of_the_states_it_owns(#[case] kind: ModelKind) {
     let runtime = Runtime::default();
     let state_kind = match kind {
         ModelKind::Correlator => RuntimeState::Correlator {
@@ -2285,8 +2286,10 @@ fn an_owner_lists_the_branch_checkpoints_of_the_states_it_owns(#[case] kind: Mod
     let state = match kind {
         ModelKind::Correlator => PublishedBranchState::Correlator(
             runtime
-                .resumed_correlator_state(placement, None)
-                .expect("correlator state should initialize"),
+                .replicated_correlator_state(placement)
+                .await
+                .expect("correlator state should initialize")
+                .state,
         ),
         ModelKind::Deduplicator => PublishedBranchState::Deduplicator(
             runtime
@@ -2316,8 +2319,8 @@ fn an_owner_lists_the_branch_checkpoints_of_the_states_it_owns(#[case] kind: Mod
     );
 
     let revision = match &state {
-        PublishedBranchState::Inferencer(_) => {
-            unreachable!("no case of this test selects an inferencer")
+        PublishedBranchState::Inferencer(_) | PublishedBranchState::Reorderer(_) => {
+            unreachable!("no case of this test selects an inferencer or a reorderer")
         }
         PublishedBranchState::Correlator(state) => {
             state.publish(None);
@@ -2751,6 +2754,7 @@ fn schema_bound_state_is_placed_only_under_a_published_identity() {
         RuntimeStateKind::WasmProcessor,
         RuntimeStateKind::WindowProcessor,
         RuntimeStateKind::BranchLru,
+        RuntimeStateKind::Reorderer,
     ] {
         let unpublished =
             place(state).expect_err("replicated state needs a published owner history");
