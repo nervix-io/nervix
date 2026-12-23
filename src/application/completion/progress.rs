@@ -241,11 +241,17 @@ impl ApplicationProgressState {
     /// Publishes whether this incarnation's record says that it runs no graph.
     fn follow_local_graphs(&self) {
         self.inner.without_graphs.send_if_modified(|known| {
-            let runs_no_graph = self.inner.local.borrow().runs_no_graph();
+            let runs_no_graph = self.runs_no_graph();
             let changed = known.local != runs_no_graph;
             known.local = runs_no_graph;
             changed
         });
+    }
+
+    /// Whether this incarnation runs no graph, because it could not build the committed ones and
+    /// prepared no revision since it started.
+    pub(in crate::application) fn runs_no_graph(&self) -> bool {
+        self.inner.local.borrow().runs_no_graph()
     }
 
     /// The incarnations that run no graph because they could not build the committed ones, as this

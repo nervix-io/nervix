@@ -216,8 +216,6 @@ impl Runtime {
                  passed to their next owners"
             );
             let released = self.end_dropped_ingestor(domain, &name).await;
-            // No later copy of the ingestor delivers what a stand-in would take.
-            self.inner.endpoint_intake_routes.end_stand_ins(&ingestor);
             discarded
                 .counts
                 .extend(released.into_discarded(&ingestor.node));

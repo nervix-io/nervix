@@ -191,6 +191,10 @@ others keep running and changing their graphs without it:
   unit with a live replica continues from it. A unit without one starts again on another node
   without the state the node holds. The records other nodes send to a relay it still owns wait there
   until the move, and then go to the relay's new owner exactly once.
+- **Branches.** The owner of a [parametrizer
+  partition](interconnect.md#parametrizer-partition-decisions) answers a record once every follower
+  knows its branch, and waits for no follower that runs no graph. The records of a partition this
+  node owned wait until the partition has moved.
 - **Clocks.** It produces no domain clock.
 - **Leadership.** It still votes, so an election can make it the leader. A leader without graphs
   moves no work and answers a committed change of a graph as failed, so it asks the voters to elect

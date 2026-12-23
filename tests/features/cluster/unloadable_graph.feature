@@ -231,6 +231,130 @@ Feature: A server that cannot load the committed graphs
       {"sequence":4}
       """
 
+  Scenario Outline: Records of a known and of a new branch arrive beside a server that loads no graph and <role>
+    Given runtime replication is configured with replica count 0 and snapshot interval "10m"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And the active domain is saved as placeholder "base"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{base}};
+      CREATE UNPACED DOMAIN {{base}}_logs;
+      """
+    When leadership is transferred to node "node-1"
+    Given the active domain is "{{base}}_logs"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE SCHEMA syslog_event (
+        facility U8,
+        severity U8,
+        timestamp DATETIME OPTIONAL,
+        hostname STRING OPTIONAL,
+        app_name STRING OPTIONAL,
+        proc_id STRING OPTIONAL,
+        msg_id STRING OPTIONAL,
+        structured_data STRING OPTIONAL,
+        message STRING
+      );
+      CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_event;
+      CREATE RELAY syslog_events SCHEMA syslog_event UNPARAMETRIZED;
+      CREATE SYSLOG CLIENT forwarders
+        CONFIG { 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514' }
+        INGESTOR { 'max_connections' = '16' };
+      CREATE SYSLOG LISTENER INGESTOR forwarded_logs
+        FROM forwarders MODE NO ACK
+        ON QUIESCE SUSPEND
+        DECODE USING syslog_codec
+        TO syslog_events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE;
+      """
+    Given the active domain is "{{base}}"
+    # The parametrized graph starts on <owner>. Beside node-3, node-1 alone may run it.
+    When these Plexus commands are executed on the leader node
+      """
+      CORDON NODE <other>;
+      CORDON NODE node-2;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA order_event ( tenant STRING, sequence U64 );
+      CREATE WIRE JSON SCHEMA order_wire MODE STRICT ( tenant string, sequence integer );
+      CREATE WIRE JSON CODEC order_codec FROM WIRE SCHEMA order_wire TO SCHEMA order_event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 64 EVICT LRU;
+      CREATE RELAY orders SCHEMA order_event PARAMETRIZED BY by_tenant;
+      CREATE VHOST shop http-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT order_intake ON shop PATH '/orders';
+      CREATE HTTP ENDPOINT INGESTOR order_ingestor
+        FROM order_intake MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING order_codec
+        TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      UNCORDON NODE <other>;
+      START;
+      CREATE SUBSCRIPTION orders_seen TO orders;
+      """
+    Then within "30s" node "node-1" eventually reports scheduled "relay" "orders" owner "<owner>"
+    # node-3 takes this record in, so its server follows which branches there are.
+    And node "node-3" eventually accepts http traffic for host "http-{{test_id}}.example.com" path "/orders"
+      """
+      {"tenant":"acme","sequence":1}
+      """
+    And within "30s" the relay subscription receives a payload
+      """
+      "sequence":1
+      """
+    When node "node-3" is stopped
+    And the data of stopped node "node-3" defines these in domain "{{base}}_logs" instead
+      """
+      CREATE SYSLOG CLIENT forwarders
+        CONFIG { 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514' };
+      """
+    And node "node-3" is started
+    Then within "60s" the cluster status of node "node-3" names no loaded graph and refuses domain "{{base}}_logs" because
+      """
+      missing client config key 'max_connections' in INGESTOR, required by SYSLOG LISTENER ingestor
+      """
+    When http payload is accepted within "60s" by node "node-1" with host "http-{{test_id}}.example.com" path "/orders"
+      """
+      {"tenant":"acme","sequence":2}
+      """
+    Then within "60s" the relay subscription receives a payload
+      """
+      "sequence":2
+      """
+    When http payload is accepted within "60s" by node "node-1" with host "http-{{test_id}}.example.com" path "/orders"
+      """
+      {"tenant":"globex","sequence":3}
+      """
+    Then within "60s" the relay subscription receives a payload
+      """
+      "sequence":3
+      """
+    And node "node-3" observability path "/readyz" eventually responds with 503 and contains "SHOW CLUSTER STATUS"
+    # A change of the refused domain replaces its stored definitions on every server.
+    When client "operator" connects to node "node-1"
+    And within "30s" client "operator" executes these Plexus commands
+      """
+      USE {{base}}_logs;
+      SET LABELS ON RELAY syslog_events { 'step' = 'repaired' };
+      """
+    Then node "node-3" observability path "/readyz" eventually responds with 200 and "ready"
+    # That branch began while node-3 ran no graph.
+    And node "node-3" eventually accepts http traffic for host "http-{{test_id}}.example.com" path "/orders"
+      """
+      {"tenant":"globex","sequence":4}
+      """
+    And within "30s" the relay subscription receives a payload
+      """
+      "sequence":4
+      """
+
+    Examples:
+      | role                        | owner  | other  |
+      | only took records in before | node-1 | node-3 |
+      | ran the whole graph before  | node-3 | node-1 |
+
   Scenario: A record held by a server that loads no graph goes once to the server that takes its work over
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
     And the production sticky scheduler is configured

@@ -33,6 +33,16 @@ impl ParametrizerPartitionService {
         self.shows_table_of(owner) && owner.followers_are_current(news)
     }
 
+    /// Whether the owner's own look at its partition has news to tell. An answer of the owner waits
+    /// for no follower whose node ran no graph, so this look finds out whether it runs some by now.
+    pub(super) fn owes_news(
+        &self,
+        owner: &ParametrizerPartition,
+        news: &impl FollowerNews,
+    ) -> bool {
+        !self.table_is_current(owner, news) || owner.reaches_followers_without_graphs(news)
+    }
+
     /// Bring this node's view, and every follower `news` reaches, to the table of `owner`. `change`
     /// is the decision the caller just took, or nothing when it only repairs what somebody missed.
     ///
@@ -171,16 +181,17 @@ impl FollowerNews for Runtime {
         &self,
         follower: &ClusterNodeName,
         news: BranchPublicationRequest,
-    ) -> Result<HeldBranchTable, RemoteOperationFailure> {
+    ) -> Result<HeldBranchTable, BranchExchangeRefusal> {
         let subject = subject_failure(news.subject());
         let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
-            return Err(RemoteOperationFailure::not_ready(subject));
+            return Err(BranchExchangeRefusal::Operation(
+                RemoteOperationFailure::not_ready(subject),
+            ));
         };
         match dispatcher.request(follower, news).await {
             Ok(response) => response.result,
-            Err(error) => Err(RemoteOperationFailure::failed(
-                subject,
-                format!("{error:#}"),
+            Err(error) => Err(BranchExchangeRefusal::Operation(
+                RemoteOperationFailure::failed(subject, format!("{error:#}")),
             )),
         }
     }

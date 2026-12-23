@@ -490,6 +490,13 @@ impl SessionServiceImpl {
                 }
             }
         }
+        // A test build can hold this node after the revision that runs a domain ended the domain's
+        // pause here and before the domain's ingestors start, as slower peers would.
+        #[cfg(feature = "testing")]
+        inner
+            .runtime
+            .pause_runtime_activation_if_armed(local_node_id, &state.domains)
+            .await;
         inner
             .runtime
             .start_running_domain_ingestors()

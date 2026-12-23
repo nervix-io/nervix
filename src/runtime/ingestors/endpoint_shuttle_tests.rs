@@ -214,7 +214,12 @@ fn a_stop_meets_a_request(mode: EndpointRequestPlan, arrives: Arrives) {
 
         // The stop's teardown ends the quiesce, which answers a request it still keeps.
         let ingestor = node.ingestor();
-        runtime.remove_ingestor_quiescence(&domain, &ingestor.name, ingestor.unit);
+        runtime.remove_ingestor_quiescence(
+            &domain,
+            &ingestor.name,
+            ingestor.unit,
+            IngestorQuiesceEnd::Stopped,
+        );
         let mut late = Vec::new();
         let answer = loop {
             nervix_primitives::task::consume_budget().await;
@@ -268,8 +273,12 @@ fn an_enforced_stop_meets_a_request(mode: EndpointRequestPlan, arrives: Arrives)
             .await;
         // The teardown ends the quiesce last, which answers a request it still keeps.
         let ingestor = node.ingestor();
-        node.runtime
-            .remove_ingestor_quiescence(&node.domain, &ingestor.name, ingestor.unit);
+        node.runtime.remove_ingestor_quiescence(
+            &node.domain,
+            &ingestor.name,
+            ingestor.unit,
+            IngestorQuiesceEnd::Stopped,
+        );
         let answer = request.await.assured(JOIN);
 
         let cut_or_kept_out = match answer {
