@@ -2910,5 +2910,8 @@ fn guest_state_placement(
 #[path = "recovery_lifetime_tests.rs"]
 mod recovery_lifetime_tests;
 
+#[path = "returned_identity_tests.rs"]
+mod returned_identity_tests;
+
 #[path = "tests/placement_tests.rs"]
 mod placement_tests;
