@@ -7,6 +7,8 @@
 //! - **Depends on.** Two bound production transports and the test transport's armed link break.
 //! - **Must not know.** What an acknowledgement resolves, or the runtime that owes it.
 
+// The test transport's armed link break exists in the testing build alone.
+#![cfg(feature = "testing")]
 #![cfg_attr(
     nervix_lint,
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
