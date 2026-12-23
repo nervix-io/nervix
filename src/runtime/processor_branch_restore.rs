@@ -3,10 +3,11 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** Installing every branch a processor's branch lifecycle checkpoint or its previous
-//!   task's handoff names, all of them or none, releasing that lifecycle only once they are
-//!   installed; building them on executor work that waits for capacity instead of being refused,
-//!   while telling the task when it waits so that the task answers its commands meanwhile; and the
-//!   backoff between attempts that fail.
+//!   task's handoff names, all of them or none, except a branch the checkpoint names although its
+//!   key moved to another unit for good; releasing that lifecycle only once they are installed;
+//!   building them on executor work that waits for capacity instead of being refused, while telling
+//!   the task when it waits so that the task answers its commands meanwhile; and the backoff
+//!   between attempts that fail.
 //! - **Depends on.** Planned processor templates, processor branch startup, the runtime's
 //!   restorable branch lifecycle, the bounded executor's capacity waits and the runtime's retry
 //!   backoff.
@@ -61,12 +62,16 @@ pub(super) type RestoreBuilt = error_stack::Result<Option<BuiltBranches>, Proces
 struct RestorePlan {
     lifecycle: RestorableBranchLifecycle,
     lifetimes: Vec<BranchSnapshotEntry<Option<BranchKey>>>,
+    /// How many branches the lifecycle names although their keys moved to another unit for good.
+    moved_away: usize,
 }
 
 /// Every branch one attempt built and has not started yet, with the lifecycle that names them.
 pub(super) struct BuiltBranches {
     lifecycle: RestorableBranchLifecycle,
     branches: Vec<BuiltBranch>,
+    /// How many branches of the lifecycle the restore leaves out, since they moved away.
+    moved_away: usize,
 }
 
 /// One branch an attempt built, with the lifetime it resumes.
@@ -144,6 +149,7 @@ impl PendingProcessorBranchRestore {
                 ProcessorBranchRestoreAttempt::ended(Ok(Some(BuiltBranches {
                     lifecycle: plan.lifecycle,
                     branches: Vec::new(),
+                    moved_away: plan.moved_away,
                 })))
             }
             Ok(Some(plan)) => {
@@ -157,6 +163,9 @@ impl PendingProcessorBranchRestore {
 
     /// The lifecycle this restore's branches belong to, with the lifetime each resumes, or nothing
     /// when the processor never formed a lifecycle and the restore names no handed-over branch.
+    ///
+    /// A key the lifecycle names although it moved to another unit for good is left out, as if the
+    /// unit had stored a lifecycle after it forgot the key.
     fn plan(
         &self,
         context: &ProcessorRuntimeContext,
@@ -173,12 +182,18 @@ impl PendingProcessorBranchRestore {
                 let Some(lifecycle) = lifecycle else {
                     return Ok(None);
                 };
-                let lifetimes = lifecycle
+                let mut lifetimes = lifecycle
                     .branches()
                     .change_context(ProcessorBranchTaskError::DecodeLruSnapshot)?;
+                let named = lifetimes.len();
+                lifetimes.retain(|lifetime| !template.has_moved_away(&lifetime.key));
+                let moved_away = named
+                    .checked_sub(lifetimes.len())
+                    .assured("retaining some of the branches leaves no more than there were");
                 Ok(Some(RestorePlan {
                     lifecycle,
                     lifetimes,
+                    moved_away,
                 }))
             }
             ProcessorBranchRestoreSource::Handoffs(handoffs) => {
@@ -207,6 +222,7 @@ impl PendingProcessorBranchRestore {
                 Ok(Some(RestorePlan {
                     lifecycle,
                     lifetimes,
+                    moved_away: 0,
                 }))
             }
         }
@@ -269,6 +285,7 @@ impl RestorePlan {
         let Self {
             lifecycle,
             lifetimes,
+            moved_away,
         } = self;
         context
             .runtime_handle
@@ -294,6 +311,7 @@ impl RestorePlan {
         Ok(Some(BuiltBranches {
             lifecycle,
             branches,
+            moved_away,
         }))
     }
 }
@@ -311,6 +329,7 @@ impl BuiltBranches {
         let Self {
             lifecycle,
             branches,
+            moved_away,
         } = self;
         let runtime = &context.runtime_handle;
         let mut handed_over = match source {
@@ -358,6 +377,17 @@ impl BuiltBranches {
         let lsm = lifecycle.lsm();
         instances.set_version(lsm);
         runtime.release_restored_branch_lru_snapshot(lifecycle);
+        if moved_away > 0 {
+            // The unit's next snapshot stores a lifecycle that names them no longer.
+            instances.set_version(instances.next_incarnation());
+            info!(
+                domain = context.domain.as_str(),
+                processor = template.owner.node.identifier.as_str(),
+                unit = ?template.owner.unit,
+                branches = moved_away,
+                "left out branches that had moved to other partitions before the node stopped"
+            );
+        }
         InstalledBranches { lsm, recoveries }
     }
 }
