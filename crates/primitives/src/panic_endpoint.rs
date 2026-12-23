@@ -46,6 +46,14 @@ pub const RECORD_BUDGET: Duration = Duration::from_millis(25);
 
 /// The record's room. A longer message or location is cut, and the record still ends with its
 /// status.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the panic record is built in one fixed buffer on the panicking thread's stack, \
+                  since the hook may not allocate"
+    )
+)]
 const RECORD_BYTES: usize = 1024;
 
 /// What the record ends with, kept out of the room the fields may fill.
@@ -92,6 +100,13 @@ fn watch() {
     while !DUE.load(Ordering::Acquire) {
         std::thread::park();
     }
+    #[cfg_attr(
+        nervix_lint,
+        nervix::timer(
+            deadline,
+            reason = "bounds how long a panic's record may take to write before the forced exit"
+        )
+    )]
     std::thread::sleep(RECORD_BUDGET);
     exit_with_failure();
 }
@@ -153,9 +168,16 @@ impl Record {
 
     /// The room the fields may still fill, leaving the status's.
     fn room(&self) -> usize {
-        RECORD_BYTES
-            .saturating_sub(STATUS.len())
-            .saturating_sub(self.length)
+        let fields = crate::expect_lint!(
+            nervix::clamped_arithmetic,
+            "the status is shorter than the record, so the fields keep the rest of its room",
+            RECORD_BYTES.saturating_sub(STATUS.len())
+        );
+        crate::expect_lint!(
+            nervix::clamped_arithmetic,
+            "a record whose fields fill their room has none left, and pushing stops",
+            fields.saturating_sub(self.length)
+        )
     }
 
     /// Appends `text`, cut at a character boundary when the record is full.

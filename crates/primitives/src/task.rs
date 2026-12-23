@@ -81,6 +81,14 @@ mod backend {
 /// down, before it finished. A task's panic is never a reason: it ends the process, or re-raises in
 /// the task awaiting the join.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "a join's cancellation is the ordinary signal that its task was aborted or its \
+                  runtime stopped before the task finished"
+    )
+)]
 pub struct Cancelled;
 
 impl fmt::Display for Cancelled {
