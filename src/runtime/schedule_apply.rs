@@ -2052,6 +2052,7 @@ impl Runtime {
                         domain,
                         node,
                         *unit,
+                        local_node_id,
                         tasks.copies.clone(),
                     )
                     .change_context_lazy(|| ExecutionBuildError::StartStateReplica {

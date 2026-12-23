@@ -115,11 +115,7 @@ impl<State> CaughtUpReplica<State> {
             .install_replica_branch_lru_snapshot(&branch_lru, &lifecycle, named_branches)
             .expect("the branch lifecycle installs");
         Self {
-            owner: InProcessOwner::new(
-                owner,
-                replica.clone(),
-                ClusterNodeName::parse("node-1").expect("valid node name"),
-            ),
+            owner: InProcessOwner::new(owner, named("node-1"), replica.clone(), named("node-2")),
             replica,
             branch_lru,
             branch_states,

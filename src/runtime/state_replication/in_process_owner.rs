@@ -34,25 +34,28 @@ pub(in crate::runtime) enum OwnerRequest {
 /// An owner runtime a replica reaches in the same process, recording every request it answers.
 pub(in crate::runtime) struct InProcessOwner {
     pub(in crate::runtime) runtime: Runtime,
+    node: ClusterNodeName,
     /// The replica whose store the owner's checkpoints are received into.
     replica: Runtime,
-    node: ClusterNodeName,
+    replica_node: ClusterNodeName,
     requests: Mutex<Vec<OwnerRequest>>,
     /// Whether every catalog read fails, as one does when the owner does not answer in time.
     listing_fails: AtomicBool,
 }
 
 impl InProcessOwner {
-    /// `runtime`, which `replica` reaches as the owner `node`.
+    /// `runtime`, the owner `node`, which `replica` asks as the node `replica_node`.
     pub(in crate::runtime) fn new(
         runtime: Runtime,
-        replica: Runtime,
         node: ClusterNodeName,
+        replica: Runtime,
+        replica_node: ClusterNodeName,
     ) -> Self {
         Self {
             runtime,
-            replica,
             node,
+            replica,
+            replica_node,
             requests: Mutex::new(Vec::new()),
             listing_fails: AtomicBool::new(false),
         }
@@ -76,6 +79,10 @@ impl InProcessOwner {
 impl StateOwner for InProcessOwner {
     fn node(&self) -> &ClusterNodeName {
         &self.node
+    }
+
+    fn replica(&self) -> &ClusterNodeName {
+        &self.replica_node
     }
 
     async fn checkpoint_after(

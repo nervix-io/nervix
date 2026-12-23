@@ -890,6 +890,7 @@ impl Runtime {
         domain: &DomainName,
         node: &ExecutionNode,
         unit: Unit,
+        local_node_id: &ClusterNodeName,
         copies: UnitCopies,
     ) -> error_stack::Result<Option<JoinHandle<()>>, StateIdentityError> {
         // A replica follows the branch lifecycle of a node that keeps one, and the state that node
@@ -910,7 +911,7 @@ impl Runtime {
             None,
         )?;
         let lifecycle = self.replicated_branch_lifecycle(&branch_lru);
-        let owner = RemoteStateOwner::new(self.clone(), primary_node);
+        let owner = RemoteStateOwner::new(self.clone(), primary_node, local_node_id.clone());
         let replica = self.clone();
         let shutdown_rx = shutdown_tx.subscribe();
         Ok(Some(nervix_primitives::task::spawn(async move {

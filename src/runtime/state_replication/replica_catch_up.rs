@@ -42,6 +42,9 @@ pub(in crate::runtime) trait StateOwner: Send + Sync {
     /// The node that owns the state.
     fn node(&self) -> &ClusterNodeName;
 
+    /// The node that asks, which keeps a copy of the state.
+    fn replica(&self) -> &ClusterNodeName;
+
     /// The owner's checkpoint of `placement` when it holds one newer than `after_lsm`, received
     /// into this replica's store one chunk at a time.
     fn checkpoint_after(
@@ -76,17 +79,31 @@ pub(in crate::runtime) trait StateOwner: Send + Sync {
 pub(in crate::runtime) struct RemoteStateOwner {
     runtime: Runtime,
     node: ClusterNodeName,
+    replica: ClusterNodeName,
 }
 
 impl RemoteStateOwner {
-    pub(in crate::runtime) fn new(runtime: Runtime, node: ClusterNodeName) -> Self {
-        Self { runtime, node }
+    /// The owner `node`, which `runtime` asks as the node `replica`.
+    pub(in crate::runtime) fn new(
+        runtime: Runtime,
+        node: ClusterNodeName,
+        replica: ClusterNodeName,
+    ) -> Self {
+        Self {
+            runtime,
+            node,
+            replica,
+        }
     }
 }
 
 impl StateOwner for RemoteStateOwner {
     fn node(&self) -> &ClusterNodeName {
         &self.node
+    }
+
+    fn replica(&self) -> &ClusterNodeName {
+        &self.replica
     }
 
     async fn checkpoint_after(
@@ -310,7 +327,7 @@ impl Runtime {
             return;
         };
         if let Err(error) = self
-            .install_replica_branch_lifecycle(owner.node(), branch_lru, snapshot, lifecycle)
+            .install_replica_branch_lifecycle(owner, branch_lru, snapshot, lifecycle)
             .await
         {
             warn!(error = %format_args!("{error:#}"), "failed to install replicated branch lifecycle checkpoint");
@@ -441,7 +458,7 @@ impl Runtime {
             }
         };
         match self
-            .install_replica_branch_checkpoint(owner.node(), &placement, received, lifecycle, held)
+            .install_replica_branch_checkpoint(owner, &placement, received, lifecycle, held)
             .await
         {
             Ok(installed) => StepOutcome::Settled(installed),

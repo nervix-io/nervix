@@ -440,19 +440,11 @@ impl Runtime {
 
     /// Check the retained assignment again after storage work, before publishing a replica copy.
     fn require_replica_assignment(
-        &self,
-        owner: &ClusterNodeName,
+        owner: &impl StateOwner,
         placement: &RuntimeStatePlacement,
         lifecycle: &ReplicatedBranchLifecycle,
     ) -> RuntimeStateResult<()> {
-        let dispatcher = self.inner.remote_dispatcher.load();
-        let current = match dispatcher.as_deref() {
-            Some(dispatcher) => {
-                lifecycle.replicates_from(placement, dispatcher.local_node_id(), owner)
-            }
-            None => false,
-        };
-        if !current {
+        if !lifecycle.replicates_from(placement, owner.replica(), owner.node()) {
             return Err(RuntimeStateOperationError::replication(
                 "runtime state replica assignment changed during synchronization",
             ));
@@ -460,17 +452,15 @@ impl Runtime {
         Ok(())
     }
 
-    /// Refuse a checkpoint `owner` sent of `placement` unless this node still replicates the
-    /// placement from that owner and the checkpoint is one of the placement.
     /// Check that this node still replicates `placement` from `owner` before it installs a copy
     /// the owner sent.
     fn verify_replica_copy(
         &self,
-        owner: &ClusterNodeName,
+        owner: &impl StateOwner,
         placement: &RuntimeStatePlacement,
         lifecycle: &ReplicatedBranchLifecycle,
     ) -> RuntimeStateResult<()> {
-        self.require_replica_assignment(owner, placement, lifecycle)?;
+        Self::require_replica_assignment(owner, placement, lifecycle)?;
         if self
             .inner
             .fault_injection
@@ -488,14 +478,16 @@ impl Runtime {
         Ok(())
     }
 
+    /// Refuse a checkpoint `owner` sent of `placement` unless this node still replicates the
+    /// placement from that owner and the checkpoint is one of the placement.
     fn verify_replica_checkpoint(
         &self,
-        owner: &ClusterNodeName,
+        owner: &impl StateOwner,
         placement: &RuntimeStatePlacement,
         snapshot: &PersistedRuntimeStateEntry,
         lifecycle: &ReplicatedBranchLifecycle,
     ) -> RuntimeStateResult<()> {
-        self.require_replica_assignment(owner, placement, lifecycle)?;
+        Self::require_replica_assignment(owner, placement, lifecycle)?;
         if self
             .inner
             .fault_injection
@@ -532,7 +524,7 @@ impl Runtime {
     )]
     async fn install_replica_branch_checkpoint(
         &self,
-        owner: &ClusterNodeName,
+        owner: &impl StateOwner,
         placement: &RuntimeStatePlacement,
         received: ReceivedCopy,
         lifecycle: &ReplicatedBranchLifecycle,
@@ -559,7 +551,7 @@ impl Runtime {
             // This node already holds the checkpoint, or a newer one, and its earlier
             // acknowledgement may have been lost: the owner keeps announcing a checkpoint until
             // this node acknowledges it.
-            self.acknowledge_durable_state_replica(owner, placement, held_revision)
+            self.acknowledge_durable_state_replica(owner.node(), placement, held_revision)
                 .await?;
             return Ok(held);
         }
@@ -573,14 +565,14 @@ impl Runtime {
                 .stored_replica_checkpoint(placement)
                 .change_context(RuntimeStateOperationError::Persistence)?;
             if let Held::Revision(stored_revision) = stored {
-                self.acknowledge_durable_state_replica(owner, placement, stored_revision)
+                self.acknowledge_durable_state_replica(owner.node(), placement, stored_revision)
                     .await?;
             }
             return Ok(stored);
         };
-        self.require_replica_assignment(owner, placement, lifecycle)?;
+        Self::require_replica_assignment(owner, placement, lifecycle)?;
         lifecycle.hold_passive_checkpoint(placement, revision);
-        self.acknowledge_state_replica_install(owner, placement, revision);
+        self.acknowledge_state_replica_install(owner.node(), placement, revision);
         Ok(Held::Revision(revision))
     }
 
@@ -596,7 +588,7 @@ impl Runtime {
     )]
     async fn install_replica_branch_lifecycle(
         &self,
-        owner: &ClusterNodeName,
+        owner: &impl StateOwner,
         placement: &RuntimeStatePlacement,
         snapshot: PersistedRuntimeStateEntry,
         lifecycle: &ReplicatedBranchLifecycle,
@@ -606,7 +598,7 @@ impl Runtime {
             && held.revision() >= snapshot.revision()
         {
             return self
-                .acknowledge_durable_state_replica(owner, placement, held.revision())
+                .acknowledge_durable_state_replica(owner.node(), placement, held.revision())
                 .await;
         }
         let snapshot = match self.inner.state_store.as_ref() {
@@ -623,22 +615,22 @@ impl Runtime {
                     let Some(stored) = stored else {
                         return Ok(());
                     };
-                    self.require_replica_assignment(owner, placement, lifecycle)?;
+                    Self::require_replica_assignment(owner, placement, lifecycle)?;
                     let stored_revision = stored.revision();
                     self.install_replica_branch_lru_snapshot(placement, lifecycle, stored)?;
                     return self
-                        .acknowledge_durable_state_replica(owner, placement, stored_revision)
+                        .acknowledge_durable_state_replica(owner.node(), placement, stored_revision)
                         .await;
                 };
                 installed
             }
             None => snapshot,
         };
-        self.require_replica_assignment(owner, placement, lifecycle)?;
+        Self::require_replica_assignment(owner, placement, lifecycle)?;
         let revision = snapshot.revision();
         self.install_replica_branch_lru_snapshot(placement, lifecycle, snapshot)?;
         if self.inner.state_store.is_some() {
-            self.acknowledge_state_replica_install(owner, placement, revision);
+            self.acknowledge_state_replica_install(owner.node(), placement, revision);
         }
         Ok(())
     }
