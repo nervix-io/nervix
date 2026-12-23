@@ -4387,7 +4387,7 @@ five instead of one to three, and nothing reports the two that are missing.
 The verdict is strict. `window-readings-expected.jq` derives each branch's results from the accepted
 readings, three at a time in sequence order, and `verify-ledger.sh` requires exactly those results,
 every field included. `window-readings-lost.jq` names the readings a window passed over. The verdict
-(`verify-replaced-owner.jq`) names `window-results`, and `readings-lost` with the event ids of those
+(`verify-window-readings.jq`) names `window-results`, and `readings-lost` with the event ids of those
 readings. `replaced-owner/` holds the parts of the nodes, the accepted records, the expected and
 observed results, every description of the window's nodes, the metrics that chose the former owner and
 showed its lead, the evidence of the pause and of the kill, and the window's state and the
@@ -5459,8 +5459,9 @@ and the parametrizer's description as evidence, and comparing the accepted recor
 [Returning Branch](#returning-branch) and [Moved Branch](#moved-branch) move the interval and crash
 the cluster. [Replaced Owner](#replaced-owner) deploys with the hour and loses one owner after the
 other. [Reverted Schema](#reverted-schema) keeps one steady interval and loses one node. The file
-also holds the steps of such a run: finding the owner of a parametrizer's partition, moving graph
-nodes, and judging a window by its results alone.
+also holds the steps these two share: finding the owner of a parametrizer's partition, moving graph
+nodes, seeing which nodes run the window and keep its copy, and judging the window by its results
+alone.
 
 ### Burst Loads
 

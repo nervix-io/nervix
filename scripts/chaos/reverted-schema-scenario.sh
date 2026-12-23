@@ -65,9 +65,9 @@ reverted_schema_let_copy_follow() {
 reverted_schema_choose_nodes() {
     local case_dir="$1"
     wait_for 'the owner of the partition' "${reverted_schema_placement_bound}" \
-        branch_saves_partition_owned "${case_dir}/metrics-first" "${case_dir}/partition-owner.txt" \
+        branch_saves_partition_owned "${case_dir}/metrics-first" \
         || recovery_fail observation 'no single node counts the live branches of the parametrizer'
-    reverted_schema_steady="$(<"${case_dir}/partition-owner.txt")"
+    reverted_schema_steady="$(branch_saves_partition_nodes "${case_dir}/metrics-first")"
     local others=()
     local node
     for node in "${node_names[@]}"; do

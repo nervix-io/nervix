@@ -110,10 +110,10 @@ done
         "${tmp_dir}/nodes.json" >/dev/null || fail 'the owner of the partition is not the steady node'
     [[ "${cli_host}" == nervix-2 ]] || fail 'the steady node does not answer the CLI'
     branches=()
-    branch_saves_partition_owned "${tmp_dir}/metrics" "${tmp_dir}/owner.txt" \
+    branch_saves_partition_owned "${tmp_dir}/metrics" \
         && fail 'a partition nobody owns passes for an owned one'
     branches=([nervix-1]=2 [nervix-3]=2)
-    branch_saves_partition_owned "${tmp_dir}/metrics" "${tmp_dir}/owner.txt" \
+    branch_saves_partition_owned "${tmp_dir}/metrics" \
         && fail 'a partition two nodes own passes for an owned one'
 
     # --- The window's nodes ----------------------------------------------------------------------

@@ -136,9 +136,9 @@ done
         "${tmp_dir}/nodes.json" >/dev/null || fail 'the owner of the partition is not the former owner'
     [[ "${cli_host}" == nervix-3 ]] || fail 'the steady node does not answer the CLI'
     branches=()
-    replaced_owner_partition_owned "${tmp_dir}/metrics" && fail 'a partition nobody owns passes for an owned one'
+    branch_saves_partition_owned "${tmp_dir}/metrics" && fail 'a partition nobody owns passes for an owned one'
     branches=([nervix-1]=1 [nervix-3]=1)
-    replaced_owner_partition_owned "${tmp_dir}/metrics" && fail 'a partition two nodes own passes for an owned one'
+    branch_saves_partition_owned "${tmp_dir}/metrics" && fail 'a partition two nodes own passes for an owned one'
 
     # --- The window's nodes ----------------------------------------------------------------------
 
@@ -153,7 +153,7 @@ done
         described_owner="$1"
         described_replicas="$2"
         shift 2
-        replaced_owner_window_on "${tmp_dir}/window.txt" "$@"
+        branch_saves_window_on "${tmp_dir}/window.txt" "$@"
     }
     window_on node-2 node-1 node-2 node-1 || fail 'the window on its planned nodes is not seen there'
     window_on node-1 - node-1 || fail 'the owner alone does not count when no replica is asked for'
@@ -215,12 +215,13 @@ verdict() {
     ((status <= 1)) || fail "verify-ledger could not judge ${observed}: $(cat "${tmp_dir}/ledger.txt")"
     jq -nc --slurpfile accepted "${tmp_dir}/accepted.ndjson" --slurpfile totals "${observed}" \
         -f "${chaos_dir}/window-readings-lost.jq" >"${tmp_dir}/lost.json"
-    jq -n --slurpfile totals "${tmp_dir}/ledger.json" --slurpfile lost "${tmp_dir}/lost.json" \
-        -f "${chaos_dir}/verify-replaced-owner.jq"
+    jq -n --arg scenario replaced-owner --slurpfile totals "${tmp_dir}/ledger.json" \
+        --slurpfile lost "${tmp_dir}/lost.json" -f "${chaos_dir}/verify-window-readings.jq"
 }
 
-verdict "${tmp_dir}/expected.ndjson" | jq -e '.verdict == "pass" and .symptoms == []' >/dev/null \
-    || fail 'the exact ledger did not pass'
+verdict "${tmp_dir}/expected.ndjson" | jq -e '
+    . == {scenario: "replaced-owner", verdict_file: "replaced-owner/verdict.json", verdict: "pass", symptoms: []}
+' >/dev/null || fail 'the exact ledger did not pass'
 
 # The former owner took over without beta's window and went on without its first two readings.
 jq -c 'select(.event_id | test("^run-replaced-beta-[12]$") | not)' "${tmp_dir}/accepted.ndjson" \

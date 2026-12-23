@@ -158,24 +158,28 @@ branch_saves_host() {
     printf 'nervix-%s\n' "${1#node-}"
 }
 
-# True once exactly one node owns the parametrizer's partition, which FILE then names. Every node's
-# metrics go to DIR, and only the owner of the partition counts its live branches, so a branch must
-# be live.
-branch_saves_partition_owned() {
+# Prints the nodes whose metrics, as capture_all_metrics recorded them into DIR, count a live branch
+# of the parametrizer: only the owner of its partition does.
+branch_saves_partition_nodes() {
     local dir="$1"
-    local file="$2"
-    capture_all_metrics "${dir}" || return 1
-    local owners=()
     local node branches
     for node in "${node_names[@]}"; do
         branches="$(metric_value "${dir}/metrics-$(branch_saves_host "${node}").txt" nervix_branches \
             "domain=\"${branch_saves_domain}\"" "parametrizer=\"${branch_saves_parametrizer}\"")" || return 1
         if [[ -n "${branches}" && "${branches}" != 0 ]]; then
-            owners+=("${node}")
+            printf '%s\n' "${node}"
         fi
     done
-    ((${#owners[@]} == 1)) || return 1
-    printf '%s\n' "${owners[0]}" >"${file}"
+}
+
+# True once exactly one node owns the partition, by every node's metrics recorded into DIR now. A
+# branch must be live.
+branch_saves_partition_owned() {
+    local dir="$1"
+    capture_all_metrics "${dir}" || return 1
+    local owners
+    owners="$(branch_saves_partition_nodes "${dir}")" || return 1
+    [[ -n "${owners}" && "${owners}" != *$'\n'* ]]
 }
 
 # Moves the graph nodes NODES names onto NODE. CASE_DIR keeps the answer as STEP.
