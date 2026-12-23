@@ -36,7 +36,7 @@ use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use nervix_branches::{BranchLifetime, PublishedLifetime, StateOpening, StateRemoval};
 use nervix_execution::{CooperativeUnits, Executor, HeldBytes, HeldLine, MemoryClass, Reservation};
-use nervix_models::{CheckpointRevision, CorrelatorSide};
+use nervix_models::{CheckpointRevision, CorrelatorSide, Timestamp};
 use nervix_primitives::sync::Arc;
 
 pub(in crate::runtime) use self::layout::{CorrelatorStateLayout, ObservedRelay};
@@ -45,7 +45,7 @@ use self::{
     tables::OpenedSection,
 };
 use super::{
-    BranchKey, CorrelatorBranchState, CorrelatorPendingMessage, HeldCorrelatorRecord,
+    BranchKey, CorrelatorBranchState, CorrelatorPendingMessage, DomainClock, HeldCorrelatorRecord,
     HeldRowsSnapshot, NewRowRoots, PersistedRuntimeStateEntry, RelayMessage,
     RuntimePersistenceError, RuntimeStateOperationError, RuntimeStatePlacement, RuntimeStateResult,
     RuntimeStateStore,
@@ -142,6 +142,8 @@ pub(super) enum CorrelatorSnapshotError {
     Admission,
     #[error("a correlator branch's saved copy was not staged on disk")]
     Staging,
+    #[error("the domain's time was not read as a correlator branch continued from its saved copy")]
+    Clock,
 }
 
 /// The records one branch held when it published them. They share the branch's own allocations, so
@@ -550,6 +552,10 @@ impl WaitingRecordsPublisher {
     /// predecessor's records, and one a later lifetime published stays for the branch it belongs
     /// to. Every record gets a root of its own from `roots`, as the record it stands for had, so a
     /// drain and a backup wait for it.
+    ///
+    /// The domain can have started again at an earlier time than the copy was taken at. A record
+    /// that arrived later than `clock` reads now then counts as arriving now, so it waits for its
+    /// partner no longer than a record that arrives now does.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -563,6 +569,7 @@ impl WaitingRecordsPublisher {
         incarnation: u64,
         state: &mut CorrelatorBranchState,
         roots: &NewRowRoots,
+        clock: &DomainClock,
         executor: &Executor,
     ) -> Result<Self, Report<CorrelatorSnapshotError>> {
         let publisher = Self {
@@ -582,10 +589,15 @@ impl WaitingRecordsPublisher {
                 return Ok(publisher);
             }
         }
+        let now = clock
+            .snapshot()
+            .change_context(CorrelatorSnapshotError::Clock)?
+            .now();
         let mut waiting = WaitingAgain {
             state,
             branch: &publisher.publication.placement.branch_key,
             roots,
+            now,
             units: CooperativeUnits::new(),
         };
         match copy {
@@ -885,6 +897,8 @@ struct WaitingAgain<'a> {
     state: &'a mut CorrelatorBranchState,
     branch: &'a Option<BranchKey>,
     roots: &'a NewRowRoots,
+    /// The domain's time as the branch continues. No record arrived later.
+    now: Timestamp,
     units: CooperativeUnits,
 }
 
@@ -904,7 +918,7 @@ impl WaitingAgain<'_> {
                 acks: self.roots.start(),
             };
             let pending = CorrelatorPendingMessage::arriving(
-                record.received_at,
+                record.received_at.min(self.now),
                 message,
                 record.materialized_state,
             );

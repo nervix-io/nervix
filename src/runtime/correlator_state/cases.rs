@@ -49,8 +49,8 @@ use crate::{
         snapshot_staging::{SnapshotStaging, SnapshotStagingLimits},
         state_memory,
         test_fixtures::{
-            OptionalTestField, domain, junction_branch_template, named, string_branch_key,
-            test_correlation_key_plan, test_optional_schema,
+            OptionalTestField, domain, held_domain_clock, junction_branch_template, named,
+            string_branch_key, test_correlation_key_plan, test_optional_schema,
         },
     },
     runtime_ack::{AckRootTracker, AckSet},
@@ -552,10 +552,24 @@ impl Correlator {
         Ok(Arc::new(state))
     }
 
-    /// The branch of `incarnation` as its task opens it on `publication`, before any input. A
-    /// refused copy must have left no record of it waiting, no root and no reserved memory.
+    /// The branch of `incarnation` as its task opens it on `publication`, before any input, at a
+    /// time later than any of its records arrived.
     pub(super) async fn branch(
         &self,
+        publication: &Arc<ReplicatedCorrelatorState>,
+        incarnation: u64,
+        executor: &Executor,
+    ) -> Result<Branch, Report<CorrelatorSnapshotError>> {
+        let latest = Timestamp::from_unix_nanos(i64::MAX);
+        self.branch_at(latest, publication, incarnation, executor)
+            .await
+    }
+
+    /// The same while the domain's clock reads `now`. A refused copy must have left no record of
+    /// it waiting, no root and no reserved memory.
+    pub(super) async fn branch_at(
+        &self,
+        now: Timestamp,
         publication: &Arc<ReplicatedCorrelatorState>,
         incarnation: u64,
         executor: &Executor,
@@ -568,6 +582,7 @@ impl Correlator {
             incarnation,
             &mut state,
             &NewRowRoots::new(tracker.clone()),
+            &held_domain_clock(now),
             executor,
         )
         .await;

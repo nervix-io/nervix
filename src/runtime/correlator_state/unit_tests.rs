@@ -13,14 +13,14 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_branches::BranchSnapshotEntry;
 use nervix_execution::Executor;
 use nervix_models::{
-    AckMode, CorrelatorSide, DomainName, ModelKind, ModelName, StateInspectionBranchSelection,
-    Timestamp, Unit,
+    AckMode, CommandExecutionReference, CorrelatorSide, DomainName, ModelKind, ModelName,
+    StateInspectionBranchSelection, StopEnding, StopRequestId, Timestamp, Unit,
 };
 use nervix_primitives::{
     sync::{Arc, mpsc, oneshot, watch},
@@ -45,9 +45,9 @@ use crate::{
         processor_branch_task::{ProcessorNodeChannels, run_processor_node_runtime},
         processor_state_inspection::{BranchStateRead, HeldRowsKind, read_branch_state},
         test_fixtures::{
-            batch_value, domain, install_test_domain_execution, install_unpaced_test_domain, named,
-            nonzero_capacity, publish_state_identity, row_value, string_branch_key,
-            tenant_parametrizer,
+            batch_value, domain, end_test_domain_stop, install_test_domain_execution,
+            install_unpaced_test_domain, named, nonzero_capacity, publish_state_identity,
+            row_value, string_branch_key, tenant_parametrizer, unpaced_domain_state,
         },
     },
     runtime_ack::AckRootTracker,
@@ -508,4 +508,54 @@ async fn a_unit_that_stopped_in_order_leaves_no_order_for_the_next_one() {
     next.stop().await;
     server.releases_nothing().await;
     server.stop().await;
+}
+
+/// An enforced stop ends the domain at once and leaves the last copy of every branch. The branches
+/// end by themselves as the domain's clock stops, before anything tells their unit to stop, and must
+/// not empty their copies then. The order they held waits again once the domain runs. A stop that
+/// completed cuts the order instead.
+#[nervix_primitives::test]
+async fn only_an_enforced_stop_leaves_the_orders_of_the_last_copy() {
+    let enforced = StopEnding::Enforced {
+        by: StopRequestId::Operator(
+            CommandExecutionReference::parse("operator-stop").assured("the reference is valid"),
+        ),
+    };
+    for (ending, left) in [
+        (StopEnding::Completed, &[] as &[&str]),
+        (enforced, &["A-1"]),
+    ] {
+        let server = TakingOver::new(
+            Duration::from_secs(3_600),
+            Duration::ZERO,
+            &[LeftBranch {
+                tenant: "acme",
+                incarnation: 3,
+                order: "A-1",
+            }],
+        )
+        .await;
+        let partition = server.partition();
+        let acme = string_branch_key("tenant", "acme").assured("acme is a tenant");
+        partition.replace(1, [(acme, 3)]);
+        let unit = server.start();
+        unit.until_it_runs(&[RunningBranch::of("acme", 3, &["A-1"])])
+            .await;
+
+        let case = format!("{ending:?}");
+        end_test_domain_stop(&server.runtime, &server.domain, ending);
+        unit.stop().await;
+        assert_eq!(server.saved_nothing("acme"), left.is_empty(), "{case}");
+
+        let mut started = unpaced_domain_state(server.domain.as_str());
+        started.start_version = 1;
+        server
+            .runtime
+            .sync_domains(&BTreeMap::from([(server.domain.clone(), started)]));
+        let next = server.start();
+        next.until_it_runs(&[RunningBranch::of("acme", 3, left)])
+            .await;
+        next.stop().await;
+        server.stop().await;
+    }
 }

@@ -725,12 +725,16 @@ impl RelayProcessorTemplate {
                     let mut state = CorrelatorBranchState::counted(&super::state_memory::line(
                         runtime.executor(),
                     ));
+                    let clock = runtime
+                        .bind_domain_clock(domain)
+                        .change_context(ProcessorTemplateError::BindDomainClock)?;
                     let publisher = WaitingRecordsPublisher::restore(
                         publication,
                         layout,
                         incarnation,
                         &mut state,
                         &NewRowRoots::new(runtime.domain_ack_root_tracker(domain)),
+                        &clock,
                         opening.executor(runtime),
                     )
                     .await

@@ -1783,7 +1783,9 @@ them back. The branch task answers the publication requests still queued without
 publishes the empty generation, and only then tells the snapshot task to save it. A handoff's
 checkpoint empties the copy as well, and until the handoff ends the branch answers a publication
 request without publishing, so the copy the handoff captured stays the newest one. An enforced stop
-publishes nothing, so the last saved copy is there for the next `START`.
+publishes nothing, so the last saved copy is there for the next `START`. A branch task can end by
+itself before that stop's teardown reaches it, because the domain's clock stops first. It therefore
+reads how the stop ended from the committed record, which is installed before the clock stops.
 
 The copies and the partition's list of branches are saved and replicated apart, so a copy can
 outlive its branch. A parametrized correlator branch that restored records therefore starts with its

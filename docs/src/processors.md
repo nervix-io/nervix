@@ -1377,7 +1377,9 @@ waiting record of both sides, its place in the arrival order, the time it arrive
 materialized values it read on arrival. `MATCH EARLIEST` and `MATCH LATEST` therefore choose the
 partner they would have chosen, `MAX TIME` still counts from the original arrival, and a pair's
 output reads the values the record saw then. A record whose time ran out while no server ran its
-branch gets its timeout action as soon as the branch continues.
+branch gets its timeout action as soon as the branch continues. A domain can start again at an
+earlier time than the one it stopped at. A record that arrived later than that counts as arrived at
+the start, so it never waits longer than `MAX TIME` from there.
 
 What becomes of the records depends on how their branch stopped running:
 

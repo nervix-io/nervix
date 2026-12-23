@@ -2437,8 +2437,21 @@ impl RelayProcessorNode {
                     // handoff's checkpoint or the final publication says so.
                     LiveStatePublication::Held => {}
                     // The branch cuts and reports the records it still holds, so none of them may
-                    // come back from its last copy.
-                    LiveStatePublication::Final => publisher.withdraw(),
+                    // come back from its last copy. An enforced stop leaves that copy instead, and
+                    // its records wait again once the domain starts. The branch can end by itself
+                    // as the domain's clock stops, before the stop's teardown reaches it, so it
+                    // reads how the stop ended from the committed record.
+                    LiveStatePublication::Final => {
+                        let stop_enforced = nervix_primitives::expect_lint!(
+                            nervix::lifecycle_call,
+                            "a branch reads how its domain's stop ended as it publishes its last \
+                             state",
+                            branch.runtime.stop_was_enforced(&branch.domain)
+                        );
+                        if !stop_enforced {
+                            publisher.withdraw();
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -2669,7 +2682,8 @@ pub(super) enum LiveStatePublication {
     /// next.
     Held,
     /// The branch publishes the last state before it stops, so a window's copy says it confirmed
-    /// nothing after it.
+    /// nothing after it, and a correlator's that it holds nothing, unless an enforced stop ended
+    /// the domain.
     Final,
 }
 

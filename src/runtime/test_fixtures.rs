@@ -572,6 +572,19 @@ pub(super) fn unpaced_domain_state(raw: &str) -> DomainState {
     }
 }
 
+/// The clock of a running domain no runtime knows, held at `now`.
+pub(super) fn held_domain_clock(now: Timestamp) -> super::DomainClock {
+    let clock = super::domain_clock::DomainClockLifecycle::new(domain("held_clock"));
+    clock.synchronize(
+        &unpaced_domain_state("held_clock"),
+        &super::test_domain_clock_authority(),
+    );
+    clock.hold(now);
+    clock
+        .bind()
+        .assured("the clock was installed for a running domain")
+}
+
 pub(super) fn install_unpaced_test_domain(runtime: &super::Runtime, domain: &DomainName) {
     runtime.sync_domains(&BTreeMap::from([(
         domain.clone(),

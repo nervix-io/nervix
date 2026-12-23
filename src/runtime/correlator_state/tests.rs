@@ -25,7 +25,10 @@ use super::{
     *,
 };
 use crate::{
-    runtime::{CorrelationKeyValue, ReorderKeyPart, Runtime, test_fixtures::row_value},
+    runtime::{
+        CorrelationKeyValue, ReorderKeyPart, Runtime, checked_add_duration_to_timestamp,
+        test_fixtures::row_value,
+    },
     runtime_schema::RuntimeValue,
 };
 
@@ -170,6 +173,51 @@ async fn a_restored_branch_pairs_and_times_out_its_records_as_the_running_one_wo
             .map(|pending| identity(&pending.message))
             .collect::<Vec<_>>();
         assert_eq!(waiting, vec![named("o3", 0)]);
+    }
+}
+
+/// A domain can start again at an earlier time than its last copy was taken at. A record that
+/// arrived after that time counts as arriving at the start, so it waits for its partner no longer
+/// than one that arrives then, and every record keeps its place in the arrival order.
+#[nervix_primitives::test]
+async fn records_of_a_later_time_wait_no_longer_than_new_ones_after_a_start_at_an_earlier_one() {
+    let correlator = Correlator::orders_and_payments();
+    let executor = Executor::default();
+    let (publication, _running) = waiting_branch(&correlator, &executor).await;
+    let copy = copy_of(&publication, &executor).await;
+
+    for (start, arrived) in [(3, [3, 3, 3]), (10, [10, 10, 10]), (11, [10, 10, 11])] {
+        let reopened = correlator
+            .publication(0, Some(copy.clone()), &executor)
+            .assured("a stored copy opens");
+        // The next task on the same server continues from the running branch's own publication, any
+        // other from the stored copy.
+        for source in [&reopened, &publication] {
+            let mut restored = correlator
+                .branch_at(at(start), source, LIFETIME, &executor)
+                .await
+                .assured("a branch continues from its last copy");
+            let orders = restored.state.waiting(CorrelatorSide::Left);
+            let orders = orders
+                .iter()
+                .map(|pending| (identity(&pending.message), pending.received_at))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                orders,
+                vec![
+                    (named("o1", 0), at(arrived[0])),
+                    (named("o1", 2), at(arrived[1])),
+                    (named("o3", 0), at(arrived[2])),
+                ],
+                "started at {start}"
+            );
+            let due = checked_add_duration_to_timestamp(at(start), MAX_TIME);
+            assert_eq!(
+                restored.state.take_timed_out(MAX_TIME, due).len(),
+                5,
+                "started at {start}: no record waits longer than one that arrives at the start"
+            );
+        }
     }
 }
 
