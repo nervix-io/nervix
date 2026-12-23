@@ -328,6 +328,41 @@ fn a_node_names_a_finished_branch_once_and_again_after_it_took_in_the_whole_tabl
     assert_eq!(follower.take_finished_branches(), [beta]);
 }
 
+/// How many bytes `branch` takes in a message between nodes.
+fn encoded_size(branch: &NamedBranch) -> u64 {
+    let encoded = rkyv::to_bytes::<rkyv::rancor::Error>(&branch.reference())
+        .expect("a branch's name encodes");
+    encoded.len().arch_into()
+}
+
+#[test]
+fn a_scan_asks_about_its_branches_in_lists_that_each_fit_into_one_command() {
+    let branch = |name: &str| NamedBranch {
+        key: tenant(name),
+        incarnation: 1,
+    };
+    let short = ["a", "b", "c", "d", "e"].map(branch);
+    let long = branch(&"x".repeat(1_000));
+    let room_for_two = encoded_size(&short[0]) * 2;
+    assert!(encoded_size(&long) > room_for_two);
+
+    assert_eq!(
+        branch_pages(room_for_two, &short),
+        [&short[..2], &short[2..4], &short[4..]],
+        "each list takes as many names as fit"
+    );
+    let [first, second, third, ..] = short;
+    assert_eq!(
+        branch_pages(
+            room_for_two,
+            &[first.clone(), long.clone(), second.clone(), third.clone()]
+        ),
+        [vec![first], vec![long], vec![second, third]],
+        "a name that fits into no list is asked about alone"
+    );
+    assert!(branch_pages(room_for_two, &[]).is_empty());
+}
+
 #[test]
 fn a_scan_asks_about_every_draining_branch_when_an_answer_is_missing_or_a_node_ran_again() {
     let run = |incarnation| NodeRun {

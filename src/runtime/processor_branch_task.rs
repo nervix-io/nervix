@@ -796,28 +796,27 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
     } else {
         None
     };
-    if let Some(incarnation) = owned_incarnation {
-        if instances
+    if let Some(incarnation) = owned_incarnation
+        && instances
             .incarnation_of(&key)
             .is_some_and(|stored| stored != incarnation)
-            && let Some(slot) = instances.remove(&key)
-            && let Some(task) = slot.live()
-        {
-            nervix_primitives::expect_lint!(
-                nervix::lifecycle_call,
-                "the partition owner published one removal of this branch incarnation; its \
-                 follower task ends once",
-                stop_processor_branch_task(
-                    domain,
-                    &template.owner.node.identifier,
-                    &key,
-                    task,
-                    ProcessorBranchStopMode::Evict,
-                    runtime_handle.graceful_task_stop(),
-                )
-                .await,
-            );
-        }
+        && let Some(slot) = instances.remove(&key)
+        && let Some(task) = slot.live()
+    {
+        nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "the partition owner published one removal of this branch incarnation; its follower \
+             task ends once",
+            stop_processor_branch_task(
+                domain,
+                &template.owner.node.identifier,
+                &key,
+                task,
+                ProcessorBranchStopMode::Evict,
+                runtime_handle.graceful_task_stop(),
+            )
+            .await,
+        );
     }
     if let Some(state) = context.branch_for_input(instances, &key, accepted_at) {
         deliver_processor_node_input(context, instances, state, key, relay, batch, dequeued_work)

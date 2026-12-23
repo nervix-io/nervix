@@ -488,14 +488,15 @@ impl Runtime {
         scan: &ExpiryScan,
     ) -> error_stack::Result<(), BranchWorkError> {
         // Input can be waiting for a draining branch's key, so those come first.
-        for page in branch_pages(&scan.dispatcher, &scan.draining) {
+        let limit = page_limit(&scan.dispatcher);
+        for page in branch_pages(limit, &scan.draining) {
             let asked = self.ask_about(service, scan, page).await?;
             self.remove_drained_branches(service, scan, asked).await?;
         }
         let Some(now) = now else {
             return Ok(());
         };
-        for page in branch_pages(&scan.dispatcher, &scan.quiet) {
+        for page in branch_pages(limit, &scan.quiet) {
             let asked = self.ask_about(service, scan, page).await?;
             let draining = self.drain_answered_branches(service, now, asked).await?;
             self.remove_drained_branches(service, scan, draining)
@@ -717,7 +718,7 @@ impl Runtime {
                     // Another service follows the partition here by now, with reports of its own.
                     Ok(_) | Err(_) => break,
                 };
-                for page in branch_pages(&dispatcher, &branches) {
+                for page in branch_pages(page_limit(&dispatcher), &branches) {
                     let report = BranchOwnershipRequest::Finished {
                         subject: subject.clone(),
                         branches: page.iter().map(NamedBranch::reference).collect(),
@@ -752,30 +753,31 @@ fn nodes_with_branch_parts(
     Some(nodes)
 }
 
-/// Split `branches` into lists that each fit into one command, with half of it left for what a
-/// request or a publication says beside the names.
-fn branch_pages(dispatcher: &RemoteDispatcher, branches: &[NamedBranch]) -> Vec<Vec<NamedBranch>> {
-    let limit = PoolClass::Commands.payload_limit(&dispatcher.executor) / 2;
+/// How many bytes of branch names one command carries: half of what it can, which leaves the rest
+/// for what a request or a publication says beside the names.
+fn page_limit(dispatcher: &RemoteDispatcher) -> u64 {
+    PoolClass::Commands.payload_limit(&dispatcher.executor) / 2
+}
+
+/// Split `branches` into lists whose names take at most `limit` bytes each. A name longer than that
+/// has a list to itself.
+fn branch_pages(limit: u64, branches: &[NamedBranch]) -> Vec<Vec<NamedBranch>> {
     let mut pages = Vec::new();
     let mut page = Vec::new();
-    let mut left = limit;
+    let mut taken = 0;
     for branch in branches {
         let size = match rkyv::to_bytes::<rkyv::rancor::Error>(&branch.reference()) {
             Ok(encoded) => encoded.len().arch_into(),
             // The request with this name fails to encode too, which ends its page's round.
             Err(_) => limit,
         };
-        left = match left.checked_sub(size) {
-            Some(left) => left,
-            None => {
+        taken = match size.checked_add(taken) {
+            Some(taken) if taken <= limit => taken,
+            Some(_) | None => {
                 if !page.is_empty() {
                     pages.push(std::mem::take(&mut page));
                 }
-                match limit.checked_sub(size) {
-                    Some(left) => left,
-                    // A name longer than the limit has a page to itself.
-                    None => 0,
-                }
+                size
             }
         };
         page.push(branch.clone());
