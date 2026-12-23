@@ -23,7 +23,6 @@
 )]
 
 use error_stack::ResultExt as _;
-use nervix_checkpoint_replication::{SaveDue, SaveShare};
 
 use super::*;
 
@@ -82,22 +81,6 @@ async fn wait_for_entrypoint_branch_table_change(receiver: &mut Option<watch::Re
         }
         None => std::future::pending::<()>().await,
     }
-}
-
-/// A save of an entry point's branch list that a sync asked for, and the share that answers it.
-struct AskedListSave<'a> {
-    share: &'a mut SaveShare,
-    due: SaveDue,
-}
-
-/// Wait until a sync asks an entry point to save its branch list. An entry point whose list belongs
-/// to its parametrizer's partition has no share in such saves and is never asked.
-async fn wait_for_asked_list_save(share: &mut Option<SaveShare>) -> AskedListSave<'_> {
-    let Some(share) = share else {
-        return std::future::pending().await;
-    };
-    let due = share.asked().await;
-    AskedListSave { share, due }
 }
 
 /// Every way a parametrized entrypoint fails to take one input into the branch it belongs to,
@@ -1303,35 +1286,64 @@ impl BranchRuntime {
 }
 
 mod entrypoint;
+mod list_saves;
+
+pub(super) use list_saves::save_branch_list;
+use list_saves::wait_for_asked_list_save;
 
 impl BranchExecutionRuntime {
+    /// Ends every branch whose partition's owner no longer holds it in the lifetime this entry
+    /// point runs, as the parametrizer's limit, its TTL or a claim retires it, unless a dispatch
+    /// still delivers it. Ending a branch whose delivery is in hand would refuse that batch and
+    /// the batches queued behind it, and an acknowledging source would send them all again. Such a
+    /// branch ends when its last dispatch completes (`finish_dispatch`), or a batch for its key
+    /// replaces it then.
     async fn remove_branches_absent_from_owner(
         runtime: &Runtime,
         domain: &DomainName,
         template: &BranchTemplate,
         instances: &mut EntrypointBranches,
-        lanes: &mut BranchDispatchLanes,
     ) {
         let Some(parametrizer) = template.parametrizer.as_ref() else {
             return;
         };
         loop {
-            let stale = instances.branches().find_map(|(key, _)| {
-                let branch_key = key.as_ref()?;
-                let owner = runtime
-                    .entrypoint_branch_incarnation(domain, parametrizer, branch_key)
-                    .ok()?;
-                (owner != instances.incarnation_of(key)).then(|| key.clone())
+            let stale = instances.branches().find_map(|(key, state)| {
+                (Self::absent_from_owner(runtime, domain, parametrizer, instances, key)
+                    && !state.delivers())
+                .then(|| key.clone())
             });
             let Some(key) = stale else { break };
-            let Some(state) = instances.remove(&key) else {
-                break;
-            };
-            lanes.reject_queued(&key, "the parametrizer partition removed this branch");
-            state.delivery_lifetime.cancel();
-            let mut branch = state.lock().await;
-            branch.evict().await;
+            Self::end_branch(instances, &key).await;
         }
+    }
+
+    /// Whether the partition's owner holds `key`'s branch in another lifetime than the one this
+    /// entry point runs, or in none. A view this node cannot read decides nothing.
+    fn absent_from_owner(
+        runtime: &Runtime,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        instances: &EntrypointBranches,
+        key: &Option<BranchKey>,
+    ) -> bool {
+        let Some(branch_key) = key.as_ref() else {
+            return false;
+        };
+        runtime
+            .entrypoint_branch_incarnation(domain, parametrizer, branch_key)
+            .is_ok_and(|owner| owner != instances.incarnation_of(key))
+    }
+
+    /// Removes `key`'s branch from the route and ends it: its delivery lifetime, then its state.
+    /// No dispatch holds it, so nothing it took is refused.
+    async fn end_branch(instances: &mut EntrypointBranches, key: &Option<BranchKey>) {
+        let Some(state) = instances.remove(key) else {
+            return;
+        };
+        state.delivery_lifetime.cancel();
+        let mut branch = state.lock().await;
+        branch.evict().await;
     }
 
     #[cfg_attr(
@@ -1498,17 +1510,18 @@ impl BranchExecutionRuntime {
                 }
                 _ => None,
             };
+            // A branch of a lifetime the partition's owner replaced ends before the new lifetime's
+            // branch takes this batch, and the batches queued for the key follow it there in their
+            // order. While a dispatch still delivers the old branch, this batch waits behind that
+            // dispatch on the key's lane instead and comes here again in its turn, so nothing the
+            // old branch took is refused.
             if let Some(incarnation) = owned_incarnation
                 && instances
                     .incarnation_of(&key)
                     .is_some_and(|stored| stored != incarnation)
+                && !instances.get(&key).is_some_and(|state| state.delivers())
             {
-                if let Some(state) = instances.remove(&key) {
-                    state.delivery_lifetime.cancel();
-                    let mut branch = state.lock().await;
-                    branch.evict().await;
-                }
-                lanes.reject_queued(&key, "the partition owner replaced this branch lifetime");
+                Self::end_branch(instances, &key).await;
             }
             if (key
                 .as_ref()
@@ -1678,6 +1691,13 @@ impl BranchExecutionRuntime {
         let was_active = lanes.active.remove(&key);
         debug_assert!(was_active, "completed branch dispatch must own its lane");
         let Some(next) = lanes.take_next(&key) else {
+            // Nothing waits for the branch any more: the removal its delivery held back ends it
+            // now.
+            if let Some(parametrizer) = template.parametrizer.as_ref()
+                && Self::absent_from_owner(runtime_handle, domain, parametrizer, instances, &key)
+            {
+                Self::end_branch(instances, &key).await;
+            }
             return;
         };
         Self::enqueue_prepared_inputs(
@@ -2150,7 +2170,7 @@ impl BranchExecutionRuntime {
                     biased;
                     () = wait_for_entrypoint_branch_table_change(&mut branch_changes) => {
                         Self::remove_branches_absent_from_owner(
-                            &runtime_handle, &domain, &template, &mut instances, &mut lanes,
+                            &runtime_handle, &domain, &template, &mut instances,
                         ).await;
                     }
                     checkpoint = checkpoint_requests.recv(), if checkpoint_requests_open && !lanes.holds_checkpoint() => {
@@ -2351,45 +2371,6 @@ impl BranchExecutionRuntime {
             .means_peer_left("branch lifecycle checkpoint requester");
     }
 
-    /// Answers the syncs that asked for a save of the branch record with its save as it stands,
-    /// whatever hand-overs the entry point still holds: a save asks only for what the record holds
-    /// now.
-    fn answer_asked_list_save(
-        runtime_handle: &Runtime,
-        domain: &DomainName,
-        template: &BranchTemplate,
-        instances: &EntrypointBranches,
-        last_persisted_lru_lsm: &mut u64,
-        asked: AskedListSave<'_>,
-    ) {
-        let AskedListSave { share, due } = asked;
-        let saved = nervix_primitives::expect_lint!(
-            nervix::lifecycle_call,
-            "a sync has the entry point save its branch list once; the record path does not \
-             invoke it",
-            save_branch_list(
-                runtime_handle,
-                domain,
-                template,
-                instances,
-                last_persisted_lru_lsm,
-            )
-        );
-        match saved {
-            Ok(()) => share.saved(due),
-            Err(error) => {
-                warn!(
-                    domain = domain.as_str(),
-                    kind = template.owner.node.kind.as_str(),
-                    name = template.owner.node.identifier.as_str(),
-                    error = %format_args!("{error:#}"),
-                    "failed to save a branch list for a sync"
-                );
-                share.failed(due);
-            }
-        }
-    }
-
     /// Asks the supervisor for a checkpoint of the branch record. It is answered once every
     /// hand-over the entry point accepted before the request has been handed on; hand-overs it
     /// accepts while the request waits do not delay the answer.
@@ -2476,6 +2457,22 @@ impl BranchLaneRuntime {
     )]
     pub(super) async fn lock(&self) -> nervix_primitives::sync::MutexGuard<'_, BranchRuntime> {
         self.state.lock().await
+    }
+
+    /// Whether a dispatch holds the branch now, with its delivery in hand. Only the route's
+    /// supervisor and the dispatches it starts take this lock, and the supervisor asks between its
+    /// own steps, so a lock it cannot take is a dispatch that has not completed.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the retained branch serializes access to its own execution state",
+            key = "one branch",
+            bound = "one look at whether a dispatch holds the branch state"
+        )
+    )]
+    pub(super) fn delivers(&self) -> bool {
+        self.state.try_lock().is_err()
     }
 
     pub(super) fn into_inner(self) -> BranchRuntime {
@@ -2759,44 +2756,6 @@ pub(super) fn persist_branch_lru_snapshot<V>(
     Ok(())
 }
 
-/// Saves the branch list `instances` form for a sync. A unit that never held a branch has none.
-///
-/// A list that changed since its last save is saved as the periodic snapshot saves it. So is one
-/// the unit restored and has not published since, because a replica is only sent the list its owner
-/// published.
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        lifecycle,
-        reason = "this operation installs, snapshots or retires retained execution state at an \
-                  explicit lifetime boundary"
-    )
-)]
-pub(super) fn save_branch_list<V>(
-    runtime: &Runtime,
-    domain: &DomainName,
-    template: &BranchTemplate,
-    instances: &BranchRegistry<Option<BranchKey>, V>,
-    last_persisted_lsm: &mut u64,
-) -> error_stack::Result<(), BranchLruSnapshotError> {
-    let lsm = instances.version();
-    if lsm == 0 {
-        return Ok(());
-    }
-    let placement = branch_lru_placement(runtime, domain, template)
-        .change_context(BranchLruSnapshotError::Unplaced)?;
-    if lsm <= *last_persisted_lsm && runtime.publishes_branch_list(&placement, lsm) {
-        return Ok(());
-    }
-    let _publication = runtime.backup_publication(domain);
-    let snapshot = branch_lru_snapshot(instances)?;
-    runtime
-        .persist_branch_lru_snapshot(placement, snapshot)
-        .change_context(BranchLruSnapshotError::Persist { lsm })?;
-    *last_persisted_lsm = lsm;
-    Ok(())
-}
-
 /// Keeps the outgoing lifecycle available for rollback and makes it readable by the successor.
 /// A unit still restoring already has its lifecycle at the previous identity.
 #[cfg_attr(
@@ -2948,3 +2907,6 @@ pub(super) async fn flush_branch_junction(
 #[cfg(test)]
 #[path = "branch_runtime_tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "shuttle"))]
+mod retirement_shuttle_tests;

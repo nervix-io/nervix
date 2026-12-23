@@ -511,13 +511,6 @@ impl Runtime {
     }
 
     #[cfg(feature = "testing")]
-    pub(crate) fn take_forced_domain_drain_timeout(&self, domain: &DomainName) -> bool {
-        self.inner
-            .fault_injection
-            .take_forced_domain_drain_timeout(domain)
-    }
-
-    #[cfg(feature = "testing")]
     pub(crate) fn take_failed_entity_gate_engagement(&self, domain: &DomainName) -> bool {
         self.inner
             .fault_injection
