@@ -129,6 +129,16 @@ fn graph(domain: &DomainName, replicas: &[&str]) -> ScheduledDomain {
     graph
 }
 
+/// Whether [`SyncedServer::work`] changes the state `kind` of `unit`. No producer sends anything to
+/// `intake`, and `source` reads nothing, so of these two only the offsets of `source` move.
+pub(super) fn changed_by_work(unit: &NodeUnitRef, kind: RuntimeStateKind) -> bool {
+    match unit.node.identifier.as_str() {
+        "intake" => false,
+        "source" => kind == RuntimeStateKind::KafkaOffset,
+        _ => true,
+    }
+}
+
 /// Wait until `condition` holds of something that nothing announces to a test.
 pub(super) async fn until(condition: impl Fn() -> bool) {
     let held = async {
@@ -219,7 +229,7 @@ impl SyncedServer {
             .assured("the ingestors start");
     }
 
-    /// Have every node of the graph do something it remembers.
+    /// Have the graph do something it remembers, wherever [`changed_by_work`] says so.
     pub(super) async fn work(&self) {
         self.send("incoming", "acme").await;
         self.send("latest", "acme").await;

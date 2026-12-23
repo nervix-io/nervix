@@ -21,10 +21,14 @@ use nervix_models::CheckpointRevision;
 use nervix_primitives::time::timeout;
 
 use super::{
-    super::fixtures::{OWNER, REPLICA, StateKeeper, SyncedServer, WAIT, unit, until},
+    super::fixtures::{
+        OWNER, REPLICA, StateKeeper, SyncedServer, WAIT, changed_by_work, unit, until,
+    },
     *,
 };
-use crate::runtime::{RuntimeStatePlacement, named, state_replication::routing::ReplicatedState};
+use crate::runtime::{
+    RuntimeState, RuntimeStatePlacement, named, state_replication::routing::ReplicatedState,
+};
 
 /// What a server held in memory of one state when a sync asked for it.
 struct HeldState {
@@ -71,7 +75,8 @@ impl SyncedServer {
 }
 
 /// The regular saves are an hour apart, so what the store holds is what the sync had saved. A
-/// replica is asked for no less than that.
+/// replica is asked for no less than that. A state nobody ever changed has nothing to save, and no
+/// replica is asked for a copy of it.
 #[nervix_primitives::test]
 async fn a_sync_saves_everything_each_unit_held_when_it_asked() {
     let server = SyncedServer::start(OWNER).await;
@@ -91,6 +96,14 @@ async fn a_sync_saves_everything_each_unit_held_when_it_asked() {
         let saved = server.save(&unit, false).await;
         for HeldState { kind, held } in asked {
             let stored = server.stored(&unit, kind);
+            let state = server.placement(&unit, kind).state;
+            let marks = &saved.marks().states;
+            let mark = marks.iter().find(|mark| mark.state == state);
+            if !changed_by_work(&unit, kind) {
+                assert_eq!(stored, None, "{kind:?} of {unit:?} never changed");
+                assert!(mark.is_none(), "{kind:?} of {unit:?} has nothing to copy");
+                continue;
+            }
             assert!(
                 stored.is_some() && stored >= held,
                 "{kind:?} of {unit:?}: held {held:?}, stored {stored:?}"
@@ -102,12 +115,7 @@ async fn a_sync_saves_everything_each_unit_held_when_it_asked() {
                 );
                 continue;
             }
-            let state = server.placement(&unit, kind).state;
-            let marks = &saved.marks().states;
-            let mark = marks
-                .iter()
-                .find(|mark| mark.state == state)
-                .assured("a replica has to copy each state the unit keeps once");
+            let mark = mark.assured("a replica has to copy each state the unit keeps once");
             assert!(
                 stored >= Some(mark.revision) && Some(mark.revision) >= held,
                 "{kind:?} of {unit:?}: held {held:?}, marked {:?}, stored {stored:?}",
@@ -126,7 +134,8 @@ async fn a_sync_saves_everything_each_unit_held_when_it_asked() {
 
 /// A save that nobody forces to the disk is in the memory of the operating system, where the end of
 /// this process leaves it and a power failure does not. A durable sync answers only once the disk
-/// has everything, and a server that starts over from that disk goes on from it.
+/// has everything, and a server that starts over from that disk goes on from it. Without that, only
+/// the rows of the relay are there: each save of them is forced, for its own sake.
 #[nervix_primitives::test]
 async fn only_a_durable_sync_leaves_the_state_on_the_disk_when_the_power_fails() {
     for durable in [true, false] {
@@ -136,11 +145,18 @@ async fn only_a_durable_sync_leaves_the_state_on_the_disk_when_the_power_fails()
         server.install(&[]).await;
         server.start_ingestors().await;
         server.work().await;
+        let mut keepers = server.state_keepers();
+        // A forced write also leaves on the disk whatever was written before it, so the rows, which
+        // are always forced, come first.
+        keepers.sort_by_key(|keeper| keeper.unit.node.kind != ModelKind::Relay);
         let mut saved = Vec::new();
-        for StateKeeper { unit, kinds } in server.state_keepers() {
+        for StateKeeper { unit, kinds } in keepers {
             nervix_primitives::task::consume_budget().await;
             server.save(&unit, durable).await;
             for kind in kinds {
+                if !changed_by_work(&unit, kind) {
+                    continue;
+                }
                 let placement = server.placement(&unit, kind);
                 let stored = server
                     .stored_at(&placement)
@@ -152,7 +168,8 @@ async fn only_a_durable_sync_leaves_the_state_on_the_disk_when_the_power_fails()
         let restarted = SyncedServer::start_over(OWNER, server.store().after_power_failure()).await;
         for SavedState { placement, stored } in saved {
             let left = restarted.stored_at(&placement);
-            if durable {
+            let forced_anyway = matches!(placement.state, RuntimeState::MaterializedRelay { .. });
+            if durable || forced_anyway {
                 assert!(
                     left >= Some(stored),
                     "{placement:?}: saved {stored:?}, left {left:?}"

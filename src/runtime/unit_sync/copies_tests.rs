@@ -272,7 +272,8 @@ async fn a_copy_counts_once_the_replica_has_stored_it() {
 }
 
 /// What a replica stored without forcing it is still in the memory of its operating system. For a
-/// durable sync it answers once its disk has the copy.
+/// durable sync it answers once its disk has the copy. The rows of a relay are there either way,
+/// because each save of them is forced for its own sake; a save of offsets is not.
 #[nervix_primitives::test]
 async fn only_a_durable_confirmation_leaves_the_copy_on_the_disk_when_the_power_fails() {
     for durable in [true, false] {
@@ -292,9 +293,10 @@ async fn only_a_durable_confirmation_leaves_the_copy_on_the_disk_when_the_power_
             let restarted =
                 SyncedServer::start_over(REPLICA, server.store().after_power_failure()).await;
             let left = restarted.stored_at(&placement);
+            let on_the_disk = durable || matches!(copied, CopiedInMemory::Rows);
             assert_eq!(
                 left,
-                durable.then_some(marked),
+                on_the_disk.then_some(marked),
                 "{copied:?}, durable: {durable}"
             );
         }

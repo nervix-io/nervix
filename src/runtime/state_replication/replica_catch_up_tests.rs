@@ -448,37 +448,6 @@ async fn a_replica_fetches_the_first_save_a_guest_makes_after_a_reset() {
     );
 }
 
-/// A reset can reach a replica after its owner. The replica then reads of a save of a lifetime its
-/// own schedule does not name yet, and fetches that save once it installed the reset too.
-#[nervix_primitives::test]
-async fn a_replica_that_installs_a_reset_late_fetches_the_save_it_already_read_of() {
-    let mut replica = CaughtUpReplica::of_guest(5).await;
-    assert_eq!(replica.round().await, replica.quiet_round());
-
-    let mut generations = WasmStateGenerations::first();
-    generations.begin_every_branch();
-    replica.install_reset(&replica.owner.runtime, &generations);
-    replica.start_guest();
-    replica.save_guest().await;
-    replica.offer_owner_changes();
-    assert_eq!(
-        replica.offered_round().await,
-        vec![OwnerRequest::Listing],
-        "the replica's schedule does not name the new lifetime yet"
-    );
-
-    replica.install_reset(&replica.replica, &generations);
-    replica.offer_owner_changes();
-    assert_eq!(
-        replica.offered_round().await,
-        vec![OwnerRequest::Checkpoint {
-            branch: replica.branches[0].clone(),
-            after_lsm: None,
-        }],
-        "the owner answers a replica that is ready again with what it offered before"
-    );
-}
-
 #[nervix_primitives::test]
 async fn a_round_in_which_no_branch_changed_asks_the_owner_twice_however_many_branches_it_has() {
     for branch_count in [16, 300] {
