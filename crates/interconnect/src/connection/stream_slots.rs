@@ -336,7 +336,8 @@ const _: () = assert!(
                   slots leave"
     )
 )]
-const REPLICATION_SHARED_STREAMS: usize = REPLICATION_TOTAL_STREAMS - REPLICATION_APPEND_STREAMS;
+pub(crate) const REPLICATION_SHARED_STREAMS: usize =
+    REPLICATION_TOTAL_STREAMS - REPLICATION_APPEND_STREAMS;
 const _: () = assert!(
     REPLICATION_SHARED_STREAMS + REPLICATION_APPEND_STREAMS == REPLICATION_TOTAL_STREAMS,
     "replication stream subquotas must exactly partition the HTTP/2 stream capacity",
@@ -367,7 +368,7 @@ const BULK_RESOURCE_STREAMS: usize = 2;
                   snapshots"
     )
 )]
-const BULK_SNAPSHOT_STREAMS: usize = 1;
+pub(crate) const BULK_SNAPSHOT_STREAMS: usize = 1;
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
