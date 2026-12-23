@@ -796,10 +796,10 @@ mod tests {
                 encoded
             }
             2 => {
-                let word = entropy.count(last / 4);
-                let mut words = encoded.chunks_exact_mut(4);
-                if let Some(word) = words.nth(word) {
-                    word.copy_from_slice(&u32::MAX.to_le_bytes());
+                let position = entropy.count(last / 4);
+                let (words, _) = encoded.as_chunks_mut::<4>();
+                if let Some(word) = words.get_mut(position) {
+                    *word = u32::MAX.to_le_bytes();
                 }
                 encoded
             }

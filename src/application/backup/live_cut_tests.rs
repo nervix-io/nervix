@@ -13,8 +13,6 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::pin::pin;
-
 use futures_util::future::{Either, join, select};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_interconnect::backup::CapturedStateSectionKind;
@@ -219,12 +217,12 @@ async fn an_owners_failure_does_not_count_when_its_domain_changed_meanwhile() {
     let running = RunningDomain::start().await;
     running.hold_owner();
     let execution = test_execution_reference();
-    let capture = pin!(
+    let capture = Box::pin(
         running
             .service()
-            .capture_live_domain(&execution, &running.domain)
+            .capture_live_domain(&execution, &running.domain),
     );
-    let attempts = pin!(async {
+    let attempts = Box::pin(async {
         running.wait_for_held_owner().await;
         running.change().await;
         let room = running.take_staging_room().await;
