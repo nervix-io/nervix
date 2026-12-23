@@ -17,7 +17,6 @@ use meticulous::OptionExt as _;
 use nervix_models::PeerReceiveBounds;
 
 /// What the cursor made of the size of the part it selects.
-#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayPartFit {
     /// The part is within the bounds its receiver named, or the receiver named none.
@@ -36,7 +35,6 @@ pub enum RelayPartFit {
 /// refused description names no bound a part could be judged by, so it shortens the part at once.
 ///
 /// A refusal never advances the cursor. Only confirmed admission advances its prefix.
-#[doc(hidden)]
 pub struct RelaySliceCursor {
     rows: usize,
     admitted: usize,
@@ -113,5 +111,5 @@ impl RelaySliceCursor {
     }
 }
 
-#[cfg(all(test, not(any(feature = "shuttle", feature = "turmoil"))))]
+#[cfg(test)]
 mod properties;

@@ -49,11 +49,8 @@ mod client_endpoints;
 pub mod domain_stop;
 pub mod entity_drop;
 mod relay_message_span;
-mod relay_slicing;
 mod remote_ack_watch_charge;
 pub use relay_message_span::{RelayMessagePosition, RelayMessageSpan};
-#[doc(hidden)]
-pub use relay_slicing::{RelayPartFit, RelaySliceCursor};
 pub use remote_ack_watch_charge::RemoteAckWatchCharge;
 mod connection;
 mod entropy;

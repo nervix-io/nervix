@@ -227,6 +227,7 @@ nervix-plexus = { workspace = true }
 nervix-primitives = { workspace = true, features = ["native"] }
 nervix-rate-limit = { workspace = true }
 nervix-recovery = { workspace = true }
+nervix-relay-slicing = { workspace = true }
 nervix-revision-installation = { workspace = true }
 nervix-roto = { workspace = true }
 nervix-simd-kernels = { workspace = true }
@@ -466,6 +467,7 @@ members = [
   "crates/rate-limit",
   "crates/recovery",
   "crates/relay-channel",
+  "crates/relay-slicing",
   "crates/revision-installation",
   "crates/simd-kernels",
   "crates/storage-keys",
@@ -766,6 +768,7 @@ nervix-primitives = { package = "nervix-primitives", path = "crates/primitives" 
 nervix-primitives-macros = { package = "nervix-primitives-macros", path = "crates/primitives/macros" }
 nervix-rate-limit = { package = "nervix-rate-limit", path = "crates/rate-limit" }
 nervix-recovery = { package = "nervix-recovery", path = "crates/recovery" }
+nervix-relay-slicing = { package = "nervix-relay-slicing", path = "crates/relay-slicing" }
 nervix-revision-installation = { package = "nervix-revision-installation", path = "crates/revision-installation" }
 nervix-roto = { package = "nervix-roto", path = "crates/nervix-roto" }
 nervix-server = { package = "nervix-server", path = "." }

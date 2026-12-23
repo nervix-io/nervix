@@ -693,6 +693,7 @@ class InventoryTests(unittest.TestCase):
             "nervix-jaq",
             "nervix-expiry-map",
             "nervix-relay-channel",
+            "nervix-relay-slicing",
             "nervix-rate-limit",
             "nervix-vm",
             "nervix-approx-into",

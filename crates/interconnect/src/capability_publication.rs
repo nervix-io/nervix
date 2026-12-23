@@ -139,7 +139,7 @@ mod tests {
                 let publish = thread::spawn(move || writer.publish(Some(&reduced)));
                 let reader = Arc::clone(&publication);
                 let send = thread::spawn(move || {
-                    let mut cursor = crate::RelaySliceCursor::new(8);
+                    let mut cursor = nervix_relay_slicing::RelaySliceCursor::new(8);
                     let mut seen = [false; 8];
                     while cursor.admitted_rows() < cursor.total_rows() {
                         let observed = reader.receive_bounds().expect("published claim");
@@ -148,9 +148,9 @@ mod tests {
                             // Each row takes one byte, so every claim fits one row.
                             let part = u64::try_from(cursor.part_rows()).expect("eight rows");
                             match cursor.fit_body(part) {
-                                crate::RelayPartFit::Fits => break,
-                                crate::RelayPartFit::Cut => {}
-                                crate::RelayPartFit::RowTooLarge => {
+                                nervix_relay_slicing::RelayPartFit::Fits => break,
+                                nervix_relay_slicing::RelayPartFit::Cut => {}
+                                nervix_relay_slicing::RelayPartFit::RowTooLarge => {
                                     panic!("one row fits every claim")
                                 }
                             }

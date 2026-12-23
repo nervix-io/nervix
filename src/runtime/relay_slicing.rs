@@ -15,9 +15,10 @@ use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::ChargedBytes;
-use nervix_interconnect::{RelayDelivery, RelayPartFit, RelayPayload, RelaySliceCursor};
+use nervix_interconnect::{RelayDelivery, RelayPayload};
 use nervix_models::ClusterNodeName;
 use nervix_primitives::time::Instant;
+use nervix_relay_slicing::{RelayPartFit, RelaySliceCursor};
 
 use super::{
     relay_boundary::{RelayDeliveryChannel, UnusedRelayPosition},

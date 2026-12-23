@@ -776,17 +776,17 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
-corpus = "crates/interconnect/src/relay_slicing/__fuzz__/relay_slicing__properties__bolero_the_parts_of_any_batch_cover_every_row_once_in_order_within_every_limit/corpus"
+corpus = "crates/relay-slicing/src/__fuzz__/properties__bolero_the_parts_of_any_batch_cover_every_row_once_in_order_within_every_limit/corpus"
 domain_version = 1
 features = []
 id = "interconnect-relay-parts"
 invariant = "For any sizes of a batch's rows and any limits of its two nodes on a part's body, decoded size and row descriptions, another receiver run with other limits included, the parts a cursor selects cover every row once and in order, none is above a limit in force, only a row too large by itself ends the delivery early, and the batch is cut at most as often as it can be halved."
 manifest = "Cargo.toml"
 max_input_bytes = 256
-package = "nervix-interconnect"
+package = "nervix-relay-slicing"
 random_iterations = 256
-source = "crates/interconnect/src/relay_slicing/properties.rs"
-test = "relay_slicing::properties::bolero_the_parts_of_any_batch_cover_every_row_once_in_order_within_every_limit"
+source = "crates/relay-slicing/src/properties.rs"
+test = "properties::bolero_the_parts_of_any_batch_cover_every_row_once_in_order_within_every_limit"
 test_target = "lib"
 
 [[target]]

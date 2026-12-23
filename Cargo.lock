@@ -8065,6 +8065,7 @@ dependencies = [
  "nervix-models",
  "nervix-primitives",
  "nervix-recovery",
+ "nervix-relay-slicing",
  "percent-encoding",
  "rcgen 0.13.2",
  "rkyv",
@@ -8371,6 +8372,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nervix-relay-slicing"
+version = "0.1.0-dev"
+dependencies = [
+ "bolero",
+ "meticulous",
+ "nervix-models",
+]
+
+[[package]]
 name = "nervix-revision-installation"
 version = "0.1.0-dev"
 
@@ -8616,6 +8626,7 @@ dependencies = [
  "nervix-primitives",
  "nervix-rate-limit",
  "nervix-recovery",
+ "nervix-relay-slicing",
  "nervix-revision-installation",
  "nervix-roto",
  "nervix-simd-kernels",
