@@ -515,10 +515,10 @@ async fn a_delivery_whose_owner_left_fails_only_when_its_admission_bound_passes(
     );
 }
 
-/// A stopping node awaits no route that replaces an owner that left. Its save holds its
-/// installation turn, so no such route reaches it before it stops, and when every node stops, none
-/// is published at all. A delivery that finds its owner gone on a stopping node therefore fails at
-/// once, as work that reaches a peer after that peer saved does, and the failure says why.
+/// A stopping node awaits no route that replaces an owner that left: when every node stops, none is
+/// published at all, and its save would wait for it without end. A delivery that finds its owner
+/// gone on a stopping node therefore fails at once, as work that reaches a peer after that peer
+/// saved does, and the failure says why.
 #[nervix_primitives::test(start_paused = true)]
 async fn a_stopping_node_fails_a_delivery_whose_owner_left_at_once() {
     let (runtime, services) = runtime_forwarding_to_a_departed_owner().await;

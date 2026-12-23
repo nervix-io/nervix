@@ -1517,6 +1517,7 @@ impl SessionServiceImpl {
                 "graceful shutdown ended an ingestor's session and cut the payloads its pause \
                  retained"
             ),
+            // Only a stop that ends at once cuts work in motion, and a save waits for all of it.
             StopCutReason::Enforcement => warn!(
                 domain = domain.as_str(),
                 entity_kind = %cut.entity.kind.as_ref(),

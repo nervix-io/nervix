@@ -1,4 +1,4 @@
-//! A place that races the planned move of its key's partition, explored under Shuttle.
+//! Places that race the planned move of their keys' partition, explored under Shuttle.
 //!
 //! Layer: test harness.
 //! - **Owns.** The invariants that the owner that keeps a partition knows every branch an asker was
@@ -8,6 +8,11 @@
 //!   Shuttle runner of the model harness.
 //! - **Must not know.** How the leader of a move drives its steps, how a question reaches another
 //!   node, or how a decision reaches the nodes that follow the partition.
+//!
+//! An asker needs few steps, so one that starts before the copy is nearly always answered before
+//! it. A second asker therefore starts after the copy, and the move ends only once an owner
+//! answered it. So in every schedule an asker meets the resting owner, and the end of the move
+//! races what that asker does next: it begins to watch the move, asks once more and waits.
 
 #![cfg_attr(
     nervix_lint,
@@ -17,6 +22,7 @@
 use meticulous::ResultExt as _;
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_models::{CoordinationIdentity, EntityGateTargets, NodeUnitRef};
+use nervix_primitives::task::JoinHandle;
 
 use super::super::{
     tests::{at, subject, tenant},
@@ -33,6 +39,35 @@ fn node(name: &str) -> ClusterNodeName {
 
 fn coordination() -> CoordinationIdentity {
     CoordinationIdentity::new(node("node-3"), 1, 1)
+}
+
+/// A branch as an entry point was given it, or as a registry or a copy of one names it.
+#[derive(Debug, PartialEq, Eq)]
+struct NamedBranch {
+    key: BranchKey,
+    incarnation: u64,
+}
+
+/// An entry point on `node-1` that asks for a branch with the first record of a key in hand.
+struct AskingEntryPoint {
+    placing: JoinHandle<NamedBranch>,
+    /// Whether an owner answered the entry point, whatever its answer was.
+    answered: watch::Receiver<bool>,
+}
+
+impl AskingEntryPoint {
+    async fn until_answered(&mut self) {
+        self.answered
+            .wait_for(|answered| *answered)
+            .await
+            .expect("the entry point asks until it has its branch");
+    }
+
+    /// The branch the entry point is given in the end. One left waiting is a deadlock, which
+    /// Shuttle reports.
+    async fn placed(self) -> NamedBranch {
+        self.placing.await.assured(MODEL_TASK_JOINS)
+    }
 }
 
 /// The two nodes of a planned move of the one partition: `node-1`, whose owner decides until the
@@ -111,17 +146,21 @@ impl MovingPartition {
         Ok(owner.place(key.clone(), at(2)).incarnation)
     }
 
-    /// Asks for a branch of `key` as an entry point on `node-1` does with the first record of the
-    /// key in hand, and returns the branch it was given.
-    async fn place(self, key: BranchKey) -> u64 {
+    /// Asks for a branch of `key` until an owner gives one, as an entry point on `node-1` does, and
+    /// says in `answered` when an owner answered.
+    async fn place(self, key: BranchKey, answered: watch::Sender<bool>) -> NamedBranch {
         loop {
             nervix_primitives::task::consume_budget().await;
             let placed = self
                 .source
-                .ask_partition_owner(|| self.ask_for_place(&key))
+                .ask_partition_owner(|| async {
+                    let answer = self.ask_for_place(&key).await;
+                    answered.send_replace(true);
+                    answer
+                })
                 .await;
             match placed {
-                Ok(incarnation) => return incarnation,
+                Ok(incarnation) => return NamedBranch { key, incarnation },
                 // The schedule changed between the entry point's look at it and the owner's lock.
                 // The entry point asks again after its retry interval.
                 Err(_) => nervix_primitives::task::yield_now().await,
@@ -129,9 +168,16 @@ impl MovingPartition {
         }
     }
 
-    /// Freezes the partition's drained unit on `node-1` and copies its registry, as the leader of
-    /// the move asks that node to.
-    async fn copy(&self) -> PersistedRuntimeStateEntry {
+    /// The first record of the tenant `name` reaches an entry point.
+    fn first_record_of(&self, name: &str) -> AskingEntryPoint {
+        let (answers, answered) = watch::channel(false);
+        let placing = nervix_primitives::task::spawn(self.clone().place(tenant(name), answers));
+        AskingEntryPoint { placing, answered }
+    }
+
+    /// Freezes the partition's drained unit on `node-1`, as the leader of the move asks that node
+    /// to.
+    fn freeze(&self) {
         let subject = subject();
         let drained = self.source.freeze_drained_ownership_handoff(
             &coordination(),
@@ -143,6 +189,12 @@ impl MovingPartition {
             drained.is_drained(),
             "no relay feeds a parametrizer, so its hold has nothing to wait for"
         );
+    }
+
+    /// Copies the frozen partition's registry on `node-1`, as the leader of the move asks that node
+    /// to.
+    async fn copy(&self) -> PersistedRuntimeStateEntry {
+        let subject = subject();
         self.source
             .copy_parametrizer_partition_for_move(
                 &coordination(),
@@ -183,8 +235,8 @@ impl MovingPartition {
     }
 }
 
-/// The branch of `key` that the owner on `runtime` knows.
-async fn known_branch(runtime: &Runtime, key: &BranchKey) -> Option<u64> {
+/// The branches the owner on `runtime` knows.
+async fn known_branches(runtime: &Runtime) -> Vec<NamedBranch> {
     let service = runtime
         .branch_partition_service(&subject())
         .expect("the node has a service of the partition");
@@ -194,29 +246,52 @@ async fn known_branch(runtime: &Runtime, key: &BranchKey) -> Option<u64> {
         .registry
         .snapshot_entries()
         .into_iter()
-        .find(|entry| entry.key == *key)
-        .map(|entry| entry.incarnation)
+        .map(|entry| NamedBranch {
+            key: entry.key,
+            incarnation: entry.incarnation,
+        })
+        .collect()
 }
 
-/// An entry point asks for a branch while the partition moves to another node. Wherever the place
-/// lands against the copy and the installation, the partition's next owner knows the branch the
-/// entry point was given. The hold of the move ends only after the place was answered, because a
-/// node may end it only once work that waits for that very place is done: the installation alone has
-/// to wake the entry point. An entry point left waiting is a deadlock, which Shuttle reports.
+/// The branches the copy of a registry names.
+fn copied_branches(copied: &PersistedRuntimeStateEntry) -> Vec<NamedBranch> {
+    decode_branch_lru_snapshot(&copied.payload)
+        .expect("the copy decodes")
+        .into_iter()
+        .map(|entry| NamedBranch {
+            key: entry.key.expect("a partition's branches have keys"),
+            incarnation: entry.incarnation,
+        })
+        .collect()
+}
+
+/// Two entry points ask for branches while the partition moves to another node, one of them as the
+/// registry is copied and one after that. Wherever their places land against the copy and the
+/// installation, the partition's next owner knows the branches they were given. The hold of the
+/// move ends only after both were answered, because a node may end it only once work that waits for
+/// those very places is done: the installation alone has to wake an entry point that waits.
 fn a_place_racing_a_committed_move() {
     shuttle::future::block_on(async {
         let nodes = MovingPartition::new();
-        let acme = tenant("acme");
-        let placing = nervix_primitives::task::spawn(nodes.clone().place(acme.clone()));
+        nodes.freeze();
+        let beside_the_copy = nodes.first_record_of("acme");
         let copied = nodes.copy().await;
+        let mut after_the_copy = nodes.first_record_of("globex");
+        after_the_copy.until_answered().await;
         nodes.commit(&copied);
-        let placed = placing.await.assured(MODEL_TASK_JOINS);
+        let placed = [
+            beside_the_copy.placed().await,
+            after_the_copy.placed().await,
+        ];
         nodes.release();
-        assert_eq!(
-            known_branch(&nodes.destination, &acme).await,
-            Some(placed),
-            "the next owner knows every branch an entry point was given"
-        );
+        let known = known_branches(&nodes.destination).await;
+        for branch in &placed {
+            assert!(
+                known.contains(branch),
+                "the next owner knows every branch an entry point was given: {branch:?} is not \
+                 among {known:?}"
+            );
+        }
     });
 }
 
@@ -225,34 +300,36 @@ fn shuttle_a_branch_placed_during_a_committed_move_is_known_to_the_next_owner() 
     check_interleavings(a_place_racing_a_committed_move);
 }
 
-/// An entry point asks for a branch while the partition is about to move, and the move is given up.
-/// The owner changes nothing while the move holds a copy of its registry, so a move that is given up
-/// leaves it as it was. The end of the hold then wakes the entry point, and the same owner gives it
-/// its branch.
+/// Two entry points ask for branches while the partition is about to move, one of them as the
+/// registry is copied and one after that, and the move is given up. The owner changes nothing while
+/// the move holds a copy of its registry, so a move that is given up leaves it as it was. The end of
+/// the hold then wakes an entry point that waits, and the same owner gives it its branch.
 fn a_place_racing_a_move_that_is_given_up() {
     shuttle::future::block_on(async {
         let nodes = MovingPartition::new();
-        let acme = tenant("acme");
-        let placing = nervix_primitives::task::spawn(nodes.clone().place(acme.clone()));
+        nodes.freeze();
+        let beside_the_copy = nodes.first_record_of("acme");
         let copied = nodes.copy().await;
-        let named_by_the_copy = decode_branch_lru_snapshot(&copied.payload)
-            .expect("the copy decodes")
-            .into_iter()
-            .find(|entry| entry.key.as_ref() == Some(&acme))
-            .map(|entry| entry.incarnation);
-        nervix_primitives::task::yield_now().await;
+        let mut after_the_copy = nodes.first_record_of("globex");
+        after_the_copy.until_answered().await;
         assert_eq!(
-            known_branch(&nodes.source, &acme).await,
-            named_by_the_copy,
+            known_branches(&nodes.source).await,
+            copied_branches(&copied),
             "the owner changes nothing while a move holds a copy of its registry"
         );
         nodes.release();
-        let placed = placing.await.assured(MODEL_TASK_JOINS);
-        assert_eq!(
-            known_branch(&nodes.source, &acme).await,
-            Some(placed),
-            "the owner that stays knows every branch an entry point was given"
-        );
+        let placed = [
+            beside_the_copy.placed().await,
+            after_the_copy.placed().await,
+        ];
+        let known = known_branches(&nodes.source).await;
+        for branch in &placed {
+            assert!(
+                known.contains(branch),
+                "the owner that stays knows every branch an entry point was given: {branch:?} is \
+                 not among {known:?}"
+            );
+        }
     });
 }
 

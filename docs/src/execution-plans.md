@@ -338,7 +338,9 @@ the background supervisor, a command, and a handler answering another node's req
 goes away stops waiting and cuts nothing short. That includes a handler the interconnect server
 drops when its requester's deadline passes and the requester resets the request, and a task an
 enforced stop ends at once. The next installation waits for the turn, so installations stay in
-order. Before it stops the runtime, terminal teardown takes the turn and keeps it, so the runtime
+order. A node that stops takes the turn and keeps it: its save does once everything the node runs
+rests ([Saving What The Node Holds](shutdown.md#saving-what-the-node-holds)), and terminal teardown
+does before it stops the runtime when no save ran. So the runtime
 never stops in the middle of an installation and none begins afterwards, even for a caller that
 checked the shutdown just before drain support ended. A stopped domain's teardown, once an
 installation began it, therefore always ends the domain's tasks, writes its final snapshot and

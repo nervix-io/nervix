@@ -499,6 +499,12 @@ node rules admit goes on waiting on the leader that follows. A leader that is tu
 answers another stopping node's request to move its units as a node that does not lead, so that
 node asks the leader that follows, within its own shutdown timeout.
 
+The end of a planned move's hold is no service work, because records wait behind the hold on every
+node that takes part, this one included, and its save waits for those. A leader whose move ends with
+its service work still releases the hold on every participant, and a participant that stops still
+ends its own once it runs what the move committed ([The Hold Of A Planned
+Move](control-plane.md#the-hold-of-a-planned-move)). Both go on until terminal teardown.
+
 The terminating node then stops new intake on **every** one of its ingestors, including endpoint and
 Syslog ingestors that serve on every node and ingestors whose scheduled owner did not move. Its
 generators stop producing. Intake never reopens: there is no resume path out of a shutdown.
@@ -583,10 +589,20 @@ execution, which writes its final checkpoints, so what the node holds is on its 
 save ends. It has no limit of its own: it waits only for work in motion, which ends on its own, and
 never for held work. The node logs `closed local intake; saving what this node holds` with the
 number of domains it runs as the save begins, `the work in motion on this node rests` once it does,
-and `this node saved what it holds` at the end, each with the time it took. While it runs, the save
-holds the node's installation turn: it waits for an installation of the committed state already
-under way, and none begins until it ends, so no unit is installed or restarted while the save stops
-the node's executions.
+and `this node saved what it holds` at the end, each with the time it took.
+
+**Installing until the node rests.** While its work comes to rest, the node goes on installing the
+committed state, because work in motion can wait for an installation. A record whose partition moved
+asks the partition's next owner only once this node installed that owner ([Moving a parametrizer
+partition](data-plane-concurrency.md#moving-a-parametrizer-partition)), and a relay a planned move
+closed opens again only once this node runs what the move committed ([The Hold Of A Planned
+Move](control-plane.md#the-hold-of-a-planned-move)). An installation can replace what a domain ran,
+so every domain comes to rest again after one that ended. Once all of them rest, the save takes the
+node's installation turn: it waits for the installation already under way, and none begins after it.
+Under the turn the save never waits for work in motion, which could wait for an installation in its
+turn. It looks at every domain again, and gives the turn back and drains on when work moved or an
+installation ended since the domains rested. Otherwise it keeps the turn for good, so no unit is
+installed or restarted while the save stops the node's executions.
 
 **Closing intake.** The stopping node closes its local ingestor intake at the start of the save.
 Kafka and other ingestors stop taking new input, and generators stop producing. A payload already
@@ -602,8 +618,9 @@ so a destination that is down cannot hold the save.
 
 **Letting the work in motion come to rest.** While the save runs, the node's relays, processors,
 emitters, and acknowledgement paths stay alive, and so do the supporting services that work
-depends on: the domain clock and its progress delivery, schedule activation, runtime-state
-replication and checkpoints, ownership-handoff coordination, and the interconnect listener and its
+depends on: the domain clock and its progress delivery, the installation and activation of the
+committed schedule, runtime-state replication and checkpoints, the end of the holds of planned
+moves, and the interconnect listener and its
 handlers. Work admitted before the listeners closed can therefore still take execution snapshots,
 wait on logical deadlines, and reach its emitters.
 
@@ -624,9 +641,7 @@ only while a drain observes it, so a save that registers afresh, as a newly appl
 emitter task that comes or goes makes it, flushes again while a domain holds work. A batch an ingestor's route hands to its branch execution
 stays counted until the root relay holds it, so the save never reads a node as resting while such a
 batch is on its way. The rows an ingestor decoded in `MODE NO ACK` count the same way until a flush
-handed them to their routes. Once the work rests, the save waits for every ingestor to finish
-confirming on its transport the positions its graph acknowledged, registered with the count of
-those confirmations, so the last one ending wakes it.
+handed them to their routes.
 
 An emitter force flush publishes a partial batch without waiting for either batching limit to be
 filled. Prepared attempts keep their original bytes and source members through the save. A
@@ -695,8 +710,14 @@ Each domain therefore advances independently through three states:
         +-----------------------------------+
 ```
 
+An installation that ended meanwhile sends every domain back to `Releasing`, and so does work in
+motion that becomes visible in a domain that rested, because the save goes on only once every domain
+rests at the same time.
+
 The save puts no time limit on this wait. A domain that never rests, because a step never returns
-or a disk stops answering, holds the save until the platform that supervises the node ends it.
+or a disk stops answering, holds the save until the platform that supervises the node ends it. So
+does a record that waits for the end of a planned move on a node cut off from the cluster's
+majority, because only the majority can say whether the move was committed.
 
 **What the save does not wait for.** Held work, which only a timer or further input could move,
 never holds the save open:
@@ -711,20 +732,27 @@ never holds the save open:
 - **Outstanding force-flush obligations.** They are the mechanism of the save, not work waiting
   inside it.
 
-**What the save cuts.** Once every domain rests, the node lets every publish on the wire run to its
-outcome: a retry can have begun one since the domain rested, and it ends when its destination
-answers or its client's own request deadline passes. It also lets every ingestor finish confirming
-on its transport the positions its graph acknowledged, such as a Kafka offset commit, which ends
-when the transport answers or the confirmation's own deadline passes, so a slow transport costs the
-save time, never a confirmation. It then records, domain by domain, what stopping
-the execution is about to cut, and reports each cut at `warn` with its `domain`,
-`entity_kind`, `entity`, `kind` and `items`:
+**Closing the sources.** Once every domain rests and no installation can begin, the save lets every
+ingestor finish confirming on its transport the positions its graph acknowledged, such as a Kafka
+offset commit. It registers with the count of those confirmations, so the last one ending wakes it.
+A confirmation ends when the transport answers or its own deadline passes, so a slow transport costs
+the save time, never a confirmation. The save then stops every ingestor. Other nodes go on sending
+records into this node's relays while it does, so it looks at every domain a second time, and gives
+the installation turn back and drains on when anything moved. From the look that finds every domain
+at rest until every task of every domain is told to stop, the save waits for nothing. No record can
+arrive in between and be left waiting for an installation that no longer comes, and no domain runs
+on, taking in what other nodes send it, while another one ends.
+
+**What the save cuts.** The last look shows held work alone: a publish that a retry put on the wire
+since the domains rested is work in motion, so the save drains on until its destination answers or
+its client's own request deadline passes. The held work whose kind has no saved form yet is cut as
+the executions stop, and the save reports each cut at `warn` with its `domain`, `entity_kind`,
+`entity`, `kind` and `items`:
 
 | Log message | Kinds | What was cut |
 | --- | --- | --- |
 | `graceful shutdown cut held work that has no saved form yet` | `required_wait_messages`, `emitter_undelivered`, `reorderer_rows`, `correlator_records`, `relay_batches`, `node_batches` | Held work whose kind has no saved form yet |
 | `graceful shutdown ended an ingestor's session and cut the payloads its pause retained` | `ingestor_pause_buffer` | Payloads an ingestor's quiesce buffer retained for a hold still open at the stop |
-| `graceful shutdown cut work that was still in motion as it saved` | `publish_on_the_wire`, `relay_admitting` | A publish a retry put on the wire after the publishes on the wire had ended, or a relay that took a batch while the node looked at what it would cut |
 
 What is cut is negatively acknowledged when the domain's execution stops: an ingestor with external
 acknowledgements redelivers it after the restart, and an ingestor in `MODE NO ACK` loses it. A
@@ -732,9 +760,9 @@ window's retained rows are not cut: the window confirmed them as it admitted the
 checkpoint keeps them. These are the same cuts, by the same kinds, as a completed domain stop's
 report names.
 
-**The final checkpoints.** The save then stops every domain's execution, as a completed domain
-stop's teardown stops it: each emitter finishes what its client holds within the domain drain
-timeout, every task ends, and every placement writes its final checkpoint.
+**The final checkpoints.** Every domain's execution then ends, one domain after another, as a
+completed domain stop's teardown ends it: each emitter finishes what its client holds within the
+domain drain timeout, every task ends, and every placement writes its final checkpoint.
 
 Each scheduled parametrizer partition has a background task that expires idle branches and
 publishes its branch table to follower nodes, and the task that offers the partition's registry to
@@ -848,8 +876,8 @@ A delivery from this node to a relay owner that left the cluster before the deli
 not work in motion for a stopping node. A node that serves holds such a delivery until failover
 installs the route that replaces that owner, as [Cancellation And Branch
 Changes](interconnect.md#cancellation-and-branch-changes) describes. A stopping node awaits no such
-route: when every node stops, failover publishes none, and the save holds the node's installation
-turn, so none would reach the node while it saves. Once this node's intake closes, such a delivery
+route: when every node stops, failover publishes none, and the save would wait for it without end.
+Once this node's intake closes, such a delivery
 therefore fails its rows at once, including one that was already waiting, so neither the node's
 moves nor its save wait for it.
 
@@ -986,8 +1014,10 @@ affected-entity set, and purpose; a retry succeeds only for the same identity an
 scope.
 
 No deadline ends the hold of a planned move once its participant drained, as [The Hold Of A
-Planned Move](control-plane.md#the-hold-of-a-planned-move) defines. A hold a terminating leader
-engaged on its peers can therefore outlive that leader's process. The leader that follows it, or the
+Planned Move](control-plane.md#the-hold-of-a-planned-move) defines. A terminating leader goes on
+ending the holds it engaged while it saves what it holds, and ends its own part of a move as every
+participant does. A hold it engaged on its peers can still outlive its process, when a peer does not
+answer before terminal teardown. The leader that follows it, or the
 process that resumes its leadership after a quick restart, ends it: each peer lets its part of the
 move go as soon as it runs what is committed of it.
 
@@ -1398,7 +1428,8 @@ is ending may still need it to judge the receiver gone. Gossip supervision stays
 cluster intentionally stops its gossip service.
 An installation of the committed state that one of those tasks, a service task or a request handler
 had begun is not cut short with it: it runs in a task of the runtime admission that holds the node's
-installation turn. Terminal teardown takes that turn and keeps it before it stops the runtime, so it
+installation turn. Terminal teardown takes that turn and keeps it before it stops the runtime,
+unless the node's save kept it already, so it
 first waits for the installation still under way and no other begins afterwards
 ([Installation And Publication](./execution-plans.md#installation-and-publication)). It then stops
 the runtime, failure detection, consensus, cluster membership, and the interconnect in that order,
@@ -1419,11 +1450,13 @@ the same way. Runtime teardown first closes the node's intake, as the save does 
 so the node admits no new work and a relay delivery that waits for the replacement of an owner that
 left the cluster, which it waits for only while its node runs on, ends at once: its rows are what
 terminal teardown cuts, and a generator or route flushing into such a relay as it stops never waits
-for a peer that has stopped. Stopping a domain's execution goes one domain at a time. Before it
-publishes the domain's stop, it gives every emitter the deadline by which the emitter finishes its
-emitter once the stop ends its task: the domain drain timeout from that moment, the same for every
-domain. It then publishes the domain's stop to its processors, emitters, generators, reingestors,
-and the placement tasks that replicate state at once, and then waits for the domain's tasks kind by
+for a peer that has stopped. It then stops every domain's ingestors, and after them tells every
+domain's execution to stop at the same moment, so no domain runs on, taking in what other nodes send
+it, while another one ends. Before it publishes the stops, it gives every emitter the deadline by
+which the emitter finishes its emitter once the stop ends its task: the domain drain timeout from
+the moment the teardown of the executions began, the same for every domain. It publishes each
+domain's stop to its processors, emitters, generators, reingestors, and the placement tasks that
+replicate state at once. It then waits for one domain at a time, and for the domain's tasks kind by
 kind: relay owners and materialized relay state, each of which is told to stop when its turn comes,
 then processors, emitters, generators, reingestors, and the placement tasks that replicate state. No
 task has a stop limit of its own: each is waited for until it has finished the work in its hands and

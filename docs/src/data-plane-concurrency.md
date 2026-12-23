@@ -1425,10 +1425,13 @@ explores a request that falls into a flush under way.
 
 A node's save waits for every domain it runs with one registration of this kind for each domain,
 made afresh before each look at them, so work that leaves any of them wakes the save's next look.
+The registration also follows the count of schedule applications that ended on the node, those that
+failed part way included. An application can replace what a domain ran, so the save's domains drain
+again after each.
 The report a node owes a stop's owner waits for an announcement of every change of the node's stop
-ledgers, registered before it reads its own, and a completed stop's teardown and a save's last
-step wait for their counts, the publishes on the wire and the transport confirmations of the
-domain's acknowledgement roots, with the same observer bit. The Shuttle checks
+ledgers, registered before it reads its own. A completed stop's teardown waits for the count of the
+publishes on the wire, and a save that closes its sources for the count of the transport
+confirmations of each domain's acknowledgement roots, with the same observer bit. The Shuttle checks
 `shuttle_a_stop_release_question_announces_its_node_quiet_once_its_last_publish_ends`,
 `shuttle_a_stop_release_question_reads_again_when_an_emitter_begins_a_retry`,
 `shuttle_a_stop_settle_question_answers_once_the_confirming_generation_completes`,
@@ -2121,7 +2124,11 @@ runs it. Whoever asked keeps what it holds and asks again once the move ended:
   branch in use if the old owner had gone on taking its activity.
 - **A processor unit** parks the batch whose activity it reports, as [Control Commands Beside Data
   Work](#control-commands-beside-data-work) describes. The unit holds keys of the moving partition
-  alone, so no other partition waits with it.
+  alone, so no other partition waits with it. A unit that is told to end meanwhile, by the stop of
+  its domain, its handover or its drop, asks once more and then hands the batch to its branch
+  without a recorded activity. Its end must not wait for the move, because its node can be waiting
+  for that very end before it installs the next owner. The branch's idle time then runs from the
+  activity its owner recorded last.
 - **A partition that claims a key** from a resting one lets go of its own owner before it answers,
   so it never holds that lock while another partition moves. Two partitions that claim from each
   other can therefore both be copied. The claim is retried like any claim step that was not ready.
@@ -2129,9 +2136,14 @@ runs it. Whoever asked keeps what it holds and asks again once the move ended:
   the reports that waited for the move time to arrive before the next scan.
 
 A committed move and one that is given up end the wait in different ways, so an asker waits for
-whichever comes first. A committed move gives the partition its next owner through a schedule, and
-each node installs its partition services as the first step of that change, before the change waits
-for anything the node still has in hand. A move that is given up changes no schedule, and only the
+whichever comes first. A committed move gives the partition its next owner through a schedule. A
+node that applies one to a running domain installs that owner's service before anything else of it:
+before it drops an entity, stops one it replaces, or fences a relay, because each of those can wait
+for a batch or a record that waits for this very owner. When the rest of the change fails and the
+node goes back to what it ran, the service stays: the committed schedule names that owner whatever
+becomes of this attempt, and other nodes may have been told already what it decided.
+
+A move that is given up changes no schedule, and only the
 nodes that take part in it hear that its hold ended. The asker therefore also follows the node whose
 owner rests, which counts the holds it releases ([Following Released
 Holds](./interconnect.md#following-released-holds)). It asks once more after it began to watch both,
@@ -2139,12 +2151,21 @@ because the move can have ended before that, and from then on only after one of 
 asker that cannot follow the node takes the refusal like any other: it reports it and asks again at
 its retry cadence.
 
+A node that stops goes on installing the committed schedule and ending the holds of planned moves
+until everything it runs rests, so what waits for a move on it goes on as it does on any node
+([Saving What The Node Holds](shutdown.md#saving-what-the-node-holds)). A domain's stop removes its
+execution before its parts have ended, and those parts can still hold records to ask about. They ask
+through the partition services the node keeps installed until the last part has ended. A node cut
+off from the cluster's majority learns of neither end of a move, so what waits there goes on once
+the node reaches the majority again.
+
 The Shuttle checks
 `shuttle_a_branch_placed_during_a_committed_move_is_known_to_the_next_owner` and
-`shuttle_a_branch_placed_while_a_move_is_given_up_is_known_to_the_owner_that_stays` race a place
-against the copy and the end of the move. The owner tests beside them hold the registry to the copy
-for each decision named above, and `tests/features/cluster/parametrizer_partition_move.feature`
-drains a node while new and known keys arrive.
+`shuttle_a_branch_placed_while_a_move_is_given_up_is_known_to_the_owner_that_stays` race two places,
+one beside the copy and one after it, against the end of the move. The owner tests beside them hold
+the registry to the copy for each decision named above, and
+`tests/features/cluster/parametrizer_partition_move.feature` drains a node while new and known keys
+arrive.
 
 ### Replica catch-up
 
@@ -4941,11 +4962,24 @@ terminal teardown takes the turn through `finish_installations` and keeps it. Ke
 caller can check the shutdown just before drain support ends and ask for the turn only after
 teardown has taken it, and a turn given back would let that caller begin a section while the runtime
 stops. The check found exactly that schedule while `finish_installations` still released the turn.
+
+A stopping node's save keeps the turn through `save_ending_installations` instead, before it stops
+any execution, and teardown then finds it kept. The work the save waits for can itself wait for an
+installation, so the save drains without the turn, takes it only once everything rests, and then
+looks without waiting: when work moved or an application ended meanwhile, it gives the turn back and
+drains on ([Saving What The Node Holds](shutdown.md#saving-what-the-node-holds)).
+`shuttle_a_save_lets_installations_begin_until_its_node_rests_and_none_afterwards` in
+`src/application/runtime_admission_shuttle_tests.rs` races the production save against an
+installation that a record the node holds waits for, and against another one that installs a domain
+with a record of its own. The save never keeps the first one waiting, it ends with no record in
+motion and no domain running, and no installation begins after it. A save that drains under the turn
+is a deadlock, which Shuttle reports.
+
 `shuttle_an_installation_whose_caller_goes_away_ends_before_the_next_turn_and_the_runtime_stop` in
 `src/application/runtime_admission_shuttle_tests.rs` explores two callers racing that teardown, one
 of which goes away at any moment while it waits for the turn or for its section. Every section that
 began ends, two sections never overlap, none begins after the runtime stopped, and the runtime stops
-only after the last section ended. This is a control-plane ordering check without a memory-ordering
+only after the last section ended. Both are control-plane ordering checks without a memory-ordering
 claim. The turn is an async mutex, outside Deloxide's tracked-lock detection. The owner test in
 `src/application/session_service/tests/abandoned_installation.rs` and the public
 `@abandoned_installation` scenario cover the stopped domain's teardown that a dropped drain-status
@@ -5061,7 +5095,7 @@ A family of names means each member runs independently through the recipe.
 | Rust client domain clock restoration (`crates/client-core/src/domain_clock.rs`) | `shuttle_a_detach_racing_a_restoration_leaves_no_attachment_of_its_clock` races a detach of an interrupted clock against the production restoration decision, with a modeled session that serves both in the order it receives them and applies each reply through the production owner: once the detach is answered the session holds no attachment of the clock and the client does not follow it, whether the restoration attached first, waited for the detach, or found the clock released. `shuttle_a_reader_racing_the_end_of_its_session_reads_the_interruption_before_restoring` races the end of the session holding an attachment against the production decision of a reader waiting for clock events, which registers for the next change and then decides under one lock between an unread event, a restoration and a wait: the reader reads the interruption, found unread or after the end woke it, and never decides to restore the clock while the interruption is unread. It fails under a decision that reads the unread events and the clocks awaiting restoration under two acquisitions, which lets the end land between them. |
 | Rust client subscription restoration (`crates/client-core/src/subscriptions.rs`) | `shuttle_a_restoration_ended_for_good_racing_a_deletion_releases_the_name` races the application's deletion of a subscription against the production owner ending its restoration for good, as the restoration follower does when the server refuses it because its relay is gone or was redefined: whichever lands first, the deletion never asks the server about a subscription nothing opened, the deleted subscription leaves no event for the application, and its name opens again once the deletion completes. |
 | Relay branch following (`src/runtime/relay_branch_following_shuttle_tests.rs`, `src/runtime/relay_state_task_tests.rs`) | `shuttle_an_observer_reads_every_table_publication_whole_and_never_an_older_one` races a parametrizer partition's publications, which create a branch, remove one and create it again, against an observer that reads the node's table throughout: every read is a table the owner published whole and never older than one the observer read before. `shuttle_a_relay_owner_keeps_no_part_or_channel_of_a_branch_its_partition_removed` races the publication of a branch's removal against the relay owner's fan-out of a batch of that branch: once the owner has followed the removal it holds no part of the branch, and the branch's channels on the node have ended, whether the batch made a part the removal ended or came after the removal and ended its own channels. `shuttle_a_materialized_relay_keeps_no_row_of_a_branch_its_partition_removed` races the same removal against a materialized relay unit's write of the branch's row: once the unit has followed the removal it holds no row of the branch. |
-| Moving parametrizer partition (`src/runtime/parametrizer_partition/planned_move.rs`, `planned_move_shuttle_tests.rs`) | `shuttle_a_branch_placed_during_a_committed_move_is_known_to_the_next_owner` races an entry point's place for a new key against the production freeze, copy and installation of a planned move, on a source and a destination node: whichever owner answers, the partition's next owner knows the branch, and a place that met the resting owner is woken by the installed schedule alone, before the hold ends. `shuttle_a_branch_placed_while_a_move_is_given_up_is_known_to_the_owner_that_stays` races the same place against the copy and the release of the hold: the owner that stays knows the branch, and a waiter no release wakes is a deadlock. Neither sends anything between nodes; the owner tests connect a second node. |
+| Moving parametrizer partition (`src/runtime/parametrizer_partition/planned_move.rs`, `planned_move_shuttle_tests.rs`) | `shuttle_a_branch_placed_during_a_committed_move_is_known_to_the_next_owner` races the places of two entry points, each for a new key, against the production copy and installation of a planned move, on a source and a destination node. The first races the copy. The second starts after it, and the schedule is installed once an owner answered it, while it begins to watch the move, asks again or waits: whichever owner answers, the partition's next owner knows both branches, and a place that met the resting owner is woken by the installed schedule alone, before the hold ends. `shuttle_a_branch_placed_while_a_move_is_given_up_is_known_to_the_owner_that_stays` races the same two places against the copy and the release of the hold: the owner changes nothing while the move holds the copy, the owner that stays knows both branches, and a waiter no release wakes is a deadlock. Neither sends anything between nodes; the owner tests connect a second node. |
 | Released holds of planned moves (`src/runtime/handoff_releases.rs`, `handoff_releases_shuttle_tests.rs`) | `shuttle_a_release_reaches_a_waiter_that_joined_while_another_left` lets one waiter leave the node it follows, before the node's first answer or after it, while another joins, and then releases a hold: the later waiter learns of exactly that release, whether it joined the follower that was about to leave or started one of its own. The follower asks the other node's count directly; the owner tests carry its question between two nodes and restart the asked one. |
 | Partition services of a failed schedule (`src/runtime/parametrizer_partition/install.rs`, `install_shuttle_tests.rs`) | `shuttle_a_service_put_back_by_a_failed_schedule_is_found_all_along` races a look for the service of a partition epoch against the rollback of a schedule that had begun the next epoch and set that service aside. The service is back in its place before it leaves the one it was set aside in, and a look that finds it in neither looks at the first place once more, so neither a question nor the partition's maintenance ever takes the partition for gone. |
 | Kafka canonical starts (`src/runtime/kafka_start.rs`, `src/runtime/kafka_offset_state.rs`) | `shuttle_a_start_racing_ownership_capture_finishes_before_the_cut_or_is_refused` exercises startup admission and capture under the same cold mutex and published ownership freeze. `shuttle_pending_start_seeds_survive_commits_acknowledgements_and_late_candidates` retains another unit's exact seed while the coordinator commits, an adopter releases its slice and a delayed initializer offers a different cut. These checks cover owner interleavings; the mutex and offer publication are outside ordinary record commits. |

@@ -2116,7 +2116,7 @@ admits the batch once it owns the unit, within the delivery's admission bound an
 keeps the delivery open. A route that names a different live owner is refused.
 
 A node that stops awaits no such route: when every node stops, failover publishes none,
-and the node's save holds its installation turn, so none would reach it while it saves. Once the
+and the node's save would wait for it without end. Once the
 node's intake closes, a delivery that finds its owner gone, or already waits because of that, fails
 its rows at once, as work that reaches a peer after that peer saved is negatively acknowledged; see
 [Saving What The Node Holds](shutdown.md#saving-what-the-node-holds). A delivery that

@@ -33,7 +33,7 @@ use nervix_models::{
     AckMode, ClusterNodeIncarnation, ClusterSchedule, CoordinationIdentity, CreateParametrizer,
     CreateSchema, DataPlaneSettings, EntityGateTargets, Model, NodeSchedule, NodeUnitRef,
     OwnershipStateRecoveryOutcome, OwnershipTransition, ParametrizerPartitionEpoch,
-    ParametrizerPartitions, ParseAsType, PartitionTransition, ResolvedParametrization,
+    ParametrizerPartitions, ParseAsType, PartitionTransition, RelayName, ResolvedParametrization,
     ResolvedParametrizerPartitions, ScheduledDomain, SchemaField, StateInspectionBranchSelection,
 };
 use nervix_primitives::{
@@ -52,7 +52,7 @@ use crate::{
     runtime::{
         BranchTemplate, EntityGateLease, ProcessorRuntimeContext, ProcessorUnitRead,
         RelayBroadcast, RelayDispatchGate, RelayRecordBatch, RelayRuntimeFanIn, RuntimeEnvironment,
-        RuntimeSettings, ScheduledNodeTask, decode_branch_lru_snapshot,
+        RuntimeSettings, ScheduledNodeTask, ScheduledStateAssignment, decode_branch_lru_snapshot,
         processor_branch_task::spawn_processor_node_runtime,
         test_fixtures::{
             ReleaseQuestions, attach_loopback_cluster_over, connect_transports, domain,
