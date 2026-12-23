@@ -397,6 +397,8 @@ pub(super) fn staging(executor: &Executor) -> (tempfile::TempDir, SnapshotStagin
 
 impl ReordererCopy {
     /// The bytes the store takes.
+    ///
+    /// Non-security BLAKE3: checks that a sealed test copy reads back as the bytes it recorded.
     pub(super) fn into_bytes(self) -> Vec<u8> {
         match self {
             Self::Resident { payload, .. } => payload,
