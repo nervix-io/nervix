@@ -238,7 +238,7 @@ impl CompiledWindowRoute {
         let CompiledArguments {
             program: argument_program,
             demands,
-        } = CompiledArguments::compile(program, schemas.input, options)?;
+        } = CompiledArguments::compile(program, schemas.input, schemas.input_sensitivity, options)?;
         let mut bindings = vec![
             CompileBinding::readonly(INPUT_NAMESPACE, StdArc::clone(schemas.input))
                 .with_sensitivity(schemas.input_sensitivity.clone()),
@@ -456,24 +456,34 @@ impl CompiledArguments {
         }
     }
 
+    /// Compile every aggregate argument of `program` over `input`, whose sensitive fields
+    /// `sensitivity` names. An argument that reads one is a sensitive column, and an error of a
+    /// conversion inside an argument shows the value of any other field.
     fn compile(
         program: &WindowAggregateProgram,
         input: &StdArc<Schema>,
+        sensitivity: &SchemaSensitivity,
         options: &CompileOptions,
     ) -> Result<Self, Report<WindowRouteCompileError>> {
         let argument_program = Self::argument_program(program);
+        let input = CompileBinding::readonly(INPUT_NAMESPACE, StdArc::clone(input))
+            .with_sensitivity(sensitivity.clone());
         let inferred = infer_set_expr_types_for_bindings_with_udfs(
             &argument_program,
             [
                 CompileBinding::writeonly(WINDOW_ARGUMENT_NAMESPACE, StdArc::new(Schema::empty())),
-                CompileBinding::readonly(INPUT_NAMESPACE, StdArc::clone(input)),
+                input.clone(),
             ],
             options.udf_signatures.clone(),
         )
         .change_context(WindowRouteCompileError::ArgumentInference)?;
         let mut types = BTreeMap::new();
         let mut fields = Vec::with_capacity(inferred.len());
+        let mut sensitive_arguments = Vec::new();
         for inferred in inferred {
+            if inferred.sensitive {
+                sensitive_arguments.push(inferred.field.clone());
+            }
             fields.push(Field::new(
                 inferred.field.clone(),
                 inferred.data_type.clone(),
@@ -525,10 +535,10 @@ impl CompiledArguments {
         let compiled = compile_program_with_options_for_bindings_with_sensitivity(
             &argument_program,
             StdArc::clone(&output_schema),
-            SchemaSensitivity::default(),
+            SchemaSensitivity::from_sensitive_fields(sensitive_arguments),
             [
                 CompileBinding::writeonly(WINDOW_ARGUMENT_NAMESPACE, output_schema),
-                CompileBinding::readonly(INPUT_NAMESPACE, StdArc::clone(input)),
+                input,
             ],
             explicit_output_options(options),
         )
@@ -808,9 +818,13 @@ mod tests {
         assert_eq!(fields[0].data_type, DataType::Int64);
         assert!(fields[0].nullable);
         assert_eq!(fields[1].data_type, DataType::Utf8);
-        let compiled =
-            CompiledArguments::compile(&program.inner, &readings(), &CompileOptions::default())
-                .expect("the execution argument program still compiles");
+        let compiled = CompiledArguments::compile(
+            &program.inner,
+            &readings(),
+            &sensitivity,
+            &CompileOptions::default(),
+        )
+        .expect("the execution argument program still compiles");
         let saved = argument_snapshot_schema(&compiled.demands);
         for (index, (field, saved)) in fields.iter().zip(saved.fields()).enumerate() {
             assert_eq!(saved.name(), &argument_snapshot_column(index));

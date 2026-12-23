@@ -6200,6 +6200,17 @@ test-chaos-iceberg-commit-drop:
 test-chaos-paused-subscriber:
     exec bash scripts/chaos/tests/paused-subscriber-self-test.sh
 
+# Run the state-defaults option checks, its expected results and its strict verdict without the other
+# external harness checks.
+test-chaos-state-defaults:
+    exec bash scripts/chaos/tests/state-defaults-self-test.sh
+
+# Run the slow-replica option checks, its overlay, its expected results, its readings of the graph's
+# placement, the checkpoints and the hold, its strict verdict and the size rule of its storage
+# without the other external harness checks. Rendering the overlay needs the Docker CLI but no daemon.
+test-chaos-slow-replica:
+    exec bash scripts/chaos/tests/slow-replica-self-test.sh
+
 # Run the kept-connections option checks, its record generator, its statements, its client's
 # connections mode and its verdict without the other external harness checks.
 test-chaos-kept-connections:
@@ -6246,16 +6257,18 @@ coverage-chaos-rate-probe:
     fi
     kcov --clean --include-path={{ quote(invocation_directory() / "scripts/chaos/link-degradation.sh") }},{{ quote(invocation_directory() / "scripts/chaos/tests/rate-probe-self-test.sh") }} {{ quote(cargo_target_dir / "chaos-rate-probe-coverage") }} scripts/chaos/tests/rate-probe-self-test.sh
 
-# Regenerate the prebuilt WASM guest the stateful chaos scenarios upload, after a guest ABI change.
-# The chaos runner itself never builds guest code; `cargo test --package nervix-wasm` checks that
-# the checked-in module still equals what this writes.
+# Regenerate the prebuilt WASM guests the chaos scenarios upload, after a guest ABI change: the
+# branch-counting guest and the row-holding guest. The chaos runner itself never builds guest code;
+# `cargo test --package nervix-wasm` checks that each checked-in module still equals what this writes.
 chaos-wasm-fixture:
     cargo test --package nervix-wasm --test chaos_branch_counter -- --ignored write_the_branch_counter_module
+    cargo test --package nervix-wasm --test chaos_row_holder -- --ignored write_the_row_holder_module
 
-# Check that the checked-in chaos guest equals what `chaos-wasm-fixture` writes, and drive it through
-# the host for its per-branch counts and its restore from saved state, as `just test` does.
+# Check that both checked-in chaos guests equal what `chaos-wasm-fixture` writes, and drive each
+# through the host for its per-branch counts, the rows it holds and its restore from saved state, as
+# `just test` does.
 test-chaos-wasm-fixture:
-    cargo test --package nervix-wasm --test chaos_branch_counter
+    cargo test --package nervix-wasm --test chaos_branch_counter --test chaos_row_holder
 
 server *args: build-deps generate-dev-tls
     NERVIX_NODE_ID="${NERVIX_NODE_ID:-node-1}" \

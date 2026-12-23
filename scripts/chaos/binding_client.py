@@ -29,6 +29,8 @@ def publish_records(producer, records, *, build, cancel, emit, before_record, in
                  "result": result}
         if result == "processing_failed":
             event.update(failure=enum_name(outcome.failure), message=outcome.message)
+        elif result == "not_admitted":
+            event.update(refusal=enum_name(outcome.refusal), message=outcome.message)
         emit(event)
         if interval:
             time.sleep(interval)
