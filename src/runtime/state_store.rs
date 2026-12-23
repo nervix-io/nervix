@@ -34,7 +34,7 @@ use nervix_primitives::{
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use thiserror::Error;
 
-use super::{Arc, BranchKey, StdArc, WasmGuestState};
+use super::{Arc, BranchKey, StdArc};
 
 mod backup;
 pub(super) mod checkpoint_reader;
@@ -48,6 +48,7 @@ pub(in crate::runtime) use keys::StoredPlacement;
 use keys::stored_placement;
 mod maintenance;
 mod preparation_records;
+mod shared_snapshot;
 pub(super) mod staging_signals;
 
 #[cfg(test)]
@@ -1055,6 +1056,13 @@ struct SelectedCheckpoint {
     chunks: Option<CheckpointMetadata>,
 }
 
+/// Where a placement takes a new checkpoint: its key in the domain's active namespace, and what
+/// the header there selects now.
+struct ReplaceableCheckpoint {
+    key: Vec<u8>,
+    selected: SelectedCheckpoint,
+}
+
 impl LatestSnapshotWriter {
     fn write_owned_snapshot(
         &self,
@@ -1062,38 +1070,56 @@ impl LatestSnapshotWriter {
         snapshot: PersistedRuntimeStateEntry,
     ) -> error_stack::Result<bool, RuntimePersistenceError> {
         self.with_installation(|| {
-            let namespace = backup::active_namespace(
-                &self.namespace_view,
-                &self.restore_publications,
-                &placement.domain,
-            )?;
-            let view = self.db.snapshot();
-            if namespace
-                != backup::active_namespace(&view, &self.restore_publications, &placement.domain)?
-            {
+            let Some(replaced) = self.replaceable(placement, snapshot.revision())? else {
                 return Ok(false);
-            }
-            let key = namespace.key(placement)?;
-            let current = self.selected(&view, &key)?;
-            if current
-                .revision
-                .is_some_and(|revision| revision > snapshot.revision())
-            {
-                return Ok(false);
-            }
-            self.select_payload(&key, current, snapshot)?;
+            };
+            self.select_payload(&replaced.key, replaced.selected, snapshot)?;
             Ok(true)
         })
     }
 
+    /// Where `placement` takes a checkpoint at `revision`, or `None` when it takes none: the
+    /// stored one is newer, or a restore published another namespace for the domain after this
+    /// writer pinned its own. A periodic write can finish after a backup's forced publication, so
+    /// the greater revision stays even when their blocking calls complete in the opposite order.
+    /// Runs under the installation barrier.
+    fn replaceable(
+        &self,
+        placement: &RuntimeStatePlacement,
+        revision: CheckpointRevision,
+    ) -> error_stack::Result<Option<ReplaceableCheckpoint>, RuntimePersistenceError> {
+        let namespace = backup::active_namespace(
+            &self.namespace_view,
+            &self.restore_publications,
+            &placement.domain,
+        )?;
+        let view = self.db.snapshot();
+        if namespace
+            != backup::active_namespace(&view, &self.restore_publications, &placement.domain)?
+        {
+            return Ok(None);
+        }
+        let key = namespace.key(placement)?;
+        let selected = self.selected(&view, &key)?;
+        if selected.revision.is_some_and(|stored| stored > revision) {
+            return Ok(None);
+        }
+        Ok(Some(ReplaceableCheckpoint { key, selected }))
+    }
+
+    #[cfg(any(test, feature = "benchmarks"))]
     fn write_latest_snapshot(
         &self,
         placement: &RuntimeStatePlacement,
         lsm: u64,
         payload: &[u8],
     ) -> error_stack::Result<(), RuntimePersistenceError> {
-        self.write_latest_snapshot_checked(placement, lsm, payload, false)
-            .map(|_| ())
+        self.write_latest_snapshot_in_line(
+            placement,
+            CheckpointRevision::new(placement.checkpoint_lineage.current(), lsm),
+            payload,
+        )
+        .map(|_| ())
     }
 
     /// Write `entry` as the latest snapshot of `placement` whatever revision the placement held
@@ -1116,56 +1142,19 @@ impl LatestSnapshotWriter {
         })
     }
 
-    fn write_latest_snapshot_checked(
-        &self,
-        placement: &RuntimeStatePlacement,
-        lsm: u64,
-        payload: &[u8],
-        require_newer: bool,
-    ) -> error_stack::Result<bool, RuntimePersistenceError> {
-        self.write_latest_snapshot_checked_in_line(
-            placement,
-            CheckpointRevision::new(placement.checkpoint_lineage.current(), lsm),
-            payload,
-            require_newer,
-        )
-    }
-
-    fn write_latest_snapshot_checked_in_line(
+    fn write_latest_snapshot_in_line(
         &self,
         placement: &RuntimeStatePlacement,
         revision: CheckpointRevision,
         payload: &[u8],
-        require_newer: bool,
     ) -> error_stack::Result<bool, RuntimePersistenceError> {
         self.with_installation(|| {
-            let namespace = backup::active_namespace(
-                &self.namespace_view,
-                &self.restore_publications,
-                &placement.domain,
-            )?;
-            if namespace
-                != backup::active_namespace(
-                    &self.db.snapshot(),
-                    &self.restore_publications,
-                    &placement.domain,
-                )?
-            {
+            let Some(replaced) = self.replaceable(placement, revision)? else {
                 return Ok(false);
-            }
-            let placement_key = namespace.key(placement)?;
-            // A periodic encode can finish after the backup's forced publication. Preserve the
-            // greater revision even when their blocking calls complete in the opposite order.
-            let current = self.selected(&self.db.snapshot(), &placement_key)?;
-            if current
-                .revision
-                .is_some_and(|current| current > revision || require_newer && current == revision)
-            {
-                return Ok(false);
-            }
+            };
             self.select_payload(
-                &placement_key,
-                current,
+                &replaced.key,
+                replaced.selected,
                 PersistedRuntimeStateEntry {
                     lineage: revision.lineage,
                     lsm: revision.lsm,
@@ -1243,6 +1232,7 @@ impl LatestSnapshotWriter {
             &self.checkpoint_chunks,
             &chunk_prefix(placement_key, &metadata),
             &entry.payload,
+            &mut || Ok(()),
         )?;
         self.select_header(
             placement_key,
@@ -2204,12 +2194,7 @@ impl RuntimeStateStore {
         snapshot: &PersistedRuntimeStateEntry,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
         let writer = self.latest_snapshot_writer();
-        writer.write_latest_snapshot_checked_in_line(
-            placement,
-            snapshot.revision(),
-            &snapshot.payload,
-            false,
-        )?;
+        writer.write_latest_snapshot_in_line(placement, snapshot.revision(), &snapshot.payload)?;
         writer.persist(PersistMode::Buffer)
     }
 
@@ -2220,12 +2205,7 @@ impl RuntimeStateStore {
         snapshot: &PersistedRuntimeStateEntry,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
         let writer = self.latest_snapshot_writer();
-        writer.write_latest_snapshot_checked_in_line(
-            placement,
-            snapshot.revision(),
-            &snapshot.payload,
-            false,
-        )?;
+        writer.write_latest_snapshot_in_line(placement, snapshot.revision(), &snapshot.payload)?;
         writer.persist(PersistMode::SyncAll)
     }
 
@@ -2253,34 +2233,6 @@ impl RuntimeStateStore {
             })
             .await
             .change_context(RuntimePersistenceError::StorageExecution)?
-    }
-
-    /// Write the guest state a WASM processor branch checkpointed under `placement`, and return
-    /// once it is on stable storage.
-    ///
-    /// A branch checkpoints after every guest callback, so the write runs as an ordinary blocking
-    /// call instead of on the async worker driving the branch, and shares the saved buffer rather
-    /// than receiving a copy of it. Its synchronization is shared with every other durable write
-    /// in flight on this node.
-    pub(in crate::runtime) async fn persist_wasm_checkpoint(
-        &self,
-        placement: &RuntimeStatePlacement,
-        saved: StdArc<WasmGuestState>,
-    ) -> error_stack::Result<(), RuntimePersistenceError> {
-        let writer = self.latest_snapshot_writer();
-        let placement = placement.clone();
-        let reservation = self
-            .executor
-            .reserve_admission(MemoryClass::Bulk)
-            .await
-            .change_context(RuntimePersistenceError::StorageAdmission)?;
-        self.executor
-            .run_blocking(reservation, move |_charge, _cancellation| {
-                writer.write_latest_snapshot(&placement, saved.revision(), saved.bytes())
-            })
-            .await
-            .change_context(RuntimePersistenceError::StorageExecution)??;
-        self.synchronize().await
     }
 
     /// Write the state of a key that moved here from another unit of its entity as the latest

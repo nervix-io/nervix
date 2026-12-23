@@ -496,7 +496,7 @@ each job's memory and gives it the cancellation it checks between its bounded un
 cannot yield runs in the form [Where CPU work runs](#where-cpu-work-runs) gives it
 (`Executor::run`, or `Executor::run_behind` for a job always behind a semaphore). Operator-supplied
 code the node cannot bound, a Roto UDF call, a JAQ transformation or response-arm program, an
-inferencer's model run or the scratch WASM guest a state inspection renders a committed checkpoint
+inferencer's model run or the scratch WASM guest a state inspection renders a branch's newest save
 on, runs behind the data-path semaphore (`CpuSemaphore::DataPath`). It has one permit for each CPU by default, so a graph of such
 work can use the whole machine, and a program that never returns holds only the permit it took.
 Password hashing and verification run behind the password semaphore, which has one permit by

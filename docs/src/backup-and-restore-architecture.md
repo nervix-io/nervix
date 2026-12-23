@@ -324,7 +324,7 @@ client's download rate lengthens a freeze.
 
 ### The Capture Fence
 
-Branch lifecycle publications, Kafka offset commits and WASM checkpoints register on a per-domain
+Branch lifecycle publications, Kafka offset commits and WASM guest saves register on a per-domain
 generation before they change what they have published. When a quiesced capture starts on an owner,
 it closes that generation and waits for every publisher registered before the close to leave; a
 publisher that arrives afterwards waits for the next generation. Every publication that registered
@@ -370,22 +370,21 @@ Each deduplicator and window branch publishes on that request: a deduplicator it
 window its retained rows when they changed. The archive records a quiesced cut's window as a final
 copy, because the drained domain gave the window nothing to confirm after it; a live or stopped
 capture archives the copy kind the branch last published, final or running with the domain time it
-was published at. A WASM branch publishes nothing and its guest is not
-asked to save: the checkpoint that completed its last callback already holds its guest state on the
-owner and on every replica it named, so the cut archives that save as the state store holds it.
-Saving the guest again would hold the frozen domain while the new save reached those replicas.
-A live capture requests publication only from inferencer primaries, including their current branch
-lifecycles, so newly active branches do not depend on the periodic snapshot interval. Intake keeps
-running and those branch publications need not describe one quiesced moment.
-Capture then runs as one storage job:
+was published at. A WASM branch publishes nothing for the cut and its guest is not asked to save:
+the save that ended its last callback is already its newest one, and the cut takes it from the state
+store when that holds it and from the owner's memory otherwise. A live capture requests publication
+only from inferencer primaries, including their current branch lifecycles, so newly active branches
+do not depend on the periodic snapshot interval. Intake keeps running and those branch publications
+need not describe one quiesced moment. Capture then runs as one storage job:
 
 1. A quiesced capture closes the domain's capture fence.
 2. Every Kafka offset state and branch lifecycle checkpoint assigned to the node is sealed into the
    state store and synchronized to disk. A lifecycle that has not published its first checkpoint
    contributes none.
-3. One database snapshot lists the domain's checkpoints by placement and stored size without reading
-   their payloads; WASM guest saves are already durable in it. Everything the capture reads later
-   comes from this snapshot, however late it is read.
+3. The cut keeps the newest save of every WASM branch whose save the store does not hold yet, by
+   sharing it with the branch. One database snapshot then lists the domain's checkpoints by
+   placement and stored size without reading their payloads. Everything the capture later reads from
+   the store comes from this snapshot, however late it is read.
 4. A branch lifecycle is read only when a WASM, deduplicator, window or inferencer branch of its entity needs a
    typed key, one lifecycle at a time, and only the needed keys are kept. A branch its lifecycle no
    longer holds was evicted and contributes nothing, even when its checkpoint remains for local
@@ -394,6 +393,8 @@ Capture then runs as one storage job:
    published, each superseding its stored checkpoint, and the fresh materialized relay generations
    it captures under each relay's assignment barrier. A stopped domain contributes stored
    checkpoints only, materialized relays included.
+   A guest save the cut kept in step 3 supersedes its stored checkpoint in either case: a stopped
+   domain still holds one when its last write failed.
 6. Each selected state becomes archive sections in node staging, one checkpoint at a time.
 
 The cut keeps what it captured while it stages it, and staging takes more of the same memory
@@ -414,7 +415,7 @@ their own.
 | State | How it becomes sections |
 | --- | --- |
 | Inferencer tensors | Current inference routes provide immutable published generations. The cut freezes one generation per active lifecycle key, superseding its stored checkpoint. Quiesced and live captures request the scheduled primary's branch checkpoint, publishing its current session and lifecycle without running the model; live capture keeps intake running and retains crash-consistent semantics. Stopped cuts read the selected native checkpoint under bounded admission. Capture projects shapes and streams exact F32 bits into `state.bin`; its descriptor records the same publication revision and incarnation with the staged length/digest. The archive exposes no native snapshot frame. |
-| WASM guest save | The save stays in the cut's snapshot until its scheduled generation has been checked, so a superseded save is never opened. The storage job records a segmented header's bounded size, and staging admission uses that size without a database read on an async worker. Saves are opened one at a time: the inline checkpoint conversion is charged to `restore_metadata`, and the raw bytes stream into a quota-owned staged section under a bulk working charge of two persisted 64 KiB checkpoint segments beside the staged writer's output buffer, 192 KiB at the default bulk chunk, so neither another save nor an encoded guest section is held whole during the write. One read supplies the bytes and the descriptor's revision, and the staged writer seals the section's actual length and digest. |
+| WASM guest save | The save stays in the cut's snapshot until its scheduled generation has been checked, so a superseded save is never opened. The storage job records a segmented header's bounded size, and staging admission uses that size without a database read on an async worker. Saves are opened one at a time: the inline checkpoint conversion is charged to `restore_metadata`, and the raw bytes stream into a quota-owned staged section under a bulk working charge of two persisted 64 KiB checkpoint segments beside the staged writer's output buffer, 192 KiB at the default bulk chunk, so neither another save nor an encoded guest section is held whole during the write. One read supplies the bytes and the descriptor's revision, and the staged writer seals the section's actual length and digest. A save the cut kept from memory streams from there under the bulk working charge alone, and the cut lets go of it once its section is staged; a branch that saves again meanwhile holds one more save until then. |
 | Kafka offsets and branch lifecycle | The checkpoint is read once into an aligned allocation charged to `restore_metadata`, its entries convert one at a time, and the record streams through the staged writer's output buffer, one resolved bulk chunk charged to `bulk`, into a staged file that seals its exact length and digest. Serializer scratch of one resolver per entry is charged beside it. Each section reserves the 64 MiB record limit of node staging while it is written. |
 | Materialized relay | Shared Arrow row views, typed branch keys, per-row watermarks, revision, ownership fence and branch generation, taken under the relay's assignment barrier with at most 8 MiB of row metadata charged first. Capture reads the entries current at the cut, including updates since the periodic snapshot, and never waits for that interval; a live capture takes the same complete generation under the barrier. An empty relay contributes an explicit empty generation. A stopped relay is read from its stored checkpoint view, one bounded group at a time, retaining the original Arrow bytes. |
 | Deduplicator keyspace and window | Every key with its first-seen time and the branch incarnation the keys belong to, or every retained row with its aggregate arguments, admission sequence, watermarks and branch incarnation, every linear histogram's pending delayed removals and the window's copy kind, written as an rkyv descriptor beside bounded Arrow groups. A branch with no live publication on its owner, an inactive window with a sealed publication included, contributes its stored checkpoint. |
@@ -1379,16 +1380,16 @@ restored schedule remains the restore planner's contract, exercised by the publi
   qualifies its three-node example ten consecutive times with no retries; each
   attempt keeps its source revision, source patch, scenario output and node logs under
   `target/native-metadata-restore`, and only ten passing examples produce a completion record.
-- The guest-save scenario uses two 40 MiB branch saves on one and three nodes. It measures every
+- The guest-save scenario uses two 40 MiB branch saves on one and three nodes, made while no disk
+  takes a write, so the archive can hold them only from the owners' memory. It measures every
   owner's bulk reservations during a public backup, interrupts a guest section after two chunks and
   verifies that no archive appears, then retries, restores with `--resume`, compares the guest bytes
   exactly and checks each branch's next output. A mismatch names each differing save with its
   lengths, digests, first differing offset and the bytes there, never the whole saves. A resumed
   restore replays the inputs whose acknowledgements its archive does not hold, so the exact
-  comparison relies on every input of the source cut being acknowledged; a checkpoint of a save this
+  comparison relies on every input of the source cut being acknowledged; a guest's save this
   large can outlast the ingestor's `ACK TIMEOUT` under load, which the branch's keepalive of the inputs
-  that checkpoint holds keeps from becoming a replay. See [WASM State And
-  Recovery](./wasm-state.md#stages).
+  it holds back keeps from becoming a replay. See [WASM State And Recovery](./wasm-state.md#stages).
 - The deduplicator and window scenarios on one and three nodes re-export a stopped restore with
   identical descriptors and Arrow groups, stop an installation before its first deduplicator or
   window checkpoint, which leaves `START` gated, and release a delayed coordinator's publication after

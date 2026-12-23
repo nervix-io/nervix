@@ -102,26 +102,16 @@ impl SessionServiceImpl {
                             result: Err(RemoteOperationFailure::rejected(subject)),
                         };
                     };
-                    let snapshot = service
+                    let answered = service
                         .inner
                         .runtime
                         .answer_state_sync_request(admitted, after)
                         .await;
-                    let described = match snapshot {
-                        Ok(Some(source)) => Ok(Some(
-                            service
-                                .inner
-                                .runtime
-                                .describe_checkpoint_source(&source)
-                                .await,
-                        )),
-                        Ok(None) => Ok(None),
-                        Err(error) => Err(error),
+                    let result = match answered {
+                        Ok(source) => Ok(source.map(|source| source.describe())),
+                        Err(error) => Err(error.current_context().as_remote_failure(subject)),
                     };
-                    StateSyncResponse {
-                        result: described
-                            .map_err(|error| error.current_context().as_remote_failure(subject)),
-                    }
+                    StateSyncResponse { result }
                 }
             })
             .change_context(AppError::RegisterInterconnectRequestHandler)?;

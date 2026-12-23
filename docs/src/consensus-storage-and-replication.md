@@ -277,21 +277,23 @@ An expired outer command reference is refused at admission rather than starting 
 A coordinated WASM state reset stores its command execution reference, exact branch scope, phase,
 and advanced guest-state generation in the record of each unit the scope selects. The first applied
 phase, `Publishing`, is the irreversible authority boundary: after that applied response, restart and
-leader failover continue the new generation even when its fresh initial checkpoint is not usable
+leader failover continue the new generation even when its fresh guest state is not usable
 yet. Repeating the same request rejoins that publication rather than appending another generation.
 
-The initial guest checkpoint is runtime state and follows its separate local and replica
-synchronization path. Live replicas install the published generation before the owner starts its
-initial checkpoint. Reset preparation never publishes the temporary absence of a selected branch
-through the branch-lifecycle checkpoint, and reinserting the branch advances that checkpoint's
-revision before the new guest checkpoint is offered. Once the guest checkpoint is durable on the
-owner and every assigned replica, a second consensus mutation changes the same reset to `Ready`.
-Success is returned only after every live node applies that phase while the selected relay scope
-remains fenced. A follower or offline replica that skips the intermediate runtime activation still
-catches up through the ordered unit records and cannot accept a checkpoint from the replaced
-generation. Thus a pre-publication failure leaves the old schedule authoritative, while a
-post-publication failure is recovered as committed but not yet usable rather than rolled back or
-acknowledged early. See [Coordinated Reset](./wasm-state.md#coordinated-reset).
+A fresh guest's first save is runtime state: the owner holds it in memory, and its copies follow to
+the replicas and the disk like those of every later save. Live replicas install the published
+generation before the owner starts the fresh branches. Reset preparation never publishes the
+temporary absence of a selected branch through the branch-lifecycle checkpoint, and reinserting the
+branch advances that checkpoint's revision. Once the owner holds the first save of every selected
+branch in memory, a second consensus mutation changes the same reset to `Ready`; it waits for no
+replica and no disk, because an owner lost before the first copy leaves the new generation without
+state, which is where a fresh guest starts. Success is returned only after every live node applies
+that phase while the selected relay scope remains fenced. A follower or offline replica that skips
+the intermediate runtime activation still catches up through the ordered unit records and cannot
+accept a checkpoint from the replaced generation. Thus a pre-publication failure leaves the old
+schedule authoritative, while a post-publication failure is recovered as committed but not yet
+usable rather than rolled back or acknowledged early. See [Coordinated
+Reset](./wasm-state.md#coordinated-reset).
 
 ## Replication Pacing
 

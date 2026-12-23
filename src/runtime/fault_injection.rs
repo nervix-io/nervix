@@ -219,7 +219,7 @@ impl ConfiguredFaultInjection {
         std::future::pending::<()>().await;
     }
 
-    pub(in crate::runtime) fn wasm_checkpoint_storage_fails(&self) -> bool {
+    pub(in crate::runtime) fn branch_state_writes_fail(&self) -> bool {
         false
     }
 

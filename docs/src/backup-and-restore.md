@@ -17,7 +17,7 @@ their separate contracts. [Cryptography](./cryptography.md#classification-regist
 checksum purposes.
 
 A normal backup pauses each running domain in turn, waits for its intake and acknowledged work to
-drain, then captures its committed configuration, WASM guest checkpoints, Kafka ingestor offsets,
+drain, then captures its committed configuration, WASM guest saves, Kafka ingestor offsets,
 branch lifecycle, fresh materialized relay generations, deduplicator keyspaces and the rows every
 window retains. It resumes that domain before transferring the captured sections into the
 archive. Stopped domains need no pause. `WITHOUT PAUSE` captures the latest published state while
@@ -427,7 +427,7 @@ cluster.
   `SHOW CREATE` prints each restored model as it printed it in the source. `WITHOUT STATE` retains
   these labels; the target cluster's committed acceptance limits still apply to restore.
 
-A restore stages the archive's compatible branch lifecycle, WASM guest checkpoints, Kafka
+A restore stages the archive's compatible branch lifecycle, WASM guest saves, Kafka
 positions, materialized relay checkpoints, deduplicator keyspaces, windows and inferencer tensors on
 every newly assigned owner and replica after its models are scheduled. Each node validates the complete staged
 set and durably selects it at once, so its readers see either the complete previous set or the
@@ -890,7 +890,7 @@ arrives.
 A running domain's state of the same kinds can be read without an archive: the `SHOW ... STATE`
 statements return a materialized relay's rows with their watermarks, a deduplicator's keys with
 `seen_at`, a window's retained inputs with their argument columns, an inferencer's tensors and a
-WASM processor's checkpoint facts, each from the owner of its unit, while an archive holds the
+WASM processor's guest-state facts, each from the owner of its unit, while an archive holds the
 durable copy. See [State Inspection](state-inspection.md). Kafka domain offsets and the branch
 lifecycle are archived but not inspected.
 
@@ -951,7 +951,7 @@ its format version, each a little-endian 16-bit integer. The rest is an
 | Users | 2 | 3 | Captured label policy and each user's name, exact labels and typed PBKDF2-HMAC-SHA-512 credential with validated iterations, 128-bit salt and 64-byte digest |
 | Domain | 3 | 3 | Domain labels, pace, lifecycle status, start count, the point the latest start began from, the committed clock mapping, the logical instant the clock had reached, and each declared resource with its next version number and labels |
 | Resource version | 4 | 1 | The version's domain, resource and number, its upload state, and for a published version its checksums, file count, sizes, creation time and creating node |
-| WASM guest state descriptor | 5 | 5 | The scheduled unit, saved branch key, schema fingerprint, guest state generation and checkpoint revision |
+| WASM guest state descriptor | 5 | 5 | The scheduled unit, saved branch key, schema fingerprint, guest state generation and the save's revision |
 | Kafka domain offsets | 6 | 5 | The scheduled unit, ingestor schema fingerprint, optional applied explicit-start generation, and ordered topic and partition positions, expressed as the next offset to consume |
 | Branch lifecycle | 7 | 5 | The scheduled unit, owner kind, schema fingerprint, branch keys, last ingestion times and incarnations in LRU order |
 | Materialized relay descriptor | 8 | 4 | Domain and relay names, scheduled unit, schema fingerprint, revision, ownership fence, branch generation, row count and group count |
@@ -998,7 +998,7 @@ that compare restored and re-exported state.
 | State section staging on an owner | Charged to the same node staging quota until fetched or released when the coordinator's fetch of the domain's sections ends, and otherwise until the coordinator's run ends or `COMMAND_RETRY_VALIDITY` passes; a Kafka offset or branch lifecycle section reserves the 64 MiB record limit while it is written |
 | One owner's capture inventory | One management reply of at most 68 KiB per owner and domain |
 | Inferencer tensors | One branch at a time, bounded by the declared snapshot-section footprint: live publications retain immutable native tensors; stored checkpoints decode under twice that bound, retain one bound and reuse that charge while staging. Capture reserves twice the footprint plus two 64 KiB blocks for projection and the staged writer's output buffer, one resolved bulk chunk of at least 64 KiB: 192 KiB beside the footprint at the default. Restore streams the raw archive slice through a 64 KiB reader, wrapping identical bits in the native frame under twice the footprint plus that reader and the same output buffer: 128 KiB beside the footprint at the default. |
-| WASM guest save capture | One selected save at a time: `restore_metadata` reserves three times its stored checkpoint size for the inline Fjall value and decoded reader; two 64 KiB bulk buffers cover segmented reads and transfer, and the staged writer's output buffer, one resolved bulk chunk (64 KiB at the default), covers staging. A save up to the 64 MiB guest limit can exceed the 32 MiB default bulk budget. |
+| WASM guest save capture | One selected save at a time: `restore_metadata` reserves three times its stored checkpoint size for the inline Fjall value and decoded reader; two 64 KiB bulk buffers cover segmented reads and transfer, and the staged writer's output buffer, one resolved bulk chunk (64 KiB at the default), covers staging. A save the owner's disk does not hold yet is read from the memory that already holds it and reserves no `restore_metadata`. A save up to the 64 MiB guest limit can exceed the 32 MiB default bulk budget. |
 | Kafka offset or branch lifecycle section capture | One checkpoint at a time per owner: `restore_metadata` holds twice the stored checkpoint plus 64 KiB for the whole section, beside serializer scratch of one resolver per entry; the staged writer's output buffer, one resolved bulk chunk charged to `bulk`, streams the record |
 | One Kafka offset or branch lifecycle section | The 64 MiB record limit |
 | Native conversion I/O, checkpoint installation, complete generation publication and each maintenance round | Fixed 2 MiB bulk working-memory reservation per job; native conversion I/O reserves the staged writer's output buffer instead when one resolved bulk chunk is larger. 64 KiB buffers and checkpoint chunks |

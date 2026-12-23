@@ -945,11 +945,44 @@ impl PendingBranchBuild {
 
 impl BranchTemplate {
     /// Whether a new branch of this processor offers the processor's lifecycle to its replicas as
-    /// the branch is installed: a WASM processor's, whose branch acknowledges nothing before its
-    /// replicas hold its checkpoint, and an unparametrized processor's, whose one branch is all of
-    /// its work. The unit of every other processor offers the branches that appeared from its loop.
+    /// the branch is installed: an unparametrized processor's, whose one branch is all of its work.
+    /// The unit of every other processor offers the branches that appeared from its loop.
     fn offers_lifecycle_as_branches_appear(&self) -> bool {
-        self.owner.node.kind == ModelKind::WasmProcessor || self.parametrizer.is_none()
+        self.parametrizer.is_none()
+    }
+
+    /// Offer the lifecycle that names the branches just installed among `instances`, when this
+    /// processor offers them as they appear.
+    ///
+    /// An unparametrized processor's one branch is all of its work, and its replicas copy that
+    /// branch's state before they hold any lifecycle. A forced recovery continues only the branches
+    /// a surviving lifecycle names, so the branch is offered as it appears, and a promoted replica
+    /// continues from the copy it holds. The unit's loop stores and offers the new branches of every
+    /// other processor whose branches publish state, at most once every publication interval.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "an unparametrized processor offers its one branch as the branch is installed"
+        )
+    )]
+    pub(super) fn offer_appeared_lifecycle(
+        &self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        instances: &ProcessorBranches,
+    ) {
+        if !self.offers_lifecycle_as_branches_appear() {
+            return;
+        }
+        if let Err(error) = publish_branch_lru_snapshot(runtime, domain, self, instances) {
+            warn!(
+                domain = domain.as_str(),
+                processor = self.owner.node.identifier.as_str(),
+                error = %format_args!("{error:#}"),
+                "failed to offer a new processor branch to its replicas"
+            );
+        }
     }
 }
 
@@ -1067,28 +1100,7 @@ impl FirstBatch {
         );
         // A unit the new branch takes over its branch limit evicts its least recently active
         // branches as a step of its own, which its supervisor starts before it takes more input.
-        // A replica installs a branch's checkpoint only once it knows the branch, and a WASM
-        // branch acknowledges nothing before its replicas hold its checkpoint. Offering the new
-        // branch to them now, rather than on the next lifecycle snapshot, keeps the branch's first
-        // checkpoint from waiting on that snapshot.
-        // An unparametrized processor's one branch is all of its work, and its replicas copy that
-        // branch's state before they hold any lifecycle. A forced recovery continues only the
-        // branches a surviving lifecycle names, so the branch is offered as it appears too, and a
-        // promoted replica continues from the copy it holds.
-        // The unit's loop stores and offers the new branches of every other processor whose
-        // branches publish state, at most once every publication interval.
-        let offers_lifecycle = template.offers_lifecycle_as_branches_appear();
-        if offers_lifecycle
-            && let Err(error) =
-                publish_branch_lru_snapshot(runtime_handle, domain, template, instances)
-        {
-            warn!(
-                domain = domain.as_str(),
-                processor = template.owner.node.identifier.as_str(),
-                error = %format_args!("{error:#}"),
-                "failed to offer a new processor branch to its replicas"
-            );
-        }
+        template.offer_appeared_lifecycle(runtime_handle, domain, instances);
         deliver_processor_node_input(context, instances, state, key, relay, batch, dequeued_work)
             .await;
     }

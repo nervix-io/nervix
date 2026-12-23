@@ -726,8 +726,8 @@ callbacks return guest-error reports. It renders a failure only when returning a
 global-error reason; rejected snapshot bytes and rejected application state keep their distinct
 codes and text. The host retains a typed guest-call cause beneath the failed operation, so its
 runtime caller can still distinguish a resource limit, invalid emission, and a saved-state verdict
-without classifying a rendered string. Callback and checkpoint acknowledgement decisions stay the
-same; [WASM State And Recovery](./wasm-state.md) owns those boundaries.
+without classifying a rendered string. [WASM State And Recovery](./wasm-state.md#the-save) owns what
+a failed callback or save does to the inputs it held and to the branch's state.
 
 The reset coordinator preserves the typed `ConsensusError::LeadershipLost` beneath its publication
 error. Transaction application inspects that cause before rendering a diagnostic: authority loss

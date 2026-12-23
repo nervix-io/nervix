@@ -168,16 +168,25 @@ impl HeldCopy {
     }
 }
 
-/// Write `payload` as the chunks that follow `prefix`, one bounded write each. Nothing selects
-/// them until a header names them, and every write lands in the database's one journal before
-/// that header, so a header that survives a crash finds its chunks.
+/// Write `payload` as the chunks that follow `prefix`, one bounded write each, with `check` before
+/// each one. Nothing selects them until a header names them, and every write lands in the
+/// database's one journal before that header, so a header that survives a crash finds its chunks.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "the admitted storage caller supplies the check of one bounded chunk write; \
+                  local callbacks remain analyzed"
+    )
+)]
 pub(super) fn write_chunks(
     chunks: &Keyspace,
     prefix: &[u8],
     payload: &[u8],
+    check: &mut impl FnMut() -> error_stack::Result<(), RuntimePersistenceError>,
 ) -> error_stack::Result<(), RuntimePersistenceError> {
     let mut offset = 0_u64;
     for chunk in payload.chunks(RESTORE_STATE_CHUNK_BYTES) {
+        check()?;
         write_chunk(chunks, prefix, offset, chunk)?;
         offset = offset
             .checked_add(u64::try_from(chunk.len()).verified("one chunk fits u64"))
@@ -424,7 +433,12 @@ impl RuntimeStateStore {
             .executor
             .run_blocking(charge, move |_charge, _cancellation| {
                 let (held, prefix) = writer.hold_copy(&owned, metadata)?;
-                write_chunks(&writer.checkpoint_chunks, &prefix, &entry.payload)?;
+                write_chunks(
+                    &writer.checkpoint_chunks,
+                    &prefix,
+                    &entry.payload,
+                    &mut || Ok(()),
+                )?;
                 Ok::<_, Report<RuntimePersistenceError>>(held)
             })
             .await
@@ -450,7 +464,12 @@ impl RuntimeStateStore {
         };
         let writer = self.latest_snapshot_writer();
         let (held, prefix) = writer.hold_copy(placement, metadata)?;
-        write_chunks(&self.checkpoint_chunks, &prefix, &entry.payload)?;
+        write_chunks(
+            &self.checkpoint_chunks,
+            &prefix,
+            &entry.payload,
+            &mut || Ok(()),
+        )?;
         Ok(held)
     }
 
@@ -791,7 +810,9 @@ impl ReceivedCopy {
                 .executor
                 .run_blocking(
                     self.store.executor.charge_nothing(MemoryClass::Bulk),
-                    move |_charge, _cancellation| write_chunks(&chunks, &prefix, &payload),
+                    move |_charge, _cancellation| {
+                        write_chunks(&chunks, &prefix, &payload, &mut || Ok(()))
+                    },
                 )
                 .await
                 .change_context(RuntimePersistenceError::StorageExecution)??;

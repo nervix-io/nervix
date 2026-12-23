@@ -410,12 +410,6 @@ impl CheckpointReplication {
         }
     }
 
-    /// Signals every report that raised a replica's progress. A waiter registers for the next
-    /// signal before it reads the progress, so a report that lands in between is not missed.
-    pub fn progress_signal(&self) -> &Notify {
-        &self.shared.progressed
-    }
-
     /// Record that the owner announced a newer checkpoint: wake the task that keeps this node's
     /// copy current, or leave it the permit while it is busy.
     #[cfg_attr(

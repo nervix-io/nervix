@@ -343,9 +343,9 @@ of its own branch. It carries the stable execution reference and exact reset tar
 which runs the single control-plane operation. Its lower-level runtime requests have three actions.
 `Prepare` reaches only the scheduled processor owner and creates fresh guest state while retaining
 enough stopped branch state to abort before publication. `ActivateCommittedSchedule` reaches every
-gate participant, applying the committed schedule locally to replicas before the owner writes and
-replicates its initial checkpoint. This ordered activation does not join the ordinary cluster-wide
-runtime-revision barrier: an owner whose initial checkpoint failed is the node that keeps that
+gate participant, applying the committed schedule locally to replicas before the owner starts its
+fresh branches. This ordered activation does not join the ordinary cluster-wide runtime-revision
+barrier: an owner that cannot start its fresh guests is the node that would keep that
 barrier incomplete. The background runtime applicator still owns the node's prepared and ready
 revision observations. `Abort` is valid only before publication and restores the retained branch
 tasks. Responses carry the complete classified failure chain. A transport success proves only that
@@ -2476,7 +2476,8 @@ inventory declares a section's exact length and digest without the owner holding
 whole. It also checks a WASM save's scheduled generation before opening that save, then streams
 its raw bytes from the same snapshot into a staged section under an independent
 `restore_metadata` charge and a bulk charge of two 64 KiB buffers beside the staged writer's output
-buffer. The stored read supplies the descriptor's
+buffer. A save newer than the stored checkpoint is streamed from the memory that holds it, under the
+bulk charge alone, because nothing is decoded. The save that is read supplies the descriptor's
 revision. An interruption fails the capture before its inventory is published, and the
 coordinator can retry with a new cut. Materialized inventories distinguish archive descriptors,
 scalar identity groups and Arrow column groups. Their bounded sections are staged from a fresh
@@ -2639,41 +2640,40 @@ therefore addresses a different checkpoint and cannot install rows accumulated u
 window definition.
 
 The same rule fences a coordinated reset. Once its `Publishing` schedule is committed, every
-runtime-state request for the replaced WASM generation is stale even while the new initial
-checkpoint is still being made durable. Replicas that were offline install the committed schedule
+runtime-state request for the replaced WASM generation is stale, also while the new generation has
+no copy outside its owner's memory. Replicas that were offline install the committed schedule
 before accepting state, then synchronize only the new placement. A reset does not delete old bytes
 through an unbounded cluster sweep; generation-addressed reads make them unreachable immediately,
 and the existing bounded state-store retention removes them locally.
 
 The leader forwards coordinated reset requests with a typed reason, so a guest request, operator
 request, transaction effect, and rejected-snapshot recovery keep their provenance across nodes.
-The existing remote describe exchange returns typed checkpoint facts from the execution owner:
-generation, revisions, stage, and required and confirmed replica counts. The receiver combines
-them with its scheduled binding, reset, and recovery facts, accepting only checkpoints of the
-schedule's current generation. This read does not request synchronization, take ownership, or
-change a checkpoint's completion state. A stored checkpoint whose previous replica boundary is
-unknown is reported as such rather than treated as newly confirmed.
+The existing remote describe exchange returns typed facts of each branch's guest state from the
+execution owner: its generation, its published and persisted revision, the revision each assigned
+replica reported, and whether its latest save failed. The receiver combines them with its scheduled
+binding, reset, and recovery facts, accepting only branches of the schedule's current generation.
+This read makes no save, has none offered or written, and takes no ownership. A replica that has
+reported nothing to this owner is listed without a revision.
 
 A replica acknowledges a branch-state checkpoint — WASM guest state, deduplicator and window state,
 and the branch lifecycle that names the branches — only after it has written the checkpoint to its
 own stable storage and synchronized it, never on receipt. A replica that already holds the announced
 revision, or a newer one, synchronizes and acknowledges what it holds again, so an acknowledgement
 lost in transit is replaced by the next announcement instead of stranding the owner. A node without
-stable storage acknowledges nothing. The owner of a WASM processor branch releases the ingestor
-acknowledgements a guest checkpoint covers only once every replica the committed schedule assigns
-has acknowledged that checkpoint's revision; a replica that is unreachable, lagging, or failing to
-install stops those acknowledgements from being released rather than letting them through, until it
-acknowledges or the committed schedule replaces it. The checkpoint has no deadline of its own. The
-owner announces a new branch of a WASM or unparametrized processor to its replicas as soon as the
-branch appears, and, at most once every `--runtime-state-publication-interval`, the new branches of
-every other processor whose branches publish state and the branches a parametrizer partition
-creates, storing each lifecycle before it offers it
-([Naming a new branch to its replicas](./data-plane-concurrency.md#naming-a-new-branch-to-its-replicas)).
+stable storage acknowledges nothing. No processor waits for these acknowledgements before it answers
+a source or takes its next input: a replica that is unreachable, lagging, or failing to install only
+keeps an older copy until it takes the newest one. The owner announces the branch of an
+unparametrized processor to its replicas as soon as it appears, and, at most once every
+`--runtime-state-publication-interval`, the new branches of every other processor whose branches
+publish state and the branches a parametrizer partition creates, storing each lifecycle before it
+offers it ([Naming a new branch to its
+replicas](./data-plane-concurrency.md#naming-a-new-branch-to-its-replicas)).
 Every catch-up round of a replica synchronizes the
 owner's branch lifecycle before it installs any branch checkpoint, and the replica refuses a
 checkpoint of a branch that lifecycle does not name, as for a branch the owner has evicted.
-[WASM State And Recovery](./wasm-state.md#the-checkpoint) defines the checkpoint these
-acknowledgements complete.
+Guest state is the exception: it is kept for an evicted key's return, so a replica installs a
+guest's checkpoint for any branch. [WASM State And Recovery](./wasm-state.md#copies) describes how a
+guest's saves reach the replicas.
 
 A replica catches the branch-keyed entities it replicates up in rounds, one replica task for each
 entity, through two replication-class request kinds and, when a checkpoint advanced, a bulk stream.
@@ -2692,22 +2692,21 @@ holds. Chunks are at most the configured bulk chunk size (64 KiB by default). Th
 receive window lets the owner keep sixteen default chunks in flight. Bandwidth, not round trips,
 therefore paces a large checkpoint, and a loaded replica fetches a 40 MiB guest save in 40 window
 round trips rather than 640. Neither side holds the whole checkpoint, and no size bound applies to
-the transfer. The owner reads the described revision from its state store one chunk at a time, or
-slices a guest save it already holds, and charges each chunk to `bulk` while the chunk is in
-flight. The replica writes each chunk to its own store as it arrives, holding about one chunk, and
-waits for room in `bulk` when memory is short. The written chunks become the replica's checkpoint
-only once the last one has arrived and the stream's declared length, received length and digest
-all match, in one assignment-fenced installation that is durable before its acknowledgement; a cut
-or corrupted stream leaves the previous checkpoint in place, and the unselected chunks are deleted.
-Only a node that decodes a copy, to run its unit after a takeover or to project or apply it,
-reserves the copy's exact size from `restore_metadata`, once, before it reads the copy, and holds
-nothing of the class while it waits. A destination whose whole `restore_metadata` pool is smaller
-than a checkpoint it would have to decode refuses to prepare the move, naming itself and both
-sizes, before anything commits.
-An ingestor layout handoff captures each preceding unit once. Later projection requests carry
-that frozen cut's descriptors; the source verifies their scope, revision, length and digest before
-describing the target slice. It stores each projected slice once, before describing it, and serves
-every fetch of that slice from its store. Receivers fetch the slice through the same bulk path.
+the transfer. The owner reads the described revision from its state store one chunk at a time and
+charges each chunk to `bulk` while the chunk is in flight. The replica writes each chunk to its own
+store as it arrives, holding about one chunk, and waits for room in `bulk` when memory is short. The
+written chunks become the replica's checkpoint only once the last one has arrived and the stream's
+declared length, received length and digest all match, in one assignment-fenced installation that is
+durable before its acknowledgement; a cut or corrupted stream leaves the previous checkpoint in
+place, and the unselected chunks are deleted. Only a node that decodes a copy, to run its unit after
+a takeover or to project or apply it, reserves the copy's exact size from `restore_metadata`, once,
+before it reads the copy, and holds nothing of the class while it waits. A destination whose whole
+`restore_metadata` pool is smaller than a checkpoint it would have to decode refuses to prepare the
+move, naming itself and both sizes, before anything commits. An ingestor layout handoff captures
+each preceding unit once. Later projection requests carry that frozen cut's descriptors; the source
+verifies their scope, revision, length and digest before describing the target slice. It stores each
+projected slice once, before describing it, and serves every fetch of that slice from its store.
+Receivers fetch the slice through the same bulk path.
 
 Kafka start coordination uses a Commands request that waits for the coordinator's answer for as
 long as the coordinator lives. It carries the
@@ -2754,8 +2753,7 @@ that fails on the way is sent again at once when a new connection to the owner e
 timer while none does, and after the shared back-off while the connection that carried the failure
 stays; the owner leaving, its run ending or a failure no later send avoids ends it. A
 branch-aggregated replica uses the same checkpoint operation, and fetches a checkpoint the owner's
-offer describes whole without describing it first. A guest checkpoint waits for its replicas'
-confirmations for as long as they live, as [WASM State And Recovery](./wasm-state.md) describes. Replica request diagnostics retain
+offer describes whole without describing it first. Replica request diagnostics retain
 the typed transport cause beneath the target and placement context, so a departed owner can be
 distinguished from capacity, connection and framing failures without inspecting checkpoint bytes.
 
@@ -2778,22 +2776,21 @@ before withdrawing their routes; a replica whose offer a stopping owner cancelle
 the placement's next owner when its replica task starts. The owner records
 the highest revision each
 replica acknowledged, so an acknowledgement delivered after a newer one never lowers it, and a
-Kafka offset commit waiting for its replica quorum, like a WASM checkpoint waiting for its replicas,
-completes on the acknowledgement that satisfies it and has no deadline of its own: a replica that
-is slow while it lives costs the commit latency, never failure. Only a node that
-holds a placement's state announces it: an ownership handoff announces the final checkpoints it
-captured from live state, and the placements it fills from its storage or with an empty checkpoint
-reach replicas through their own synchronization. A replica acts on an announcement by waking the
-task that keeps its copy of that placement current, which keeps the announcement until it next
-waits when it is busy; an announcement of a placement the replica holds no state for wakes nothing.
-The announcements of a branch-keyed entity's lifecycle and branch checkpoints wake the entity's one
-replica task, which takes the newest announcement of each at the start of its next round and
-fetches or acknowledges each announced revision then. The owner also offers `BranchCheckpointsChanged`,
-its newest lifecycle revision and how far its catalog of the entity's branch checkpoints reached, to
-each replica that takes the entity's offers, at most once every `--runtime-state-publication-interval`
-while the entity's branches change; a round it alone starts asks for the lifecycle or reads the
-catalog only when the replica lacks what the offer names. The branch states of an entity share the
-readiness of its lifecycle placement.
+Kafka offset commit waiting for its replica quorum completes on the acknowledgement that satisfies
+it and has no deadline of its own: a replica that is slow while it lives costs the commit latency,
+never failure. Only a node that holds a placement's state announces it: an ownership handoff
+announces the final checkpoints it captured from live state, and the placements it fills from its
+storage or with an empty checkpoint reach replicas through their own synchronization. A replica acts
+on an announcement by waking the task that keeps its copy of that placement current, which keeps the
+announcement until it next waits when it is busy; an announcement of a placement the replica holds
+no state for wakes nothing. The announcements of a branch-keyed entity's lifecycle and branch
+checkpoints wake the entity's one replica task, which takes the newest announcement of each at the
+start of its next round and fetches or acknowledges each announced revision then. The owner also
+offers `BranchCheckpointsChanged`, its newest lifecycle revision and how far its catalog of the
+entity's branch checkpoints reached, to each replica that takes the entity's offers, at most once
+every `--runtime-state-publication-interval` while the entity's branches change; a round it alone
+starts asks for the lifecycle or reads the catalog only when the replica lacks what the offer names.
+The branch states of an entity share the readiness of its lifecycle placement.
 
 The owner publishes an empty final window checkpoint when it evicts a window branch, unless a later
 lifetime of the key published the checkpoint ([The lifetimes of a branch
@@ -2857,12 +2854,10 @@ Ownership handoff capture returns the same checkpoint descriptions as a bounded 
 The destination fetches each exact revision from the source over the Snapshot bulk subquota before
 validating its state and publishing the prepared handoff. A failed, truncated, superseded or
 digest-mismatched fetch fails preparation without installing a partial checkpoint. The source
-serves a handoff fetch from the exact checkpoint capture persisted in its state store, or from
-the retained committed WASM checkpoint. An ordinary replica fetch selects the published state
-handle. A committed WASM save is already on stable storage before capture, even when a newer
-published save is waiting for replicas. Capture
-describes and releases each WASM branch save before reading the next branch, so its control
-inventory retains descriptors rather than every guest save allocation. Other state kinds complete
+serves a handoff fetch from the exact checkpoint capture persisted in its state store. An ordinary
+replica fetch selects the published state handle. Capture stores the newest save of each guest
+branch and describes it before it turns to the next branch, so it writes one save at a time and its
+control inventory holds descriptors, never a save's bytes. Other state kinds complete
 their existing persistence steps before description. No checkpoint body enters a
 replication-class message. Preparation retains its verified checkpoint set until activation, so
 the destination's total held bytes still grow with the number and size of the entity's branches.
@@ -4060,18 +4055,19 @@ as it has an answer. The owner waits until it has applied that
 control revision and refuses a newer one as a stale continuation, so any change committed between
 two pages, a reset included, ends the read rather than mixing two schedules. It then checks that it executes the unit and
 that the target names its own incarnation, and reads the unit's committed lifetimes, reset and
-recoveries beside the checkpoints its runtime samples for the unit's branches. Selection, counting
+recoveries beside what its runtime publishes of the unit's branches: the revision of each branch's
+newest save, the one on its disk and each replica's. Selection, counting
 and the entry limit apply on the owner, so only the selected page crosses the interconnect.
 
 The owner streams typed rkyv records. Its first record carries the unit's summary and read origin
 (the owner's identity, a SHA-256 fingerprint of the unit's selected facts, its newest lifetime and
-committed revision). It then sends each completed branch entry in order. A normal end reports
+published revision). It then sends each completed branch entry in order. A normal end reports
 whether entries remain after the last one. A refusal carries the inspection's typed reason. The owner
-caps the entries at what one Commands payload holds: every archived entry fits 512 bytes, and room
-for two entries is left for the unit's own facts. A coordinator refuses a page that returned no
-entry while entries remained and it allowed some, instead of issuing a continuation that cannot
-advance. The coordinator applies `--state-inspection-read-timeout` once for the whole read and drops
-the owner stream at that cutoff. The owner uses the carried duration on its own clock to bound
-revision waits and scratch renders. Each completed entry can keep flowing to the client while the
-owner renders the next. Branches cross the interconnect only as fingerprints. Guest state values
-stay at the owner.
+caps the entries at what one Commands payload holds: every archived entry fits 512 bytes and 160
+more for each replica the unit has, and room for two entries is left for the unit's own facts. A
+coordinator refuses a page that returned no entry while entries remained and it allowed some,
+instead of issuing a continuation that cannot advance. The coordinator applies
+`--state-inspection-read-timeout` once for the whole read and drops the owner stream at that cutoff.
+The owner uses the carried duration on its own clock to bound revision waits and scratch renders.
+Each completed entry can keep flowing to the client while the owner renders the next. Branches cross
+the interconnect only as fingerprints. Guest state values stay at the owner.

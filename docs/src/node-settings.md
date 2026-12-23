@@ -1271,13 +1271,12 @@ environment variable, formed by uppercasing the option and replacing hyphens wit
 
 Each recheck, retry delay and interval is positive and at most `u32::MAX` seconds. The relay hold
 checks at the earlier of its next recheck and the delivery's admission deadline. A checkpoint offer
-is sent once to each replica that takes offers, and a replica report or a changed assignment wakes
-a waiting WASM checkpoint or reset. The publication interval is a declared pacing: after a change,
-a branch's next publication, an entity's next offer of its changed branches, a processor's or
-parametrizer partition's next offer of the lifecycle that names its new branches and the next offer
-of a node's changed metric totals follow no sooner than one interval after the previous one, and a
-state that is not changing holds no timer. The replication poll paces only the `REQUIRED WAIT` rechecks
-of held batches, until their own event-driven waits replace them.
+is sent once to each replica that takes offers. The publication interval is a declared pacing: after
+a change, a branch's next publication, an entity's next offer of its changed branches, a processor's
+or parametrizer partition's next offer of the lifecycle that names its new branches and the next
+offer of a node's changed metric totals follow no sooner than one interval after the previous one,
+and a state that is not changing holds no timer. The replication poll paces only the `REQUIRED WAIT`
+rechecks of held batches, until their own event-driven waits replace them.
 
 Counts are positive and fit the unsigned 32-bit collection bound. Byte capacities are positive
 and fit signed 64-bit accounting. Reconnect initial delay cannot exceed its maximum. A snapshot

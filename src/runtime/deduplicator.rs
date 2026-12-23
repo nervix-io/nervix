@@ -157,7 +157,7 @@ pub(super) struct CompiledDeduplicatorKeyProgram {
 pub(super) type ReplicatedDeduplicatorState = ReplicatedBranchState<DeduplicatorSnapshotCodec>;
 
 /// The deduplicator's published keys and resident checkpoint encoding.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct DeduplicatorSnapshotCodec;
 
 /// One key a deduplicator branch held when its task published the keyspace, shared with that

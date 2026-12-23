@@ -1,9 +1,9 @@
 //! The bounded owner-page operation for WASM processor guest-state inspection.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** Typed WASM state page requests, their replies, the archived bound of one branch
-//!   entry's own facts, and the archived measures that keep a reply carrying guest-state
-//!   descriptions within its request class.
+//! - **Owns.** Typed WASM state page requests, their replies, the archived bounds of one branch
+//!   entry's own facts and of what each assigned replica adds to them, and the archived measures
+//!   that keep a reply carrying guest-state descriptions within its request class.
 //! - **Depends on.** State and WASM inspection vocabulary, the execution limits and the
 //!   interconnect request contract.
 //! - **Must not know.** Plexus, session envelopes, rendering, checkpoint storage or owner selection.
@@ -15,7 +15,7 @@
 
 use std::time::Duration;
 
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::Executor;
 use nervix_models::{
     ClusterNodeIdentity, DomainName, StateInspectionBranchSelection, StateInspectionOrigin,
@@ -26,23 +26,37 @@ use rkyv::{Archive, Deserialize, Serialize};
 
 use crate::{DuplexSetupDeadline, InterconnectDuplexRequest, PoolClass};
 
-/// The archived size one branch entry's own facts cannot exceed: its optional 32-byte fingerprint,
-/// checkpoint and recovery with the longest command reference the vocabulary admits, an absent
-/// guest-state description, and alignment padding. A description the owner rendered takes the
-/// room it measures on top.
+/// The archived size one branch entry's own facts cannot exceed without its replicas: its optional
+/// 32-byte fingerprint, checkpoint and recovery with the longest command reference the vocabulary
+/// admits, an absent guest-state description, and alignment padding. Every assigned replica adds at
+/// most [`MAX_ARCHIVED_REPLICA_BYTES`], and a description the owner rendered takes the room it
+/// measures on top.
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
         fixed,
         reason = "the archived layout of WasmBranchStateInspection with a 128-byte command \
-                  reference and no description fits 512 bytes; the reply bound test pins it"
+                  reference, no replica and no description fits 512 bytes; the entry bound test \
+                  pins it"
     )
 )]
 const MAX_ARCHIVED_ENTRY_BYTES: u64 = 512;
 
+/// The archived size one assigned replica's progress adds to a branch entry at most: the longest
+/// node name, its reference, the revision the replica reported and alignment padding.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the archived layout of WasmReplicaProgress with a 128-byte node name fits 160 \
+                  bytes; the entry bound test pins it"
+    )
+)]
+const MAX_ARCHIVED_REPLICA_BYTES: u64 = 160;
+
 /// Reads one execution unit's WASM guest-state facts at its owner, with at most `max_entries` of
 /// the selected branch entries that follow `after`, and the guest's description of each returned
-/// entry's committed checkpoint.
+/// entry's newest save.
 #[derive(Debug, Clone, PartialEq, Eq, Archive, Serialize, Deserialize)]
 pub struct ReadWasmStatePage {
     pub domain: DomainName,
@@ -67,13 +81,26 @@ pub struct ReadWasmStatePage {
 }
 
 impl ReadWasmStatePage {
-    /// The most branch entries one reply carries within the request class's payload limit. The
-    /// unit's own facts take less room than two entries, which this capacity leaves for them.
-    /// The subtraction saturates because a limit too small for even one entry beside those facts
-    /// leaves no capacity, which a coordinator refuses rather than paging without progress.
-    pub fn entry_capacity(executor: &Executor) -> u64 {
+    /// The archived size an entry of a unit with `replicas` assigned replicas cannot exceed before
+    /// its description.
+    fn entry_bytes(replicas: usize) -> u64 {
+        let replicas = u64::try_from(replicas)
+            .assured("a unit's replicas are distinct nodes of one cluster, so they fit u64");
+        replicas
+            .checked_mul(MAX_ARCHIVED_REPLICA_BYTES)
+            .assured("the nodes of one cluster are far fewer than u64 holds of 160 bytes")
+            .checked_add(MAX_ARCHIVED_ENTRY_BYTES)
+            .assured("the nodes of one cluster are far fewer than u64 holds of 160 bytes")
+    }
+
+    /// The most branch entries of a unit with `replicas` assigned replicas that one reply carries
+    /// within the request class's payload limit. The unit's own facts take less room than two
+    /// entries, which this capacity leaves for them. The subtraction saturates because a limit too
+    /// small for even one entry beside those facts leaves no capacity, which a coordinator refuses
+    /// rather than paging without progress.
+    pub fn entry_capacity(executor: &Executor, replicas: usize) -> u64 {
         let limit = Self::CLASS.payload_limit(executor);
-        let entries = limit / MAX_ARCHIVED_ENTRY_BYTES;
+        let entries = limit / Self::entry_bytes(replicas);
         nervix_primitives::expect_lint!(
             nervix::clamped_arithmetic,
             "a payload no larger than the unit's own facts has room for zero branch entries",
@@ -81,12 +108,15 @@ impl ReadWasmStatePage {
         )
     }
 
-    /// The archived bytes one reply leaves for its branch entries, descriptions included: the
-    /// request class's payload limit less the room of two entries, which the unit's own facts and
-    /// the reply around them take less than. A limit too small for them leaves no room.
-    pub fn entry_room(executor: &Executor) -> u64 {
+    /// The archived bytes one reply of a unit with `replicas` assigned replicas leaves for its
+    /// branch entries, descriptions included: the request class's payload limit less the room of two
+    /// entries, which the unit's own facts and the reply around them take less than. A limit too
+    /// small for them leaves no room.
+    pub fn entry_room(executor: &Executor, replicas: usize) -> u64 {
         let limit = Self::CLASS.payload_limit(executor);
-        let facts = 2 * MAX_ARCHIVED_ENTRY_BYTES;
+        let facts = Self::entry_bytes(replicas)
+            .checked_mul(2)
+            .assured("the nodes of one cluster are far fewer than u64 holds of 160 bytes");
         nervix_primitives::expect_lint!(
             nervix::clamped_arithmetic,
             "a payload no larger than the unit's own facts leaves no room for branch entries",
@@ -139,15 +169,14 @@ impl InterconnectDuplexRequest for ReadWasmStatePage {
 mod tests {
     use std::num::NonZeroU64;
 
-    use meticulous::OptionExt as _;
     use nervix_arbitrary::Arbitrary;
     use nervix_models::{
-        BranchKeyFingerprint, ClusterNodeIncarnation, CommandExecutionReference, FieldName,
-        ParseAsType, StateInspectionStage, WasmCheckpointCounts, WasmCheckpointStage,
+        BranchKeyFingerprint, ClusterNodeIncarnation, ClusterNodeName, CommandExecutionReference,
+        FieldName, MAX_NAME_LEN, ParseAsType, StateInspectionStage, WasmCheckpointCounts,
         WasmCheckpointState, WasmGuestStateDescription, WasmGuestStateField, WasmGuestStateRender,
         WasmGuestStateRenderStage, WasmGuestStateSection, WasmRecoveryCounts,
-        WasmRecoveryInspection, WasmSavedStateRejection, WasmStateGeneration,
-        WasmStateRecoveryOutcome, WasmStateReset, WasmStateResetInspection,
+        WasmRecoveryInspection, WasmReplicaProgress, WasmSavedStateRejection, WasmStateGeneration,
+        WasmStateProgress, WasmStateRecoveryOutcome, WasmStateReset, WasmStateResetInspection,
         WasmStateResetReadiness, WasmStateResetReason, WasmStateResetScope,
         WasmUnitStateInspection, WasmUnitStatePage,
     };
@@ -177,6 +206,10 @@ mod tests {
             .assured("a positive value is a generation")
     }
 
+    fn node(name: &str) -> ClusterNodeName {
+        ClusterNodeName::parse(name).assured("a fixture node name follows the name rules")
+    }
+
     fn optional_revision(arbitrary: &mut Arbitrary<'_>) -> Option<NonZeroU64> {
         if arbitrary.entropy().flag() {
             Some(arbitrary.positive_u64())
@@ -185,28 +218,25 @@ mod tests {
         }
     }
 
-    fn optional_replicas(arbitrary: &mut Arbitrary<'_>) -> Option<u32> {
-        if arbitrary.entropy().flag() {
-            Some(u32::from(arbitrary.entropy().byte()))
-        } else {
-            None
+    /// Up to three replicas, each with a revision it reported or none.
+    fn replicas(arbitrary: &mut Arbitrary<'_>) -> Vec<WasmReplicaProgress> {
+        let mut replicas = Vec::new();
+        for _ in 0..arbitrary.entropy().byte() % 4 {
+            replicas.push(WasmReplicaProgress {
+                node: arbitrary.name(),
+                replicated_revision: optional_revision(arbitrary),
+            });
         }
+        replicas
     }
 
     fn checkpoint(arbitrary: &mut Arbitrary<'_>) -> WasmCheckpointState {
         WasmCheckpointState {
             generation: generation(arbitrary),
-            committed_revision: optional_revision(arbitrary),
-            latest_revision: optional_revision(arbitrary),
-            stage: arbitrary.entropy().pick([
-                WasmCheckpointStage::Empty,
-                WasmCheckpointStage::Captured,
-                WasmCheckpointStage::LocallyDurable,
-                WasmCheckpointStage::ReplicaConfirmed,
-                WasmCheckpointStage::Failed,
-            ]),
-            required_replicas: optional_replicas(arbitrary),
-            confirmed_replicas: optional_replicas(arbitrary),
+            published_revision: optional_revision(arbitrary),
+            persisted_revision: optional_revision(arbitrary),
+            replicas: replicas(arbitrary),
+            latest_save_failed: arbitrary.entropy().flag(),
         }
     }
 
@@ -396,11 +426,14 @@ mod tests {
                 checkpoints: WasmCheckpointCounts {
                     total: count(arbitrary),
                     empty: count(arbitrary),
-                    captured: count(arbitrary),
-                    locally_durable: count(arbitrary),
+                    awaiting_storage: count(arbitrary),
                     awaiting_replicas: count(arbitrary),
-                    replica_confirmed: count(arbitrary),
                     failed: count(arbitrary),
+                },
+                progress: WasmStateProgress {
+                    published_revision: optional_revision(arbitrary),
+                    persisted_revision: optional_revision(arbitrary),
+                    replicas: replicas(arbitrary),
                 },
                 recoveries: WasmRecoveryCounts {
                     attempted: count(arbitrary),
@@ -432,13 +465,22 @@ mod tests {
             WasmStateResetReason::Guest,
         );
         reset.mark_ready();
+        let replicas = vec![
+            WasmReplicaProgress {
+                node: node("node-b"),
+                replicated_revision: NonZeroU64::new(3),
+            },
+            WasmReplicaProgress {
+                node: node("node-c"),
+                replicated_revision: None,
+            },
+        ];
         let checkpoint = WasmCheckpointState {
             generation: generation(2),
-            committed_revision: NonZeroU64::new(4),
-            latest_revision: NonZeroU64::new(5),
-            stage: WasmCheckpointStage::LocallyDurable,
-            required_replicas: Some(1),
-            confirmed_replicas: Some(0),
+            published_revision: NonZeroU64::new(5),
+            persisted_revision: NonZeroU64::new(4),
+            replicas: replicas.clone(),
+            latest_save_failed: true,
         };
         let recovery = WasmRecoveryInspection {
             generation: generation(1),
@@ -459,11 +501,14 @@ mod tests {
                 checkpoints: WasmCheckpointCounts {
                     total: 1,
                     empty: 0,
-                    captured: 0,
-                    locally_durable: 1,
+                    awaiting_storage: 1,
                     awaiting_replicas: 1,
-                    replica_confirmed: 0,
-                    failed: 0,
+                    failed: 1,
+                },
+                progress: WasmStateProgress {
+                    published_revision: NonZeroU64::new(5),
+                    persisted_revision: NonZeroU64::new(4),
+                    replicas,
                 },
                 recoveries: WasmRecoveryCounts {
                     attempted: 0,
@@ -477,7 +522,7 @@ mod tests {
                         recovery: None,
                         description: Some(WasmGuestStateDescription {
                             generation: generation(2),
-                            revision: NonZeroU64::new(4),
+                            revision: NonZeroU64::new(5),
                             render: WasmGuestStateRender::Described {
                                 sections: vec![WasmGuestStateSection {
                                     name: FieldName::parse("counters")
@@ -504,10 +549,7 @@ mod tests {
             more: true,
         };
         let origin = StateInspectionOrigin {
-            node: ClusterNodeIdentity::new(
-                nervix_models::ClusterNodeName::parse("node-a").assured("a literal node name"),
-                ClusterNodeIncarnation::new(7),
-            ),
+            node: ClusterNodeIdentity::new(node("node-a"), ClusterNodeIncarnation::new(7)),
             fingerprint: [9; 32],
             generation: 2,
             revision: 11,
@@ -655,6 +697,123 @@ mod tests {
             });
     }
 
+    /// The entry whose own facts take the most room: every fact is present, the command reference
+    /// is as long as the vocabulary admits, and so is the name of each of its `replicas`.
+    fn largest_entry(replicas: usize) -> WasmBranchStateInspection {
+        let mut progress = Vec::with_capacity(replicas);
+        for index in 0..replicas {
+            let marker = index.to_string();
+            let padding = MAX_NAME_LEN
+                .checked_sub(marker.len())
+                .assured("a fixture's replica index has few digits");
+            progress.push(WasmReplicaProgress {
+                node: node(&format!("{}{marker}", "n".repeat(padding))),
+                replicated_revision: Some(NonZeroU64::MAX),
+            });
+        }
+        let generation =
+            WasmStateGeneration::try_from(u64::MAX).assured("a positive value is a generation");
+        WasmBranchStateInspection {
+            branch: Some(BranchKeyFingerprint::new([0xff; 32])),
+            checkpoint: Some(WasmCheckpointState {
+                generation,
+                published_revision: Some(NonZeroU64::MAX),
+                persisted_revision: Some(NonZeroU64::MAX),
+                replicas: progress,
+                latest_save_failed: true,
+            }),
+            recovery: Some(WasmRecoveryInspection {
+                generation,
+                rejection: WasmSavedStateRejection::ApplicationState,
+                request: CommandExecutionReference::parse("r".repeat(128))
+                    .assured("the longest reference the vocabulary admits"),
+                outcome: WasmStateRecoveryOutcome::Failed,
+            }),
+            description: None,
+        }
+    }
+
+    #[test]
+    fn every_largest_entry_fits_the_bound_of_its_replica_count() {
+        for replicas in 0..=8 {
+            let bytes = WasmStatePageFrame::archived_entry_bytes(&largest_entry(replicas));
+            let bound = ReadWasmStatePage::entry_bytes(replicas);
+            assert!(
+                bytes <= bound,
+                "a largest entry with {replicas} replicas took {bytes} of {bound} bytes"
+            );
+        }
+    }
+
+    /// A reply keeps the room of two entries for the unit's own facts, whatever its replicas.
+    #[test]
+    fn a_unit_and_a_full_page_of_largest_entries_fit_the_request_class() {
+        let executor = Executor::default();
+        let limit = ReadWasmStatePage::CLASS.payload_limit(&executor);
+        for replicas in [0, 1, 8] {
+            let entry = WasmStatePageFrame::archived_entry_bytes(&largest_entry(replicas));
+            let capacity = ReadWasmStatePage::entry_capacity(&executor, replicas);
+            let entries = capacity
+                .checked_mul(entry)
+                .assured("a page within a payload limit fits u64");
+            let room = ReadWasmStatePage::entry_room(&executor, replicas);
+            assert!(
+                entries <= room,
+                "{replicas} replicas: {entries} of {room} bytes"
+            );
+            let progress = match largest_entry(replicas).checkpoint {
+                Some(checkpoint) => checkpoint.replicas,
+                None => Vec::new(),
+            };
+            let unit = WasmStatePageFrame::Unit {
+                origin: StateInspectionOrigin {
+                    node: ClusterNodeIdentity::new(
+                        node(&"o".repeat(MAX_NAME_LEN)),
+                        ClusterNodeIncarnation::new(u64::MAX),
+                    ),
+                    fingerprint: [0xff; 32],
+                    generation: u64::MAX,
+                    revision: u64::MAX,
+                    stage: StateInspectionStage::Live,
+                },
+                state: WasmUnitStateInspection {
+                    default_generation: WasmStateGeneration::try_from(u64::MAX)
+                        .assured("a positive value is a generation"),
+                    reset: Some(WasmStateResetInspection {
+                        reset: WasmStateReset::publishing(
+                            CommandExecutionReference::parse("r".repeat(128))
+                                .assured("the longest reference the vocabulary admits"),
+                            WasmStateResetScope::Branch(BranchKeyFingerprint::new([0xff; 32])),
+                            WasmStateResetReason::RejectedSnapshot,
+                        ),
+                        generation: WasmStateGeneration::try_from(u64::MAX)
+                            .assured("a positive value is a generation"),
+                        readiness: WasmStateResetReadiness::AwaitingUsableExecution,
+                    }),
+                    entries: usize::MAX,
+                    checkpoints: WasmCheckpointCounts::default(),
+                    progress: WasmStateProgress {
+                        published_revision: Some(NonZeroU64::MAX),
+                        persisted_revision: Some(NonZeroU64::MAX),
+                        replicas: progress,
+                    },
+                    recoveries: WasmRecoveryCounts::default(),
+                    branches: Vec::new(),
+                },
+            };
+            let facts = rkyv::to_bytes::<rkyv::rancor::Error>(&unit)
+                .assured("a bounded unit record serializes");
+            let facts = u64::try_from(facts.len()).assured("an archive's length fits u64");
+            let kept = limit
+                .checked_sub(room)
+                .assured("the room of a page's entries is part of its limit");
+            assert!(
+                facts <= kept,
+                "{replicas} replicas: {facts} of {kept} bytes"
+            );
+        }
+    }
+
     #[test]
     fn an_entry_within_the_admitted_room_fits_a_stream_frame() {
         let runtime = nervix_primitives::runtime::Builder::new_current_thread()
@@ -662,17 +821,19 @@ mod tests {
             .build()
             .assured("ordinary fixture runtime");
         let executor = Executor::default();
-        let room = ReadWasmStatePage::entry_room(&executor);
+        let room = ReadWasmStatePage::entry_room(&executor, 1);
         let generation = WasmStateGeneration::FIRST;
         let mut entry = WasmBranchStateInspection {
             branch: Some(BranchKeyFingerprint::new([7; 32])),
             checkpoint: Some(WasmCheckpointState {
                 generation,
-                committed_revision: NonZeroU64::new(1),
-                latest_revision: NonZeroU64::new(1),
-                stage: WasmCheckpointStage::ReplicaConfirmed,
-                required_replicas: Some(0),
-                confirmed_replicas: Some(0),
+                published_revision: NonZeroU64::new(1),
+                persisted_revision: NonZeroU64::new(1),
+                replicas: vec![WasmReplicaProgress {
+                    node: node("node-b"),
+                    replicated_revision: NonZeroU64::new(1),
+                }],
+                latest_save_failed: false,
             }),
             recovery: None,
             description: Some(WasmGuestStateDescription {

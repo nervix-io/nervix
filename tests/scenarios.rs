@@ -10368,12 +10368,12 @@ async fn when_runtime_state_replicas_take_offers_again(world: &mut ScenarioWorld
 /// Every node's disk refuses the snapshots of branch-local runtime state, as a failing disk would.
 #[when("runtime state snapshots fail to reach stable storage on every node")]
 async fn when_runtime_state_snapshots_fail_to_reach_stable_storage(world: &mut ScenarioWorld) {
-    world.fault_injection.fail_wasm_checkpoint_storage();
+    world.fault_injection.fail_branch_state_writes();
 }
 
 #[when("runtime state snapshots reach stable storage again on every node")]
 async fn when_runtime_state_snapshots_reach_stable_storage_again(world: &mut ScenarioWorld) {
-    world.fault_injection.restore_wasm_checkpoint_storage();
+    world.fault_injection.restore_branch_state_writes();
 }
 
 #[when("fresh WASM reset guest initialization fails on every node")]
@@ -13306,8 +13306,8 @@ async fn given_state_counting_wasm_processor_fixture_resource_directory_exists(
 }
 
 #[given(
-    expr = "node {string} has state-counting WASM processor fixture that traps on a large batch in \
-            resource directory {string}"
+    expr = "node {string} has state-counting WASM processor fixture that traps on a large batch \
+            in resource directory {string}"
 )]
 async fn given_node_has_trapping_state_counting_wasm_processor_fixture_resource_directory(
     world: &mut ScenarioWorld,

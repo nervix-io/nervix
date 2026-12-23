@@ -14,7 +14,7 @@
 
 use ahash::HashMap;
 use meticulous::OptionExt as _;
-use nervix_interconnect::{BranchCheckpointCursor, RuntimeState};
+use nervix_interconnect::{BranchCheckpointCursor, RuntimeState, RuntimeStateKind};
 use nervix_models::CheckpointRevision;
 
 use super::super::{
@@ -218,7 +218,7 @@ impl ReplicaBranchCheckpoints {
         current: &NamedBranches,
     ) {
         self.held
-            .retain(|branch, _| Self::may_install(current, branch.as_ref()));
+            .retain(|branch, _| Self::names(current, branch.as_ref()));
         #[cfg_attr(
             nervix_lint,
             expect(
@@ -229,10 +229,10 @@ impl ReplicaBranchCheckpoints {
         let mut newly_named = Vec::new();
         for branch in self.owner.keys() {
             let named_before = match previous {
-                Some(previous) => Self::may_install(previous, branch.as_ref()),
+                Some(previous) => Self::names(previous, branch.as_ref()),
                 None => false,
             };
-            if !named_before && Self::may_install(current, branch.as_ref()) {
+            if !named_before && Self::names(current, branch.as_ref()) {
                 newly_named.push(branch.clone());
             }
         }
@@ -243,15 +243,12 @@ impl ReplicaBranchCheckpoints {
 
     /// The steps of the next round: one for every waiting branch this node may install a
     /// checkpoint of while `named` is the lifecycle it holds, and that it may not hold at its newest
-    /// known revision yet, or whose announcement it has to acknowledge. A waiting branch
-    /// the lifecycle does not name is dropped: a checkpoint of it would be refused, and the
+    /// known revision yet, or whose announcement it has to acknowledge. A waiting branch whose
+    /// checkpoint would be refused, because the lifecycle does not name it, is dropped: the
     /// lifecycle that names it brings it back.
     pub(super) fn plan(&mut self, named: &NamedBranches) -> Vec<BranchStep> {
         let mut steps = Vec::new();
         for (branch, pending) in self.pending.drain() {
-            if !Self::may_install(named, branch.as_ref()) {
-                continue;
-            }
             let catalogued = self.owner.get(&branch).copied();
             // Revisions order the checkpoints of one state only. An announcement of another state,
             // such as guest state of a generation the catalog has since replaced, never hides the
@@ -268,6 +265,13 @@ impl ReplicaBranchCheckpoints {
                 (None, Some(announced)) => announced,
                 (None, None) => continue,
             };
+            // Guest state outlives its branch, because a key that returns continues it. Its last
+            // save is therefore copied also after the lifecycle stopped naming the branch.
+            let may_install = newest.state.kind() == RuntimeStateKind::WasmProcessor
+                || Self::names(named, branch.as_ref());
+            if !may_install {
+                continue;
+            }
             let held = self.held.get(&branch).copied();
             let acknowledge = pending.announced.is_some();
             if let Some(held) = held
@@ -311,10 +315,9 @@ impl ReplicaBranchCheckpoints {
         }
     }
 
-    /// Whether this node may install a checkpoint of `branch` while `named` is the lifecycle it
-    /// holds. A branch has to be named; unparametrized work is never evicted, so its state is
-    /// installed whatever the lifecycle names.
-    fn may_install(named: &NamedBranches, branch: Option<&BranchKey>) -> bool {
+    /// Whether `named` names `branch`. Unparametrized work is never evicted, so it counts as named
+    /// whatever the lifecycle names.
+    fn names(named: &NamedBranches, branch: Option<&BranchKey>) -> bool {
         match branch {
             Some(branch) => named.names(Some(branch)),
             None => true,

@@ -4,7 +4,7 @@
 
 A running graph holds state: the latest row of every branch of a materialized relay, the keys a
 deduplicator remembers, the rows a window retains, the rows a reorderer holds back, the records a
-correlator waits to match, the named state an inferencer carries and the checkpoints of a WASM guest.
+correlator waits to match, the named state an inferencer carries and the saves of a WASM guest.
 State inspection lets an operator and a program read that state while the graph runs. One family
 of Plexus statements, `SHOW <kind> <name> [MATERIALIZED] STATE`, reads it. A complete read has a
 typed `StateInspection` value. WASM state reaches the reader as records while the command runs.
@@ -38,8 +38,8 @@ guest-state facts.
 | Engines and infrastructure | The interconnect | The three bounded page operations a coordinator asks a unit's owner with: materialized, processor and WASM state pages. |
 | Engines and infrastructure | The continuation codec | The canonical encoding of a read's cursor, per inspected kind, and the sealing that binds it to its read: the key each node derives from the cluster's continuation secret, the sealed token's layout, and opening a token only for the read it was sealed for. |
 | Engines and infrastructure | Consensus | The cluster's continuation secret: 256 random bits replicated to every node, installed when the cluster is first formed and replaced by `ROTATE CONTINUATION SECRET`. |
-| Engines and infrastructure | The WASM host and the guest protocol | Rendering a guest's description of its committed checkpoint on a scratch instance, and the `StateDescription` payload the guest returns. |
-| Data plane | The owners of the state | Answering a bounded read: the materialized relay state, the deduplicator, window and inferencer generations a branch publishes, the reorderer and correlator branch tasks, and the WASM processor's committed guest-state facts. |
+| Engines and infrastructure | The WASM host and the guest protocol | Rendering a guest's description of its newest save on a scratch instance, and the `StateDescription` payload the guest returns. |
+| Data plane | The owners of the state | Answering a bounded read: the materialized relay state, the deduplicator, window and inferencer generations a branch publishes, the reorderer and correlator branch tasks, and what a WASM processor's branches publish of their guest state. |
 | Control plane | The inspection coordinator | Planning a read against one committed schedule, routing each execution unit to its owner, the census during a partition transition, fencing continuations, assembling the page and the `DESCRIBE` counts of stateful processors. The licensing policy answers `DESCRIBE LICENSE` the same way. |
 | Edges | The session service and the clients | Encoding the whole reply under the session's limits, the Rust client and the host bindings that keep the typed envelope, the CLI's standalone JSON mode, and the web console, which shows the text projection. |
 
@@ -85,7 +85,7 @@ state, and `SHOW OPERATIONS` for its waiting operations, both with no domain and
 | `SHOW CORRELATOR ... STATE <table>` | The records each side of a branch waits to match | `left`, `right` |
 | `SHOW WINDOW PROCESSOR ... STATE <table>` | The inputs and metadata each branch's window retains | `rows`, `header`, `accumulators` |
 | `SHOW INFERENCER ... STATE <table>` | The record of state schema fields each branch carries | `header`; `state`, one row per branch with one typed column per state field |
-| `SHOW WASM PROCESSOR ... STATE` | The committed guest-state facts and the guest's description of each checkpoint | None: typed WASM facts on `StateInspectionPage` |
+| `SHOW WASM PROCESSOR ... STATE` | The guest-state facts of each branch, with the revisions of its newest save and of the copies on the disk and each replica, and the guest's description of that save | None: typed WASM facts on `StateInspectionPage` |
 | `DESCRIBE LICENSE` | The published licensing policy | `summary`, `capabilities`, `transitions` (`StateInspectionPage`) |
 | `SHOW OPERATIONS` | The requests for an operation that still wait, and what each waits for | `operations`, `waits` (`StateInspectionPage`) |
 
@@ -185,7 +185,7 @@ The whole read, every unit and page included, runs under the serving node's
 | Inferencer | The record generation each selected branch published | `state` rows only | The declared fields' bytes of each selected branch | The publication cut, the owner incarnations, the committed revision and the selector |
 | Reorderer | A bounded copy of what the branch task held at the end of its last event | Held rows, once per route that holds them | The logical Arrow bytes each route charges against `MAX BATCH SIZE` | Every read branch's lifetime and the events it handled |
 | Correlator | A bounded copy of what the branch task held at the end of its last event | Pending records of both sides | The batches the pending records keep alive, each counted once | As for a reorderer |
-| WASM processor | The unit's committed guest-state lifetimes, latest reset, recoveries and checkpoint samples, and a scratch render of each returned checkpoint | None: `LIMIT` counts branch entries, `branches` counts the selected branches and `rows` is zero | Zero | The committed control revision the read was planned at |
+| WASM processor | The unit's committed guest-state lifetimes, latest reset and recoveries, the newest save each branch published with how far its copies have come, and a scratch render of each returned save | None: `LIMIT` counts branch entries, `branches` counts the selected branches and `rows` is zero | Zero | The committed control revision the read was planned at |
 | License | The published licensing policy revision and its committed usage | Rows of its three sections | The sections' bytes | No continuation: one complete page |
 
 Published generations are immutable, so a read of a deduplicator, window, inferencer or
@@ -447,7 +447,7 @@ The bytes a guest saves are opaque to Nervix, so a guest describes its own state
 required `nervix_describe_state` export, which writes a `StateDescription`: named sections, each a
 schema and one Arrow IPC batch. For each branch entry a WASM read returns, the branch's owner
 creates a scratch instance from the pinned module, initializes it with the branch's `BranchInit`,
-restores the branch's committed checkpoint, asks for the description and discards the instance.
+restores the branch's newest save, asks for the description and discards the instance.
 The render runs behind the node's data-path semaphore, under the processor's `MAX FUEL`, `MAX MEMORY` and
 `MAX TABLE ELEMENTS`, the host's guest buffer limit and the read's deadline. It never runs on the
 live instance, so it cannot change, delay or fail the branch, and the description lags the live
@@ -455,7 +455,7 @@ instance by at most the callback in progress.
 
 A render that fails is reported in its branch's entry, with the `state description` failure stage,
 or the stage of the operation that failed before it, and its diagnostic. It never latches the live
-instance, fails a checkpoint, reaches the processor's error arms or reaches a session as a runtime
+instance, fails a save, reaches the processor's error arms or reaches a session as a runtime
 error.
 [WASM Processor Guests](./wasm-processor-guests.md#state-description) owns the export, the payload
 and its validation; [Rust WASM Guest SDK](./wasm-guest-sdk.md#describing-state) owns
@@ -475,7 +475,8 @@ reports the same typed refusal in place of each of them, as in
 `branches: unavailable (owner_unavailable)`. The processor summaries prefix a partitioned unit's
 lines with its partition, as in `partition 1 rows: 1`, and the materialized relay summary with the
 label of its placement line, as in `partition 1: rows: 1`. `DESCRIBE WASM PROCESSOR` reports the
-default generation, the latest reset and the counts of checkpoint stages and recoveries. These
+default generation, the latest reset, the counts of branches whose copies or saves lag or failed and
+of recoveries, and the published revision, the persisted revision and each replica's. These
 summaries read no row, tensor, key or guest value. The materialized relay summary uses the owner's
 stored state when the domain is stopped.
 
@@ -541,7 +542,7 @@ A read does not provide:
 - one atomic cut across units: each unit's origin names its own cut, captured when its owner read
   it;
 - a snapshot across requests, a cursor cache or a page history: a changed cut refuses a resume;
-- a WASM description fresher than the committed checkpoint, or any guest-state value;
+- a WASM description fresher than the branch's newest save, or any guest-state value;
 - inferencer header progress as a fence: persistence and replica progress may advance while the
   record stays fixed;
 - metrics of its own: the command's typed outcome, its `debug` diagnostics and the `DESCRIBE`

@@ -87,7 +87,7 @@ impl StateOwner for InProcessOwner {
             return Ok(None);
         };
         self.replica
-            .receive_in_process(&self.runtime, placement, source)
+            .receive_in_process(placement, source)
             .await
             .map(Some)
     }

@@ -461,9 +461,9 @@ repartition_milestone() {
     wait_for 'stateful outputs stable' 60 stateful_outputs_stable "${milestone_dir}/outputs.json" \
         || repartition_fail product 'stateful outputs kept changing after the source drained'
     local reader="${node_hosts[0]}"
-    wait_for 'WASM checkpoints committed and replica-confirmed' 60 \
-        stateful_checkpoints_committed "${reader}" "${milestone_dir}/wasm-checkpoints.json" \
-        || repartition_fail product 'the WASM processor did not report committed, replica-confirmed checkpoints at the milestone'
+    wait_for "the newest guest saves on the owner's disk and every replica" 60 \
+        stateful_guest_saves_copied "${reader}" "${milestone_dir}/wasm-saves.json" \
+        || repartition_fail product "the WASM processor did not report its newest saves on the owner's disk and every replica at the milestone"
     wait_for "materialized profile version ${stateful_profile_milestone} for both branches" 60 \
         stateful_profiles_at "${stateful_profile_milestone}" "${reader}" "${milestone_dir}/profiles" \
         || repartition_fail product 'the materialized relay did not hold the milestone profile version'
@@ -486,7 +486,7 @@ repartition_milestone() {
         --argjson drained_ms "${drained_ms}" \
         --argjson released_ms "$(epoch_ms)" \
         --slurpfile outputs "${milestone_dir}/outputs-after-hold.json" \
-        --slurpfile checkpoints "${milestone_dir}/wasm-checkpoints.json" \
+        --slurpfile saves "${milestone_dir}/wasm-saves.json" \
         --slurpfile profiles "${milestone_dir}/profiles.json" \
         '{source_records: $records,
           committed: (if $partitioning == "inherited-group" then {chaos_stateful: $records} else null end),
@@ -495,10 +495,10 @@ repartition_milestone() {
           snapshot_interval_ms: $interval_ms,
           held_ms: ($released_ms - $drained_ms),
           required_hold_ms: ($interval_ms * $publications),
-          wasm_checkpoints: $checkpoints[0].checkpoints,
+          wasm_saves: [$saves[0].units[].wasm | {checkpoints, branches: [.branches[].checkpoint]}],
           materialized_profiles: $profiles[0],
           evidence: ["milestone/state-acknowledged.txt", "milestone/outputs.json",
-                     "milestone/outputs-after-hold.json", "milestone/wasm-checkpoints.txt",
+                     "milestone/outputs-after-hold.json", "milestone/wasm-saves.txt",
                      "milestone/profiles.txt"],
           not_observable: "domain offsets stay inside Nervix; deduplicator, window, inferencer and materialized relay publications are not exposed publicly; the milestone holds the drained state for the configured publication intervals"}' \
         >"${case_dir}/milestone.json"

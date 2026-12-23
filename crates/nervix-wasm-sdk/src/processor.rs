@@ -91,7 +91,7 @@ pub trait Processor: Sized {
     /// Describes the processor's durable computation state for an operator's state inspection, as
     /// named sections of typed rows built with [`StateDescription::add_section`].
     ///
-    /// The host calls this on a scratch instance it restored from the branch's committed checkpoint
+    /// The host calls this on a scratch instance it restored from the state the branch saved last
     /// and discards afterwards, never on the instance that processes input, so describing state
     /// cannot change, delay or fail the branch. An error is reported in the branch's entry of the
     /// inspection, with its reason, and changes nothing else.

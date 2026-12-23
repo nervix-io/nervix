@@ -90,8 +90,8 @@ pub use fault_injection::{
     BackupCutBoundary, ClockAuthorityProposalProbe, DomainResumeBoundary, FaultInjection,
     ForeignExecutionObservation, HeldDomainQuestion, LinkBreakRequest, ModelPublicationRefusalKind,
     ObservedOwnershipHandoffReconciliations, OwnershipHandoffReleaseEvent, RelayCapabilityRefusal,
-    RestoreStagingKind, StandaloneTransactionBoundary, StartPlacementBoundary,
-    WasmCheckpointWindow, WasmStatePageFault, WasmStateResetRequestError,
+    RestoreStagingKind, StandaloneTransactionBoundary, StartPlacementBoundary, WasmStatePageFault,
+    WasmStateResetRequestError,
 };
 #[cfg(feature = "testing")]
 pub use registry::SchedulerMode;

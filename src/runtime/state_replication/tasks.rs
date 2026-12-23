@@ -348,13 +348,14 @@ impl Runtime {
 
     /// Spawn the task that keeps one branch state current for its replicas and on disk.
     ///
-    /// The task wakes when the branch task's live state turns dirty after a publication and when
-    /// the branch task publishes. It asks the branch task to publish a changed state at most once
-    /// every publication interval, so replicas follow the branch without anything reading its live
-    /// state. A publication the state has not saved yet is saved once per snapshot interval, and a
-    /// window's first running copy after a final one at once. A clean branch whose publication is
-    /// saved holds no timer. When the branch stops, the task saves what was published last,
-    /// including when the branch task is gone and can no longer publish.
+    /// The task wakes when the branch's state first changes after an offer and at every offer. It
+    /// has a changed state offered at most once every publication interval, so replicas follow the
+    /// branch without anything reading its live state: it asks the branch task to publish through
+    /// `snapshot_requests`, or offers the newest generation of a task that publishes after every
+    /// step by itself, which has none. A generation offered and not saved yet is saved once per
+    /// snapshot interval, and a window's first running copy after a final one at once. A clean
+    /// branch whose publication is saved holds no timer. When the branch stops, the task saves what
+    /// was published last, including when the branch task is gone and can no longer publish.
     ///
     /// The task runs under the runtime's [`StateSnapshotTasks`], not under its branch task, so a
     /// runtime that stops waits for that last write. The handle this returns only lets a branch
@@ -365,7 +366,7 @@ impl Runtime {
         &self,
         shutdown_tx: &watch::Sender<bool>,
         state: PublishedBranchState,
-        snapshot_requests: mpsc::Sender<ProcessorSnapshotRequest>,
+        snapshot_requests: Option<mpsc::Sender<ProcessorSnapshotRequest>>,
         reporter: R,
     ) -> Option<JoinHandle<()>> {
         let store = self.inner.state_store.as_ref()?.clone();
@@ -410,7 +411,7 @@ impl Runtime {
                             if runtime.inner.state_snapshot_tasks.abandons_last_write(&task_domain) {
                                 break;
                             }
-                            if let Err(error) = state.request_publication(&snapshot_requests).await
+                            if let Err(error) = state.request_publication(snapshot_requests.as_ref()).await
                                 && (!R::REPORTS_FAILURES || reporter.failed(&runtime))
                             {
                                 warn!(
@@ -435,7 +436,7 @@ impl Runtime {
                         sleep_until(publish_at.unwrap_or(now))
                     ), if publish_at.is_some() => {
                         publication_spacing = Some(Instant::now() + *runtime.inner.state_publication_interval.value());
-                        if let Err(error) = state.request_publication(&snapshot_requests).await
+                        if let Err(error) = state.request_publication(snapshot_requests.as_ref()).await
                             && (!R::REPORTS_FAILURES || reporter.failed(&runtime))
                         {
                             warn!(
@@ -475,6 +476,33 @@ impl Runtime {
         }
     }
 
+    /// Fails the write of `placement`'s state while a scenario has every write of branch-local
+    /// state fail, as a failing disk would.
+    pub(super) fn fail_branch_state_write_if_armed(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) -> RuntimeStateResult<()> {
+        if !self.inner.fault_injection.branch_state_writes_fail() {
+            return Ok(());
+        }
+        Err(RuntimeStateOperationError::checkpoint(format!(
+            "a scenario has the write of {placement} fail"
+        )))
+    }
+
+    /// Write what a branch published last through its codec, and return the revision once it is on
+    /// this node's disk, or `None` when the disk holds it already.
+    async fn write_published_branch_state(
+        &self,
+        state: &PublishedBranchState,
+        store: &RuntimeStateStore,
+    ) -> RuntimeStateResult<Option<u64>> {
+        self.fail_branch_state_write_if_armed(state.placement())?;
+        state
+            .persist_published(store, &self.inner.executor, &self.inner.snapshot_staging)
+            .await
+    }
+
     /// Write what a branch that has stopped published last, and offer the checkpoint to its
     /// replicas.
     pub(super) async fn persist_stopped_branch_state<R: SnapshotFailureReporter>(
@@ -484,9 +512,7 @@ impl Runtime {
         reporter: &R,
     ) {
         self.wait_for_slow_last_write(state.placement()).await;
-        let persisted = state
-            .persist_published(store, &self.inner.executor, &self.inner.snapshot_staging)
-            .await;
+        let persisted = self.write_published_branch_state(state, store).await;
         match persisted {
             Ok(Some(lsm)) => self.announce_checkpoint(state.placement(), state.replication(), lsm),
             Ok(None) => {}
@@ -510,9 +536,7 @@ impl Runtime {
         store: &RuntimeStateStore,
         reporter: &R,
     ) -> bool {
-        let persisted = state
-            .persist_published(store, &self.inner.executor, &self.inner.snapshot_staging)
-            .await;
+        let persisted = self.write_published_branch_state(state, store).await;
         match persisted {
             Ok(Some(lsm)) => {
                 self.announce_checkpoint(state.placement(), state.replication(), lsm);

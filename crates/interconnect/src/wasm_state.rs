@@ -59,7 +59,7 @@ pub enum WasmStateResetRuntimeAction {
         reason: WasmStateResetReason,
     },
     /// Apply the currently committed schedule while the reset gate remains held. Replicas install
-    /// the new generation before the execution owner writes its initial checkpoint.
+    /// the new generation before the execution owner saves its fresh guests' first state.
     ActivateCommittedSchedule,
     /// Restore the preceding branch tasks after a failure before generation publication.
     Abort,
@@ -162,8 +162,8 @@ mod tests {
     use meticulous::ResultExt as _;
     use nervix_execution::Executor;
     use nervix_models::{
-        BranchKeyFingerprint, Unit, WasmCheckpointInspection, WasmCheckpointStage,
-        WasmCheckpointState, WasmStateGeneration,
+        BranchKeyFingerprint, Unit, WasmCheckpointInspection, WasmCheckpointState,
+        WasmReplicaProgress, WasmStateGeneration,
     };
 
     use super::*;
@@ -194,11 +194,13 @@ mod tests {
             branch: Some(BranchKeyFingerprint::new([byte; 32])),
             state: WasmCheckpointState {
                 generation: WasmStateGeneration::FIRST,
-                committed_revision: Some(std::num::NonZeroU64::MIN),
-                latest_revision: std::num::NonZeroU64::new(2),
-                stage: WasmCheckpointStage::Captured,
-                required_replicas: Some(1),
-                confirmed_replicas: Some(0),
+                published_revision: std::num::NonZeroU64::new(2),
+                persisted_revision: Some(std::num::NonZeroU64::MIN),
+                replicas: vec![WasmReplicaProgress {
+                    node: "node-b".try_into().assured("valid node"),
+                    replicated_revision: None,
+                }],
+                latest_save_failed: false,
             },
         };
         round_trip(DescribeInheritedWasmStateResponse {

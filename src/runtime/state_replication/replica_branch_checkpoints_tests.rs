@@ -16,7 +16,7 @@ use std::{
     num::NonZeroUsize,
 };
 
-use nervix_models::SchemaFingerprint;
+use nervix_models::{SchemaFingerprint, WasmStateGeneration};
 
 use super::*;
 use crate::runtime::{
@@ -30,6 +30,13 @@ const PAGE: NonZeroUsize = nonzero_ext::nonzero!(2_usize);
 fn state() -> RuntimeState {
     RuntimeState::Deduplicator {
         schema: SchemaFingerprint::from_digest([7; 32]),
+    }
+}
+
+fn guest_state() -> RuntimeState {
+    RuntimeState::WasmProcessor {
+        schema: SchemaFingerprint::from_digest([7; 32]),
+        generation: WasmStateGeneration::FIRST,
     }
 }
 
@@ -131,6 +138,36 @@ fn a_branch_the_lifecycle_does_not_name_waits_for_the_lifecycle_that_names_it() 
 
     replica.follow_lifecycle(Some(&without_acme), &with_acme);
     assert_eq!(replica.plan(&with_acme), vec![step(&acme, None, 3)]);
+}
+
+/// A key that returns continues the guest state its evicted branch saved, so a replica fetches the
+/// newest save of a branch its lifecycle stopped naming. What it held of the branch was forgotten
+/// with the lifecycle, so the step reads this node's own copy first.
+#[test]
+fn a_guests_branch_is_caught_up_after_the_lifecycle_stopped_naming_it() {
+    let catalog = BranchCheckpointCatalog::with_epoch(1);
+    let acme = tenant("acme");
+    let entry = catalog.register(acme.clone(), guest_state(), 3);
+    let with_acme = named(std::slice::from_ref(&acme));
+    let without_acme = named(&[]);
+    let mut replica = ReplicaBranchCheckpoints::default();
+    read_catalog(&mut replica, &catalog);
+    replica.follow_lifecycle(None, &with_acme);
+    for planned in replica.plan(&with_acme) {
+        replica.settle(planned, StepOutcome::Settled(Held::Revision(rev(3))));
+    }
+
+    entry.record(4);
+    replica.follow_lifecycle(Some(&with_acme), &without_acme);
+    read_catalog(&mut replica, &catalog);
+    let newest = BranchStep {
+        state: guest_state(),
+        ..step(&acme, None, 4)
+    };
+    assert_eq!(replica.plan(&without_acme), vec![newest.clone()]);
+    replica.settle(newest, StepOutcome::Settled(Held::Revision(rev(4))));
+    read_catalog(&mut replica, &catalog);
+    assert_eq!(replica.plan(&without_acme), Vec::new());
 }
 
 #[test]

@@ -25,7 +25,8 @@ use nervix_primitives::sync::{blocking::Mutex, watch};
 pub(crate) struct RestoreStagingWork {
     /// A restore staged or published state since the last round, so a whole sweep is owed.
     pub(crate) sweep: bool,
-    /// The chunk sets whose last hold was released since the last round.
+    /// The chunk sets whose last hold was released, or whose write was cut short, since the last
+    /// round.
     pub(crate) released: BTreeSet<Vec<u8>>,
 }
 
@@ -41,7 +42,7 @@ pub(crate) struct RestoreStagingWork {
                   record what they made reclaimable, and the maintenance round takes it",
         key = "one node's state store",
         bound = "one guard for one record or take; the released set holds at most the chunk sets \
-                 whose holds were released between two rounds, each of which a hold registered"
+                 whose holds were released or whose writes were cut short between two rounds"
     )
 )]
 pub(in crate::runtime) struct RestoreStagingSignals {
@@ -70,8 +71,8 @@ impl RestoreStagingSignals {
         self.announce();
     }
 
-    /// The last hold on the chunk set at `address` was released: unless a header selects it, it
-    /// is reclaimable.
+    /// The last hold on the chunk set at `address` was released, or its write was cut short:
+    /// unless a header selects it, it is reclaimable.
     pub(in crate::runtime) fn copy_released(&self, address: Vec<u8>) {
         self.recorded.lock().released.insert(address);
         self.announce();

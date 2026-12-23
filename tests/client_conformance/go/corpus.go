@@ -1902,14 +1902,33 @@ func describeRefusal(read func(*flatbuffers.Table) bool) (string, error) {
 	return session.EnumNamesStateInspectionRejection[*reason], nil
 }
 
-// wasmUnitLines renders one unit's WASM guest-state counts and its latest reset.
+// wasmReplicas renders the replicas of a unit or of a branch's newest save, each with the revision
+// it reported.
+func wasmReplicas(count int, at func(*session.WasmReplicaFacts, int) bool) (string, error) {
+	replicas := []string{}
+	for i := 0; i < count; i++ {
+		replica := new(session.WasmReplicaFacts)
+		if !at(replica, i) {
+			return "", errors.New("a WASM replica is missing")
+		}
+		replicas = append(replicas, fmt.Sprintf("%s:%s", replica.Node(), optionalNumber(replica.ReplicatedRevision())))
+	}
+	return strings.Join(replicas, ","), nil
+}
+
+// wasmUnitLines renders one unit's WASM guest-state counts and revisions and its latest reset.
 func wasmUnitLines(state *session.WasmUnitStateFacts) ([]string, error) {
 	checkpoints := state.Checkpoints(nil)
+	progress := state.Progress(nil)
 	recoveries := state.Recoveries(nil)
-	if checkpoints == nil || recoveries == nil {
-		return nil, errors.New("a WASM unit lacks its counts")
+	if checkpoints == nil || progress == nil || recoveries == nil {
+		return nil, errors.New("a WASM unit lacks its counts or its revisions")
 	}
-	lines := []string{fmt.Sprintf("STATE_WASM_UNIT default_generation=%d entries=%d total=%d empty=%d captured=%d locally_durable=%d awaiting_replicas=%d replica_confirmed=%d failed=%d attempted=%d recovered=%d recovery_failed=%d", state.DefaultGeneration(), state.Entries(), checkpoints.Total(), checkpoints.Empty(), checkpoints.Captured(), checkpoints.LocallyDurable(), checkpoints.AwaitingReplicas(), checkpoints.ReplicaConfirmed(), checkpoints.Failed(), recoveries.Attempted(), recoveries.Recovered(), recoveries.Failed())}
+	replicas, err := wasmReplicas(progress.ReplicasLength(), progress.Replicas)
+	if err != nil {
+		return nil, err
+	}
+	lines := []string{fmt.Sprintf("STATE_WASM_UNIT default_generation=%d entries=%d total=%d empty=%d awaiting_storage=%d awaiting_replicas=%d failed=%d published=%s persisted=%s replicas=%s attempted=%d recovered=%d recovery_failed=%d", state.DefaultGeneration(), state.Entries(), checkpoints.Total(), checkpoints.Empty(), checkpoints.AwaitingStorage(), checkpoints.AwaitingReplicas(), checkpoints.Failed(), optionalNumber(progress.PublishedRevision()), optionalNumber(progress.PersistedRevision()), replicas, recoveries.Attempted(), recoveries.Recovered(), recoveries.Failed())}
 	if reset := state.Reset(nil); reset != nil {
 		scope := ""
 		switch reset.ScopeType() {
@@ -1950,11 +1969,11 @@ func wasmBranchLines(entry *session.WasmBranchStateFacts) ([]string, error) {
 		branch = rendered
 	}
 	if checkpoint := entry.Checkpoint(nil); checkpoint != nil {
-		stage := checkpoint.Stage()
-		if stage == nil {
-			return nil, errors.New("a WASM checkpoint lacks its stage")
+		replicas, err := wasmReplicas(checkpoint.ReplicasLength(), checkpoint.Replicas)
+		if err != nil {
+			return nil, err
 		}
-		lines = append(lines, fmt.Sprintf("STATE_WASM_CHECKPOINT branch=%s generation=%d committed=%s latest=%s stage=%s required=%s confirmed=%s", branch, checkpoint.Generation(), optionalNumber(checkpoint.CommittedRevision()), optionalNumber(checkpoint.LatestRevision()), session.EnumNamesWasmCheckpointStage[*stage], optionalNumber(checkpoint.RequiredReplicas()), optionalNumber(checkpoint.ConfirmedReplicas())))
+		lines = append(lines, fmt.Sprintf("STATE_WASM_CHECKPOINT branch=%s generation=%d published=%s persisted=%s replicas=%s latest_save_failed=%t", branch, checkpoint.Generation(), optionalNumber(checkpoint.PublishedRevision()), optionalNumber(checkpoint.PersistedRevision()), replicas, checkpoint.LatestSaveFailed()))
 	}
 	if recovery := entry.Recovery(nil); recovery != nil {
 		rejection, outcome := recovery.Rejection(), recovery.Outcome()

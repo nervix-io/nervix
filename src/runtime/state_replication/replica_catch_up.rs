@@ -230,8 +230,8 @@ impl Runtime {
                 .await;
         }
         checkpoints.take_announced(announced.branches);
-        // Before this node holds a lifecycle, it names no branch: only unparametrized work is caught
-        // up then.
+        // Before this node holds a lifecycle, it names no branch: only unparametrized work and guest
+        // state, which outlives its branch, are caught up then.
         let unnamed = NamedBranches::default();
         let held = lifecycle.latest();
         let named = match held.as_ref() {

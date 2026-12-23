@@ -23,8 +23,8 @@ use futures_util::{
 };
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::{
-    MAX_ENCODED_WASM_BRANCH_ENTRY_BYTES, SessionLimits, StateInspection, StateInspectionResult,
-    StateInspectionUnit, WasmStateRecord, encoded_wasm_branch_entry_bytes,
+    SessionLimits, StateInspection, StateInspectionResult, StateInspectionUnit, WasmStateRecord,
+    encoded_wasm_branch_entry_bytes, max_encoded_wasm_branch_entry_bytes,
 };
 use nervix_consensus::ConsensusRuntimeState;
 use nervix_interconnect::{DuplexResponses, ReadWasmStatePage, WasmStatePageFrame};
@@ -240,7 +240,7 @@ fn wasm_description_source(
 }
 
 /// The read origin of one unit's complete selection on its owner: an exact fingerprint of every
-/// selected fact, the newest lifetime and the newest committed revision among them.
+/// selected fact, the newest lifetime and the newest saved revision among them.
 fn wasm_origin(
     node: ClusterNodeIdentity,
     selection: &WasmUnitStateSelection,
@@ -269,8 +269,8 @@ fn wasm_origin(
             continue;
         };
         generation = generation.max(u64::from(checkpoint.generation));
-        if let Some(committed) = checkpoint.committed_revision {
-            revision = revision.max(committed.get());
+        if let Some(published) = checkpoint.published_revision {
+            revision = revision.max(published.get());
         }
     }
     StateInspectionOrigin {
@@ -452,6 +452,11 @@ impl SessionServiceImpl {
         };
         let limits = SessionLimits::DEFAULT;
         let settings = self.inner.runtime.state_inspection_settings();
+        // An entry lists the replicas of its unit, so the unit with the most of them sets the bound.
+        let mut replicas = 0;
+        for scheduled in processor.placed.placement.units.values() {
+            replicas = replicas.max(scheduled.replica_nodes().len());
+        }
         // Every returned entry's own facts fit their encoded bound, so a reply of this many entries
         // stays within the session's transfer bound by construction before descriptions, which the
         // byte budget charges as measured.
@@ -460,7 +465,7 @@ impl SessionServiceImpl {
             .value()
             .get()
             .min(limits.collection_entries())
-            .min(limits.transfer_bytes() / MAX_ENCODED_WASM_BRANCH_ENTRY_BYTES);
+            .min(limits.transfer_bytes() / max_encoded_wasm_branch_entry_bytes(replicas));
         let entries = match &show.page {
             Some(page) => usize::try_from(page.limit.get()).map_err(|error| {
                 inspection_refusal(error, StateInspectionRejection::InvalidLimit)
@@ -764,17 +769,18 @@ impl SessionServiceImpl {
             .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?;
         let origin = wasm_origin(local, &selection);
         let executor = self.inner.runtime.inspection_executor();
-        let capacity = ReadWasmStatePage::entry_capacity(executor);
+        let replicas = scheduled.replica_nodes().len();
+        let capacity = ReadWasmStatePage::entry_capacity(executor, replicas);
         let limit = usize::try_from(request.max_entries.min(capacity))
             .assured("an entry capacity bounded by one reply fits usize");
         let mut page = selection.page(request.after, limit);
         let entries = std::mem::take(&mut page.state.branches);
-        let read = self.wasm_description_read_size(&SessionLimits::DEFAULT);
+        let read = self.wasm_description_read_size(&SessionLimits::DEFAULT, replicas);
         let read_sections = u64::try_from(read.sections).assured("a section bound fits u64");
         let whole_read = WasmPageRoom {
             sections: read.sections,
             session_bytes: read.bytes,
-            archived_bytes: ReadWasmStatePage::entry_room(executor),
+            archived_bytes: ReadWasmStatePage::entry_room(executor, replicas),
         };
         let room = WasmPageRoom {
             sections: usize::try_from(request.max_sections.min(read_sections))
@@ -828,13 +834,17 @@ impl SessionServiceImpl {
     }
 
     /// The most guest-state sections and bytes one entry's description may take in any read this
-    /// node serves: its section bound, and the smaller of the session's transfer bound and the
-    /// room one owner reply leaves for entries.
-    fn wasm_description_read_size(&self, limits: &SessionLimits) -> WasmDescriptionSize {
+    /// node serves of a unit with `replicas` assigned replicas: its section bound, and the smaller
+    /// of the session's transfer bound and the room one owner reply leaves for entries.
+    fn wasm_description_read_size(
+        &self,
+        limits: &SessionLimits,
+        replicas: usize,
+    ) -> WasmDescriptionSize {
         let runtime = &self.inner.runtime;
         let session_bytes =
             u64::try_from(limits.transfer_bytes()).assured("a session limit fits u64");
-        let entry_room = ReadWasmStatePage::entry_room(runtime.inspection_executor());
+        let entry_room = ReadWasmStatePage::entry_room(runtime.inspection_executor(), replicas);
         WasmDescriptionSize {
             sections: runtime
                 .state_inspection_settings()
@@ -1101,14 +1111,13 @@ mod tests {
     use std::num::NonZeroU64;
 
     use nervix_models::{
-        FieldName, ParseAsType, WasmCheckpointStage, WasmCheckpointState,
-        WasmGuestStateDescription, WasmGuestStateField, WasmGuestStateRender,
-        WasmGuestStateSection, WasmStateGeneration,
+        FieldName, ParseAsType, WasmCheckpointState, WasmGuestStateDescription,
+        WasmGuestStateField, WasmGuestStateRender, WasmGuestStateSection, WasmStateGeneration,
     };
 
     use super::*;
 
-    /// An unparametrized entry whose checkpoint committed revision 2, with a description of `sections`
+    /// An unparametrized entry whose newest save has revision 2, with a description of `sections`
     /// one-field sections when `sections` is `Some`.
     fn entry(sections: Option<usize>) -> WasmBranchStateInspection {
         let revision = NonZeroU64::new(2);
@@ -1140,11 +1149,10 @@ mod tests {
             branch: None,
             checkpoint: Some(WasmCheckpointState {
                 generation: WasmStateGeneration::FIRST,
-                committed_revision: revision,
-                latest_revision: revision,
-                stage: WasmCheckpointStage::LocallyDurable,
-                required_replicas: None,
-                confirmed_replicas: None,
+                published_revision: revision,
+                persisted_revision: None,
+                replicas: Vec::new(),
+                latest_save_failed: false,
             }),
             recovery: None,
             description,

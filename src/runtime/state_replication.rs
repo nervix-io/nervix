@@ -453,8 +453,6 @@ impl Runtime {
         Ok(())
     }
 
-    /// Refuse a checkpoint `owner` sent of `placement` unless this node still replicates the
-    /// placement from that owner and the checkpoint is one of the placement.
     /// Check that this node still replicates `placement` from `owner` before it installs a copy
     /// the owner sent.
     fn verify_replica_copy(
@@ -512,10 +510,11 @@ impl Runtime {
             .map_err(|error| RuntimeStateOperationError::replication(error.to_string()))
     }
 
-    /// Install `snapshot`, the owner's checkpoint of the branch state `placement` places, as this
+    /// Install `received`, the owner's checkpoint of the branch state `placement` places, as this
     /// replica's copy, when it is newer than `held`, what this replica holds of the branch, and
-    /// `lifecycle`, the branch lifecycle this replica keeps for the entity, names the branch.
-    /// Returns what this replica holds of the branch afterwards.
+    /// `lifecycle`, the branch lifecycle this replica keeps for the entity, names the branch. Guest
+    /// state is installed whether or not the branch is named, because it outlives its branch: a key
+    /// that returns continues it. Returns what this replica holds of the branch afterwards.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -535,15 +534,16 @@ impl Runtime {
         // the owner's exact bytes. It is decoded once, when its unit starts on this node, which is
         // the only time this node holds all of it.
         self.verify_replica_copy(owner, placement, lifecycle)?;
-        if placement.branch_key.is_some() {
-            let named = lifecycle
-                .names(placement.branch_key.as_ref())
-                .map_err(|error| RuntimeStateOperationError::replication(error.to_string()))?;
-            if !named {
-                return Err(RuntimeStateOperationError::replication(
-                    "runtime state checkpoint belongs to an evicted branch",
-                ));
-            }
+        let named = match placement.branch_key.as_ref() {
+            Some(branch) => lifecycle
+                .names(Some(branch))
+                .map_err(|error| RuntimeStateOperationError::replication(error.to_string()))?,
+            None => true,
+        };
+        if !named && placement.state.kind() != RuntimeStateKind::WasmProcessor {
+            return Err(RuntimeStateOperationError::replication(
+                "runtime state checkpoint belongs to an evicted branch",
+            ));
         }
         let revision = received.metadata().revision();
         if let Held::Revision(held_revision) = held
@@ -572,7 +572,9 @@ impl Runtime {
             return Ok(stored);
         };
         self.require_replica_assignment(owner, placement, lifecycle)?;
-        lifecycle.hold_passive_checkpoint(placement, revision);
+        if named {
+            lifecycle.hold_passive_checkpoint(placement, revision);
+        }
         self.acknowledge_state_replica_install(owner, placement, revision);
         Ok(Held::Revision(revision))
     }
@@ -1883,12 +1885,9 @@ impl Runtime {
         lifecycle.passive_checkpoint(placement).is_some()
     }
 
-    /// The copy a transfer left for `placement`, read whole from this node's store for the unit
-    /// starting here under one `restore_metadata` charge of its exact length, which the caller
-    /// holds while the unit decodes the copy. The charge waits for room while holding nothing of
-    /// the class, and covers exactly the copy read: when another copy replaced the one described
-    /// while the charge waited, the charge is given back and taken again for that copy. `None` when
-    /// no transfer left a copy: the unit then resumes from what the store holds, as a restart does.
+    /// The copy a transfer left for `placement`, as [`Self::read_stored_copy`] reads it for the
+    /// unit starting here. `None` when no transfer left a copy: the unit then resumes from what the
+    /// store holds, as a restart does.
     pub(in crate::runtime) async fn read_transferred_copy(
         &self,
         placement: &RuntimeStatePlacement,
@@ -1896,6 +1895,18 @@ impl Runtime {
         if !self.holds_transferred_copy(placement) {
             return Ok(None);
         }
+        self.read_stored_copy(placement).await
+    }
+
+    /// The copy of `placement` this node's store selects, read whole under one `restore_metadata`
+    /// charge of its exact length, which the caller holds while the unit decodes the copy. The
+    /// charge waits for room while holding nothing of the class, and covers exactly the copy read:
+    /// when another copy replaced the one described while the charge waited, the charge is given
+    /// back and taken again for that copy. `None` when the store holds none.
+    async fn read_stored_copy(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) -> error_stack::Result<Option<ResumedCopy>, RuntimePersistenceError> {
         let Some(store) = self.inner.state_store.as_ref() else {
             return Ok(None);
         };

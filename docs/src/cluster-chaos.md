@@ -48,7 +48,7 @@ names it. The contracts its scenarios verify stay with the chapters that own the
 - relay delivery, acknowledgement forwarding and application health:
   [Cluster Interconnect](./interconnect.md)
 - domain time: [Domain Clock](./domain-clock.md)
-- guest checkpoints: [WASM State And Recovery](./wasm-state.md)
+- guest saves and their copies: [WASM State And Recovery](./wasm-state.md)
 - scheduling, failover of lost runs and planned handoffs:
   [Control Plane](./control-plane.md#planned-ownership-handoffs-and-failover)
 - backup cuts, archives and restore installation:
@@ -488,9 +488,9 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-observation-helpers` | The shared helper's CLI, readiness, listener and metrics requests: closed input, the selected endpoint, domain and command, refusals, an exhausted run, and a CLI read that keeps its stdout and stderr apart and still fails on an error either stream reports |
 | `just test-chaos-backup-fixture` | Derivation of the backup graph from the baseline fixture |
 | `just test-chaos-backup-fault` | The option rules of `backup-fault`, `restore-fresh-cluster` and `backup-cycles`. It also checks the [fault backup verdict](#backup-faults) against synthetic reports: a clean refusal; a refusal that left the destination or a `.nervix-backup-` staging file; a failure without a JSON report or without a backup failure reason; an uncertain failure that keeps its execution reference; a success without an archive; leader-crash archives whose cut was engaged before and after the crash; and an archive whose cut released while the acknowledgement gate held |
-| `just test-chaos-restore` | The option rules of `restore-fault` and `restore-volume`; the padded guest generator's bounds and layout; the node sampler's records, the staging verdicts read from them, including a pair of samples across a restart; and the [restore verdict](#restore-faults) against synthetic reports: a completed restore, one without every step applied, an incomplete one with and without its one failed step, a refusal before and after its target exists, an uncertain failure and an end without a JSON report; and the padded guest's checkpoint wait over a typed WASM state page that is confirmed, uncommitted, left entries unread or was refused |
+| `just test-chaos-restore` | The option rules of `restore-fault` and `restore-volume`; the padded guest generator's bounds and layout; the node sampler's records, the staging verdicts read from them, including a pair of samples across a restart; and the [restore verdict](#restore-faults) against synthetic reports: a completed restore, one without every step applied, an incomplete one with and without its one failed step, a refusal before and after its target exists, an uncertain failure and an end without a JSON report; and the wait for the padded guest's saves, over a typed WASM state page that shows every save copied, shows one in memory alone, left entries unread or was refused |
 | `just test-chaos-backup-state` | The [deduplicator and window verdict](#backup-cycles) over an exact set of outputs and one with replayed copies. It also checks the outputs that a restore which lost deduplicator keys, lost or doubled a window's retained rows, changed a record or dropped an output would produce, and malformed and missing inputs |
-| `just test-chaos-stateful-verifiers` | The state, clock and window verdicts, with a branch's reported reset accepted only where its output shows it and every other loss silent, and the per-key order of a per-partition emitter across a branch's previous and current partitions; the milestone's checkpoint wait over a typed WASM state page that is confirmed, unconfirmed, left entries unread or was refused; and the stateful placement read from every entity's `DESCRIBE` answer, `DESCRIBE INFERENCER`'s unit lines included, unprefixed for a single unit and under each partition's label, on the state owner and off a faulted one |
+| `just test-chaos-stateful-verifiers` | The state, clock and window verdicts, with a guest that continues from an older copy accepted only after a fault and only when the copy holds every record before the milestone, with a branch's reported reset accepted only where its output shows it and every other loss silent, and the per-key order of a per-partition emitter across a branch's previous and current partitions; the milestone's wait for the guest saves, over a typed WASM state page that shows every save copied, shows a replica or a disk behind, a replica missing, a branch without a save or a failed save, left entries unread or was refused; and the stateful placement read from every entity's `DESCRIBE` answer, `DESCRIBE INFERENCER`'s unit lines included, unprefixed for a single unit and under each partition's label, on the state owner and off a faulted one |
 | `just test-chaos-repartition-verifiers` | The option rules of [repartition](#repartition), its reader and window predicates, and its recovery and transition verdicts against synthetic transcripts: a replicated holder crash that reported every forced recovery, a moved unit with no recovery report or still on the killed node, a replicated deployment that reset a holding unit, a fault whose node owned nothing, a holder crash without replicas that reported every reset and one whose holder lost a key without naming its component or reported a promotion; a killed leader that owned no stateful unit, one whose units reported their recovery and one whose moved unit reported none; a transition open at the fault that retired, one whose holder had already given its key away, one that never retired or had retired before the fault, a node still in the previous epoch or counting a pending key, a retirement logged before the fault, a change to another count and a materialized row lost while the transition retired; and a [sequential growth](#sequential-growth) whose fault and restart landed while the sources disagreed and whose agreed layout was published once, one whose fault came after the sources agreed or while a reader still read, one whose reader resumed or waited for something else before the second source grew or listed fewer units, one whose parametrizer left its previous layout before the second source grew, and one that logged a failed topology publication after the sources agreed. The stateful self-test judges the processors' reported resets and the partitioned emitter's order |
 | `just test-chaos-inspection-verifiers` | The option rules of `--inspect-state`; its [reads](#state-inspection-during-failover) through the production CLI requests, which take the answer from stdout when the report of a refused read lands inside it or comes first, when a JSON Lines read is refused after its records and when other output on stderr lands inside its records or inside `DESCRIBE CLUSTER`; the observation normalizer; and the verdict on passing evidence and on each way a report can name the wrong owner, process or stage, lose durable state, hold rows its input never carried or accept a stale continuation |
 | `just test-chaos-lifetimes-verifiers` | The option rules of `lifetimes`, and its [verdicts](#lifetimes) against synthetic ledgers: records enriched with their branch's profile, with an ignored lower or equal timestamp's version, or before a replacement applied; a lost parked record; repeats with and without a fault, before and past the milestone; generated rows of a state never held or going back; malformed and lost windows; a rotation that evicted nothing; an expiring branch that never expired or kept its first profile; a lost late record; and buffered records that were not held or waited for their flush interval |
@@ -1287,7 +1287,7 @@ The run prepares the restore in order:
 
 1. It starts the load, publishes one record for each of the three branches to
    `chaos_padded_input`, and waits until `SHOW WASM PROCESSOR chaos_padded STATE FORMAT JSONL`
-   lists, on one page, a committed checkpoint of every branch that its replica confirmed.
+   lists every branch on one page, with its newest save on its owner's disk and on its replica.
 2. It takes a quiesced backup under the load and verifies it offline, as in
    [Backup Under Load](#backup-under-load). The archive must also hold a 2 MiB guest save of every
    branch.
@@ -2220,7 +2220,7 @@ and output topic:
 
 The stateful graph declares its own `chaos_state_branch`. Its partitioned case uses four units:
 `alpha` lands in partition 2 and `beta` in partition 0. Placement evidence records every unit, and
-the durability milestone requires confirmed checkpoints in two distinct active units. The same
+the durability milestone requires the copied guest saves in two distinct active units. The same
 per-processor ledgers judge the owner crash and recovery. The one-partition cases remain in soak.
 
 The deployment uses a one-second state snapshot interval and, on three nodes, one state replica, so
@@ -2241,8 +2241,8 @@ the Kafka consumers in place.
    - the stateful consumer group committed through all 100 records, and the profile group through
      its end
    - every stateful output unchanged
-   - `SHOW WASM PROCESSOR chaos_counter STATE FORMAT JSONL` listing both branch checkpoints on one
-     page, committed at their latest revision and confirmed by every assigned replica
+   - `SHOW WASM PROCESSOR chaos_counter STATE FORMAT JSONL` listing both branches on one page, each
+     with its newest save on its owner's disk and on every assigned replica
    - the materialized relay showing version 2 for both branches
 4. The run then holds the drained state for five configured snapshot intervals, read from Docker
    inspection, and requires the outputs to stay unchanged throughout.
@@ -2288,18 +2288,21 @@ expectations:
   - the two rows each branch held open at the milestone must be aggregated exactly once, in a window
     that closes after the fault
   - a record after the milestone must carry at least profile version 2
-  - every guest count must reach at least its branch index, because the checkpoint the guest
-    restores reflects every acknowledged input
+  - every guest count after the fault must hold at least the branch's records before the milestone,
+    the counted record and the branch's records since recovery before it, so the copy the guest
+    continued from held everything the milestone made durable
   - every inferencer count after the fault must continue from a sum that holds at least the
     branch's records before the milestone, so no branch's state resets below the milestone
 - **The volatile interval.** It permits what periodic checkpoints and replayed acknowledgements
   allow: a duplicate of a key first seen there may pass; a window row from it may be lost or
-  aggregated twice; its profile version may fall back to version 2; and a guest may count the same
-  replayed record repeatedly. A restored checkpoint may already reflect those inputs, including
+  aggregated twice; its profile version may fall back to version 2; and a guest may lose the counts
+  of the records after its last copy, whose source was answered already, and count the same replayed
+  record repeatedly. A restored copy may already reflect those inputs, including
   callbacks whose output was not observed. As the [WASM replay contract](wasm-state.md#replay-duplicates-and-exactly-once)
   permits repeated delivery, neither the number of distinct volatile inputs nor the observed output
-  duplicates bounds the guest's count excess. The verdict records observed duplicates and
-  post-recovery excess separately; it does not infer an unobserved callback count.
+  duplicates bounds the guest's count excess. The verdict records the observed duplicates apart from
+  how far each branch counts above or below its branch index after recovery; it does not infer an
+  unobserved callback count.
 - **The inferencer's restored count.** An inferencer output carries no record identity, so an
   output equal to its branch's previous output is the replay. The inferencer acknowledges a row
   after it dispatches the row's output, and persists its state on the snapshot interval. A branch
@@ -2421,8 +2424,8 @@ way. The run reads in four phases:
   version 2, the deduplicator remembers keys and the window retains rows of both branches, the
   inferencer reports both branches, and the reorderer and the correlator hold exactly the `held`
   batch. After the fault, the relay still holds profile version 2 or later for both branches, the
-  deduplicator still remembers every key read at the milestone, and the WASM processor lists one
-  guest checkpoint for each branch.
+  deduplicator still remembers every key read at the milestone, and the WASM processor lists the
+  guest state of both branches.
 - **Held rows.** The reorderer's and the correlator's rows are task-owned and not replicated, so the
   `held` batch may be lost with the killed owner. After the fault, neither holds a row its input
   never carried. After recovery, both hold the `recovered` batch.
@@ -4732,6 +4735,12 @@ A few soak entries need explanation:
   They join soak shards 4 and 7, the lightest, with 12 minutes each. On a developer worker, runs
   against the image of the base revision took under six minutes, the verifier self-check included.
   The first runs on the CI worker against the image of the fix measure them again.
+- **`wasm-replica-loss`.** The chaos reproduction of [State Replication
+  05](https://app.clickup.com/t/1k5v1m77hg0), so a WASM processor that waits for a replica, and
+  loses records with it, cannot return unnoticed. It joins soak shard 1 with 15 minutes. On a
+  heavily loaded developer worker, the run against the image of the base revision took just over
+  nine minutes, about six of them the verifier self-check, which a suite runs once for every entry.
+  The first runs on the CI worker against the image of the fix measure it again.
 - **The repartition entries.** The [repartition](#repartition) runs join smoke shard 4 and soak
   shards 12, 13 and 15 to 18 with about two and a half times their duration.
   `repartition-holder-crash` first took 7 minutes 58 seconds on the CI worker, so it has 20

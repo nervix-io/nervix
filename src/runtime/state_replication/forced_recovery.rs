@@ -368,7 +368,7 @@ impl Runtime {
         match self.capture_local_recovery_checkpoint(placement).await {
             Ok(Some(source)) => candidates.push(RecoveryCandidate {
                 source: None,
-                descriptor: self.describe_checkpoint_source(&source).await,
+                descriptor: source.describe(),
             }),
             Ok(None) => {}
             Err(_) => reset_cause = OwnershipStateResetCause::InvalidCheckpoint,
@@ -483,6 +483,7 @@ impl Runtime {
         if let Some(route) = self.inner.state_replication_routing.resolve(placement)
             && let Some(state) = route.state()
         {
+            state.offer_newest();
             let published = self
                 .answer_state_sync_request(
                     StateReplicationRequest {

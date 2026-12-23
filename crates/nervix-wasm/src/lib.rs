@@ -224,7 +224,7 @@ pub enum WasmGuestOperation {
     #[strum(serialize = "state reset")]
     StateReset,
     /// `nervix_describe_state`, which a state inspection calls on a scratch instance it restored
-    /// from the branch's committed checkpoint, and decoding what it wrote.
+    /// from the branch's newest save, and decoding what it wrote.
     #[strum(serialize = "state description")]
     StateDescription,
     /// `nervix_current_domain_time_nanos`.
@@ -2066,8 +2066,8 @@ impl WasmGuestStateLifetime {
 /// Whether the guest operation in progress may ask the host to replace this branch's guest-state
 /// lifetime, and what it has asked for.
 ///
-/// Only a callback the host completes with a checkpoint owns uncommitted effects a reset can
-/// discard, so only a callback admits a request. Every other operation — initializing, saving,
+/// Only a callback the host completes by saving the guest's state owns uncommitted effects a reset
+/// can discard, so only a callback admits a request. Every other operation — initializing, saving,
 /// restoring, draining the emit queue — is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GuestStateResetRequests {

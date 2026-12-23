@@ -200,8 +200,8 @@ jq -n \
     def guest_failures:
         read_label as $label
         | ([.units[] | (.wasm.checkpoints // [])[]] | length) as $count
-        | [ (if $count != 2 then "the \($label) lists \($count) guest checkpoints instead of one for each branch" else empty end),
-            (if any(.units[]; (.wasm.failed // 0) != 0) then "the \($label) reports a failed guest checkpoint" else empty end) ];
+        | [ (if $count != 2 then "the \($label) lists the guest state of \($count) branches instead of both" else empty end),
+            (if any(.units[]; (.wasm.failed // 0) != 0) then "the \($label) reports a failed guest save" else empty end) ];
     # A reorderer section or a correlator side holds all of REQUIRED and nothing outside ALLOWED.
     def held_failures($section; $required; $allowed):
         read_label as $label | pairs($section) as $held
