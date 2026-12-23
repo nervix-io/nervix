@@ -674,6 +674,13 @@
           "run": ["restore-fault", "--fault", "reclamation-owner-crash"]
         },
         {
+          "id": "replaced-owner",
+          "shard": 11,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of a former owner that returns as the replica and takes its own outdated list of branches for the newest one",
+          "run": ["replaced-owner"]
+        },
+        {
           "id": "endpoints-1",
           "shard": 12,
           "budget_minutes": 10,

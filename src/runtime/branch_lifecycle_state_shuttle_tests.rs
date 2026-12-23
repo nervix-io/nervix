@@ -5,7 +5,8 @@
 //! - **Owns.** The ordering invariant of an entity's pending announcements: an announcement that
 //!   lands while the replica task takes the pending ones, or between that and its wait, is taken in
 //!   the task's next round rather than lost. Also that a lifecycle its unit saves is held even as a
-//!   later owner history of the unit begins.
+//!   later owner history of the unit begins, and that the one a lost unit saves last never replaces
+//!   its new owner's.
 //! - **Depends on.** The production branch lifecycle handle and the server Shuttle runner.
 //! - **Must not know.** What a checkpoint holds, the interconnect, or stable storage.
 
@@ -132,21 +133,55 @@ fn lifecycle_at(revision: CheckpointRevision) -> PersistedRuntimeStateEntry {
     }
 }
 
+/// Which of a unit's own saves holds a lifecycle.
+#[derive(Debug, Clone, Copy)]
+enum OwnSave {
+    /// The unit's loop saves its branches as they are now.
+    OfTheLoop,
+    /// A save beside the loop stores the branches that waiting claims need.
+    BesideTheLoop,
+}
+
+impl OwnSave {
+    const ALL: [Self; 2] = [Self::OfTheLoop, Self::BesideTheLoop];
+
+    fn hold(
+        self,
+        lifecycle: &ReplicatedBranchLifecycle,
+        saved: PersistedRuntimeStateEntry,
+        history: &CheckpointLineageHandle,
+    ) {
+        match self {
+            Self::OfTheLoop => {
+                let held = lifecycle.publish_own(saved, history);
+                assert!(
+                    held,
+                    "only a later owner's lifecycle stays in the place of a unit's own"
+                );
+            }
+            Self::BesideTheLoop => {
+                let saved = StdArc::new(BranchLifecycleCheckpoint::new(saved));
+                lifecycle.install_own(&saved, history);
+            }
+        }
+    }
+}
+
 /// A unit's save holds the lifecycle it formed while the node installs a later history of the same
 /// owner, as a committed schedule brings it: the unit's history first, and then the lifecycle held
-/// so far into it. Whichever comes first, the node ends up holding the saved lifecycle in the later
-/// history. Were it left with the one before, a unit started again in this process would go on
-/// without the keys whose holders the save lets forget them.
-fn a_saved_lifecycle_held_as_a_later_owner_history_begins() {
+/// so far into it. `held_before` numbers that one, if the node held one. Whichever comes first, the
+/// node ends up holding the saved lifecycle in the later history. Were it left with the one before,
+/// a unit started again in this process would go on without the keys whose holders the save lets
+/// forget them. Were the saved one left in the earlier history, the replicas would skip it.
+fn a_saved_lifecycle_held_as_a_later_owner_history_begins(save: OwnSave, held_before: Option<u64>) {
     shuttle::future::block_on(async {
         let first = CheckpointLineage::new(1);
         let later = CheckpointLineage::new(2);
         let history = CheckpointLineageHandle::from(first);
         let lifecycle = StdArc::new(ReplicatedBranchLifecycle::default());
-        lifecycle.publish(lifecycle_at(CheckpointRevision::new(first, 6)));
-        let saved = StdArc::new(BranchLifecycleCheckpoint::new(lifecycle_at(
-            CheckpointRevision::new(first, 7),
-        )));
+        if let Some(number) = held_before {
+            lifecycle.publish(lifecycle_at(CheckpointRevision::new(first, number)));
+        }
         let installing = nervix_primitives::task::spawn({
             let history = history.clone();
             let lifecycle = lifecycle.clone();
@@ -158,7 +193,85 @@ fn a_saved_lifecycle_held_as_a_later_owner_history_begins() {
         let saving = nervix_primitives::task::spawn({
             let history = history.clone();
             let lifecycle = lifecycle.clone();
-            async move { lifecycle.install_own(&saved, &history) }
+            async move {
+                let formed_in = history.current();
+                let saved = lifecycle_at(CheckpointRevision::new(formed_in, 7));
+                save.hold(&lifecycle, saved, &history);
+            }
+        });
+        installing.await.assured(MODEL_TASK_JOINS);
+        saving.await.assured(MODEL_TASK_JOINS);
+        let held = lifecycle
+            .latest()
+            .verified("the save that just ended held its lifecycle");
+        assert_eq!(
+            held.revision(),
+            CheckpointRevision::new(later, 7),
+            "{save:?} left the node without the saved lifecycle in the later history"
+        );
+    });
+}
+
+#[test]
+fn shuttle_a_saved_lifecycle_is_held_as_a_later_owner_history_begins() {
+    for save in OwnSave::ALL {
+        check_interleavings(move || {
+            a_saved_lifecycle_held_as_a_later_owner_history_begins(save, Some(6));
+        });
+    }
+}
+
+#[test]
+fn shuttle_a_units_first_saved_lifecycle_is_held_as_a_later_owner_history_begins() {
+    for save in OwnSave::ALL {
+        check_interleavings(move || {
+            a_saved_lifecycle_held_as_a_later_owner_history_begins(save, None);
+        });
+    }
+}
+
+/// A unit its node lost saves its lifecycle one last time, while the node already keeps the copy
+/// of the unit's new owner and installs the first lifecycle that owner sent. The last save has the
+/// higher number. Whichever comes first, the node ends up holding the new owner's, because that is
+/// what it confirms to the new owner. Otherwise it would confirm a list that lacks every branch
+/// which began there.
+fn a_lost_units_last_lifecycle_saved_as_the_new_owners_is_installed(save: OwnSave) {
+    shuttle::future::block_on(async {
+        let own = CheckpointLineage::new(1);
+        let new_owners = CheckpointRevision::new(CheckpointLineage::new(2), 39);
+        let history = CheckpointLineageHandle::from(own);
+        let lifecycle = StdArc::new(ReplicatedBranchLifecycle::default());
+        lifecycle.publish(lifecycle_at(CheckpointRevision::new(own, 40)));
+        let installing = nervix_primitives::task::spawn({
+            let lifecycle = lifecycle.clone();
+            async move {
+                let received =
+                    StdArc::new(BranchLifecycleCheckpoint::new(lifecycle_at(new_owners)));
+                let held = lifecycle.install(received);
+                assert_eq!(
+                    held.revision(),
+                    new_owners,
+                    "the replica confirms the lifecycle its owner sent"
+                );
+            }
+        });
+        let saving = nervix_primitives::task::spawn({
+            let lifecycle = lifecycle.clone();
+            async move {
+                let saved = lifecycle_at(CheckpointRevision::new(own, 41));
+                match save {
+                    OwnSave::OfTheLoop => {
+                        let held = lifecycle.publish_own(saved, &history);
+                        if !held {
+                            let newest = lifecycle
+                                .latest()
+                                .verified("a refused save left another lifecycle in its place");
+                            assert_eq!(newest.revision(), new_owners);
+                        }
+                    }
+                    OwnSave::BesideTheLoop => save.hold(&lifecycle, saved, &history),
+                }
+            }
         });
         installing.await.assured(MODEL_TASK_JOINS);
         saving.await.assured(MODEL_TASK_JOINS);
@@ -167,13 +280,17 @@ fn a_saved_lifecycle_held_as_a_later_owner_history_begins() {
             .verified("the node held a lifecycle before either task ran");
         assert_eq!(
             held.revision(),
-            CheckpointRevision::new(later, 7),
-            "the node lost the saved lifecycle to the one before it"
+            new_owners,
+            "{save:?} put a lost unit's lifecycle back over the new owner's"
         );
     });
 }
 
 #[test]
-fn shuttle_a_saved_lifecycle_is_held_as_a_later_owner_history_begins() {
-    check_interleavings(a_saved_lifecycle_held_as_a_later_owner_history_begins);
+fn shuttle_a_lost_units_last_lifecycle_never_replaces_the_new_owners() {
+    for save in OwnSave::ALL {
+        check_interleavings(move || {
+            a_lost_units_last_lifecycle_saved_as_the_new_owners_is_installed(save);
+        });
+    }
 }
