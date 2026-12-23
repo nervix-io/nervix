@@ -107,9 +107,9 @@ struct RunningUnit {
 }
 
 impl TakingOver {
-    /// A server whose store holds the last copies of `branches`. Every order arrived at
-    /// `received_at`, and the correlator keeps an order `max_time` for its payment.
-    async fn new(max_time: Duration, received_at: Timestamp, branches: &[LeftBranch]) -> Self {
+    /// A server whose store holds the last copies of `branches`. Every order has waited for
+    /// `waited` by now, and the correlator keeps an order `max_time` for its payment.
+    async fn new(max_time: Duration, waited: Duration, branches: &[LeftBranch]) -> Self {
         let directory = tempfile::tempdir().assured("the state directory opens");
         let database = fjall::Database::builder(directory.path())
             .open()
@@ -174,6 +174,15 @@ impl TakingOver {
             unpaid_owner,
             _directory: directory,
         };
+        let received_at = server
+            .runtime
+            .bind_domain_clock(&server.domain)
+            .assured("the domain has a clock")
+            .snapshot()
+            .assured("the clock of an unpaced domain reads")
+            .now()
+            .checked_sub(waited)
+            .assured("the orders arrived after the earliest time there is");
         server.save(received_at, branches).await;
         server
     }
@@ -219,7 +228,7 @@ impl TakingOver {
             .assured("the store takes the unit's list");
     }
 
-    fn store(&self) -> RuntimeStateStore {
+    fn store(&self) -> Arc<RuntimeStateStore> {
         self.runtime
             .inner
             .state_store
@@ -424,10 +433,9 @@ impl RunningUnit {
 /// Beta ends, its order never leaves, and its copy is taken back.
 #[nervix_primitives::test]
 async fn overdue_orders_leave_a_unit_that_takes_over_only_once_a_list_names_their_branch() {
-    let long_ago = Timestamp::from_unix_nanos(1_000);
     let mut server = TakingOver::new(
         Duration::from_secs(10),
-        long_ago,
+        Duration::from_secs(3_600),
         &[
             LeftBranch {
                 tenant: "acme",
@@ -476,7 +484,7 @@ async fn overdue_orders_leave_a_unit_that_takes_over_only_once_a_list_names_thei
 async fn a_unit_that_stopped_in_order_leaves_no_order_for_the_next_one() {
     let mut server = TakingOver::new(
         Duration::from_secs(3_600),
-        Timestamp::now(),
+        Duration::ZERO,
         &[LeftBranch {
             tenant: "acme",
             incarnation: 3,

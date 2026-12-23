@@ -1292,6 +1292,12 @@ async fn a_frozen_correlator_branch_publishes_a_waiting_order_only_once_it_thaws
     };
     let publication = publisher.publication().clone();
     let without_orders = publication.published_revision();
+    let now = branch
+        .domain_clock
+        .snapshot()
+        .expect("the clock of an unpaced domain reads")
+        .now()
+        .unix_nanos();
 
     let counters = runtime.node_quiesce_counters(&domain, node.clone());
     let freeze = runtime
@@ -1323,7 +1329,6 @@ async fn a_frozen_correlator_branch_publishes_a_waiting_order_only_once_it_thaws
         },
     ));
 
-    let now = nervix_models::Timestamp::now().unix_nanos();
     inputs
         .send(ProcessorBranchInput {
             relay: named("orders"),

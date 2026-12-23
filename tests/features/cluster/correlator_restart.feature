@@ -406,7 +406,9 @@ Feature: The records a correlator holds survive a crash of their only server, an
 
   # Every change here ends the correlators' branch tasks on purpose, and Kafka sends the orders they
   # held again. An order that a saved copy brought back as well would wait twice, and nobody pays the
-  # orders o-9, so its timeout would be reported twice.
+  # orders o-9, so its timeout would be reported twice. A replacement keeps what a waiting order means,
+  # so the new correlator finds the copy of the one before it. A redefinition waits for a cancellation
+  # instead of a payment, on a relay of another schema, so a copy made before it no longer applies.
   Scenario Outline: An order that a planned change gives back to its source waits once more, and only once, after <operation> on <cluster_size> nodes
     Given Kafka is running
     And HTTP receiver "shop" is running
@@ -421,6 +423,7 @@ Feature: The records a correlator holds survive a crash of their only server, an
       CREATE SCHEMA placed_order (tenant STRING, order_id STRING, item STRING);
       CREATE SCHEMA received_payment (tenant STRING, order_id STRING, amount I64);
       CREATE SCHEMA paid_order (tenant STRING, order_id STRING, item STRING, amount I64);
+      CREATE SCHEMA cancelled_order (tenant STRING, order_id STRING, reason STRING);
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE SCHEMA order_key (order_id STRING);
       CREATE JAQ JSON CODEC placed_orders_codec TO SCHEMA placed_order
@@ -435,6 +438,7 @@ Feature: The records a correlator holds survive a crash of their only server, an
       CREATE RELAY orders SCHEMA placed_order PARAMETRIZED BY by_tenant;
       CREATE RELAY open_orders SCHEMA placed_order PARAMETRIZED BY by_tenant;
       CREATE RELAY payments SCHEMA received_payment PARAMETRIZED BY by_tenant;
+      CREATE RELAY cancellations SCHEMA cancelled_order PARAMETRIZED BY by_tenant;
       CREATE RELAY paid_orders SCHEMA paid_order PARAMETRIZED BY by_tenant;
       CREATE RELAY unpaid_orders SCHEMA placed_order PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
@@ -567,6 +571,8 @@ Feature: The records a correlator holds survive a crash of their only server, an
       | 3            | 1             | a move          | RELOCATE CORRELATOR settle_orders ONTO NODE node-2 IGNORE PREFERENCES; RELOCATE CORRELATOR remind_orders ONTO NODE node-2 IGNORE PREFERENCES;                                                                                                                                                                                                                                                                                           |
       | 1            | 0             | a replacement   | BEGIN; DROP CORRELATOR remind_orders; CREATE CORRELATOR remind_orders LEFT FROM open_orders RIGHT FROM payments CORRELATE BY SCHEMA order_key LEFT INHERIT order_id RIGHT INHERIT order_id MATCH EARLIEST MAX TIME 40s ON CORRELATION TIMEOUT SEND TO unpaid_orders, DROP PARAMETRIZED BY by_tenant TO paid_orders SET tenant = left.tenant, order_id = left.order_id, item = left.item, amount = right.amount FLUSH IMMEDIATE; COMMIT; |
       | 3            | 1             | a replacement   | BEGIN; DROP CORRELATOR remind_orders; CREATE CORRELATOR remind_orders LEFT FROM open_orders RIGHT FROM payments CORRELATE BY SCHEMA order_key LEFT INHERIT order_id RIGHT INHERIT order_id MATCH EARLIEST MAX TIME 40s ON CORRELATION TIMEOUT SEND TO unpaid_orders, DROP PARAMETRIZED BY by_tenant TO paid_orders SET tenant = left.tenant, order_id = left.order_id, item = left.item, amount = right.amount FLUSH IMMEDIATE; COMMIT; |
+      | 1            | 0             | a redefinition  | BEGIN; DROP CORRELATOR remind_orders; CREATE CORRELATOR remind_orders LEFT FROM open_orders RIGHT FROM cancellations CORRELATE BY SCHEMA order_key LEFT INHERIT order_id RIGHT INHERIT order_id MATCH LATEST MAX TIME 40s ON CORRELATION TIMEOUT SEND TO unpaid_orders, DROP PARAMETRIZED BY by_tenant TO paid_orders SET tenant = left.tenant, order_id = left.order_id, item = left.item, amount = 0 FLUSH IMMEDIATE; COMMIT;         |
+      | 3            | 1             | a redefinition  | BEGIN; DROP CORRELATOR remind_orders; CREATE CORRELATOR remind_orders LEFT FROM open_orders RIGHT FROM cancellations CORRELATE BY SCHEMA order_key LEFT INHERIT order_id RIGHT INHERIT order_id MATCH LATEST MAX TIME 40s ON CORRELATION TIMEOUT SEND TO unpaid_orders, DROP PARAMETRIZED BY by_tenant TO paid_orders SET tenant = left.tenant, order_id = left.order_id, item = left.item, amount = 0 FLUSH IMMEDIATE; COMMIT;         |
 
   # A new partition count waits until no correlator holds an order, so both orders reach their
   # timeout before the count changes. Under two partitions both tenants lie in partition 1, so their
