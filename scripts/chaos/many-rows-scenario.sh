@@ -17,10 +17,11 @@
 # into one batch. The emitter of each relay runs beside it, so nothing else of the domain crosses
 # between servers.
 #
-# Such a batch only has to travel in parts, and every record arrives exactly once.
-# REMOTE_RELAY_TOTAL_TIMEOUT, the longest a delivery may stay undecided, is lowered from its five
-# minutes to 30 seconds, many times what the parts need, so a delivery that cannot succeed is given up
-# while the run still watches.
+# Such a batch only has to travel in parts, and every record arrives exactly once. The parts of a batch
+# share one REMOTE_RELAY_TOTAL_TIMEOUT, the longest a delivery may stay undecided. The scenario leaves
+# it at the product's five minutes, because the parts take longer than their size suggests: node-3
+# follows every row it sent or took until the row's outcome is reported, and has room for the next part
+# only once enough of them are.
 #
 # The baseline emitter runs on node-3 until its traffic is proven, and then moves to node-2, so node-3
 # carries nothing but the scenario.
@@ -49,9 +50,9 @@ many_rows_baseline_emitter_node='node-2'
 # exercise what it is for.
 many_rows_most_memory=$((64 * 1024 * 1024))
 many_rows_describable=$((many_rows_most_memory / 6 / 48))
-many_rows_delivery_timeout='30s'
-# The longest both bursts may take to arrive: each source collects for 20 seconds before it sends.
-many_rows_settle_bound=150
+# The longest both bursts may take to arrive: each source collects for 20 seconds before it sends, and
+# node-3 takes the parts of its burst only as fast as it has room for their rows.
+many_rows_settle_bound=240
 
 many_rows_fail() {
     recovery_fail "$@"
@@ -227,9 +228,6 @@ run_many_rows() {
         describe_owner_ready 'DESCRIBE EMITTER chaos_emitter;' \
         "${many_rows_baseline_emitter_node}" "${case_dir}/describe-baseline-emitter.txt" \
         || many_rows_fail product 'the baseline emitter did not move; see many-rows/describe-baseline-emitter.txt'
-    cli_command "ALTER CLUSTER SET REMOTE_RELAY_TOTAL_TIMEOUT = ${many_rows_delivery_timeout};" \
-        >"${case_dir}/delivery-timeout.txt" 2>&1 \
-        || many_rows_fail product 'the delivery timeout could not be set; see many-rows/delivery-timeout.txt'
 
     phase 'many rows: graph installation and placement'
     cli_command "CREATE UNPACED DOMAIN ${many_rows_domain};" >"${case_dir}/create-domain.txt" 2>&1 \
