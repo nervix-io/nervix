@@ -194,8 +194,10 @@ impl OwnerQuestion<'_> {
             // ones, answers no later question, and the schedule that names its successor waits for
             // this very change.
             Some(RouteStop::Finish) => {
-                let owner_runs_graphs =
-                    !matches!(error.current_context(), BranchOwnershipError::OwnerRunsNoGraph);
+                let owner_runs_graphs = !matches!(
+                    error.current_context(),
+                    BranchOwnershipError::OwnerRunsNoGraph
+                );
                 owner_runs_graphs
                     && !matches!(
                         RetryEnd::after(error),
