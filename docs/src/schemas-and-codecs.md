@@ -170,9 +170,10 @@ outside the bounds is refused where it is written, naming the bound: `invalid DE
 '11': scale 11 is above precision 10: no more digits come after the point than the decimal holds
 in total`.
 
-- **Writing one.** A decimal enters a graph from a [client ingestor](ingestors.md#client-ingestors)
-  as an Arrow decimal column of its field's digits. A value whose unscaled integer holds more
-  digits than the precision is refused with the batch, before any row of it is read, wherever such
+- **Writing one.** A decimal enters a graph as an Arrow decimal column of its field's digits through
+  a [client ingestor](ingestors.md#client-ingestors), or in the native decimal form of an AVRO or
+  CBOR wire schema. See [Decimal Wire Fields](#decimal-wire-fields). A value whose unscaled integer
+  holds more digits than the precision is refused with the batch, before any row is read, wherever such
   a column enters a node: a client's batch, a peer's stream, a stored checkpoint or a restored
   archive. A route copies, compares and selects decimals; no expression writes a decimal literal,
   so a subscription's `WHERE` predicate compares a decimal only with another decimal.
@@ -196,8 +197,8 @@ in total`.
 - **Keys and state.** A decimal may be a branch key field, a deduplication or reordering key, a
   value a correlator's condition compares, and an element of an `ARRAY` or `VEC`. One number of one
   decimal type has one stored form, so equal decimals are equal keys, and decimal keys of one type
-  order as their numbers do. A hash map takes none yet, since its resource is read through a codec. A decimal keeps its exact value through relays and between nodes, in processor and
-  materialized state, and through backup and restore.
+  order as their numbers do. A decimal keeps its exact value through relays and between nodes,
+  in processor and materialized state, and through backup and restore.
 
 A `DECIMAL` crosses each edge of Nervix in one declared form, or is refused when the statement is
 created, with the field named:
@@ -206,7 +207,9 @@ created, with the field named:
 | --- | --- |
 | Client sessions: subscription rows, state reads and branch keys | Its unscaled integer, 16 bytes up to 38 digits and 32 above, in its own cell, the field's type naming its digits ([Client Session Protocol](client-session-protocol.md)); every [client library](client-libraries.md) reads its host's exact decimal |
 | Client ingestors and client emitters | An Arrow `Decimal128` or `Decimal256` column of the field's digits |
-| `WIRE JSON`, `WIRE CBOR`, `WIRE AVRO`, `JAQ` and `PROTOBUF` codecs | Refused: `codec '…' cannot carry DECIMAL field 'price': no codec reads or writes a DECIMAL` |
+| `WIRE AVRO` | `decimal<p, s>` with matching precision and scale, including as an `array` item |
+| `WIRE CBOR` | `decimal`, a native CBOR decimal fraction |
+| `WIRE JSON`, `JAQ`, `PROTOBUF` and `SYSLOG` codecs | Refused when the codec is declared, with the decimal field named |
 | WASM processors | Refused, in an input or output schema: `cannot pass DECIMAL field 'price' to its guest` |
 | Roto UDFs | Refused, as an argument or a result, alone and as a list element |
 | `VALUES` of ClickHouse, MongoDB and Iceberg emitters | Native decimal values and lists, subject to [each store's precision and scale rules](emitters.md#decimal-columns) |
@@ -257,9 +260,9 @@ CREATE IF NOT EXISTS WIRE AVRO SCHEMA notification_wire MODE STRICT (
 JSON, CBOR, and AVRO wire schemas must declare at least one field.
 
 JSON fields declare `string`, `number`, `integer`, `boolean`, or `array`. CBOR fields declare
-`integer`, `float`, `boolean`, `text`, `bytes`, or `array`. AVRO fields declare
-`boolean`, `int`, `long`, `float`, `double`, `string`, `bytes`, or `array<item>`, where `item` is
-any AVRO type of this list, arrays included: `array<long>`, `array<array<double>>`. A JSON or CBOR
+`integer`, `float`, `boolean`, `text`, `bytes`, `decimal`, or `array`. AVRO fields declare
+`boolean`, `int`, `long`, `float`, `double`, `string`, `bytes`, `decimal<p, s>`, or `array<item>`,
+where `item` is any AVRO type of this list, arrays included. A JSON or CBOR
 `array` is bare, because neither format types the items of an array; an AVRO array always names its
 item type, because the Avro schema it describes does. Keywords are case-insensitive; canonical
 definitions print the types in uppercase, such as `ARRAY<ARRAY<DOUBLE>>`.
@@ -273,6 +276,7 @@ definitions print the types in uppercase, such as `ARRAY<ARRAY<DOUBLE>>`.
 | JSON, CBOR or AVRO `boolean` | `BOOL` |
 | CBOR `text` | `STRING`; `DATETIME` with `ENCODE field AS RFC3339`; `DURATION` with `ENCODE field AS ISO8601` |
 | CBOR `bytes` | `BYTES`, without an encoding rule |
+| CBOR `decimal` | `DECIMAL<p, s>` of any supported precision and scale, without an encoding rule |
 | JSON or AVRO `string` | `STRING`; `DATETIME` with `ENCODE field AS RFC3339`; `BYTES` with `ENCODE field AS BASE64`; `DURATION` with `ENCODE field AS ISO8601` |
 | JSON or CBOR `integer`, JSON `number`, CBOR `float` | also `DURATION`, with `ENCODE field AS NANOS`, `MICROS`, `MILLIS` or `SECONDS` |
 | AVRO `int` | `I32` |
@@ -280,6 +284,7 @@ definitions print the types in uppercase, such as `ARRAY<ARRAY<DOUBLE>>`.
 | AVRO `float` | `F32` |
 | AVRO `double` | `F64`; `DURATION` with `ENCODE field AS NANOS`, `MICROS`, `MILLIS` or `SECONDS` |
 | AVRO `bytes` | `BYTES`, without an encoding rule |
+| AVRO `decimal<p, s>` | `DECIMAL<p, s>` with the same precision and scale, without an encoding rule |
 | JSON or CBOR `array` | `ARRAY` or `VEC` of any depth whose innermost elements bind as described in [List Fields](#list-fields) |
 | AVRO `array<item>` | `ARRAY` or `VEC` nested exactly as deep as the declared arrays, whose innermost element type `item` binds as an AVRO field of that type would |
 
@@ -305,6 +310,7 @@ elements, at any nesting depth, and only those elements:
 | `DATETIME` | RFC 3339 string, with `ENCODE <field> AS RFC3339` | RFC 3339 text, with `ENCODE <field> AS RFC3339` | `string`, with `ENCODE <field> AS RFC3339` |
 | `BYTES` | base64 string, with `ENCODE <field> AS BASE64` | byte string, without a rule | `bytes` without a rule, or `string` with `ENCODE <field> AS BASE64` |
 | `DURATION` | ISO 8601 string with `ENCODE <field> AS ISO8601`, or a number with a unit rule | ISO 8601 text with `ENCODE <field> AS ISO8601`, or a number with a unit rule | `string` with `ENCODE <field> AS ISO8601`, or `long` or `double` with a unit rule |
+| `DECIMAL<p, s>` | — | — | `decimal<p, s>` with matching digits |
 
 ```plexus
 CREATE SCHEMA capture (stamps VEC<DATETIME>, chunks VEC<BYTES>, matrix ARRAY<F64, 2, 3>);
@@ -333,11 +339,11 @@ every element against the representation its type and rule require, and the enco
 element in that representation, so the shapes and fixed lengths of the internal type hold on both
 paths.
 
-CBOR uses its own six wire types. Its decoder walks `ciborium::Value` directly into typed Arrow
-builders. An integer is range-checked for its internal width; a float is decoded as a CBOR float,
+In CBOR, an integer is range-checked for its internal width. A float is decoded as a CBOR float,
 including non-finite values. `DATETIME` uses RFC 3339 text, and `DURATION` ISO 8601 text or a number
-of a unit, each under an explicit codec rule. CBOR byte strings carry `BYTES` directly. A tagged
-item, non-text map key, duplicate map key, or null in a required field is a decode error. `OPTIONAL`
+of a unit, each under an explicit codec rule. CBOR byte strings carry `BYTES` directly. Tags are
+reserved for declared [decimal fields](#decimal-wire-fields). An unrecognized tag, non-text map
+key, duplicate map key, or null in a required field is a decode error. `OPTIONAL`
 permits a missing or null field. `MODE STRICT` rejects undeclared fields, and `MODE LOOSE` ignores
 them after validating their CBOR structure.
 
@@ -357,6 +363,31 @@ CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_event;
 ```
 
 Its fixed field contract is documented in [Syslog](syslog.md).
+
+### Decimal Wire Fields
+
+For a payment with a price of `12.30`, a wire schema declares the format's decimal type and
+binds it to a `DECIMAL<10, 2>` field. The codec reads and writes the decimal directly.
+
+```plexus
+CREATE SCHEMA payment (id STRING, price DECIMAL<10, 2>);
+CREATE WIRE AVRO SCHEMA payment_avro MODE STRICT (id string, price decimal<10, 2>);
+CREATE WIRE AVRO CODEC payment_avro_codec FROM WIRE SCHEMA payment_avro TO SCHEMA payment;
+CREATE WIRE CBOR SCHEMA payment_cbor MODE STRICT (id text, price decimal);
+CREATE WIRE CBOR CODEC payment_cbor_codec FROM WIRE SCHEMA payment_cbor TO SCHEMA payment;
+```
+
+In AVRO, `decimal<p, s>` declares the `decimal` logical type over `bytes`. The bytes hold the
+signed unscaled integer in big-endian two's complement. The codec checks that it fits `p` digits.
+Its precision and scale must match the internal field exactly, including inside `array<item>`.
+[Avro decimal specification](https://avro.apache.org/docs/1.12.0/specification/#decimal)
+
+In CBOR, `decimal` declares a decimal fraction, tag 4. Its two values are a base-10 exponent and
+an integer mantissa. Nervix reads a value exactly at the internal field's declared scale and
+refuses it if it would lose a digit or exceed the precision. It writes the negative of that scale
+as the exponent and uses the shortest integer encoding for the mantissa. A mantissa beyond the
+native integer range uses tag 2 or 3. The decimal tag is accepted only at a field declared
+`decimal`, and the bignum tags are accepted only as its mantissa. [CBOR specification](https://www.rfc-editor.org/rfc/rfc8949.html#section-3.4.4)
 
 ## Altering Schemas
 
@@ -705,6 +736,8 @@ that promise:
   another spelling of the same ISO 8601 duration reads as the same length of time. A coarser unit or
   a float carries the values it can write exactly and refuses the rest, unless the rule writes
   `ROUND`, `CEIL` or `FLOOR`, the one way a codec changes a value.
+- A decimal travels as a native AVRO or CBOR decimal. The field keeps its exact value and the
+  scale declared by its internal type. See [Decimal Wire Fields](#decimal-wire-fields).
 - A `WIRE AVRO` payload is one raw Avro datum, without an object container or a schema registry
   header, and a `WIRE CBOR` payload is one CBOR data item.
 

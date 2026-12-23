@@ -1792,7 +1792,8 @@ That expression surface applies to the full Nervix internal schema type set:
 - `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`
 - `F32`, `F64`
 - `BOOL`, `STRING`, `DATETIME`, `DURATION`, `BYTES`
-- `DECIMAL<p, s>`, which expressions compare but no codec encodes yet
+- `DECIMAL<p, s>`, which expressions compare and AVRO and CBOR wire codecs encode in their native
+  decimal forms. See [Decimal Wire Fields](schemas-and-codecs.md#decimal-wire-fields).
 
 Nested conditions and chained calls such as `contains(lower(trim(input.raw)), 'warn')` are supported
 before encoding.

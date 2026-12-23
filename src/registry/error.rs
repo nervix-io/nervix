@@ -686,12 +686,10 @@ pub(crate) enum RegistryError {
         domain: DomainName,
         ingestor: ModelName,
     },
-    /// No codec family reads or writes a `DECIMAL`, at the top level or as a list element, so a
-    /// codec whose internal schema holds one, a JAQ or protobuf view included, is refused before
-    /// any of it is compiled.
+    /// A format without a decimal wire type cannot read or write a `DECIMAL` in this schema.
     #[error(
-        "codec '{codec}' in domain '{domain}' cannot carry DECIMAL field '{field}': no codec \
-         reads or writes a DECIMAL"
+        "codec '{codec}' in domain '{domain}' cannot carry DECIMAL field '{field}': this codec \
+         format does not read or write a DECIMAL"
     )]
     CodecDecimalField {
         domain: DomainName,

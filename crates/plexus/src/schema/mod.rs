@@ -51,15 +51,16 @@ fn cbor_type<'src>()
         kw(Identifier::Text).to(CborType::Text),
         kw(Identifier::Bytes).to(CborType::Bytes),
         kw(Identifier::Array).to(CborType::Array),
+        kw(Identifier::Decimal).to(CborType::Decimal),
     )
 }
 
-/// An AVRO field type: a primitive type, or `array<item>` whose item is any AVRO type, arrays
-/// included, because an Avro array schema always names its items.
+/// An AVRO field type: a scalar, including `decimal<p, s>`, or `array<item>` whose item is any
+/// AVRO field type.
 fn avro_type<'src>()
 -> impl Parser<'src, &'src [Token], AvroType, extra::Err<ParseError<'src>>> + Clone {
     recursive(|ty| {
-        let primitive = boxed_choice!(
+        let scalar = boxed_choice!(
             kw(Identifier::Boolean).to(AvroType::Boolean),
             kw(Identifier::Int).to(AvroType::Int),
             kw(Identifier::Long).to(AvroType::Long),
@@ -67,11 +68,12 @@ fn avro_type<'src>()
             kw(Identifier::Double).to(AvroType::Double),
             kw(Identifier::Bytes).to(AvroType::Bytes),
             kw(Identifier::String).to(AvroType::String),
+            decimal_type().map(AvroType::Decimal),
         );
         let array = kw(Identifier::Array)
             .ignore_then(ty.delimited_by(tok(Token::Lt), tok(Token::Gt)))
             .map(AvroType::array_of);
-        choice((array, primitive)).boxed()
+        choice((array, scalar)).boxed()
     })
 }
 
@@ -1240,6 +1242,63 @@ mod tests {
     }
 
     #[test]
+    fn renders_avro_decimal_fields_and_nested_items_with_their_digits() {
+        let rendered = canonical_avro_wire_schema(
+            "CREATE WIRE AVRO SCHEMA amounts MODE STRICT (price DecImAl<10,2>, history \
+             array<array<decimal<76,4>>>);",
+        );
+        assert!(rendered.contains("price DECIMAL<10, 2>"), "{rendered}");
+        assert!(
+            rendered.contains("history ARRAY<ARRAY<DECIMAL<76, 4>>>"),
+            "{rendered}"
+        );
+        assert_eq!(canonical_avro_wire_schema(&rendered), rendered);
+    }
+
+    #[test]
+    fn wire_decimal_syntax_and_completion_follow_each_formats_vocabulary() {
+        for input in [
+            "CREATE WIRE JSON SCHEMA amounts MODE STRICT (price decimal);",
+            "CREATE WIRE CBOR SCHEMA amounts MODE STRICT (price decimal<10, 2>);",
+            "CREATE WIRE AVRO SCHEMA amounts MODE STRICT (price decimal);",
+            "CREATE WIRE AVRO SCHEMA amounts MODE STRICT (price decimal<77, 2>);",
+            "CREATE WIRE AVRO SCHEMA amounts MODE STRICT (price decimal<10, 11>);",
+        ] {
+            assert!(parse_create_wire_schema(input).is_err(), "{input}");
+        }
+        for (input, expected) in [
+            (
+                "CREATE WIRE AVRO SCHEMA amounts MODE STRICT (price decimal ",
+                "<",
+            ),
+            (
+                "CREATE WIRE AVRO SCHEMA amounts MODE STRICT (price decimal<",
+                "decimal_precision",
+            ),
+            (
+                "CREATE WIRE AVRO SCHEMA amounts MODE STRICT (price decimal<10, ",
+                "decimal_scale",
+            ),
+            (
+                "CREATE WIRE CBOR SCHEMA amounts MODE STRICT (price ",
+                "DECIMAL",
+            ),
+        ] {
+            let suggestions = crate::statement::suggest_statement(input, input.len());
+            assert!(
+                suggestions.iter().any(|item| item == expected),
+                "{input}: {suggestions:?}"
+            );
+        }
+        let input = "CREATE WIRE CBOR SCHEMA amounts MODE STRICT (price decimal ";
+        let suggestions = crate::statement::suggest_statement(input, input.len());
+        assert!(
+            !suggestions.iter().any(|item| item == "<"),
+            "{suggestions:?}"
+        );
+    }
+
+    #[test]
     fn alters_an_avro_field_to_an_array_of_its_item_type() {
         let parsed = parse_alter_wire_schema(
             "ALTER WIRE AVRO SCHEMA lists ADD FIELD added array<long> OPTIONAL, ALTER FIELD \
@@ -1290,7 +1349,8 @@ mod tests {
             assert_eq!(
                 suggestions,
                 [
-                    "ARRAY", "BOOLEAN", "BYTES", "DOUBLE", "FLOAT", "INT", "LONG", "STRING"
+                    "ARRAY", "BOOLEAN", "BYTES", "DECIMAL", "DOUBLE", "FLOAT", "INT", "LONG",
+                    "STRING"
                 ],
                 "{input}"
             );
@@ -1433,7 +1493,7 @@ mod tests {
         assert_eq!(
             suggestions,
             [
-                "ARRAY", "BOOLEAN", "BYTES", "DOUBLE", "FLOAT", "INT", "LONG", "STRING"
+                "ARRAY", "BOOLEAN", "BYTES", "DECIMAL", "DOUBLE", "FLOAT", "INT", "LONG", "STRING"
             ]
         );
     }
@@ -1480,8 +1540,10 @@ mod tests {
     fn suggests_types_from_cbor_wire_schema_grammar() {
         let input = "CREATE WIRE CBOR SCHEMA s MODE LOOSE (id ";
         let suggestions = suggest_create_wire_schema(input, input.len());
-        assert_eq!(suggestions.len(), 6);
-        for ty in ["INTEGER", "FLOAT", "BOOLEAN", "TEXT", "BYTES", "ARRAY"] {
+        assert_eq!(suggestions.len(), 7);
+        for ty in [
+            "INTEGER", "FLOAT", "BOOLEAN", "TEXT", "BYTES", "ARRAY", "DECIMAL",
+        ] {
             assert!(suggestions.contains(&ty.to_string()), "missing {ty}");
         }
     }
@@ -1489,9 +1551,9 @@ mod tests {
     #[test]
     fn parses_each_cbor_wire_representation() {
         let input = "CREATE WIRE CBOR SCHEMA values MODE STRICT (a integer, b float, c boolean, d \
-                     text, e bytes, f array);";
+                     text, e bytes, f array, g DeCiMaL);";
         let Statement::Create(create) =
-            parse_create_wire_schema(input).expect("all six CBOR types parse")
+            parse_create_wire_schema(input).expect("every CBOR type parses")
         else {
             panic!("the statement creates a wire schema");
         };
@@ -1508,6 +1570,7 @@ mod tests {
                 CborType::Text,
                 CborType::Bytes,
                 CborType::Array,
+                CborType::Decimal,
             ]
         );
     }
