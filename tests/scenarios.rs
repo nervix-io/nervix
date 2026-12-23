@@ -19317,6 +19317,92 @@ async fn given_next_remote_acknowledgement_send_fails(
     );
 }
 
+/// One step of the way back a record acknowledgement takes from the node that resolved the record to
+/// the node that registered it, as a step's text names it.
+struct RemoteAcknowledgementHop {
+    resolver: nervix_models::ClusterNodeName,
+    registrar: nervix_models::ClusterNodeName,
+    before: nervix_server::RemoteAcknowledgementStep,
+}
+
+impl RemoteAcknowledgementHop {
+    fn named(world: &ScenarioWorld, resolver: &str, registrar: &str, before: &str) -> Self {
+        Self {
+            resolver: crate::common::cluster::node_name(&expand_placeholders(world, resolver)),
+            registrar: crate::common::cluster::node_name(&expand_placeholders(world, registrar)),
+            before: before
+                .parse::<nervix_server::RemoteAcknowledgementStep>()
+                .unwrap_or_else(|_| {
+                    panic!("a record acknowledgement is held before no step '{before}'")
+                }),
+        }
+    }
+}
+
+#[given(
+    expr = "every record acknowledgement node {string} returns to node {string} is held before it \
+            is {word}"
+)]
+async fn given_remote_acknowledgements_are_held(
+    world: &mut ScenarioWorld,
+    resolver: String,
+    registrar: String,
+    before: String,
+) {
+    let hop = RemoteAcknowledgementHop::named(world, &resolver, &registrar, &before);
+    world
+        .fault_injection
+        .hold_remote_acknowledgements(hop.resolver, hop.registrar, hop.before);
+}
+
+#[then(
+    expr = "a record acknowledgement node {string} returns to node {string} waits before it is \
+            {word}"
+)]
+async fn then_remote_acknowledgement_is_held(
+    world: &mut ScenarioWorld,
+    resolver: String,
+    registrar: String,
+    before: String,
+) {
+    let hop = RemoteAcknowledgementHop::named(world, &resolver, &registrar, &before);
+    nervix_primitives::time::timeout(
+        Duration::from_secs(60),
+        world.fault_injection.wait_for_held_remote_acknowledgement(
+            &hop.resolver,
+            &hop.registrar,
+            hop.before,
+        ),
+    )
+    .await
+    .unwrap_or_else(|error| {
+        panic!(
+            "no record acknowledgement from node '{}' to node '{}' waited before it was {before}: \
+             {error}",
+            hop.resolver.as_str(),
+            hop.registrar.as_str()
+        )
+    });
+}
+
+#[when(
+    expr = "every record acknowledgement node {string} returns to node {string} is released to be \
+            {word}"
+)]
+async fn when_remote_acknowledgements_are_released(
+    world: &mut ScenarioWorld,
+    resolver: String,
+    registrar: String,
+    before: String,
+) {
+    let hop = RemoteAcknowledgementHop::named(world, &resolver, &registrar, &before);
+    world.fault_injection.release_remote_acknowledgements(
+        &hop.resolver,
+        &hop.registrar,
+        hop.before,
+    );
+}
+
 /// Opens a gap for `missing` in the live view `observer`'s acknowledgement watchers read, holds it
 /// until one of those watchers has read it, and closes it again: the run of `missing` was absent
 /// for exactly one look, as a failure detector that briefly suspects a slow node leaves it.
