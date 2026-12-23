@@ -4601,6 +4601,20 @@ workloads = [
 ]
 
 [[owner]]
+gap = "The listed workloads reach the lock when a checkpoint writer joins its group as it starts and when it leaves the group as it ends. Only a SYNC asks a group for a save, and no lane workload sends one, so asking for a save, answering it and withdrawing it are exercised by the crate's unit tests, the registered Shuttle checks and domain_sync.feature, outside the lane."
+path = "crates/checkpoint-replication/src/save_requests.rs"
+workloads = [
+  "scenario.inferencer-inspection",
+  "stress.inferencer-inspection",
+  "scenario.inferencer-description",
+  "stress.inferencer-description",
+  "scenario.materialized-bulk-generations",
+  "scenario.materialized-delayed-coordinator",
+  "stress.materialized-bulk-generations",
+  "stress.materialized-delayed-coordinator",
+]
+
+[[owner]]
 gap = "The listed workloads reach the call deadline's lock through every bounded call's wait, which reads the deadline whenever it wakes. A progress report restarts a deadline only once a request outlasts a quarter of its silence budget, which no lane workload does, so the restart's acquisition is exercised only by the client-core unit tests and Shuttle checks and by request_progress.feature, outside the lane."
 path = "crates/client-core/src/call_deadline.rs"
 workloads = [
