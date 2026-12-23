@@ -773,9 +773,10 @@ callback at a time, in this order:
    of every other input the callback decided: inputs carried into output rows, `acked` inputs,
    handled message errors, and inputs the processor's own arms handle after a failed callback.
    Output reaches downstream nodes, and can reach emitters, while its checkpoint is still on
-   its way; only the acknowledgement waits. Until the checkpoint ends, Nervix reports the inputs it
-   holds back alive to their ingestor, so an ingestor's `ACK TIMEOUT` shorter than the checkpoint does
-   not deliver them again.
+   its way; only the acknowledgement waits. Until the checkpoint ends, Nervix reports these inputs
+   alive to their ingestor, and also the ones the guest has not decided yet, because the guest can
+   decide none of them before its next callback. An ingestor's `ACK TIMEOUT` shorter than the
+   checkpoint therefore delivers none of them again.
 4. It saves the guest with `nervix_dump_state`. The saved state is **captured** and stamped with the
    branch's next revision.
 5. It writes that revision to the node's stable storage and waits until the storage is
