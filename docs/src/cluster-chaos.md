@@ -95,7 +95,7 @@ Bolero obligation, and none of those discharges a suite.
 | `endpoint-client.py` | The [endpoints](#endpoints) scenario's HTTP and WebSocket client, the [paused-endpoint](#paused-endpoint) scenario's posts and the [kept-connections](#kept-connections) scenario's connections and posts, which run inside the pinned Python image and write their ledgers to their logs |
 | `endpoint-statements.sh` | What the [paused-endpoint](#paused-endpoint) and [kept-connections](#kept-connections) scenarios share: the client's ledger and its end, one statement at a time with its record, the restarts of an ingestor in the node logs and the output at rest |
 | `kept-connections-frames.jq` | What became of every connection, frame and post of the [kept-connections](#kept-connections) scenario's client |
-| `kept-connections-holds.jq` | When an alteration of the [kept-connections](#kept-connections) scenario paused an ingestor on one node, and when its copy stopped and the next one started, from the node's log |
+| `kept-connections-holds.jq` | When an alteration of the [kept-connections](#kept-connections) scenario paused an ingestor on each node, when its copy stopped and the next one started, and whether the limit ended the pause between the two, from the nodes' logs |
 | `binding_client.py`, `binding_evidence.py`, `binding-scenario.sh`, `binding-image.sh`, `install_binding.py` | The binding endpoint scenario's Python-package producer/consumer, its exact effect and settlement verdict, fault coordination, source/wheel identity checks and offline image preparation |
 | `docker-event-recording.sh` | The run's live Docker event recording and its marker windows |
 | `output-boundary.sh`, `consumer-group.sh`, `startup-status.sh`, `image-package-check.sh`, `image-identity.sh`, `tool-images.sh`, `select-subnet.sh`, `require-jq.sh` | Kafka end-offset observations and the output boundary, the ingestor consumer group's members and the nodes that run them, startup status publication, the image-package check, image identity rules, the tool image pins, network selection and the jq requirement |
@@ -4289,15 +4289,14 @@ connection that its client closed, it has read every frame sent on it.
    such an alteration may pause them. The first one runs under the default of 30 seconds. From the
    node logs, the runner reads how long into the pause each node had stopped its copies and not
    started the next ones. It sets the parameter to the middle of that gap, the median over the
-   nodes, for the next alteration. That was 14 to 52 milliseconds on a developer worker, more under
-   load. A pause that its limit ends there ends while the node has no copy that could deliver what
-   the pause kept. The alteration itself ends a pause only after every node has started its next
-   copies, so the runner counts a pause that ended after its node stopped the copy and before any
-   node started one. When the limit passes before the domain has drained, the alteration is refused,
-   and the next one runs under the default again. The alterations go on until the pauses that count
-   had kept five posts, and at most 200 times. The parameter then gets its default back. One node
-   starts the next copies within two milliseconds, too soon to aim at, so a run on one node leaves
-   this step out.
+   nodes, for the next alteration. That was mostly 12 to 52 milliseconds on a developer worker. A
+   pause that its limit ends there ends while the node has no copy that could deliver what the pause
+   kept. The alteration itself ends a pause only after every node has started its next copies, so
+   the runner counts a pause that ended after its node stopped the copy and before any node started
+   one. When the limit passes before the domain has drained, the alteration is refused, and the next
+   one runs under the default again. The alterations go on until the pauses that count had kept five
+   posts, and at most 200 times. The parameter then gets its default back. One node starts the next
+   copies within two milliseconds, too soon to aim at, so a run on one node leaves this step out.
 3. Thirty statements follow, one at a time through the packaged CLI, with a second between them.
    Most are `ALTER PARAMETRIZER chaos_kept_branch SET MAX BRANCHES` with a value of its own, as in
    [Paused Endpoint](#paused-endpoint): each must answer `quiesce level: DOMAIN_PAUSE`, and the
@@ -4991,8 +4990,8 @@ A few soak entries need explanation:
   domain](https://app.clickup.com/t/1k5v1m7943w), on one node and on three, so a statement that cuts
   a WebSocket connection, fails a delivered message or loses one it had accepted cannot return
   unnoticed. They join soak shards 18 and 10, the lightest, with 12 and 15 minutes. On a developer
-  worker, runs against the image of the base revision took 1 minute 57 seconds on one node and
-  3 minutes 2 seconds on three, without the verifier self-check. The first runs on the CI worker
+  worker, runs against the image of the base revision took 2 minutes 37 seconds on one node and
+  3 minutes 45 seconds on three, without the verifier self-check. The first runs on the CI worker
   against the image of the fix measure them again.
 - **The repartition entries.** The [repartition](#repartition) runs join smoke shard 4 and soak
   shards 12, 13 and 15 to 18 with about two and a half times their duration.
