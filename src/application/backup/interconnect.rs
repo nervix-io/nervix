@@ -1305,31 +1305,38 @@ mod tests {
         std::fs::remove_dir_all(path).discarded("the throwaway test database may already be gone");
     }
 
-    /// Stages a three-byte Kafka offsets section of `coordination` for `domain` on `service`.
-    async fn stage_kafka_offsets(
+    /// Keeps a share of `domain` for `coordination` on `service`: one Kafka offsets section of three
+    /// bytes.
+    async fn keep_kafka_offsets(
         service: &SessionServiceImpl,
         coordination: nervix_models::CoordinationIdentity,
         domain: &DomainName,
-    ) -> CaptureSectionKey {
-        let artifact = service
-            .stage_captured_section(service.inner.runtime.executor(), vec![1, 2, 3], domain)
+    ) {
+        let staging = service.inner.runtime.snapshot_staging();
+        let mut capture = SectionCapture::into_volume(domain, staging.volume());
+        capture
+            .record(
+                service.inner.runtime.executor(),
+                SectionPath::domain_record(domain),
+                RecordKind::KafkaOffsets,
+                vec![1, 2, 3],
+            )
             .await
-            .assured("a three-byte section fits the staging quota");
-        let key = CaptureSectionKey {
-            coordination,
-            domain: domain.clone(),
-            path: "kafka/offsets".to_string(),
-        };
-        let stage = CapturedSectionStage {
-            artifact: Arc::new(artifact),
-            content: section_content(CapturedStateSectionKind::KafkaOffsets),
-            expires_at: Instant::now() + Duration::from_secs(3600),
-        };
+            .assured("a three-byte section fits the staging area");
+        let share = capture
+            .finish(staging.area_bytes())
+            .await
+            .assured("the share completes");
         service
             .inner
-            .captured_backup_sections
-            .insert(key.clone(), stage);
-        key
+            .coordinated_captures
+            .keep(
+                coordination,
+                domain.clone(),
+                share,
+                Instant::now() + Duration::from_secs(3600),
+            )
+            .assured("the coordination still runs");
     }
 
     /// A stage waits for its coordinator for as long as the coordinator's run lives: the sweep
@@ -1358,34 +1365,32 @@ mod tests {
             7,
             1,
         );
-        let local_key = stage_kafka_offsets(&service, local.clone(), &domain).await;
-        let departed_key = stage_kafka_offsets(&service, departed, &domain).await;
+        keep_kafka_offsets(&service, local.clone(), &domain).await;
+        keep_kafka_offsets(&service, departed.clone(), &domain).await;
+        let keeps = |coordination| {
+            service
+                .inner
+                .coordinated_captures
+                .inventory(coordination, &domain)
+                .is_some()
+        };
 
         service.sweep_captured_backup_sections();
         assert!(
-            service
-                .inner
-                .captured_backup_sections
-                .contains_key(&local_key),
+            keeps(&local),
             "a stage whose coordinator's run lives survives the sweep"
         );
         assert!(
-            !service
-                .inner
-                .captured_backup_sections
-                .contains_key(&departed_key),
+            !keeps(&departed),
             "a stage whose coordinator left the cluster is released by the sweep"
         );
 
-        service.release_staged_backup_sections(&ReleaseCapturedSections {
-            coordination: local,
-            domain,
+        service.release_staged_backup_sections(ReleaseCapturedSections {
+            coordination: local.clone(),
+            released: ReleasedCapture::Domain(domain.clone()),
         });
         assert!(
-            !service
-                .inner
-                .captured_backup_sections
-                .contains_key(&local_key),
+            !keeps(&local),
             "the coordinator's release ends what its coordination staged"
         );
         drop(service);

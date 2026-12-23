@@ -55,7 +55,7 @@ use self::writer::StagedFile;
 pub(crate) use self::{
     assembly::{StagedAssembly, StagedAssemblyBuilder, StagedAssemblyReader},
     room::{AwaitedRoom, StagingAttempt, StagingClaim, StagingNeed, StagingReservation},
-    volume::{StagedVolume, StagedVolumeWriter, VolumePart},
+    volume::{EncodedPart, StagedVolume, StagedVolumeWriter, VolumePart},
     writer::{CountedOutput, StagedDestination, StagedSlot, StagedSnapshotWriter},
 };
 use crate::node_files::{NodeFile, NodeFileOperation as Op, NodeFileReader, NodeFiles};

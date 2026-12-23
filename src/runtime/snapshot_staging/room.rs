@@ -64,6 +64,13 @@ impl StagingNeed {
         self.blocks
     }
 
+    /// The room these files take, in bytes of whole blocks, as one node asks another for it. The
+    /// last block of the largest area a `u64` counts ends one byte beyond it, and is named by that
+    /// largest count, so [`Self::of_file`] of the answer is this need again.
+    pub(crate) fn bytes(self) -> u64 {
+        self.blocks.saturating_mul(STAGING_BLOCK_BYTES)
+    }
+
     /// A claim is never empty: an operation without a file yet claims the block of its first one.
     fn blocks_to_claim(self) -> NonZeroU64 {
         NonZeroU64::new(self.blocks).unwrap_or(NonZeroU64::MIN)
@@ -125,7 +132,9 @@ pub(crate) enum StagingAttempt<T> {
     Finished(T),
     /// The area has no room for the file. The operation let go of what it captured; its owner waits
     /// for the room of `needed` bytes and runs it again with what it was given.
-    Short { needed: u64 },
+    Short {
+        needed: u64,
+    },
 }
 
 /// The room one task waits for beside its other work. The wait holds nothing until the area gives
@@ -326,9 +335,7 @@ impl SnapshotStaging {
     }
 
     /// Says how much the operation needed whose claim the area refused.
-    fn refused_operation(
-        refusal: Report<RoomRefusal>,
-    ) -> Report<SnapshotStagingError> {
+    fn refused_operation(refusal: Report<RoomRefusal>) -> Report<SnapshotStagingError> {
         let context = match refusal.current_context() {
             RoomRefusal::LargerThanArea { asked, area } => {
                 SnapshotStagingError::OperationTooLarge {
@@ -373,11 +380,7 @@ impl SnapshotStaging {
         bytes: u64,
     ) -> Result<StagingReservation, Report<SnapshotStagingError>> {
         let blocks = self.blocks_within_area(bytes)?;
-        let room = self
-            .room
-            .file(blocks)
-            .await
-            .map_err(self.refused(bytes))?;
+        let room = self.room.file(blocks).await.map_err(self.refused(bytes))?;
         Ok(self.reservation(bytes, room))
     }
 
@@ -387,10 +390,7 @@ impl SnapshotStaging {
         bytes: u64,
     ) -> Result<Option<StagingReservation>, Report<SnapshotStagingError>> {
         let blocks = self.blocks_within_area(bytes)?;
-        let held = self
-            .room
-            .file_now(blocks)
-            .map_err(self.refused(bytes))?;
+        let held = self.room.file_now(blocks).map_err(self.refused(bytes))?;
         Ok(held.map(|room| self.reservation(bytes, room)))
     }
 

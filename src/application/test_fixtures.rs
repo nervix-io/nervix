@@ -829,7 +829,7 @@ pub(in crate::application) async fn build_test_service_inner(
         node_id: expected_leader.clone(),
         interconnect_advertise_addr: interconnect.local_addr().into(),
         interconnect: interconnect.clone(),
-        executor: executor.clone(),
+        executor,
         raft_timings: RaftTimings::resolve(Some(Duration::from_millis(25)))
             .expect("the fixture's Raft heartbeat is valid"),
         raft_retention: RaftRetentionSettings::default(),
@@ -1003,7 +1003,7 @@ pub(in crate::application) async fn build_test_service_inner(
         &consensus,
         registry.clone(),
         StdArc::new(
-            ResourceStore::open(path.join("resources"), executor)
+            ResourceStore::open(path.join("resources"), runtime.executor().clone())
                 .expect("resource store should open"),
         ),
         interconnect,

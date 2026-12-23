@@ -4,16 +4,20 @@
 //!
 //! - **Owns.** Executing an admitted `BACKUP`: establishing each domain cut, reading its coherent
 //!   applied configuration and owner checkpoints, planning and measuring archive sections,
-//!   assembling the archive under the staging quota, retaining it for download under the backup's
-//!   execution reference, and reporting the resulting cut and archive summary.
+//!   assembling the archive in the staging area and starting over once every node has room for it,
+//!   retaining it for download under the backup's execution reference, and reporting the resulting
+//!   cut and archive summary.
 //! - **Depends on.** Consensus for the capture and the command execution record, the registry's
 //!   creation order, the resource store for version archives, the runtime's staging area, the
 //!   archive format, and the language layer to parse the rendered Plexus back.
 //! - **Must not know.** How a download travels to a client, or how a client stores the archive.
 //!
 //! A normal backup leases one domain at a time and pauses a running one for its state cut. It
-//! resumes and releases the lease before transferring that domain's staged sections into the
-//! final archive. Configuration-only and live captures have their own explicit cut semantics.
+//! resumes and releases the lease before it receives that domain's staged sections from the nodes
+//! that captured them. Configuration-only and live captures have their own explicit cut semantics.
+//!
+//! Every captured or received section is written once. The archive is those files and one more that
+//! holds the bytes between their sections.
 
 #![cfg_attr(
     nervix_lint,
@@ -25,6 +29,8 @@
 
 mod assembly;
 mod branch_state_sections;
+mod captured_sections;
+pub(in crate::application) mod captures;
 pub(in crate::application) mod cut_progress;
 pub(in crate::application) mod cut_reach;
 mod cut_wait;
@@ -36,6 +42,7 @@ mod materialized_sections;
 mod native_metadata_sections;
 pub(in crate::application) mod restore_storage;
 pub(in crate::application) mod retained;
+mod staging_room;
 #[cfg(all(test, feature = "testing"))]
 mod staging_tests;
 mod state_sections;
@@ -49,7 +56,7 @@ use std::{
 
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
-use meticulous::OptionExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_backup::{
     ArchiveLayout, ArchivePiece, ArchiveScope, BackupManifest, DomainCapture, RaftLogPosition,
     SectionContent, SectionDigest, SectionDigester, SectionEntry, SectionPath,
@@ -71,14 +78,17 @@ use tracing::{debug, info};
 
 use self::{
     assembly::{PlannedContent, PlannedScope, PlannedSection, plan_sections},
+    captured_sections::PlacedSection,
     cut_progress::{CaptureContext, CompletedPhases, CutPhase, CutProgress},
     cut_reach::{CutReach, RequiredNode},
     cut_wait::CutWait,
     interconnect::{
-        CaptureDomainStateRequest, CaptureInventoryRequest, CapturedSectionInventory,
-        FetchCapturedSection, ReleaseCapturedSections,
+        CaptureDomainStateRequest, CaptureInventoryRequest, CapturePurpose,
+        CapturedSectionInventory, DomainStateCapture, FetchCapturedSection,
+        ReleaseCapturedSections, ReleasedCapture,
     },
     retained::{ArchiveBytes, ArchiveReadFailure, RetainedArtifact, RetainedBackups},
+    staging_room::{BackupNeeds, CountedFiles, RoomClaims},
 };
 use super::{
     command_result::{CommandDiagnostic, CommandDisposition, CommandResult, OutcomeUnknownCause},
@@ -87,31 +97,13 @@ use super::{
     model_mutation::{command_error, command_ok},
     session_service::SessionServiceImpl,
 };
-use crate::runtime::{StagedArtifact, StagedArtifactReader, StagedSnapshotWriter};
+use crate::runtime::{
+    SnapshotStagingError, StagedAssembly, StagedAssemblyBuilder, StagedAssemblyReader,
+    StagedVolumeWriter,
+};
 
 /// The archives this node's backups retain, as the server stages them.
-pub(in crate::application) type ServerRetainedBackups = RetainedBackups<StagedArtifact>;
-
-/// One node-owned state section staged for an authenticated coordinator's bulk fetch.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(in crate::application) struct CaptureSectionKey {
-    pub(in crate::application) coordination: CoordinationIdentity,
-    pub(in crate::application) domain: DomainName,
-    pub(in crate::application) path: String,
-}
-
-/// One captured section's publication key, content kind, and quota-owned staged bytes.
-pub(super) struct CapturedSection {
-    key: CaptureSectionKey,
-    content: SectionContent,
-    artifact: StagedArtifact,
-}
-
-pub(in crate::application) struct CapturedSectionStage {
-    pub(in crate::application) artifact: Arc<StagedArtifact>,
-    pub(in crate::application) content: SectionContent,
-    pub(in crate::application) expires_at: nervix_primitives::time::Instant,
-}
+pub(in crate::application) type ServerRetainedBackups = RetainedBackups<StagedAssembly>;
 
 /// Why a backup failed. No variant carries archive contents: an archive holds secrets, password
 /// hashes and payload data, and a diagnostic names only where the failure is.
@@ -170,6 +162,8 @@ pub(in crate::application) enum BackupError {
     MissingOwner,
     #[error("the backup's command execution has no request digest")]
     MissingRequestDigest,
+    #[error("the backup could not be given an identity its nodes keep their captures under")]
+    Coordination,
     #[error(
         "timed out waiting to capture domain '{domain}': phase={phase}, elapsed={elapsed:?}, \
          phase_elapsed={phase_elapsed:?}, completed={completed}"
@@ -214,6 +208,24 @@ pub(in crate::application) enum BackupError {
     StateUnplaced { domain: DomainName, entity: NodeRef },
     #[error("backup coordinator lost its leader tenure while capturing domain '{domain}'")]
     CoordinatorChanged { domain: DomainName },
+    #[error("backup coordinator lost its leader tenure while it waited for staging room")]
+    TenureLostBeforeCapture,
+    /// Ends one attempt. The backup starts over once every node promised it the room.
+    #[error("the staging area of node '{node}' has no room for the backup now")]
+    StagingRoomShort { node: ClusterNodeName },
+    #[error(
+        "the backup needs at least {needed} MiB of staging space on node '{node}', whose whole \
+         staging area holds {area} MiB"
+    )]
+    LargerThanStagingArea {
+        node: ClusterNodeName,
+        needed: u64,
+        area: u64,
+    },
+    #[error("node '{node}' could not promise the backup its staging room")]
+    StagingRoomRefused { node: ClusterNodeName },
+    #[error("the backup's retry validity ended while it waited for staging room on node '{node}'")]
+    StagingRoomWaitExpired { node: ClusterNodeName },
     #[error("quiesce counters of domain '{domain}' overflowed or regressed during its cut")]
     QuiesceCounters { domain: DomainName },
 }
@@ -243,24 +255,24 @@ impl BackupError {
     }
 }
 
-impl RetainedArtifact for StagedArtifact {
+impl RetainedArtifact for StagedAssembly {
     fn length(&self) -> u64 {
-        StagedArtifact::length(self)
+        StagedAssembly::length(self)
     }
 
     fn digest(&self) -> [u8; 32] {
-        StagedArtifact::digest(self)
+        StagedAssembly::digest(self)
     }
 }
 
-impl ArchiveBytes for StagedArtifactReader {
+impl ArchiveBytes for StagedAssemblyReader {
     type Chunk = ChargedBytes;
 
     async fn next_chunk(
         &mut self,
         limit: u64,
     ) -> Result<Option<ChargedBytes>, Report<ArchiveReadFailure>> {
-        StagedArtifactReader::next_chunk(self, limit)
+        StagedAssemblyReader::next_chunk(self, limit)
             .await
             .change_context(ArchiveReadFailure)
     }
@@ -277,7 +289,8 @@ struct MeasuredSection {
 enum SectionSource {
     Held(Vec<u8>),
     ResourceArchive(ResourceId),
-    Captured(Arc<StagedArtifact>),
+    /// The archive takes the section from the file it was captured or received into.
+    Captured(PlacedSection),
 }
 
 /// What holds a domain still while its owners capture it.
@@ -309,11 +322,34 @@ impl CaptureHold {
     }
 }
 
-struct StateInventory {
-    node: ClusterNodeName,
+/// One pass over what a backup captures: the identity every node keeps its share under, what the
+/// nodes do with it, and the nodes that may keep something for the pass.
+struct CapturePass {
     coordination: CoordinationIdentity,
+    purpose: CapturePurpose,
+    reached: BTreeSet<ClusterNodeName>,
+}
+
+/// One node's share of a domain's cut, as the node answered for it.
+struct OwnerShare {
+    node: ClusterNodeName,
     domain: DomainName,
+    answer: DomainStateCapture,
     sections: Vec<CapturedSectionInventory>,
+}
+
+/// One domain at its cut: the configuration read there, and every node's share of its state.
+struct CapturedDomain {
+    capture: ConfigurationCapture,
+    cut: BackupCut,
+    captured_at: Timestamp,
+    shares: Vec<OwnerShare>,
+}
+
+/// A complete archive, and what its backup reports about it.
+struct AssembledBackup {
+    archive: StagedAssembly,
+    summary: BackupArchiveSummary,
 }
 
 impl SessionServiceImpl {
@@ -352,7 +388,7 @@ impl SessionServiceImpl {
         report: Report<BackupError>,
     ) -> CommandResult {
         let message = match backup_failure_kind(&report) {
-            BackupFailureKind::Definitive => {
+            BackupFailureKind::Definitive | BackupFailureKind::ShortOfRoom => {
                 let message = format!("backup failed: {report:#}");
                 return CommandResult {
                     diagnostics: vec![CommandDiagnostic::unlocated(message.clone())],
@@ -381,6 +417,12 @@ impl SessionServiceImpl {
         }
     }
 
+    /// Assembles the archive of an admitted backup, and retains it for its download.
+    ///
+    /// The first attempt takes staging room only where it is free, so a backup waits for nobody
+    /// while the nodes have room. An attempt that finds a staging area full gives everything back,
+    /// on every node. The backup then counts its files without staging any, waits until each node
+    /// promised the room for them, and starts over. It holds no file and no domain while it waits.
     async fn assemble_backup(
         &self,
         execution: &CommandExecution,
@@ -390,6 +432,60 @@ impl SessionServiceImpl {
             return Err(Report::new(BackupError::MissingOwner));
         };
         let retained_until = self.backup_retained_until(execution)?;
+        let mut claims = None;
+        let assembled = loop {
+            nervix_primitives::task::consume_budget().await;
+            let mut pass = self.begin_capture_pass(CapturePurpose::Stage)?;
+            let attempt = self
+                .attempt_backup(
+                    execution,
+                    backup,
+                    claims.as_ref(),
+                    retained_until,
+                    &mut pass,
+                )
+                .await;
+            self.end_capture_pass(pass).await;
+            let short = match attempt {
+                Ok(assembled) => break assembled,
+                Err(report) => {
+                    let BackupError::StagingRoomShort { node } = report.current_context() else {
+                        return Err(report);
+                    };
+                    info!(
+                        execution_reference = %execution.reference,
+                        error = %format_args!("{report:#}"),
+                        "a backup starts over once every node has staging room for it"
+                    );
+                    node.clone()
+                }
+            };
+            let needs = self.count_backup(execution, backup).await?;
+            claims = Some(needs.claims_after(claims.as_ref(), &short)?);
+        };
+        let AssembledBackup { archive, summary } = assembled;
+        self.inner.retained_backups.retain(
+            execution.reference.clone(),
+            owner,
+            retained_until,
+            archive,
+        );
+        Ok(summary)
+    }
+
+    /// One attempt at the archive, under the room `claims` names on every node where an earlier
+    /// attempt fell short. What it staged under `pass` elsewhere is given back by the time it ends.
+    async fn attempt_backup(
+        &self,
+        execution: &CommandExecution,
+        backup: &Backup,
+        claims: Option<&RoomClaims>,
+        retained_until: Timestamp,
+        pass: &mut CapturePass,
+    ) -> error_stack::Result<AssembledBackup, BackupError> {
+        if let Some(claims) = claims {
+            self.claim_backup_room(claims, retained_until, pass).await?;
+        }
         let Some(initial_capture) = self.inner.consensus.configuration_capture().await else {
             return Err(Report::new(BackupError::NoConfiguration));
         };
@@ -397,86 +493,70 @@ impl SessionServiceImpl {
         let planned_scope = resolve_scope(&backup.scope, execution, &initial_capture)?;
         let mut sections = Vec::new();
         if planned_scope.with_users() {
-            sections.extend(
-                self.measure_sections(plan_sections(
-                    &initial_capture,
-                    &PlannedScope {
-                        scope: ArchiveScope::Cluster,
-                        domains: Vec::new(),
-                    },
-                    backup.resources,
-                    captured_at,
-                )?)
-                .await?,
-            );
+            let planned = plan_sections(
+                &initial_capture,
+                &PlannedScope::users(),
+                backup.resources,
+                captured_at,
+            )?;
+            sections.extend(self.measure_sections(planned).await?);
         }
         let mut captures = Vec::with_capacity(planned_scope.domains.len());
-        for domain in &planned_scope.domains {
-            let (capture, cut, domain_captured_at, inventories) = self
+        let mut domains = planned_scope.domains.iter().peekable();
+        while let Some(domain) = domains.next() {
+            nervix_primitives::task::consume_budget().await;
+            let captured = self
                 .capture_backup_domain(
                     execution,
                     backup.capture,
                     domain,
                     &initial_capture,
                     captured_at,
+                    pass,
                 )
                 .await?;
             let planned = plan_sections(
-                &capture,
-                &PlannedScope {
-                    scope: ArchiveScope::Domain(domain.clone()),
-                    domains: vec![domain.clone()],
-                },
+                &captured.capture,
+                &PlannedScope::domain(domain),
                 backup.resources,
-                domain_captured_at,
+                captured.captured_at,
             )?;
             sections.extend(self.measure_sections(planned).await?);
-            let fetched = self.fetch_captured_sections(&inventories).await;
-            // Whatever the fetch came to, its owners release what this coordination still has
-            // staged there, so a backup that ends early gives their staging room back at once.
-            self.release_captured_sections(&inventories).await;
-            sections.extend(fetched?);
-            let Some(parameters) = capture.parameters.as_ref() else {
-                return Err(Report::new(BackupError::ClusterParametersUnseeded));
-            };
-            captures.push(DomainCapture {
-                entity_label_policy: nervix_models::EntityLabelPolicy::from(parameters),
-                domain: domain.clone(),
-                revision: capture.applied.index,
-                raft_log: RaftLogPosition {
-                    term: capture.applied.term,
-                    index: capture.applied.index,
-                },
-                cut,
-            });
+            let gathered = self.gather_captured_sections(&captured.shares, pass).await;
+            // Whatever the transfer came to, its owners release what they still have staged of the
+            // domain, and after the last domain all they keep for the backup, so their staging
+            // room is free again while this node assembles the archive.
+            if domains.peek().is_some() {
+                self.release_captured_domain(domain, &captured.shares, pass)
+                    .await;
+            } else {
+                self.release_other_nodes(pass).await;
+            }
+            sections.extend(gathered?);
+            captures.push(domain_capture(&captured.capture, domain, captured.cut)?);
         }
-        let manifest = BackupManifest {
-            producer_version: env!("CARGO_PKG_VERSION").to_string(),
-            language_version: PLEXUS_LANGUAGE_VERSION.to_string(),
-            cluster_id: self.inner.cluster.cluster_id().await,
-            cluster_uid: self
-                .inner
-                .consensus
-                .cluster_identity()
-                .ok_or_else(|| Report::new(BackupError::NoClusterIdentity))?
-                .cluster_uid,
-            captured_at,
-            scope: planned_scope.scope.clone(),
-            resources: backup.resources,
-            domains: captures.clone(),
-            sections: sections
-                .iter()
-                .map(|section| section.entry.clone())
-                .collect(),
-        };
-        let layout = ArchiveLayout::new(manifest).change_context(BackupError::Encoding)?;
-        let artifact = self.stage_archive(&layout, sections.as_slice()).await?;
-        let Some(total_bytes) = NonZeroU64::new(artifact.length()) else {
+        let entries = sections
+            .iter()
+            .map(|section| section.entry.clone())
+            .collect();
+        let layout = self
+            .archive_layout(
+                backup,
+                planned_scope.scope.clone(),
+                captured_at,
+                captures.clone(),
+                entries,
+            )
+            .await?;
+        let archive = self
+            .stage_archive(&layout, sections.as_slice(), self.backup_volume(pass))
+            .await?;
+        let Some(total_bytes) = NonZeroU64::new(archive.length()) else {
             return Err(Report::new(BackupError::Staging));
         };
         let summary = BackupArchiveSummary {
             total_bytes,
-            digest: ArchiveDigest::from_bytes(artifact.digest()),
+            digest: ArchiveDigest::from_bytes(archive.digest()),
             captured_at,
             retained_until,
             resources: backup.resources,
@@ -489,13 +569,249 @@ impl SessionServiceImpl {
             domains = summary.domains.len(),
             "assembled backup archive"
         );
-        self.inner.retained_backups.retain(
-            execution.reference.clone(),
-            owner,
-            retained_until,
-            artifact,
-        );
-        Ok(summary)
+        Ok(AssembledBackup { archive, summary })
+    }
+
+    /// Counts what `backup` writes on every node, by capturing and planning all of it without
+    /// staging any. No domain is held still for the count: the attempt after it captures what the
+    /// domains hold by then.
+    async fn count_backup(
+        &self,
+        execution: &CommandExecution,
+        backup: &Backup,
+    ) -> error_stack::Result<BackupNeeds, BackupError> {
+        let mut pass = self.begin_capture_pass(CapturePurpose::Measure)?;
+        let counted = self.count_backup_in(execution, backup, &mut pass).await;
+        self.end_capture_pass(pass).await;
+        counted
+    }
+
+    async fn count_backup_in(
+        &self,
+        execution: &CommandExecution,
+        backup: &Backup,
+        pass: &mut CapturePass,
+    ) -> error_stack::Result<BackupNeeds, BackupError> {
+        let Some(capture) = self.inner.consensus.configuration_capture().await else {
+            return Err(Report::new(BackupError::NoConfiguration));
+        };
+        let captured_at = current_timestamp();
+        let planned_scope = resolve_scope(&backup.scope, execution, &capture)?;
+        let mut files = CountedFiles::default();
+        let mut sections = Vec::new();
+        let mut captured_bytes = 0_u64;
+        if planned_scope.with_users() {
+            let planned = plan_sections(
+                &capture,
+                &PlannedScope::users(),
+                backup.resources,
+                captured_at,
+            )?;
+            for section in self.measure_sections(planned).await? {
+                sections.push(section.entry);
+            }
+        }
+        let mut captures = Vec::with_capacity(planned_scope.domains.len());
+        for domain in &planned_scope.domains {
+            nervix_primitives::task::consume_budget().await;
+            let Some(capture) = self.inner.consensus.configuration_capture().await else {
+                return Err(Report::new(BackupError::NoConfiguration));
+            };
+            let planned = plan_sections(
+                &capture,
+                &PlannedScope::domain(domain),
+                backup.resources,
+                current_timestamp(),
+            )?;
+            for section in self.measure_sections(planned).await? {
+                sections.push(section.entry);
+            }
+            if let Some(budget) = self.state_capture_budget(backup.capture) {
+                let deadline = nervix_primitives::time::Instant::now() + budget;
+                let shares = self
+                    .capture_owner_state(domain, &capture, CaptureHold::Live, deadline, pass)
+                    .await?;
+                for share in shares {
+                    let DomainStateCapture::Measured { room } = share.answer else {
+                        return Err(Report::new(BackupError::CaptureDomain {
+                            domain: domain.clone(),
+                            reason: "an owner staged state it was only asked to count".to_string(),
+                        }));
+                    };
+                    if &share.node == self.inner.consensus.local_node_id() {
+                        files.own_share(room);
+                    } else {
+                        files.received_share(&share.node, room);
+                    }
+                    for section in &share.sections {
+                        captured_bytes = captured_bytes
+                            .checked_add(section.length)
+                            .ok_or_else(|| Report::new(BackupError::Encoding))?;
+                        sections.push(captured_entry(domain, section)?);
+                    }
+                }
+            }
+            captures.push(domain_capture(&capture, domain, BackupCut::Live)?);
+        }
+        let layout = self
+            .archive_layout(backup, planned_scope.scope, captured_at, captures, sections)
+            .await?;
+        let frame_bytes = layout
+            .total_bytes()
+            .checked_sub(captured_bytes)
+            .verified("the layout counted every captured section it was built from");
+        Ok(files.framed(
+            self.inner.consensus.local_node_id().clone(),
+            frame_bytes,
+            self.inner.runtime.snapshot_staging().area_bytes(),
+        ))
+    }
+
+    /// How long the owners of a domain have to capture its state, or none when the backup reads no
+    /// state. A count has the longer of what a cut has and what a capture without one takes.
+    fn state_capture_budget(&self, capture: BackupCapture) -> Option<Duration> {
+        let uncut = self.inner.runtime.domain_drain_timeout();
+        match capture {
+            BackupCapture::ConfigurationOnly => None,
+            BackupCapture::Live => Some(uncut),
+            BackupCapture::Quiesced { timeout } => Some(timeout.unwrap_or(uncut).max(uncut)),
+        }
+    }
+
+    /// Lays out an archive of `sections`, taken from the cuts `captures`.
+    async fn archive_layout(
+        &self,
+        backup: &Backup,
+        scope: ArchiveScope,
+        captured_at: Timestamp,
+        captures: Vec<DomainCapture>,
+        sections: Vec<SectionEntry>,
+    ) -> error_stack::Result<ArchiveLayout, BackupError> {
+        let manifest = BackupManifest {
+            producer_version: env!("CARGO_PKG_VERSION").to_string(),
+            language_version: PLEXUS_LANGUAGE_VERSION.to_string(),
+            cluster_id: self.inner.cluster.cluster_id().await,
+            cluster_uid: self
+                .inner
+                .consensus
+                .cluster_identity()
+                .ok_or_else(|| Report::new(BackupError::NoClusterIdentity))?
+                .cluster_uid,
+            captured_at,
+            scope,
+            resources: backup.resources,
+            domains: captures,
+            sections,
+        };
+        ArchiveLayout::new(manifest).change_context(BackupError::Encoding)
+    }
+
+    /// Starts a pass over what a backup captures.
+    fn begin_capture_pass(
+        &self,
+        purpose: CapturePurpose,
+    ) -> error_stack::Result<CapturePass, BackupError> {
+        let coordination = self
+            .inner
+            .interconnect
+            .next_coordination_identity()
+            .change_context(BackupError::Coordination)?;
+        Ok(CapturePass {
+            coordination,
+            purpose,
+            reached: BTreeSet::new(),
+        })
+    }
+
+    /// Ends `pass`: every node it reached gives back what it still keeps for it.
+    async fn end_capture_pass(&self, mut pass: CapturePass) {
+        let reached = std::mem::take(&mut pass.reached);
+        self.release_captures(&pass, reached, ReleasedCapture::Everything)
+            .await;
+    }
+
+    /// Gives back what `pass` keeps on every node but this one, which still assembles the archive.
+    async fn release_other_nodes(&self, pass: &mut CapturePass) {
+        let local = self.inner.consensus.local_node_id();
+        let mut others = std::mem::take(&mut pass.reached);
+        if others.remove(local) {
+            pass.reached.insert(local.clone());
+        }
+        self.release_captures(pass, others, ReleasedCapture::Everything)
+            .await;
+    }
+
+    /// Gives back what the owners of `shares` still have staged of `domain`.
+    async fn release_captured_domain(
+        &self,
+        domain: &DomainName,
+        shares: &[OwnerShare],
+        pass: &CapturePass,
+    ) {
+        let mut owners = BTreeSet::new();
+        for share in shares {
+            if !share.sections.is_empty() {
+                owners.insert(share.node.clone());
+            }
+        }
+        self.release_captures(pass, owners, ReleasedCapture::Domain(domain.clone()))
+            .await;
+    }
+
+    /// Asks `nodes` to give back what `pass` needs no longer there. Each request waits for its node
+    /// for as long as the node lives. A node that left gave everything back with its run, and what
+    /// a failed request leaves behind goes with the node's own sweep.
+    async fn release_captures(
+        &self,
+        pass: &CapturePass,
+        nodes: BTreeSet<ClusterNodeName>,
+        released: ReleasedCapture,
+    ) {
+        futures_util::future::join_all(nodes.into_iter().map(|node| {
+            let request = ReleaseCapturedSections {
+                coordination: pass.coordination.clone(),
+                released: released.clone(),
+            };
+            async move {
+                if &node == self.inner.consensus.local_node_id() {
+                    self.release_staged_backup_sections(request);
+                    return;
+                }
+                if let Err(error) = self.inner.interconnect.request(&node, request).await {
+                    debug!(
+                        owner = %node,
+                        error = %format_args!("{error:#}"),
+                        "a node keeps the backup state it could not be asked to release"
+                    );
+                }
+            }
+        }))
+        .await;
+    }
+
+    /// The empty file `pass` writes into on this node: within the room the node promised it, or
+    /// within what is free now.
+    fn backup_volume(&self, pass: &CapturePass) -> StagedVolumeWriter {
+        let staging = self.inner.runtime.snapshot_staging();
+        match self.inner.coordinated_captures.promised(&pass.coordination) {
+            Some(claim) => staging.volume_in(claim),
+            None => staging.volume(),
+        }
+    }
+
+    /// What a step that failed in this node's staging area means for its backup: an area without
+    /// room now ends the attempt, and anything else ends the backup with `failure`.
+    fn staging_failure(
+        &self,
+        error: Report<SnapshotStagingError>,
+        failure: BackupError,
+    ) -> Report<BackupError> {
+        if SnapshotStagingError::no_room_now_beneath(&error) {
+            return error.change_context(BackupError::StagingRoomShort {
+                node: self.inner.consensus.local_node_id().clone(),
+            });
+        }
+        error.change_context(failure)
     }
 
     /// Reads one domain while its mutation lease prevents a concurrent configuration change.
@@ -509,23 +825,16 @@ impl SessionServiceImpl {
         domain: &DomainName,
         initial: &ConfigurationCapture,
         initial_captured_at: Timestamp,
-    ) -> error_stack::Result<
-        (
-            ConfigurationCapture,
-            BackupCut,
-            Timestamp,
-            Vec<StateInventory>,
-        ),
-        BackupError,
-    > {
+        pass: &mut CapturePass,
+    ) -> error_stack::Result<CapturedDomain, BackupError> {
         match mode {
             BackupCapture::ConfigurationOnly => {
-                return Ok((
-                    initial.clone(),
-                    BackupCut::ConfigurationOnly,
-                    initial_captured_at,
-                    Vec::new(),
-                ));
+                return Ok(CapturedDomain {
+                    capture: initial.clone(),
+                    cut: BackupCut::ConfigurationOnly,
+                    captured_at: initial_captured_at,
+                    shares: Vec::new(),
+                });
             }
             BackupCapture::Live => {
                 let capture = self
@@ -539,10 +848,15 @@ impl SessionServiceImpl {
                 // quiesced cut without TIMEOUT has.
                 let deadline = nervix_primitives::time::Instant::now()
                     + self.inner.runtime.domain_drain_timeout();
-                let inventories = self
-                    .capture_owner_state(domain, &capture, CaptureHold::Live, deadline)
+                let shares = self
+                    .capture_owner_state(domain, &capture, CaptureHold::Live, deadline, pass)
                     .await?;
-                return Ok((capture, BackupCut::Live, domain_captured_at, inventories));
+                return Ok(CapturedDomain {
+                    capture,
+                    cut: BackupCut::Live,
+                    captured_at: domain_captured_at,
+                    shares,
+                });
             }
             BackupCapture::Quiesced { .. } => {}
         }
@@ -615,17 +929,17 @@ impl SessionServiceImpl {
                     .await;
                 let domain_captured_at = current_timestamp();
                 progress.enter_within(CutPhase::OwnerCapture, deadline)?;
-                let inventories = self
-                    .capture_owner_state(domain, &before_cut, CaptureHold::Stopped, deadline)
+                let shares = self
+                    .capture_owner_state(domain, &before_cut, CaptureHold::Stopped, deadline, pass)
                     .await?;
                 progress.ensure_within(deadline)?;
                 progress.log_completed();
-                return Ok((
-                    before_cut,
-                    BackupCut::Stopped,
-                    domain_captured_at,
-                    inventories,
-                ));
+                return Ok(CapturedDomain {
+                    capture: before_cut,
+                    cut: BackupCut::Stopped,
+                    captured_at: domain_captured_at,
+                    shares,
+                });
             }
             progress.enter_within(CutPhase::AlterationGuard, deadline)?;
             #[cfg(feature = "testing")]
@@ -700,11 +1014,17 @@ impl SessionServiceImpl {
                         .ok_or_else(|| Report::new(BackupError::NoConfiguration))?;
                     let domain_captured_at = current_timestamp();
                     progress.enter_within(CutPhase::OwnerCapture, deadline)?;
-                    let inventories = self
-                        .capture_owner_state(domain, &capture, CaptureHold::Quiesced, deadline)
+                    let shares = self
+                        .capture_owner_state(
+                            domain,
+                            &capture,
+                            CaptureHold::Quiesced,
+                            deadline,
+                            pass,
+                        )
                         .await;
-                    let inventories = match inventories {
-                        Ok(inventories) => inventories,
+                    let shares = match shares {
+                        Ok(shares) => shares,
                         Err(error) => {
                             if nervix_primitives::time::Instant::now() >= deadline {
                                 return Err(error.change_context(progress.timeout()));
@@ -725,7 +1045,7 @@ impl SessionServiceImpl {
                     }
                     progress.ensure_within(deadline)?;
                     progress.log_completed();
-                    Ok::<_, Report<BackupError>>((capture, domain_captured_at, inventories, after))
+                    Ok::<_, Report<BackupError>>((capture, domain_captured_at, shares, after))
                 })
             )
             .await
@@ -739,16 +1059,16 @@ impl SessionServiceImpl {
                         reason: "domain resume failed".to_string(),
                     })
                 });
-            let (capture, domain_captured_at, inventories, after) =
+            let (capture, domain_captured_at, shares, after) =
                 finish_backup_cut(&execution.reference, cut_result.flatten(), resumed)?;
             if self.inner.consensus.current_leader_tenure().as_ref() != Some(&coordinator_tenure) {
                 return Err(Report::new(BackupError::CoordinatorChanged {
                     domain: domain.clone(),
                 }));
             }
-            Ok((
+            Ok(CapturedDomain {
                 capture,
-                BackupCut::Quiesced {
+                cut: BackupCut::Quiesced {
                     engaged_at,
                     released_at: current_timestamp(),
                     quiesce: BackupQuiesceCounters {
@@ -766,9 +1086,9 @@ impl SessionServiceImpl {
                         )?,
                     },
                 },
-                domain_captured_at,
-                inventories,
-            ))
+                captured_at: domain_captured_at,
+                shares,
+            })
         }
         .await;
         let released = match self
@@ -884,19 +1204,21 @@ impl SessionServiceImpl {
         Ok(())
     }
 
-    /// Makes every scheduled state owner stage its state at the revision `capture` read, and for
-    /// a live cut every other live node too. Inventory arrives in the same publication round;
-    /// transfer waits until after resume. A remote owner's capture shares the cut's budget, which
-    /// ends at `deadline`, rather than a request deadline of its own: staging a domain's state
-    /// takes as long as that state is large. A scheduled owner the cluster does not report live,
-    /// or state the schedule places on no node, refuses the cut, because the archive would lack it.
+    /// Makes every scheduled state owner stage its state at the revision `capture` read, or only
+    /// count it if that is what `pass` is for, and for a live cut every other live node too.
+    /// Inventory arrives in the same publication round; transfer waits until after resume. A
+    /// remote owner's capture shares the cut's budget, which ends at `deadline`, rather than a
+    /// request deadline of its own: staging a domain's state takes as long as that state is large.
+    /// A scheduled owner the cluster does not report live, or state the schedule places on no
+    /// node, refuses the cut, because the archive would lack it.
     async fn capture_owner_state(
         &self,
         domain: &DomainName,
         capture: &ConfigurationCapture,
         hold: CaptureHold,
         deadline: nervix_primitives::time::Instant,
-    ) -> error_stack::Result<Vec<StateInventory>, BackupError> {
+        pass: &mut CapturePass,
+    ) -> error_stack::Result<Vec<OwnerShare>, BackupError> {
         let reach = CutReach::of(capture.schedule.domain(domain));
         if let Some(entity) = reach.unplaced_state() {
             return Err(Report::new(BackupError::state_unplaced(domain, entity)));
@@ -916,16 +1238,10 @@ impl SessionServiceImpl {
         }
         let revision = capture.applied.index;
         let quiesced = hold.is_quiesced();
-        let coordination = self
-            .inner
-            .interconnect
-            .next_coordination_identity()
-            .map_err(|error| {
-                error.change_context(BackupError::CaptureDomain {
-                    domain: domain.clone(),
-                    reason: "capture coordination allocation failed".to_string(),
-                })
-            })?;
+        // Each of them keeps something for the pass from the moment it is asked.
+        pass.reached.extend(nodes.iter().cloned());
+        let coordination = pass.coordination.clone();
+        let purpose = pass.purpose;
         let results = futures_util::future::join_all(nodes.into_iter().map(|node| {
             let coordination = coordination.clone();
             let domain = domain.clone();
@@ -948,6 +1264,7 @@ impl SessionServiceImpl {
                     domain: domain.clone(),
                     revision,
                     quiesced,
+                    purpose,
                 };
                 let captured = if &node == self.inner.consensus.local_node_id() {
                     self.handle_backup_capture_request(&node, capture_request)
@@ -963,10 +1280,14 @@ impl SessionServiceImpl {
                         .await
                         .change_context_lazy(|| failed("capture request failed"))?
                 };
-                captured.change_context_lazy(|| failed("owner capture failed"))?;
+                let answer = captured.change_context_lazy(|| failed("owner capture failed"))?;
+                if answer == DomainStateCapture::NoRoomNow {
+                    progress.log_failed();
+                    return Err(Report::new(BackupError::StagingRoomShort { node }));
+                }
                 progress.enter_within(CutPhase::OwnerInventory, deadline)?;
                 let inventory_request = CaptureInventoryRequest {
-                    coordination: coordination.clone(),
+                    coordination,
                     domain: domain.clone(),
                 };
                 let inventory = if &node == self.inner.consensus.local_node_id() {
@@ -987,10 +1308,10 @@ impl SessionServiceImpl {
                     inventory.change_context_lazy(|| failed("owner inventory failed"))?;
                 progress.ensure_within(deadline)?;
                 progress.log_completed();
-                Ok::<_, Report<BackupError>>(StateInventory {
+                Ok::<_, Report<BackupError>>(OwnerShare {
                     node,
-                    coordination,
                     domain,
+                    answer,
                     sections,
                 })
             }
@@ -999,149 +1320,129 @@ impl SessionServiceImpl {
         results.into_iter().collect()
     }
 
-    /// Fetches one owner-staged section over the bulk pool, staging and verifying it before its
-    /// bytes become part of the assembled archive.
-    /// Fetches every section of `inventories`, in order, until one fails.
-    async fn fetch_captured_sections(
+    /// Brings every section of `shares` within this node's reach, share by share, until one fails.
+    /// What this node captured stays where it is, and what another node captured is received into
+    /// one file for its whole share.
+    async fn gather_captured_sections(
         &self,
-        inventories: &[StateInventory],
+        shares: &[OwnerShare],
+        pass: &CapturePass,
     ) -> error_stack::Result<Vec<MeasuredSection>, BackupError> {
         let mut sections = Vec::new();
-        for inventory in inventories {
-            for section in &inventory.sections {
-                nervix_primitives::task::consume_budget().await;
-                sections.push(self.fetch_captured_section(inventory, section).await?);
+        for share in shares {
+            nervix_primitives::task::consume_budget().await;
+            if share.sections.is_empty() {
+                continue;
             }
+            let gathered = if &share.node == self.inner.consensus.local_node_id() {
+                self.own_captured_sections(share, pass)?
+            } else {
+                self.receive_captured_sections(share, pass).await?
+            };
+            sections.extend(gathered);
         }
         Ok(sections)
     }
 
-    /// Asks each owner of `inventories` to release the sections their coordination still has
-    /// staged there. The request waits for its owner for as long as the owner lives; an owner that
-    /// left releases them with its run, and a release that fails leaves them to the owner's sweep.
-    async fn release_captured_sections(&self, inventories: &[StateInventory]) {
-        for inventory in inventories {
-            nervix_primitives::task::consume_budget().await;
-            let request = ReleaseCapturedSections {
-                coordination: inventory.coordination.clone(),
-                domain: inventory.domain.clone(),
+    /// The sections this node captured itself, in the file it captured them into.
+    fn own_captured_sections(
+        &self,
+        share: &OwnerShare,
+        pass: &CapturePass,
+    ) -> error_stack::Result<Vec<MeasuredSection>, BackupError> {
+        let mut sections = Vec::with_capacity(share.sections.len());
+        for section in &share.sections {
+            let request = FetchCapturedSection {
+                coordination: pass.coordination.clone(),
+                domain: share.domain.clone(),
+                path: section.path.clone(),
             };
-            if &inventory.node == self.inner.consensus.local_node_id() {
-                self.release_staged_backup_sections(&request);
-                continue;
+            let Some(placed) = self.captured_backup_section(&share.node, &request) else {
+                return Err(share.failed("locally captured section is unavailable"));
+            };
+            if placed.part.length != section.length || placed.part.digest != section.digest {
+                return Err(share.failed("locally captured section differs from its inventory"));
             }
-            if let Err(error) = self
-                .inner
-                .interconnect
-                .request(&inventory.node, request)
-                .await
-            {
-                debug!(
-                    domain = inventory.domain.as_str(),
-                    owner = %inventory.node,
-                    error = %format_args!("{error:#}"),
-                    "an owner keeps the staged backup sections it could not be asked to release"
-                );
-            }
+            sections.push(MeasuredSection {
+                entry: captured_entry(&share.domain, section)?,
+                domain: Some(share.domain.clone()),
+                source: SectionSource::Captured(placed),
+            });
         }
+        Ok(sections)
     }
 
-    async fn fetch_captured_section(
+    /// Receives the sections another node captured over the bulk pool, one stream after another,
+    /// and verifies each before it becomes part of the archive.
+    async fn receive_captured_sections(
         &self,
-        inventory: &StateInventory,
-        section: &CapturedSectionInventory,
-    ) -> error_stack::Result<MeasuredSection, BackupError> {
-        let error = |reason: String| {
-            Report::new(BackupError::CaptureDomain {
-                domain: inventory.domain.clone(),
-                reason,
-            })
-        };
-        let failure_context = || BackupError::CaptureDomain {
-            domain: inventory.domain.clone(),
-            reason: "captured state section could not be read or staged".to_string(),
-        };
-        let path = SectionPath::parse(&section.path).change_context_lazy(failure_context)?;
-        let entry = SectionEntry {
-            path,
-            content: interconnect::section_content(section.kind),
-            length: section.length,
-            digest: SectionDigest::from_bytes(section.digest),
-        };
-        if &inventory.node == self.inner.consensus.local_node_id() {
-            let artifact = self
-                .take_captured_backup_section(
-                    &inventory.node,
-                    &FetchCapturedSection {
-                        coordination: inventory.coordination.clone(),
-                        domain: inventory.domain.clone(),
+        share: &OwnerShare,
+        pass: &CapturePass,
+    ) -> error_stack::Result<Vec<MeasuredSection>, BackupError> {
+        let failure = || captured_section_failure(&share.domain);
+        let mut length = 0_u64;
+        for section in &share.sections {
+            length = length
+                .checked_add(section.length)
+                .ok_or_else(|| share.failed("captured sections exceed the address space"))?;
+        }
+        // The room of the whole share comes before its first stream. Files that borrowed it may
+        // need a stream of their own to end.
+        let mut volume = self.backup_volume(pass);
+        volume
+            .make_room(length)
+            .await
+            .map_err(|error| self.staging_failure(error, failure()))?;
+        let mut parts = Vec::with_capacity(share.sections.len());
+        for section in &share.sections {
+            nervix_primitives::task::consume_budget().await;
+            // The cut has ended. Its immutable section waits for the bulk pool's shared stream and
+            // admission as long as its owner lives, independently of replica snapshot traffic.
+            let mut body = self
+                .inner
+                .interconnect
+                .request_stream(
+                    &share.node,
+                    FetchCapturedSection {
+                        coordination: pass.coordination.clone(),
+                        domain: share.domain.clone(),
                         path: section.path.clone(),
                     },
                 )
-                .ok_or_else(|| error("locally captured section is unavailable".to_string()))?;
-            if artifact.length() != section.length || artifact.digest() != section.digest {
-                return Err(error(
-                    "locally captured section differs from its inventory".to_string(),
-                ));
+                .await
+                .change_context_lazy(failure)?;
+            if body.content_length() != section.length {
+                return Err(share.failed("captured section length differs from its inventory"));
             }
-            return Ok(MeasuredSection {
-                entry,
-                domain: Some(inventory.domain.clone()),
-                source: SectionSource::Captured(artifact),
+            while let Some(chunk) = body.next_received().await.change_context_lazy(failure)? {
+                nervix_primitives::task::consume_budget().await;
+                volume.extend(chunk).await.change_context_lazy(failure)?;
+            }
+            drop(body);
+            let part = volume.close_part();
+            if part.length != section.length || part.digest != section.digest {
+                return Err(share.failed("captured section digest differs from its inventory"));
+            }
+            parts.push(part);
+        }
+        let volume = volume
+            .finish()
+            .await
+            .change_context_lazy(failure)?
+            .assured("making room for the share opened its file");
+        let volume = Arc::new(volume);
+        let mut sections = Vec::with_capacity(parts.len());
+        for (section, part) in share.sections.iter().zip(parts) {
+            sections.push(MeasuredSection {
+                entry: captured_entry(&share.domain, section)?,
+                domain: Some(share.domain.clone()),
+                source: SectionSource::Captured(PlacedSection {
+                    volume: volume.clone(),
+                    part,
+                }),
             });
         }
-        // The cut has ended. Its immutable section waits for the bulk pool's shared stream and
-        // admission as long as its owner lives, independently of replica snapshot traffic.
-        let mut body = self
-            .inner
-            .interconnect
-            .request_stream(
-                &inventory.node,
-                FetchCapturedSection {
-                    coordination: inventory.coordination.clone(),
-                    domain: inventory.domain.clone(),
-                    path: section.path.clone(),
-                },
-            )
-            .await
-            .change_context_lazy(failure_context)?;
-        if body.content_length() != section.length {
-            return Err(error(
-                "captured section length differs from its inventory".to_string(),
-            ));
-        }
-        let mut writer = self
-            .inner
-            .runtime
-            .try_stage_artifact(section.length)
-            .await
-            .change_context_lazy(failure_context)?;
-        while let Some(chunk) = body
-            .next_chunk()
-            .await
-            .change_context_lazy(failure_context)?
-        {
-            nervix_primitives::task::consume_budget().await;
-            writer
-                .write_chunk(chunk)
-                .await
-                .change_context_lazy(failure_context)?;
-        }
-        drop(body);
-        let artifact = writer
-            .finish_artifact()
-            .await
-            .change_context_lazy(failure_context)?;
-        if artifact.length() != section.length || artifact.digest() != section.digest {
-            return Err(error(
-                "captured section digest differs from its inventory".to_string(),
-            ));
-        }
-        Ok(MeasuredSection {
-            entry,
-            domain: Some(inventory.domain.clone()),
-            source: SectionSource::Captured(Arc::new(artifact)),
-        })
+        Ok(sections)
     }
 
     /// The instant the backup's archive stops being downloadable: when the retry validity of its
@@ -1233,24 +1534,30 @@ impl SessionServiceImpl {
         Ok(digester)
     }
 
-    /// Writes the archive `layout` describes into this node's staging area.
+    /// Puts the archive `layout` describes together in this node's staging area. Captured sections
+    /// stay in their files, and everything between them goes into the empty file `frame`.
     async fn stage_archive(
         &self,
         layout: &ArchiveLayout,
         sections: &[MeasuredSection],
-    ) -> error_stack::Result<StagedArtifact, BackupError> {
+        mut frame: StagedVolumeWriter,
+    ) -> error_stack::Result<StagedAssembly, BackupError> {
         let mut sources = BTreeMap::new();
+        let mut frame_bytes = layout.total_bytes();
         for section in sections {
             sources.insert(&section.entry.path, &section.source);
+            if let SectionSource::Captured(_) = &section.source {
+                frame_bytes = frame_bytes
+                    .checked_sub(section.entry.length)
+                    .verified("the layout counted every section it was built from");
+            }
         }
-        let writer = self
-            .inner
-            .runtime
-            .stage_artifact(layout.total_bytes())
+        frame
+            .make_room(frame_bytes)
             .await
-            .change_context(BackupError::Staging)?;
+            .map_err(|error| self.staging_failure(error, BackupError::Staging))?;
         let executor = self.inner.runtime.executor().clone();
-        let mut connector = StagingEmitter::new(writer, executor);
+        let mut connector = StagingEmitter::new(StagedAssemblyBuilder::around(frame), executor);
         for piece in layout.pieces() {
             nervix_primitives::task::consume_budget().await;
             match piece {
@@ -1265,15 +1572,16 @@ impl SessionServiceImpl {
                             self.copy_resource_archive(id, entry, &mut connector)
                                 .await?;
                         }
-                        SectionSource::Captured(artifact) => {
-                            self.copy_captured_section(artifact, entry, &mut connector)
-                                .await?;
-                        }
+                        SectionSource::Captured(section) => connector.place(section).await?,
                     }
                 }
             }
         }
-        connector.finish().await
+        let archive = connector.finish().await?;
+        if archive.length() != layout.total_bytes() {
+            return Err(Report::new(BackupError::Encoding));
+        }
+        Ok(archive)
     }
 
     /// Copies a resource version's original archive into the staged archive, refusing it if it
@@ -1312,43 +1620,65 @@ impl SessionServiceImpl {
         }
         Ok(())
     }
+}
 
-    async fn copy_captured_section(
-        &self,
-        artifact: &StagedArtifact,
-        entry: &SectionEntry,
-        connector: &mut StagingEmitter,
-    ) -> error_stack::Result<(), BackupError> {
-        let mut reader = artifact
-            .open_reader()
-            .await
-            .change_context(BackupError::Staging)?;
-        let mut digest = SectionDigester::new();
-        connector.flush().await?;
-        while let Some(chunk) = reader
-            .next_chunk(
-                self.inner
-                    .runtime
-                    .executor()
-                    .limits()
-                    .bulk_chunk_bytes
-                    .as_u64(),
-            )
-            .await
-            .change_context(BackupError::Staging)?
-        {
-            digest.update(chunk.as_ref());
-            connector.write_charged(chunk).await?;
-        }
-        if digest.length() != entry.length || digest.finish() != entry.digest {
-            return Err(Report::new(BackupError::Staging));
-        }
-        Ok(())
+impl OwnerShare {
+    fn failed(&self, reason: &str) -> Report<BackupError> {
+        Report::new(BackupError::CaptureDomain {
+            domain: self.domain.clone(),
+            reason: reason.to_string(),
+        })
     }
+}
+
+/// Why a section its owner captured did not become part of the archive.
+fn captured_section_failure(domain: &DomainName) -> BackupError {
+    BackupError::CaptureDomain {
+        domain: domain.clone(),
+        reason: "captured state section could not be read or staged".to_string(),
+    }
+}
+
+/// The archive's entry for a section its owner captured of `domain`.
+fn captured_entry(
+    domain: &DomainName,
+    section: &CapturedSectionInventory,
+) -> error_stack::Result<SectionEntry, BackupError> {
+    let path = SectionPath::parse(&section.path)
+        .change_context_lazy(|| captured_section_failure(domain))?;
+    Ok(SectionEntry {
+        path,
+        content: interconnect::section_content(section.kind),
+        length: section.length,
+        digest: SectionDigest::from_bytes(section.digest),
+    })
+}
+
+/// What the archive says about where it took `domain` from.
+fn domain_capture(
+    capture: &ConfigurationCapture,
+    domain: &DomainName,
+    cut: BackupCut,
+) -> error_stack::Result<DomainCapture, BackupError> {
+    let Some(parameters) = capture.parameters.as_ref() else {
+        return Err(Report::new(BackupError::ClusterParametersUnseeded));
+    };
+    Ok(DomainCapture {
+        entity_label_policy: nervix_models::EntityLabelPolicy::from(parameters),
+        domain: domain.clone(),
+        revision: capture.applied.index,
+        raft_log: RaftLogPosition {
+            term: capture.applied.term,
+            index: capture.applied.index,
+        },
+        cut,
+    })
 }
 
 enum BackupFailureKind<'a> {
     Definitive,
+    /// A staging area had no room for the attempt, and the backup starts over.
+    ShortOfRoom,
     LeadershipLost(&'a LeadershipObservation),
     CoordinatorChanged,
 }
@@ -1364,6 +1694,9 @@ fn backup_failure_kind(report: &Report<BackupError>) -> BackupFailureKind<'_> {
     {
         return BackupFailureKind::Definitive;
     }
+    if let BackupError::StagingRoomShort { .. } = report.current_context() {
+        return BackupFailureKind::ShortOfRoom;
+    }
     if let Some(ConsensusError::LeadershipLost { observed }) =
         report.downcast_ref::<ConsensusError>()
     {
@@ -1371,14 +1704,16 @@ fn backup_failure_kind(report: &Report<BackupError>) -> BackupFailureKind<'_> {
     }
     if matches!(
         report.current_context(),
-        BackupError::CoordinatorChanged { .. }
+        BackupError::CoordinatorChanged { .. } | BackupError::TenureLostBeforeCapture
     ) {
         return BackupFailureKind::CoordinatorChanged;
     }
     BackupFailureKind::Definitive
 }
 
-/// A definitive cut failure takes precedence over cleanup; an uncertain cut yields to cleanup.
+/// A definitive cut failure takes precedence over cleanup. An uncertain cut yields to cleanup, and
+/// so does one that fell short of staging room: the backup starts over only once its domain runs
+/// again.
 fn finish_backup_cut<T>(
     reference: &CommandExecutionReference,
     captured: error_stack::Result<T, BackupError>,
@@ -1567,21 +1902,21 @@ fn backup_counter_delta(
     })
 }
 
-/// Writes an archive into its staging file in chunks of the executor's bulk size, however small
-/// the pieces it is handed.
+/// Puts an archive together, writing the bytes between its captured sections in chunks of the
+/// executor's bulk size, however small the pieces it is handed.
 struct StagingEmitter {
-    writer: StagedSnapshotWriter,
+    archive: StagedAssemblyBuilder,
     executor: Executor,
     buffer: Vec<u8>,
     chunk_bytes: usize,
 }
 
 impl StagingEmitter {
-    fn new(writer: StagedSnapshotWriter, executor: Executor) -> Self {
+    fn new(archive: StagedAssemblyBuilder, executor: Executor) -> Self {
         let chunk_bytes: usize = executor.limits().bulk_chunk_bytes.as_u64().arch_into();
         let chunk_bytes = chunk_bytes.max(1);
         Self {
-            writer,
+            archive,
             executor,
             buffer: Vec::new(),
             chunk_bytes,
@@ -1610,9 +1945,17 @@ impl StagingEmitter {
     /// buffered bytes while the chunk holds part of the class.
     async fn write_charged(&mut self, chunk: ChargedBytes) -> error_stack::Result<(), BackupError> {
         self.flush().await?;
-        self.writer
-            .write_chunk(chunk)
+        self.archive
+            .write(chunk)
             .await
+            .change_context(BackupError::Staging)
+    }
+
+    /// Puts a captured section behind what is buffered, from the file it already lies in.
+    async fn place(&mut self, section: &PlacedSection) -> error_stack::Result<(), BackupError> {
+        self.flush().await?;
+        self.archive
+            .place(section.volume.clone(), section.part)
             .change_context(BackupError::Staging)
     }
 
@@ -1628,16 +1971,17 @@ impl StagingEmitter {
             .reserve(MemoryClass::Bulk, length)
             .await
             .change_context(BackupError::Staging)?;
-        self.writer
-            .write_chunk(ChargedBytes::from_owned(bytes, reservation))
+        self.archive
+            .write(ChargedBytes::from_owned(bytes, reservation))
             .await
             .change_context(BackupError::Staging)
     }
 
-    async fn finish(mut self) -> error_stack::Result<StagedArtifact, BackupError> {
+    /// Completes the archive, once it was read back as it was written.
+    async fn finish(mut self) -> error_stack::Result<StagedAssembly, BackupError> {
         self.flush().await?;
-        self.writer
-            .finish_artifact()
+        self.archive
+            .finish(&self.executor)
             .await
             .change_context(BackupError::Staging)
     }

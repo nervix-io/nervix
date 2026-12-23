@@ -285,6 +285,39 @@ fn authority_loss(reason: &str) -> Report<BackupError> {
     })
 }
 
+/// A backup that fell short of staging room starts over. Its domain has to run again first, so a
+/// resume that failed is what the backup reports.
+#[test]
+fn a_cut_short_of_staging_room_yields_to_a_cleanup_that_failed() {
+    let node = ClusterNodeName::parse("node-1").assured("the test node name is valid");
+    let short = || {
+        Err(Report::new(BackupError::StagingRoomShort {
+            node: node.clone(),
+        }))
+    };
+    let reference = test_execution_reference();
+
+    let resumed = finish_backup_cut::<()>(&reference, short(), Ok(()))
+        .err()
+        .assured("the cut has nothing to complete with");
+    assert!(matches!(
+        resumed.current_context(),
+        BackupError::StagingRoomShort { .. }
+    ));
+
+    let stuck = finish_backup_cut::<()>(
+        &reference,
+        short(),
+        Err(authority_loss("domain resume failed")),
+    )
+    .err()
+    .assured("the cut has nothing to complete with");
+    assert!(matches!(
+        backup_failure_kind(&stuck),
+        BackupFailureKind::LeadershipLost(_)
+    ));
+}
+
 #[nervix_primitives::test]
 async fn a_pause_or_drain_expiry_remains_terminal_when_the_abandoned_pause_cannot_resume() {
     let TestService {

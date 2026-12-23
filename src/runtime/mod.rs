@@ -731,9 +731,10 @@ use scheduled_node::{
 pub(in crate::runtime) use shared_clients::SharedClientError;
 use snapshot_staging::{AwaitedRoom, SnapshotStagingLimits, StagingAttempt};
 pub(crate) use snapshot_staging::{
-    SnapshotStaging, SnapshotStagingError, StagedArtifact, StagedArtifactReader, StagedAssembly,
-    StagedAssemblyBuilder, StagedAssemblyReader, StagedDestination, StagedSnapshotWriter,
-    StagedVolume, StagedVolumeWriter, StagingClaim, StagingNeed, StagingReservation, VolumePart,
+    EncodedPart, SnapshotStaging, SnapshotStagingError, StagedArtifact, StagedArtifactReader,
+    StagedAssembly, StagedAssemblyBuilder, StagedAssemblyReader, StagedDestination,
+    StagedSnapshotWriter, StagedVolume, StagedVolumeWriter, StagingClaim, StagingNeed,
+    StagingReservation, VolumePart,
 };
 use state_replication::{
     ActivatedRuntimeStateHandoff, CheckpointWriter, PreparedForcedRuntimeStateRecovery,

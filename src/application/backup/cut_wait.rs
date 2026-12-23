@@ -2,7 +2,7 @@
 //!
 //! Layer: control plane.
 //! - **Owns.** How the cut waits for the domain's mutation lease and alteration guard, under one
-//!   deadline and the coordinator's elected tenure.
+//!   deadline and the coordinator's elected tenure, and when that tenure ended.
 //! - **Depends on.** Committed lease and leader observations and the runtime's alteration guard.
 //! - **Must not know.** How the cut drains work or captures and transfers state.
 
@@ -23,6 +23,17 @@ use nervix_primitives::time::{Instant, timeout_at};
 
 use super::{BackupError, CutProgress};
 use crate::runtime::{DomainAlterGuard, Runtime};
+
+/// Completes once `tenure` no longer leads the cluster, or this node stopped observing who does.
+pub(super) async fn tenure_ended(consensus: &Proposer, tenure: &LeaderTenure) {
+    let mut topology = consensus.subscribe_topology();
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        if topology.leader_tenure().as_ref() != Some(tenure) || !topology.changed().await {
+            return;
+        }
+    }
+}
 
 pub(super) struct CutWait<'a> {
     pub(super) consensus: &'a Proposer,
@@ -119,24 +130,15 @@ impl CutWait<'_> {
 
     async fn wait<T>(&self, input: impl Future<Output = T>) -> Result<T, Report<BackupError>> {
         self.progress.ensure_within(self.deadline)?;
-        let tenure_end = async {
-            let mut topology = self.consensus.subscribe_topology();
-            loop {
-                nervix_primitives::task::consume_budget().await;
-                if topology.leader_tenure().as_ref() != Some(self.tenure)
-                    || !topology.changed().await
-                {
-                    return;
-                }
-            }
-        };
         nervix_primitives::declare_timer!(
             deadline,
             "The mutation lease and alteration guard spend the backup cut's own budget",
             timeout_at(self.deadline, async {
                 nervix_primitives::select! {
                     biased;
-                    () = tenure_end => Err(Report::new(self.coordinator_changed())),
+                    () = tenure_ended(self.consensus, self.tenure) => {
+                        Err(Report::new(self.coordinator_changed()))
+                    }
                     event = input => Ok(event),
                 }
             })

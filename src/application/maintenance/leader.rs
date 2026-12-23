@@ -18,7 +18,7 @@
     )
 )]
 
-use std::{collections::BTreeSet, future::Future, pin::Pin, time::Duration};
+use std::{collections::BTreeSet, future::Future, pin::Pin};
 
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use meticulous::{OptionExt as _, ResultExt as _};
@@ -34,7 +34,7 @@ use tracing::error;
 use super::failure::{FatalCause, StepFailure};
 use crate::{
     application::{
-        domain_clock::current_timestamp,
+        domain_clock::{current_timestamp, time_until},
         session_service::SessionServiceImpl,
         shutdown::{self, ShutdownCoordinator},
     },
@@ -430,17 +430,11 @@ async fn until_due(due: Option<Timestamp>) {
     let Some(due) = due else {
         return std::future::pending().await;
     };
-    let now = current_timestamp();
-    let remaining = due
-        .as_datetime()
-        .signed_duration_since(now.as_datetime())
-        .to_std()
-        .unwrap_or(Duration::ZERO);
     nervix_primitives::declare_timer!(
         deadline,
         "Wakes the leader's maintenance at the instant the earliest idle transaction, tombstone, \
          command history entry or restore archive retry window becomes due",
-        sleep_until(Instant::now() + remaining)
+        sleep_until(Instant::now() + time_until(due))
     )
     .await;
 }
