@@ -4500,7 +4500,8 @@ of the release first answers 404 for the hostname until the other domain takes i
 The first domain can go on answering only as long as everything behind its ingestors is still there.
 If the same catch-up also stops or pauses that domain, drops a relay or an emitter that its requests
 reach, or changes it in a way that restarts its ingestors, the hostname answers 503 until the
-ingestors of the second domain run. The same holds for two domains that exchange hostnames.
+ingestors of the second domain run. The same holds for two domains that exchange hostnames, and for a
+statement that changes the graph of the first domain while a node still answers the hostname for it.
 
 A node can fail to install one domain of a change while it installs the others, and it tries again
 until it succeeds. Meanwhile the routes of that domain stay as they were, and so do all paths of a

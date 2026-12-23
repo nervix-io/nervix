@@ -185,6 +185,17 @@ pub(crate) fn given_answers(owner: &str) -> Vec<String> {
     ]
 }
 
+/// What a request finds on each of [`PATHS`] while the hostname has the endpoints [`given`] declares
+/// and none of their ingestors runs.
+pub(crate) fn given_unavailable() -> Vec<&'static str> {
+    vec![
+        "/shared unavailable",
+        "/given unavailable",
+        "/claimed missing",
+        "/idle unavailable",
+    ]
+}
+
 /// What a request finds on each of [`PATHS`] while the domain `owner` alone has the hostname with
 /// the endpoints [`claimed`] declares.
 pub(crate) fn claimed_answers(owner: &str) -> Vec<String> {

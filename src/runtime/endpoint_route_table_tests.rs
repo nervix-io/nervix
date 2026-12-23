@@ -1086,11 +1086,6 @@ fn a_held_hostname_switches_only_after_a_pass_that_succeeds() {
         routes.awaited_ingestors(),
         BTreeSet::from([identity(&claimant)])
     );
-    assert_eq!(
-        routes.released_ingestors(&giver),
-        BTreeSet::from([identity(&giver)])
-    );
-    assert!(routes.released_ingestors(&claimant).is_empty());
     assert_eq!(answers(&routes, &keys[0]), Some(vec![1]));
     assert_eq!(routes.switch(), BTreeSet::from([host(0)]));
     assert_eq!(answers(&routes, &keys[0]), Some(vec![2]));

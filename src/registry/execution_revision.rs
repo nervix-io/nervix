@@ -16,7 +16,7 @@ use error_stack::{Report, ResultExt as _};
 use indexmap::IndexMap;
 use meticulous::ResultExt as _;
 use nervix_models::{
-    ClusterNodeName, ClusterSchedule, DomainName, DomainState, DynamicModelUpdate,
+    ClusterNodeName, ClusterSchedule, DomainName, DomainNodeRef, DomainState, DynamicModelUpdate,
     EntityGateTargets, FlushPolicy, ModelKind, ModelName, NodeRef, NodeUnitRef,
     OwnershipStateComponent, OwnershipStateRecoveryOutcome, OwnershipTransition, ParametrizerName,
     ParametrizerPartitionEpoch, PlacedNode, ResolvedParametrization, ScheduledDomain,
@@ -381,6 +381,10 @@ pub(crate) struct ExecutionRevision {
     pub(crate) emitters: EmitterExecutionPlans,
     pub(crate) processors: ParametrizedNodeSpecs,
     pub(crate) message_errors: ErrorArmsSpecs,
+    /// The ingestors of `nodes` that the committed revision dropped. Each runs on until the
+    /// hostnames it answers pass to their next owners, and does not start again once it ended. The
+    /// plans of a committed schedule have none.
+    pub(crate) released_ingestors: BTreeSet<DomainNodeRef>,
     owned_models: OwnedModels,
     /// The partition epoch of every parametrizer whose count changed since it was created; a
     /// parametrizer absent here is in its first epoch, with every key in its partition.
@@ -438,7 +442,11 @@ impl ExecutionRevision {
     pub(crate) fn from_scheduled(
         scheduled: &ScheduledDomain,
     ) -> error_stack::Result<Arc<Self>, ExecutionRevisionError> {
-        Self::planned(scheduled, OwnedModels::of(&scheduled.schedule)?)
+        Self::planned(
+            scheduled,
+            OwnedModels::of(&scheduled.schedule)?,
+            BTreeSet::new(),
+        )
     }
 
     /// Plans what one node runs of a domain while it goes on answering for a hostname that the
@@ -448,12 +456,24 @@ impl ExecutionRevision {
         scheduled: &ScheduledDomain,
         committed: &Self,
     ) -> error_stack::Result<Arc<Self>, ExecutionRevisionError> {
-        Self::planned(scheduled, committed.owned_models.clone())
+        let mut released_ingestors = BTreeSet::new();
+        for node in scheduled.schedule.nodes.keys() {
+            if node.kind == ModelKind::Ingestor && !committed.nodes.contains_key(node) {
+                released_ingestors
+                    .insert(DomainNodeRef::new(scheduled.domain().clone(), node.clone()));
+            }
+        }
+        Self::planned(
+            scheduled,
+            committed.owned_models.clone(),
+            released_ingestors,
+        )
     }
 
     fn planned(
         scheduled: &ScheduledDomain,
         owned_models: OwnedModels,
+        released_ingestors: BTreeSet<DomainNodeRef>,
     ) -> error_stack::Result<Arc<Self>, ExecutionRevisionError> {
         let ScheduledDomain {
             schedule,
@@ -523,6 +543,7 @@ impl ExecutionRevision {
             emitters,
             processors,
             message_errors,
+            released_ingestors,
             owned_models,
             partition_epochs: schedule.partition_epochs.clone(),
             partition_topology: schedule.partition_topology.clone(),

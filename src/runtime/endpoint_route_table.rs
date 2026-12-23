@@ -496,7 +496,8 @@ pub(super) struct RevisionRoutes {
     pub(super) domains: BTreeMap<DomainName, DomainRoutes>,
     /// The hostnames that keep their previous owners for now.
     pub(super) held: BTreeMap<String, HeldHostname>,
-    /// The ingestors the revision drops that go on answering those hostnames.
+    /// The ingestors that the revision drops, or an earlier one did in a domain that is behind, and
+    /// that go on answering those hostnames.
     pub(super) released: BTreeSet<DomainNodeRef>,
     /// What stays as it is because the pass over the domains failed. None once every domain of the
     /// node runs the revision.
@@ -872,18 +873,6 @@ impl<T> EndpointIntakeRoutes<T> {
             }
         }
         held
-    }
-
-    /// The ingestors of `domain` that the revision dropped and that only routes which stayed reach.
-    pub(super) fn released_ingestors(&self, domain: &DomainName) -> BTreeSet<DomainNodeRef> {
-        let current = self.current.load();
-        let mut released = BTreeSet::new();
-        for ingestor in &current.held.released {
-            if &ingestor.domain == domain {
-                released.insert(ingestor.clone());
-            }
-        }
-        released
     }
 
     /// Every ingestor a held hostname waits for.

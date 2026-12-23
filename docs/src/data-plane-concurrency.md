@@ -3179,10 +3179,15 @@ can enter the relay.
 Only owners take batches in, so the cluster nodes that own none of the closed relays go first, in
 name order. That covers a sender the committed schedule does not name: a node that still answers a
 hostname for its previous owner runs an ingestor that the schedule dropped ([Hostnames That Pass
-Between Domains](./execution-plans.md#hostnames-that-pass-between-domains)). Among the owners the
-coordinator reads who hands batches to whom from the schedule the hold covers, unit by unit, so a
-partition that runs beside the partition it writes into orders nothing, and a graph node that runs
-on every cluster node hands batches from each of them. Every other owner keeps name order.
+Between Domains](./execution-plans.md#hostnames-that-pass-between-domains)). Such an ingestor runs on
+through an ownership handoff. For an alteration or a partition change, a node ends it before closing
+any gate of its own (`Runtime::end_released_ingestors`), so the ingestor's last batches enter relays
+that are still open.
+
+Among the owners the coordinator reads who hands batches to whom from the schedule the hold covers,
+unit by unit, so a partition that runs beside the partition it writes into orders nothing, and a
+graph node that runs on every cluster node hands batches from each of them. Every other owner keeps
+name order.
 
 Owners that hand batches to each other, directly or through others, cannot each go after the others.
 Once every owner still to go waits for another, the first by name goes that only such owners hand

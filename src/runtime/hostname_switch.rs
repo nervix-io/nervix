@@ -3,12 +3,14 @@
 //!
 //! Layer: data plane.
 //! - **Owns.** Collecting what every domain execution of this node declares for one publication of
-//!   its routes, telling the planner what those routes serve, and switching a held hostname once
-//!   its next owners answer it.
+//!   its routes, telling the planner what those routes serve, switching a held hostname once its
+//!   next owners answer it, and ending what a domain runs on only for such a hostname when a
+//!   statement rewires the domain.
 //! - **Depends on.** Installed domain executions, the endpoint route table, ingestor starts, the
-//!   hostname transfers of the installed plan and what a failed pass leaves as it is.
+//!   drop of an ingestor, the hostname transfers of the installed plan and what a failed pass
+//!   leaves as it is.
 //! - **Must not know.** Which hostnames pass between domains and why, request transport,
-//!   certificates or cluster progress.
+//!   certificates, how a statement's gates are ordered or cluster progress.
 
 #![cfg_attr(
     nervix_lint,
@@ -24,6 +26,7 @@
 )]
 
 use error_stack::ResultExt as _;
+use nervix_interconnect::entity_drop::NodeDropReport;
 use nervix_revision_installation::Outstanding;
 
 use super::{
@@ -101,11 +104,13 @@ impl Runtime {
 
     fn publish_routes(&self, transfers: &HostnameTransfers, unfinished: Option<UnfinishedPass>) {
         let mut domains = BTreeMap::new();
+        let mut released = BTreeSet::new();
         for execution in self.inner.executions.iter() {
             // A stopped domain publishes nothing.
             if execution.passive_only {
                 continue;
             }
+            released.extend(execution.revision.released_ingestors.iter().cloned());
             let giver = transfers.givers.get(execution.key());
             let mut definitions = HashMap::new();
             for (endpoint, route) in &execution.endpoint_routes {
@@ -132,16 +137,6 @@ impl Runtime {
             {
                 routes.visibility = RouteVisibility::Withheld;
             }
-        }
-        let mut released = BTreeSet::new();
-        for (domain, giver) in &transfers.givers {
-            // A domain that is behind still runs its ingestors as the previous revision has them.
-            if let Some(unfinished) = &unfinished
-                && unfinished.behind.contains(domain)
-            {
-                continue;
-            }
-            released.extend(giver.released_ingestors.iter().cloned());
         }
         self.inner
             .endpoint_intake_routes
@@ -191,6 +186,56 @@ impl Runtime {
             "endpoint requests for these hostnames now go to the domains that took them over"
         );
         Ok(HostnameSwitch::Switched(switched))
+    }
+
+    /// Ends every ingestor that `domain` runs on this node only until the hostnames it answers pass
+    /// to their next owners.
+    ///
+    /// A statement that rewires the domain needs this before any node closes a relay for it. It
+    /// orders its gates by the committed schedule, which no longer names such an ingestor, and the
+    /// revision it commits may end the ingestor, whose rows would then wait at those very gates.
+    /// Ended first, it delivers what it admitted into relays that are still open. Its hostnames are
+    /// answered as unavailable from then on, until their next owners answer them.
+    pub(super) async fn end_released_ingestors(&self, domain: &DomainName) {
+        if self.released_ingestors(domain).is_empty() {
+            return;
+        }
+        // A pass that is under way may end them itself, or leave others.
+        let _installation = self.inner.schedule_application.lock().await;
+        let mut discarded = NodeDropReport::default();
+        for ingestor in self.released_ingestors(domain) {
+            nervix_primitives::task::consume_budget().await;
+            let name = IngestorName::from(ingestor.identifier());
+            if self.running_ingestor_units(domain, &name).is_empty() {
+                continue;
+            }
+            info!(
+                domain = domain.as_str(),
+                ingestor = name.as_str(),
+                "a statement that alters the domain ends a dropped ingestor before its hostnames \
+                 passed to their next owners"
+            );
+            let released = self.end_dropped_ingestor(domain, &name).await;
+            // No later copy of the ingestor delivers what a stand-in would take.
+            self.inner.endpoint_intake_routes.end_stand_ins(&ingestor);
+            discarded
+                .counts
+                .extend(released.into_discarded(&ingestor.node));
+        }
+        if !discarded.counts.is_empty()
+            && let Some(revision) = self.latest_applied_runtime_revision()
+        {
+            self.record_drop(domain, revision, discarded);
+        }
+    }
+
+    /// The ingestors of `domain` that its execution runs although the committed revision dropped
+    /// them.
+    fn released_ingestors(&self, domain: &DomainName) -> BTreeSet<DomainNodeRef> {
+        match self.inner.executions.get(domain) {
+            Some(execution) => execution.revision.released_ingestors.clone(),
+            None => BTreeSet::new(),
+        }
     }
 }
 

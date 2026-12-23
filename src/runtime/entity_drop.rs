@@ -591,7 +591,6 @@ impl Runtime {
         desired: &ExecutionRevision,
         entity: &NodeRef,
     ) -> DiscardedWorkCounts {
-        let mut released = DiscardedWorkCounts::default();
         let ingestor = IngestorName::from(&entity.identifier);
         let dispatcher = self.inner.remote_dispatcher.load_full();
         let local_node_id = dispatcher.as_deref().map(RemoteDispatcher::local_node_id);
@@ -600,17 +599,27 @@ impl Runtime {
         let retirement = self
             .retiring_ingestor_inputs(domain, Some(desired), local_node_id)
             .remove(&ingestor);
-        let mut units = Vec::new();
-        for running in self.inner.ingestors.iter() {
-            let key = running.key();
-            if &key.entity.domain == domain && key.entity.node == *entity {
-                units.push(key.unit);
-            }
+        let released = self.end_dropped_ingestor(domain, &ingestor).await;
+        if let Some(retirement) = retirement {
+            Box::pin(self.retire_ingestor_input(retirement)).await;
         }
-        for unit in units {
+        released
+    }
+
+    /// Stops every unit of the dropped `ingestor` that runs on this node, and returns what they
+    /// released as done.
+    pub(super) async fn end_dropped_ingestor(
+        &self,
+        domain: &DomainName,
+        ingestor: &IngestorName,
+    ) -> DiscardedWorkCounts {
+        let mut released = DiscardedWorkCounts::default();
+        for unit in self.running_ingestor_units(domain, ingestor) {
             nervix_primitives::task::consume_budget().await;
-            let key =
-                DomainNodeUnitRef::new(DomainNodeRef::new(domain.clone(), entity.clone()), unit);
+            let key = DomainNodeUnitRef::new(
+                DomainNodeRef::node_in(domain.clone(), ModelKind::Ingestor, ingestor.clone()),
+                unit,
+            );
             // What the unit retained without admitting it ends with it.
             if let Some((_, control)) = self.inner.ingestor_quiescence.remove(&key) {
                 released.add(
@@ -621,7 +630,7 @@ impl Runtime {
             // What the unit already admitted travels on: its routes finish with no limit of their
             // own.
             if let Err(error) = self
-                .stop_ingestor_unit(domain, &ingestor, unit, RouteStop::Finish)
+                .stop_ingestor_unit(domain, ingestor, unit, RouteStop::Finish)
                 .await
             {
                 warn!(
@@ -632,9 +641,6 @@ impl Runtime {
                     "a dropped ingestor unit did not stop"
                 );
             }
-        }
-        if let Some(retirement) = retirement {
-            Box::pin(self.retire_ingestor_input(retirement)).await;
         }
         released
     }

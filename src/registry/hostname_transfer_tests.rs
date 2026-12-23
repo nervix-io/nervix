@@ -337,7 +337,7 @@ fn the_previous_owner_keeps_a_hostname_that_another_domain_takes_over_in_the_sam
         );
         let held = &transfers.givers[&named::<DomainName>(giver)];
         assert_eq!(
-            held.released_ingestors,
+            held.revision.released_ingestors,
             ingestors(giver, &["edge_shared_in", "edge_given_in"])
         );
         assert_eq!(
@@ -689,7 +689,7 @@ fn a_giver_holds_each_hostname_it_can_and_gives_up_the_others() {
     assert_eq!(held_hostnames(&transfers), [SHOP]);
     let held = &transfers.givers[&named::<DomainName>("orders")];
     assert_eq!(
-        held.released_ingestors,
+        held.revision.released_ingestors,
         ingestors("orders", &["edge_given_in"]),
         "the ingestor of the hostname that cannot be held ends with the revision"
     );
@@ -848,7 +848,10 @@ fn a_second_plan_of_the_revision_leaves_the_giver_as_the_first_one_left_it() {
         second.revision.source_digest, first.revision.source_digest,
         "the execution that runs the held schedule takes no change"
     );
-    assert_eq!(second.released_ingestors, first.released_ingestors);
+    assert_eq!(
+        second.revision.released_ingestors,
+        first.revision.released_ingestors
+    );
     assert_eq!(second.released_endpoints, first.released_endpoints);
 }
 

@@ -855,12 +855,6 @@ impl TableCheck {
         assert_eq!(self.table.held_hosts(), held);
         assert_eq!(self.table.awaited_ingestors(), awaited);
         assert_eq!(self.table.publishing_domains(), publishing);
-        for index in 0..DOMAINS {
-            let domain = domain(index);
-            let mut released = self.reference.released.clone();
-            released.retain(|ingestor| ingestor.domain == domain);
-            assert_eq!(self.table.released_ingestors(&domain), released);
-        }
         for retained in &self.retained {
             // A route that a request still holds admits through each lifetime it lists as that
             // lifetime does now, never through another owner's.

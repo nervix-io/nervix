@@ -24,8 +24,8 @@ use nervix_models::{
 
 use super::*;
 use crate::runtime::hostname_fixtures::{
-    DEPOT, Node, PATHS, Reader, SHOP, claimed, claimed_answers, given, given_answers, graph,
-    hostnames, running_domains, shared,
+    DEPOT, Node, PATHS, Reader, SHOP, claimed, claimed_answers, given, given_answers,
+    given_unavailable, graph, hostnames, running_domains, shared,
 };
 
 /// The steps the control plane takes on one node: it installs revisions, switches the hostnames they
@@ -135,6 +135,78 @@ impl Node {
             )
             .await
             .is_accepted()
+    }
+
+    /// Drives `request` until it waits for a CPU permit behind the one the test holds.
+    async fn until_it_waits_for_a_permit(
+        &self,
+        mut request: std::pin::Pin<&mut impl Future<Output = bool>>,
+    ) {
+        nervix_primitives::time::timeout(Duration::from_secs(10), async {
+            loop {
+                assert!(futures_util::poll!(request.as_mut()).is_pending());
+                // The fixture's own job waits too.
+                let waiting = self
+                    .executor
+                    .snapshot()
+                    .semaphore(CpuSemaphore::DataPath)
+                    .waiting;
+                if waiting > 1 {
+                    break;
+                }
+                nervix_primitives::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the request borrows the intake and waits for its permit");
+    }
+
+    /// Holds the relay of `domain_name` for an operation, as every node does before the operation
+    /// commits, and returns once this node holds it.
+    async fn engage_gates(
+        &self,
+        domain_name: &str,
+        purpose: EntityGatePurpose,
+    ) -> CoordinationIdentity {
+        let coordination = CoordinationIdentity::new(self.name.clone(), 1, 1);
+        self.runtime
+            .engage_entity_gate_operation(
+                &coordination,
+                &domain(domain_name),
+                &[named("events")],
+                &EntityGateTargets::Entities(Vec::new()),
+                purpose,
+                EntityGateLease {
+                    deadline: Instant::now() + Duration::from_secs(30),
+                    reason: "an operation changes the domain",
+                },
+            )
+            .await
+            .expect("the relay holds its producers");
+        coordination
+    }
+
+    async fn release_gates(&self, domain_name: &str, coordination: &CoordinationIdentity) {
+        self.runtime
+            .release_entity_gate_operation(coordination, &domain(domain_name))
+            .await
+            .expect("the operation releases its hold");
+    }
+
+    /// Whether the relay of `domain_name` takes nothing from its producers.
+    fn holds_producers(&self, domain_name: &str) -> bool {
+        let relay = DomainNodeRef::node_in(
+            domain(domain_name),
+            ModelKind::Relay,
+            named::<RelayName>("events"),
+        );
+        self.runtime
+            .inner
+            .relay_boundary_fanouts
+            .get(&relay)
+            .expect("the domain runs its relay")
+            .dispatch_gate()
+            .is_closed()
     }
 
     /// The events that `domain_name` takes from now on.
@@ -444,23 +516,7 @@ async fn a_request_admitted_before_the_switch_finishes_in_the_previous_owner() {
     let route = node.route(SHOP, "/given");
     let permit = FilledCpuPlace::fill(&node.executor, CpuSemaphore::DataPath).await;
     let mut request = std::pin::pin!(node.accepts(&route, 7));
-    nervix_primitives::time::timeout(Duration::from_secs(10), async {
-        loop {
-            assert!(futures_util::poll!(request.as_mut()).is_pending());
-            // The fixture's own job waits too.
-            let waiting = node
-                .executor
-                .snapshot()
-                .semaphore(CpuSemaphore::DataPath)
-                .waiting;
-            if waiting > 1 {
-                break;
-            }
-            nervix_primitives::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the request borrows the intake and waits for its permit");
+    node.until_it_waits_for_a_permit(request.as_mut()).await;
 
     assert_eq!(node.switch(2).await, switched(&[SHOP]));
     assert_eq!(node.answers(SHOP), claimed_answers("billing"));
@@ -820,15 +876,7 @@ async fn a_hostname_keeps_its_whole_set_until_both_its_domains_run_the_revision(
             assert_eq!(node.answers(SHOP), given_answers(giver));
             assert!(node.accepts(&node.route(SHOP, "/given"), 1).await);
         } else {
-            assert_eq!(
-                node.answers(SHOP),
-                vec![
-                    "/shared unavailable",
-                    "/given unavailable",
-                    "/claimed missing",
-                    "/idle unavailable",
-                ]
-            );
+            assert_eq!(node.answers(SHOP), given_unavailable());
         }
         assert_eq!(
             node.runtime.held_hostnames(),
@@ -901,6 +949,204 @@ async fn a_failed_pass_after_the_switch_leaves_the_revision_unfinished() {
     assert_eq!(node.switch(2).await, HostnameSwitch::Settled);
     assert_eq!(node.applied_in_full("orders"), Some(2));
     assert_eq!(node.answers(SHOP), claimed_answers("billing"));
+    node.runtime.shutdown().await;
+}
+
+/// A statement that rewires the previous owner, while the hostname still waits for its next one,
+/// first ends the ingestors that answer it. What they admitted reaches the relay before the relay
+/// closes for the statement. They do not start again, and the hostname goes to its next owner with
+/// the revision that places it here.
+#[nervix_primitives::test]
+async fn a_statement_that_rewires_the_previous_owner_first_ends_what_still_answers() {
+    for purpose in [
+        EntityGatePurpose::ModelAlteration,
+        EntityGatePurpose::PartitionChange,
+    ] {
+        let node = Node::start().await;
+        node.install(1, &[graph("orders", &given(SHOP)), graph("billing", &[])])
+            .await;
+        node.start_ingestors().await;
+        let mut events = node.events_of("orders").await;
+        node.install(
+            2,
+            &[
+                graph("orders", &[]),
+                graph("billing", &claimed(SHOP, Reader::Elsewhere)),
+            ],
+        )
+        .await;
+        assert_eq!(node.switch(2).await, HostnameSwitch::Waiting);
+        assert_eq!(node.answers(SHOP), given_answers("orders"));
+
+        let route = node.route(SHOP, "/given");
+        let permit = FilledCpuPlace::fill(&node.executor, CpuSemaphore::DataPath).await;
+        let mut request = std::pin::pin!(node.accepts(&route, 7));
+        node.until_it_waits_for_a_permit(request.as_mut()).await;
+        let mut engagement = std::pin::pin!(node.engage_gates("orders", purpose));
+        nervix_primitives::time::timeout(Duration::from_secs(10), async {
+            while route.bindings()[0].intake().is_some() {
+                assert!(futures_util::poll!(engagement.as_mut()).is_pending());
+                nervix_primitives::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the statement closes the previous owner's intake");
+        assert!(futures_util::poll!(engagement.as_mut()).is_pending());
+        assert!(futures_util::poll!(request.as_mut()).is_pending());
+        assert!(
+            !node.holds_producers("orders"),
+            "the relay still takes the request that its ingestor admitted"
+        );
+
+        permit.release().await;
+        let (accepted, coordination) = futures_util::join!(request, engagement);
+        assert!(accepted);
+        assert!(node.holds_producers("orders"));
+        assert_eq!(next_events(&mut events, 1).await, BTreeSet::from([7]));
+
+        node.start_ingestors().await;
+        assert_eq!(node.running_ingestors(), BTreeSet::new());
+        assert_eq!(node.answers(SHOP), given_unavailable());
+
+        node.release_gates("orders", &coordination).await;
+        let revision = [
+            graph("orders", &[]),
+            graph("billing", &claimed(SHOP, Reader::Here)),
+        ];
+        node.install(3, &revision).await;
+        assert_eq!(
+            node.runtime.held_hostnames(),
+            BTreeSet::new(),
+            "nobody is left that the hostname could stay with"
+        );
+        assert_eq!(node.switch(3).await, HostnameSwitch::Settled);
+        node.start_ingestors().await;
+        assert_eq!(node.answers(SHOP), claimed_answers("billing"));
+        node.runtime.shutdown().await;
+    }
+}
+
+/// An operator can take the change back after a statement already ended the previous owner's
+/// ingestors. The domain declares them again, so they start anew.
+#[nervix_primitives::test]
+async fn a_previous_owner_that_gets_its_hostname_back_after_a_statement_answers_again() {
+    let node = Node::start().await;
+    let before = [graph("orders", &given(SHOP)), graph("billing", &[])];
+    node.install(1, &before).await;
+    node.start_ingestors().await;
+    let running = node.running_ingestors();
+    node.install(
+        2,
+        &[
+            graph("orders", &[]),
+            graph("billing", &claimed(SHOP, Reader::Elsewhere)),
+        ],
+    )
+    .await;
+    let coordination = node
+        .engage_gates("orders", EntityGatePurpose::ModelAlteration)
+        .await;
+    node.release_gates("orders", &coordination).await;
+    assert_eq!(node.answers(SHOP), given_unavailable());
+
+    node.install(3, &before).await;
+    node.start_ingestors().await;
+    assert_eq!(node.running_ingestors(), running);
+    assert_eq!(node.answers(SHOP), given_answers("orders"));
+    assert!(node.accepts(&node.route(SHOP, "/given"), 1).await);
+    node.runtime.shutdown().await;
+}
+
+/// A planned move of the previous owner's units rewires nothing, so the hostname stays with it
+/// through the move.
+#[nervix_primitives::test]
+async fn a_planned_move_leaves_a_hostname_with_its_previous_owner() {
+    let node = Node::start().await;
+    node.install(1, &[graph("orders", &given(SHOP)), graph("billing", &[])])
+        .await;
+    node.start_ingestors().await;
+    node.install(
+        2,
+        &[
+            graph("orders", &[]),
+            graph("billing", &claimed(SHOP, Reader::Elsewhere)),
+        ],
+    )
+    .await;
+
+    let coordination = node
+        .engage_gates("orders", EntityGatePurpose::OwnershipHandoff)
+        .await;
+    assert!(node.holds_producers("orders"));
+    assert_eq!(node.answers(SHOP), given_answers("orders"));
+    node.release_gates("orders", &coordination).await;
+    assert!(node.accepts(&node.route(SHOP, "/given"), 1).await);
+    node.runtime.shutdown().await;
+}
+
+/// A later revision changes the previous owner too, and its pass fails before it reaches the domain.
+/// A statement still ends what the domain answers with.
+#[cfg(feature = "testing")]
+#[nervix_primitives::test]
+async fn a_statement_ends_what_still_answers_in_a_domain_that_is_behind() {
+    let node = Node::start().await;
+    node.install(
+        1,
+        &[
+            forwarding("attic", "kept"),
+            graph("orders", &given(SHOP)),
+            graph("billing", &[]),
+        ],
+    )
+    .await;
+    node.start_ingestors().await;
+    let next_owner = graph("billing", &claimed(SHOP, Reader::Elsewhere));
+    node.install(
+        2,
+        &[
+            forwarding("attic", "kept"),
+            graph("orders", &[]),
+            next_owner.clone(),
+        ],
+    )
+    .await;
+
+    // The pass takes the domains by name, so it ends at attic.
+    node.fail_passes_over("attic");
+    let revision = [
+        forwarding("attic", "other"),
+        graph("orders", &shared(DEPOT, "yard")),
+        next_owner,
+    ];
+    node.fail_install(3, &revision, &[]).await;
+    assert_eq!(node.answers(SHOP), given_answers("orders"));
+    assert!(node.accepts(&node.route(SHOP, "/given"), 1).await);
+
+    let coordination = node
+        .engage_gates("orders", EntityGatePurpose::ModelAlteration)
+        .await;
+    node.start_ingestors().await;
+    assert_eq!(node.running_ingestors(), BTreeSet::new());
+    assert_eq!(node.answers(SHOP), given_unavailable());
+
+    node.release_gates("orders", &coordination).await;
+    node.let_pass("attic");
+    node.install(3, &revision).await;
+    node.start_ingestors().await;
+    assert_eq!(
+        node.running_ingestors(),
+        BTreeSet::from(["orders/yard".to_string()])
+    );
+    assert_eq!(
+        node.answers(SHOP),
+        vec![
+            "/shared unavailable",
+            "/given missing",
+            "/claimed unavailable",
+            "/idle missing",
+        ],
+        "the hostname went to its next owner, which runs elsewhere"
+    );
     node.runtime.shutdown().await;
 }
 

@@ -79,10 +79,8 @@ pub(crate) struct HeldHostname {
 pub(crate) struct HeldGiver {
     /// The revision's schedule of the domain, with what the domain still needs to answer.
     pub(crate) schedule: ScheduledDomain,
-    /// The plans of `schedule`.
+    /// The plans of `schedule`, which name the ingestors of it that the revision drops.
     pub(crate) revision: Arc<ExecutionRevision>,
-    /// The ingestors of `schedule` that the revision drops.
-    pub(crate) released_ingestors: BTreeSet<DomainNodeRef>,
     /// The endpoints of `schedule` that the revision drops.
     pub(crate) released_endpoints: BTreeSet<EndpointName>,
 }
@@ -400,7 +398,6 @@ impl Giver<'_> {
             }
         }
 
-        let mut released_ingestors = BTreeSet::new();
         let mut released_endpoints = BTreeSet::new();
         for placed in self.installed.nodes() {
             let identity = placed.identity();
@@ -409,11 +406,10 @@ impl Giver<'_> {
             }
             // A definition runs nothing by itself, so each one the ingestors may read stays.
             let dropped = DomainNodeRef::new(self.domain.clone(), identity.clone());
-            if ingestors.contains(&dropped) {
-                released_ingestors.insert(dropped);
-            } else if identity.kind.is_schedulable() {
+            if identity.kind.is_schedulable() && !ingestors.contains(&dropped) {
                 continue;
-            } else if identity.kind == ModelKind::Endpoint {
+            }
+            if identity.kind == ModelKind::Endpoint {
                 released_endpoints.insert(EndpointName::from(&identity.identifier));
             }
             let NodeSchedule { node, placement } = placed.cloned();
@@ -443,7 +439,6 @@ impl Giver<'_> {
         Some(HeldGiver {
             schedule,
             revision,
-            released_ingestors,
             released_endpoints,
         })
     }

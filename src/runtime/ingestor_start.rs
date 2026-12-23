@@ -309,6 +309,11 @@ impl Runtime {
                 if !scope.holds(&plan.ingestor) {
                     continue;
                 }
+                // An ingestor the committed revision dropped only runs on until it ends.
+                let unit = plan.ingestor.runtime_key();
+                if execution.revision.released_ingestors.contains(&unit.entity) {
+                    continue;
+                }
                 let identity =
                     NodeRef::new(ModelKind::Ingestor, ModelName::from(&plan.ingestor.name));
                 let node = execution.revision.nodes.get(&identity).assured(

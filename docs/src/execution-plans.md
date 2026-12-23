@@ -517,6 +517,14 @@ lost a part would be answered and then lost. A hostname is therefore not held wh
 Such a hostname passes whole as well, at the publication that ends the first pass, and its paths
 answer `503` until the next owner's ingestors start. It never shows routes of both owners.
 
+A statement can also change the previous owner while a node still answers a hostname for it. The
+cluster plans the statement from the committed schedule, which no longer names the ingestors that
+answer, and the change may take away what their rows reach. So before a node closes a relay of the
+domain for the statement, it ends those ingestors, and what they admitted enters relays that are still
+open. They do not start again: the hostname's paths answer `503` until the next owner's ingestors
+start. An ownership handoff rewires nothing, and neither does a WASM state reset, so both leave the
+hostname with its previous owner.
+
 `RevisionInstallation`, in the crate `nervix-revision-installation`, decides the order of these passes.
 The installed revision never falls. The installed revision is admitted again only while a hostname of
 it waits, and hostnames may be switched only for the revision that the latest pass prepared them for.
