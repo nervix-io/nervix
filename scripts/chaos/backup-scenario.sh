@@ -4,6 +4,9 @@
 # packaged cluster and that graph are ready. The backup fault and fresh-cluster restore scenarios
 # reuse its archive, verification, restore and traffic steps.
 
+# shellcheck source=utc-time.sh
+source "${script_dir}/utc-time.sh"
+
 backup_fail() {
     printf 'backup chaos failure: %s\n' "$*" >&2
     return 1
@@ -138,9 +141,9 @@ backup_cut_window() {
     local report="$1"
     backup_engaged_at="$(jq -r '.domains[0].cut.engaged_at' "${report}")"
     backup_released_at="$(jq -r '.domains[0].cut.released_at' "${report}")"
-    backup_engaged_ms="$(date -u -d "${backup_engaged_at}" +%s%3N)" \
+    backup_engaged_ms="$(utc_epoch_ms "${backup_engaged_at}")" \
         || backup_fail 'the cut engagement time cannot be parsed'
-    backup_released_ms="$(date -u -d "${backup_released_at}" +%s%3N)" \
+    backup_released_ms="$(utc_epoch_ms "${backup_released_at}")" \
         || backup_fail 'the cut release time cannot be parsed'
     ((backup_released_ms >= backup_engaged_ms)) || backup_fail 'the cut release precedes engagement'
 }
