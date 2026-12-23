@@ -161,6 +161,17 @@ impl OwnedPartition {
             .await;
     }
 
+    /// Stores the registry of the owner that decides in `service`, as its maintenance does.
+    async fn save(&self, service: &ParametrizerPartitionService) -> RegistrySave {
+        let mut owner = service.owner.lock().await;
+        let owner = owner
+            .as_mut()
+            .expect("the service still decides about the partition's branches");
+        self.runtime
+            .persist_partition_registry(owner)
+            .expect("a registry the node did not keep is no failure of its store")
+    }
+
     /// Stops the partition's service, which stores its registry last.
     async fn stop(&self) {
         self.runtime
@@ -271,6 +282,8 @@ async fn a_partition_whose_owner_stays_stores_its_registry_in_the_later_history(
 async fn a_partitions_registry_is_offered_again_as_its_owner_goes_on_in_a_later_history() {
     let partition = OwnedPartition::new().await;
     partition.create("alpha").await;
+    let saved = partition.save(&partition.service()).await;
+    assert_eq!(saved, RegistrySave::Stored);
 
     partition.learn_owner(LOCAL, LATER_HISTORY);
 
@@ -323,16 +336,8 @@ async fn a_partition_of_the_epoch_before_stores_its_registry_in_its_own_history(
     TestBranchPartition { service }
         .place(&tenant("gamma"), at(1))
         .await;
-    let mut owner = before.owner.lock().await;
-    let owner = owner
-        .as_mut()
-        .expect("the service of the epoch before still decides about its branches");
-    let saved = partition
-        .runtime
-        .persist_partition_registry(owner)
-        .expect("the service of the epoch before stores its registry");
 
-    assert_eq!(saved, RegistrySave::Stored);
+    assert_eq!(partition.save(&before).await, RegistrySave::Stored);
     assert_eq!(
         partition.stored(),
         naming(FIRST_HISTORY, &["alpha", "gamma"])
@@ -349,15 +354,8 @@ async fn a_partition_never_counts_its_registry_as_stored_once_the_node_keeps_the
     partition.keep_new_owners_registry(&["alpha", "beta"]);
 
     let service = partition.service();
-    let mut owner = service.owner.lock().await;
-    let owner = owner
-        .as_mut()
-        .expect("the replaced owner still decides about its branches");
     for _ in 0..2 {
-        let saved = partition
-            .runtime
-            .persist_partition_registry(owner)
-            .expect("a registry the node did not keep is no failure of its store");
+        let saved = partition.save(&service).await;
         assert_eq!(saved, RegistrySave::Superseded);
     }
 
