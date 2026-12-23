@@ -348,7 +348,7 @@ impl ParametrizerPartitionService {
     /// on another one that said so.
     fn take_finished_branches(&self) -> Vec<NamedBranch> {
         // A branch can finish while the view that says it drains is still being stored.
-        drop(self.view_updates.begin());
+        self.view_updates.wait_out();
         let view = self.view.load();
         let mut finished = Vec::new();
         for (key, entry) in &view.branches {

@@ -300,7 +300,9 @@ complete a run themselves, still bound it.
   repair, and bounce hosts at a protocol milestone a host published, never at a guessed step count.
 - When the steps complete, the simulation and every host runtime are dropped in a cleanup phase of
   their own, inside the same real-time deadline. A panic while dropping fails a run whose steps all
-  succeeded.
+  succeeded. The software of a completed run ends first, each host's on its own host as `crash` ends
+  it, so that a destructor can read its host's clock. A failed run may still have a client running,
+  which Turmoil cannot crash, so its simulation is dropped as it is.
 
 ### How A Run Ends
 
@@ -330,7 +332,7 @@ network or host event, and a scenario's claim is limited to the abstraction it u
 | `repair(a, b)`, `repair_oneway(from, to)` | Restores delivery. Dropped messages are not replayed | Every partition above |
 | `hold(a, b)` | Queues messages between two hosts instead of delivering them | Held authenticated exchange; receiver restart with a delayed reply; stalled-peer teardown |
 | `release(a, b)` | Delivers every held message at once | The same scenarios |
-| `crash(host)` | Drops the host's runtime and every task on it, running ordinary destructors | Receiver restart, member crash and leader loss during relocation |
+| `crash(host)` | Drops the host's runtime and every task on it, running ordinary destructors | Receiver restart, member crash and leader loss during relocation; the cleanup of every completed run |
 | `bounce(host)` | Restarts a host by calling its software again | Receiver restart and reopening a member's stores |
 
 The model has consequences that every scenario respects:
@@ -942,6 +944,7 @@ qualification run found no further product defect and no behavior-affecting trac
 | The host isolation client dialled each host as soon as the client started. The seed orders hosts within a step, so under seed 7053 the first connection attempt reached `alpha` before `alpha` had bound its port, and the refused dial failed the run | Each host reports on a readiness signal once it listens, and the client dials only after both have reported | Seed 7053 of the host isolation case |
 | An incoming append stream started an OpenRaft worker outside the seed scope used at node startup | The follower starts that worker in its own seeded context when it accepts the stream | The whole-node startup scenario, seed 41 |
 | Version 7 UUIDs carried the machine's current timestamp in a virtual host | The primitive boundary uses the virtual clock and preserves issuance order within a millisecond | The simulated-host primitive conformance test |
+| Dropping a completed simulation ran the destructors of its nodes on no simulated host, so a branch that dated the end of its last message there read a clock that no longer existed | The runner ends each host's software on its own host before it drops the simulation | `a_completed_run_ends_a_hosts_software_on_its_host`, and the partition transition with a restarted owner, seed 41 |
 | A discarded host's transport registrations kept its registry open | The application's host binding releases the registrations when the simulation drops the host | The whole-node fault scenario, seed 41 |
 | HTTP/2 reset retention read the system clock, so the restarted host could finish recovery at two different times with the same seed | The HTTP/2 stack records and expires locally reset streams on Tokio's paused clock in Turmoil | The whole-node fault scenario, seed 41, and the fork's paused-clock test covering the retention boundary |
 | The native client read the archive it uploads through Tokio's file API, whose reads finish on real threads. Whether a read finished before the connection's next write decided how many simulated TCP segments carried the archive, and a different count moved every later delay drawn from the seed. Two fresh processes of seed 41 saw the cut-off follower observe its sources leave 110 ms apart, another CI run saw the join after an upload diverge by the same 110 ms, and repeated local runs of the first case diverged in 4 of 40 pairs | The client reads the archive through the boundary's blocking dispatch, which a simulated host runs inside the step that awaits it | Seed 41 of the resource replication case, and of the join after an upload |

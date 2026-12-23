@@ -869,6 +869,12 @@ impl ViewUpdates {
     fn begin(&self) -> blocking::MutexGuard<'_, ()> {
         self.0.lock()
     }
+
+    /// Wait for the change in progress, so that the stored view carries every decision its counts
+    /// have heard.
+    fn wait_out(&self) {
+        drop(self.begin());
+    }
 }
 
 /// The nodes that read the owner's table on their own, until the owner sends them its decisions
@@ -1524,7 +1530,21 @@ impl Runtime {
         parametrizer: &ParametrizerName,
         key: &BranchKey,
     ) -> error_stack::Result<Option<BranchHold>, BranchOwnershipError> {
-        let view = self.owners_view(domain, parametrizer, key)?;
+        let subject = self.branch_partition_subject(domain, parametrizer, key)?;
+        let view = self.view_of_partition(&subject)?;
+        let Some(branch) = view.living(key) else {
+            return Ok(None);
+        };
+        if let Some(hold) = branch.start(WorkOrigin::Accepted) {
+            return Ok(Some(hold));
+        }
+        // The partition ended the branch after this view was loaded. The view with that decision can
+        // name the key's next branch already, and a key with a living branch needs no place from the
+        // owner.
+        self.branch_partition_service(&subject)?
+            .view_updates
+            .wait_out();
+        let view = self.view_of_partition(&subject)?;
         let Some(branch) = view.living(key) else {
             return Ok(None);
         };

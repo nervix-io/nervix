@@ -39,7 +39,8 @@ pub(in crate::runtime) trait AcknowledgementKeepalive {
 impl SharedRemoteAckTiming {
     /// Await `future` while reporting `acks` alive as it starts and every alive interval it stays
     /// pending, so an ingestor's `ACK TIMEOUT` does not expire while work done on their behalf is
-    /// still under way.
+    /// still under way. A caller hands over large work pinned, see
+    /// [`Self::keep_alive_while_pending`].
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -62,6 +63,12 @@ impl SharedRemoteAckTiming {
     /// `future` still pending. Unlike [`Self::keep_alive_while`] it reports nothing up front, so
     /// work that ends within one interval, as a relay delivery ordinarily does, reports nothing at
     /// all.
+    ///
+    /// An async function stores a future it is handed beside the place it awaits it in, so each
+    /// scope around work that is handed over by value takes room for that work twice, and scopes
+    /// inside one another multiply. Almost every task of the data plane holds a relay delivery
+    /// this way, for its own output and for the records of its failed rows, so a delivery is handed
+    /// over as `std::pin::pin!(…)`: the caller stores it once, and the scope holds the borrow.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -78,8 +85,7 @@ impl SharedRemoteAckTiming {
         A: AcknowledgementKeepalive + ?Sized,
         F: std::future::Future,
     {
-        // Pin before selecting the empty-ACK path so this wrapper stores the owned future once.
-        // Borrowing that one future on both paths also keeps nested delivery futures bounded.
+        // Both paths borrow the one pinned future, so awaiting it on either stores it no third time.
         let mut future = std::pin::pin!(future);
         if !acks.needs_keepalive() {
             return future.await;

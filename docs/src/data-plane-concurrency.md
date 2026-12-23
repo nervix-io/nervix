@@ -2187,11 +2187,15 @@ decision of the partition the key left changes nothing.
 **Finding the count.** Only two places look for it: an entry point as it resolves a batch's key, and
 a node that takes in a batch from another node as it decodes the key the batch came with. Each reads
 two immutable publications, the node's table of [installed partitions](#publication-boundaries) and
-the partition's view, and waits for nobody. A batch between nodes names the partition it is
-addressed to and its branch's incarnation, so the receiving node does not work out where the key
-belongs. If its view does not know that incarnation yet, it reads the owner's table first. From
-there on the batch carries its hold. A branch's own parts keep the handle they took when they were
-created.
+the partition's view. A batch between nodes names the partition it is addressed to and its branch's
+incarnation, so the receiving node does not work out where the key belongs. If its view does not
+know that incarnation yet, it reads the owner's table first. From there on the batch carries its
+hold. A branch's own parts keep the handle they took when they were created.
+
+A count hears a decision just before the view that carries it is stored. So an entry point can find
+a branch in the view whose count takes nothing new any more. It then waits for that one synchronous
+update and reads the view once more, because the key can have its next branch there already. It asks
+the owner for a place only when the key has no living branch.
 
 **The lock.** The count is guarded by one short synchronous lock per branch incarnation and node.
 Under it a holder updates a constant number of fields and reads the domain's clock at most once. It
