@@ -103,12 +103,24 @@ impl DrainCount {
         // update reads the arrival's count too, and a drain whose reading precedes it registered
         // its wake before this update, which the notification below then reaches.
         self.synchronize();
-        self.observers.changed.notify_waiters();
+        self.announce();
     }
 
     pub(crate) fn subtract(&self, items: usize) {
-        let previous = self.withdraw(items);
-        self.notify_if_observed(previous);
+        if self.subtract_unannounced(items) {
+            self.announce();
+        }
+    }
+
+    /// Subtracts as [`Self::subtract`] does, and answers whether the count is observed. The caller
+    /// then owes its observers [`Self::announce`], which it can put off until it let go of a lock.
+    pub(crate) fn subtract_unannounced(&self, items: usize) -> bool {
+        self.withdraw(items) & OBSERVED != 0
+    }
+
+    /// Wakes whoever observes the count, for a release that found it observed.
+    pub(crate) fn announce(&self) {
+        self.observers.changed.notify_waiters();
     }
 
     fn withdraw(&self, items: usize) -> u64 {
@@ -128,12 +140,8 @@ impl DrainCount {
     /// resolved roots whose owner confirmed the outcome.
     pub(crate) fn hand_on(&self, ordering: Ordering) {
         let previous = self.word.fetch_add(1, ordering);
-        self.notify_if_observed(previous);
-    }
-
-    fn notify_if_observed(&self, previous: u64) {
         if previous & OBSERVED != 0 {
-            self.observers.changed.notify_waiters();
+            self.announce();
         }
     }
 

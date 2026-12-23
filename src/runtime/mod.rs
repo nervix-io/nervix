@@ -195,7 +195,7 @@ use crate::{
     resource::ResourceStore,
     runtime_ack::{
         AckCompletion, AckConfirmationReading, AckOutcome, AckParkGuard, AckProgress,
-        AckRootTracker, AckSet, AckWaitOutcome,
+        AckRootTracker, AckSet, AckWaitOutcome, RootCounts,
     },
     runtime_schema::{
         CodecError, CompiledCodec, CompiledSchema, JsonDecoder, ProtobufCodecDescriptors,

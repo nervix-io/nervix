@@ -290,17 +290,19 @@ internally. Once the last step commits, the leader can observe and publish the n
 servers _apply_ the committed change. The units the statement moved still activate with the state
 they took during the [planned handoff](execution-plans.md#placement-resources-and-recovery). A
 publication that rearranges a reader's units has its own handoff. If another handoff still holds
-those units, the leader publishes the topology again at its next observation.
+those units, the publication [fails](#a-publication-that-fails), and the leader publishes the
+topology once the other handoff has let them go.
 
 Before readers change, Nervix drains admitted work, including pending key claims, and transfers
 committed offsets into the new reader layout. Intake resumes after the affected owners install the
 new schedule. Kafka observation follows the leader's `control-plane-kafka-partition-watch-interval`
 and Pulsar observation `connector-partition-topology-poll-interval`: the broker cannot announce a
-topic's transport partitions, so its watcher asks on that cadence, and it retries on the same cadence a broker
-that does not answer and a publication that failed. The leader starts a topic's watcher, and a node
-that stops leading stops its watchers, as the committed schedule or the leadership announces it,
-with no cadence of their own. A watcher ends by itself only when one of them changes or the node
-stops; a watcher that crashed is not started again.
+topic's transport partitions, so its watcher asks on that cadence, and asks a broker that does not
+answer again on the same cadence. A publication that failed is tried again on no cadence, as
+[A Publication That Fails](#a-publication-that-fails) describes. The leader starts a topic's
+watcher, and a node that stops leading stops its watchers, as the committed schedule or the
+leadership announces it, with no cadence of their own. A watcher ends by itself only when one of
+them changes or the node stops; a watcher that crashed is not started again.
 
 The transfer is a planned ownership handoff of the reader's units. When a reader with
 `INSTANCES PER TRANSPORT PARTITION` grows from twelve units to sixteen, each of the sixteen new
@@ -308,8 +310,7 @@ units receives its share of the committed offsets of all twelve old units. Nervi
 unit once and prepares the new units at the same time, and each preparation reads its old units at
 the same time. The transfer therefore takes about as long as its slowest chain of requests, not the
 sum of every unit's requests. The whole transfer must finish within the entity gate deadline
-(`ENTITY_GATE_DEADLINE`). If it does not, the publication fails, the readers continue on the
-previous layout, and the leader publishes the topology again at its next observation.
+(`ENTITY_GATE_DEADLINE`). If it does not, the publication [fails](#a-publication-that-fails).
 
 Every source unit must supply the checkpoints its current schedule requires. An offset table
 without any committed positions is a valid checkpoint. A unit suspended by a count mismatch
@@ -340,6 +341,81 @@ Backups capture the observed topology, current and retained partition epochs, ho
 installed intake counts together with state. Restore installs that captured topology before
 discovery, including when a broker is temporarily unavailable. This keeps retained keys and native
 Kafka offsets addressable until a fresh observation is committed.
+
+### A Publication That Fails
+
+Every try to publish a topology pauses the readers it changes, on every node, until the new layout
+is committed or the try has failed. After a failed try the readers continue on the previous layout.
+Another try is worth its pause only if it can end differently, so the leader keeps no retry timer.
+How a try failed decides what starts the next one:
+
+| What happened | What starts the next try |
+| --- | --- |
+| Something the publication depends on changed during the try or after it | The change, at once |
+| Another commit in the domain overtook the try and changed nothing the publication depends on, such as an edit of a label | The next look at the topics |
+| The new layout cannot be planned, or a node that hands units over or takes them over is unavailable. The leader finds this before it pauses a reader | A change |
+| The try paused the readers and then failed: the drain or the transfer ran out of time, another handoff still held the units, or the commit was refused | A rehearsal that fits the deadline, or a change |
+| The try after that rehearsal failed too | A change |
+
+A publication depends on the partitions of the topics, the domain's schedule and what its graph
+nodes execute, the cluster parameters, the nodes and their runs, and the leadership.
+
+A _rehearsal_ goes through what the failed try waited for while every reader keeps running:
+
+1. On each node, the graph nodes a try would pause finish the work they hold when they are asked. If
+   another handoff still holds one of them, or one the node is to take over, the node first waits
+   until that handoff lets it go.
+2. The nodes then do what the transfer would ask of their disks, in the transfer's own order. They
+   read the saved state of the units and write as often in a row as the transfer would, and have
+   each write on stable storage before the next one. They keep nothing of what they write.
+
+The leader measures how long each of the two parts takes across all nodes. The rehearsal fits when
+each part ends within the entity gate deadline and the leader can commit. Otherwise it starts over.
+
+For example, topic `orders` grows from twelve to sixteen partitions while the disk of one node is
+slow from 10:00 to 11:00. The try at 10:00 runs out of its 30 seconds, and the readers continue with
+twelve partitions. Until 11:00 every rehearsal takes longer than 30 seconds, and no reader is
+paused. Once the disk is fast again, a rehearsal fits, and the next try publishes the sixteen
+partitions.
+
+At most two tries therefore pause the readers for the same inputs, however long the failure lasts.
+Only another commit in the domain that overtakes a try can add one. A try ends with the leadership
+of the node that makes it, and the next leader starts with a first try of its own. Each failed try
+is reported once, as `partition topology could not be published for domain '…'` with its cause, and
+the leader's log names what the next try waits for. After the second one the new transport
+partitions stay unread until something the publication depends on changes. An operator who has
+repaired the cause can start the next try by setting another `ENTITY_GATE_DEADLINE`.
+
+A reader can feed several inherited parametrizers, such as two of the same key with different
+`TTL`s, and the leader watches its topics for each of them. When such a topic grows, each of these
+watchers has the same units to hand over, so they take turns. One of them publishes, and the others
+wait until it has ended and then find their topology published. If it fails, each of them makes
+tries of its own, up to two for each parametrizer.
+
+A rehearsal tests what can be tested without pausing a reader:
+
+- It does not measure the network between the nodes, the closing of the gates, how fast a node takes
+  in large state that another node owns today, or the work of dividing large state among new
+  instances and merging it there. If one of these is the slow part, a rehearsal can fit too early,
+  and the leader stops after the second failed try.
+- The readers go on during a rehearsal, so a newer record can release an older one that a try would
+  wait for in vain: one a correlator keeps until its partner arrives, or one a WASM guest keeps back
+  when it is asked to flush. A rehearsal then fits although no try can succeed. For a correlator,
+  set `ENTITY_GATE_DEADLINE` above its `MAX TIME`, which also starts the next try.
+- It follows the records an ingestor read by their acknowledgements. Records read in `MODE NO ACK`
+  have none, so it follows them through the relays, buffers and emitters that hold them, and it can
+  miss a batch that a graph node has already taken from its relay. In every mode it misses a batch
+  that an ingestor has read and is still taking in, which a try waits for.
+- A copy that fails instead of being slow, such as one a node lacks the memory for, ends its part at
+  once. The next try then fails for the same cause and reports it. A node whose disk refuses a read
+  or a write [stops at once](./shutdown.md#local-database-failures), in a rehearsal as at any other
+  time, and the loss of its run is a change.
+- While a rehearsal runs, the graph nodes it asks deliver the rows they buffer early, for at most
+  one deadline in each round, and each round reads the saved state again.
+- A node whose health probes keep failing and recovering changes an input each time, and each change
+  allows a try.
+- A node that stopped answering counts as available until `NODE_UNAVAILABILITY_TIMEOUT` has passed
+  and its loss is recorded. A try that needs it before then pauses the readers and fails.
 
 ## Instances
 
@@ -557,8 +633,9 @@ gives the protocol and its bounds.
   state](https://app.clickup.com/t/1k5v1m7944m).
 - **Disagreeing sources.** Co-producing topics whose counts disagree suspend their readers, which
   keep their offsets and lifecycles until the counts agree.
-- **Failed publications.** A topology publication that cannot finish its offset transfer within the
-  entity gate deadline fails, and the readers continue on the previous layout.
+- **Failed publications.** A topology publication that fails leaves the readers running on the
+  previous layout. For each parametrizer at most two tries pause them for the same inputs, however
+  long the failure lasts. See [A Publication That Fails](#a-publication-that-fails).
 - **Backup and restore.** A restore places each direct key in the partition its fingerprint selects
   under the restored count and begins the first partition epoch with no keys pending. An inherited
   parametrizer restores its captured topology and epochs, and each key's origin places its state.
