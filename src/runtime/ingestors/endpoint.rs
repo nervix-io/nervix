@@ -147,9 +147,8 @@ impl EndpointIntake {
     }
 }
 
-/// A copy that goes without closing was cut off by the node's termination or by a panic of its
-/// task. No next copy follows it here, so its seats end with it, and so does whatever still depends
-/// on its intake.
+/// A copy that goes without closing was cut off by the node's termination. No next copy follows it
+/// here, so its seats end with it, and so does whatever still depends on its intake.
 impl Drop for EndpointIntake {
     fn drop(&mut self) {
         if let Some(binding) = self.bound.take() {

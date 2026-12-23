@@ -202,7 +202,7 @@ ownership. State the target contract and name any contradiction and the layer it
   a statement drops or replaces with another entity, that its node no longer runs or whose domain
   stops ends its seats, so retained routes reject further intake and never reach a replacement
   ingestor; a request admitted before that ending may finish through the intake it borrowed. A copy
-  that a panic or the node's termination cuts off leaves no stand-in. An ended seat, or an ingestor
+  that the node's termination cuts off leaves no stand-in. An ended seat, or an ingestor
   dropped while its quiesce held the payload, has no part in an answer the route's other ingestors
   can give; a quiesce that a stop ended refuses in full. A frame waiting at several ingestors is
   called off at all of them or at none. A connection goes on only while what it opened under stays

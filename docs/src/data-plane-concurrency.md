@@ -967,9 +967,8 @@ notification before it looks at the buffer again and never misses one. That next
 stand-in's seat when it binds, without ending the stand-in, and its replay delivers what the quiesce
 kept, including what a request still holding the stand-in left there.
 
-A source that its node cuts off, because its task panicked or the node's termination ended it,
-closes without a stand-in. No statement replaces it, so nothing would take what a stand-in kept, and
-its clients are turned away instead.
+A source that the node's termination cuts off closes without a stand-in. No statement replaces it, so
+nothing would take what a stand-in kept, and its clients are turned away instead.
 
 A connection goes on with the source that takes its seat. Its frames stay in order: it hands one
 frame over at a time, the quiesce keeps frames oldest first and counts one that is out for delivery
