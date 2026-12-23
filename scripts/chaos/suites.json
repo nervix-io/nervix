@@ -301,15 +301,29 @@
           "run": ["stopped-requests", "--nodes", "3"]
         },
         {
-          "id": "kept-connections-1",
+          "id": "iceberg-commit-drop-1",
+          "shard": 15,
+          "budget_minutes": 8,
+          "note": "drops an Iceberg emitter while the commit its catalog applied waits to remove its staging file",
+          "run": ["iceberg-commit-drop", "--nodes", "1"]
+        },
+        {
+          "id": "iceberg-commit-drop-3",
           "shard": 11,
+          "budget_minutes": 8,
+          "note": "drops an Iceberg emitter while the commit its catalog applied waits to remove its staging file",
+          "run": ["iceberg-commit-drop", "--nodes", "3"]
+        },
+        {
+          "id": "kept-connections-1",
+          "shard": 12,
           "budget_minutes": 12,
           "note": "WebSocket and HTTP clients while statements rebuild their domain and drop its ingestors",
           "run": ["kept-connections", "--nodes", "1"]
         },
         {
           "id": "kept-connections-3",
-          "shard": 15,
+          "shard": 5,
           "budget_minutes": 15,
           "note": "WebSocket and HTTP clients while alterations outlast the pause of their ingestors and statements rebuild their domain and drop its ingestors",
           "run": ["kept-connections", "--nodes", "3"]
