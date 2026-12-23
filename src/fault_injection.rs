@@ -83,6 +83,7 @@ mod handoff_gate_link;
 mod health_links;
 mod health_rounds;
 mod https_listener_confirmation;
+mod iceberg_staging_removal;
 mod ingestor_fault;
 pub(crate) use ingestor_fault::IngestorResumeFault;
 mod ingestor_intake_pause;
@@ -283,6 +284,8 @@ struct FaultInjectionState {
     fake_emitter_topics: DashMap<EmitterName, nervix_connector_fake::ProvisionedTopic, RandomState>,
     /// Construction counts only for emitters explicitly observed by a scenario.
     observed_emitter_opens: DashMap<EmitterName, usize, RandomState>,
+    /// The holds on Iceberg emitters' removal of an applied commit's staging files.
+    iceberg_staging_removals: iceberg_staging_removal::IcebergStagingRemovalHolds,
     /// The failures a scenario holds at the ingestor's intake or resume boundary.
     failed_ingestors: DashMap<String, ingestor_fault::IngestorFault, RandomState>,
     unavailable_emitter_clients: DashMap<String, (), RandomState>,
@@ -708,6 +711,7 @@ impl Default for FaultInjection {
                 processor_forward_faults: DashMap::default(),
                 fake_emitter_topics: DashMap::default(),
                 observed_emitter_opens: DashMap::default(),
+                iceberg_staging_removals: Default::default(),
                 failed_ingestors: DashMap::default(),
                 unavailable_emitter_clients: DashMap::default(),
                 stalled_emitter_connectors: DashMap::default(),
