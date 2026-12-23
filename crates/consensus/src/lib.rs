@@ -220,6 +220,8 @@ use replication::AppendPath;
 #[cfg(test)]
 use storage::FjallLogReader;
 use storage::FjallStore;
+#[cfg(test)]
+mod topology_tests;
 mod transaction;
 mod transaction_records;
 #[cfg(test)]
@@ -2844,7 +2846,8 @@ pub struct Observer {
     inner: Arc<ConsensusState>,
 }
 
-/// Retained Raft leadership and membership observation.
+/// Retained Raft leadership and membership observation. It reports what changes after it was
+/// taken: the leadership and membership it starts from count as seen.
 pub struct RaftTopologyWatcher {
     state: WatchReceiverOf<TypeConfig, RaftServerMetrics<TypeConfig>>,
     metrics: WatchReceiverOf<TypeConfig, RaftMetrics<TypeConfig>>,
@@ -2852,6 +2855,21 @@ pub struct RaftTopologyWatcher {
 }
 
 impl RaftTopologyWatcher {
+    /// Starts from what the receivers hold now. OpenRaft hands out receivers that have seen
+    /// nothing, so a first wait on them would report an election from before the subscription.
+    fn new(
+        state: WatchReceiverOf<TypeConfig, RaftServerMetrics<TypeConfig>>,
+        metrics: WatchReceiverOf<TypeConfig, RaftMetrics<TypeConfig>>,
+    ) -> Self {
+        let mut watcher = Self {
+            state,
+            metrics,
+            pending: false,
+        };
+        watcher.mark_seen();
+        watcher
+    }
+
     /// The current leader and term once Raft's full metrics report its committed election.
     pub fn leader_tenure(&self) -> Option<LeaderTenure> {
         let observed = self.metrics.borrow_watched();
@@ -2889,7 +2907,8 @@ impl RaftTopologyWatcher {
     /// Wait for a server-state change, returning `false` after the Raft core has stopped.
     pub async fn changed(&mut self) -> bool {
         if !self.pending {
-            // A subscription itself can land between the two publications.
+            // A caller can read the leader, which marks its state seen, between the two
+            // publications.
             let aligned = {
                 let metrics = self.metrics.borrow_watched();
                 Self::matches(&metrics, &self.state.borrow_watched())
@@ -4180,12 +4199,10 @@ impl Observer {
     }
 
     /// Observe retained leadership and membership changes without exposing OpenRaft to callers.
+    /// The watcher reports what changes after this call and no election before it, so subscribe
+    /// before reading the leadership or the membership.
     pub fn subscribe_topology(&self) -> RaftTopologyWatcher {
-        RaftTopologyWatcher {
-            state: self.inner.raft.server_metrics(),
-            metrics: self.inner.raft.metrics(),
-            pending: false,
-        }
+        RaftTopologyWatcher::new(self.inner.raft.server_metrics(), self.inner.raft.metrics())
     }
 
     pub async fn current_schedule(&self) -> ClusterSchedule {
@@ -9032,59 +9049,6 @@ mod tests {
 
     fn domain(raw: &str) -> DomainName {
         DomainName::try_from(raw).expect("valid domain")
-    }
-
-    #[nervix_primitives::test]
-    async fn topology_wakes_only_after_leadership_is_visible_to_observers() {
-        use futures_util::FutureExt as _;
-        use openraft::{
-            metrics::{RaftMetrics, RaftServerMetrics},
-            type_config::{TypeConfigExt as _, async_runtime::watch::WatchSender as _},
-        };
-
-        let node = ClusterNodeName::parse("node-1").expect("valid node");
-        let initial = RaftMetrics::<TypeConfig>::new_initial(node.clone());
-        let server = RaftServerMetrics {
-            id: node.clone(),
-            vote: initial.vote.clone(),
-            state: initial.state,
-            current_leader: None,
-            membership_config: initial.membership_config.clone(),
-            committed_membership_config: initial.committed_membership_config.clone(),
-        };
-        let (server_tx, state) = TypeConfig::watch_channel(server);
-        let (metrics_tx, metrics) = TypeConfig::watch_channel(initial);
-        let mut topology = super::RaftTopologyWatcher {
-            state,
-            metrics,
-            pending: false,
-        };
-
-        server_tx.send_if_modified(|state| {
-            state.vote = super::Vote::new_committed(1, node.clone());
-            state.current_leader = Some(node.clone());
-            true
-        });
-        assert!(topology.leader_tenure().is_none());
-        assert!(topology.changed().now_or_never().is_none());
-        metrics_tx.send_if_modified(|metrics| {
-            metrics.vote = super::Vote::new_committed(1, node.clone());
-            metrics.current_term = 1;
-            metrics.current_leader = Some(node.clone());
-            true
-        });
-        assert_eq!(topology.changed().now_or_never(), Some(true));
-        let tenure = topology
-            .leader_tenure()
-            .expect("the election was published");
-        assert_eq!(tenure.leader_id(), &node);
-        assert_eq!(tenure.term(), 1);
-
-        metrics_tx.send_if_modified(|metrics| {
-            metrics.last_log_index = Some(12);
-            true
-        });
-        assert!(topology.changed().now_or_never().is_none());
     }
 
     fn captured_inputs(state: &StateMachineData, raw: &str) -> Box<super::DomainPlanningInputs> {

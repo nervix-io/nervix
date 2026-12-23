@@ -3620,7 +3620,9 @@ for as long as its peer and the connection to it live:
 The last operation establishes [clock delivery](#domain-clock-progress). The first three carry the
 observations the [command barrier](./command-completion.md#all-live-node-barriers) uses. The barrier
 keeps its command deadline, which bounds its whole wait and is its only timer: a slow live peer
-costs the barrier latency, and liveness ends a request to a peer that is gone.
+costs the barrier latency, and liveness ends a request to a peer that is gone. A node that waits in
+the background for [another node's part](./command-completion.md#waiting-for-another-nodes-part) of
+a revision follows the same observations with no deadline.
 
 Command completion reads the leader's effective availability view through the
 `application_completion_peers` management progress request. The response names the leader's
