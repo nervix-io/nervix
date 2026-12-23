@@ -2148,10 +2148,15 @@ revision that installed its own owner table and at the newest one it has applied
   node behind, and a batch held for it would keep it from installing the change that ends the
   delivery.
 
-The first hold always waits for a node that has yet to install the revision the batch names, and
-whatever delivery can keep that node from installing it names an earlier one, so such holds never
-wait for each other. A route no committed revision installed names none, and its receiver has
-nothing to wait for.
+The first hold always waits for a node that has yet to install the revision the batch names, while
+every delivery that node still has on its way names an earlier one, so two such holds never wait for
+each other. Full buffers can still tie a hold to a longer wait, whichever rule holds the batch: the
+receiver's swap first waits for the deliveries that took their dispatch permits before it, and one
+of them can wait for room that only the held batch's sender frees. That swap then ends at
+`ENTITY_GATE_DEADLINE` and is tried again, and the hold ends with the delivery's admission bound.
+[Relay Capacity 02](https://app.clickup.com/t/86bd1z226) removes this wait, because no delivery then
+holds a dispatch permit while it waits. A route no committed revision installed names none, and its
+receiver has nothing to wait for.
 
 ### Consumers That Leave The Receiver
 

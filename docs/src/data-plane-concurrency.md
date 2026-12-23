@@ -3123,19 +3123,20 @@ quiescence path. A producer takes its ingress channel only after its dispatch pe
 channel belongs to the route it read the owner from. A delivery to the former owner none of whose
 sends started an exchange holds nothing on that owner: it leaves at once and releases its permits,
 and its producer, holding the rows with their acknowledgements untouched, waits at the closed gate,
-then hands them to the unit's owner on the published route, its own owner buffer when the unit
-moved to its node. A producer whose own branch ended meanwhile fails the rows instead. A route
-change that retires a channel before a delivery sent anything on it does the same while the change
-holds the unit's gate; with no change in progress the delivery fails as before. Each further delivery follows another route change, so a producer never loops on a
-retired route. Remote admission that may have reached the former owner reconciles by cancellation.
-The receiver's answer or the end of its run can resolve the attempt. After a forced swap withdraws
-the exact route, failed local health probes also let the delivery give back its permits while
-cancellation continues. An answer that the delivery was cancelled before its admission leaves its
-rows with no owner, so the producer carries them on to the published route in the same way, which is
-how a live owner that runs no graph gives back what it holds. The receiver starts the watches of a
-batch's records only once it has admitted the batch, so a cancelled delivery leaves nothing behind
-that could fail them. Unconfirmed deliveries fail their record ACKs for ingestor retry. Work
-confirmed as admitted keeps its acknowledgement obligation. The owner tests
+then hands them to the unit's owner on the published route, its own owner buffer when the unit moved
+to its node. A producer whose own branch ended meanwhile fails the rows instead. A route change that
+retires a channel before a delivery sent anything on it does the same while the change holds the
+unit's gate; with no change in progress the delivery fails as before. Each further delivery follows
+another route change, so a producer never loops on a retired route. Remote admission that may have
+reached the former owner reconciles by cancellation. The receiver's answer or the end of its run can
+resolve the attempt. After a forced swap withdraws the exact route, failed local health probes also
+let the delivery give back its permits while cancellation continues. An answer that the delivery was
+cancelled before its admission leaves its rows with no owner, so the producer carries them on to the
+published route in the same way, which is how a live owner that runs no graph gives back what it
+holds. The receiver starts the watches of a batch's records only once it has admitted the batch, so
+a cancelled delivery leaves nothing behind that could fail them. Unconfirmed deliveries fail their
+record ACKs for ingestor retry. Work confirmed as admitted keeps its acknowledgement obligation. The
+owner tests
 `a_batch_forwarded_to_a_departed_owner_follows_the_route_that_replaces_it`,
 `a_batch_waiting_to_store_its_records_follows_the_route_that_replaces_its_departed_owner`,
 `a_batch_held_before_its_grant_follows_the_route_that_replaces_its_departed_owner`,
