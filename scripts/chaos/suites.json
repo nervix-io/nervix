@@ -808,6 +808,20 @@
           "run": ["stopped-intake", "--nodes", "3"]
         },
         {
+          "id": "stopped-poll-1",
+          "shard": 6,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of samples lost by a STOP while their ingestor still read them",
+          "run": ["stopped-poll", "--nodes", "1"]
+        },
+        {
+          "id": "stopped-poll-3",
+          "shard": 7,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of samples lost by a STOP while their ingestor still read them",
+          "run": ["stopped-poll", "--nodes", "3"]
+        },
+        {
           "id": "correlator-comparison",
           "shard": 17,
           "budget_minutes": 12,
@@ -898,7 +912,7 @@
         },
         {
           "id": "wasm-reset-owner-loss",
-          "shard": 7,
+          "shard": 3,
           "budget_minutes": 15,
           "note": "the chaos reproduction of a replica that took copies of a reset state for ones it already held",
           "run": ["wasm-reset-owner-loss"]

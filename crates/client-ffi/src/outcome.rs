@@ -16,8 +16,10 @@ use crate::abi;
 /// `outcome` is a live outcome this library returned.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_outcome_disposition(outcome: *const Outcome) -> Disposition {
-    // SAFETY: the header requires a live outcome.
-    unsafe { abi::accessor(outcome) }.disposition()
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires a live outcome.
+        unsafe { abi::accessor(outcome) }.disposition()
+    })
 }
 
 /// # Safety
@@ -28,14 +30,16 @@ pub unsafe extern "C" fn nx_outcome_upload_failure(
     outcome: *const Outcome,
     failure: *mut UploadFailure,
 ) -> bool {
-    // SAFETY: the header requires a live outcome.
-    let outcome = unsafe { abi::accessor(outcome) };
-    let Some(reason) = outcome.upload_failure() else {
-        return false;
-    };
-    // SAFETY: the header requires a writable non-null out-parameter.
-    unsafe { abi::write(failure, reason) };
-    true
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires a live outcome.
+        let outcome = unsafe { abi::accessor(outcome) };
+        let Some(reason) = outcome.upload_failure() else {
+            return false;
+        };
+        // SAFETY: the header requires a writable non-null out-parameter.
+        unsafe { abi::write(failure, reason) };
+        true
+    })
 }
 
 /// # Safety
@@ -47,11 +51,13 @@ pub unsafe extern "C" fn nx_outcome_message(
     message: *mut *const u8,
     message_len: *mut usize,
 ) {
-    // SAFETY: the header requires a live outcome and writable out-parameters.
-    unsafe {
-        let outcome = abi::accessor(outcome);
-        abi::write_bytes(message, message_len, outcome.command().message.as_bytes());
-    }
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires a live outcome and writable out-parameters.
+        unsafe {
+            let outcome = abi::accessor(outcome);
+            abi::write_bytes(message, message_len, outcome.command().message.as_bytes());
+        }
+    })
 }
 
 /// # Safety
@@ -63,20 +69,22 @@ pub unsafe extern "C" fn nx_outcome_execution_reference(
     reference: *mut *const u8,
     reference_len: *mut usize,
 ) -> bool {
-    // SAFETY: the header requires a live outcome.
-    let outcome = unsafe { abi::accessor(outcome) };
-    let Some(execution_reference) = &outcome.command().execution_reference else {
-        return false;
-    };
-    // SAFETY: the header requires writable out-parameters.
-    unsafe {
-        abi::write_bytes(
-            reference,
-            reference_len,
-            execution_reference.as_str().as_bytes(),
-        )
-    };
-    true
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires a live outcome.
+        let outcome = unsafe { abi::accessor(outcome) };
+        let Some(execution_reference) = &outcome.command().execution_reference else {
+            return false;
+        };
+        // SAFETY: the header requires writable out-parameters.
+        unsafe {
+            abi::write_bytes(
+                reference,
+                reference_len,
+                execution_reference.as_str().as_bytes(),
+            )
+        };
+        true
+    })
 }
 
 /// # Safety
@@ -84,11 +92,13 @@ pub unsafe extern "C" fn nx_outcome_execution_reference(
 /// `outcome` is a live outcome this library returned.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_outcome_diagnostic_count(outcome: *const Outcome) -> usize {
-    // SAFETY: the header requires a live outcome.
-    unsafe { abi::accessor(outcome) }
-        .command()
-        .diagnostics
-        .len()
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires a live outcome.
+        unsafe { abi::accessor(outcome) }
+            .command()
+            .diagnostics
+            .len()
+    })
 }
 
 /// # Safety
@@ -104,9 +114,11 @@ pub unsafe extern "C" fn nx_outcome_diagnostic(
     start: *mut u32,
     end: *mut u32,
 ) -> *mut Failure {
-    // SAFETY: the header requires a live outcome and writable out-parameters.
-    abi::outcome(unsafe {
-        write_diagnostic(outcome, index, message, message_len, has_span, start, end)
+    abi::guarded(None, || {
+        // SAFETY: the header requires a live outcome and writable out-parameters.
+        abi::outcome(unsafe {
+            write_diagnostic(outcome, index, message, message_len, has_span, start, end)
+        })
     })
 }
 
@@ -156,17 +168,19 @@ pub unsafe extern "C" fn nx_outcome_subscription(
     name_len: *mut usize,
     generation: *mut u64,
 ) -> bool {
-    // SAFETY: the header requires a live outcome.
-    let outcome = unsafe { abi::accessor(outcome) };
-    let Some(opened) = &outcome.command().subscription else {
-        return false;
-    };
-    // SAFETY: the header requires writable out-parameters.
-    unsafe {
-        abi::write_bytes(name, name_len, opened.subscription.name.as_str().as_bytes());
-        abi::write(generation, opened.subscription.generation.get());
-    }
-    true
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires a live outcome.
+        let outcome = unsafe { abi::accessor(outcome) };
+        let Some(opened) = &outcome.command().subscription else {
+            return false;
+        };
+        // SAFETY: the header requires writable out-parameters.
+        unsafe {
+            abi::write_bytes(name, name_len, opened.subscription.name.as_str().as_bytes());
+            abi::write(generation, opened.subscription.generation.get());
+        }
+        true
+    })
 }
 
 /// # Safety
@@ -179,17 +193,19 @@ pub unsafe extern "C" fn nx_outcome_backup(
     digest: *mut *const u8,
     digest_len: *mut usize,
 ) -> bool {
-    // SAFETY: the header requires a live outcome.
-    let outcome = unsafe { abi::accessor(outcome) };
-    let Some(summary) = &outcome.command().backup else {
-        return false;
-    };
-    // SAFETY: the header requires writable out-parameters.
-    unsafe {
-        abi::write(total_bytes, summary.total_bytes.get());
-        abi::write_bytes(digest, digest_len, summary.digest.as_bytes());
-    }
-    true
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires a live outcome.
+        let outcome = unsafe { abi::accessor(outcome) };
+        let Some(summary) = &outcome.command().backup else {
+            return false;
+        };
+        // SAFETY: the header requires writable out-parameters.
+        unsafe {
+            abi::write(total_bytes, summary.total_bytes.get());
+            abi::write_bytes(digest, digest_len, summary.digest.as_bytes());
+        }
+        true
+    })
 }
 
 /// # Safety
@@ -204,20 +220,22 @@ pub unsafe extern "C" fn nx_outcome_restore(
     models: *mut u64,
     failed: *mut bool,
 ) -> bool {
-    // SAFETY: the header requires a live outcome.
-    let outcome = unsafe { abi::accessor(outcome) };
-    let Some(summary) = outcome.restore_summary() else {
-        return false;
-    };
-    // SAFETY: the header requires writable out-parameters.
-    unsafe {
-        abi::write(dry_run, summary.dry_run);
-        abi::write(domains, summary.domains);
-        abi::write(resource_versions, summary.resource_versions);
-        abi::write(models, summary.models);
-        abi::write(failed, summary.failed);
-    }
-    true
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires a live outcome.
+        let outcome = unsafe { abi::accessor(outcome) };
+        let Some(summary) = outcome.restore_summary() else {
+            return false;
+        };
+        // SAFETY: the header requires writable out-parameters.
+        unsafe {
+            abi::write(dry_run, summary.dry_run);
+            abi::write(domains, summary.domains);
+            abi::write(resource_versions, summary.resource_versions);
+            abi::write(models, summary.models);
+            abi::write(failed, summary.failed);
+        }
+        true
+    })
 }
 
 /// # Safety
@@ -228,8 +246,10 @@ pub unsafe extern "C" fn nx_outcome_schema(
     outcome: *const Outcome,
     out: *mut *mut Schema,
 ) -> *mut Failure {
-    // SAFETY: the header requires a live outcome and a writable `out`.
-    abi::outcome(unsafe { write_schema(outcome, out) })
+    abi::guarded(None, || {
+        // SAFETY: the header requires a live outcome and a writable `out`.
+        abi::outcome(unsafe { write_schema(outcome, out) })
+    })
 }
 
 /// # Safety
@@ -250,6 +270,8 @@ unsafe fn write_schema(outcome: *const Outcome, out: *mut *mut Schema) -> Result
 /// A non-null `outcome` is an outcome this library returned that has not been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_outcome_free(outcome: *mut Outcome) {
-    // SAFETY: the header requires an unreleased outcome or null.
-    unsafe { abi::release(outcome) };
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires an unreleased outcome or null.
+        unsafe { abi::release(outcome) };
+    })
 }

@@ -502,19 +502,15 @@ impl LookupFileReading<'_> {
                 Ok(charged) => charged,
                 Err(SourcedStop::Source(error)) => return Err(self.read_failed(error)),
                 Err(SourcedStop::Decoding(stopped)) => {
-                    let report = match stopped_decoding(self.codec, stopped) {
-                        Ok(report) => report,
-                        Err(refusal) => {
-                            return Err(refusal.change_context(LookupRuntimeError::NotAdmitted {
-                                lookup: self.lookup.clone(),
-                                place: LookupFilePlace::Value {
-                                    position: start.position,
-                                    line: None,
-                                },
-                            }));
-                        }
-                    };
-                    return Err(self.value_failed(&values, report, start.position).await);
+                    return Err(stopped_decoding(stopped).change_context(
+                        LookupRuntimeError::NotAdmitted {
+                            lookup: self.lookup.clone(),
+                            place: LookupFilePlace::Value {
+                                position: start.position,
+                                line: None,
+                            },
+                        },
+                    ));
                 }
             };
             // Each row remembers the value it came from; the rows of messages that were not
@@ -999,20 +995,15 @@ impl LookupFileReading<'_> {
                 Ok(charged) => charged,
                 Err(SourcedStop::Source(error)) => return Err(self.read_failed(error)),
                 Err(SourcedStop::Decoding(stopped)) => {
-                    return match stopped_decoding(self.codec, stopped) {
-                        Ok(report) => {
-                            Err(report.change_context(self.value_decode_failed(position)))
-                        }
-                        Err(refusal) => {
-                            Err(refusal.change_context(LookupRuntimeError::NotAdmitted {
-                                lookup: self.lookup.clone(),
-                                place: LookupFilePlace::Value {
-                                    position,
-                                    line: None,
-                                },
-                            }))
-                        }
-                    };
+                    return Err(stopped_decoding(stopped).change_context(
+                        LookupRuntimeError::NotAdmitted {
+                            lookup: self.lookup.clone(),
+                            place: LookupFilePlace::Value {
+                                position,
+                                line: None,
+                            },
+                        },
+                    ));
                 }
             };
             // The values before the one sought are read only to find where it starts.

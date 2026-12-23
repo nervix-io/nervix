@@ -490,8 +490,9 @@ mod tests {
         });
         flushing.await.expect("the flush reaches its owner's check");
         writer.abort();
-        assert!(
-            writer.await.is_err_and(|joined| joined.is_cancelled()),
+        assert_eq!(
+            writer.await.err(),
+            Some(nervix_primitives::task::Cancelled),
             "the writer stopped waiting before its flush completed"
         );
         release
