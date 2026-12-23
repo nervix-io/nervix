@@ -857,6 +857,7 @@ Feature: A hostname passes from one domain to the next as a whole
       | /claimed | unavailable |
     When consensus connectivity for node "node-3" is restored
     Then within "60s" node "node-1" reports node "node-3" not lost
+    And within "60s" node "node-3" holds every ingestor of domain "billing_{{test_id}}" committed on node "node-3"
     And within "120s" node "node-3" applied the authoritative revision node "node-1" applied
     And node "node-3" answers for host "shop-{{test_id}}.example.com" with this route set
       | path     | answer  |
