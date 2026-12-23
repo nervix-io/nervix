@@ -2167,14 +2167,17 @@ ordinary hand-over does.
   hold of its own before the message's hold ends.
 - When an attached reingestor passes a message on, the hold moves into the message's acknowledgement
   share. It ends when the answer has come back, from another node as well.
+- A sending node keeps its hold until the receiving node has admitted the batch, which it does only
+  after it counted the batch itself. What the sender keeps of a row whose answer it waits for has a
+  hold of its own until that answer has come back, so an answer on its way between two nodes keeps
+  the branch alive. A receiver that left the cluster gives no answer, and its rows' holds end with
+  it.
 - A detached consumer gets its rows without acknowledgements. A detached processor of the branch
   goes on counting them, and a detached emitter or reingestor lets the hold go once it has the
   batch. A session's copy of a batch carries none.
 - While only sessions read a relay, a batch in the relay owner's buffer carries no hold either. Its
   source still gets the answer when the owner hands the batch on, not before. A change can give the
   relay a consumer meanwhile, and then the owner takes a hold for the batch again as it hands it on.
-- A sending node keeps its hold until the receiving node has admitted the batch, which it does only
-  after it counted the batch itself.
 
 So a message in motion is counted somewhere at every moment. A key that moves to another partition
 keeps its count: the view that takes the branch over takes the count over with it, and a late

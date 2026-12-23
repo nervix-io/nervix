@@ -1035,7 +1035,7 @@ fn shuttle_an_owner_delivery_counts_from_its_admission_and_enters_under_a_drain_
                 let handing_on = services.clone();
                 let (_owner_runs, owner_stop) = watch::channel(false);
                 let owner = nervix_primitives::task::spawn(async move {
-                    let batch = owner_receiver
+                    let mut batch = owner_receiver
                         .recv()
                         .await
                         .assured("the owner buffer outlives the owner's loop");
@@ -1045,7 +1045,7 @@ fn shuttle_an_owner_delivery_counts_from_its_admission_and_enters_under_a_drain_
                             &domain("default"),
                             &named("events"),
                             Unit::SINGLE,
-                            &batch,
+                            &mut batch,
                             &ConfiguredFaultInjection::default(),
                             &owner_stop,
                         )
@@ -1071,7 +1071,7 @@ fn shuttle_an_owner_delivery_counts_from_its_admission_and_enters_under_a_drain_
 
                 let (root, completion) = AckSet::root();
                 let mut batch = quiesce_test_batch();
-                batch.acks = vec![root];
+                batch.acks = vec![root].into();
                 let receiving = services.clone();
                 let (reported, report) = oneshot::channel();
                 let delivery = nervix_primitives::task::spawn(async move {

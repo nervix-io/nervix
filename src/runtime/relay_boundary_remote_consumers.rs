@@ -127,7 +127,7 @@ impl RelayBoundaryServices {
                 let storage = dispatcher
                     .store_pending_acks(
                         &consumer.node_id,
-                        remote_batch.acks.to_vec(),
+                        remote_batch.acks.clone().awaiting_answers(),
                         deadline,
                         timing,
                         outbound_slot.cancellation().cancelled(),

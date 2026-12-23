@@ -931,18 +931,19 @@ async fn remote_relay_admission_progress_is_coalesced() {
 #[nervix_primitives::test]
 async fn forwarding_to_a_remote_relay_owner_extends_the_ack_chain() {
     let (acks, completion) = AckSet::root();
-    let forwarded = RemoteDispatcher::forwarded_ack(&acks);
+    let rows = RowAcks::from(vec![acks]);
+    let forwarded = rows.attached().awaiting_answers();
     let completion = completion.wait();
     tokio::pin!(completion);
 
-    acks.ack_success();
+    rows[0].ack_success();
     assert!(
         timeout(Duration::from_millis(50), &mut completion)
             .await
             .is_err(),
         "local producer completion must wait for the remote relay path"
     );
-    forwarded.ack_success();
+    forwarded[0].ack_success();
     assert_eq!(
         timeout(Duration::from_secs(1), &mut completion)
             .await

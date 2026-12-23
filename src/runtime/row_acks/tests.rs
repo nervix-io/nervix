@@ -207,6 +207,34 @@ fn a_branch_that_passed_messages_on_is_counted_until_the_last_answer() {
     assert!(is_busy(&beta));
 }
 
+/// What this node records of rows it delivered to another node keeps their branch counted, until
+/// the last of them has its answer.
+#[test]
+fn rows_delivered_to_another_node_are_counted_until_each_has_its_answer() {
+    let acme = counted_branch("acme");
+    let (first, _first_answer) = AckSet::root();
+    let (second, _second_answer) = AckSet::root();
+    let rows = RowAcks::new(
+        vec![first, second, AckSet::empty()],
+        Some(start(&acme, WorkOrigin::Generated)),
+    );
+    let mut records = rows.attached().awaiting_answers();
+    drop(rows);
+    let read = acme.read();
+    assert!(
+        read.generated && !read.accepted,
+        "what the branch made by itself stays that while it is answered for elsewhere"
+    );
+
+    records[0] = AckSet::empty();
+    assert!(is_busy(&acme), "the second row has no answer yet");
+    records[1] = AckSet::empty();
+    assert!(
+        !is_busy(&acme),
+        "a row without an acknowledgement gets no answer to wait for"
+    );
+}
+
 #[test]
 fn every_branch_on_the_way_waits_for_the_one_answer() {
     let branches = ["acme", "beta", "gamma"].map(counted_branch);

@@ -9,7 +9,7 @@
 //!   lists it: it waits for no answer once this node cannot reach that owner, and takes the owner's
 //!   answer while this node can. It also owns the Deloxide lane's entry points for the
 //!   interrupted-body and cancelled-grant tests, which start the deadlock detector before the
-//!   fixture binds its transports.
+//!   fixture binds its transports, and the receiving node that other delivery tests share.
 //! - **Depends on.** Production remote dispatch over authenticated loopback transports, the
 //!   runtime test fixtures and, in a `deloxide` build, the diagnostic run of `nervix-deadlock`.
 //! - **Must not know.** Relay graphs, placement or connector behavior.
@@ -48,7 +48,7 @@ use crate::{
 };
 
 /// Scheduler-independent hang guard for event-driven observations.
-const HANG_GUARD: Duration = Duration::from_secs(30);
+pub(super) const HANG_GUARD: Duration = Duration::from_secs(30);
 
 /// An address on loopback whose port the system chooses.
 fn loopback() -> SocketAddr {
@@ -71,7 +71,7 @@ async fn wait_until(
 }
 
 /// One run of the receiving node: its transport, and what it receives for its application.
-struct ReceiverRun {
+pub(super) struct ReceiverRun {
     transport: Transport,
     received: mpsc::Receiver<ReceivedEnvelope>,
 }
@@ -80,6 +80,11 @@ impl ReceiverRun {
     /// Waits for the next relay batch this run receives, admits it and returns the outcome to its
     /// sender, as the node's application does.
     async fn admit_next(&mut self) -> RelayDelivery {
+        self.admit_next_payload().await.delivery
+    }
+
+    /// Admits the next relay batch as [`Self::admit_next`] does, for a test that goes on with it.
+    pub(super) async fn admit_next_payload(&mut self) -> RelayPayload {
         let received = timeout(HANG_GUARD, self.received.recv())
             .await
             .expect("the run receives a batch")
@@ -93,15 +98,26 @@ impl ReceiverRun {
         assert_eq!(admission.admit(), RelayAdmissionDecision::Admitted);
         let registration = payload
             .admission
+            .as_ref()
             .expect("a relay batch carries its admission registration");
+        self.answer(registration, RemoteAckOutcome::Ack).await;
+        payload
+    }
+
+    /// Sends `outcome` for what `registration` names to the node that registered it, as the node's
+    /// application does.
+    pub(super) async fn answer(
+        &self,
+        registration: &RemoteAckRegistration,
+        outcome: RemoteAckOutcome,
+    ) {
         self.transport
             .send(
-                &received.peer_node_id,
-                Envelope::Ack(registration.resolution(RemoteAckOutcome::Ack)),
+                registration.registrar.node_id(),
+                Envelope::Ack(registration.resolution(outcome)),
             )
             .await
-            .expect("the admission outcome reaches the sender");
-        payload.delivery
+            .expect("the outcome reaches the sender");
     }
 
     /// Asserts that the run admits the next batch it receives as the first of a channel opened for
@@ -119,7 +135,7 @@ impl ReceiverRun {
         );
     }
 
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         self.transport.shutdown(test_teardown_ceiling()).await;
     }
 }
@@ -210,7 +226,7 @@ impl RelaySender {
 }
 
 /// A sending node, and the node it delivers to, which runs again after its run ended.
-struct RestartingReceiver {
+pub(super) struct RestartingReceiver {
     authority: TestCertificateAuthority,
     _runtime: Runtime,
     sender: RelaySender,
@@ -221,7 +237,7 @@ struct RestartingReceiver {
 impl RestartingReceiver {
     /// The two nodes, and the receiving node's first run, whose application queue holds
     /// `queue_capacity` items.
-    async fn start(queue_capacity: usize) -> (Self, ReceiverRun) {
+    pub(super) async fn start(queue_capacity: usize) -> (Self, ReceiverRun) {
         let authority = TestCertificateAuthority::generate();
         let sending = named::<ClusterNodeName>("node-1");
         let (transport, mut received) = authority
@@ -265,6 +281,11 @@ impl RestartingReceiver {
         };
         let run = fixture.run(options).await;
         (fixture, run)
+    }
+
+    /// What the sending node dispatches with.
+    pub(super) fn dispatcher(&self) -> StdArc<RemoteDispatcher> {
+        self.sender.dispatcher.clone()
     }
 
     /// The receiving node's next run.

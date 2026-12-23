@@ -321,15 +321,10 @@ impl RelayBoundaryServices {
         // for room to store them holds no encoded body meanwhile.
         let timing = dispatcher.registry.timing();
         let deadline = dispatcher.delivery_deadline(timing);
-        let forwarded = batch
-            .acks
-            .iter()
-            .map(RemoteDispatcher::forwarded_ack)
-            .collect();
         let storage = dispatcher
             .store_pending_acks(
                 &owner_node,
-                forwarded,
+                batch.acks.attached().awaiting_answers(),
                 deadline,
                 timing,
                 channel.cancelled(),

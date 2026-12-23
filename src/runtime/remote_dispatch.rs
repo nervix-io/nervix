@@ -593,10 +593,6 @@ impl RemoteDispatcher {
         }))
     }
 
-    pub(super) fn forwarded_ack(acks: &AckSet) -> AckSet {
-        acks.attached()
-    }
-
     pub(super) fn clear_pending_ack(&self, registration: &RemoteAckRegistration) {
         self.registry.clear_ack(registration.ack_id);
     }
@@ -2042,8 +2038,8 @@ impl Runtime {
             }
             RelayPayloadRoute::Ingress | RelayPayloadRoute::SubscriptionFanout => None,
         };
-        // The sender counts the rows in their branch until this node has admitted them, so this
-        // node counts them before it does.
+        // The sender may count the rows in their branch only until this node has admitted them, so
+        // this node counts them before it does.
         let branch = nervix_primitives::select! {
             biased;
             () = until_delivery_cancelled(admission.as_ref()) => return Ok(()),
@@ -2592,6 +2588,10 @@ mod tests;
 #[cfg(test)]
 #[path = "remote_dispatch_receiver_restart_tests.rs"]
 mod receiver_restart_tests;
+
+#[cfg(test)]
+#[path = "remote_dispatch_awaited_answer_tests.rs"]
+mod awaited_answer_tests;
 
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "remote_dispatch_shuttle_tests.rs"]

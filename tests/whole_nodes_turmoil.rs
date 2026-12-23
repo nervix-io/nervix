@@ -549,8 +549,8 @@ fn whole_nodes_keep_a_branch_on_another_node_until_its_delayed_removal_arrives()
     Scenario {
         name: "a materialized relay on another node follows a delayed branch removal",
         fault_plan: "hold the link between a parametrizer partition's node and the node of its \
-                     materialized relay while the partition removes an idle branch by its TTL, \
-                     then release the held messages",
+                     materialized relay for longer than an idle branch's TTL and while the \
+                     partition removes that branch by its limit, then release the held messages",
         seeds: &[41],
     }
     .check(configuration, |run| {
@@ -659,9 +659,9 @@ fn whole_nodes_read_filtered_state_table_from_remote_owner() {
 fn whole_nodes_keep_a_branch_until_the_answer_it_waits_for_arrives_from_another_node() {
     Scenario {
         name: "a branch's TTL counts from the delayed answer of another node",
-        fault_plan: "hold the link between a parametrizer partition's node and the node that \
-                     finishes the branch's only record for longer than the branch's TTL, then \
-                     release the held answer",
+        fault_plan: "hold the link between the node of a branch's relay and the node that \
+                     finishes the branch's only record for longer than the branch's TTL, while \
+                     the parametrizer partition hears both, then release the held answer",
         seeds: &[41],
     }
     .check(configuration, |run| {
@@ -3163,15 +3163,20 @@ async fn resource_fault_plan(
 /// branch's removal, so the partition removes an idle branch soon after its TTL.
 const FOLLOWING_SCAN: Duration = Duration::from_millis(100);
 /// The parametrizer's TTL in `FOLLOWING_GRAPH`: long enough for the observer to hold the link
-/// before the partition removes the branch.
+/// before the branch is idle for that long.
 const FOLLOWING_TTL: Duration = Duration::from_secs(5);
-/// How long after the TTL the observer gives the partition to remove the branch.
+/// How long the observer watches for a removal that must not come, after the TTL and again after
+/// the partition's decision.
 const FOLLOWING_MARGIN: Duration = Duration::from_secs(3);
+/// The tenants that fill `FOLLOWING_GRAPH`'s limit of four branches beside an older one, which
+/// makes room for the last of them.
+const FOLLOWING_NEWER_TENANTS: [&str; 4] = ["beta", "gamma", "delta", "epsilon"];
 
 /// A parametrizer partition prefers the node that owns most of the relay partitions carrying its
 /// keys. Two relays required on the partition's node draw it there, and the materialized relay is
 /// required on another node, so that relay follows the partition's decisions across the link the
-/// check holds. `{owner}` and `{follower}` are the two nodes that do not lead.
+/// check holds. `anchor_in` and its relay run beside the partition, so what enters there needs
+/// nothing of that link. `{owner}` and `{follower}` are the two nodes that do not lead.
 const FOLLOWING_GRAPH: &str = "
     CREATE SCHEMA tenant_event ( tenant STRING, value I64 );
     CREATE SCHEMA tenant_branch ( tenant STRING );
@@ -3185,16 +3190,22 @@ const FOLLOWING_GRAPH: &str = "
         ON QUIESCE SUSPEND TIMESTAMP NOW
         TO tenant_state INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+    CREATE CLIENT PRODUCER INGESTOR anchor_in FROM SCHEMA tenant_event
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO owner_anchor INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
     CREATE PLACEMENT state_on_follower FOR tenant_state
         REQUIRE NODES WHERE node.name = '{follower}';
-    CREATE PLACEMENT anchors_on_owner FOR owner_anchor, second_owner_anchor
+    CREATE PLACEMENT anchors_on_owner FOR anchor_in, owner_anchor, second_owner_anchor
         REQUIRE NODES WHERE node.name = '{owner}';
 ";
 
-/// The partition on one node removes an idle branch by its TTL while every message between that
-/// node and the node of its materialized relay is held. The relay's node keeps the branch and its
-/// row until the removal reaches it, because it decides nothing about a branch itself, and deletes
-/// the row once the held messages arrive.
+/// Every message between a partition's node and the node of its materialized relay is held. The
+/// partition cannot hear what that node still has of an idle branch, so it keeps the branch past
+/// its TTL. Its limit it applies alone: newer branches push the idle one out. The relay's node
+/// keeps the branch and its row until that removal reaches it, because it decides nothing about a
+/// branch itself, and deletes the row once the held messages arrive.
 async fn branch_following_plan(
     trace: SemanticTrace,
     sessions: [&Client; 3],
@@ -3240,12 +3251,32 @@ async fn branch_following_plan(
         ),
     );
     wait_for_tenant_row(follower_session, follower, "acme", true).await?;
-    wait_for_existence(owner_session, "owner_anchor", "acme", "not exists").await?;
+    sleep_until(held_at + FOLLOWING_TTL + FOLLOWING_MARGIN).await;
+    let described = command(
+        owner_session,
+        "DESCRIBE RELAY owner_anchor WHERE (tenant = 'acme');",
+    )
+    .await?;
+    if branch_existence(&described.message) != Some("exists") {
+        return Err(io::Error::other(format!(
+            "the partition on {owner} ended acme without hearing what {follower} has of it: '{}'",
+            described.message
+        )));
+    }
     trace.record(
         "observer",
-        format!("the partition on {owner} removed acme after its TTL"),
+        format!("the partition on {owner}, which cannot hear {follower}, kept acme past its TTL"),
     );
-    sleep_until(held_at + FOLLOWING_TTL + FOLLOWING_MARGIN).await;
+    for tenant in FOLLOWING_NEWER_TENANTS {
+        publish_tenant_into(owner_session, "anchor_in", tenant, 1).await?;
+    }
+    wait_for_existence(owner_session, "owner_anchor", "acme", "not exists").await?;
+    let removed_at = Instant::now();
+    trace.record(
+        "observer",
+        format!("the partition on {owner} removed acme by its limit"),
+    );
+    sleep_until(removed_at + FOLLOWING_MARGIN).await;
     if !tenant_row_held(follower_session, follower, "acme").await? {
         return Err(io::Error::other(format!(
             "{follower} deleted acme's row before the partition's removal could reach it"
