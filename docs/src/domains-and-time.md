@@ -168,14 +168,16 @@ A `STOP` is graceful and has no time limit of its own. It runs in this order:
 
 1. **Intake stops.** On every node the domain's ingestors stop taking input, whatever their
    `ON QUIESCE` mode, its generators stop producing, and its client producers stay attached with
-   admission suspended. The domain's endpoints are withdrawn, so a request that arrives later is
-   answered `404`; one that reached an endpoint without being admitted is answered `503`, and a
-   request admitted before the stop gets its real answer. The domain shows `status: stopping`.
+   admission suspended. What an ingestor had already read when the stop reached it still comes in.
+   The domain's endpoints are withdrawn, so a request that arrives later is answered `404`; one that
+   reached an endpoint without being admitted is answered `503`, and a request admitted before the
+   stop gets its real answer. The domain shows `status: stopping`.
 2. **Messages in motion finish.** The domain's graph keeps running, and so does its clock. Every
    collector, route buffer and emitter buffer is flushed whatever its cadence, and a publish attempt
    already on the wire runs to its outcome. The stop waits, with no limit, until nothing is in
-   motion: no admitted request or client batch still on its way to a relay, no step in hand, no
-   batch queued for a consumer that takes it, no publish on the wire.
+   motion: no ingestor still finishing a read, no admitted request or client batch still on its way
+   to a relay, no step in hand, no batch queued for a consumer that takes it, no publish on the
+   wire.
 3. **Held work is cut and reported.** Work that cannot move on does not hold the stop open: messages
    a `REQUIRED WAIT` retains, records an emitter holds for a retry, rows a reorderer or correlator
    holds until their time or their partner, and work queued behind any of them. Until each kind

@@ -334,4 +334,11 @@ impl ConfiguredFaultInjection {
     }
 
     pub(in crate::runtime) async fn hold_payload_decoding_if_armed(&self, _codec: &ModelName) {}
+
+    pub(in crate::runtime) async fn pause_ingestor_intake_if_armed(
+        &self,
+        _domain: &DomainName,
+        _ingestor: &IngestorName,
+    ) {
+    }
 }

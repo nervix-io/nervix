@@ -444,7 +444,7 @@ contains only typed runtime instructions:
 | --- | --- |
 | Unchanged | Keep the installed tasks and state when the predecessor, lifecycle, and start version still match. |
 | Entity labels only | Publish the committed metadata while retaining execution, state, allowances, bindings, connections, buffers and ACK obligations. No pause, force flush, rebuild or relocation is required. |
-| Dynamic | Apply the typed capacity, processor, WASM reset, emitter flush, VHOST TLS or retired partition transition update; bind and publish the desired processor and error plans. A retired transition gates nothing and force-flushes nothing: each local unit the schedule keeps ends its claims in its own task, and each holding unit ends with its placement tasks. |
+| Dynamic | Apply the typed capacity, processor, WASM reset, emitter flush, VHOST TLS or retired partition transition update; bind and publish the desired processor and error plans. A retired transition gates nothing and force-flushes nothing: each local unit the schedule keeps ends its claims in its own task, the owner of each parametrizer partition it keeps leaves the transition in place, and each holding unit ends with its placement tasks. |
 | Entity swap | Stop the replaced parts upstream first, fence affected input relays, force-flush as required, rebind reassigned placement and selected node tasks, then publish the desired revision and release the gates. A new partition epoch first gives every relay of the parametrizer new boundary services for the new count on the same fan-out. Unaffected nodes and their branch state stay in place. |
 | Rebuild | Stop the preceding domain execution and install the complete desired running or passive revision. Domain-wide changes, a domain this node does not run yet, and lifecycle changes can require this path. |
 
@@ -453,16 +453,19 @@ registry. The runtime receives typed dynamic values, affected node identities, s
 gate relays and the order in which the swap stops the parts it replaces. It does not reclassify
 the new schedule.
 
-One answer in the vocabulary, `Model::relay_access`, says which relays a node reads and which it
-writes into: every relay whose rows it reads, every relay whose materialized state it reads, and
-every way it writes rows into one. A node writes along a route, through an error arm of a route,
-through an error arm of its own, which handles what fails before its routes, through an emitter's
-error arm, and along a correlation timeout. The edges data travels in the domain's graph, the search
-that refuses a loop, the order in which a swap stops parts, the relays an alteration or a planned
-move holds, the cluster nodes a planned move asks to hold its rows back, and the nodes a new
-partition epoch replaces all read that answer, so no decision misses a writer another one counts.
-It takes every Model apart field by field: a new kind, field or clause that names a relay does not
-compile until the answer says what the node does with it.
+The Model vocabulary owns a graph node's relay connections in `Model::relay_access`. For each Model
+kind it lists each relay that supplies rows, each materialized state read, and each way the node
+writes to a relay. A normal route, a route's error arm, a node's own error arm, an emitter's error
+arm, and a correlation timeout each count as a write. The vocabulary matches every Model kind and
+its relay-bearing clauses exhaustively. Adding a kind, field, or clause requires declaring its
+effect on relay access there.
+
+The registry uses these declarations to build the graph it checks for loops and to plan changes
+to a running graph. A swap reads them to order stops from upstream to downstream. Model changes
+and planned ownership handoffs read them to choose which relays to hold, when each hold closes,
+and which cluster nodes must finish deliveries first. A change in the partition count reads the
+same record inputs, materialized state reads, and writes to find the graph nodes affected by the
+new partition layout. Each planner derives its decision from these declarations.
 
 An alteration holds the input relays of the nodes it affects, except a relay that only those nodes
 write into, whichever way they write it. They stop writing once they have drained, and what they

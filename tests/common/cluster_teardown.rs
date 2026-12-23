@@ -118,7 +118,7 @@ impl NodeTeardown {
             NodeTaskTerminalOutcome::Panic(_) => Some(outcome),
             NodeTaskTerminalOutcome::CleanApplicationExit
             | NodeTaskTerminalOutcome::ApplicationError(_)
-            | NodeTaskTerminalOutcome::Cancellation(_) => None,
+            | NodeTaskTerminalOutcome::Cancellation => None,
         }
     }
 }
