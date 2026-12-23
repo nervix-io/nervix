@@ -18,6 +18,7 @@ fn shuttle_a_follower_sees_whole_eviction_and_a_late_report_cannot_revive_it() {
                     std::time::Duration::from_secs(60),
                     Vec::new(),
                     BranchRegistry::new(),
+                    nervix_models::CheckpointLineage::new(1).into(),
                 );
                 let first = owner.place(a.clone(), at(1));
                 let old = first.incarnation;

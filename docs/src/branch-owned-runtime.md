@@ -41,7 +41,10 @@ A replica promoted in place of a partition's owner keeps only the branches its c
 partition's registry names, and the parts of every other branch end with their state. So the owner
 stores its registry and offers it to its replicas as it creates branches, at most once every
 `--runtime-state-publication-interval`, as [Naming a new branch to its
-replicas](data-plane-concurrency.md#naming-a-new-branch-to-its-replicas) describes.
+replicas](data-plane-concurrency.md#naming-a-new-branch-to-its-replicas) describes. A registry
+belongs to the time in which its owner owned the partition, also one that an owner stores after
+another node replaced it. An owner that comes back as a replica therefore takes its successor's
+registry, as [When The Former Owner Is Gone](shutdown.md#when-the-former-owner-is-gone) describes.
 
 Before a route of an entry point takes a record, it asks the partition's owner about the record's
 branch: it has the owner place a new key, and tells the owner of a living branch that the branch

@@ -109,6 +109,7 @@ fn capacity_eviction_and_creation_are_one_partition_table_revision() {
         std::time::Duration::from_secs(60),
         Vec::new(),
         BranchRegistry::new(),
+        nervix_models::CheckpointLineage::new(1).into(),
     );
     let a = tenant("A");
     let b = tenant("B");
@@ -145,6 +146,7 @@ fn lowering_a_partition_share_removes_its_oldest_branches_without_another_record
         std::time::Duration::from_secs(60),
         Vec::new(),
         BranchRegistry::new(),
+        nervix_models::CheckpointLineage::new(1).into(),
     );
     let a = tenant("A");
     let b = tenant("B");
@@ -186,6 +188,7 @@ fn a_record_at_a_lowered_share_keeps_its_branch_and_removes_older_branches() {
         std::time::Duration::from_secs(60),
         Vec::new(),
         BranchRegistry::new(),
+        nervix_models::CheckpointLineage::new(1).into(),
     );
     let a = tenant("A");
     let b = tenant("B");
@@ -218,6 +221,7 @@ fn equal_timestamp_activity_still_moves_a_branch_to_the_back_of_lru() {
         std::time::Duration::from_secs(60),
         Vec::new(),
         BranchRegistry::new(),
+        nervix_models::CheckpointLineage::new(1).into(),
     );
     let a = tenant("A");
     let b = tenant("B");
@@ -258,6 +262,7 @@ fn an_inherited_key_keeps_its_lifetime_when_its_external_shard_changes() {
         std::time::Duration::from_secs(60),
         Vec::new(),
         BranchRegistry::new(),
+        nervix_models::CheckpointLineage::new(1).into(),
     );
     let old = key(7, 1);
     let new = key(13, 2);
@@ -295,6 +300,7 @@ fn a_delayed_older_report_does_not_change_lru_order() {
         std::time::Duration::from_secs(60),
         Vec::new(),
         BranchRegistry::new(),
+        nervix_models::CheckpointLineage::new(1).into(),
     );
     let a = tenant("A");
     let b = tenant("B");
@@ -362,6 +368,7 @@ fn a_claimed_branch_keeps_its_incarnation_and_evicts_only_this_partitions_lru() 
         std::time::Duration::from_secs(60),
         Vec::new(),
         BranchRegistry::new(),
+        nervix_models::CheckpointLineage::new(1).into(),
     );
     let a = tenant("A");
     let b = tenant("B");

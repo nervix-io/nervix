@@ -2,10 +2,10 @@
 //! keep running or after the whole cluster restarts.
 //!
 //! Layer: test harness.
-//! - **Owns.** Starting real-process clusters with a registry-view build hold or a seeded state
-//!   snapshot interval, naming members by role, killing and restarting one or all members from
-//!   their databases, posting HTTP payloads, connecting clients, and reading public descriptions
-//!   and cluster status through the leader.
+//! - **Owns.** Starting real-process clusters with a registry-view build hold, a seeded state
+//!   snapshot interval or the options a scenario writes, naming members by role, killing and
+//!   restarting one or all members from their databases, posting HTTP payloads, connecting clients,
+//!   and reading public descriptions and cluster status through the leader.
 //! - **Depends on.** The real-process cluster fixture, the scenario's placeholders, its named
 //!   clients and its Plexus statement splitting.
 //! - **Must not know.** How the server reacts to a fault; scenarios observe that through the
@@ -99,6 +99,23 @@ async fn given_plain_server_process_cluster_is_started(world: &mut ScenarioWorld
         Some(held) => ServerProcessCluster::start_holding_bootstrap_ports(&[], held).await,
         None => ServerProcessCluster::start(&[]).await,
     };
+    world.server_process_cluster = Some(
+        started.unwrap_or_else(|error| panic!("failed to start the real-process cluster: {error}")),
+    );
+}
+
+/// Starts three real processes, each with every option of the step's table.
+#[given("a 3 node nervix-server process cluster is started with these command-line options")]
+async fn given_server_process_cluster_with_written_options_is_started(
+    world: &mut ScenarioWorld,
+    #[step] step: &Step,
+) {
+    assert!(
+        world.server_process_cluster.is_none(),
+        "a scenario starts at most one real-process cluster"
+    );
+    initialize_scenario_identity(world);
+    let started = ServerProcessCluster::start(&written_server_options(step)).await;
     world.server_process_cluster = Some(
         started.unwrap_or_else(|error| panic!("failed to start the real-process cluster: {error}")),
     );

@@ -36,6 +36,7 @@ fn owner_of(limit: usize) -> ParametrizerPartition {
         TTL,
         Vec::new(),
         BranchRegistry::new(),
+        nervix_models::CheckpointLineage::new(1).into(),
     )
 }
 

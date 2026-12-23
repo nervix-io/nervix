@@ -60,6 +60,7 @@ impl TwoNodes {
             TTL,
             vec![node("node-2")],
             BranchRegistry::new(),
+            nervix_models::CheckpointLineage::new(1).into(),
         );
         let key = tenant("acme");
         let incarnation = partition.place(key.clone(), second(1)).incarnation;
