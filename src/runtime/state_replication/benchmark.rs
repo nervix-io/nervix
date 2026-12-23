@@ -118,7 +118,7 @@ impl StateReplicationBenchmark {
             },
         );
         let branch_lru = runtime
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 &domain,
                 RuntimeStateKind::BranchLru,
                 ModelKind::Deduplicator,
@@ -138,7 +138,7 @@ impl StateReplicationBenchmark {
             .assured("a benchmark branch key names one field");
             branch_checkpoints.push(
                 runtime
-                    .state_placement_for_unit(
+                    .owner_state_placement_for_unit(
                         &domain,
                         RuntimeStateKind::Deduplicator,
                         ModelKind::Deduplicator,
@@ -346,7 +346,7 @@ impl ReplicaCatchUpBenchmark {
             );
         }
         let branch_lru = owner
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 &domain,
                 RuntimeStateKind::BranchLru,
                 ModelKind::Deduplicator,
@@ -365,7 +365,7 @@ impl ReplicaCatchUpBenchmark {
             )])
             .assured("a benchmark branch key names one field");
             let placement = owner
-                .state_placement_for_unit(
+                .owner_state_placement_for_unit(
                     &domain,
                     RuntimeStateKind::Deduplicator,
                     ModelKind::Deduplicator,

@@ -492,8 +492,8 @@ impl Runtime {
         }
     }
 
-    /// The state of the branch `key` in the currently published generation, which this node must
-    /// still own.
+    /// The state of the branch `key` in the currently published generation, in the history in which
+    /// this node's own run forms its state. The node must still own the unit.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -512,7 +512,7 @@ impl Runtime {
             processor: processor.clone(),
         };
         let placement = self
-            .state_placement_for_unit(
+            .run_state_placement_for_unit(
                 domain,
                 RuntimeStateKind::WasmProcessor,
                 ModelKind::WasmProcessor,

@@ -56,8 +56,9 @@ use nervix_recovery::Reported as _;
 
 use self::{followers::PartitionFollowers, transition::OwnerTransition};
 use super::{
-    BranchKey, BranchRegistry, BranchSnapshotEntry, NodeSave, PersistedRuntimeStateEntry,
-    RelayPartitioning, Runtime,
+    BranchKey, BranchRegistry, BranchSnapshotEntry, CheckpointLineageHandle, NodeSave,
+    PersistedRuntimeStateEntry, RelayPartitioning, Runtime,
+    branch_lru_state::{BranchLruSnapshotError, encode_branch_lru_snapshot},
     partition_claims::{PartitionClaimError, UnitPartitionTransition},
     partition_holdings::HoldingsTracker,
 };
@@ -198,12 +199,28 @@ pub(super) struct ParametrizerPartition {
     pub(super) limit: NonZeroUsize,
     pub(super) ttl: std::time::Duration,
     followers: PartitionFollowers,
+    /// The history this owner forms its registry in. It is the owner's own, because the owner of an
+    /// earlier partition epoch goes on here even after this node took the unit over anew.
+    checkpoint_lineage: CheckpointLineageHandle,
     pub(super) last_persisted_lsm: u64,
+    /// What became of the last save of this owner's registry.
+    last_save: RegistrySave,
     /// A changed share, a restored registry or a branch that could not leave yet needs one capacity
     /// pass before its next publication.
     pub(super) limit_needs_trim: bool,
     /// This owner's part in its parametrizer's partition transition, until the transition retires.
     transition: Option<OwnerTransition>,
+}
+
+/// What became of a save of a partition's registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "what a superseded registry holds is not stored"]
+enum RegistrySave {
+    /// The store holds the registry as it stands, or a later one of the same owner.
+    Stored,
+    /// The store keeps the registry of a later owner. This one still tells the nodes that follow it
+    /// what it decides, but no other partition may rely on what it took over, released or forgot.
+    Superseded,
 }
 
 pub(super) struct PlacedBranch {
@@ -312,6 +329,7 @@ impl ParametrizerPartition {
         ttl: std::time::Duration,
         followers: Vec<ClusterNodeName>,
         registry: BranchRegistry<BranchKey, ()>,
+        checkpoint_lineage: CheckpointLineageHandle,
     ) -> Self {
         let mut table = BranchTable {
             version: registry.version(),
@@ -334,10 +352,35 @@ impl ParametrizerPartition {
             limit,
             ttl,
             followers: PartitionFollowers::new(followers),
+            checkpoint_lineage,
             last_persisted_lsm: 0,
+            last_save: RegistrySave::Stored,
             limit_needs_trim: false,
             transition: None,
         }
+    }
+
+    /// The registry as it stands, as a checkpoint of the history this owner forms it in.
+    fn registry_checkpoint(
+        &self,
+    ) -> error_stack::Result<PersistedRuntimeStateEntry, BranchOwnershipError> {
+        let entries = self
+            .registry
+            .snapshot_entries()
+            .into_iter()
+            .map(|entry| BranchSnapshotEntry {
+                key: Some(entry.key),
+                last_ingestion: entry.last_ingestion,
+                incarnation: entry.incarnation,
+            })
+            .collect::<Vec<_>>();
+        let payload =
+            encode_branch_lru_snapshot(&entries).change_context(BranchOwnershipError::Encode)?;
+        Ok(PersistedRuntimeStateEntry {
+            lineage: self.checkpoint_lineage.current(),
+            lsm: self.registry.version(),
+            payload,
+        })
     }
 
     /// Restore one lifetime directly into the partition owner's registry and published table.
@@ -1052,27 +1095,7 @@ impl Runtime {
         let owner = guard
             .as_ref()
             .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))?;
-        let entries = owner
-            .registry
-            .snapshot_entries()
-            .into_iter()
-            .map(|entry| BranchSnapshotEntry {
-                key: Some(entry.key),
-                last_ingestion: entry.last_ingestion,
-                incarnation: entry.incarnation,
-            })
-            .collect::<Vec<_>>();
-        let payload = super::branch_lru_state::encode_branch_lru_snapshot(&entries)
-            .change_context(BranchOwnershipError::Encode)?;
-        let lineage = match self.inner.checkpoint_lineages.get(&key) {
-            Some(lineage) => lineage.current(),
-            None => nervix_models::CheckpointLineage::new(0),
-        };
-        Ok(PersistedRuntimeStateEntry {
-            lineage,
-            lsm: owner.registry.version(),
-            payload,
-        })
+        owner.registry_checkpoint()
     }
 
     pub(super) fn branch_partition_changes(
@@ -1950,9 +1973,10 @@ impl Runtime {
             let Some(transition) = owner.transition_to_claim(key).cloned() else {
                 return Ok(None);
             };
-            if !service.table_is_current(owner, self) {
+            if !service.claim_steps_are_settled(owner, self) {
                 // A branch taken over stays until it was forgotten, which waits for every follower.
-                // So this partition takes over no further one while its followers are behind.
+                // So this partition takes over no further one while its followers are behind, nor
+                // while a later owner's registry stays stored.
                 let _backup_publication = self.backup_publication(&service.subject.domain);
                 self.settle_claim_step(service, owner, None).await?;
             }
@@ -2090,6 +2114,9 @@ impl Runtime {
     /// That can fail on the way, or end early together with the request it belongs to, as when an
     /// entry point stops. A follower that has not confirmed the step by then stays behind, and the
     /// next step or the owner's maintenance sends it the complete table.
+    ///
+    /// Where the store keeps the registry of a later owner, the step is refused: the branch stays
+    /// with the partition that holds it, and the other side asks the later owner.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -2103,9 +2130,14 @@ impl Runtime {
         owner: &mut ParametrizerPartition,
         change: Option<&BranchTablePublication>,
     ) -> Result<(), RemoteOperationFailure> {
-        self.persist_partition_registry(owner).map_err(|error| {
+        let registry = self.persist_partition_registry(owner).map_err(|error| {
             RemoteOperationFailure::failed(subject_failure(&owner.subject), format!("{error:#}"))
         })?;
+        if registry == RegistrySave::Superseded {
+            return Err(RemoteOperationFailure::not_ready(subject_failure(
+                &owner.subject,
+            )));
+        }
         service.publish_table(owner, change, self).await
     }
 
@@ -2174,7 +2206,7 @@ impl Runtime {
         // did may have failed to store it.
         if change.is_some()
             || matches!(outcome, PartitionClaimOutcome::Released(_))
-            || !service.table_is_current(owner, self)
+            || !service.claim_steps_are_settled(owner, self)
         {
             self.settle_claim_step(&service, owner, change.as_ref())
                 .await?;
@@ -2182,16 +2214,21 @@ impl Runtime {
         Ok(outcome)
     }
 
+    /// Store the registry of `owner` and offer it to the partition's replicas, unless it is stored as
+    /// it stands.
+    ///
+    /// The published schema identity places the registry, and `owner` itself says which history it
+    /// forms it in.
     fn persist_partition_registry(
         &self,
         owner: &mut ParametrizerPartition,
-    ) -> error_stack::Result<(), BranchOwnershipError> {
+    ) -> error_stack::Result<RegistrySave, BranchOwnershipError> {
         let lsm = owner.registry.version();
         if lsm <= owner.last_persisted_lsm {
-            return Ok(());
+            return Ok(RegistrySave::Stored);
         }
-        let placement = self
-            .state_placement_for_unit(
+        let mut placement = self
+            .owner_state_placement_for_unit(
                 &owner.subject.domain,
                 RuntimeStateKind::BranchLru,
                 ModelKind::Parametrizer,
@@ -2200,30 +2237,29 @@ impl Runtime {
                 None,
             )
             .change_context(BranchOwnershipError::StatePlacement)?;
-        let entries = owner
-            .registry
-            .snapshot_entries()
-            .into_iter()
-            .map(|entry| BranchSnapshotEntry {
-                key: Some(entry.key),
-                last_ingestion: entry.last_ingestion,
-                incarnation: entry.incarnation,
-            })
-            .collect::<Vec<_>>();
-        let payload = super::branch_lru_state::encode_branch_lru_snapshot(&entries)
-            .change_context(BranchOwnershipError::Encode)?;
-        let lineage = placement.checkpoint_lineage.current();
-        self.persist_branch_lru_snapshot(
-            placement,
-            PersistedRuntimeStateEntry {
-                lineage,
-                lsm,
-                payload,
-            },
-        )
-        .change_context(BranchOwnershipError::Persist)?;
-        owner.last_persisted_lsm = lsm;
-        Ok(())
+        placement.checkpoint_lineage = owner.checkpoint_lineage.clone();
+        let registry = owner.registry_checkpoint()?;
+        let saved = match self.persist_branch_lru_snapshot(placement, registry) {
+            Ok(()) => {
+                owner.last_persisted_lsm = lsm;
+                RegistrySave::Stored
+            }
+            Err(error) => {
+                let BranchLruSnapshotError::Superseded { .. } = error.current_context() else {
+                    return Err(error.change_context(BranchOwnershipError::Persist));
+                };
+                tracing::debug!(
+                    domain = owner.subject.domain.as_str(),
+                    parametrizer = owner.subject.parametrizer.as_str(),
+                    unit = ?owner.subject.unit,
+                    lsm,
+                    "the registry of a partition's later owner stays stored"
+                );
+                RegistrySave::Superseded
+            }
+        };
+        owner.last_save = saved;
+        Ok(saved)
     }
 }
 
@@ -2356,6 +2392,7 @@ impl Runtime {
             std::time::Duration::from_secs(3600),
             Vec::new(),
             BranchRegistry::new(),
+            nervix_models::CheckpointLineage::new(1).into(),
         );
         let service = ParametrizerPartitionService::new(
             subject.clone(),
@@ -2418,6 +2455,13 @@ impl Runtime {
         TestBranchPartition { service }
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod owner_history_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2505,6 +2549,7 @@ mod tests {
             std::time::Duration::from_secs(60),
             Vec::new(),
             BranchRegistry::new(),
+            nervix_models::CheckpointLineage::new(1).into(),
         );
         let a = tenant("A");
         let b = tenant("B");
@@ -2542,6 +2587,7 @@ mod tests {
             std::time::Duration::from_secs(60),
             Vec::new(),
             BranchRegistry::new(),
+            nervix_models::CheckpointLineage::new(1).into(),
         );
         let a = tenant("A");
         let b = tenant("B");
@@ -2588,6 +2634,7 @@ mod tests {
             std::time::Duration::from_secs(60),
             Vec::new(),
             BranchRegistry::new(),
+            nervix_models::CheckpointLineage::new(1).into(),
         );
         let a = tenant("A");
         let b = tenant("B");
@@ -2620,6 +2667,7 @@ mod tests {
             std::time::Duration::from_secs(60),
             Vec::new(),
             BranchRegistry::new(),
+            nervix_models::CheckpointLineage::new(1).into(),
         );
         let a = tenant("A");
         let b = tenant("B");
@@ -2662,6 +2710,7 @@ mod tests {
             std::time::Duration::from_secs(60),
             Vec::new(),
             BranchRegistry::new(),
+            nervix_models::CheckpointLineage::new(1).into(),
         );
         let old = key(7, 1);
         let new = key(13, 2);
@@ -2702,6 +2751,7 @@ mod tests {
             std::time::Duration::from_secs(60),
             Vec::new(),
             BranchRegistry::new(),
+            nervix_models::CheckpointLineage::new(1).into(),
         );
         let a = tenant("A");
         let b = tenant("B");
@@ -2721,6 +2771,7 @@ mod tests {
             std::time::Duration::from_secs(60),
             Vec::new(),
             BranchRegistry::new(),
+            nervix_models::CheckpointLineage::new(1).into(),
         );
         let a = tenant("A");
         let b = tenant("B");
@@ -2842,6 +2893,7 @@ mod shuttle_tests {
                         std::time::Duration::from_secs(60),
                         Vec::new(),
                         BranchRegistry::new(),
+                        nervix_models::CheckpointLineage::new(1).into(),
                     );
                     let first = owner.place(a.clone(), at(1));
                     let old = first.incarnation;

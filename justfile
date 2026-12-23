@@ -6146,6 +6146,12 @@ test-chaos-wasm-replica-loss:
 test-chaos-wasm-reset-owner-loss:
     exec bash scripts/chaos/tests/wasm-reset-owner-loss-self-test.sh
 
+# Run the replaced-owner option checks, its record generator, the parts it gives the nodes, the lead
+# it requires of the former owner, its expected results and its strict verdict without the other
+# external harness checks.
+test-chaos-replaced-owner:
+    exec bash scripts/chaos/tests/replaced-owner-self-test.sh
+
 # Run the held-rows option checks, its burst generator and its strict verdict over the output of both
 # sources without the other external harness checks.
 test-chaos-held-rows:

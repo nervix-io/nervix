@@ -20,7 +20,10 @@ use std::future::Future;
 
 use nervix_primitives::sync::DropGuard;
 
-use super::*;
+use super::{
+    unit_lineages::{UnitHistory, UnitRun},
+    *,
+};
 
 /// Inference writers retain their recorder; other writers carry a zero-sized reporter.
 pub(in crate::runtime) trait SnapshotFailureReporter:
@@ -842,7 +845,7 @@ impl Runtime {
         let Some(primary_node) = node.unit_execution_node(unit).cloned() else {
             return Ok(None);
         };
-        let branch_lru = self.state_placement_for_unit(
+        let branch_lru = self.owner_state_placement_for_unit(
             domain,
             RuntimeStateKind::BranchLru,
             node.kind(),
@@ -1160,9 +1163,9 @@ impl Runtime {
         revision_plan: &PlannedClusterRevision,
         local_node_id: &ClusterNodeName,
     ) {
-        // Only a continuing local owner may carry its live state into the new history. A former
-        // owner or replica keeps its previous handle until its assignment ends; otherwise an
-        // in-flight capture could stamp its earlier bytes with the new owner's history.
+        // Only a continuing local owner may carry its live state into the new history. The run of a
+        // former owner goes on in its own history until it has stopped, so nothing it still
+        // captures or saves is stamped with the new owner's.
         let locally_continued = self
             .inner
             .state_identities
@@ -1196,44 +1199,9 @@ impl Runtime {
             .iter()
             .filter_map(|unit| lineages.get(unit).map(|lineage| (unit.clone(), *lineage)))
             .collect::<std::collections::BTreeMap<_, _>>();
-        let continuing_lifecycles = self
-            .inner
-            .replicated_branch_lifecycles
-            .iter()
-            .filter_map(|entry| {
-                let unit = entry.key().unit_ref();
-                continuing_lineages
-                    .get(&unit)
-                    .map(|lineage| (entry.value().clone(), *lineage))
-            })
-            .collect::<Vec<_>>();
-        let retired = self
-            .inner
-            .checkpoint_lineages
-            .iter()
-            .filter(|entry| !lineages.contains_key(entry.key()))
-            .map(|entry| entry.key().clone())
-            .collect::<Vec<_>>();
-        for unit in retired {
-            self.inner.checkpoint_lineages.remove(&unit);
-        }
-        for (unit, lineage) in lineages {
-            if let Some(current) = self.inner.checkpoint_lineages.get(unit) {
-                if current.current() == *lineage {
-                    continue;
-                }
-                if locally_continued.contains(unit) {
-                    current.store(*lineage);
-                    continue;
-                }
-            }
-            self.inner
-                .checkpoint_lineages
-                .insert(unit.clone(), (*lineage).into());
-        }
-        self.inner
-            .state_replication_routing
-            .set_checkpoint_lineages(&continuing_lineages);
+        // The assignments of the units that continue go first. An owner offers a checkpoint only in
+        // the history its assignment names, and drops an offer made in another one. So whatever
+        // reads the later history from a placement below finds the assignment in it.
         let mut changed = false;
         for unit in &locally_continued {
             let Some(entry) = self.inner.state_identities.get(unit) else {
@@ -1251,12 +1219,39 @@ impl Runtime {
             entry.value().store(Some(StdArc::new(assignment)));
             changed = true;
         }
+        let retired = self
+            .inner
+            .checkpoint_lineages
+            .iter()
+            .filter(|entry| !lineages.contains_key(entry.key()))
+            .map(|entry| entry.key().clone())
+            .collect::<Vec<_>>();
+        for unit in retired {
+            self.inner.checkpoint_lineages.remove(&unit);
+        }
+        for (unit, lineage) in lineages {
+            let run = if locally_continued.contains(unit) {
+                UnitRun::Continues
+            } else if revision_plan.executes_on(unit, local_node_id) {
+                UnitRun::Begins
+            } else {
+                UnitRun::Elsewhere
+            };
+            if let Some(mut histories) = self.inner.checkpoint_lineages.get_mut(unit) {
+                histories.follow(*lineage, run);
+                continue;
+            }
+            self.inner
+                .checkpoint_lineages
+                .insert(unit.clone(), (*lineage).into());
+        }
+        self.inner
+            .state_replication_routing
+            .set_checkpoint_lineages(&continuing_lineages);
         if changed {
             self.announce_state_assignments();
         }
-        for (lifecycle, lineage) in continuing_lifecycles {
-            lifecycle.advance_lineage(lineage);
-        }
+        self.continue_held_lifecycles(&continuing_lineages);
     }
 
     /// The announcements of every change of a state assignment this node published.
@@ -1374,7 +1369,7 @@ impl Runtime {
             unit,
         );
         let checkpoint_lineage = match self.inner.checkpoint_lineages.get(&key) {
-            Some(lineage) => lineage.current(),
+            Some(histories) => histories.of(UnitHistory::CommittedOwner).current(),
             None => CheckpointLineage::new(0),
         };
         self.publish_unit_state_assignment(
@@ -1524,7 +1519,7 @@ impl Runtime {
         identifier: impl Into<ModelName>,
         branch_key: Option<BranchKey>,
     ) -> error_stack::Result<RuntimeStatePlacement, StateIdentityError> {
-        self.state_placement_for_unit(
+        self.owner_state_placement_for_unit(
             domain,
             state,
             kind,
@@ -1547,21 +1542,25 @@ impl Runtime {
     fn checkpoint_lineage_for_unit(
         &self,
         node: &DomainNodeUnitRef,
+        history: UnitHistory,
         fallback: CheckpointLineage,
     ) -> CheckpointLineageHandle {
         match self.inner.checkpoint_lineages.get(node) {
-            Some(entry) => entry.value().clone(),
+            Some(histories) => histories.of(history).clone(),
             None => fallback.into(),
         }
     }
 
     /// The placement of runtime state of `state` for `branch_key` in `unit`, in the identity the
-    /// committed schedule publishes for its node.
+    /// committed schedule publishes for its node and in the history of the unit's committed owner.
     ///
     /// Branch-aggregated metrics and Kafka offsets depend on no schema and are placed without one.
     /// Every other kind is placed under the schema fingerprint the schedule publishes for the node,
     /// and WASM guest state also in the generation it names for the branch, so neither can be
     /// placed for a node that no schedule has published them for.
+    ///
+    /// A replica, a transfer and a read find the owner's state here. What this node's own run of
+    /// the unit saves is placed by [`Self::run_state_placement_for_unit`].
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1574,7 +1573,7 @@ impl Runtime {
         nervix_lint,
         nervix::dispatch(reason = "the caller supplies the typed model-name conversion")
     )]
-    pub(in crate::runtime) fn state_placement_for_unit(
+    pub(in crate::runtime) fn owner_state_placement_for_unit(
         &self,
         domain: &DomainName,
         state: RuntimeStateKind,
@@ -1583,7 +1582,62 @@ impl Runtime {
         unit: nervix_models::Unit,
         branch_key: Option<BranchKey>,
     ) -> error_stack::Result<RuntimeStatePlacement, StateIdentityError> {
-        let identifier = identifier.into();
+        let unit = DomainNodeUnitRef::new(
+            DomainNodeRef::node_in(domain.clone(), kind, identifier.into()),
+            unit,
+        );
+        self.place_unit_state(unit, UnitHistory::CommittedOwner, state, branch_key)
+    }
+
+    /// The placement [`Self::owner_state_placement_for_unit`] names, in the history in which this
+    /// node's own run of `unit` forms its state.
+    ///
+    /// Whatever a run saves, a branch's state as well as the list of its branches, is placed here.
+    /// The two histories differ from the moment this node learns that another node owns the unit
+    /// until it runs the unit again.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "a running unit resolves its own published state identity as it saves its \
+                      branches or begins one"
+        )
+    )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies the typed model-name conversion")
+    )]
+    pub(in crate::runtime) fn run_state_placement_for_unit(
+        &self,
+        domain: &DomainName,
+        state: RuntimeStateKind,
+        kind: ModelKind,
+        identifier: impl Into<ModelName>,
+        unit: nervix_models::Unit,
+        branch_key: Option<BranchKey>,
+    ) -> error_stack::Result<RuntimeStatePlacement, StateIdentityError> {
+        let unit = DomainNodeUnitRef::new(
+            DomainNodeRef::node_in(domain.clone(), kind, identifier.into()),
+            unit,
+        );
+        self.place_unit_state(unit, UnitHistory::LocalRun, state, branch_key)
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "a record, frame or checkpoint poll resolves one unit's published state \
+                      identity"
+        )
+    )]
+    fn place_unit_state(
+        &self,
+        unit: DomainNodeUnitRef,
+        history: UnitHistory,
+        state: RuntimeStateKind,
+        branch_key: Option<BranchKey>,
+    ) -> error_stack::Result<RuntimeStatePlacement, StateIdentityError> {
         let (state, checkpoint_lineage) = match state {
             RuntimeStateKind::BranchAggregated
             | RuntimeStateKind::KafkaOffset
@@ -1595,49 +1649,45 @@ impl Runtime {
             | RuntimeStateKind::Inferencer
             | RuntimeStateKind::Reorderer
             | RuntimeStateKind::BranchLru => {
-                let node = DomainNodeUnitRef::new(
-                    DomainNodeRef::node_in(domain.clone(), kind, identifier.clone()),
-                    unit,
-                );
                 let assignment = self
                     .inner
                     .state_replication_routing
-                    .assignment_for_unit(&node)
+                    .assignment_for_unit(&unit)
                     .and_then(|slot| slot.load_full());
                 let Some(assignment) = assignment else {
                     return Err(Report::new(StateIdentityError::SchemaFingerprint {
-                        domain: domain.clone(),
-                        kind,
-                        identifier,
+                        domain: unit.entity.domain,
+                        kind: unit.entity.node.kind,
+                        identifier: unit.entity.node.identifier,
                     }));
                 };
                 let branch = branch_key.as_ref().map(BranchKey::fingerprint);
                 let Some(state) = assignment.identity.state_of(state, branch.as_ref()) else {
                     return Err(Report::new(StateIdentityError::GuestGeneration {
-                        domain: domain.clone(),
-                        kind,
-                        identifier,
+                        domain: unit.entity.domain,
+                        kind: unit.entity.node.kind,
+                        identifier: unit.entity.node.identifier,
                     }));
                 };
                 if !cfg!(test) && assignment.checkpoint_lineage.raft_index() == 0 {
                     return Err(Report::new(StateIdentityError::CheckpointLineage {
-                        domain: domain.clone(),
-                        kind,
-                        identifier,
+                        domain: unit.entity.domain,
+                        kind: unit.entity.node.kind,
+                        identifier: unit.entity.node.identifier,
                     }));
                 }
                 let lineage =
-                    self.checkpoint_lineage_for_unit(&node, assignment.checkpoint_lineage);
+                    self.checkpoint_lineage_for_unit(&unit, history, assignment.checkpoint_lineage);
                 (state, lineage)
             }
         };
         Ok(RuntimeStatePlacement {
             checkpoint_lineage,
-            domain: domain.clone(),
+            domain: unit.entity.domain,
             state,
-            kind,
-            identifier,
-            unit,
+            kind: unit.entity.node.kind,
+            identifier: unit.entity.node.identifier,
+            unit: unit.unit,
             branch_key,
         })
     }

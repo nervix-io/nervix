@@ -826,7 +826,7 @@ impl Runtime {
                     continue;
                 };
                 let state_placement = self
-                    .state_placement_for_unit(
+                    .owner_state_placement_for_unit(
                         domain,
                         RuntimeStateKind::MaterializedRelay,
                         ModelKind::Relay,
@@ -1790,7 +1790,7 @@ impl Runtime {
                 continue;
             }
             let placement = self
-                .state_placement_for_unit(
+                .owner_state_placement_for_unit(
                     domain,
                     RuntimeStateKind::MaterializedRelay,
                     ModelKind::Relay,
@@ -1838,7 +1838,7 @@ impl Runtime {
                 .cloned()
                 .collect::<Vec<_>>();
             let state_placement = self
-                .state_placement_for_unit(
+                .owner_state_placement_for_unit(
                     domain,
                     RuntimeStateKind::MaterializedRelay,
                     ModelKind::Relay,
@@ -1937,7 +1937,7 @@ impl Runtime {
                     .collect::<Vec<_>>();
                 let required_acks = replica_nodes.len();
                 let offsets_placement = self
-                    .state_placement_for_unit(
+                    .owner_state_placement_for_unit(
                         domain,
                         RuntimeStateKind::KafkaOffset,
                         node.kind(),
@@ -2004,7 +2004,7 @@ impl Runtime {
                 && let Some(primary) = aggregate_primary
             {
                 let aggregate_placement = self
-                    .state_placement_for_unit(
+                    .owner_state_placement_for_unit(
                         domain,
                         RuntimeStateKind::BranchAggregated,
                         node.kind(),

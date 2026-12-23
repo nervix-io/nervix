@@ -262,7 +262,7 @@ impl Runtime {
         }
         if entity.kind.keeps_branch_lifecycle() {
             let branch_lru = self
-                .state_placement_for_unit(
+                .run_state_placement_for_unit(
                     domain,
                     RuntimeStateKind::BranchLru,
                     entity.kind,

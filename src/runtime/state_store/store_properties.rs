@@ -617,9 +617,31 @@ fn bolero_runtime_state_checkpoints_read_back_from_the_store() {
 /// A small reference model of publication, owner persistence, replica catch-up and restart. The
 /// owner writes a captured copy or, as it does with a guest's save, the shared publication itself.
 /// A restarted owner may reuse a local number; only its later committed history makes that copy
-/// newer. Reopening both stores checks the same selection survives a process restart.
+/// newer. A former owner's last save loses to a copy of a later history, and the store says so.
+/// Reopening both stores checks the same selection survives a process restart.
 #[test]
 fn bolero_checkpoint_owner_history_survives_publish_persist_crash_restore_and_catch_up() {
+    /// Persists `copy` in the owner's store, which keeps a later revision instead of it and says
+    /// so, as the model in `persisted` does.
+    fn persist_on_owner(
+        store: Option<&RuntimeStateStore>,
+        placement: &RuntimeStatePlacement,
+        copy: &PersistedRuntimeStateEntry,
+        persisted: &mut Option<PersistedRuntimeStateEntry>,
+    ) {
+        let written = store
+            .assured("the owner store is open")
+            .persist_captured_snapshot(placement, copy)
+            .assured("the owner persists its captured publication");
+        let model_writes = persisted
+            .as_ref()
+            .is_none_or(|previous| copy.revision() >= previous.revision());
+        assert_eq!(written, model_writes);
+        if model_writes {
+            *persisted = Some(copy.clone());
+        }
+    }
+
     let runtime = storage_runtime();
     bolero::check!()
         .with_iterations(32)
@@ -654,26 +676,33 @@ fn bolero_checkpoint_owner_history_survives_publish_persist_crash_restore_and_ca
                     }
                     1 => {
                         if let Some(copy) = published.as_ref() {
-                            let owner = owner_store.as_ref().assured("the owner store is open");
-                            let model_writes = owner_persisted
-                                .as_ref()
-                                .is_none_or(|previous| copy.revision() >= previous.revision());
                             if step[1] % 2 == 0 {
-                                owner
-                                    .persist_captured_snapshot(&placement, copy)
-                                    .assured("the owner persists its captured publication");
+                                persist_on_owner(
+                                    owner_store.as_ref(),
+                                    &placement,
+                                    copy,
+                                    &mut owner_persisted,
+                                );
                             } else {
                                 let written = runtime
-                                    .block_on(owner.persist_shared_snapshot(
-                                        &placement,
-                                        copy.revision(),
-                                        copy.payload.clone(),
-                                    ))
+                                    .block_on(
+                                        owner_store
+                                            .as_ref()
+                                            .assured("the owner store is open")
+                                            .persist_shared_snapshot(
+                                                &placement,
+                                                copy.revision(),
+                                                copy.payload.clone(),
+                                            ),
+                                    )
                                     .assured("the owner persists its shared publication");
+                                let model_writes = owner_persisted
+                                    .as_ref()
+                                    .is_none_or(|previous| copy.revision() >= previous.revision());
                                 assert_eq!(written, model_writes);
-                            }
-                            if model_writes {
-                                owner_persisted = Some(copy.clone());
+                                if model_writes {
+                                    owner_persisted = Some(copy.clone());
+                                }
                             }
                         }
                     }
@@ -719,6 +748,12 @@ fn bolero_checkpoint_owner_history_survives_publish_persist_crash_restore_and_ca
                     }
                     5 => {
                         if let Some(copy) = late_former.as_ref() {
+                            persist_on_owner(
+                                owner_store.as_ref(),
+                                &placement,
+                                copy,
+                                &mut owner_persisted,
+                            );
                             let installed = replica_store
                                 .as_ref()
                                 .assured("the replica store is open")

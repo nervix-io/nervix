@@ -143,7 +143,7 @@ impl OwnedBranch {
     /// Where the state of the branch `key` is placed in the lifetime the node is assigned now.
     fn current_placement(runtime: &Runtime, key: Option<BranchKey>) -> RuntimeStatePlacement {
         runtime
-            .state_placement_for_unit(
+            .run_state_placement_for_unit(
                 &domain(DOMAIN),
                 RuntimeStateKind::WasmProcessor,
                 ModelKind::WasmProcessor,
