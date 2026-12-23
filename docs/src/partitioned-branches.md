@@ -509,26 +509,33 @@ Keys then move one at a time, when they are needed:
   is read far more often than it is written.
 - A record that `REQUIRED WAIT` held in the old partition when its key moved is refused, and its
   source sends it again to the new partition.
-- A key that never reappears expires by its TTL in the unit that holds it.
+- A key that never reappears expires by its TTL, and its state leaves the unit that holds it. An
+  inherited key counts as pending until a record shows which partition its publisher now places it
+  in, so an idle one lets the change finish when it expires. It expires no earlier than one TTL after
+  the change reached its partition or that partition last started again, and not while other keys are
+  still being claimed from there, since a record of it may be on its way to its new partition.
 - An inherited key is found by its origin and epoch. Holding units stay scheduled across later
   topology changes, and a claim takes the newest copy of the key.
 
-The state that moves with a key is its deduplicator keys, its window, its WASM guest state, the
-declared state of its inferencer and its materialized row. A parametrizer none of whose graph
-nodes keeps such state has nothing to move: its new count applies at once, with no transition.
+What moves with a key is its branch's lifetime, its deduplicator keys, its window, its WASM guest
+state, the declared state of its inferencer and its materialized row. The parametrizer's own
+partitions hold the lifetimes, so every count change begins a transition, even when no graph node
+keeps state per key.
 
 Once no unit holds or claims a key outside its partition, the leader retires the transition: the
-holding units end and `previous partitions` disappears from `DESCRIBE PARAMETRIZER`. Until then a
-further count change is refused, so every key has exactly one unit that may hold it outside its
-partition. [Changing the partition count](relay.md#changing-the-partition-count) shows the commands
-and the progress report, and
+holding units end and `previous partitions` disappears from `DESCRIBE PARAMETRIZER`. Every partition
+then works as it did before the change, and a new key is placed without asking any other. Until then
+a further count change is refused, so a direct parametrizer's key has exactly one unit that may hold
+it outside its partition. [Changing the partition count](relay.md#changing-the-partition-count)
+shows the commands and the progress report, and
 [Partition transitions and key claims](data-plane-concurrency.md#partition-transitions-and-key-claims)
 gives the protocol and its bounds.
 
 ## Guarantees And Failures
 
 - **One owner.** Each unit has one primary owner at a time, and each key has one partition at a
-  time. During a repartition exactly one unit may hold a key outside its partition.
+  time. During a repartition exactly one unit may hold a direct parametrizer's key outside its
+  partition. An inherited key can lie in several, and a claim takes its newest copy.
 - **Order.** One key's records pass through one owner on each relay and one emitter instance, in
   order, with the publishing exceptions [Emitter instances](emitters.md#emitter-instances) lists.
   Records of different partitions have no order between them.

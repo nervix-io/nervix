@@ -20,7 +20,8 @@ until the unit of its new partition claims it, which a record of the key or an o
 unit starts, and the parametrizer's epoch keeps its transition
 while any unit still holds, claims or parks a key outside its partition. The leader retires the
 transition as soon as the nodes that run the parametrizer's keyed units answer that none does, as
-[Changing The Partition Count](relay.md#changing-the-partition-count) describes. [Partition
+[Changing The Partition Count](relay.md#changing-the-partition-count) describes. The owner of each
+partition then drops everything it kept for the transition. [Partition
 transitions and key claims](data-plane-concurrency.md#partition-transitions-and-key-claims)
 describes how a key moves.
 

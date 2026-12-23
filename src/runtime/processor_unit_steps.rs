@@ -32,7 +32,7 @@
 use std::future::Future;
 
 use nervix_interconnect::{PartitionClaimOutcome, RemoteOperationFailure};
-use nervix_primitives::task::AbortOnDropHandle;
+use nervix_primitives::task::{AbortOnDropHandle, Cancelled};
 
 use super::{
     processor_branch_task::*,
@@ -295,13 +295,9 @@ impl UnitSteps {
             Lane::Branches => *branches = None,
             Lane::AtRest => *at_rest = None,
         }
-        match ended {
-            Ok(done) => Some(done),
-            Err(ended) => match ended.try_into_panic() {
-                Ok(panic) => std::panic::resume_unwind(panic),
-                Err(_cancelled) => None,
-            },
-        }
+        // A cancelled step has no outcome; a step's panic never arrives here, since its join
+        // re-raises it.
+        ended.ok()
     }
 }
 
@@ -321,9 +317,7 @@ impl RunningStep {
     }
 
     /// The end of the step in `slot`, pending while the slot is empty.
-    async fn ended(
-        slot: &mut Option<Self>,
-    ) -> Result<StepDone, nervix_primitives::task::JoinError> {
+    async fn ended(slot: &mut Option<Self>) -> Result<StepDone, Cancelled> {
         match slot {
             Some(step) => (&mut step.task).await,
             None => std::future::pending().await,

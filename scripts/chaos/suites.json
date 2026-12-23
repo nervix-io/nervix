@@ -595,6 +595,13 @@
           "run": ["restore-volume"]
         },
         {
+          "id": "traded-keys",
+          "shard": 10,
+          "budget_minutes": 12,
+          "note": "a chaos reproduction of Branch Ownership 14; budget estimated before the first CI measurement",
+          "run": ["traded-keys", "--nodes", "3"]
+        },
+        {
           "id": "database-failure-node-volume",
           "shard": 5,
           "budget_minutes": 20,
@@ -808,6 +815,20 @@
           "run": ["stopped-intake", "--nodes", "3"]
         },
         {
+          "id": "stopped-poll-1",
+          "shard": 6,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of samples lost by a STOP while their ingestor still read them",
+          "run": ["stopped-poll", "--nodes", "1"]
+        },
+        {
+          "id": "stopped-poll-3",
+          "shard": 7,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of samples lost by a STOP while their ingestor still read them",
+          "run": ["stopped-poll", "--nodes", "3"]
+        },
+        {
           "id": "correlator-comparison",
           "shard": 17,
           "budget_minutes": 12,
@@ -895,6 +916,13 @@
           "budget_minutes": 24,
           "note": "the holding units lose their state without a replica; budget estimated before the first CI measurement",
           "run": ["repartition", "--fault", "holder-crash", "--state-replicas", "0"]
+        },
+        {
+          "id": "new-keys",
+          "shard": 18,
+          "budget_minutes": 12,
+          "note": "a chaos reproduction of Branch Ownership 14; budget estimated before the first CI measurement",
+          "run": ["new-keys", "--nodes", "3"]
         },
         {
           "id": "database-failure-consensus-volume",

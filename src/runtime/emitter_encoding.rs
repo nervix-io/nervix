@@ -265,12 +265,6 @@ impl EmitterConnectorContext {
                          semaphore admits no more work as the node stops",
                         self.emitter.as_str()
                     ))),
-                ExecutionError::JobPanicked { .. } => Err(error
-                    .change_context(EmitterRuntimeError::EncodeBatch)
-                    .attach_printable(format!(
-                        "emitter '{}' encoding panicked behind the data-path semaphore",
-                        self.emitter.as_str()
-                    ))),
             },
         }
     }

@@ -87,6 +87,7 @@ impl RuntimeIngestorHost {
         poll: IngestorPoll,
         intake_batch: NonZeroUsize,
     ) -> IngestorIntakeResult<PollIntake> {
+        self.pause_before_intake_if_armed().await;
         let in_hand = self.count_in_hand();
         let IngestorPoll {
             answer,
