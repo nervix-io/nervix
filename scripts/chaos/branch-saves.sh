@@ -150,6 +150,53 @@ branch_saves_set_interval() {
     branch_saves_hold
 }
 
+# A node named node-N runs in the Compose service nervix-N.
+branch_saves_host() {
+    printf 'nervix-%s\n' "${1#node-}"
+}
+
+# True once exactly one node owns the parametrizer's partition, which FILE then names. Every node's
+# metrics go to DIR, and only the owner of the partition counts its live branches, so a branch must
+# be live.
+branch_saves_partition_owned() {
+    local dir="$1"
+    local file="$2"
+    capture_all_metrics "${dir}" || return 1
+    local owners=()
+    local node branches
+    for node in "${node_names[@]}"; do
+        branches="$(metric_value "${dir}/metrics-$(branch_saves_host "${node}").txt" nervix_branches \
+            "domain=\"${branch_saves_domain}\"" "parametrizer=\"${branch_saves_parametrizer}\"")" || return 1
+        if [[ -n "${branches}" && "${branches}" != 0 ]]; then
+            owners+=("${node}")
+        fi
+    done
+    ((${#owners[@]} == 1)) || return 1
+    printf '%s\n' "${owners[0]}" >"${file}"
+}
+
+# Moves the graph nodes NODES names onto NODE. CASE_DIR keeps the answer as STEP.
+branch_saves_relocate() {
+    local case_dir="$1"
+    local step="$2"
+    local node="$3"
+    local nodes="$4"
+    branch_saves_cli "RELOCATE ${nodes} ONTO NODE ${node} IGNORE PREFERENCES;" \
+        >"${case_dir}/${step}.txt" 2>&1 \
+        || recovery_fail product "the RELOCATE of ${nodes} was refused; see ${branch_saves_scenario}/${step}.txt"
+}
+
+# True when DESCRIBE reports that OWNER runs the window and, when REPLICA is named, that exactly this
+# node keeps its copy. FILE keeps the answer.
+branch_saves_window_on() {
+    local file="$1"
+    local owner="$2"
+    local replica="${3:-}"
+    branch_saves_cli "DESCRIBE WINDOW PROCESSOR ${branch_saves_window};" >"${file}" 2>&1 || return 1
+    grep -Fxq "owner: ${owner}" "${file}" || return 1
+    [[ -z "${replica}" ]] || grep -Fxq "replicas: ${replica}" "${file}"
+}
+
 # Keeps what the window holds for each branch, and the branches the parametrizer lists, as LABEL.
 # The observation is evidence for the verdict's reader and never judged: a refused read is kept too.
 branch_saves_observe() {
@@ -195,6 +242,22 @@ branch_saves_read_ledgers() {
     "${script_dir}/verify-ledger.sh" "${case_dir}/expected-totals.ndjson" "${case_dir}/totals.ndjson" \
         "${case_dir}/totals.json" >"${case_dir}/totals.txt" 2>&1 || status=$?
     ((status <= 1)) || recovery_fail observation 'the result ledger could not be verified'
+}
+
+# Judges a window that takes three readings at a time by its results alone, into
+# CASE_DIR/verdict.json: the results are exactly what the accepted readings call for. Records each
+# symptom as a finding.
+branch_saves_judge_readings() {
+    local case_dir="$1"
+    branch_saves_read_ledgers "${case_dir}" "${script_dir}/window-readings-expected.jq"
+    jq -nc --slurpfile accepted "${case_dir}/accepted.ndjson" --slurpfile totals "${case_dir}/totals.ndjson" \
+        -f "${script_dir}/window-readings-lost.jq" >"${case_dir}/lost.json" \
+        || recovery_fail observation 'the readings the window passed over could not be read'
+    jq -n --arg scenario "${branch_saves_scenario}" --slurpfile totals "${case_dir}/totals.json" \
+        --slurpfile lost "${case_dir}/lost.json" -f "${script_dir}/verify-window-readings.jq" \
+        >"${case_dir}/verdict.json" \
+        || recovery_fail observation "could not judge the ${branch_saves_scenario} evidence"
+    branch_saves_report "${case_dir}"
 }
 
 # Records the symptoms of CASE_DIR/verdict.json as the run's, each one as a finding.

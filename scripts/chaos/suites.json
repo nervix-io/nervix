@@ -939,6 +939,13 @@
           "run": ["moved-branch", "--nodes", "3"]
         },
         {
+          "id": "reverted-schema",
+          "shard": 16,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of a replica that got no more copies after a schema change was taken back",
+          "run": ["reverted-schema"]
+        },
+        {
           "id": "held-rows",
           "shard": 15,
           "budget_minutes": 12,
