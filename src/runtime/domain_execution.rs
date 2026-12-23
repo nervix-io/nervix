@@ -486,6 +486,9 @@ pub(super) struct RuntimeDomainState {
     /// what the installed revision commits for them, such as the partitions of a unit. It holds
     /// one value, how many revisions it announced, so a burst of installations wakes a waiter once.
     pub(super) installed_revisions: watch::Sender<u64>,
+    /// The turn this node's processor units take to offer a key they hold outside its partition, so
+    /// that one offer of the domain is under way here at a time.
+    pub(super) partition_offer_turn: super::partition_key_offers::PartitionOfferTurn,
 }
 
 impl RuntimeDomainState {
@@ -690,6 +693,7 @@ impl Runtime {
                     progress: watch::channel(None).0,
                     stop_teardown: super::domain_stop::StopTeardown::of(state),
                     installed_revisions: watch::channel(0).0,
+                    partition_offer_turn: Default::default(),
                 }
             });
             if entry.lifecycle_revision > revision {

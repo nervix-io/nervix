@@ -333,7 +333,9 @@ restoring under a different group count uses it.
 `ALTER PARAMETRIZER ... SET PARTITIONS INHERITED` and
 `ALTER PARAMETRIZER ... SET PARTITIONS n INHERITED` select automatic or grouped inheritance. As with
 a direct recount, an operator must let an ongoing key transition settle before changing the
-declaration again. Topology observations can advance while idle keys remain retained; their holding
+declaration again. A key whose records show its new partition but never reach one of its processors
+is [handed over without a record](relay.md#changing-the-partition-count), so it does not hold the
+transition open. Topology observations can advance while idle keys remain retained; their holding
 units remain scheduled until those keys are claimed or expire.
 
 Backups capture the observed topology, current and retained partition epochs, holding units and

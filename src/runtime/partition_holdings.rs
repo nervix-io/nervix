@@ -36,8 +36,8 @@ use nervix_interconnect::{
     UnitPartitionHoldings,
 };
 use nervix_models::{
-    BranchKeyFingerprint, DomainName, DomainNodeRef, DomainNodeUnitRef, ModelKind, NodeUnitRef,
-    ParametrizerName, PartitionEpochNumber, RelayName, Unit, UnitPartitionCounts,
+    BranchKeyFingerprint, DomainName, DomainNodeRef, DomainNodeUnitRef, ModelKind, NodeRef,
+    NodeUnitRef, ParametrizerName, PartitionEpochNumber, RelayName, Unit, UnitPartitionCounts,
 };
 use nervix_primitives::{
     collections::DashMap,
@@ -226,6 +226,44 @@ impl PartitionHoldingsRegistry {
     fn get(&self, unit: &DomainNodeUnitRef) -> Option<StdArc<UnitHoldings>> {
         let published = self.units.get(unit)?;
         Some(published.value().load_full())
+    }
+
+    /// The next key after `after` that `unit` holds outside its partition in `epoch`, in
+    /// fingerprint order.
+    pub(super) fn next_misplaced(
+        &self,
+        unit: &DomainNodeUnitRef,
+        epoch: PartitionEpochNumber,
+        after: Option<BranchKeyFingerprint>,
+    ) -> Option<(BranchKeyFingerprint, BranchKey)> {
+        let holdings = self.get(unit)?;
+        if holdings.epoch != epoch {
+            return None;
+        }
+        let lower = match after {
+            Some(after) => std::ops::Bound::Excluded(after),
+            None => std::ops::Bound::Unbounded,
+        };
+        let (fingerprint, held) = holdings
+            .misplaced
+            .range::<_, BranchKeyFingerprint>((lower, std::ops::Bound::Unbounded))
+            .next()?;
+        Some((*fingerprint, held.key.clone()))
+    }
+
+    /// Whether `unit` still holds the key of `fingerprint` outside its partition in `epoch`.
+    pub(super) fn misplaces(
+        &self,
+        unit: &DomainNodeUnitRef,
+        epoch: PartitionEpochNumber,
+        fingerprint: &BranchKeyFingerprint,
+    ) -> bool {
+        match self.get(unit) {
+            Some(holdings) => {
+                holdings.epoch == epoch && holdings.misplaced.contains_key(fingerprint)
+            }
+            None => false,
+        }
     }
 
     /// The holdings every unit of `parametrizer`'s entities in `domain` publishes in `epoch`.
@@ -493,6 +531,11 @@ impl HoldingsTracker {
         }
     }
 
+    /// Whether the unit holds a key outside its partition.
+    pub(super) fn holds_misplaced(&self) -> bool {
+        !self.misplaced.is_empty()
+    }
+
     pub(super) fn needs_confirmation(&self, key: &Option<BranchKey>) -> bool {
         match key {
             Some(key) => self.misplaced.contains_key(&key.fingerprint()),
@@ -521,9 +564,10 @@ impl HoldingsTracker {
         self.publication.observe_claimed(&self.parametrizer, keys);
     }
 
-    /// Drops `key`, which this unit no longer holds.
-    pub(super) fn left(&mut self, key: &BranchKey) {
-        self.misplaced.remove(&key.fingerprint());
+    /// Drops `key`, which this unit no longer holds, and reports whether it lay outside its
+    /// partition.
+    pub(super) fn left(&mut self, key: &BranchKey) -> bool {
+        self.misplaced.remove(&key.fingerprint()).is_some()
     }
 
     /// Drops every key `holds` says this unit no longer holds, and reports whether any was.
@@ -737,6 +781,28 @@ impl Runtime {
         }
     }
 
+    /// The command channel of the processor unit `unit` of `entity`, while this node runs it.
+    pub(super) fn processor_unit_commands(
+        &self,
+        domain: &DomainName,
+        entity: &NodeRef,
+        unit: Unit,
+    ) -> Result<nervix_primitives::sync::mpsc::Sender<ProcessorNodeCommand>, RemoteOperationFailure>
+    {
+        let subject = || RemoteOperationSubject::Entity {
+            domain: domain.clone(),
+            entity: entity.clone(),
+        };
+        let Some(execution) = self.inner.executions.get(domain) else {
+            return Err(RemoteOperationFailure::unavailable(subject()));
+        };
+        let unit = NodeUnitRef::new(entity.clone(), unit);
+        match execution.node_tasks.get(&unit) {
+            Some(task) => Ok(task.commands.clone()),
+            None => Err(RemoteOperationFailure::not_ready(subject())),
+        }
+    }
+
     /// Hands one claim step to the owner of the holding unit it names: the processor unit's
     /// supervisor, or the materialized relay unit's state task.
     async fn answer_partition_claim(
@@ -762,16 +828,8 @@ impl Runtime {
                 .answer_parametrizer_partition_claim(&subject, key, step)
                 .await;
         }
-        let commands = {
-            let Some(execution) = self.inner.executions.get(&subject.domain) else {
-                return Err(RemoteOperationFailure::unavailable(entity_subject()));
-            };
-            let unit = NodeUnitRef::new(subject.entity.clone(), subject.holder);
-            let Some(task) = execution.node_tasks.get(&unit) else {
-                return Err(RemoteOperationFailure::not_ready(entity_subject()));
-            };
-            task.commands.clone()
-        };
+        let commands =
+            self.processor_unit_commands(&subject.domain, &subject.entity, subject.holder)?;
         let (response, receiver) = nervix_primitives::sync::oneshot::channel();
         let request = HolderKeyRequest {
             epoch: subject.epoch,

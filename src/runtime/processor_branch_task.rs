@@ -32,7 +32,7 @@ use super::{
     materialized_read::MaterializedStateWait,
     processor_branch_events::{BranchCommands, beside_commands},
     processor_partition_moves::{
-        ClaimProgress, ClaimProgressOutcome, HolderKeyRequest, HolderStepStart,
+        ClaimProgress, ClaimProgressOutcome, HolderKeyRequest, HolderStepStart, OfferedKey,
         ProcessorBranchSlot, ProcessorBranches, ProcessorPartitionMoves, begin_holder_step,
         finish_forget, finish_release,
     },
@@ -234,6 +234,9 @@ pub(super) enum ProcessorNodeCommand {
     PartitionKey(HolderKeyRequest),
     /// A claim task this unit started reports its progress.
     PartitionClaim(ClaimProgress),
+    /// The holder of a key that belongs to this unit now offers it, because the key is in use and
+    /// no record of it reaches this unit.
+    PartitionOffer(OfferedKey),
     /// The partition transition of the unit's parametrizer retired: every key lies in its
     /// partition, so the unit stops claiming keys and runs the input it parked.
     PartitionTransitionRetired,
@@ -473,11 +476,17 @@ enum WaitingEvent {
 
 impl WaitingEvent {
     /// Whether the event goes on beside a key's first branch that waits to be built: a due
-    /// maintenance wake, or a force-flush the supervisor never takes part in.
+    /// maintenance wake, a force-flush the supervisor never takes part in, or an offered key.
     fn goes_beside_a_build(&self) -> bool {
         match self {
             Self::Relay {
                 event: RelayInteractionEvent::Wake | RelayInteractionEvent::ForceFlush(_),
+                ..
+            }
+            // An offer that comes during a build is declined, which changes nothing.
+            | Self::Relay {
+                event:
+                    RelayInteractionEvent::Command(ProcessorNodeCommand::PartitionOffer(_)),
                 ..
             } => true,
             Self::Relay { .. } | Self::Input(_) | Self::Inputs(_) | Self::Command(_) => false,

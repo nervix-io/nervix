@@ -86,6 +86,7 @@ fn installed_claim(key: &BranchKey, incarnation: u64) -> ClaimProgress {
             incarnation,
             last_activity: Timestamp::from_unix_nanos(1_000),
         }),
+        offer: None,
     }
 }
 
@@ -644,7 +645,9 @@ impl<'unit> DrivenClaims<'unit> {
             "the save stores the lifecycle, found {saved:?}"
         );
         assert!(
-            !self.moves.lifecycle_saved(&self.unit.domain, saved),
+            !self
+                .moves
+                .lifecycle_saved(&self.unit.domain, saved, &self.instances),
             "a stored lifecycle asks for no snapshot"
         );
     }
@@ -855,6 +858,7 @@ async fn a_claim_whose_save_failed_waits_for_the_units_own_snapshot() {
         Some(LifecycleSaveEnd::Failed(Report::new(
             BranchLruSnapshotError::Persist { lsm: 1 },
         ))),
+        &claims.instances,
     );
     assert!(!snapshot_due, "the unit's snapshot comes in its own time");
     claims.store_owed();
@@ -876,7 +880,9 @@ async fn a_claim_whose_save_failed_waits_for_the_units_own_snapshot() {
         &mut persisted,
     )
     .expect("the unit's own snapshot stores the lifecycle");
-    claims.moves.observe_stored_lifecycle(persisted);
+    claims
+        .moves
+        .observe_stored_lifecycle(persisted, &claims.instances);
     assert_eq!(unit.stored(), named_branches(&[&beta]));
     assert_eq!(claims.settle(&beta).await, vec![20]);
 }
@@ -1672,3 +1678,10 @@ async fn a_dropped_unit_releases_the_input_of_a_claim_that_waits_for_its_lifecyc
     );
     assert_eq!(unit.stored(), None, "a dropped unit stores nothing");
 }
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_key_offer_tests.rs"]
+mod key_offers;

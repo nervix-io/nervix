@@ -1051,7 +1051,8 @@ the loop:
 - a WASM reset's preparation, which stops each branch the reset selects and builds its fresh guest,
   and the confirmations its commit waits for: the replicas' copy of the recreated branch lifecycle
   and each fresh branch's first save;
-- a claimant's release of a key, which stops the key's branch, and its forget of a key whose branch
+- a claimant's release of a key, which stops the key's branch (a release at rest has a lane of its
+  own, so it never holds back another step), and its forget of a key whose branch
   runs here again ([Partition transitions and key claims](#partition-transitions-and-key-claims));
 - the branch stops of an expiry scan and of an eviction to the branch limit.
 
@@ -2843,6 +2844,43 @@ A materialized read of a key whose row may still lie in its holder reads the key
 current count, then the holder, then the current unit again. The holder's row is the value that was
 current before the claim, so the read is ordered before the claim's first write; `REQUIRED SKIP`
 and defaults apply only once all three reads miss.
+
+#### Keys whose records never arrive
+
+A record starts a processor's claim. A key whose records all stop before the processor, at a filter
+for example, would neither be claimed nor expire. The unit that holds such a key offers it to the
+unit the current count places it in:
+
+1. **When a key is offered.** The holder offers a key only while the partition table of the current
+   count names it, which means it is in use. A key nobody uses leaves the table by `TTL` and expires
+   in its holder without moving. So the holder waits for one `TTL` of domain time since its first
+   expiry scan, plus one more scan, and then offers after each scan. Under an inherited count a
+   table that names the key with an origin of the current epoch proves that a record showed its
+   partition, and the holder offers from its first scan on. The holder itself can be that partition:
+   the offer then makes it confirm the key and tell older copies to forget it.
+2. **One at a time.** The units of one node and domain share one turn, held from before an offer is
+   sent until it ends. The claims that offers start are bounded by the nodes that hold keys. The
+   offers walk the holder's published holdings in fingerprint order and collect no keys.
+3. **What the claimant does.** It takes an offer as its own work, counted before it reads whether it
+   is frozen, paused, gated or in a WASM state reset. In each of those it declines. A drain
+   or a backup's cut therefore either waits for an offered claim or keeps it from starting. The claim
+   takes the ordinary steps, except that it asks for a release *at rest*. The holder refuses that
+   release at once while the branch has work or another step holds it, so nothing waits for it. The
+   claimed branch's build never holds the unit's input either.
+4. **When a record arrives meanwhile.** It parks behind the claim in flight, as behind any other. If
+   the offered claim fails, the parked record starts an ordinary claim at once, without a back-off.
+   Without a record the claimant drops the claim, and the holder offers the key after a later scan.
+5. **Forgetting.** The claimant answers that the holder keeps its copy. A round that kept a key is
+   followed by one more round at once. The first repeated offer makes the claimant store its
+   lifecycle, once for every key it took over, and it answers *forget* only when a stored lifecycle
+   names the key.
+
+A WASM state reset gives up the offered claims in flight when it prepares or publishes: none of them
+installs state that the reset would miss. A released key whose guest state belongs to a replaced
+generation is handed over without that state, and its guest begins afresh.
+
+`shuttle_an_offered_keys_holder_forgets_it_only_after_a_stored_lifecycle_names_it` races a repeated
+offer with a record of the key and the save of the unit's lifecycle.
 
 A key that never reappears expires by TTL in its holding unit. While a transition lasts the leader
 reads every unit's holdings and, once no unit holds or claims a key, commits the retired epoch. No

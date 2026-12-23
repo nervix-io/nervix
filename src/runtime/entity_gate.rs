@@ -1881,6 +1881,17 @@ impl Runtime {
         holds
     }
 
+    /// Whether an operation keeps a gate in front of `unit` of `domain` on this node: a planned
+    /// move, a change of the model or a WASM state reset. The operation is registered before it
+    /// drains, so a unit that counts its work first and reads this afterwards starts nothing the
+    /// drain does not see.
+    pub(super) fn gates_unit(&self, domain: &DomainName, unit: &NodeUnitRef) -> bool {
+        self.inner.entity_gate_holds.iter().any(|entry| {
+            let scope = entry.value().scope();
+            scope.domain == *domain && scope.targets.contains(unit)
+        })
+    }
+
     /// The hold the planned move of `coordination` keeps on this node, when it keeps one.
     pub(crate) fn ownership_hold(
         &self,

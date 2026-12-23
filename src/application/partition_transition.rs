@@ -31,8 +31,8 @@ use error_stack::{Report, ResultExt as _};
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use meticulous::OptionExt as _;
 use nervix_interconnect::{
-    PartitionTransitionAnswer, PartitionTransitionRequest, PartitionTransitionResponse,
-    UnitPartitionHoldings,
+    PartitionKeyOfferRequest, PartitionKeyOfferResponse, PartitionTransitionAnswer,
+    PartitionTransitionRequest, PartitionTransitionResponse, UnitPartitionHoldings,
 };
 use nervix_models::{
     BranchShares, ClusterNodeName, CreateParametrizer, DescribeParametrizer, DomainName,
@@ -527,8 +527,9 @@ impl SessionServiceImpl {
 
 impl SessionServiceImpl {
     /// Answers a peer's partition-transition requests from this node's runtime: a holder's
-    /// release or forget of one key, a catalog page of the keys one unit holds for a claimant, and
-    /// the holdings of every unit of a parametrizer this node owns.
+    /// release or forget of one key, a catalog page of the keys one unit holds for a claimant, the
+    /// holdings of every unit of a parametrizer this node owns, and a key a holder offers a unit of
+    /// this node.
     pub(super) fn register_partition_transition_handler(
         &self,
     ) -> error_stack::Result<(), AppError> {
@@ -543,6 +544,22 @@ impl SessionServiceImpl {
                             .inner
                             .runtime
                             .answer_partition_transition(request)
+                            .await,
+                    }
+                }
+            })
+            .change_context(AppError::RegisterInterconnectRequestHandler)?;
+        let service = self.clone();
+        self.inner
+            .interconnect
+            .register_handler::<PartitionKeyOfferRequest, _, _>(move |_context, request| {
+                let service = service.clone();
+                async move {
+                    PartitionKeyOfferResponse {
+                        result: service
+                            .inner
+                            .runtime
+                            .answer_partition_key_offer(request)
                             .await,
                     }
                 }

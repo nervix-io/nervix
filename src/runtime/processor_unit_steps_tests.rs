@@ -677,6 +677,21 @@ impl Holder {
             "a waiting step is not answered yet"
         );
     }
+
+    /// Takes a release of `key` at rest, which never waits: the holder is not ready for it.
+    fn assert_refused_at_rest(
+        &self,
+        instances: &mut ProcessorBranches,
+        steps: &mut UnitSteps,
+        key: &Option<BranchKey>,
+    ) {
+        let (request, answer) = self.request(key, PartitionClaimStep::ReleaseAtRest);
+        let refused = self.answer_at_once(instances, steps, false, request, answer);
+        assert!(
+            refused.is_err(),
+            "a release at rest does not wait for a running step"
+        );
+    }
 }
 
 /// A holder answers at once every step that needs no running branch stopped: a restoring unit and
@@ -765,6 +780,7 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
         &changing,
         "a key another step is changing waits for that step",
     );
+    holder.assert_refused_at_rest(&mut instances, &mut steps, &changing);
     steps.start_branch_step(StepReach::Branches, endless_step());
     holder.assert_release_waits(
         &mut instances,
@@ -788,6 +804,7 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
         &running,
         "a running key waits while a reset reaches it",
     );
+    holder.assert_refused_at_rest(&mut instances, &mut steps, &running);
     let mut steps = UnitSteps::new();
     steps.start_unit_step(StepReach::WholeUnit, endless_step());
     holder.assert_release_waits(
@@ -796,6 +813,7 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
         &absent,
         "every key waits while a checkpoint visits every branch",
     );
+    holder.assert_refused_at_rest(&mut instances, &mut steps, &absent);
 }
 
 /// A claimant's forget of a key whose branch runs here again stops that branch as a step; the key

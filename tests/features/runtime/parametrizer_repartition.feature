@@ -4,8 +4,9 @@ Feature: Changing a running parametrizer's partition count
   domain. New partitions start at once, and a key that lands in another partition under the new
   count keeps its state: the first record that reaches its new partition claims the key from the
   partition that holds it, which finishes the key's pending work and hands over every state
-  component the key has. A key that never reappears expires in its old partition, and the epoch
-  retires once no partition holds a key outside its place. Under four partitions eta and gamma
+  component the key has. A key still in use whose records never reach a processor is handed over
+  without a record, one TTL after the change. A key that never reappears expires in its old
+  partition, and the epoch retires once no partition holds a key outside its place. Under four partitions eta and gamma
   lie in partition 0 and 1 and stay there under eight; beta, lambda, xi and kappa lie in
   partitions 1, 2, 0 and 3 and move to 5, 6, 4 and 7. Under eight they lie in 5, 6, 4 and 7 and
   move back under four.

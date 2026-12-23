@@ -27,7 +27,8 @@ use crate::runtime::processor_partition_moves::HolderKeyRequest;
 /// every permit held does.
 async fn until_a_batch_waits_for_the_data_class(executor: &Executor) {
     timeout(WAIT, async {
-        while executor.snapshot().data_path.waiting == 0 {
+        // The job that fills the place has one more of its kind waiting behind it.
+        while executor.snapshot().data_path.waiting < 2 {
             sleep(Duration::from_millis(10)).await;
         }
     })
@@ -226,6 +227,28 @@ async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
         .await
         .expect("the input queues");
     until_a_batch_waits_for_the_data_class(&executor).await;
+    // Nothing waits for a key released at rest, so its busy branch goes on and the claimant is
+    // refused at once.
+    let (response, refused) = oneshot::channel();
+    processor
+        .commands
+        .send(ProcessorNodeCommand::PartitionKey(HolderKeyRequest {
+            epoch: transition.epoch,
+            key: alpha.clone(),
+            step: PartitionClaimStep::ReleaseAtRest,
+            response,
+        }))
+        .await
+        .expect("the processor takes the claimant's release at rest");
+    let refused = timeout(WAIT, refused)
+        .await
+        .expect("a busy branch does not hold back the answer")
+        .expect("the processor keeps the claimant's response");
+    assert!(
+        refused.is_err(),
+        "a branch at work is not released at rest, found {refused:?}"
+    );
+    until_inspected(&processor, &[alpha.clone(), beta.clone()]).await;
     let (response, released) = oneshot::channel();
     processor
         .commands
