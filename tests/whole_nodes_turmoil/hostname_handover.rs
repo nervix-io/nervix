@@ -78,15 +78,14 @@ impl Owner {
     }
 }
 
-/// The definitions both domains share. Every unit runs on `node`, whose relay takes what its own
-/// ingestors accept, cut off or not.
+/// The definitions both domains share, with every unit on `node`.
 fn definitions(node: &str) -> String {
     format!(
         "CREATE SCHEMA request ( tag I64 );
          CREATE WIRE JSON SCHEMA request_wire MODE STRICT ( tag integer );
          CREATE WIRE JSON CODEC request_codec FROM WIRE SCHEMA request_wire TO SCHEMA request;
          CREATE RELAY requests SCHEMA request UNPARAMETRIZED;
-         CREATE PLACEMENT returning_node DOMAIN WIDE REQUIRE NODES WHERE node.name = '{node}';
+         CREATE PLACEMENT one_node DOMAIN WIDE REQUIRE NODES WHERE node.name = '{node}';
          CREATE VHOST edge {HOSTNAME};"
     )
 }
@@ -285,12 +284,15 @@ pub(super) async fn hostname_handover_plan(
     for domain in ["handover_orders", "handover_billing"] {
         command(session, &format!("CREATE UNPACED DOMAIN {domain};")).await?;
     }
+    // The relay of orders is on the node that is cut off, so it takes what that node accepts even
+    // then. The relay of billing is on a node that stays, since a start waits for every unit to have
+    // a live node.
     let mut orders = definitions(returning_host);
     orders.push_str(&endpoint("WEBSOCKETS", "shared"));
     orders.push_str(&endpoint("HTTP", "given"));
     change(session, "handover_orders", &orders).await?;
     command(session, "START;").await?;
-    let mut billing = definitions(returning_host);
+    let mut billing = definitions(other_host);
     billing.push_str(&endpoint("HTTP", "shared"));
     billing.push_str(&endpoint("HTTP", "claimed"));
     change(session, "handover_billing", &billing).await?;
