@@ -1601,6 +1601,7 @@ fn describe_streams() -> Vec<(&'static str, u64, ReplyBody)> {
                     state_bytes: u64::MAX,
                     sessions: 2,
                     session_bytes: 268_435_456,
+                    run_bytes: 65_536,
                     published_revision: Some(u64::MAX),
                     persisted_revision: None,
                     replicas: vec![
@@ -3401,11 +3402,12 @@ fn render_describe_record(id: u64, record: &crate::DescribeRecord, lines: &mut V
                 DescribeUnitResult::Inferencer(summary) => {
                     lines.push(format!(
                         "DESCRIBE_INFERENCER branches={} state_bytes={} sessions={} \
-                         session_bytes={} published_revision={} persisted_revision={}",
+                         session_bytes={} run_bytes={} published_revision={} persisted_revision={}",
                         summary.branches,
                         summary.state_bytes,
                         summary.sessions,
                         summary.session_bytes,
+                        summary.run_bytes,
                         optional_text(summary.published_revision),
                         optional_text(summary.persisted_revision)
                     ));

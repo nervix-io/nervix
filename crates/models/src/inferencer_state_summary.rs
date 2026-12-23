@@ -31,11 +31,15 @@ pub struct InferencerReplicaProgress {
 pub struct InferencerStateSummary {
     pub branches: u64,
     pub state_bytes: u64,
-    /// Model sessions the unit's branches have loaded. A branch loads its own on its first batch.
+    /// Loaded model sessions the unit's branches run, each once: a node loads one session of a
+    /// model for every branch that runs it, of any unit or inferencer.
     pub sessions: u64,
-    /// Native memory those sessions hold: their models and the working memory they retain. It
-    /// leaves out the tensors counted in `state_bytes`.
+    /// Native memory those sessions hold: the model, its graph and kernels and, for a session that
+    /// keeps its working memory, its pool, with the state tensors its runs returned. A session
+    /// that other units or inferencers run too counts in each of their summaries.
     pub session_bytes: u64,
+    /// Working memory of the unit's model runs in progress.
+    pub run_bytes: u64,
     /// Maximum branch-local revision observed at this stage; absent when there was no state.
     pub published_revision: Option<u64>,
     pub persisted_revision: Option<u64>,

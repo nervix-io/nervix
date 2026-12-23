@@ -1848,7 +1848,7 @@ function describeRecordLines(id: bigint, record: wire.DescribeRecord): string[] 
         }
         case wire.DescribeUnitResult.InferencerUnitFacts: {
           const facts = member(unit.result(new wire.InferencerUnitFacts()) as wire.InferencerUnitFacts | null);
-          lines.push(`DESCRIBE_INFERENCER branches=${facts.branches()} state_bytes=${facts.stateBytes()} sessions=${facts.sessions()} session_bytes=${facts.sessionBytes()} published_revision=${optionalNumber(facts.publishedRevision())} persisted_revision=${optionalNumber(facts.persistedRevision())}`);
+          lines.push(`DESCRIBE_INFERENCER branches=${facts.branches()} state_bytes=${facts.stateBytes()} sessions=${facts.sessions()} session_bytes=${facts.sessionBytes()} run_bytes=${facts.runBytes()} published_revision=${optionalNumber(facts.publishedRevision())} persisted_revision=${optionalNumber(facts.persistedRevision())}`);
           for (let r = 0; r < facts.replicasLength(); r += 1) {
             const replica = member(facts.replicas(r));
             lines.push(`DESCRIBE_REPLICA node=${replica.node()} replicated_revision=${optionalNumber(replica.replicatedRevision())}`);
