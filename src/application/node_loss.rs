@@ -284,7 +284,7 @@ impl<T: TopologyChanges, R: RefusalProgress> JudgeWakes<T, R> {
 
 /// Sleeps until `transition`, the instant the standing of a run next changes by silence, or forever
 /// without one.
-async fn until_silence_transition(transition: Option<Instant>) {
+pub(in crate::application) async fn until_silence_transition(transition: Option<Instant>) {
     let Some(transition) = transition else {
         return std::future::pending().await;
     };
