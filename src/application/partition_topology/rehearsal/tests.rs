@@ -3,8 +3,8 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Coverage of when a round fits, of what a round that does not fit leaves out, of the
-//!   order and the overlap of its copies and of the units the nodes take over, and of how the
-//!   leader's readiness to commit bounds it.
+//!   order and the overlap of its copies and of the units the nodes take over, of the room each node
+//!   has for them, and of how the leader's readiness to commit bounds it.
 //! - **Depends on.** The rounds under test and the paused clock.
 //! - **Must not know.** The interconnect, the runtime or consensus.
 
@@ -20,6 +20,9 @@ use nervix_primitives::{
 
 use super::*;
 
+/// How many captures every node but the leading `node-1` has room for.
+const CAPTURES_AT_ONCE: usize = 2;
+
 /// How one round of a scripted cluster goes.
 #[derive(Clone, Copy)]
 struct Round {
@@ -27,8 +30,10 @@ struct Round {
     ready_after: Duration,
     deadline: Duration,
     records: Duration,
-    /// How long each single copy takes.
+    /// How long a copy takes for a reader that gets the whole state.
     copy: Duration,
+    /// How long it takes for one that gets an empty share.
+    empty_copy: Duration,
     /// How long each other step takes through which a node takes a unit over.
     take_over: Duration,
     /// Whether the leader can still commit once every unit is taken over.
@@ -41,6 +46,7 @@ const FITTING: Round = Round {
     deadline: Duration::from_secs(10),
     records: Duration::from_secs(1),
     copy: Duration::from_secs(1),
+    empty_copy: Duration::from_secs(1),
     take_over: Duration::from_secs(1),
     commits_after: true,
 };
@@ -54,11 +60,13 @@ enum Asked {
     },
     Copy {
         unit: Unit,
+        whole: bool,
         from: u64,
         to: u64,
     },
-    /// Every holder read this many shares of what it saved, one for each unit that takes it over.
+    /// Every holder read one of this many shares of what it saved for the recipient.
     Shares {
+        recipient: ClusterNodeName,
         of: u32,
         from: u64,
         to: u64,
@@ -82,10 +90,21 @@ fn records(at: u64, pushed_until: u64) -> Asked {
     Asked::Records { at, pushed_until }
 }
 
-/// The copy of the state of `partition`, made from `from` to `to`.
+/// The copy of the whole state of `partition`, made from `from` to `to`.
 fn copied(partition: u32, from: u64, to: u64) -> Asked {
     Asked::Copy {
         unit: Unit::partition(partition),
+        whole: true,
+        from,
+        to,
+    }
+}
+
+/// The copy of `partition` for a reader that gets an empty share, made from `from` to `to`.
+fn emptied(partition: u32, from: u64, to: u64) -> Asked {
+    Asked::Copy {
+        unit: Unit::partition(partition),
+        whole: false,
         from,
         to,
     }
@@ -93,6 +112,16 @@ fn copied(partition: u32, from: u64, to: u64) -> Asked {
 
 fn node(name: &str) -> ClusterNodeName {
     ClusterNodeName::parse(name).expect("the test name is valid")
+}
+
+/// The shares the holders read for `recipient` from `from` to `to`.
+fn shared(recipient: &str, from: u64, to: u64) -> Asked {
+    Asked::Shares {
+        recipient: node(recipient),
+        of: 3,
+        from,
+        to,
+    }
 }
 
 /// What `on` merged for `partition` from `from` to `to`.
@@ -171,19 +200,32 @@ impl RehearsalStage for ScriptedCluster {
         sleep(self.round().records).await;
     }
 
-    async fn copy_state(&self, copy: &UnitCopy) {
+    fn captures_at_once(&self, owner: &ClusterNodeName) -> Option<usize> {
+        if *owner == node("node-1") {
+            return None;
+        }
+        Some(CAPTURES_AT_ONCE)
+    }
+
+    async fn copy_state(&self, copy: &UnitCopy, share: RehearsedShare) {
         let from = self.seconds(Instant::now());
-        sleep(self.round().copy).await;
+        let (whole, takes) = match share {
+            RehearsedShare::Whole => (true, self.round().copy),
+            RehearsedShare::Empty => (false, self.round().empty_copy),
+        };
+        sleep(takes).await;
         self.record(Asked::Copy {
             unit: copy.unit.unit,
+            whole,
             from,
             to: self.seconds(Instant::now()),
         });
     }
 
-    async fn read_shares(&self, divided: &DividedState) {
+    async fn read_shares(&self, recipient: &ClusterNodeName, divided: &DividedState) {
         let (from, to) = self.take_over_step().await;
         self.record(Asked::Shares {
+            recipient: recipient.clone(),
             of: divided.shares.get(),
             from,
             to,
@@ -219,26 +261,28 @@ fn unit_of(partition: u32) -> NodeUnitRef {
     NodeUnitRef::new(node, Unit::partition(partition))
 }
 
-fn copy_of(partition: u32) -> UnitCopy {
+/// The copy of `partition`, whose state `owner` saved.
+fn copy_on(owner: &str, partition: u32) -> UnitCopy {
     UnitCopy {
         unit: unit_of(partition),
-        owner: node("node-1"),
-        readers: std::num::NonZeroU32::MIN,
+        owner: node(owner),
     }
 }
 
-/// The unit `partition`, which another node hands over as it is.
-fn moves(partition: u32) -> TakenOverUnit {
+/// The unit `partition`, which `node-3` hands over to `to` as it is.
+fn moves(partition: u32, to: &str) -> TakenOverUnit {
     TakenOverUnit {
         unit: unit_of(partition),
-        state: TakenOverState::Moved(copy_of(partition)),
+        nodes: vec![node(to)],
+        state: TakenOverState::Moved(copy_on("node-3", partition)),
     }
 }
 
-/// The unit `partition`, whose state is merged from one share of every running unit.
-fn merges(partition: u32) -> TakenOverUnit {
+/// The unit `partition`, whose state each of `nodes` merges from one share of every running unit.
+fn merges(partition: u32, nodes: &[&str]) -> TakenOverUnit {
     TakenOverUnit {
         unit: unit_of(partition),
+        nodes: nodes.iter().map(|name| node(name)).collect(),
         state: TakenOverState::Merged(Arc::new(DividedState {
             holders: BTreeMap::from([(node("node-1"), vec![unit_of(0)])]),
             shares: std::num::NonZeroU32::new(3).expect("three is not zero"),
@@ -246,21 +290,20 @@ fn merges(partition: u32) -> TakenOverUnit {
     }
 }
 
-/// The units each node takes over.
-fn taken_over<const NODES: usize>(
-    nodes: [(&str, Vec<TakenOverUnit>); NODES],
-) -> BTreeMap<ClusterNodeName, Vec<TakenOverUnit>> {
-    BTreeMap::from(nodes.map(|(name, units)| (node(name), units)))
+/// `readers` readers that go through `copies`.
+fn read_by(readers: u32, copies: Vec<UnitCopy>) -> CopyChain {
+    CopyChain {
+        copies,
+        readers: std::num::NonZeroU32::new(readers).expect("the test names a reader"),
+    }
 }
 
-fn chain(steps: &[&[u32]]) -> CopyChain {
-    let mut chain = CopyChain { steps: Vec::new() };
-    for step in steps {
-        chain
-            .steps
-            .push(step.iter().map(|unit| copy_of(*unit)).collect());
-    }
-    chain
+/// One reader that goes through the state `node-1` saved of `partitions`.
+fn chain(partitions: &[u32]) -> CopyChain {
+    let copies = partitions
+        .iter()
+        .map(|partition| copy_on("node-1", *partition));
+    read_by(1, copies.collect())
 }
 
 fn phase(chains: Vec<CopyChain>) -> CopyPhase {
@@ -271,14 +314,14 @@ fn phase(chains: Vec<CopyChain>) -> CopyPhase {
 /// over in. Returns what the cluster was asked for, ordered by round, and how many seconds the
 /// rehearsal took.
 async fn rehearse(rounds: Vec<Round>, copies: &[CopyPhase]) -> (Vec<Asked>, u64) {
-    rehearse_handoff(rounds, copies, &BTreeMap::new()).await
+    rehearse_handoff(rounds, copies, &[]).await
 }
 
 /// The same for a handoff in which the nodes take `taken_over` over.
 async fn rehearse_handoff(
     rounds: Vec<Round>,
     copies: &[CopyPhase],
-    taken_over: &BTreeMap<ClusterNodeName, Vec<TakenOverUnit>>,
+    taken_over: &[TakenOverUnit],
 ) -> (Vec<Asked>, u64) {
     let scripted = rounds.len();
     let (asked, mut asking) = mpsc::unbounded_channel();
@@ -311,7 +354,7 @@ async fn each_part_of_a_round_has_the_whole_deadline() {
         copy: Duration::from_secs(4),
         ..FITTING
     };
-    let copies = [phase(vec![chain(&[&[0]])]), phase(vec![chain(&[&[0]])])];
+    let copies = [phase(vec![chain(&[0])]), phase(vec![chain(&[0])])];
 
     let (asked, took) = rehearse(vec![round], &copies).await;
 
@@ -330,7 +373,7 @@ async fn a_round_whose_records_take_too_long_copies_nothing_and_begins_again() {
         records: Duration::from_secs(25),
         ..FITTING
     };
-    let copies = [phase(vec![chain(&[&[0]])])];
+    let copies = [phase(vec![chain(&[0])])];
 
     let (asked, _) = rehearse(vec![slow, FITTING], &copies).await;
 
@@ -344,7 +387,7 @@ async fn copies_that_take_too_long_together_do_not_fit() {
         copy: Duration::from_secs(4),
         ..FITTING
     };
-    let copies = [phase(vec![chain(&[&[0], &[1], &[2]])])];
+    let copies = [phase(vec![chain(&[0, 1, 2])])];
 
     let (asked, took) = rehearse(vec![slow, FITTING], &copies).await;
 
@@ -365,8 +408,8 @@ async fn copies_and_the_units_taken_over_after_them_share_a_deadline() {
         take_over: Duration::from_secs(3),
         ..FITTING
     };
-    let copies = [phase(vec![chain(&[&[0]])])];
-    let taken_over = taken_over([("node-2", vec![merges(5)])]);
+    let copies = [phase(vec![chain(&[0])])];
+    let taken_over = [merges(5, &["node-2"])];
 
     let (asked, took) = rehearse_handoff(vec![slow, FITTING], &copies, &taken_over).await;
 
@@ -375,20 +418,12 @@ async fn copies_and_the_units_taken_over_after_them_share_a_deadline() {
         [
             records(0, 10),
             copied(0, 1, 5),
-            Asked::Shares {
-                of: 3,
-                from: 5,
-                to: 8,
-            },
+            shared("node-2", 5, 8),
             merged("node-2", 5, 8, 11),
             recorded("node-2", 5, 11, 14),
             records(14, 24),
             copied(0, 15, 16),
-            Asked::Shares {
-                of: 3,
-                from: 16,
-                to: 17,
-            },
+            shared("node-2", 16, 17),
             merged("node-2", 5, 17, 18),
             recorded("node-2", 5, 18, 19),
         ]
@@ -397,49 +432,49 @@ async fn copies_and_the_units_taken_over_after_them_share_a_deadline() {
 }
 
 /// In a handoff a node prepares one unit at a time: it gets the state of the unit and records it
-/// before it turns to the next. The nodes do that beside each other, once every copy is made.
+/// before it turns to the next. The units go beside each other once every copy is made, and a unit
+/// with a replica goes to its owner first and to the replica after that.
 #[nervix_primitives::test(start_paused = true)]
-async fn each_node_takes_its_units_over_one_after_another() {
-    let copies = [phase(vec![chain(&[&[0]])])];
-    let taken_over = taken_over([
-        ("node-1", vec![merges(4), moves(6)]),
-        ("node-2", vec![merges(5)]),
-    ]);
+async fn a_node_takes_over_one_unit_at_a_time_and_a_unit_goes_to_one_node_at_a_time() {
+    let copies = [phase(vec![chain(&[0])])];
+    let taken_over = [
+        merges(4, &["node-1", "node-2"]),
+        merges(5, &["node-2"]),
+        moves(6, "node-1"),
+    ];
 
     let (mut asked, took) = rehearse_handoff(vec![FITTING], &copies, &taken_over).await;
 
     asked.sort_unstable();
-    let shares = Asked::Shares {
-        of: 3,
-        from: 2,
-        to: 3,
-    };
     assert_eq!(
         asked,
         [
             records(0, 10),
             copied(0, 1, 2),
             copied(6, 5, 6),
-            shares.clone(),
-            shares,
+            shared("node-1", 2, 3),
+            shared("node-2", 2, 3),
+            shared("node-2", 5, 6),
             merged("node-1", 4, 3, 4),
+            merged("node-2", 4, 6, 7),
             merged("node-2", 5, 3, 4),
             recorded("node-1", 4, 4, 5),
             recorded("node-1", 6, 6, 7),
+            recorded("node-2", 4, 7, 8),
             recorded("node-2", 5, 4, 5),
         ]
     );
-    assert_eq!(took, 7);
+    assert_eq!(took, 8);
 }
 
-/// The next copies of a chain begin once those before them ended, the chains of a phase do not wait
+/// The next copy of a chain begins once the one before it ended, the chains of a phase do not wait
 /// for each other, and a phase begins once the one before it ended for all of them.
 #[nervix_primitives::test(start_paused = true)]
 async fn the_copies_follow_the_order_of_the_handoff() {
     let copies = [
-        phase(vec![chain(&[&[0], &[1, 2]]), chain(&[&[3]])]),
+        phase(vec![chain(&[0, 1]), chain(&[2])]),
         phase(Vec::new()),
-        phase(vec![chain(&[&[4]])]),
+        phase(vec![chain(&[3])]),
     ];
 
     let (mut asked, _) = rehearse(vec![FITTING], &copies).await;
@@ -451,11 +486,68 @@ async fn the_copies_follow_the_order_of_the_handoff() {
             records(0, 10),
             copied(0, 1, 2),
             copied(1, 2, 3),
-            copied(2, 2, 3),
-            copied(3, 1, 2),
-            copied(4, 3, 4),
+            copied(2, 1, 2),
+            copied(3, 3, 4),
         ]
     );
+}
+
+/// The next units of a regrouped ingestor divide the state of its running ones. They go through it
+/// side by side, and none waits for another before it turns to the next running unit. Between them
+/// they write the state of each running unit once, and each writes that of another one.
+#[nervix_primitives::test(start_paused = true)]
+async fn the_readers_of_a_chain_share_the_state_and_keep_their_own_pace() {
+    let round = Round {
+        copy: Duration::from_secs(3),
+        ..FITTING
+    };
+    let readers = read_by(3, vec![copy_on("node-1", 0), copy_on("node-1", 1)]);
+
+    let (mut asked, took) = rehearse(vec![round], &[phase(vec![readers])]).await;
+
+    asked.sort_unstable();
+    assert_eq!(
+        asked,
+        [
+            records(0, 10),
+            emptied(0, 1, 2),
+            emptied(0, 1, 2),
+            copied(0, 1, 4),
+            emptied(1, 2, 3),
+            emptied(1, 4, 5),
+            copied(1, 2, 5),
+        ]
+    );
+    assert_eq!(took, 5);
+}
+
+/// A handoff asks another node for each capture with a request of its own and has only so many of
+/// them under way. A reader that waits for room there holds up none that is ahead of it, and what
+/// the leading node owns needs no request.
+#[nervix_primitives::test(start_paused = true)]
+async fn another_node_has_room_for_only_so_many_captures() {
+    let readers = read_by(5, vec![copy_on("node-2", 0), copy_on("node-1", 1)]);
+
+    let (mut asked, took) = rehearse(vec![FITTING], &[phase(vec![readers])]).await;
+
+    asked.sort_unstable();
+    assert_eq!(
+        asked,
+        [
+            records(0, 10),
+            emptied(0, 1, 2),
+            emptied(0, 2, 3),
+            emptied(0, 2, 3),
+            emptied(0, 3, 4),
+            copied(0, 1, 2),
+            emptied(1, 2, 3),
+            emptied(1, 3, 4),
+            emptied(1, 3, 4),
+            emptied(1, 4, 5),
+            copied(1, 2, 3),
+        ]
+    );
+    assert_eq!(took, 5);
 }
 
 /// An operator can raise the deadline while a rehearsal runs, and the next round counts it.

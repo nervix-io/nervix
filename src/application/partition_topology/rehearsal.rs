@@ -17,10 +17,13 @@
 //! copies follow each other across nodes: every node could fit the deadline alone while their sum
 //! does not.
 //!
-//! A round that fits permits a single try, so a round has to take at least as long as the same work
-//! takes in the publication. What follows each other there therefore follows each other here. Above
-//! all, a node prepares one unit at a time in a handoff, so it takes the units over one after
-//! another in a rehearsal too, with as many reads and as many waits for stable storage for each.
+//! A round that fits permits a single try, so a round should not be shorter than the same work is in
+//! the publication. What follows each other there therefore follows each other here:
+//!
+//! - A handoff asks another node for each capture with a request of its own, and only so many
+//!   requests to one node are under way at the same time. So here, too, only so many copies are.
+//! - A node prepares one unit at a time in a handoff. So it takes the units over one after another
+//!   here as well, with as many reads and as many waits for stable storage for each.
 //!
 //! A node takes over no unit that another planned move still holds, so a publication fails when it
 //! meets one. The first part therefore also waits until each such move let go.
@@ -45,12 +48,17 @@ use std::{
 };
 
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
+use meticulous::ResultExt as _;
 use nervix_interconnect::{
-    EntityGatePurpose, PublicationRehearsalRequest, PublicationRehearsalStep,
-    RehearsedParkedRecords, RemoteOperationFailure,
+    CHECKPOINT_FETCHES_PER_PEER, EntityGatePurpose, HANDOFF_CAPTURES_PER_PEER,
+    PublicationRehearsalRequest, PublicationRehearsalStep, RehearsedParkedRecords, RehearsedShare,
+    RemoteOperationFailure,
 };
 use nervix_models::{ClusterNodeName, DomainName, NodeRef, NodeUnitRef};
-use nervix_primitives::time::{Instant, timeout_at};
+use nervix_primitives::{
+    sync::{Semaphore, SemaphorePermit},
+    time::{Instant, timeout_at},
+};
 use tracing::debug;
 
 use crate::{
@@ -92,12 +100,22 @@ trait RehearsalStage: Sync {
     /// is pushed on until `limit`.
     fn finish_records(&self, limit: Instant) -> impl Future<Output = ()> + Send;
 
-    /// Resolves once `copy` is made on the node that owns the state.
-    fn copy_state(&self, copy: &UnitCopy) -> impl Future<Output = ()> + Send;
+    /// How many captures a handoff that this node leads can have under way on `node` at the same
+    /// time, or `None` when nothing bounds them.
+    fn captures_at_once(&self, node: &ClusterNodeName) -> Option<usize>;
 
-    /// Resolves once every holder of `divided` read one share of what it holds, all at the same
-    /// time.
-    fn read_shares(&self, divided: &DividedState) -> impl Future<Output = ()> + Send;
+    /// Resolves once `copy` is made on the node that owns the state, for a reader that gets `share`
+    /// of it.
+    fn copy_state(&self, copy: &UnitCopy, share: RehearsedShare)
+    -> impl Future<Output = ()> + Send;
+
+    /// Resolves once every holder of `divided` read one share of what it holds, as `recipient` gets
+    /// it to merge it. The holders do so at the same time.
+    fn read_shares(
+        &self,
+        recipient: &ClusterNodeName,
+        divided: &DividedState,
+    ) -> impl Future<Output = ()> + Send;
 
     /// Resolves once `node` wrote what it would merge from its shares for `unit`.
     fn merge_state(
@@ -114,14 +132,63 @@ trait RehearsalStage: Sync {
     ) -> impl Future<Output = ()> + Send;
 }
 
+/// How much of one part of a handoff can go on at each cluster node at the same time. What finds no
+/// room there waits, behind what came before it.
+struct NodeRoom<'a> {
+    bounded: BTreeMap<&'a ClusterNodeName, Semaphore>,
+}
+
+impl<'a> NodeRoom<'a> {
+    /// The room for the captures that `copies` stand in for.
+    fn for_captures(stage: &impl RehearsalStage, copies: &'a [CopyPhase]) -> Self {
+        let mut bounded = BTreeMap::new();
+        for phase in copies {
+            for chain in &phase.chains {
+                for UnitCopy { owner, .. } in &chain.copies {
+                    if let Some(captures) = stage.captures_at_once(owner) {
+                        bounded
+                            .entry(owner)
+                            .or_insert_with(|| Semaphore::new(captures));
+                    }
+                }
+            }
+        }
+        Self { bounded }
+    }
+
+    /// The room for `taken_over`: every cluster node takes over one unit at a time.
+    fn for_take_overs(taken_over: &'a [TakenOverUnit]) -> Self {
+        let mut bounded = BTreeMap::new();
+        for TakenOverUnit { nodes, .. } in taken_over {
+            for node in nodes {
+                bounded.entry(node).or_insert_with(|| Semaphore::new(1));
+            }
+        }
+        Self { bounded }
+    }
+
+    /// Resolves once `node` has room, which the permit takes until it is dropped. A node that
+    /// nothing bounds always has room.
+    async fn on(&self, node: &ClusterNodeName) -> Option<SemaphorePermit<'_>> {
+        let room = self.bounded.get(node)?;
+        let taken = room
+            .acquire()
+            .await
+            .assured("nothing closes the room of a rehearsal");
+        Some(taken)
+    }
+}
+
 /// Goes through what a publication waits for, round after round, and resolves after the first
 /// round whose parts each fitted the deadline while this node could commit. The handoff of the
-/// publication makes `copies` and then has every node take its units of `taken_over` over.
+/// publication makes `copies` and then has the cluster nodes take `taken_over` over.
 async fn until_a_round_fits(
     stage: &impl RehearsalStage,
     copies: &[CopyPhase],
-    taken_over: &BTreeMap<ClusterNodeName, Vec<TakenOverUnit>>,
+    taken_over: &[TakenOverUnit],
 ) {
+    let captures = NodeRoom::for_captures(stage, copies);
+    let take_overs = NodeRoom::for_take_overs(taken_over);
     loop {
         nervix_primitives::task::consume_budget().await;
         stage.can_commit().await;
@@ -141,9 +208,9 @@ async fn until_a_round_fits(
         let began = Instant::now();
         for phase in copies {
             nervix_primitives::task::consume_budget().await;
-            copy_phase(stage, phase).await;
+            copy_phase(stage, &captures, phase).await;
         }
-        take_units_over(stage, taken_over).await;
+        take_units_over(stage, &take_overs, taken_over).await;
         let state = began.elapsed();
         if state > deadline {
             debug!(
@@ -167,58 +234,70 @@ async fn until_a_round_fits(
     }
 }
 
-/// Makes the copies of `phase`, each chain beside the others.
-async fn copy_phase(stage: &impl RehearsalStage, phase: &CopyPhase) {
-    let mut chains = FuturesUnordered::new();
+/// Makes the copies of `phase`, every reader of each chain beside all others.
+async fn copy_phase(stage: &impl RehearsalStage, captures: &NodeRoom<'_>, phase: &CopyPhase) {
+    let mut readers = FuturesUnordered::new();
     for chain in &phase.chains {
-        chains.push(copy_chain(stage, chain));
+        for reader in 0..chain.readers.get() {
+            readers.push(copy_as_reader(stage, captures, chain, reader));
+        }
     }
-    while let Some(()) = chains.next().await {
+    while let Some(()) = readers.next().await {
         nervix_primitives::task::consume_budget().await;
     }
 }
 
-/// Makes the copies of `chain` step by step, those of one step beside each other.
-async fn copy_chain(stage: &impl RehearsalStage, chain: &CopyChain) {
-    for step in &chain.steps {
+/// Makes the copies of `chain` one after another, as its reader number `reader`.
+async fn copy_as_reader(
+    stage: &impl RehearsalStage,
+    captures: &NodeRoom<'_>,
+    chain: &CopyChain,
+    reader: u32,
+) {
+    for (position, copy) in (0_u32..).zip(&chain.copies) {
         nervix_primitives::task::consume_budget().await;
-        let mut copies = FuturesUnordered::new();
-        for copy in step {
-            copies.push(stage.copy_state(copy));
-        }
-        while let Some(()) = copies.next().await {
-            nervix_primitives::task::consume_budget().await;
-        }
+        // The readers of a unit write its state once between them. A handoff gives each reader the
+        // branch lifecycle of another unit, and an empty one of all the rest.
+        let share = if position % chain.readers == reader {
+            RehearsedShare::Whole
+        } else {
+            RehearsedShare::Empty
+        };
+        let _room = captures.on(&copy.owner).await;
+        stage.copy_state(copy, share).await;
     }
 }
 
-/// Has every node take over the units `taken_over` lists for it, each node beside the others.
+/// Has the cluster nodes take `taken_over` over, every unit beside the others.
 async fn take_units_over(
     stage: &impl RehearsalStage,
-    taken_over: &BTreeMap<ClusterNodeName, Vec<TakenOverUnit>>,
+    take_overs: &NodeRoom<'_>,
+    taken_over: &[TakenOverUnit],
 ) {
-    let mut nodes = FuturesUnordered::new();
-    for (node, units) in taken_over {
-        nodes.push(take_over_on(stage, node, units));
+    let mut units = FuturesUnordered::new();
+    for taken in taken_over {
+        units.push(take_unit_over(stage, take_overs, taken));
     }
-    while let Some(()) = nodes.next().await {
+    while let Some(()) = units.next().await {
         nervix_primitives::task::consume_budget().await;
     }
 }
 
-/// Has `node` take `units` over, one after another: it gets the state of a unit, and records the
-/// unit before it turns to the next.
-async fn take_over_on(
+/// Has the cluster nodes of `taken` take its unit over, one after another. Each of them gets the
+/// state of the unit and records the unit before it has room for another one.
+async fn take_unit_over(
     stage: &impl RehearsalStage,
-    node: &ClusterNodeName,
-    units: &[TakenOverUnit],
+    take_overs: &NodeRoom<'_>,
+    taken: &TakenOverUnit,
 ) {
-    for TakenOverUnit { unit, state } in units {
+    let TakenOverUnit { unit, nodes, state } = taken;
+    for node in nodes {
         nervix_primitives::task::consume_budget().await;
+        let _room = take_overs.on(node).await;
         match state {
-            TakenOverState::Moved(copy) => stage.copy_state(copy).await,
+            TakenOverState::Moved(copy) => stage.copy_state(copy, RehearsedShare::Whole).await,
             TakenOverState::Merged(divided) => {
-                stage.read_shares(divided).await;
+                stage.read_shares(node, divided).await;
                 stage.merge_state(node, unit).await;
             }
         }
@@ -288,20 +367,29 @@ impl RehearsalStage for ClusterStage<'_> {
         }
     }
 
-    async fn copy_state(&self, copy: &UnitCopy) {
+    fn captures_at_once(&self, node: &ClusterNodeName) -> Option<usize> {
+        // What this node owns it captures itself, without a request.
+        if node == self.service.inner.consensus.local_node_id() {
+            return None;
+        }
+        Some(HANDOFF_CAPTURES_PER_PEER)
+    }
+
+    async fn copy_state(&self, copy: &UnitCopy, share: RehearsedShare) {
         let step = PublicationRehearsalStep::CopyState {
             unit: copy.unit.clone(),
-            readers: copy.readers,
+            share,
         };
         self.step_on(&copy.owner, step).await;
     }
 
-    async fn read_shares(&self, divided: &DividedState) {
+    async fn read_shares(&self, recipient: &ClusterNodeName, divided: &DividedState) {
         let mut reads = FuturesUnordered::new();
         for (holder, units) in &divided.holders {
             let step = PublicationRehearsalStep::ReadState {
                 units: units.clone(),
                 shares: divided.shares,
+                recipient: recipient.clone(),
             };
             reads.push(self.step_on(holder, step));
         }
@@ -468,11 +556,23 @@ impl SessionServiceImpl {
                     .finish_what_is_held(domain, &graph_nodes, parked)
                     .await;
             }
-            PublicationRehearsalStep::CopyState { unit, readers } => {
-                runtime.rehearse_state_copy(domain, &unit, readers).await;
+            PublicationRehearsalStep::CopyState { unit, share } => {
+                runtime.rehearse_state_copy(domain, &unit, share).await;
             }
-            PublicationRehearsalStep::ReadState { units, shares } => {
-                runtime.rehearse_state_reads(domain, &units, shares).await;
+            PublicationRehearsalStep::ReadState {
+                units,
+                shares,
+                recipient,
+            } => {
+                // Another node fetches the shares from this one, and only so many at a time.
+                let at_once = if recipient == *self.inner.consensus.local_node_id() {
+                    units.len()
+                } else {
+                    CHECKPOINT_FETCHES_PER_PEER
+                };
+                runtime
+                    .rehearse_state_reads(domain, &units, shares, at_once)
+                    .await;
             }
             PublicationRehearsalStep::MergeState { unit } => {
                 runtime.rehearse_merged_state(domain, &unit).await;

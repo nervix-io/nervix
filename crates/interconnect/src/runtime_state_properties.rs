@@ -30,8 +30,8 @@ use crate::{
     EntityGateRequest, OwnershipHandoffFailure, OwnershipHandoffResponse,
     PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PausedDomainDrainRequest,
     PrepareOwnershipHandoffStateRequest, PublicationRehearsalRequest, PublicationRehearsalStep,
-    RecordDeliveryRequest, RehearsedParkedRecords, RemoteOperationSubject, TransportError,
-    UnitPartitionHoldings,
+    RecordDeliveryRequest, RehearsedParkedRecords, RehearsedShare, RemoteOperationSubject,
+    TransportError, UnitPartitionHoldings,
     backup::{BackupCutDrainRequest, BackupCutDrainStep, BackupDrainStatus},
     domain_stop::{
         StopDrainRequest, StopDrainStatus, StopDrainStep, StopReportAnswer, StopReportRequest,
@@ -1282,6 +1282,11 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                     )
                 })
                 .collect::<Vec<_>>();
+            let share = if messages.arbitrary.entropy().flag() {
+                RehearsedShare::Whole
+            } else {
+                RehearsedShare::Empty
+            };
             let first = handed_over
                 .first()
                 .verified("the range names at least one unit")
@@ -1289,11 +1294,12 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
             let rehearsed_state = [
                 PublicationRehearsalStep::CopyState {
                     unit: first.clone(),
-                    readers: shares,
+                    share,
                 },
                 PublicationRehearsalStep::ReadState {
                     units: handed_over,
                     shares,
+                    recipient: messages.arbitrary.cluster_node(),
                 },
                 PublicationRehearsalStep::MergeState {
                     unit: first.clone(),

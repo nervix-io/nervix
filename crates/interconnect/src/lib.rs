@@ -124,7 +124,8 @@ pub use peer_resolver::PeerResolver;
 pub use peer_target::PeerTarget;
 pub use pool::PoolClass;
 pub use publication_rehearsal::{
-    PublicationRehearsalRequest, PublicationRehearsalStep, RehearsedParkedRecords,
+    CHECKPOINT_FETCHES_PER_PEER, HANDOFF_CAPTURES_PER_PEER, PublicationRehearsalRequest,
+    PublicationRehearsalStep, RehearsedParkedRecords, RehearsedShare,
 };
 // This is already the public supertrait and response bound of the typed request contracts.
 // Keep that same bounded codec nameable by callers crossing the engine boundary.

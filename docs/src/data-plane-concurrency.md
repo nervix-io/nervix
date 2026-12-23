@@ -1400,15 +1400,24 @@ watcher owns. A first try on new inputs withdraws it and does not wait for its e
 that ends waits until its rehearsal ended.
 
 On slow storage a handoff takes as long as the reads and the writes that follow one another,
-whatever their size, so a rehearsal goes through as many of them in a row. The state of the old
-units is divided one unit after another: every new unit gets its share at the same time, and has one
-checkpoint of it on stable storage before it turns to the next. Then the nodes take the new units
-over beside each other, and each node prepares one unit at a time. It reads the unit's shares of all
-old units at the same time, writes the checkpoints it merged from them one after another, and then
-writes its record of the unit. Every write waits for stable storage, that of empty state included. A
-round has to take at least as long as the handoff, because only one try follows the round that fits.
-Nothing is merged in a rehearsal, so the reads take a share's average size, and a small write stands
-in for each merged checkpoint.
+whatever their size, so a rehearsal goes through as many of them in a row:
+
+- *The state of the old units is divided.* Every new unit gets its share of one old unit after
+  another, and has one checkpoint of it on stable storage before it turns to the next. The new units
+  do so beside each other and do not wait for each other. The leader asks another node for each of
+  these captures with a request of its own, and the replication connection to a node has room for
+  six at a time. With many units the captures queue there, so a rehearsal has no more copies under
+  way on another node either.
+- *The nodes take the new units over.* A unit goes to its owner first and then to one replica after
+  another, and each node prepares one unit at a time. It reads the unit's shares of all old units:
+  its own ones side by side, and those of another node one checkpoint after another, because the
+  bulk connection to a node has one stream for saved state. It then writes the checkpoints it merged
+  from them one after another, and at last its record of the unit.
+
+Every write waits for stable storage, that of empty state included. Only one try follows the round
+that fits, so a round should not be shorter than the handoff. The processor's work is what it leaves
+out: nothing is merged in a rehearsal, the reads take a share's average size, and a small write
+stands in for each merged checkpoint.
 
 What a rehearsal cannot show is work that ends only while records keep coming. A correlator's record
 leaves when its partner arrives or its `MAX TIME` is over, and a flush moves neither it nor what a

@@ -90,32 +90,24 @@ fn count(count: u32) -> NonZeroU32 {
     NonZeroU32::new(count).assured("the test counts at least one unit")
 }
 
-fn copy(unit: NodeUnitRef, owner: &str, readers: u32) -> UnitCopy {
+fn copy(unit: NodeUnitRef, owner: &str) -> UnitCopy {
     UnitCopy {
         unit,
         owner: cluster_node(owner),
+    }
+}
+
+/// `readers` readers that go through `copies`.
+fn read_by(readers: u32, copies: &[UnitCopy]) -> CopyChain {
+    CopyChain {
+        copies: copies.to_vec(),
         readers: count(readers),
     }
 }
 
-fn chain(steps: &[&[UnitCopy]]) -> CopyChain {
-    CopyChain {
-        steps: steps.iter().map(|step| step.to_vec()).collect(),
-    }
-}
-
-/// The units each cluster node takes over, by cluster node.
-fn taken_over(nodes: &[(&str, &[TakenOverUnit])]) -> BTreeMap<ClusterNodeName, Vec<TakenOverUnit>> {
-    let mut taken_over = BTreeMap::new();
-    for (name, units) in nodes {
-        taken_over.insert(cluster_node(name), units.to_vec());
-    }
-    taken_over
-}
-
-/// The unit `index` of `reader`, whose state is merged from that of the running units, which
-/// `holders` lists by the cluster node that saved it.
-fn merged(index: u64, holders: &[(&str, &[u64])], shares: u32) -> TakenOverUnit {
+/// The unit `index` of `reader`, whose state each of `nodes` merges from that of the running units,
+/// which `holders` lists by the cluster node that saved it.
+fn merged(index: u64, nodes: &[&str], holders: &[(&str, &[u64])], shares: u32) -> TakenOverUnit {
     let mut running = BTreeMap::new();
     for (name, units) in holders {
         running.insert(
@@ -125,6 +117,7 @@ fn merged(index: u64, holders: &[(&str, &[u64])], shares: u32) -> TakenOverUnit 
     }
     TakenOverUnit {
         unit: reader_unit(index),
+        nodes: nodes.iter().map(|name| cluster_node(name)).collect(),
         state: TakenOverState::Merged(Arc::new(DividedState {
             holders: running,
             shares: count(shares),
@@ -132,11 +125,12 @@ fn merged(index: u64, holders: &[(&str, &[u64])], shares: u32) -> TakenOverUnit 
     }
 }
 
-/// The `unit` that `owner` hands over as it is.
-fn moved(unit: NodeUnitRef, owner: &str) -> TakenOverUnit {
+/// The `unit` that `owner` hands over to `destination` as it is.
+fn moved(unit: NodeUnitRef, owner: &str, destination: &str) -> TakenOverUnit {
     TakenOverUnit {
         unit: unit.clone(),
-        state: TakenOverState::Moved(copy(unit, owner, 1)),
+        nodes: vec![cluster_node(destination)],
+        state: TakenOverState::Moved(copy(unit, owner)),
     }
 }
 
@@ -146,9 +140,9 @@ fn phase(chains: &[CopyChain]) -> CopyPhase {
     }
 }
 
-/// The handoff saves every running unit at once and then divides them one after another, each among
-/// the three next units at the same time. After that the owner and every replica of a next unit take
-/// it over: each of them merges the unit's shares of all running units.
+/// The handoff saves every running unit at once. Then each of the three next units gets its share
+/// of one running unit after another. After that the owner of a next unit and every replica take it
+/// over, one after another: each of them merges the unit's shares of all running units.
 #[test]
 fn a_regrouped_ingestor_is_saved_then_divided_then_taken_over() {
     let running = domain(&[&["node-1", "node-4"], &["node-2"]], "node-1");
@@ -166,14 +160,17 @@ fn a_regrouped_ingestor_is_saved_then_divided_then_taken_over() {
     assert_eq!(
         rehearsal.copies(),
         [
-            phase(&[chain(&[&[
-                copy(reader_unit(0), "node-1", 1),
-                copy(reader_unit(1), "node-2", 1),
-            ]])]),
-            phase(&[chain(&[
-                &[copy(reader_unit(0), "node-1", 3)],
-                &[copy(reader_unit(1), "node-2", 3)],
-            ])]),
+            phase(&[
+                read_by(1, &[copy(reader_unit(0), "node-1")]),
+                read_by(1, &[copy(reader_unit(1), "node-2")]),
+            ]),
+            phase(&[read_by(
+                3,
+                &[
+                    copy(reader_unit(0), "node-1"),
+                    copy(reader_unit(1), "node-2"),
+                ]
+            )]),
         ]
     );
     assert_eq!(
@@ -181,15 +178,13 @@ fn a_regrouped_ingestor_is_saved_then_divided_then_taken_over() {
         &cluster_nodes(&["node-1", "node-2", "node-3", "node-4"])
     );
     let holders: &[(&str, &[u64])] = &[("node-1", &[0]), ("node-2", &[1])];
-    let first_and_last = [merged(0, holders, 3), merged(2, holders, 3)];
     assert_eq!(
         rehearsal.taken_over(),
-        &taken_over(&[
-            ("node-1", &first_and_last),
-            ("node-2", &[merged(1, holders, 3)]),
-            ("node-3", &[merged(2, holders, 3)]),
-            ("node-4", &first_and_last),
-        ])
+        [
+            merged(0, &["node-1", "node-4"], holders, 3),
+            merged(1, &["node-2"], holders, 3),
+            merged(2, &["node-3", "node-1", "node-4"], holders, 3),
+        ]
     );
 }
 
@@ -208,10 +203,12 @@ fn a_cluster_node_reads_the_shares_of_all_its_units_together() {
     let holders: &[(&str, &[u64])] = &[("node-1", &[0, 2]), ("node-2", &[1])];
     assert_eq!(
         rehearsal.taken_over(),
-        &taken_over(&[
-            ("node-1", &[merged(0, holders, 4), merged(2, holders, 4)]),
-            ("node-2", &[merged(1, holders, 4), merged(3, holders, 4)]),
-        ])
+        [
+            merged(0, &["node-1"], holders, 4),
+            merged(1, &["node-2"], holders, 4),
+            merged(2, &["node-1"], holders, 4),
+            merged(3, &["node-2"], holders, 4),
+        ]
     );
 }
 
@@ -227,8 +224,8 @@ fn a_next_unit_without_an_owner_takes_nothing_over() {
     assert_eq!(
         rehearsal.copies(),
         [
-            phase(&[chain(&[&[copy(reader_unit(0), "node-1", 1)]])]),
-            phase(&[chain(&[&[copy(reader_unit(0), "node-1", 2)]])]),
+            phase(&[read_by(1, &[copy(reader_unit(0), "node-1")])]),
+            phase(&[read_by(2, &[copy(reader_unit(0), "node-1")])]),
         ]
     );
     assert_eq!(
@@ -238,10 +235,10 @@ fn a_next_unit_without_an_owner_takes_nothing_over() {
     let holders: &[(&str, &[u64])] = &[("node-1", &[0])];
     assert_eq!(
         rehearsal.taken_over(),
-        &taken_over(&[
-            ("node-1", &[merged(0, holders, 2)]),
-            ("node-2", &[merged(1, holders, 2)]),
-        ])
+        [
+            merged(0, &["node-1"], holders, 2),
+            merged(1, &["node-2"], holders, 2),
+        ]
     );
 }
 
@@ -254,34 +251,46 @@ fn a_unit_that_only_changes_its_owner_is_saved_and_copied_once() {
 
     let rehearsal = PublicationRehearsal::of(&running, &next, None, [reader_unit(1), route_unit()]);
 
-    let captured = phase(&[
-        chain(&[&[copy(route_unit(), "node-1", 1)]]),
-        chain(&[&[copy(reader_unit(1), "node-2", 1)]]),
-    ]);
     let [freeze, capture] = rehearsal.copies() else {
         panic!("a handoff captures the state in two parts");
     };
     assert_eq!(freeze, &CopyPhase::default());
-    assert_eq!(in_unit_order(capture), in_unit_order(&captured));
+    assert_eq!(
+        chains_by_first_unit(capture),
+        BTreeMap::from([
+            (route_unit(), read_by(1, &[copy(route_unit(), "node-1")]),),
+            (
+                reader_unit(1),
+                read_by(1, &[copy(reader_unit(1), "node-2")]),
+            ),
+        ])
+    );
     assert_eq!(
         rehearsal.handoff_nodes(),
         &cluster_nodes(&["node-1", "node-2", "node-3"])
     );
+    let mut taken_over = BTreeMap::new();
+    for taken in rehearsal.taken_over() {
+        taken_over.insert(taken.unit.clone(), taken.clone());
+    }
     assert_eq!(
-        rehearsal.taken_over(),
-        &taken_over(&[
-            ("node-2", &[moved(route_unit(), "node-1")]),
-            ("node-3", &[moved(reader_unit(1), "node-2")]),
+        taken_over,
+        BTreeMap::from([
+            (route_unit(), moved(route_unit(), "node-1", "node-2")),
+            (reader_unit(1), moved(reader_unit(1), "node-2", "node-3")),
         ])
     );
 }
 
-/// The chains of a phase, which run at the same time, by the units they copy.
-fn in_unit_order(phase: &CopyPhase) -> BTreeMap<Vec<NodeUnitRef>, CopyChain> {
+/// The chains of a phase, which go on at the same time, by the first unit each of them copies.
+fn chains_by_first_unit(phase: &CopyPhase) -> BTreeMap<NodeUnitRef, CopyChain> {
     let mut chains = BTreeMap::new();
     for chain in &phase.chains {
-        let units = chain.steps.iter().flatten().map(|copy| copy.unit.clone());
-        chains.insert(units.collect(), chain.clone());
+        let first = chain
+            .copies
+            .first()
+            .verified("a chain copies the state of a unit");
+        chains.insert(first.unit.clone(), chain.clone());
     }
     chains
 }
@@ -322,7 +331,7 @@ fn an_ingestor_with_an_unowned_instance_is_not_regrouped() {
 
     let rehearsal = PublicationRehearsal::of(&running, &next, None, [reader_unit(0)]);
 
-    let captured = phase(&[chain(&[&[copy(reader_unit(0), "node-1", 1)]])]);
+    let captured = phase(&[read_by(1, &[copy(reader_unit(0), "node-1")])]);
     assert_eq!(rehearsal.copies(), [CopyPhase::default(), captured]);
     assert_eq!(
         rehearsal.handoff_nodes(),
@@ -330,7 +339,7 @@ fn an_ingestor_with_an_unowned_instance_is_not_regrouped() {
     );
     assert_eq!(
         rehearsal.taken_over(),
-        &taken_over(&[("node-3", &[moved(reader_unit(0), "node-1")])])
+        [moved(reader_unit(0), "node-1", "node-3")]
     );
 }
 

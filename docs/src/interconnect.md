@@ -1257,16 +1257,21 @@ withdraws it:
   that held one of the graph nodes it names on the node let go of it, every record their ingestors on
   the node had read is finished wherever its rows went, and the batches, the buffered rows and the
   failed publishes those graph nodes held on the node have left. What reaches them later holds it
-  up nowhere. The copy step settles once as many units as the publication's handoff divides one
-  unit's state among each read what the node saved of it and had a share of every checkpoint on
-  stable storage. Three steps go through the takeover of one unit. The reading step settles once the
-  node read one share of what it saved for each unit named, the merging step once it wrote as many
-  checkpoints as the unit it would take over has, each on stable storage before the next, and the
-  recording step once it wrote its record of that unit. The answer carries no reading: the leader
-  measures how long the steps took, because no node can tell from its own part whether all of them
-  fit one deadline. A rehearsal has no operation ceiling. The leader withdraws its questions once an
-  input of the publication changed or its leadership ended. [A Publication That
-  Fails](./partitioned-branches.md#a-publication-that-fails) describes when it rehearses.
+  up nowhere. The copy step stands in for one capture of the publication's handoff. It settles once
+  the node read what it saved for one unit and had the named share of every checkpoint, the whole or
+  an empty one, on stable storage before it read the next. Three steps go through the takeover of
+  one unit. The reading step settles once the node read one share of what it saved for each unit
+  named, as the named recipient gets them: the units side by side for the node itself, and otherwise
+  as many checkpoints at a time as one node can fetch from another. The merging step settles once
+  the node wrote as many checkpoints as the unit it would take over has, each on stable storage
+  before the next, and the recording step once it wrote its record of that unit. A handoff's
+  captures each wait for a stream slot, which a rehearsal's questions do not, so the leader has no
+  more copy steps under way on another node than the handoff could have captures. The answer carries
+  no reading: the leader measures how long the steps took, because no node can tell from its own
+  part whether all of them fit one deadline. A rehearsal has no operation ceiling. The leader
+  withdraws its questions once an input of the publication changed or its leadership ended. [A
+  Publication That Fails](./partitioned-branches.md#a-publication-that-fails) describes when it
+  rehearses.
 
 The node holds each question registered with the owners of what it reads before it reads them, so
 the state changing between its read and its wait still wakes it, and it streams each new reading as

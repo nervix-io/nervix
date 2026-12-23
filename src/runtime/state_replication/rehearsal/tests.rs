@@ -1,9 +1,9 @@
 //! Tests of the reads and the writes that stand in for a handoff of one unit's state.
 //!
 //! Layer: test harness.
-//! - **Owns.** Coverage of how the readers of a rehearsed copy share its time, of what a read of one
-//!   share takes, of how often a copy and a unit taken over wait for stable storage, of what they
-//!   leave in the store, and of units that have nothing to copy.
+//! - **Owns.** Coverage of what a copy and a read of one share take, of how many reads go on at the
+//!   same time, of how often a copy and a unit taken over wait for stable storage, of what they leave
+//!   in the store, and of units that have nothing to copy.
 //! - **Depends on.** The running reader of the suspended ingestor tests, and its state store.
 //! - **Must not know.** The leader that asks for a copy, or the interconnect.
 
@@ -15,9 +15,9 @@ use super::{super::suspended_ingestor_tests::SuspendedReaderDomain, *};
 /// What each checkpoint holds besides the branch lifecycle: more than three chunks.
 const SAVED_BYTES: usize = 200_000;
 
-/// `count` units that take a unit's state over.
-fn readers(count: u32) -> NonZeroU32 {
-    NonZeroU32::new(count).assured("the test counts at least one reader")
+/// The state of a unit divided into `count` shares.
+fn shares(count: u32) -> NonZeroU32 {
+    NonZeroU32::new(count).assured("the test counts at least one share")
 }
 
 /// The instance `index` of the ingestor `name`.
@@ -114,10 +114,10 @@ impl SavedUnit {
             .reclaimed_bytes
     }
 
-    async fn rehearse(&self, count: u32) {
+    async fn rehearse(&self, share: RehearsedShare) {
         self.fixture
             .runtime
-            .rehearse_state_copy(&self.fixture.domain, &self.unit, readers(count))
+            .rehearse_state_copy(&self.fixture.domain, &self.unit, share)
             .await;
     }
 
@@ -138,9 +138,9 @@ impl SavedUnit {
     }
 }
 
-/// A handoff reads the checkpoints of a unit one after another for each new unit, and all new units
-/// read at the same time. The node that then takes a new unit over reads its shares of all running
-/// units at the same time. Either way the rehearsal takes one read for each checkpoint.
+/// A handoff reads the checkpoints of a unit one after another for a new unit, whatever its share.
+/// The node that then takes a new unit over reads its shares of all running units side by side. Both
+/// take one read for each checkpoint of one unit.
 #[cfg(feature = "testing")]
 #[nervix_primitives::test(start_paused = true)]
 async fn only_the_checkpoints_of_one_unit_are_read_one_after_another() {
@@ -156,20 +156,16 @@ async fn only_the_checkpoints_of_one_unit_are_read_one_after_another() {
         usize::try_from(began.elapsed().as_secs() / 10).assured("a few reads fit usize")
     };
 
-    for count in [1, 4] {
+    for share in [RehearsedShare::Whole, RehearsedShare::Empty] {
         let began = Instant::now();
-        saved.rehearse(count).await;
-        assert_eq!(
-            reads_since(began),
-            saved.checkpoints.len(),
-            "{count} readers read side by side"
-        );
+        saved.rehearse(share).await;
+        assert_eq!(reads_since(began), saved.checkpoints.len(), "{share:?}");
     }
 
     let both = [saved.unit.clone(), instance_of("source", 0)];
     let began = Instant::now();
     runtime
-        .rehearse_state_reads(domain, &both, readers(4))
+        .rehearse_state_reads(domain, &both, shares(4), both.len())
         .await;
     assert_eq!(
         reads_since(began),
@@ -197,7 +193,8 @@ async fn a_read_takes_one_share_of_a_checkpoint_and_writes_nothing() {
             .rehearse_state_reads(
                 &saved.fixture.domain,
                 std::slice::from_ref(&saved.unit),
-                readers(1_000),
+                shares(1_000),
+                1,
             )
             .await;
     };
@@ -210,16 +207,50 @@ async fn a_read_takes_one_share_of_a_checkpoint_and_writes_nothing() {
     assert!(runtime.take_restore_staging_work().released.is_empty());
 }
 
-/// One of the readers writes all it reads, and each other one an empty share. The copy of a
-/// checkpoint stored in chunks is those chunks again, and the store keeps them. The copy of the one
-/// its header holds whole and the empty shares have chunks nothing selects, and the store removes
-/// them. So the store ends with what the unit saved and nothing else.
+/// Another node fetches shares from this one through only so many streams, and a fetch keeps its
+/// stream until it ended. So a read takes up room for one from its beginning to its end. This test
+/// has room for three reads and keeps the memory that two of them wait for. The paused clock reaches
+/// the limit as soon as nothing can go on.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_read_keeps_its_room_until_it_ended() {
+    let saved = SavedUnit::start().await;
+    let runtime = &saved.fixture.runtime;
+    let executor = &runtime.inner.executor;
+    let room = Semaphore::new(3);
+    let twice = [saved.unit.clone(), saved.unit.clone()];
+    let reads = runtime.read_saved_shares(&saved.fixture.domain, &twice, shares(1), &room);
+    let mut reads = std::pin::pin!(reads);
+
+    let all = executor
+        .reserve(
+            MemoryClass::Bulk,
+            executor.snapshot().bulk_memory.capacity_bytes,
+        )
+        .await
+        .assured("the class can hold all of itself");
+    nervix_primitives::time::timeout(Duration::from_secs(60), &mut reads)
+        .await
+        .expect_err("no read gets on without memory");
+    assert_eq!(room.available_permits(), 1);
+
+    drop(all);
+    reads.await;
+    assert_eq!(room.available_permits(), 3);
+}
+
+/// The copy of a checkpoint stored in chunks is those chunks again, and the store keeps them. The
+/// copy of the one its header holds whole and the empty shares have chunks nothing selects, and the
+/// store removes them. So the store ends with what the unit saved and nothing else.
 #[nervix_primitives::test]
 async fn a_copy_leaves_the_store_as_it_was() {
     let saved = SavedUnit::start().await;
     let before = saved.selected().await;
 
-    saved.rehearse(3).await;
+    futures_util::future::join(
+        saved.rehearse(RehearsedShare::Whole),
+        saved.rehearse(RehearsedShare::Empty),
+    )
+    .await;
 
     let released = saved.fixture.runtime.take_restore_staging_work().released;
     assert_eq!(
@@ -244,28 +275,28 @@ async fn a_copy_leaves_the_store_as_it_was() {
 }
 
 /// A handoff waits for stable storage once for every checkpoint of a unit, whether or not the unit
-/// ever saved it. On a slow disk these waits are what a handoff takes, so a rehearsal that left out
-/// what is empty would find a handoff short that is not.
+/// ever saved it and whether or not the share is empty. On a slow disk these waits are what a
+/// handoff takes, so a rehearsal that left out what is empty would find a handoff short that is not.
 #[nervix_primitives::test]
 async fn a_copy_waits_for_stable_storage_once_for_each_checkpoint() {
     let saved = SavedUnit::start().await;
     let runtime = &saved.fixture.runtime;
     let checkpoints = u64::try_from(saved.checkpoints.len()).assured("a few checkpoints fit u64");
 
-    let before = synchronizations(runtime);
-    saved.rehearse(1).await;
-    assert_eq!(synchronizations(runtime) - before, checkpoints);
-
-    // Another instance of the ingestor runs beside this one and saved nothing.
-    let before = synchronizations(runtime);
-    runtime
-        .rehearse_state_copy(&saved.fixture.domain, &instance_of("source", 0), readers(1))
-        .await;
-    assert_eq!(
-        synchronizations(runtime) - before,
-        checkpoints,
-        "a unit that saved nothing is handed over as empty state"
-    );
+    // Another instance of the ingestor runs beside the saved one and saved nothing.
+    for unit in [&saved.unit, &instance_of("source", 0)] {
+        for share in [RehearsedShare::Whole, RehearsedShare::Empty] {
+            let before = synchronizations(runtime);
+            runtime
+                .rehearse_state_copy(&saved.fixture.domain, unit, share)
+                .await;
+            assert_eq!(
+                synchronizations(runtime) - before,
+                checkpoints,
+                "{unit:?} {share:?}"
+            );
+        }
+    }
 }
 
 /// The node that takes a unit over writes the checkpoints it merged one after another and then its
@@ -312,10 +343,10 @@ async fn a_unit_this_node_does_not_keep_has_nothing_to_copy() {
     ] {
         let units = std::slice::from_ref(&unit);
         runtime
-            .rehearse_state_copy(&fixture.domain, &unit, readers(1))
+            .rehearse_state_copy(&fixture.domain, &unit, RehearsedShare::Whole)
             .await;
         runtime
-            .rehearse_state_reads(&fixture.domain, units, readers(1))
+            .rehearse_state_reads(&fixture.domain, units, shares(1), 1)
             .await;
         runtime.rehearse_merged_state(&fixture.domain, &unit).await;
     }

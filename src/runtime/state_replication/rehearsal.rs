@@ -18,10 +18,11 @@
 //! ones too.
 //!
 //! The node that takes over a unit of a regrouped ingestor reads such shares, writes what it merged
-//! from them, one checkpoint after another, and then writes a record of the unit. The shares of
-//! running units were never made, so a read takes as many bytes of the saved checkpoint as a share
-//! has on average. This node does not know what it would merge, so a small write stands in for each
-//! merged checkpoint and for the record.
+//! from them, one checkpoint after another, and then writes a record of the unit. It reads its own
+//! shares side by side, but from another node it fetches only so many checkpoints at a time. The
+//! shares of running units were never made, so a read takes as many bytes of the saved checkpoint as
+//! a share has on average. This node does not know what it would merge, so a small write stands in
+//! for each merged checkpoint and for the record.
 //!
 //! The store names the chunks of a copy after its placement, its revision and its digest. A
 //! checkpoint that is stored in chunks is therefore copied onto itself, byte for byte. One that is
@@ -44,21 +45,15 @@
 use std::num::NonZeroU32;
 
 use futures_util::stream::FuturesUnordered;
+use nervix_interconnect::RehearsedShare;
+use nervix_primitives::sync::Semaphore;
 
 use super::{super::state_store::RuntimeStateStore, *};
 
-/// The share one reader of a rehearsed copy writes of each checkpoint it reads. The shares of all
-/// readers together are the checkpoint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RehearsedShare {
-    Whole,
-    Empty,
-}
-
 impl Runtime {
-    /// Copies what this node saved of `unit` as `readers` units that divide it among them would, all
-    /// at the same time: each reads one checkpoint after another, and has its share of it on stable
-    /// storage before it reads the next.
+    /// Reads what this node saved of `unit`, one checkpoint after another, and has `share` of each
+    /// on stable storage before it reads the next, as a handoff does for one unit that takes that
+    /// share over.
     ///
     /// Resolves once that is done. A copy that fails ends early and is logged: what the failure means
     /// for a real handoff is that handoff's to report.
@@ -66,16 +61,16 @@ impl Runtime {
         &self,
         domain: &DomainName,
         unit: &NodeUnitRef,
-        readers: NonZeroU32,
+        share: RehearsedShare,
     ) {
-        if let Err(error) = self.copy_saved_state(domain, unit, readers).await {
+        if let Err(error) = self.copy_saved_state(domain, unit, share).await {
             log_failed_step(domain, unit, &error);
         }
     }
 
-    /// Reads one of `shares` equal shares of what this node saved of each of `units`, as the node
-    /// does that merges them for a unit it takes over: all units at the same time, and one
-    /// checkpoint after another for each.
+    /// Reads one of `shares` equal shares of what this node saved of each of `units`, for the node
+    /// that would merge them: one checkpoint after another for each unit, the units side by side,
+    /// and no more than `at_once` checkpoints at the same time.
     ///
     /// Resolves once that is done. The reads of a unit end early when one fails, which is logged.
     pub(crate) async fn rehearse_state_reads(
@@ -83,11 +78,25 @@ impl Runtime {
         domain: &DomainName,
         units: &[NodeUnitRef],
         shares: NonZeroU32,
+        at_once: usize,
+    ) {
+        self.read_saved_shares(domain, units, shares, &Semaphore::new(at_once))
+            .await;
+    }
+
+    /// Reads one of `shares` equal shares of what this node saved of each of `units`, the units side
+    /// by side, and each checkpoint once there is `room` for it.
+    async fn read_saved_shares(
+        &self,
+        domain: &DomainName,
+        units: &[NodeUnitRef],
+        shares: NonZeroU32,
+        room: &Semaphore,
     ) {
         let mut reads = FuturesUnordered::new();
         for unit in units {
             reads.push(async move {
-                if let Err(error) = self.read_saved_share(domain, unit, shares).await {
+                if let Err(error) = self.read_saved_share(domain, unit, shares, room).await {
                     log_failed_step(domain, unit, &error);
                 }
             });
@@ -121,7 +130,7 @@ impl Runtime {
         &self,
         domain: &DomainName,
         unit: &NodeUnitRef,
-        readers: NonZeroU32,
+        share: RehearsedShare,
     ) -> OwnershipHandoffResult<()> {
         let Some(store) = self.inner.state_store.as_ref() else {
             return Ok(());
@@ -138,25 +147,18 @@ impl Runtime {
         )?;
         // Nothing holds the lifecycle in memory while the checkpoints it names are copied.
         drop(lifecycle);
-        let mut copies = FuturesUnordered::new();
-        copies.push(self.copy_checkpoints(store, &placements, RehearsedShare::Whole));
-        for _ in 1..readers.get() {
-            copies.push(self.copy_checkpoints(store, &placements, RehearsedShare::Empty));
-        }
-        while let Some(copied) = copies.next().await {
-            nervix_primitives::task::consume_budget().await;
-            copied?;
-        }
-        Ok(())
+        self.copy_checkpoints(store, &placements, share).await
     }
 
     /// Reads one of `shares` equal shares of each checkpoint this node saved of `unit`, one after
-    /// another. A checkpoint that was never saved costs only the look.
+    /// another, each once there is `room` for it. A checkpoint that was never saved costs only the
+    /// look.
     async fn read_saved_share(
         &self,
         domain: &DomainName,
         unit: &NodeUnitRef,
         shares: NonZeroU32,
+        room: &Semaphore,
     ) -> OwnershipHandoffResult<()> {
         let Some(store) = self.inner.state_store.as_ref() else {
             return Ok(());
@@ -169,6 +171,10 @@ impl Runtime {
                 .fault_injection
                 .delay_ownership_handoff_checkpoint_read_if_armed(domain)
                 .await;
+            let _room = room
+                .acquire()
+                .await
+                .assured("nothing closes the room for rehearsed reads");
             let selected = store
                 .selected_copy(&placement)
                 .change_context(OwnershipHandoffError::Persistence)?;
