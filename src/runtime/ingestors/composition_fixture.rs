@@ -25,6 +25,8 @@ use nervix_models::{
     ZeroMqIngestor, ZeroMqPullIngestor,
 };
 
+#[cfg(feature = "shuttle")]
+use super::{super::domain_stop::StopTeardown, connector::StartedIngestor};
 use super::{
     super::*,
     IngestorStartError,
@@ -229,6 +231,8 @@ pub(super) struct ComposingNode {
     codec: Arc<CompiledCodec>,
     entry: mpsc::Sender<EntrypointInput>,
     delivered: mpsc::Receiver<EntrypointInput>,
+    /// Ends what the unit this node hosts has in hand, as an enforced stop of its domain does.
+    cut: CancellationToken,
 }
 
 impl ComposingNode {
@@ -333,6 +337,7 @@ impl ComposingNode {
             codec,
             entry,
             delivered,
+            cut: CancellationToken::new(),
         }
     }
 
@@ -357,12 +362,69 @@ impl ComposingNode {
             self.ingestor().runtime_key(),
             IngestorRuntime {
                 shutdown: StdArc::new(shutdown),
+                cut: self.cut.clone(),
                 parametrized: Vec::new(),
                 tasks: Vec::new(),
                 endpoint_intake: None,
                 domain_offsets: start.domain_offsets.clone(),
             },
         );
+    }
+
+    /// Runs the unit composed as `start` under the production host on a task of its own, taking in
+    /// what it reads through `quiesce`, and registers it as hosting it does, with that task, its
+    /// stop signal and its cut, so a teardown of its domain's ingestors ends it.
+    #[cfg(feature = "shuttle")]
+    pub(super) fn run_hosted<P>(&self, start: IngestorStart, quiesce: Arc<IngestorQuiesceControl>)
+    where
+        P: IngestorComposition,
+    {
+        let domain_offsets = start.domain_offsets.clone();
+        let (shutdown, signal) = watch::channel(false);
+        let HostedUnit { instance, host } = self.host::<P>(start, quiesce, signal.clone());
+        let StartedIngestor {
+            run,
+            endpoint_intake,
+        } = instance.start(host, signal);
+        self.runtime.inner.ingestors.insert(
+            self.ingestor().runtime_key(),
+            IngestorRuntime {
+                shutdown: StdArc::new(shutdown),
+                cut: self.cut.clone(),
+                parametrized: Vec::new(),
+                tasks: vec![nervix_primitives::task::spawn(run)],
+                endpoint_intake,
+                domain_offsets,
+            },
+        );
+    }
+
+    /// Has the next teardown of the fixture's domain be that of the enforced stop that just ended
+    /// it. The domain's clock runs on here, although the ending stops it: a payload that reads the
+    /// clock later is refused with a runtime event, and Shuttle models no broadcast channel.
+    #[cfg(feature = "shuttle")]
+    pub(super) fn end_by_an_enforced_stop(&self) {
+        let mut domain = self
+            .runtime
+            .inner
+            .domains
+            .get_mut(&self.domain)
+            .assured("the fixture installs its domain");
+        domain.stop_teardown = Some(StopTeardown {
+            start_version: domain.start_version,
+            enforced: true,
+        });
+    }
+
+    /// Takes every free place of the route's channel, so the route takes no row until the places
+    /// are dropped.
+    #[cfg(feature = "shuttle")]
+    pub(super) fn occupy_route(&self) -> Vec<mpsc::OwnedPermit<EntrypointInput>> {
+        let mut places = Vec::new();
+        while let Ok(place) = self.entry.clone().try_reserve_owned() {
+            places.push(place);
+        }
+        places
     }
 
     /// Withdraws the running unit, as stopping it does before it ends its tasks.
@@ -381,6 +443,16 @@ impl ComposingNode {
     /// A quiesce control of the fixture's ingestor whose declared mode is `mode`.
     pub(super) fn quiesce(&self, mode: IngestQuiesceMode) -> Arc<IngestorQuiesceControl> {
         test_ingestor_quiesce_control(&self.runtime, &self.domain, &self.ingestor().name, mode)
+    }
+
+    /// Registers `quiesce` as the control of the fixture's unit, as preparing the unit does, so a
+    /// pause or a stop of its domain engages it.
+    #[cfg(feature = "shuttle")]
+    pub(super) fn register_quiesce(&self, quiesce: &Arc<IngestorQuiesceControl>) {
+        self.runtime
+            .inner
+            .ingestor_quiescence
+            .insert(self.ingestor().runtime_key(), quiesce.clone());
     }
 
     /// Holds the domain's clock at the instant it reads now, and returns that instant. From then on
@@ -485,6 +557,7 @@ impl ComposingNode {
             parametrized_senders: HashMap::from_iter([(named("events"), self.entry.clone())]),
             quiesce,
             shutdown,
+            cut: self.cut.clone(),
             unit: ingestor.unit,
             readiness: self.runtime.prepare_ingestor_readiness(
                 &self.domain,
