@@ -522,8 +522,8 @@ Feature: A branch's TTL counts from the moment the branch is drained
       | 3            | node-2      |
 
   # The generator runs for as long as its branch lives, so its own output must not keep the branch
-  # alive. Its route buffers for a minute, and what waits there when the TTL passes is delivered
-  # before the branch goes.
+  # alive. Its route would hold a row for ten minutes, so only the end of the branch can send what
+  # waits there when the TTL passes.
   Scenario Outline: A branch without input expires although its generator runs, and what that made is delivered on <cluster_size> nodes
     Given HTTP receiver "api" is running
     And HTTP receiver "api" answers unscripted requests with "respond 204"
@@ -553,7 +553,7 @@ Feature: A branch's TTL counts from the moment the branch is drained
         FLUSH IMMEDIATE;
       CREATE GENERATOR beat USING MATERIALIZED STATE readings EACH 500ms PARAMETRIZED BY by_tenant
         TO heartbeats SET tenant = branch.tenant, amount = relay_state.readings.amount
-        FLUSH EACH 1m MAX BATCH SIZE 1MiB;
+        FLUSH EACH 10m MAX BATCH SIZE 1MiB;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 60000
       };
