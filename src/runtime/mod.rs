@@ -150,7 +150,7 @@ use nervix_wasm::{
 use ordered_float::OrderedFloat;
 use sorted_vec::SortedSet;
 use thiserror::Error;
-use tracing::{debug, error, info, trace, warn};
+use tracing::{debug, info, trace, warn};
 use upon::Engine as TemplateEngine;
 
 #[cfg(test)]

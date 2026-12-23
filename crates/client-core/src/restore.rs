@@ -60,6 +60,7 @@ use crate::{
     error::{ClientError, RequestKind},
     exchange::ExchangeEnd,
     outcome::{CommandOutcome, Routing},
+    poison::Poison,
     upload::{expand_user_path, upload_status_is_retryable},
 };
 
@@ -319,7 +320,11 @@ impl Client {
                 archive_bytes: total_bytes,
                 frame_timeout,
             }
-            .send(&self.inner.connector, on_progress.clone())
+            .send(
+                &self.inner.connector,
+                &self.inner.events.emitters.poison,
+                on_progress.clone(),
+            )
             .await;
             history.observe_attempt(&sent);
             let response = match sent.result {
@@ -545,11 +550,12 @@ impl RestoreStreamAttempt {
     async fn send(
         self,
         connector: &GrpcConnector,
+        poison: &Poison,
         on_progress: impl Fn(u64) + Send + Sync + 'static,
     ) -> RestoreAttemptResult {
         let archive_sent = Arc::new(RestoreHandover::new());
         let result = self
-            .send_with_progress(connector, on_progress, archive_sent.clone())
+            .send_with_progress(connector, poison, on_progress, archive_sent.clone())
             .await;
         RestoreAttemptResult {
             result,
@@ -560,6 +566,7 @@ impl RestoreStreamAttempt {
     async fn send_with_progress(
         self,
         connector: &GrpcConnector,
+        poison: &Poison,
         on_progress: impl Fn(u64) + Send + Sync + 'static,
         archive_sent: Arc<RestoreHandover>,
     ) -> Result<Response<VerifiedFrame<RestoreReplyFrame>>, AttemptFailure> {
@@ -600,7 +607,8 @@ impl RestoreStreamAttempt {
             .map_err(AttemptFailure::BoundsChanged)
         };
         let start = start.encode(&limits).map_err(AttemptFailure::Encode)?;
-        let feeder = nervix_primitives::task::spawn(
+        let feeder = poison.spawn(
+            "a restore's feeder",
             RestoreFeed {
                 start,
                 archive,

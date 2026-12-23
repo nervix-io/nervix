@@ -246,8 +246,10 @@ impl SessionServiceImpl {
                     "the node shut down before the uploaded resource was installed".to_string();
                 return Ok(identity.failed(UploadFailure::InstallationFailed, message, None));
             }
-            Err(error) => {
-                let message = format!("the resource installation task failed: {error}");
+            // The runtime ended the task as the node shut down; its panic ends the process.
+            Err(nervix_primitives::task::Cancelled) => {
+                let message =
+                    "the node shut down before the uploaded resource was installed".to_string();
                 return Ok(identity.failed(UploadFailure::InstallationFailed, message, None));
             }
         };

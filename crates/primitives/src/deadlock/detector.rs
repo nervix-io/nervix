@@ -29,7 +29,6 @@ use std::{
     collections::BTreeMap,
     fs::OpenOptions,
     io::{self, Write as _},
-    panic::{AssertUnwindSafe, catch_unwind},
     sync::OnceLock,
     thread::{self, Thread},
     time::SystemTime,
@@ -450,14 +449,30 @@ impl ActiveReport {
 }
 
 /// Run one delivery to the sink. A delivery that panics leaves a finding unhandled, so the process
-/// aborts rather than pass for one that found nothing.
+/// ends rather than pass for one that found nothing: an executable's panic endpoint ends it as it
+/// ends every panic, and in a process without one the guard aborts it as the panic unwinds.
 fn deliver_one<Delivery>(delivery: Delivery)
 where
     Delivery: FnOnce(),
 {
-    if catch_unwind(AssertUnwindSafe(delivery)).is_ok() {
-        return;
+    let undelivered = AbortWhenUndelivered;
+    delivery();
+    drop(undelivered);
+}
+
+/// Aborts the process when a delivery's panic unwinds past it.
+struct AbortWhenUndelivered;
+
+impl Drop for AbortWhenUndelivered {
+    fn drop(&mut self) {
+        if !thread::panicking() {
+            return;
+        }
+        abort_undelivered();
     }
+}
+
+fn abort_undelivered() -> ! {
     let message =
         b"nervix deadlock detector: a finding could not be delivered to its sink; aborting \
                     so the run cannot pass\n";

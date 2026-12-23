@@ -18,8 +18,10 @@ use crate::abi;
 /// `batch` is a live batch this library returned.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_batch_row_count(batch: *const Batch) -> usize {
-    // SAFETY: the header requires a live batch.
-    unsafe { abi::accessor(batch) }.row_count()
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires a live batch.
+        unsafe { abi::accessor(batch) }.row_count()
+    })
 }
 
 /// # Safety
@@ -30,8 +32,10 @@ pub unsafe extern "C" fn nx_batch_schema(
     batch: *const Batch,
     out: *mut *mut Schema,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_schema(batch, out) })
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_schema(batch, out) })
+    })
 }
 
 /// # Safety
@@ -55,8 +59,10 @@ pub unsafe extern "C" fn nx_batch_ipc(
     ipc: *mut *const u8,
     ipc_len: *mut usize,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_ipc(batch, ipc, ipc_len) })
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_ipc(batch, ipc, ipc_len) })
+    })
 }
 
 /// # Safety
@@ -85,8 +91,10 @@ pub unsafe extern "C" fn nx_batch_cells(
     level: usize,
     cells: *mut usize,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_cells(batch, column, level, cells) })
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_cells(batch, column, level, cells) })
+    })
 }
 
 /// # Safety
@@ -116,8 +124,10 @@ pub unsafe extern "C" fn nx_batch_states(
     states: *mut u8,
     states_len: usize,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_states(batch, column, states, states_len) })
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_states(batch, column, states, states_len) })
+    })
 }
 
 /// # Safety
@@ -150,8 +160,10 @@ pub unsafe extern "C" fn nx_batch_offsets(
     offsets: *mut u64,
     offsets_len: usize,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_offsets(batch, column, level, offsets, offsets_len) })
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_offsets(batch, column, level, offsets, offsets_len) })
+    })
 }
 
 /// # Safety
@@ -185,8 +197,10 @@ pub unsafe extern "C" fn nx_batch_fixed(
     values: *mut std::ffi::c_void,
     values_len: usize,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_fixed(batch, column, level, values.cast::<u8>(), values_len) })
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_fixed(batch, column, level, values.cast::<u8>(), values_len) })
+    })
 }
 
 /// # Safety
@@ -225,18 +239,20 @@ pub unsafe extern "C" fn nx_batch_varlen(
     data_capacity: usize,
     data_len: *mut usize,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe {
-        write_varlen(
-            batch,
-            column,
-            level,
-            offsets,
-            offsets_len,
-            data,
-            data_capacity,
-            data_len,
-        )
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe {
+            write_varlen(
+                batch,
+                column,
+                level,
+                offsets,
+                offsets_len,
+                data,
+                data_capacity,
+                data_len,
+            )
+        })
     })
 }
 
@@ -288,10 +304,12 @@ unsafe fn write_varlen(
 /// `batch` is a live reference to a batch this library returned.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_batch_retain(batch: *mut Batch) -> *mut Batch {
-    // SAFETY: the header requires a live reference, which `into_shared` or this function made
-    // from an `Arc`. Wrapping it in `ManuallyDrop` leaves the caller's reference in place.
-    let shared = ManuallyDrop::new(unsafe { Arc::from_raw(batch.cast_const()) });
-    Arc::into_raw(Arc::clone(&shared)).cast_mut()
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires a live reference, which `into_shared` or this function made
+        // from an `Arc`. Wrapping it in `ManuallyDrop` leaves the caller's reference in place.
+        let shared = ManuallyDrop::new(unsafe { Arc::from_raw(batch.cast_const()) });
+        Arc::into_raw(Arc::clone(&shared)).cast_mut()
+    })
 }
 
 /// # Safety
@@ -299,10 +317,12 @@ pub unsafe extern "C" fn nx_batch_retain(batch: *mut Batch) -> *mut Batch {
 /// A non-null `batch` is a reference this library returned that has not been released.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_batch_release(batch: *mut Batch) {
-    if batch.is_null() {
-        return;
-    }
-    // SAFETY: the header requires an unreleased reference, which `into_shared` or
-    // `nx_batch_retain` made from an `Arc`.
-    drop(unsafe { Arc::from_raw(batch.cast_const()) });
+    abi::guarded_value(None, || {
+        if batch.is_null() {
+            return;
+        }
+        // SAFETY: the header requires an unreleased reference, which `into_shared` or
+        // `nx_batch_retain` made from an `Arc`.
+        drop(unsafe { Arc::from_raw(batch.cast_const()) });
+    })
 }

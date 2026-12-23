@@ -10,7 +10,7 @@ use jni::{
     objects::{JObject, JValue},
     strings::JNIStr,
 };
-use nervix_client_host::{Failure, FailureKind};
+use nervix_client_host::{Failure, FailureKind, SessionBoundary};
 
 #[derive(Debug, thiserror::Error)]
 #[cfg_attr(
@@ -70,6 +70,7 @@ impl Error {
             FailureKind::ReopenRequired => {
                 jni_str!("io/nervix/client/Nervix$ReopenRequiredException")
             }
+            FailureKind::Fatal => jni_str!("io/nervix/client/Nervix$FatalException"),
         }
     }
 
@@ -97,7 +98,21 @@ impl Error {
     }
 }
 
-/// Applies the typed host projection, delegating JNI and unwind handling to JNI's policy.
+/// What a panic in a native call names in the fatal failure.
+const CALL: &str = "a call of the Java binding";
+
+/// Runs one native call under the client boundary: a call on a poisoned session throws
+/// `FatalException`, and so does a panic in the call, which poisons `session` when the call has
+/// one. A panic never reaches the JVM.
+pub(crate) fn guarded<T>(
+    session: Option<SessionBoundary>,
+    call: impl FnOnce() -> Result<T, Error>,
+) -> Result<T, Error> {
+    nervix_client_host::enter(session.as_ref(), CALL, Error::from, call)
+}
+
+/// Applies the typed host projection, and throws `FatalException` for a panic in JNI's own part
+/// of a native call, which belongs to no session.
 pub(crate) struct JavaPolicy;
 
 impl<T: Default> jni::errors::ErrorPolicy<T, Error> for JavaPolicy {
@@ -112,11 +127,20 @@ impl<T: Default> jni::errors::ErrorPolicy<T, Error> for JavaPolicy {
         <jni::errors::ThrowRuntimeExAndDefault as jni::errors::ErrorPolicy<T, jni::errors::Error>>::on_error(env, captures, error)
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::panic_boundary(
+            client,
+            reason = "JNI hands its policy a panic in its own conversion of a native call, which \
+                      the binding throws as the fatal client failure instead of ending the JVM"
+        )
+    )]
     fn on_panic<'unowned_env_local: 'native_method, 'native_method>(
         env: &mut Env<'unowned_env_local>,
         captures: &mut (),
-        payload: Box<dyn std::any::Any + Send + 'static>,
+        _payload: Box<dyn std::any::Any + Send + 'static>,
     ) -> jni::errors::Result<T> {
-        <jni::errors::ThrowRuntimeExAndDefault as jni::errors::ErrorPolicy<T, jni::errors::Error>>::on_panic(env, captures, payload)
+        let error = Error::from(Failure::fatal(CALL)).raise(env);
+        <jni::errors::ThrowRuntimeExAndDefault as jni::errors::ErrorPolicy<T, jni::errors::Error>>::on_error(env, captures, error)
     }
 }
