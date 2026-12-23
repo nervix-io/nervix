@@ -5,6 +5,7 @@ mod blocking_admission_tests;
 mod cluster_identity_tests;
 mod keyspace_name_tests;
 mod licensing_tests;
+mod local_database_tests;
 mod log_read_charge_tests;
 mod management_working_set_tests;
 mod placement_tests;
@@ -342,21 +343,7 @@ impl Harness {
         executor: Executor,
         licensing: crate::LicensingEnvironment,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let directory = tempfile::tempdir()?;
-        let store = FjallStore::from_database(
-            Database::builder(directory.path()).open()?,
-            executor.clone(),
-            crate::RaftOperationSettings::default(),
-            crate::RaftRetentionSettings::default(),
-            licensing.clone(),
-        )
-        .await?;
-        Ok(Self {
-            directory,
-            store,
-            executor,
-            licensing,
-        })
+        Self::open(tempfile::tempdir()?, executor, licensing).await
     }
     async fn reopen(self) -> Result<Self, Box<dyn std::error::Error>> {
         let Self {
@@ -366,12 +353,21 @@ impl Harness {
             licensing,
         } = self;
         drop(store);
+        Self::open(directory, executor, licensing).await
+    }
+    /// Opens the store the database in `directory` holds, with no owner for its failures.
+    async fn open(
+        directory: TempDir,
+        executor: Executor,
+        licensing: crate::LicensingEnvironment,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let store = FjallStore::from_database(
             Database::builder(directory.path()).open()?,
             executor.clone(),
             crate::RaftOperationSettings::default(),
             crate::RaftRetentionSettings::default(),
             licensing.clone(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Consensus),
         )
         .await?;
         Ok(Self {
@@ -2917,14 +2913,7 @@ async fn current_record_storage_requires_its_metadata() -> TestResult {
         licensing: _,
     } = harness;
     drop(store);
-    let result = FjallStore::from_database(
-        Database::builder(directory.path()).open()?,
-        executor,
-        crate::RaftOperationSettings::default(),
-        crate::RaftRetentionSettings::default(),
-        crate::LicensingEnvironment::default(),
-    )
-    .await;
+    let result = Harness::open(directory, executor, crate::LicensingEnvironment::default()).await;
     assert!(matches!(result, Err(error) if error.to_string().contains("recreate")));
     Ok(())
 }
@@ -2942,6 +2931,7 @@ async fn current_consensus_storage_rejects_an_unknown_keyspace() -> TestResult {
             crate::RaftOperationSettings::default(),
             crate::RaftRetentionSettings::default(),
             crate::LicensingEnvironment::default(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Consensus),
         )
         .await;
         let Err(error) = result else {
