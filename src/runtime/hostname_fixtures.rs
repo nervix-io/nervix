@@ -256,9 +256,9 @@ impl Node {
                 EndpointResolution::Unrouted => "missing".to_string(),
                 EndpointResolution::Routed(route) => {
                     let mut owners = Vec::new();
-                    for binding in route.bindings() {
-                        if binding.intake().is_some() {
-                            owners.push(binding.identity().domain.as_str().to_string());
+                    for seat in route.seats() {
+                        if seat.answers() {
+                            owners.push(seat.identity().domain.as_str().to_string());
                         }
                     }
                     if owners.is_empty() {

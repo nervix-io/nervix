@@ -80,7 +80,7 @@ that HTTP connectors may use.
 | `--public-listener-http1-buffer-bytes` | 408 KiB | HTTP/1 read buffer, and the largest body copy made on the connection; minimum 8 KiB |
 | `--public-listener-http1-request-head-timeout` | 30 s | Complete HTTP/1 request head |
 | `--public-listener-tls-handshake-timeout` | 10 s | HTTPS, console TLS and gRPC TLS handshake |
-| `--public-listener-io-idle-timeout` | 60 s | Accepted public I/O without read or write byte progress, except while an HTTP endpoint prepares a request's answer |
+| `--public-listener-io-idle-timeout` | 60 s | Accepted public I/O without read or write byte progress, except while an endpoint decides a request or a WebSocket frame |
 | `--listener-accept-retry-delay` | 100 ms | Public, interconnect and ZeroMQ listening socket accepts after a node-local failure |
 | `--public-listener-http1-keepalive` | true | HTTP/1 connection reuse |
 | `--endpoint-http-max-request-body-bytes` | 32 MiB | Complete HTTP endpoint payload, including chunked input |
@@ -175,17 +175,17 @@ read scratch and collection metadata. An explicit inconsistent pair refuses star
 or listeners open.
 
 Read and write byte progress both renew idle time. The idle deadline ends a connection whose client
-stopped talking, never one whose client waits for an answer the node still owes: from an HTTP
-endpoint request's complete body until its answer is ready, while the endpoint waits for the
-graph's acknowledgement or for its paused ingestor to resume, the deadline holds, and the idle time
-starts again once the answer is ready. That wait ends as the ingestor's mode declares, at its
-`ACK TIMEOUT`, the client's disconnect or the intake's end ([endpoint
-manual](ingestors.md#http-endpoint)). A WebSocket upgrade retains the accepted
-socket's lease and deadline, so a silent peer waiting for its next frame eventually loses its
-connection. The frame size setting caps each frame's payload. The message size setting caps the
-assembled message across its frames. See the [endpoint manual](ingestors.md#websockets-endpoint)
-for what a client observes on expiry or overflow.
-Connection tasks are reaped while the listener runs; shutdown retains its
+stopped talking, never one whose client waits for the node: from an HTTP endpoint request's complete
+body until its answer is ready, and from a WebSocket data frame's arrival until the endpoint's
+ingestors took or refused it, the deadline holds while the endpoint waits for the graph's
+acknowledgement or for a paused or restarting ingestor. The idle time starts again once the answer
+is ready. That wait ends as the ingestor's mode declares, at its `ACK TIMEOUT`, the client's
+disconnect or the intake's end ([endpoint manual](ingestors.md#http-endpoint)). A WebSocket upgrade
+retains the accepted socket's lease and deadline, so a silent peer eventually loses its connection
+while the node waits for its next frame. The frame size setting caps each frame's payload. The
+message size setting caps the assembled message across its frames. See the
+[endpoint manual](ingestors.md#websockets-endpoint) for what a client observes on expiry or
+overflow. Connection tasks are reaped while the listener runs; shutdown retains its
 existing admission, grace and terminal-cut order. HTTP listeners keep one bounded refusal
 slot alongside accepts, in addition to admitted connections. At capacity, cleartext HTTP returns 503 with reason
 `listener_connection_capacity` through the same bounded HTTP parser. Receiving its request and
