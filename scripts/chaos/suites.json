@@ -287,6 +287,34 @@
           "run": ["paused-endpoint", "--nodes", "3"]
         },
         {
+          "id": "stopped-requests-1",
+          "shard": 18,
+          "budget_minutes": 12,
+          "note": "domain STOPs while the node has acknowledged HTTP requests in hand",
+          "run": ["stopped-requests", "--nodes", "1"]
+        },
+        {
+          "id": "stopped-requests-3",
+          "shard": 10,
+          "budget_minutes": 12,
+          "note": "domain STOPs while every node has an acknowledged HTTP request in hand",
+          "run": ["stopped-requests", "--nodes", "3"]
+        },
+        {
+          "id": "iceberg-commit-drop-1",
+          "shard": 15,
+          "budget_minutes": 8,
+          "note": "drops an Iceberg emitter while the commit its catalog applied waits to remove its staging file",
+          "run": ["iceberg-commit-drop", "--nodes", "1"]
+        },
+        {
+          "id": "iceberg-commit-drop-3",
+          "shard": 11,
+          "budget_minutes": 8,
+          "note": "drops an Iceberg emitter while the commit its catalog applied waits to remove its staging file",
+          "run": ["iceberg-commit-drop", "--nodes", "3"]
+        },
+        {
           "id": "mixed-seed-136",
           "shard": 3,
           "budget_minutes": 60,
