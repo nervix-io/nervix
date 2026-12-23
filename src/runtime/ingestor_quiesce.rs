@@ -924,7 +924,7 @@ impl IngestorQuiesceControl {
             return;
         }
         if current.decision.cause().is_none()
-            && self.buffered_records.load(Ordering::SeqCst) != 0
+            && self.retains_payloads()
             && self.buffer.lock().can_take()
         {
             return;
@@ -992,6 +992,13 @@ impl IngestorQuiesceControl {
         }
     }
 
+    /// Whether this unit retains a payload, out for delivery or not. The count changes only under
+    /// the buffer's lock, so it reflects every admission that completed before this read, which
+    /// takes no lock.
+    pub(in crate::runtime) fn retains_payloads(&self) -> bool {
+        self.buffered_records.load(Ordering::SeqCst) != 0
+    }
+
     /// Takes the oldest payload this unit retained out for delivery, unless this ingestor is
     /// quiesced or that payload is already out.
     pub(in crate::runtime) fn take_buffered(&self) -> Option<RetainedDelivery<'_>> {
@@ -999,9 +1006,8 @@ impl IngestorQuiesceControl {
             return None;
         }
         // Every ingestor asks on every loop turn, and payloads are retained only under a buffering
-        // decision, so one that retains none answers without the lock. The count changes only
-        // under that lock, so it reflects every admission that completed before this read.
-        if self.buffered_records.load(Ordering::SeqCst) == 0 {
+        // decision, so one that retains none answers without the lock.
+        if !self.retains_payloads() {
             return None;
         }
         let payload = { self.buffer.lock().take_oldest()? };
@@ -1608,6 +1614,10 @@ impl MemoryPressurePause {
 )]
 #[path = "ingestor_quiesce_endpoint_tests.rs"]
 mod endpoint_tests;
+
+#[cfg(all(test, feature = "loom"))]
+#[path = "ingestor_quiesce_endpoint_loom_models.rs"]
+mod endpoint_loom_models;
 
 #[cfg(test)]
 #[cfg_attr(
@@ -2220,6 +2230,7 @@ mod tests {
             key.clone(),
             IngestorRuntime {
                 shutdown: StdArc::new(shutdown_tx),
+                cut: CancellationToken::new(),
                 parametrized: Vec::new(),
                 tasks: vec![task],
                 endpoint_intake: None,

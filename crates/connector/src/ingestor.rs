@@ -641,10 +641,11 @@ pub enum IngestorIntakeError {
     /// taken in.
     #[error("failed to admit an ingestor batch through its RATE LIMIT allowance")]
     RateLimit,
-    /// The ingestor stopped while a payload of the batch waited for its `RATE LIMIT` allowance.
-    /// Nothing the host had not yet taken in was dispatched, and the batch's positions stay
-    /// unconfirmed, so its transport presents them again by its own redelivery contract.
-    #[error("the ingestor stopped while its batch waited for its RATE LIMIT allowance")]
+    /// The ingestor stopped with the batch in hand: a payload of it still waited for its
+    /// `RATE LIMIT` allowance or to be decoded, or an enforced stop ended the intake wherever it
+    /// was. The batch's positions stay unconfirmed, so its transport presents them again by its own
+    /// redelivery contract.
+    #[error("the ingestor stopped before it took its batch in")]
     Stopped,
 }
 
