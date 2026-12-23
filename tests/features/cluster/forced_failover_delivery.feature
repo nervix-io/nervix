@@ -54,12 +54,12 @@ Feature: Forced ownership recovery while a former owner holds relay deliveries
       """
       {"event_id":"warmup"}
       """
-    When node "node-3" fills its relay memory before it charges its next acknowledgement watches
-    And Kafka message is published to topic "forced_delivery_in_{{test_id}}"
+    Given remote relay admission for domain "{{domain}}" is paused
+    When Kafka message is published to topic "forced_delivery_in_{{test_id}}"
       """
       {"event_id":"held-during-failover"}
       """
-    Then within "30s" node "node-3" has filled its relay memory
+    Then the remote relay admission pause for domain "{{domain}}" is reached
     When runtime preparation on node "node-3" is paused
     And application health responses from node "node-3" fail
     And gossip exchanges involving node "node-3" are blocked with a "0s" send delay
@@ -84,6 +84,6 @@ Feature: Forced ownership recovery while a former owner holds relay deliveries
       {"event_id":"after-later-revision"}
       """
     When runtime preparation on node "node-3" is released
-    And node "node-3" releases its filled relay memory
+    And the remote relay admission pause for domain "{{domain}}" is released
     And gossip exchanges involving node "node-3" are restored
     And consensus connectivity for node "node-3" is restored

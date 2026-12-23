@@ -827,10 +827,10 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `FAIL JAQ` written before `ON CONNECT` applies throughout the handshake.
 - Preserve written operation order in schema, relay, junction, deduplicator, reorderer, emitter,
   ingestor, reingestor, generator, and placement ALTER statements.
-  Include every dependent wire, internal, codec, and node mutation required for the candidate graph
-  to validate in the same transaction. Statement order between different entities does not decide
-  whether that graph is accepted; read `Transaction Quiescence And Impact Inspection` → `From
-  Accepted Operations To Execution Steps`.
+  Keep dependent wire, internal, codec, and graph-node edits in one model run. A model run is a
+  group of consecutive model changes. Nervix applies them in written order and checks the graph
+  the entire run leaves. If a resource or reset step separates model runs, check the resulting
+  graph of each run on its own. See [Accepted Operations To Execution Steps](../../../docs/src/transaction-quiescence.md#from-accepted-operations-to-execution-steps).
 - Declare a deduplicator key with `DEDUPLICATE ON SCHEMA <schema>` followed by `INHERIT`, ordered
   `SET` assignments, or both. Use the schema's field names and exact types. Use a field list or
   `INHERIT ALL EXCEPT` when the key includes only part of the input. Bare right-hand names and
@@ -1349,6 +1349,10 @@ unsatisfied.
 
 Before returning the configuration, trace every reference to its declaration and check schema,
 branch, construction, flush, error, sensitivity, transaction, and external-provisioning contracts.
+Check every resulting graph for loops. Follow ordinary routes, materialized state reads,
+correlation timeouts, and `SEND TO` from both a route's error arm and a graph node's own error arm.
+For example, sending a junction's failed row to the relay that feeds it would create a loop.
+See [Processors](../../../docs/src/processors.md#shared-input-and-parametrization-contracts).
 Check that every streaming or batching emitter whose entity can break a transfer partway, in its
 mode and over its client's transport, states `ON LOST IN FLIGHT`, and that no other emitter does.
 If the public docs do not establish a requested capability, say it is not documented as supported

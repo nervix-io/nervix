@@ -23,10 +23,12 @@ use shuttle::rand::{Rng as _, thread_rng};
 
 use super::{
     BULK_RESOURCE_STREAMS, BULK_SHARED_STREAMS, BULK_SNAPSHOT_STREAMS,
-    COMMANDS_BRANCH_TABLE_STREAMS, COMMANDS_SHARED_STREAMS, MANAGEMENT_ADMISSION_STREAMS,
-    MANAGEMENT_CANCELLATION_STREAMS, MANAGEMENT_DISCOVERY_STREAMS, MANAGEMENT_LIVENESS_STREAMS,
-    MANAGEMENT_PROGRESS_STREAMS, MANAGEMENT_SHARED_STREAMS, MANAGEMENT_TERMINAL_STREAMS,
-    REPLICATION_APPEND_STREAMS, REPLICATION_SHARED_STREAMS, StreamSlotQuotas,
+    COMMANDS_BRANCH_CLAIM_STREAMS, COMMANDS_BRANCH_PUBLICATION_STREAMS,
+    COMMANDS_BRANCH_TABLE_STREAMS, COMMANDS_SHARED_STREAMS, COMMANDS_STATE_CLAIM_STREAMS,
+    MANAGEMENT_ADMISSION_STREAMS, MANAGEMENT_CANCELLATION_STREAMS, MANAGEMENT_DISCOVERY_STREAMS,
+    MANAGEMENT_LIVENESS_STREAMS, MANAGEMENT_PROGRESS_STREAMS, MANAGEMENT_SHARED_STREAMS,
+    MANAGEMENT_TERMINAL_STREAMS, REPLICATION_APPEND_STREAMS, REPLICATION_SHARED_STREAMS,
+    StreamSlotQuotas,
 };
 use crate::{PoolClass, RequestSubquota};
 
@@ -69,6 +71,12 @@ fn reservations(class: PoolClass) -> Vec<Reservation> {
         ],
         PoolClass::Commands => vec![
             Reservation::new(RequestSubquota::Shared, COMMANDS_SHARED_STREAMS),
+            Reservation::new(RequestSubquota::StateClaim, COMMANDS_STATE_CLAIM_STREAMS),
+            Reservation::new(RequestSubquota::BranchClaim, COMMANDS_BRANCH_CLAIM_STREAMS),
+            Reservation::new(
+                RequestSubquota::BranchPublication,
+                COMMANDS_BRANCH_PUBLICATION_STREAMS,
+            ),
             Reservation::new(RequestSubquota::BranchTable, COMMANDS_BRANCH_TABLE_STREAMS),
         ],
         PoolClass::Relay => vec![Reservation::new(
@@ -80,7 +88,7 @@ fn reservations(class: PoolClass) -> Vec<Reservation> {
     for reservation in &reservations {
         reserved = reserved
             .checked_add(reservation.slots)
-            .assured("a connection holds at most a few dozen stream slots");
+            .assured("a connection holds at most a few hundred stream slots");
     }
     assert_eq!(
         reserved,
@@ -148,7 +156,7 @@ impl DrainObservation {
                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |outstanding| {
                     outstanding.checked_add(1)
                 });
-        granted.assured("a connection holds at most a few dozen stream slots");
+        granted.assured("a connection holds at most a few hundred stream slots");
     }
 
     fn lease_returned(&self) {

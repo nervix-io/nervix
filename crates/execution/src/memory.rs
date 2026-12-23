@@ -447,65 +447,43 @@ impl Reservation {
     /// This is used when an owner must admit a compound operation atomically, then hand the
     /// encoded allocation and its decode/scratch overlap to different lifetimes. The two returned
     /// reservations always add up to the original charge.
-    pub fn split(self, first_bytes: u64) -> Result<(Self, Self), Report<AdmissionError>> {
-        let first = u32::try_from(first_bytes).map_err(|_| {
+    pub fn split(mut self, first_bytes: u64) -> Result<(Self, Self), Report<AdmissionError>> {
+        let first = self.split_off(first_bytes)?;
+        Ok((first, self))
+    }
+
+    /// Divide `bytes` off this charge, which keeps the rest. A charge that holds fewer bytes
+    /// keeps them all and fails.
+    fn split_off(&mut self, bytes: u64) -> Result<Self, Report<AdmissionError>> {
+        let exceeds = || {
             Report::new(AdmissionError::ExceedsBudget {
                 class: self.class.as_str(),
-                requested: first_bytes,
+                requested: bytes,
                 capacity: self.bytes.into(),
             })
-        })?;
-        if first > self.bytes {
-            return Err(Report::new(AdmissionError::ExceedsBudget {
-                class: self.class.as_str(),
-                requested: first_bytes,
-                capacity: self.bytes.into(),
-            }));
-        }
-
-        let Self {
-            class,
-            capacity,
-            bytes,
-            permits,
-            mut permit,
-            allowance,
-            growth_ceiling,
-            mut held,
-        } = self;
-        let first_permit = permit.as_mut().map(|permit| {
+        };
+        let part = u32::try_from(bytes).map_err(|_| exceeds())?;
+        let rest = self.bytes.checked_sub(part).ok_or_else(exceeds)?;
+        let permit = self.permit.as_mut().map(|permit| {
             permit
-                .split(first.arch_into())
-                .verified("the requested first part was checked against the reservation")
+                .split(part.arch_into())
+                .verified("the requested part was checked against the reservation")
         });
-        let second = bytes
-            .checked_sub(first)
-            .verified("the requested first part was checked against the reservation");
-        let first_held = held
+        let held = self
+            .held
             .as_mut()
-            .map(|held| Box::new(held.split_off(first.into())));
-        Ok((
-            Self {
-                class,
-                capacity,
-                bytes: first,
-                permits: StdArc::clone(&permits),
-                permit: first_permit,
-                allowance: allowance.clone(),
-                growth_ceiling: growth_ceiling.clone(),
-                held: first_held,
-            },
-            Self {
-                class,
-                capacity,
-                bytes: second,
-                permits,
-                permit,
-                allowance,
-                growth_ceiling,
-                held,
-            },
-        ))
+            .map(|held| Box::new(held.split_off(part.into())));
+        self.bytes = rest;
+        Ok(Self {
+            class: self.class,
+            capacity: self.capacity,
+            bytes: part,
+            permits: StdArc::clone(&self.permits),
+            permit,
+            allowance: self.allowance.clone(),
+            growth_ceiling: self.growth_ceiling.clone(),
+            held,
+        })
     }
 
     /// Rejoin two charges from the same memory class and budget.
@@ -514,6 +492,13 @@ impl Reservation {
     /// the decoded/scratch overlap reserved by its grant, so dropping the last body handle releases
     /// the whole operation atomically.
     pub fn merge(mut self, other: Self) -> Result<Self, Report<AdmissionError>> {
+        self.join(other)?;
+        Ok(self)
+    }
+
+    /// Add `other`, a charge from the same memory class and budget, to this one. A charge that
+    /// cannot join returns to its class, and this one stays as it was.
+    fn join(&mut self, other: Self) -> Result<(), Report<AdmissionError>> {
         if self.class != other.class || !StdArc::ptr_eq(&self.permits, &other.permits) {
             return Err(Report::new(AdmissionError::DifferentBudget {
                 first: self.class.as_str(),
@@ -552,7 +537,7 @@ impl Reservation {
             (None, None) => {}
         }
         self.bytes = bytes;
-        Ok(self)
+        Ok(())
     }
 
     /// Show this charge's bytes in `line` of the node's held memory, beside the class that bounds
@@ -1080,6 +1065,60 @@ impl ChargedBytes {
             return;
         };
         allocation.reservation.shrink_to(kept);
+    }
+
+    /// Lend `bytes` of the charge this allocation holds beyond its own bytes to work on them, when
+    /// this handle is the allocation's only one.
+    ///
+    /// Bytes that arrived under a charge for an operation larger than themselves pay for that
+    /// operation this way, as a relay body pays for its decoding out of its grant's charge. The
+    /// operation then never asks the class for room while it holds some of the class already.
+    /// [`Self::take_back`] adds the lent part to this charge again.
+    ///
+    /// # Errors
+    ///
+    /// Lends nothing and fails when the charge holds fewer bytes beyond its own. An allocation
+    /// another handle still shares lends nothing either, since that handle may still need the room.
+    pub fn lend(&mut self, bytes: u64) -> Result<Reservation, Report<AdmissionError>> {
+        let class = self.allocation.reservation.class;
+        let exceeds = |room| {
+            Report::new(AdmissionError::ExceedsBudget {
+                class: class.as_str(),
+                requested: bytes,
+                capacity: room,
+            })
+        };
+        let Some(allocation) = Arc::get_mut(&mut self.allocation) else {
+            return Err(exceeds(0));
+        };
+        let own: u64 = allocation.bytes.len().arch_into();
+        // A charge that covers only part of its bytes has no room beyond them.
+        let Some(room) = allocation.reservation.bytes().checked_sub(own) else {
+            return Err(exceeds(0));
+        };
+        if bytes > room {
+            return Err(exceeds(room));
+        }
+        allocation.reservation.split_off(bytes)
+    }
+
+    /// Add `lent`, a part of this allocation's charge that [`Self::lend`] gave out, to the charge
+    /// again, when this handle is the allocation's only one.
+    ///
+    /// # Errors
+    ///
+    /// Fails when another handle shares the allocation by now, or when `lent` belongs to another
+    /// class or budget. `lent` then returns to its class.
+    pub fn take_back(&mut self, lent: Reservation) -> Result<(), Report<AdmissionError>> {
+        let class = self.allocation.reservation.class;
+        let Some(allocation) = Arc::get_mut(&mut self.allocation) else {
+            return Err(Report::new(AdmissionError::ExceedsBudget {
+                class: class.as_str(),
+                requested: lent.bytes(),
+                capacity: 0,
+            }));
+        };
+        allocation.reservation.join(lent)
     }
 
     /// Show this allocation's charge in `line` of the node's held memory for as long as the

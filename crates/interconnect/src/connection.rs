@@ -70,7 +70,8 @@ use super::{
     BootstrapExpectation, ControlEnvelope, CoordinationIdentityAllocationError, Envelope,
     JoinProgress, JoinTerms, PeerTarget, PoolClass, ReceivedEnvelope, RelayAdmissionDecision,
     RelayAdmissionStatus, RelayChannelRetention, RelayDelivery, RelayGrantRefusal, RelayPayload,
-    RequestSubquota, TlsConfigBundle, TransportError, TransportIdentity, TransportOptions, wire,
+    RemoteAckWatchCharge, RequestSubquota, TlsConfigBundle, TransportError, TransportIdentity,
+    TransportOptions, wire,
 };
 use crate::{
     identity::CertificateIdentity,
@@ -101,6 +102,7 @@ mod published_tls;
 mod receive_window;
 mod relay;
 mod relay_admission_choice;
+mod relay_delivery_charge;
 mod relay_owner;
 mod relay_watermarks;
 use relay_admission_choice::{AdmissionChoice, ChosenAdmission};
@@ -241,15 +243,29 @@ const RESPONSE_LIMIT: u64 = 1024 * 1024;
     )
 )]
 const BODY_CHUNK_BYTES: usize = 16 * 1024;
+/// How many times over a peer may cancel every stream it has open before this node accepts any.
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
         fixed,
-        reason = "the current HTTP/2 peer contract permits at most 128 pending/local reset \
-                  streams to bound rapid-reset work"
+        reason = "the interconnect chapter's Declared Transport Policy lets a peer cancel \
+                  everything it has open twice over, which bounds rapid-reset work"
     )
 )]
-const RESET_LIMIT: usize = 128;
+const RESET_ROUNDS: usize = 2;
+/// The streams a peer may cancel before this node accepts them, and those this node may reset over
+/// its peer's errors, before the connection ends. h2 reads every frame that has arrived before it
+/// hands out a stream, so a live peer that cancels all its requests at once can reach as many
+/// cancelled streams as its connection carries.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "a peer that cancels everything it has open keeps its connection, as the \
+                  interconnect chapter's Declared Transport Policy states"
+    )
+)]
+const RESET_LIMIT: usize = RESET_ROUNDS * PoolClass::MOST_STREAM_SLOTS_PER_CONNECTION;
 #[derive(Debug, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 struct ConnectionSlotKey {
     node_id: ClusterNodeName,
@@ -598,6 +614,8 @@ struct BoundInboundConnection {
 struct RelayGrant {
     expires_at: Instant,
     reservation: Reservation,
+    /// The charge of the acknowledgement watches of the rows the delivery registers, if any does.
+    ack_watches: Option<RemoteAckWatchCharge>,
     admission: StdArc<RelayAdmissionRecord>,
     _expiry: CancelOnDrop,
 }
@@ -799,7 +817,9 @@ impl Drop for RelayBodyCompletionGuard {
     }
 }
 
-#[derive(Clone)]
+/// What the transport hands the application beside the body of a granted relay delivery: the
+/// delivery's admission, which the application decides once, and what its grant charged for the
+/// acknowledgement watches of the rows it registers.
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -812,6 +832,7 @@ impl Drop for RelayBodyCompletionGuard {
 )]
 pub struct RelayAdmission {
     record: StdArc<RelayAdmissionRecord>,
+    ack_watches: Option<RemoteAckWatchCharge>,
 }
 
 #[cfg_attr(
@@ -897,6 +918,14 @@ impl RelayAdmission {
                 unreachable!("admission selected or observed an irreversible verdict")
             }
         }
+    }
+
+    /// Take the charge of the acknowledgement watches of the rows this delivery registers, which
+    /// its grant took together with everything else the delivery needs. `None` for a delivery that
+    /// registers no row, and once it was taken. A charge the application never takes returns to its
+    /// class with this admission.
+    pub fn take_ack_watches(&mut self) -> Option<RemoteAckWatchCharge> {
+        self.ack_watches.take()
     }
 }
 

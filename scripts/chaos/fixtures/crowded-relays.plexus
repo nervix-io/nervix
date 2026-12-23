@@ -1,0 +1,230 @@
+BEGIN;
+
+CREATE SCHEMA crowded_record (
+  event_id STRING,
+  source STRING,
+  lane I64,
+  branch_name STRING,
+  sequence I64,
+  content STRING
+);
+
+CREATE WIRE JSON SCHEMA crowded_record_wire MODE STRICT (
+  event_id STRING,
+  source STRING,
+  lane INTEGER,
+  branch_name STRING,
+  sequence INTEGER,
+  content STRING
+);
+
+CREATE WIRE JSON CODEC crowded_record_json
+  FROM WIRE SCHEMA crowded_record_wire
+  TO SCHEMA crowded_record;
+
+CREATE RELAY crowded_relay_1 SCHEMA crowded_record UNPARAMETRIZED CAPACITY 1;
+CREATE RELAY crowded_relay_2 SCHEMA crowded_record UNPARAMETRIZED CAPACITY 1;
+CREATE RELAY crowded_relay_3 SCHEMA crowded_record UNPARAMETRIZED CAPACITY 1;
+CREATE RELAY crowded_relay_4 SCHEMA crowded_record UNPARAMETRIZED CAPACITY 1;
+CREATE RELAY crowded_relay_5 SCHEMA crowded_record UNPARAMETRIZED CAPACITY 1;
+CREATE RELAY crowded_relay_6 SCHEMA crowded_record UNPARAMETRIZED CAPACITY 1;
+CREATE RELAY crowded_relay_7 SCHEMA crowded_record UNPARAMETRIZED CAPACITY 1;
+CREATE RELAY crowded_relay_8 SCHEMA crowded_record UNPARAMETRIZED CAPACITY 1;
+CREATE RELAY crowded_relay_9 SCHEMA crowded_record UNPARAMETRIZED CAPACITY 1;
+CREATE RELAY crowded_relay_10 SCHEMA crowded_record UNPARAMETRIZED CAPACITY 1;
+CREATE RELAY crowded_relay_11 SCHEMA crowded_record UNPARAMETRIZED CAPACITY 1;
+CREATE RELAY crowded_relay_12 SCHEMA crowded_record UNPARAMETRIZED CAPACITY 1;
+CREATE RELAY crowded_relay_13 SCHEMA crowded_record UNPARAMETRIZED CAPACITY 1;
+CREATE RELAY crowded_relay_14 SCHEMA crowded_record UNPARAMETRIZED CAPACITY 1;
+CREATE RELAY crowded_relay_15 SCHEMA crowded_record UNPARAMETRIZED CAPACITY 1;
+CREATE RELAY crowded_relay_16 SCHEMA crowded_record UNPARAMETRIZED CAPACITY 1;
+
+CREATE KAFKA CLIENT crowded_source
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092'
+  };
+
+CREATE KAFKA CLIENT crowded_destination
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092',
+    'enable.idempotence' = 'true'
+  };
+
+CREATE KAFKA TOPIC INGESTOR crowded_acked
+  FROM crowded_source TOPIC 'chaos_crowded_acked_input' OFFSET BY CONSUMER GROUP 'chaos_crowded_acked' START AT EARLIEST MODE ACK PARALLEL MAX 1024 BATCH TIMEOUT 100ms ACK TIMEOUT 3m RETRY POLICY BACKOFF 200ms MAX 1s ON QUIESCE SUSPEND
+  DECODE USING crowded_record_json
+  TO crowded_relay_1
+    INHERIT ALL
+    WHERE lane = 1
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE
+  TO crowded_relay_2
+    INHERIT ALL
+    WHERE lane = 2
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE
+  TO crowded_relay_3
+    INHERIT ALL
+    WHERE lane = 3
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE
+  TO crowded_relay_4
+    INHERIT ALL
+    WHERE lane = 4
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE
+  TO crowded_relay_5
+    INHERIT ALL
+    WHERE lane = 5
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE
+  TO crowded_relay_6
+    INHERIT ALL
+    WHERE lane = 6
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE
+  TO crowded_relay_7
+    INHERIT ALL
+    WHERE lane = 7
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE
+  TO crowded_relay_8
+    INHERIT ALL
+    WHERE lane = 8
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE
+  TO crowded_relay_9
+    INHERIT ALL
+    WHERE lane = 9
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE
+  TO crowded_relay_10
+    INHERIT ALL
+    WHERE lane = 10
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE
+  TO crowded_relay_11
+    INHERIT ALL
+    WHERE lane = 11
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE
+  TO crowded_relay_12
+    INHERIT ALL
+    WHERE lane = 12
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE
+  TO crowded_relay_13
+    INHERIT ALL
+    WHERE lane = 13
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE
+  TO crowded_relay_14
+    INHERIT ALL
+    WHERE lane = 14
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE
+  TO crowded_relay_15
+    INHERIT ALL
+    WHERE lane = 15
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE
+  TO crowded_relay_16
+    INHERIT ALL
+    WHERE lane = 16
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC INGESTOR crowded_unacked
+  FROM crowded_source TOPIC 'chaos_crowded_unacked_input' OFFSET BY CONSUMER GROUP 'chaos_crowded_unacked' START AT EARLIEST MODE NO ACK ON QUIESCE SUSPEND
+  DECODE USING crowded_record_json
+  TO crowded_relay_1
+    INHERIT ALL
+    WHERE lane = 1
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE
+  TO crowded_relay_2
+    INHERIT ALL
+    WHERE lane = 2
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE
+  TO crowded_relay_3
+    INHERIT ALL
+    WHERE lane = 3
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE
+  TO crowded_relay_4
+    INHERIT ALL
+    WHERE lane = 4
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE
+  TO crowded_relay_5
+    INHERIT ALL
+    WHERE lane = 5
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE
+  TO crowded_relay_6
+    INHERIT ALL
+    WHERE lane = 6
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE
+  TO crowded_relay_7
+    INHERIT ALL
+    WHERE lane = 7
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE
+  TO crowded_relay_8
+    INHERIT ALL
+    WHERE lane = 8
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE
+  TO crowded_relay_9
+    INHERIT ALL
+    WHERE lane = 9
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE
+  TO crowded_relay_10
+    INHERIT ALL
+    WHERE lane = 10
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE
+  TO crowded_relay_11
+    INHERIT ALL
+    WHERE lane = 11
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE
+  TO crowded_relay_12
+    INHERIT ALL
+    WHERE lane = 12
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE
+  TO crowded_relay_13
+    INHERIT ALL
+    WHERE lane = 13
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE
+  TO crowded_relay_14
+    INHERIT ALL
+    WHERE lane = 14
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE
+  TO crowded_relay_15
+    INHERIT ALL
+    WHERE lane = 15
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE
+  TO crowded_relay_16
+    INHERIT ALL
+    WHERE lane = 16
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC EMITTER crowded_writer
+  FROM crowded_relay_1, crowded_relay_2, crowded_relay_3, crowded_relay_4, crowded_relay_5, crowded_relay_6, crowded_relay_7, crowded_relay_8, crowded_relay_9, crowded_relay_10, crowded_relay_11, crowded_relay_12, crowded_relay_13, crowded_relay_14, crowded_relay_15, crowded_relay_16
+  ATTACHED
+  TO crowded_destination TOPIC 'chaos_crowded_output'
+    MODE ACK PARALLEL MAX 1024 ACK TIMEOUT 2m RETRY POLICY BACKOFF 200ms MAX 5s
+    ENCODE USING crowded_record_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+COMMIT;

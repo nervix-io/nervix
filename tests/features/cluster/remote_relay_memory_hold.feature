@@ -1,7 +1,7 @@
 @remote_relay_memory_hold
-Feature: Remote relay delivery held back while the relay memory budget is full
+Feature: Remote relay delivery while the relay memory budget is full
 
-  Scenario: A delivery whose acknowledgement watches find the relay owner's memory full is held back and delivered once room returns
+  Scenario: A granted delivery needs no more of the relay owner's memory and arrives while that memory is full
     Given Kafka is running
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
@@ -55,40 +55,86 @@ Feature: Remote relay delivery held back while the relay memory budget is full
       """
       - domain={{domain}} kind=emitter name=remote_hold_emitter owner=node-2
       """
-    When node "node-2" fills its relay memory before it charges its next acknowledgement watches
+    When node "node-2" fills its relay memory before it decodes its next delivery
     And these Kafka messages are rapidly published to topic "remote_hold_in_{{test_id}}"
       """
-      {"event_id":"held-1"}
-      {"event_id":"held-2"}
-      {"event_id":"held-3"}
-      {"event_id":"held-4"}
-      {"event_id":"held-5"}
-      {"event_id":"held-6"}
-      {"event_id":"held-7"}
-      {"event_id":"held-8"}
+      {"event_id":"granted-1"}
       """
     Then within "60s" node "node-2" has filled its relay memory
-    And within "30s" node "node-2" observability metric "nervix_interconnect_relay_attempts" with labels eventually equals 1
+    And within "30s" the observed broker receives exactly these payloads
       """
+      {"event_id":"granted-1"}
       """
     When node "node-2" releases its filled relay memory
-    Then within "60s" the observed broker receives exactly these payloads
-      """
-      {"event_id":"held-1"}
-      {"event_id":"held-2"}
-      {"event_id":"held-3"}
-      {"event_id":"held-4"}
-      {"event_id":"held-5"}
-      {"event_id":"held-6"}
-      {"event_id":"held-7"}
-      {"event_id":"held-8"}
-      """
-    And within "30s" node "node-2" observability metric "nervix_interconnect_relay_attempts" with labels eventually equals 0
+    Then within "30s" node "node-2" observability metric "nervix_interconnect_relay_attempts" with labels eventually equals 0
       """
       """
     And node "node-2" observability metric "nervix_execution_memory_rejections_total" with labels eventually equals 0
       """
       class="relay"
+      """
+
+  Scenario: A batch with more rows than the relay owner's memory can follow at once arrives in parts
+    Given Kafka is running
+    And the production sticky scheduler is configured
+    And node-2 starts with execution-relay-memory-bytes = 1MiB
+    And a 3 node nervix cluster is started
+    And Kafka topic "many_rows_in_{{test_id}}" exists with 1 partitions
+    And Kafka topic "many_rows_out_{{test_id}}" is observed
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA many_rows_event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA many_rows_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC many_rows_codec
+        FROM WIRE SCHEMA many_rows_wire TO SCHEMA many_rows_event;
+      CREATE RELAY many_rows_records SCHEMA many_rows_event UNPARAMETRIZED;
+      CREATE KAFKA CLIENT many_rows_kafka CONFIG {
+        'bootstrap.servers' = '{{kafka_addr}}'
+      };
+      CREATE KAFKA TOPIC INGESTOR many_rows_ingestor
+        FROM many_rows_kafka TOPIC 'many_rows_in_{{test_id}}'
+          OFFSET BY CONSUMER GROUP 'many_rows_group_{{test_id}}' START AT EARLIEST
+          INSTANCES 1
+          MODE NO ACK
+          ON QUIESCE SUSPEND DECODE USING many_rows_codec
+        TO many_rows_records INHERIT ALL UNPARAMETRIZED
+          FLUSH EACH 3s MAX BATCH SIZE 1MiB;
+      CREATE KAFKA TOPIC EMITTER many_rows_emitter
+        FROM many_rows_records
+        TO many_rows_kafka TOPIC 'many_rows_out_{{test_id}}'
+          MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING many_rows_codec
+        INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      RELOCATE INGESTOR many_rows_ingestor ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE RELAY many_rows_records ONTO NODE node-2 IGNORE PREFERENCES;
+      RELOCATE EMITTER many_rows_emitter ONTO NODE node-2 IGNORE PREFERENCES;
+      SHOW CLUSTER STATUS;
+      """
+    Then the last command output contains
+      """
+      - domain={{domain}} kind=ingestor name=many_rows_ingestor unit=instance:0 owner=node-1
+      """
+    And the last command output contains
+      """
+      - domain={{domain}} kind=relay name=many_rows_records owner=node-2
+      """
+    And the last command output contains
+      """
+      - domain={{domain}} kind=emitter name=many_rows_emitter owner=node-2
+      """
+    When 1200 Kafka messages with distinct tenants and sequence 1 are published to topic "many_rows_in_{{test_id}}"
+    Then within "60s" the observed broker receives every generated payload exactly once
+    And node "node-2" observability metric "nervix_interconnect_relay_grant_refusals_total" with labels eventually reaches at least 1
+      """
+      direction="inbound"
+      reason="receive_bounds"
       """
 
   @long_running
@@ -176,7 +222,7 @@ Feature: Remote relay delivery held back while the relay memory budget is full
       """
       - domain={{domain}} kind=emitter name=full_hold_second_emitter owner=node-2
       """
-    When node "node-2" fills its relay memory before it charges its next acknowledgement watches
+    When node "node-2" fills its relay memory before it decodes its next delivery
     And these Kafka messages are rapidly published to topic "full_hold_first_in_{{test_id}}"
       """
       {"event_id":"first-1"}

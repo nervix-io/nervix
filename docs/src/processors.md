@@ -24,15 +24,22 @@ Ordinary multi-source processors require every `FROM` relay to reference the sam
 Model. Merely having structurally equal schemas is not enough. The relays must also use the same
 exact parametrizer, or all be unparametrized.
 
-A domain's graph has no loops. Data never comes back to a relay it already passed: no chain of
-routes, `SEND TO` actions of error arms, a route's and the node's own alike, `ON CORRELATION TIMEOUT
-SEND TO` actions and reads of a relay's materialized state, a generator's `USING MATERIALIZED STATE`
-source included, leads from a relay back to itself. A node never writes into a relay it reads or
-whose state it reads, and two
-nodes never feed each other. Nervix refuses a statement, a transaction or a restore that would
-close a loop before any of it applies. The refusal names the loop in the order data would travel
-it, starting at the relay whose name sorts first, and names every hop that is not an ordinary
-route as `[error route]`, `[correlation timeout]` or `[state read]`:
+A domain's graph has no loops. Nervix refuses a graph in which data could return to a relay it
+already passed. If a junction reads `orders` and its own error arm sends to `orders`, a failed row
+would reach the same junction again. That write counts just as a normal route does.
+
+One place in the Model vocabulary, `Model::relay_access`, declares the relay connections for
+every kind of Model. It lists the relays a node reads rows from, the relays whose materialized
+state it reads (including a generator's `USING MATERIALIZED STATE` source), and each way the node
+writes rows. Writes include ordinary routes, `SEND TO` in a route's, node's or emitter's error
+arms, and `ON CORRELATION TIMEOUT SEND TO`. Graph validation and the
+[plans for changing a running graph](execution-plans.md#incremental-changes-and-rebuilds) read
+those same connections.
+
+A standalone change, each [transaction model run](transaction-quiescence.md#from-accepted-operations-to-execution-steps),
+and a restore must leave a loop-free graph. The refusal names the loop in the order data would
+travel it, starting at the relay whose name sorts first. It labels special hops as `[error route]`,
+`[correlation timeout]` or `[state read]`.
 
 ```text
 the graph of domain 'shop' would contain a loop: RELAY 'orders' → JUNCTION 'enrich' →[error route] RELAY 'orders'

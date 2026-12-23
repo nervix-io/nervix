@@ -9,6 +9,8 @@
 //!   broker observer.
 //! - **Must not know.** Branches, relay channels, or the transport that carries them.
 
+use std::num::NonZeroU16;
+
 use cucumber::{then, when};
 use serde_json::Value;
 
@@ -168,6 +170,44 @@ async fn when_distinct_tenant_kafka_messages_are_published(
     world
         .cluster()
         .publish_kafka_payloads(&topic, &payloads)
+        .await
+        .unwrap_or_else(|error| {
+            panic!("failed to publish generated payloads to Kafka topic {topic}: {error}")
+        });
+    world.last_publish_at = Some(Instant::now());
+    world.generated_payloads.pending.extend(generated);
+}
+
+/// Publishes one generated payload per tenant, spread evenly over the topic's partitions, so every
+/// partition's reader finds the same number of them waiting, and adds them to the payloads the next
+/// assertion expects.
+#[when(
+    expr = "{int} Kafka messages with distinct tenants and sequence {int} are published evenly to \
+            the {int} partitions of topic {string}"
+)]
+async fn when_distinct_tenant_kafka_messages_are_published_evenly(
+    world: &mut ScenarioWorld,
+    count: usize,
+    sequence: i64,
+    partitions: NonZeroU16,
+    topic: String,
+) {
+    let topic = expand_placeholders(world, &topic);
+    let mut generated = BTreeSet::new();
+    for tenant_index in 0..count {
+        generated.insert(GeneratedPayload::new(tenant_index, sequence));
+    }
+    let mut payloads = Vec::with_capacity(generated.len());
+    for payload in &generated {
+        payloads.push(payload.text().into_bytes());
+    }
+    append_cucumber_log_line(&format!(
+        "kafka publish generated: topic={topic} tenants={count} sequence={sequence} \
+         partitions={partitions}"
+    ));
+    world
+        .cluster()
+        .publish_kafka_payloads_evenly(&topic, partitions, &payloads)
         .await
         .unwrap_or_else(|error| {
             panic!("failed to publish generated payloads to Kafka topic {topic}: {error}")

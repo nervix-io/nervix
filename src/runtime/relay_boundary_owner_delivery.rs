@@ -32,7 +32,10 @@
 )]
 
 use super::*;
-use crate::runtime::{relay_channel::RelayDispatchPermit, remote_dispatch::RemoteDispatchError};
+use crate::runtime::{
+    relay_channel::RelayDispatchPermit, relay_slicing::OutboundRelayBody,
+    remote_dispatch::RemoteDispatchError,
+};
 
 /// How a delivery of a batch to the owner of its relay unit on another node ended.
 #[derive(Debug)]
@@ -363,9 +366,10 @@ impl RelayBoundaryServices {
                 return OwnerDelivery::Failed(RelayRejection::new(batch.clone(), cause));
             }
         };
-        let encoding = batch.batch.encode_arrow_ipc(dispatcher.executor());
-        let batch_ipc = match channel.while_producer_lives(encoding).await {
-            Some(Ok(bytes)) => bytes.held_as(&dispatcher.held_deliveries),
+        let mut outbound = OutboundRelayBody::new(&batch.batch);
+        let encoding = outbound.encoded(dispatcher);
+        let encoded = match channel.while_producer_lives(encoding).await {
+            Some(Ok(encoded)) => encoded,
             Some(Err(error)) => {
                 for registration in remote_acks.registrations().iter().flatten() {
                     dispatcher.clear_pending_ack(registration);
@@ -384,24 +388,27 @@ impl RelayBoundaryServices {
                 &owner_node,
                 RelayPayload {
                     ack_timing: remote_acks.timing(),
-                    decoded_bytes: crate::runtime_schema::batch_payload_bytes(batch.batch.batch()),
+                    decoded_bytes: encoded.decoded_bytes,
                     delivery,
                     route: RelayPayloadRoute::Ingress,
                     domain: domain.clone(),
                     relay: relay.clone(),
                     unit,
                     key: BranchKey::to_remote_key(&batch.key),
-                    batch_ipc,
+                    batch_ipc: encoded.batch_ipc,
                     metadata: batch.metadata.to_remote(),
                     acks: remote_acks.registrations().to_vec(),
                     admission: None,
                 },
-                &batch.batch,
+                &mut outbound,
                 channel,
                 deadline,
                 Some(&mut remote_acks),
             )
             .await;
+        // The owner took the body or the delivery ended, and a wait for the route that replaces a
+        // departed owner needs none.
+        drop(outbound);
         let Err(mut error) = admission_result else {
             return OwnerDelivery::Admitted;
         };
