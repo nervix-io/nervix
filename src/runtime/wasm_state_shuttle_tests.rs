@@ -4,11 +4,13 @@
 //! - **Owns.** The ordering invariants between a branch that saves its guest after every callback
 //!   and the tasks that copy those saves. The disk and a replica only ever receive a whole save at
 //!   its own revision, and never an earlier one after a later one. A replica finds the save it was
-//!   described while the guest goes on. A branch keeps its newest save and at most the one being
-//!   written. A stop leaves the last save on the disk, a key that returns continues from it, and a
-//!   reset's new lifetime shows nothing of the one it ended.
+//!   described while the guest goes on. An ownership move takes the last save the guest made. A
+//!   branch keeps its newest save and at most the one being written. A stop leaves the last save on
+//!   the disk, a key that returns continues from it, and a reset's new lifetime shows nothing of
+//!   the one it ended.
 //! - **Depends on.** The production guest state, its snapshot task, the replica's answer and fetch,
-//!   the reset's first save, the state store, and the Shuttle runner of the model harness.
+//!   the capture of an ownership move, the reset's first save, the state store, and the Shuttle
+//!   runner of the model harness.
 //! - **Must not know.** Guest execution, the interconnect, or how a stored checkpoint is laid out.
 
 #![cfg_attr(
@@ -391,6 +393,41 @@ fn replicas_beside_a_guest_that_goes_on(database: &Database) {
 #[test]
 fn shuttle_replicas_fetch_the_save_they_were_described_while_the_guest_goes_on() {
     check_over_one_store(check_interleavings, replicas_beside_a_guest_that_goes_on);
+}
+
+/// An ownership move takes the branch over while the production snapshot task offers and writes what
+/// the guest saved. Wherever that task stands, in the middle of an offer included, the copy the move
+/// describes to the next owner is the last save the guest made.
+fn an_ownership_move_beside_the_snapshot_task(database: &Database) {
+    shuttle::future::block_on(async {
+        let branch = OwnedBranch::start(database);
+        let snapshots = branch.start_snapshot_task();
+        for saved in 1..=SAVES {
+            branch.save(saved);
+            yield_now().await;
+        }
+        let described = branch
+            .runtime
+            .store_guest_handoff_checkpoint(&branch.placement, false)
+            .await
+            .assured("the state store takes every write of the check")
+            .assured("the node runs the branch it hands over");
+        assert_describes_its_save(&described);
+        assert_eq!(
+            described.lsm,
+            u64::from(SAVES),
+            "the next owner starts from a save the guest had already gone past"
+        );
+        snapshots.finish().await;
+    });
+}
+
+#[test]
+fn shuttle_an_ownership_move_takes_the_last_save_beside_the_snapshot_task() {
+    check_over_one_store(
+        check_interleavings,
+        an_ownership_move_beside_the_snapshot_task,
+    );
 }
 
 /// The guest saves and offers three times while two replicas ask for the state and a third leaves

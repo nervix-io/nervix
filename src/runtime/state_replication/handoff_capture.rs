@@ -435,7 +435,7 @@ impl Runtime {
     ///
     /// `None` when this node knows neither the branch nor a copy of its state, which only the
     /// `source_is_passive` handoff of a stopped domain takes for a guest that has saved nothing.
-    async fn store_guest_handoff_checkpoint(
+    pub(in crate::runtime) async fn store_guest_handoff_checkpoint(
         &self,
         placement: &RuntimeStatePlacement,
         source_is_passive: bool,

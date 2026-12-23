@@ -6,7 +6,8 @@
 //!   registers for the wake before it reads the mark never waits while the branch's live state is
 //!   dirty, whether the branch marks it before, during or after the task's read, and a publication
 //!   that cleared the mark leaves a later change to wake the task again. A generation the branch
-//!   publishes ahead of its offer is offered too, whichever of the two moves first.
+//!   publishes ahead of its offer is offered too, whichever of the two moves first, and whoever
+//!   offers returns with an offer that covers it, also beside another task's offer.
 //! - **Depends on.** The production published generations and the Shuttle runner of the model
 //!   harness.
 //! - **Must not know.** What a generation holds, how it is persisted, or the interconnect.
@@ -163,4 +164,41 @@ fn a_publication_racing_the_offer_of_the_one_before() {
 #[test]
 fn shuttle_a_generation_published_ahead_of_its_offer_is_always_offered() {
     check_interleavings(a_publication_racing_the_offer_of_the_one_before);
+}
+
+/// Two tasks offer the one generation the branch published: the task that keeps the state current,
+/// and one that needs everything published so far, as an ownership move does. Whichever comes second
+/// finds the mark cleared, and still returns only once the offer covers the generation: a move
+/// would otherwise take the stored copy before it for the newest state. At least one of the two is
+/// told the revision, which is what the replicas learn of the generation from.
+fn an_offer_beside_the_offer_of_another_task() {
+    /// Offer as either task does, and return the revision the replicas are to be told.
+    fn offer(generations: &PublishedGenerations<u64>, published: u64) -> Option<u64> {
+        let told = generations.offer_newest();
+        assert!(
+            generations.offered_lsm() >= published,
+            "an offer returned before it covered generation {published}"
+        );
+        told
+    }
+
+    shuttle::future::block_on(async {
+        let generations = StdArc::new(PublishedGenerations::restored(0, 0_u64));
+        let published = generations.publish_ahead(1);
+        let current = nervix_primitives::task::spawn({
+            let generations = generations.clone();
+            async move { offer(&generations, published) }
+        });
+        let reader = offer(&generations, published);
+        let current = current.await.assured(MODEL_TASK_JOINS);
+        assert!(
+            current == Some(published) || reader == Some(published),
+            "neither offer told the replicas of generation {published}"
+        );
+    });
+}
+
+#[test]
+fn shuttle_an_offer_beside_another_covers_what_was_published_before_it() {
+    check_interleavings(an_offer_beside_the_offer_of_another_task);
 }

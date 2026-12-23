@@ -178,15 +178,21 @@ impl<T> PublishedGenerations<T> {
     }
 
     /// Offer the newest of the generations published ahead of their offer, and return its revision,
-    /// or `None` when none was published since the last offer.
+    /// or `None` when an earlier offer covers it.
+    ///
+    /// The task that keeps the state current offers, and so does a reader that needs everything
+    /// published so far, such as an ownership move. The one that finds the mark cleared may be
+    /// ahead of the other's offer, so it raises the offer itself: whoever returns from here, the
+    /// offer covers every generation published before the call.
     pub(super) fn offer_newest(&self) -> Option<u64> {
         // The mark is cleared before the generation is loaded. One published after the load finds
         // the mark cleared, and so brings another offer.
-        if !self.live_dirty.swap(false, Ordering::AcqRel) {
+        let ahead = self.live_dirty.swap(false, Ordering::AcqRel);
+        let newest = self.published.load().revision;
+        let offered_before = self.offered_lsm.fetch_max(newest, Ordering::SeqCst);
+        if !ahead && offered_before >= newest {
             return None;
         }
-        let newest = self.published.load().revision;
-        self.offered_lsm.fetch_max(newest, Ordering::SeqCst);
         self.changed.notify_one();
         Some(newest)
     }
