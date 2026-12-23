@@ -1152,6 +1152,8 @@ pub struct DescribeMetricsResponse {
 pub struct DescribeMetricsEnvelope {
     pub metrics: Vec<String>,
     pub checkpoints: Vec<nervix_models::WasmCheckpointInspection>,
+    /// What the guests of each unit the answering node executes hold, for a WASM processor.
+    pub guests: Vec<nervix_models::WasmUnitGuests>,
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]

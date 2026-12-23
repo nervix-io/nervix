@@ -464,6 +464,7 @@ impl StateReplicationRouting {
             state_bytes: 0,
             sessions: sessions.sessions,
             session_bytes: sessions.bytes,
+            run_bytes: sessions.run_bytes,
             published_revision: None,
             persisted_revision: None,
             replicas: replicas

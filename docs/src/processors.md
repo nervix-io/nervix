@@ -839,29 +839,31 @@ model; see [Versioning](resources.md#versioning).
 ### Working memory
 
 Every `CREATE INFERENCER` states its working memory right after `FILE`: `WORKING MEMORY RELEASED` or
-`WORKING MEMORY RETAINED`. The clause has no default. It decides what a branch's model
-keeps, from one run to the next, of the memory a run computes in: the intermediate tensors between
-the model's operators and the tensors it answers with. Every branch runs its own copy of
-the model, so the choice applies once per branch.
+`WORKING MEMORY RETAINED`. The clause has no default. It decides what a model's session keeps,
+from one run to the next, of the memory a run computes in: the intermediate tensors between the
+model's operators and the tensors it answers with. A node loads one session of a model for every
+branch on it that runs the model with the same working memory, so the choice applies once per model
+on each node; branches that keep different working memory run sessions of their own.
 
 - `RELEASED` keeps nothing between runs. A run allocates each intermediate tensor when it needs it
-  and frees it when the run ends, so between runs a branch holds only its model: the weights and
+  and frees it when the run ends, so between runs the session holds only the model: the weights and
   the graph ONNX Runtime optimized from them. Memory a run frees goes back to the process, where
-  another branch's run can use it.
-- `RETAINED` keeps a run's working memory for the branch's next run, in a memory pool of the
-  branch's own and a memory plan for each set of input shapes it has run. A later run then
-  allocates almost nothing. The pool grows in steps that double and never shrinks, so until the
-  branch ends it keeps at least the largest working memory any of its runs needed and often more,
-  and a batched model keeps a plan for every batch size it runs.
+  any other run can use it.
+- `RETAINED` keeps a run's working memory for the session's next run, whichever branch's it is, in
+  one memory pool and one memory plan for each set of input shapes the session has run. A later run
+  then allocates almost nothing. The pool grows in steps that double and never shrinks, so until the
+  last branch that runs the session ends it keeps at least the most working memory its runs needed
+  at once and often more, and a batched model keeps a plan for every batch size it runs. The state
+  tensors the session's runs return to branches that carry `STATE` live in the pool too.
 
 `RELEASED` costs one allocation and one release per intermediate tensor in every run. That is
 noticeable only for a model made of many small operations, run on small batches: a model of 120
 small operations, run one message at a time, measured about 9% slower per run released than
 retained. A model whose operators do substantial work, or whose batch sizes vary, gains nothing
 measurable from `RETAINED` and keeps the most memory with it. No executor budget limits the memory
-`RETAINED` keeps, and it is kept once per branch, so choose `RETAINED` only for a model you have
-measured. `DESCRIBE INFERENCER` reports what the loaded models hold, retained working memory
-included, as `session bytes`; see [What A Model Session
+`RETAINED` keeps, so choose `RETAINED` only for a model you have measured. `DESCRIBE INFERENCER`
+reports the retained working memory with the model, as `session bytes`, and the working memory of
+runs in progress, as `run bytes`; see [What A Model Session
 Holds](capacity-planning.md#what-a-model-session-holds).
 
 `SHOW CREATE INFERENCER` renders the clause after `FILE`, and `DESCRIBE INFERENCER` reports it as
@@ -1072,8 +1074,9 @@ snapshot framing and ONNX session memory are outside that count. A stateless inf
 zero.
 
 For a running inferencer, the summary reports each execution unit's owner and replicas, the branches
-in its published state and their bytes, the model sessions its branches have loaded and the native
-memory those hold, and publication, persistence and replica progress:
+in its published state and their bytes, the loaded model sessions its branches run, each once, and
+the native memory those hold, the working memory of their runs in progress, and publication,
+persistence and replica progress:
 
 ```text
 owner: node-1
@@ -1081,8 +1084,9 @@ replicas: node-2
 branches: 2
 state bytes: 16
 private state bytes: 16
-sessions: 2
-session bytes: 8576512
+sessions: 1
+session bytes: 4325376
+run bytes: 0
 published revision: 7
 persisted revision: 7
 replica node-2 replicated revision: 7
@@ -1090,8 +1094,8 @@ replica node-2 replicated revision: 7
 
 `branches` counts the branches that publish carried state, so it is zero for a stateless inferencer
 whatever `sessions` reports. [What A Model Session
-Holds](capacity-planning.md#what-a-model-session-holds) says what `session bytes` covers and how it
-is measured.
+Holds](capacity-planning.md#what-a-model-session-holds) says what `session bytes` and `run bytes`
+cover and how they are measured.
 
 These are observations of immutable publications, not a synchronized state cut. Revisions
 are branch-local: a unit's revision at each stage is the highest branch revision observed at that
