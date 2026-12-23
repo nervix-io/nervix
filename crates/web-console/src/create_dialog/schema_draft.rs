@@ -162,18 +162,6 @@ impl SchemaDraft {
         }
     }
 
-    pub(super) fn set_decimal_precision(&mut self, index: usize, value: String) {
-        if let Some(field) = self.fields.get_mut(index) {
-            field.ty.decimal.precision = value;
-        }
-    }
-
-    pub(super) fn set_decimal_scale(&mut self, index: usize, value: String) {
-        if let Some(field) = self.fields.get_mut(index) {
-            field.ty.decimal.scale = value;
-        }
-    }
-
     pub(super) fn push_field_layer(&mut self, index: usize, layer: CollectionLayer) {
         if let Some(field) = self.fields.get_mut(index) {
             field.ty.layers.push(layer);
@@ -242,6 +230,10 @@ pub(super) enum WireFieldType {
     Cbor(CborType),
     /// The complete AVRO type, the arrays that wrap the picked item type included.
     Avro(AvroType),
+    AvroDecimal {
+        digits: DecimalDigitsDraft,
+        arrays: usize,
+    },
 }
 
 impl WireFieldType {
@@ -261,11 +253,22 @@ impl WireFieldType {
         }
     }
 
-    fn avro(&self) -> Option<AvroType> {
-        if let Self::Avro(ty) = self {
-            Some(ty.clone())
-        } else {
-            None
+    fn avro(&self, field: usize) -> error_stack::Result<Option<AvroType>, SchemaDraftError> {
+        match self {
+            Self::Avro(ty) => Ok(Some(ty.clone())),
+            Self::AvroDecimal { digits, arrays } => {
+                let item = AvroType::Decimal(digits.build(field)?);
+                Ok(Some(wrap_avro_item(item, *arrays)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn array_depth(&self) -> usize {
+        match self {
+            Self::Avro(ty) => ty.array_depth(),
+            Self::AvroDecimal { arrays, .. } => *arrays,
+            _ => 0,
         }
     }
 
@@ -275,8 +278,18 @@ impl WireFieldType {
         if let (Self::Avro(ty), Self::Avro(item)) = (self, choice) {
             return ty.innermost() == item;
         }
-        self == choice
+        matches!(
+            (self, choice),
+            (Self::AvroDecimal { .. }, Self::AvroDecimal { .. })
+        ) || self == choice
     }
+}
+
+fn wrap_avro_item(mut item: AvroType, depth: usize) -> AvroType {
+    for _ in 0..depth {
+        item = AvroType::array_of(item);
+    }
+    item
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -319,6 +332,42 @@ impl StructuredDrafts {
             WireFormat::Avro => &mut self.wire_avro,
         }
     }
+
+    pub(super) fn decimal_digits(
+        &self,
+        index: usize,
+        format: Option<WireFormat>,
+    ) -> Option<&DecimalDigitsDraft> {
+        let Some(format) = format else {
+            return self.schema.fields.get(index).map(|field| &field.ty.decimal);
+        };
+        let WireFieldType::AvroDecimal { digits, .. } =
+            self.wire(format).fields.get(index)?.ty.as_ref()?
+        else {
+            return None;
+        };
+        Some(digits)
+    }
+
+    pub(super) fn decimal_digits_mut(
+        &mut self,
+        index: usize,
+        format: Option<WireFormat>,
+    ) -> Option<&mut DecimalDigitsDraft> {
+        let Some(format) = format else {
+            return self
+                .schema
+                .fields
+                .get_mut(index)
+                .map(|field| &mut field.ty.decimal);
+        };
+        let WireFieldType::AvroDecimal { digits, .. } =
+            self.wire_mut(format).fields.get_mut(index)?.ty.as_mut()?
+        else {
+            return None;
+        };
+        Some(digits)
+    }
 }
 
 impl WireSchemaDraft {
@@ -346,18 +395,22 @@ impl WireSchemaDraft {
         let Some(field) = self.fields.get_mut(index) else {
             return;
         };
-        let depth = match &field.ty {
-            Some(WireFieldType::Avro(current)) => current.array_depth(),
-            _ => 0,
-        };
+        if matches!(
+            (&field.ty, &ty),
+            (
+                Some(WireFieldType::AvroDecimal { .. }),
+                WireFieldType::AvroDecimal { .. }
+            )
+        ) {
+            return;
+        }
+        let depth = field.ty.as_ref().map_or(0, WireFieldType::array_depth);
         let ty = match ty {
-            WireFieldType::Avro(item) => {
-                let mut wrapped = item;
-                for _ in 0..depth {
-                    wrapped = AvroType::array_of(wrapped);
-                }
-                WireFieldType::Avro(wrapped)
-            }
+            WireFieldType::Avro(item) => WireFieldType::Avro(wrap_avro_item(item, depth)),
+            WireFieldType::AvroDecimal { digits, .. } => WireFieldType::AvroDecimal {
+                digits,
+                arrays: depth,
+            },
             other => other,
         };
         field.ty = Some(ty);
@@ -381,10 +434,7 @@ impl WireSchemaDraft {
         let Some(field) = self.fields.get(index) else {
             return 0;
         };
-        match &field.ty {
-            Some(WireFieldType::Avro(ty)) => ty.array_depth(),
-            _ => 0,
-        }
+        field.ty.as_ref().map_or(0, WireFieldType::array_depth)
     }
 
     /// Whether the field has an AVRO type its next array layer can wrap.
@@ -392,7 +442,10 @@ impl WireSchemaDraft {
         let Some(field) = self.fields.get(index) else {
             return false;
         };
-        matches!(field.ty, Some(WireFieldType::Avro(_)))
+        matches!(
+            field.ty,
+            Some(WireFieldType::Avro(_) | WireFieldType::AvroDecimal { .. })
+        )
     }
 
     /// Wraps an AVRO field's type in one more array; the other formats' arrays are bare.
@@ -400,6 +453,12 @@ impl WireSchemaDraft {
         if let Some(field) = self.fields.get_mut(index) {
             field.ty = match field.ty.take() {
                 Some(WireFieldType::Avro(ty)) => Some(WireFieldType::Avro(AvroType::array_of(ty))),
+                Some(WireFieldType::AvroDecimal { digits, arrays }) => {
+                    Some(WireFieldType::AvroDecimal {
+                        digits,
+                        arrays: arrays.saturating_add(1),
+                    })
+                }
                 other => other,
             };
         }
@@ -411,6 +470,12 @@ impl WireSchemaDraft {
             field.ty = match field.ty.take() {
                 Some(WireFieldType::Avro(AvroType::Array(item))) => {
                     Some(WireFieldType::Avro(*item))
+                }
+                Some(WireFieldType::AvroDecimal { digits, arrays }) => {
+                    Some(WireFieldType::AvroDecimal {
+                        digits,
+                        arrays: arrays.saturating_sub(1),
+                    })
                 }
                 other => other,
             };
@@ -437,13 +502,13 @@ impl WireSchemaDraft {
                 labels: Default::default(),
                 name,
                 strictness,
-                fields: self.build_fields(WireFieldType::json)?,
+                fields: self.build_fields(|ty, _| Ok(ty.json()))?,
             })),
             WireFormat::Cbor => Ok(Model::WireCborSchema(CreateWireSchema {
                 labels: Default::default(),
                 name,
                 strictness,
-                fields: self.build_fields(WireFieldType::cbor)?,
+                fields: self.build_fields(|ty, _| Ok(ty.cbor()))?,
             })),
             WireFormat::Avro => Ok(Model::WireAvroSchema(CreateWireSchema {
                 labels: Default::default(),
@@ -456,7 +521,7 @@ impl WireSchemaDraft {
 
     fn build_fields<T>(
         &self,
-        extract: impl Fn(&WireFieldType) -> Option<T>,
+        extract: impl Fn(&WireFieldType, usize) -> error_stack::Result<Option<T>, SchemaDraftError>,
     ) -> error_stack::Result<Vec<WireSchemaField<T>>, SchemaDraftError> {
         let mut names = BTreeSet::new();
         let mut fields = Vec::with_capacity(self.fields.len());
@@ -470,7 +535,7 @@ impl WireSchemaDraft {
             let Some(written) = &draft.ty else {
                 return Err(Report::new(SchemaDraftError::FieldTypeRequired { field }));
             };
-            let Some(ty) = extract(written) else {
+            let Some(ty) = extract(written, field)? else {
                 return Err(Report::new(SchemaDraftError::FieldTypeRequired { field }));
             };
             fields.push(WireSchemaField {

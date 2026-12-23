@@ -700,12 +700,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   codec, client, guest and UDF, and the edges that refuse it: database, Iceberg and OTEL `VALUES`,
   header writes, envelope expressions and properties, and inferencer tensors. A clause duration such
   as `FLUSH EACH 100ms` is not a `DURATION` value and reads more spellings.
-- Declare an exact amount such as a price or a rate as a `DECIMAL<p, s>`, `p` digits in all from 1
-  to 76 and `s` of them after the point, never as an `F64`. Read `Schemas And Codecs` → `Decimals`:
-  each pair of digits is its own type, a decimal enters only from a client ingestor's Arrow column,
-  comparisons compare decimals of any digits by their numbers, and codecs, WASM guests, UDFs,
-  database, Iceberg and OTEL `VALUES`, header writes, envelopes, inferencer tensors, arithmetic,
-  conversions and aggregates refuse it when the statement is created.
+- Declare an exact amount such as a price or rate as `DECIMAL<p, s>`, with `p` total digits from 1
+  to 76 and `s` fractional digits. Each pair is its own type. A client ingestor can supply it in an
+  Arrow decimal column, and AVRO and CBOR wire codecs carry it in their native decimal forms.
+  Read [Decimals](../../../docs/src/schemas-and-codecs.md#decimals) for comparisons and the
+  boundaries that refuse the type.
 - For every expression, read `Expression Functions`: `Where Expressions Run` for the functions each
   context allows, `Function Properties` and `Errors` for optional results, sensitivity, and where a
   failure goes, then the section of each operator and function the expression uses. Check that:
@@ -789,6 +788,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `Codecs` → `Duration Rules`.
   An AVRO array names its item type (`array<long>`, `array<array<double>>`); a JSON or CBOR
   `array` is bare. A list field's `ENCODE` rule governs its innermost elements: read `List Fields`.
+  An AVRO wire decimal names the same digits as its internal field, for example `decimal<10, 2>`
+  or `array<decimal<10, 2>>`. A CBOR wire `decimal` names a native decimal fraction in a scalar
+  field. Both bindings are direct. Read [Decimal Wire Fields](../../../docs/src/schemas-and-codecs.md#decimal-wire-fields).
   Read `Value Fidelity` before relying on non-finite floats.
 - For every JAQ-backed codec, use `WITH JAQ TRANSFORMATIONS` and declare `ON INGESTION`,
   `ON EMITTING`, or both in that order. At least one direction is required.
