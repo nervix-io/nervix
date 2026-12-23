@@ -30,7 +30,7 @@ use nervix_models::{
     ReportedError, ResourceName, SHORTEST_POSITIVE_DURATION, SubscriptionBinding, Timestamp, Unit,
     WasmStateResetScope,
 };
-use nervix_primitives::sync::{mpsc, watch};
+use nervix_primitives::sync::watch;
 use rkyv::{Archive, Deserialize, Serialize};
 use strum::IntoStaticStr;
 use thiserror::Error;
@@ -89,10 +89,12 @@ pub use client_endpoints::{
     ClientEndpoint, ClientEndpointEntity, ClientEndpointsAwaitedRequest,
     ClientEndpointsAwaitedResponse,
 };
+#[cfg(feature = "shuttle")]
+pub use connection::IncomingQueue;
 pub use connection::{
     ChargedItem, DuplexCodec, DuplexItems, DuplexReceiver, DuplexResponses, DuplexSendProgress,
-    DuplexSender, EncodedMessage, IncomingByteStream, MemberLink, RelayAdmission,
-    RelayCancellationGuard, RelaySendProgress,
+    DuplexSender, EncodedMessage, IncomingByteStream, IncomingEnvelopes, MemberLink,
+    RelayAdmission, RelayCancellationGuard, RelaySendProgress,
 };
 pub use entropy::TransportEntropy;
 pub use health::{
@@ -1464,7 +1466,7 @@ impl Transport {
         options: TransportOptions,
         executor: Executor,
         resolver: PeerResolver,
-    ) -> Result<(Self, mpsc::Receiver<ReceivedEnvelope>), Report<TransportError>> {
+    ) -> Result<(Self, IncomingEnvelopes), Report<TransportError>> {
         let (inner, incoming) = connection::TransportState::bind(
             listen_addr,
             identity,
@@ -1640,6 +1642,17 @@ impl Transport {
         endpoint: NodeEndpoint,
     ) -> NodeEndpoint {
         self.inner.restore_outbound_target(node_id, endpoint)
+    }
+
+    /// Waits until this node's application applied everything its peers were told had arrived
+    /// before this call.
+    ///
+    /// A peer's envelope arrived once it has a place in the application's queue, so for a moment
+    /// neither its sender nor this node's application counts what it does. A caller that reads
+    /// what this node holds after this wait finds the effect of every such envelope. The wait ends
+    /// as well once the application takes no more envelopes, which happens only as the node stops.
+    pub async fn wait_until_incoming_applied(&self) {
+        self.inner.wait_until_incoming_applied().await;
     }
 
     /// Reports whether every outbound pool except bulk is ready for node traffic.

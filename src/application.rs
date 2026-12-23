@@ -2674,7 +2674,7 @@ impl Application {
                                 unreachable!("relay payloads are routed to their dedicated lane")
                             }
                             Envelope::Ack(ack) => {
-                                runtime_for_interconnect.handle_remote_ack_resolution(ack);
+                                runtime_for_interconnect.apply_remote_ack(&message.peer_node_id, ack).await;
                             }
                             Envelope::Control(ControlEnvelope::Terminate) => {}
                             Envelope::Control(

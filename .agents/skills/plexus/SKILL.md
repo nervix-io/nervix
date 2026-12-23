@@ -1174,8 +1174,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   failover, forced recovery, move, alteration, drain, stop or backup sends held rows early.
 - Use delivery-mode `MAX <n>` with `ACK PARALLEL` or an endpoint's `ACK`; an ingestor's `NO ACK`
   and an emitter's `NO ACK` have no in-flight ACK window and never accept `MAX`.
-- `STOP` is graceful and has no time limit: it stops intake and waits for the work in motion,
-  cutting and reporting only held work whose kind cannot be saved yet. Add `ENFORCE AFTER <duration>`
+- `STOP` is graceful and has no time limit: it stops intake and waits for the work in motion, the
+  acknowledgements on their way back to their sources included, cutting and reporting only held work
+  whose kind cannot be saved yet. Add `ENFORCE AFTER <duration>`
   when a stop must end by a time, or `CANCEL AFTER <duration>` to call the request off; never both.
   A `STOP` on a stopping domain joins its stop. `Domains And Time` → `Stopping A Domain` has the
   contract.
