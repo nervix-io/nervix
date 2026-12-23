@@ -504,8 +504,10 @@ Keys then move one at a time, when they are needed:
   Until that save the holder's copy is the one a crash goes back to, and after it the claimant's is,
   so a server of either side that crashes and starts again loses nothing. The holder confirms that
   it forgot the key only once it has saved that as well, so its server never comes back with an
-  outdated copy that nobody asks for any more. A holder that is itself being moved to another node
-  forgets no key until that move is over. Release and forget can be repeated.
+  outdated copy that nobody asks for any more. The copies other nodes keep for the holder go with
+  its next regular save, as when any other branch ends, and not with the save the confirmation waits
+  for. A holder that is itself being moved to another node forgets no key until that move is over.
+  Release and forget can be repeated.
 - A materialized relay's unit claims every row its catalog names as soon as it starts, since a row
   is read far more often than it is written.
 - A record that `REQUIRED WAIT` held in the old partition when its key moved is refused, and its

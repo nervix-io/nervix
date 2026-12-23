@@ -50,6 +50,13 @@ mod forget_confirmation;
 #[path = "relay_forget_shuttle_tests.rs"]
 mod forget_shuttle_tests;
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "relay_claim_offer_tests.rs"]
+mod claim_offers;
+
 fn partitioning(count: u16) -> RelayPartitioning {
     RelayPartitioning::of_partitions(nervix_models::ResolvedParametrizerPartitions::Direct(
         std::num::NonZeroU16::new(count).assured("the fixture uses positive partition counts"),

@@ -126,18 +126,18 @@ struct RelayStateRun {
 }
 
 impl RelayStateRun {
-    /// Whether a claimed row or a forget waits for a revision of this unit to be persisted.
-    fn awaits_persistence(&self) -> bool {
+    /// Whether a claimed row or a forget waits for this node to save a revision of the unit.
+    fn awaits_save(&self) -> bool {
         self.moves
             .as_ref()
-            .is_some_and(MaterializedPartitionMoves::awaits_persistence)
+            .is_some_and(MaterializedPartitionMoves::awaits_save)
     }
 
-    /// Lets the claimed rows and the forgets that wait for a persisted revision go on as far as
-    /// this node has persisted one.
-    async fn persisted(&mut self) {
+    /// Lets the claimed rows and the forgets that wait for a save go on as far as this node has
+    /// stored the unit's state and offered it to its replicas.
+    async fn saved(&mut self) {
         if let Some(moves) = self.moves.as_mut() {
-            moves.persisted(&self.runtime, self.state.read()).await;
+            moves.saved(&self.runtime, self.state.read()).await;
         }
     }
 
@@ -456,9 +456,9 @@ impl Drop for RelayStateRun {
 enum StateTaskWake<T> {
     /// The unit's ownership freeze ended: the task looks again at what it waits for.
     LookAgain,
-    /// This node persisted a newer revision of the unit's state while a claimed row or a forget
-    /// waited for one.
-    Persisted,
+    /// This node stored a newer revision of the unit's state, or offered one to its replicas, while
+    /// a claimed row or a forget waited for that.
+    Saved,
     /// The parametrizer partition published a removal or a drain, or replaced its table here.
     PartitionChanged,
     /// The unit's relay interaction delivered its next event.
@@ -558,11 +558,12 @@ impl Runtime {
                 moves,
             };
             let mut next_holdings_recheck = Instant::now() + holdings_recheck_interval;
-            // A claimed row's holder is asked to forget it once its revision is persisted here, and
-            // a forget is confirmed once a revision without its rows is. This announcement of each
-            // raise of the persisted revision wakes the task for both. Only the task's wait takes
-            // note of a raise, so one that comes while the task is busy still wakes it.
-            let mut persisted = run.state.read().persisted_revisions();
+            // A claimed row's holder is asked to forget it once the unit's replicas were offered a
+            // revision with it, and a forget is confirmed once this node stored a revision without
+            // its rows. The announcement of each raise of either wakes the task for both. Only the
+            // task's wait takes note of a raise, so one that comes while the task is busy still
+            // wakes it.
+            let mut saves = run.state.read().save_progress();
             'state_task: loop {
                 nervix_primitives::task::consume_budget().await;
                 let freeze = freeze_watch.observe();
@@ -610,13 +611,13 @@ impl Runtime {
                     Some(moves) => moves.is_full(),
                     None => false,
                 };
-                let awaits_persistence = run.awaits_persistence();
+                let awaits_save = run.awaits_save();
                 // A frozen unit deletes nothing while its ownership hands off: a removal the partition
                 // publishes meanwhile stays unseen until the freeze ends, and is followed then.
                 let next = nervix_primitives::select! {
                     biased;
                     () = freeze.changed(), if frozen => StateTaskWake::LookAgain,
-                    _ = persisted.changed(), if awaits_persistence => StateTaskWake::Persisted,
+                    _ = saves.changed(), if awaits_save => StateTaskWake::Saved,
                     () = until_branch_partition_change(
                         &runtime,
                         &domain,
@@ -630,8 +631,8 @@ impl Runtime {
                 };
                 let next = match next {
                     StateTaskWake::LookAgain => continue 'state_task,
-                    StateTaskWake::Persisted => {
-                        run.persisted().await;
+                    StateTaskWake::Saved => {
+                        run.saved().await;
                         continue 'state_task;
                     }
                     StateTaskWake::PartitionChanged => {

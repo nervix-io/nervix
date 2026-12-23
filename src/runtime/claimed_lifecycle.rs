@@ -5,7 +5,8 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** The waits of a unit's claims and forgets for a stored lifecycle, whether the unit
-//!   owes them a save, and the one save of the lifecycle that runs beside the unit's loop for them.
+//!   owes them a save, whether that save is one the unit's replicas go on from too, and the one save
+//!   of the lifecycle that runs beside the unit's loop for them.
 //! - **Depends on.** The wait for a stored revision, a unit's branch keys and lifetimes, its owner
 //!   history, the lifecycle's measured encoding, the lifecycle this node holds in memory, the
 //!   bounded executor and the state store.
@@ -39,9 +40,9 @@ use nervix_primitives::{
 use super::{
     BranchKey, BranchSnapshotEntry, CheckpointLineageHandle, PersistedRuntimeStateEntry, Runtime,
     RuntimeStatePlacement, RuntimeStateStore,
-    branch_lifecycle_state::BranchLifecycleCheckpoint,
+    branch_lifecycle_state::{BranchLifecycleCheckpoint, LifecycleReach},
     branch_lru_state::{BranchLruSnapshotError, LifecycleFootprint},
-    state_replication::require_later_own_lifecycle,
+    state_replication::settle_stored_lifecycle,
     stored_revision::{StoredRevision, StoredRevisions},
 };
 
@@ -61,11 +62,18 @@ mod tests;
 ///
 /// The unit starts one save for each of them, shared with every one that came before it started. A
 /// save that fails is not repeated: they wait for whichever of the other saves comes next.
+///
+/// Its replicas go on from a save that a claim waits for: they take the claimed key's state only
+/// once a lifecycle names the key. They do not go on from one that only forgets wait for. It would
+/// have them drop the forgotten keys' state now, and not with the unit's periodic snapshot, while
+/// the units that took the keys over may still be the only ones that hold it.
 pub(super) struct ClaimedLifecycle {
     stored: StoredRevisions,
     /// Whether a claim or a forget began to wait since the last save for them started, so the unit
     /// starts another.
     save_due: bool,
+    /// The newest revision a claim waits for, until a stored lifecycle covers it.
+    claimed: Option<u64>,
 }
 
 impl ClaimedLifecycle {
@@ -74,12 +82,28 @@ impl ClaimedLifecycle {
         Self {
             stored: StoredRevisions::new(),
             save_due: false,
+            claimed: None,
         }
     }
 
-    /// Makes a claim or a forget, whose change the unit's lifecycle holds since `revision`, wait
-    /// until a lifecycle of that revision or a newer one is stored.
-    pub(super) fn await_stored(&mut self, revision: u64) -> StoredRevision {
+    /// Makes a claim, whose key the unit's lifecycle names since `revision`, wait until a lifecycle
+    /// of that revision or a newer one is stored.
+    pub(super) fn await_claim(&mut self, revision: u64) -> StoredRevision {
+        let newest = match self.claimed {
+            Some(earlier) => earlier.max(revision),
+            None => revision,
+        };
+        self.claimed = Some(newest);
+        self.await_stored(revision)
+    }
+
+    /// Makes a forget, whose key the unit's lifecycle no longer names since `revision`, wait until a
+    /// lifecycle of that revision or a newer one is stored.
+    pub(super) fn await_forget(&mut self, revision: u64) -> StoredRevision {
+        self.await_stored(revision)
+    }
+
+    fn await_stored(&mut self, revision: u64) -> StoredRevision {
         self.save_due = true;
         self.stored.wait_for(revision)
     }
@@ -87,6 +111,11 @@ impl ClaimedLifecycle {
     /// Whether a claim or a forget has yet to see its lifecycle stored.
     pub(super) fn is_awaited(&self) -> bool {
         self.stored.is_awaited()
+    }
+
+    /// Whether a claim has yet to see its lifecycle stored.
+    pub(super) fn awaits_claim(&self) -> bool {
+        self.claimed.is_some()
     }
 
     /// Whether nothing waits any more once the lifecycle of `revision` is stored.
@@ -97,15 +126,24 @@ impl ClaimedLifecycle {
     /// Notes that the unit's lifecycle of `revision` is stored, which ends every wait it covers.
     pub(super) fn observe_stored(&mut self, revision: u64) {
         self.stored.observe(revision);
+        if self.claimed.is_some_and(|claimed| claimed <= revision) {
+            self.claimed = None;
+        }
         if !self.stored.is_awaited() {
             self.save_due = false;
         }
     }
 
-    /// Whether the unit starts a save now, because a claim or a forget began to wait since the last
-    /// one started. The caller starts it, for all of them.
-    pub(super) fn take_due_save(&mut self) -> bool {
-        std::mem::take(&mut self.save_due)
+    /// The save the unit starts now, because a claim or a forget began to wait since the last one
+    /// started, and who goes on from it. The caller starts it, for all of them.
+    pub(super) fn take_due_save(&mut self) -> Option<LifecycleReach> {
+        if !std::mem::take(&mut self.save_due) {
+            return None;
+        }
+        if self.awaits_claim() {
+            return Some(LifecycleReach::Replicas);
+        }
+        Some(LifecycleReach::Node)
     }
 }
 
@@ -116,7 +154,8 @@ impl ClaimedLifecycle {
 /// holds in memory: a unit restarted in the same process continues from that one, and one older
 /// than the store's would keep the store from taking the unit's next lifecycles. It announces
 /// nothing to the unit's replicas: the unit's periodic snapshot and its paced offers do, on their
-/// own cadence.
+/// own cadence. Until then a replica that asks gets the lifecycle this node held for the replicas
+/// before, unless a claim waits for the save.
 #[derive(Default)]
 pub(super) struct ClaimedLifecycleSave {
     running: Option<RunningSave>,
@@ -159,14 +198,15 @@ impl ClaimedLifecycleSave {
         self.running.is_some()
     }
 
-    /// Starts storing `branches`, the unit's lifecycle of `revision`, under `placement`. The caller
-    /// starts one save at a time.
+    /// Starts storing `branches`, the unit's lifecycle of `revision`, under `placement`, for whoever
+    /// `reach` names to go on from. The caller starts one save at a time.
     pub(super) fn start(
         &mut self,
         runtime: &Runtime,
         placement: RuntimeStatePlacement,
         revision: u64,
         branches: Vec<BranchSnapshotEntry<Option<BranchKey>>>,
+        reach: LifecycleReach,
     ) {
         debug_assert!(self.running.is_none(), "one save of a lifecycle at a time");
         let waits = CancellationToken::new();
@@ -175,6 +215,7 @@ impl ClaimedLifecycleSave {
             placement,
             revision,
             branches,
+            reach,
             waits.clone(),
         );
         self.running = Some(RunningSave {
@@ -204,8 +245,8 @@ impl ClaimedLifecycleSave {
     }
 }
 
-/// Stores `branches` as the lifecycle of `placement` at `revision`, until `waits` ends it before it
-/// has begun to write.
+/// Stores `branches` as the lifecycle of `placement` at `revision`, for whoever `reach` names to go
+/// on from, until `waits` ends it before it has begun to write.
 ///
 /// The node holds the lifecycle in memory before the store does. A task ended while it waits for
 /// the store never learns that the write completed, and a unit restored in this process reads the
@@ -218,15 +259,18 @@ impl ClaimedLifecycleSave {
 /// leave it out of its own.
 ///
 /// The save can wait for its place while its unit's owner history goes on, so the lifecycle takes
-/// the history the unit is in once it is encoded, and not the one the save began in.
+/// the history the unit is in once it is encoded, and not the one the save began in. The history can
+/// go on while the store writes too: the save has ended only once the store keeps the lifecycle in
+/// the history the unit is in then.
 async fn store_lifecycle(
     runtime: Runtime,
     placement: RuntimeStatePlacement,
     revision: u64,
     branches: Vec<BranchSnapshotEntry<Option<BranchKey>>>,
+    reach: LifecycleReach,
     waits: CancellationToken,
 ) -> LifecycleSaveEnd {
-    let Some(store) = runtime.inner.state_store.as_ref() else {
+    let Some(store) = runtime.inner.state_store.as_deref() else {
         // A node without a state store keeps no branch past its process, so a crash brings no unit
         // back with the keys of an earlier lifecycle.
         return LifecycleSaveEnd::Stored { revision };
@@ -254,14 +298,15 @@ async fn store_lifecycle(
          does not invoke it",
         runtime.replicated_branch_lifecycle(&placement)
     );
-    lifecycle.install_own(&held, &placement.checkpoint_lineage);
+    lifecycle.install_own(&held, &placement.checkpoint_lineage, reach);
     let written = store
         .persist_owned_snapshot(&placement, snapshot, charge)
         .await
         .change_context(BranchLruSnapshotError::Persist { lsm: revision });
     let stored = match written {
-        Ok(true) => Ok(()),
-        Ok(false) => require_later_own_lifecycle(store, &placement, revision),
+        Ok(written) => {
+            settle_stored_lifecycle(store, &placement, &lifecycle, held.revision(), written)
+        }
         Err(error) => Err(error),
     };
     match stored {

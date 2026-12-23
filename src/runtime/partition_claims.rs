@@ -126,6 +126,12 @@ impl UnitPartitionTransition {
         self.current.units().contains(&self.unit)
     }
 
+    /// Whether the previous count placed keys in this unit, so other units may claim some of them
+    /// and ask it to forget them.
+    pub(super) fn is_previous_unit(&self) -> bool {
+        self.previous.units().contains(&self.unit)
+    }
+
     /// Whether the previous count placed `key` in another unit, so it may still lie there.
     pub(super) fn may_lie_elsewhere(&self, key: &Option<BranchKey>) -> bool {
         if self.needs_key_lookup() {
@@ -1952,22 +1958,26 @@ mod tests {
     }
 
     #[test]
-    fn only_a_unit_the_current_count_schedules_is_a_current_unit() {
+    fn a_unit_belongs_to_the_counts_that_schedule_it() {
         let partitions = |count: u16| {
             nervix_models::ResolvedParametrizerPartitions::Direct(
                 std::num::NonZeroU16::new(count).assured("the test counts are positive"),
             )
         };
-        let shrinking = |unit| UnitPartitionTransition {
+        let changing = |previous, current, unit| UnitPartitionTransition {
             parametrizer: ParametrizerName::parse("by_tenant")
                 .assured("the test parametrizer name is valid"),
             epoch: PartitionEpochNumber::FIRST.next(),
-            current: RelayPartitioning::of_partitions(partitions(4)),
-            previous: RelayPartitioning::of_partitions(partitions(8)),
-            unit,
+            current: RelayPartitioning::of_partitions(partitions(current)),
+            previous: RelayPartitioning::of_partitions(partitions(previous)),
+            unit: Unit::partition(unit),
         };
-        assert!(shrinking(Unit::partition(3)).is_current_unit());
-        assert!(!shrinking(Unit::partition(5)).is_current_unit());
+        assert!(changing(8, 4, 3).is_current_unit());
+        assert!(changing(8, 4, 3).is_previous_unit());
+        assert!(!changing(8, 4, 5).is_current_unit());
+        assert!(changing(8, 4, 5).is_previous_unit());
+        assert!(changing(4, 8, 5).is_current_unit());
+        assert!(!changing(4, 8, 5).is_previous_unit());
     }
 
     #[test]

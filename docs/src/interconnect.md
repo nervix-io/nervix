@@ -2832,7 +2832,11 @@ owner answers through the actual state handle published when that placement was 
 the revision, length and BLAKE3 digest of the newer checkpoint its state store holds, or with
 nothing when the replica is current. An owner stores a revision before it announces or offers it,
 so the description never needs the checkpoint's bytes in memory: a checkpoint stored in pieces
-carries its length and digest in its header, and one stored whole is at most one chunk.
+carries its length and digest in its header, and one stored whole is at most one chunk. A unit's
+branch lifecycle can be the exception. While the store already keeps a later one, which the unit
+saved for its own node to [confirm a forget](./data-plane-concurrency.md#confirming-a-forget), the
+owner describes and streams the one its replicas are told of from memory, where it holds that one
+until the unit's next regular snapshot.
 
 Branch-aggregate metrics retain the exact encoded bytes first selected for each dirty revision;
 elapsed times are captured once. Describing, streaming and persisting that revision therefore
@@ -2843,12 +2847,12 @@ receive window lets the owner keep sixteen default chunks in flight. Bandwidth, 
 therefore paces a large checkpoint, and a loaded replica fetches a 40 MiB guest save in 40 window
 round trips rather than 640. Neither side holds the whole checkpoint, and no size bound applies to
 the transfer. The owner reads the described revision from its state store one chunk at a time, or
-slices a guest save it already holds, and charges each chunk to `bulk` while the chunk is in
-flight. The replica writes each chunk to its own store as it arrives, holding about one chunk, and
-waits for room in `bulk` when memory is short. The written chunks become the replica's checkpoint
-only once the last one has arrived and the stream's declared length, received length and digest
-all match, in one assignment-fenced installation that is durable before its acknowledgement; a cut
-or corrupted stream leaves the previous checkpoint in place, and the unselected chunks are deleted.
+slices a guest save or a branch lifecycle it already holds, and charges each chunk to `bulk` while
+the chunk is in flight. The replica writes each chunk to its own store as it arrives, holding about
+one chunk, and waits for room in `bulk` when memory is short. The written chunks become the replica's
+checkpoint only once the last one has arrived and the stream's declared length, received length and
+digest all match, in one assignment-fenced installation that is durable before its acknowledgement; a
+cut or corrupted stream leaves the previous checkpoint in place, and the unselected chunks are deleted.
 Only a node that decodes a copy, to run its unit after a takeover or to project or apply it,
 reserves the copy's exact size from `restore_metadata`, once, before it reads the copy, and holds
 nothing of the class while it waits. A destination whose whole `restore_metadata` pool is smaller
@@ -2939,11 +2943,11 @@ waits when it is busy; an announcement of a placement the replica holds no state
 The announcements of a branch-keyed entity's lifecycle and branch checkpoints wake the entity's one
 replica task, which takes the newest announcement of each at the start of its next round and
 fetches or acknowledges each announced revision then. The owner also offers `BranchCheckpointsChanged`,
-its newest lifecycle revision and how far its catalog of the entity's branch checkpoints reached, to
-each replica that takes the entity's offers, at most once every `--runtime-state-publication-interval`
-while the entity's branches change; a round it alone starts asks for the lifecycle or reads the
-catalog only when the replica lacks what the offer names. The branch states of an entity share the
-readiness of its lifecycle placement.
+the revision of the lifecycle it tells its replicas of and how far its catalog of the entity's branch
+checkpoints reached, to each replica that takes the entity's offers, at most once every
+`--runtime-state-publication-interval` while the entity's branches change; a round it alone starts
+asks for the lifecycle or reads the catalog only when the replica lacks what the offer names. The
+branch states of an entity share the readiness of its lifecycle placement.
 
 The owner publishes an empty final window checkpoint when it evicts a window branch, unless a later
 lifetime of the key published the checkpoint ([The lifetimes of a branch

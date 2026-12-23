@@ -8,8 +8,9 @@
 //!   rows; when a claimed row's holder may forget it, and when a forget is confirmed; the form a
 //!   released row travels in; and the unit's published holdings.
 //! - **Depends on.** The unit's replicated materialized state with the revisions this node has
-//!   persisted of it, the wait for one of them, the unit's branch registry, the Arrow body codec,
-//!   the interconnect claim exchange and the unit's partition transition.
+//!   stored of it and offered its replicas, the wait for a stored one, the offer of one to the
+//!   replicas, the unit's branch registry, the Arrow body codec, the interconnect claim exchange
+//!   and the unit's partition transition.
 //! - **Must not know.** Plexus text, transaction planning, consensus, or when a transition retires.
 
 #![cfg_attr(
@@ -86,7 +87,7 @@ pub(super) enum RowHolderStep {
         capture: RowRelease,
         reply: HolderReply<ReleaseConfirmation>,
     },
-    /// Delete the rows of `keys`. The holder answers with the wait for a persisted revision of its
+    /// Delete the rows of `keys`. The holder answers with the wait for a stored revision of its
     /// state without them, and whoever asked confirms the forget only once that wait ended.
     Forget {
         keys: Vec<PartitionCatalogKey>,
@@ -169,9 +170,13 @@ pub(super) struct SettledRows {
     pub(super) batches: Vec<ParkedRowBatch>,
 }
 
-/// A claimed row whose holder keeps it until the revision of this unit's state that holds it is
-/// persisted here, so neither side's failure loses the row.
-struct UnpersistedClaim {
+/// A claimed row whose holder keeps it until this unit's replicas are offered a revision of its
+/// state that holds the row, which this node has stored by then, so neither side's failure loses
+/// the row.
+///
+/// That revision can be stored earlier, in a save that a forget of other rows asked for and the
+/// replicas are not told of. The row does not count as safe here on the strength of that.
+struct UnofferedClaim {
     key: BranchKey,
     holder: Unit,
     revision: u64,
@@ -209,10 +214,10 @@ pub(super) struct MaterializedPartitionMoves {
     holdings: HoldingsTracker,
     /// Refuses the forgets that come while a planned move has the unit frozen.
     forgets: ForgetAdmission,
-    /// The rows claimed into this unit, in the order they were installed, while this node has not
-    /// persisted them.
-    unpersisted: Vec<UnpersistedClaim>,
-    /// The persisted revisions the forgets of rows this unit gave away wait for.
+    /// The rows claimed into this unit, in the order they were installed, while its replicas were
+    /// not offered them.
+    unoffered: Vec<UnofferedClaim>,
+    /// The stored revisions the forgets of rows this unit gave away wait for.
     stored: StoredRevisions,
     /// The state task's own command channel, which claim tasks report their progress through.
     commands: mpsc::Sender<RelayStateCommand>,
@@ -264,7 +269,7 @@ impl MaterializedPartitionMoves {
             claims_bound: capacity.max(1),
             holdings,
             forgets,
-            unpersisted: Vec::new(),
+            unoffered: Vec::new(),
             stored: StoredRevisions::new(),
             commands,
             releases,
@@ -468,48 +473,51 @@ impl MaterializedPartitionMoves {
         }
     }
 
-    /// Whether something waits for this node to persist a revision of the unit's state: a claimed
-    /// row, before its holder is asked to forget it, or a forget, before it is confirmed. The state
-    /// task then wakes on every raise of the persisted revision.
-    pub(super) fn awaits_persistence(&self) -> bool {
-        !self.unpersisted.is_empty() || self.stored.is_awaited()
+    /// Whether something waits for this node to save the unit's state: a claimed row, before its
+    /// holder is asked to forget it, or a forget, before it is confirmed. The state task then wakes
+    /// on every raise of what is stored and of what the replicas were offered.
+    pub(super) fn awaits_save(&self) -> bool {
+        !self.unoffered.is_empty() || self.stored.is_awaited()
     }
 
-    /// Takes note of the newest revision of `state` this node has persisted. The holder of every
-    /// claimed row it holds is asked to forget the row, and every forget of a row it no longer
-    /// holds is confirmed. The rows this unit forgot leave its published holdings together, once
-    /// the newest of them is persisted as gone.
+    /// Takes note of how far this node has saved `state`. The holder of every claimed row the
+    /// replicas were offered is asked to forget the row, and every forget of rows this node has
+    /// stored as gone is confirmed. The rows this unit forgot leave its published holdings
+    /// together, once the newest of them is stored as gone.
     ///
-    /// A node without a state store persists nothing. No row outlives its process there, so
-    /// nothing waits.
-    pub(super) async fn persisted(
-        &mut self,
-        runtime: &Runtime,
-        state: &MaterializedRelayStateRead,
-    ) {
-        let persisted = if runtime.inner.state_store.is_some() {
+    /// A node without a state store saves nothing. No row outlives its process there, so nothing
+    /// waits.
+    pub(super) async fn saved(&mut self, runtime: &Runtime, state: &MaterializedRelayStateRead) {
+        let saves = runtime.inner.state_store.is_some();
+        let offered = if saves {
+            state.offered_lsm()
+        } else {
+            Some(state.current_lsm())
+        };
+        if let Some(offered) = offered {
+            self.forget_offered(runtime, offered).await;
+        }
+        let stored = if saves {
             state.persisted_lsm()
         } else {
             Some(state.current_lsm())
         };
-        let Some(persisted) = persisted else {
-            return;
-        };
-        self.forget_persisted(runtime, persisted).await;
-        if self.holdings.observe_stored(persisted) {
-            self.publish();
+        if let Some(stored) = stored {
+            if self.holdings.observe_stored(stored) {
+                self.publish();
+            }
+            self.stored.observe(stored);
         }
-        self.stored.observe(persisted);
     }
 
-    /// Asks the holder of every claimed row that the revision `persisted` holds to forget it.
-    async fn forget_persisted(&mut self, runtime: &Runtime, persisted: u64) {
-        // The state's revision never goes back, so the rows installed first are persisted first.
+    /// Asks the holder of every claimed row that the revision `offered` holds to forget it.
+    async fn forget_offered(&mut self, runtime: &Runtime, offered: u64) {
+        // The state's revision never goes back, so the rows installed first are offered first.
         let covered = self
-            .unpersisted
-            .partition_point(|claim| claim.revision <= persisted);
+            .unoffered
+            .partition_point(|claim| claim.revision <= offered);
         let mut pages = ForgetPages::new(runtime.executor());
-        for claim in self.unpersisted.drain(..covered) {
+        for claim in self.unoffered.drain(..covered) {
             nervix_primitives::task::consume_budget().await;
             pages.add(&claim.key, claim.holder);
         }
@@ -519,7 +527,7 @@ impl MaterializedPartitionMoves {
     }
 
     /// Records that the row claimed for `key` from `holder` is installed here at `revision`; its
-    /// holder forgets it once that revision is persisted.
+    /// holder forgets it once the unit's replicas were offered that revision.
     pub(super) async fn installed(
         &mut self,
         runtime: &Runtime,
@@ -529,12 +537,35 @@ impl MaterializedPartitionMoves {
     ) {
         self.holdings.claimed_one();
         self.publish();
-        self.unpersisted.push(UnpersistedClaim {
+        self.offer_restored(runtime, state, revision);
+        self.unoffered.push(UnofferedClaim {
             key: claimed.key,
             holder: claimed.holder,
             revision,
         });
-        self.persisted(runtime, state).await;
+        self.saved(runtime, state).await;
+    }
+
+    /// Offers this unit's replicas the state it was restored from, when that already holds a row
+    /// claimed at `revision`.
+    ///
+    /// A unit that restarts claims every row again whose holder has not forgotten it, and one it
+    /// had stored changes nothing now. The save that stored it may have been one that a forget
+    /// asked for, which the crash kept from the replicas. They are offered it before the row's
+    /// holder is asked to forget it, at once, because the state's next regular save can be long in
+    /// coming. A replica that was offered the revision, or reported that it holds it, hears nothing.
+    ///
+    /// Only a unit the previous count scheduled is asked to forget rows. The replicas of any other
+    /// were offered all that it stored.
+    fn offer_restored(&self, runtime: &Runtime, state: &MaterializedRelayStateRead, revision: u64) {
+        if runtime.inner.state_store.is_none() || !self.transition.is_previous_unit() {
+            return;
+        }
+        if let Some(offered) = state.offered_lsm()
+            && revision <= offered
+        {
+            runtime.announce_checkpoint(state.placement(), state.replication(), offered);
+        }
     }
 
     /// Applies one claim task's progress, returning what it settled for the state task to apply.
@@ -644,7 +675,7 @@ impl MaterializedPartitionMoves {
 
     /// Takes a holder step in the same order as the unit's other requests and row updates. The
     /// requester encodes the capture between the two release steps, and waits for a forget to be
-    /// persisted, so neither holds up the unit's other work.
+    /// stored, so neither holds up the unit's other work.
     pub(super) async fn answer_holder(
         &mut self,
         runtime: &Runtime,
@@ -698,11 +729,12 @@ impl MaterializedPartitionMoves {
         ))
     }
 
-    /// Deletes the rows of `keys` and answers with the wait for a persisted revision of the unit's
-    /// state without them, which this node then saves at once.
+    /// Deletes the rows of `keys` and answers with the wait for a stored revision of the unit's
+    /// state without them, which this node then saves at once. The unit's replicas hear of that
+    /// with the next regular save.
     ///
     /// The wait counts from the revision the state is at now, also when every row had left it
-    /// before: until that is persisted too, a crash could bring one back. The same goes for the
+    /// before: until that is stored too, a crash could bring one back. The same goes for the
     /// rows deleted before a key that ends the whole request.
     ///
     /// A unit that a planned move has frozen deletes nothing and is not ready, because its next
@@ -723,7 +755,7 @@ impl MaterializedPartitionMoves {
             .leave_once_stored(revision, |key| state.read().holds_row(&Some(key.clone())));
         let stored = self.stored.wait_for(revision);
         state.request_save(revision);
-        self.persisted(runtime, state.read()).await;
+        self.saved(runtime, state.read()).await;
         deleted.map(|()| stored)
     }
 
@@ -780,8 +812,8 @@ impl MaterializedPartitionMoves {
     }
 
     /// Drops from the published holdings every key this unit no longer holds a row for because the
-    /// parametrizer partition removed its branch. While a row the unit forgot is not persisted as
-    /// gone, they all stay published until it is.
+    /// parametrizer partition removed its branch. While a row the unit forgot is not stored as gone,
+    /// they all stay published until it is.
     pub(super) fn retain_held(&mut self, state: &MaterializedRelayStateRead) {
         if self
             .holdings

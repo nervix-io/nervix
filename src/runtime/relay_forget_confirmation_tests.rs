@@ -112,7 +112,7 @@ impl StoredHolder {
             },
         );
 
-        let mut persisted = read.persisted_revisions();
+        let mut saves = read.save_progress();
         let writer = runtime
             .spawn_materialized_stream_snapshot_task(persistence)
             .assured("a node with a state store writes the relay's checkpoints");
@@ -121,7 +121,7 @@ impl StoredHolder {
         timeout(AT_ONCE, async {
             while read.persisted_lsm() != Some(read.current_lsm()) {
                 nervix_primitives::task::consume_budget().await;
-                persisted
+                saves
                     .changed()
                     .await
                     .assured("the unit's state announces its saves while it is read here");

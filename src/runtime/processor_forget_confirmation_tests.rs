@@ -33,6 +33,13 @@ use crate::runtime::{
     test_fixtures::FreezingMove,
 };
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_moved_key_offer_tests.rs"]
+mod moved_key_offers;
+
 /// How a holder's node answers a claimant's request.
 type HolderAnswer = Result<PartitionTransitionAnswer, RemoteOperationFailure>;
 

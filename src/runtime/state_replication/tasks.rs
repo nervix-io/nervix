@@ -47,6 +47,14 @@ impl SnapshotFailureReporter for crate::metrics::InferencerStateMetrics {
     }
 }
 
+/// Why a materialized relay's checkpoint writer saves the relay's records.
+enum RelaySaveCause {
+    /// The snapshot interval has passed.
+    Interval,
+    /// The relay's unit waits to see a revision persisted.
+    Request,
+}
+
 /// When a checkpoint writer saves next: one snapshot interval after its previous save, or after it
 /// started. A changed interval starts a fresh period, and unrelated policy changes never postpone a
 /// save.
@@ -541,8 +549,12 @@ impl Runtime {
     /// once its domain's stop has ended the relay's state task, which applies what the relay still
     /// delivers as it stops, and every other task that changes the records.
     ///
-    /// A save the unit waits for starts the next interval, like any other. When it fails it is not
-    /// repeated before that interval ends.
+    /// A save the unit waits for only stores the records. The unit asks for one to confirm that it
+    /// forgot rows it gave away, and the copy its own replicas keep of such a row can be the last
+    /// one beside the row's new unit, whose replicas may still be catching up. So this save tells
+    /// the replicas nothing, and the regular ones fall due as if it had never been made. The next
+    /// of those, or the last write, offers the replicas what is stored by then. A save the unit
+    /// waits for that fails is not repeated: the next regular one stores the records.
     pub(in crate::runtime) fn spawn_materialized_stream_snapshot_task(
         &self,
         state: MaterializedRelayStatePersistence,
@@ -562,7 +574,7 @@ impl Runtime {
                     async |state: &MaterializedRelayStatePersistence,
                            store: &Arc<RuntimeStateStore>| {
                         if !state.is_dirty() {
-                            return Ok(None);
+                            return Ok(());
                         }
                         let checkpointed = state.read().placement();
                         runtime
@@ -574,6 +586,7 @@ impl Runtime {
                             )
                             .await;
                         let last_persisted = state.last_persisted_revision();
+                        let rows = state.read().rows_lineage();
                         let sealed = state
                             .read()
                             .seal_after(
@@ -584,7 +597,7 @@ impl Runtime {
                             .await;
                         let sealed = match sealed {
                             Ok(Some(sealed)) => sealed,
-                            Ok(None) => return Ok(None),
+                            Ok(None) => return Ok(()),
                             Err(error) => {
                                 return Err(
                                     error.change_context(RuntimePersistenceError::EncodeState)
@@ -599,48 +612,42 @@ impl Runtime {
                         store
                             .publish_checkpoint_artifact(&placement, revision, sealed.artifact)
                             .await?;
-                        state.record_persisted(revision);
-                        Ok::<Option<u64>, Report<RuntimePersistenceError>>(Some(revision.lsm))
+                        state.record_persisted(revision, rows);
+                        Ok::<(), Report<RuntimePersistenceError>>(())
                     };
                 loop {
                     nervix_primitives::task::consume_budget().await;
                     parameters.borrow_and_update();
                     cadence.follow(runtime.state_snapshot_interval(), Instant::now());
-                    nervix_primitives::select! {
+                    // A regular save that is due comes first and serves what was asked for as well,
+                    // so however often a unit asks, its replicas hear of its records on time.
+                    let cause = nervix_primitives::select! {
+                        biased;
                         _ = last_write.arrived() => break,
                         _ = parameters.changed() => continue,
-                        () = requested.next() => {}
-                        () = nervix_primitives::declare_timer!(cadence, "the materialized relay checkpoint writer saves the records once every state snapshot interval", sleep_until(cadence.due())) => {}
-                    }
-                    cadence.saved(Instant::now());
-                    match flush_latest_snapshot(&state, &store).await {
-                        Ok(Some(lsm)) => {
-                            let materialized = state.read();
-                            runtime.announce_checkpoint(
-                                materialized.placement(),
-                                materialized.replication(),
-                                lsm,
-                            );
+                        () = nervix_primitives::declare_timer!(cadence, "the materialized relay checkpoint writer saves the records once every state snapshot interval", sleep_until(cadence.due())) => {
+                            RelaySaveCause::Interval
                         }
-                        Ok(None) => {}
-                        Err(error) => warn!(
+                        () = requested.next() => RelaySaveCause::Request,
+                    };
+                    if matches!(cause, RelaySaveCause::Interval) {
+                        cadence.saved(Instant::now());
+                    }
+                    if let Err(error) = flush_latest_snapshot(&state, &store).await {
+                        warn!(
                             error = format!("{error:#}"),
                             "failed to persist materialized relay snapshot"
-                        ),
+                        );
+                        continue;
+                    }
+                    if matches!(cause, RelaySaveCause::Interval) {
+                        runtime.offer_stored_relay(&state);
                     }
                 }
                 let placement = state.read().placement().clone();
                 runtime.wait_for_slow_last_write(&placement).await;
                 match flush_latest_snapshot(&state, &store).await {
-                    Ok(Some(lsm)) => {
-                        let materialized = state.read();
-                        runtime.announce_checkpoint(
-                            materialized.placement(),
-                            materialized.replication(),
-                            lsm,
-                        );
-                    }
-                    Ok(None) => {}
+                    Ok(()) => runtime.offer_stored_relay(&state),
                     Err(error) => warn!(
                         error = format!("{error:#}"),
                         "failed to flush materialized relay snapshot during shutdown"
@@ -648,6 +655,17 @@ impl Runtime {
                 }
             },
         ))
+    }
+
+    /// Offer the replicas of a materialized relay the newest revision of its records that this node
+    /// stored, unless they were offered it already.
+    fn offer_stored_relay(&self, state: &MaterializedRelayStatePersistence) {
+        let Some(lsm) = state.unoffered_lsm() else {
+            return;
+        };
+        let materialized = state.read();
+        self.announce_checkpoint(materialized.placement(), materialized.replication(), lsm);
+        state.record_offered();
     }
 
     /// Start the checkpoint writer of a node's branch-aggregated state on the cluster node that

@@ -12,7 +12,10 @@
 //! test needs before it can exercise anything. A fixture used by one module belongs in
 //! that module's own test module instead.
 
-use std::{collections::BTreeMap, num::NonZeroUsize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
+};
 
 use nervix_primitives::{sync::StdArc, unmodeled::sync::OnceLock};
 
@@ -513,6 +516,47 @@ pub(super) async fn attach_loopback_cluster_over(
     let incarnation = cluster.local_incarnation();
     runtime.attach_remote_dispatcher(Arc::new(cluster), interconnect);
     incarnation
+}
+
+/// What a materialized relay offers its replicas, read in the place of the announcer that would send
+/// it to them. While this holds the relay's announcement, an offer joins it instead of starting an
+/// announcer, so a test sees each offer as soon as it is made.
+pub(super) struct RelayOffers {
+    read: MaterializedRelayStateRead,
+    announcer: Announcer,
+    replicas: BTreeSet<ClusterNodeName>,
+}
+
+impl RelayOffers {
+    /// Reads the offers made from here on of the state `read` reads.
+    pub(super) fn of(read: &MaterializedRelayStateRead) -> Self {
+        let mut offers = Self {
+            read: read.clone(),
+            announcer: Self::announcer(read),
+            replicas: BTreeSet::from([named("node-2")]),
+        };
+        // What came before, the revision this reader itself began with included, is not reported.
+        offers.newest();
+        offers
+    }
+
+    /// Takes the relay's announcement, for revision 0, which no replica lacks.
+    fn announcer(read: &MaterializedRelayStateRead) -> Announcer {
+        read.replication()
+            .offer(0)
+            .assured("no other announcer of the relay runs beside this reader")
+    }
+
+    /// The newest revision offered since this was last asked, or `None` when nothing newer was.
+    pub(super) fn newest(&mut self) -> Option<u64> {
+        let mut newest = None;
+        while let AnnouncerStep::Offer { revision, .. } = self.announcer.next(&self.replicas) {
+            newest = Some(revision);
+        }
+        // An announcement ends once nobody is left to offer it to.
+        self.announcer = Self::announcer(&self.read);
+        newest
+    }
 }
 
 /// The owner of a partition on another node, which takes every question about its branches and

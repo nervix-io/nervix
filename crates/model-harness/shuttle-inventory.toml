@@ -545,6 +545,7 @@ checks = [
   "runtime::state_replication::lifecycle_saves::shuttle_tests::shuttle_a_first_lifecycle_saved_as_a_later_owner_history_begins_is_held_and_offered_in_it",
   "runtime::state_replication::lifecycle_saves::shuttle_tests::shuttle_a_lifecycle_is_announced_to_a_waiting_restore_once_it_can_be_read",
   "runtime::state_replication::lifecycle_saves::shuttle_tests::shuttle_a_lifecycle_saved_as_a_later_owner_history_begins_is_held_and_offered_in_it",
+  "runtime::state_replication::lifecycle_saves::shuttle_tests::shuttle_a_lifecycle_stored_as_a_later_owner_history_begins_is_the_one_the_store_keeps",
   "runtime::state_replication::lifecycle_saves::shuttle_tests::shuttle_an_offer_made_as_a_later_owner_history_begins_finds_its_assignment_in_it",
   "runtime::state_replication::routing::shuttle_tests::shuttle_a_route_published_as_later_owner_histories_begin_replicates_in_the_last_one",
   "runtime::state_replication::routing::shuttle_tests::shuttle_state_replacement_and_retirement_fence_frames_in_flight",

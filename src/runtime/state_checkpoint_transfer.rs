@@ -38,6 +38,7 @@ use thiserror::Error;
 use super::{
     PersistedRuntimeStateEntry, Runtime, RuntimePersistenceError, RuntimeStatePlacement,
     RuntimeStateStore, StdArc,
+    branch_lifecycle_state::BranchLifecycleCheckpoint,
     state_replication::{
         StateReplicationError,
         routing::{ReplicatedState, StateReplicationRequest},
@@ -78,8 +79,8 @@ pub(super) enum CheckpointTransferError {
     Read { lsm: u64 },
 }
 
-/// What an owner reads a checkpoint it describes or sends from. Neither form is a copy made for
-/// the transfer: the store and the WASM state already hold the bytes.
+/// What an owner reads a checkpoint it describes or sends from. No form is a copy made for the
+/// transfer: the store, the WASM state and the unit's lifecycle state already hold the bytes.
 pub(crate) struct CheckpointSource(Held);
 
 enum Held {
@@ -92,6 +93,9 @@ enum Held {
         save: StdArc<WasmGuestState>,
         lineage: nervix_models::CheckpointLineage,
     },
+    /// The lifecycle a unit's replicas are told of, which its node holds in memory for them while
+    /// the store keeps a later one that the unit saved for this node alone.
+    Offered(StdArc<BranchLifecycleCheckpoint>),
 }
 
 impl CheckpointSource {
@@ -99,6 +103,7 @@ impl CheckpointSource {
         match &self.0 {
             Held::Stored(copy) => copy.metadata.lineage,
             Held::Saved { lineage, .. } => *lineage,
+            Held::Offered(lifecycle) => lifecycle.revision().lineage,
         }
     }
     pub(super) fn stored(copy: SelectedCopy) -> Self {
@@ -112,10 +117,15 @@ impl CheckpointSource {
         Self(Held::Saved { save, lineage })
     }
 
+    pub(super) fn offered(lifecycle: StdArc<BranchLifecycleCheckpoint>) -> Self {
+        Self(Held::Offered(lifecycle))
+    }
+
     pub(crate) fn lsm(&self) -> u64 {
         match &self.0 {
             Held::Stored(copy) => copy.metadata.lsm,
             Held::Saved { save, .. } => save.revision(),
+            Held::Offered(lifecycle) => lifecycle.lsm(),
         }
     }
 
@@ -129,6 +139,8 @@ impl CheckpointSource {
             Held::Saved { save, .. } => {
                 u64::try_from(save.bytes().len()).verified("a guest save length fits u64")
             }
+            Held::Offered(lifecycle) => u64::try_from(lifecycle.snapshot().payload.len())
+                .verified("the length of a lifecycle held in memory fits u64"),
         }
     }
 
@@ -167,16 +179,12 @@ impl CheckpointSource {
                 Ok((buffer, Self(Held::Stored(copy))))
             }
             Held::Saved { save, lineage } => {
-                let start = usize::try_from(offset).verified("a guest save offset fits usize");
-                let end = start
-                    .checked_add(size)
-                    .verified("a read ends within the save it reads");
-                let bytes = save
-                    .bytes()
-                    .get(start..end)
-                    .verified("a read lies within the save it reads");
-                buffer.extend_from_slice(bytes);
+                append_range(&mut buffer, save.bytes(), offset, size);
                 Ok((buffer, Self::saved(save, lineage)))
+            }
+            Held::Offered(lifecycle) => {
+                append_range(&mut buffer, &lifecycle.snapshot().payload, offset, size);
+                Ok((buffer, Self::offered(lifecycle)))
             }
         }
     }
@@ -194,6 +202,19 @@ impl CheckpointSource {
             .await?;
         Ok((ChargedBytes::from_owned(chunk, charge), source))
     }
+}
+
+/// Appends the `size` bytes at `offset` of `held`, a checkpoint this node holds in memory, to
+/// `buffer`.
+fn append_range(buffer: &mut Vec<u8>, held: &[u8], offset: u64, size: usize) {
+    let start = usize::try_from(offset).verified("an offset into bytes held in memory fits usize");
+    let end = start
+        .checked_add(size)
+        .verified("a read ends within the checkpoint it reads");
+    let bytes = held
+        .get(start..end)
+        .verified("a read lies within the checkpoint it reads");
+    buffer.extend_from_slice(bytes);
 }
 
 /// The description of a stored or held copy.
@@ -216,8 +237,8 @@ fn metadata_of(descriptor: &StateSnapshotEnvelope) -> CheckpointMetadata {
 }
 
 impl Runtime {
-    /// Describe `source` without copying it: a stored checkpoint carries its length and digest,
-    /// and a guest save is hashed in place in cooperative units, so a large save never holds an
+    /// Describe `source` without copying it: a stored checkpoint carries its length and digest, and
+    /// one held in memory is hashed in place in cooperative units, so a large one never holds an
     /// async worker from its other tasks. Nothing is reserved: the bytes are already held.
     ///
     /// Non-security BLAKE3: describes checkpoint consistency; the interconnect authenticates peers.
@@ -225,22 +246,23 @@ impl Runtime {
         &self,
         source: &CheckpointSource,
     ) -> StateSnapshotEnvelope {
-        let save = match &source.0 {
+        let held = match &source.0 {
             Held::Stored(copy) => return envelope_of(copy.metadata),
-            Held::Saved { save, .. } => save.clone(),
+            Held::Saved { save, .. } => save.bytes(),
+            Held::Offered(lifecycle) => lifecycle.snapshot().payload.as_slice(),
         };
         // Hashing runs on this task in units of one cooperative unit each, yielding between them,
-        // so a large save never keeps the async worker from its other tasks.
+        // so a large checkpoint never keeps the async worker from its other tasks.
         let unit: usize = nervix_execution::COOPERATIVE_UNIT_BYTES.arch_into();
         let mut hasher = blake3::Hasher::new();
-        for chunk in save.bytes().chunks(unit) {
+        for chunk in held.chunks(unit) {
             hasher.update(chunk);
             nervix_execution::yield_unit().await;
         }
         StateSnapshotEnvelope {
             lineage: source.lineage(),
-            lsm: save.revision(),
-            length: u64::try_from(save.bytes().len()).verified("a guest save length fits u64"),
+            lsm: source.lsm(),
+            length: source.length(),
             digest: *hasher.finalize().as_bytes(),
         }
     }

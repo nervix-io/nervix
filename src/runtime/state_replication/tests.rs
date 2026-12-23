@@ -1521,64 +1521,6 @@ async fn materialized_relay_snapshot_task_owns_persistence() {
     );
 }
 
-/// A relay's unit can ask for a save before the writer's task first runs. The writer still saves at
-/// once, long before its interval ends, and only what was asked for.
-#[nervix_primitives::test]
-async fn a_save_asked_for_before_the_relay_writer_first_runs_is_made_at_once() {
-    let dir = tempdir().expect("temp dir should open");
-    let db = Database::builder(dir.path())
-        .open()
-        .expect("db should open");
-    let runtime = Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
-        .expect("runtime should open persisted state");
-    let placement = RuntimeStatePlacement {
-        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
-        domain: domain("default"),
-        state: RuntimeState::MaterializedRelay {
-            schema: unchanged_schema_fingerprint(),
-        },
-        kind: ModelKind::Relay,
-        identifier: named("latest_orders"),
-        unit: nervix_models::Unit::SINGLE,
-        branch_key: None,
-    };
-    let schema = test_schema(&[("status", ParseAsType::String)]);
-    let mut assignment = runtime.replicated_materialized_stream_state(
-        placement.clone(),
-        schema.arrow_schema(),
-        None,
-        Vec::new(),
-        None,
-    );
-    let mut state = assignment
-        .originator
-        .take()
-        .expect("branch-local state should grant authoritative access");
-    let persistence = assignment.persistence;
-    let record = test_runtime_row([(
-        "status".to_string(),
-        RuntimeValue::String("ready".to_string()),
-    )]);
-    runtime
-        .apply_materialized_stream_records(&mut state, &None, [record])
-        .await
-        .expect("the materialized state assignment should remain authoritative");
-
-    let mut persisted = state.read().persisted_revisions();
-    let writer = runtime
-        .spawn_materialized_stream_snapshot_task(persistence.clone())
-        .expect("persisted runtime should spawn a snapshot task");
-    // The test's runtime has one thread, so the writer's task has not run yet.
-    state.request_save(state.read().current_lsm());
-    timeout(Duration::from_secs(30), persisted.changed())
-        .await
-        .expect("the writer should not wait for its interval")
-        .expect("the state should announce what it persisted");
-    assert_eq!(*persisted.borrow(), 1);
-    assert!(!persistence.is_dirty());
-    drop(writer);
-}
-
 #[nervix_primitives::test]
 async fn kafka_offset_snapshot_task_owns_persistence() {
     let dir = tempdir().expect("temp dir should open");

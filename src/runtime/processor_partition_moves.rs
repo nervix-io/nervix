@@ -335,15 +335,18 @@ impl ProcessorPartitionMoves {
         self.lifecycle.observe_stored(revision);
     }
 
-    /// The wait for a stored lifecycle that holds what `instances` form now.
-    ///
-    /// It takes a revision of its own, which no lifecycle stored before has. The unit may have
-    /// restored its branches from a lifecycle that this node only held in memory, so the revision
-    /// it restored says nothing about its store.
-    fn await_next_lifecycle(&mut self, instances: &mut ProcessorBranches) -> StoredRevision {
+    /// Gives the lifecycle `instances` form now a revision of its own, which no lifecycle stored
+    /// before has, and returns it. The unit may have restored its branches from a lifecycle that this
+    /// node only held in memory, so the revision it restored says nothing about its store.
+    fn next_lifecycle(instances: &mut ProcessorBranches) -> u64 {
         let revision = instances.next_incarnation();
         instances.set_version(revision);
-        self.lifecycle.await_stored(revision)
+        revision
+    }
+
+    /// The wait for a stored lifecycle that no longer names a key which `instances` hold no more.
+    fn await_forgotten(&mut self, instances: &mut ProcessorBranches) -> StoredRevision {
+        self.lifecycle.await_forget(Self::next_lifecycle(instances))
     }
 
     /// Starts storing the lifecycle `instances` form as `save`, when a claim was installed or a key
@@ -356,14 +359,18 @@ impl ProcessorPartitionMoves {
         template: &BranchTemplate,
         instances: &ProcessorBranches,
     ) {
-        if save.runs() || !self.lifecycle.take_due_save() {
+        if save.runs() {
             return;
         }
+        let Some(reach) = self.lifecycle.take_due_save() else {
+            return;
+        };
         let runtime = &context.runtime_handle;
         match branch_lru_placement(runtime, &context.domain, template) {
             Ok(placement) => {
                 let revision = instances.version();
-                save.start(runtime, placement, revision, instances.snapshot_entries());
+                let branches = instances.snapshot_entries();
+                save.start(runtime, placement, revision, branches, reach);
                 self.holdings
                     .leave_once_stored(revision, |key| instances.contains_key(&Some(key.clone())));
             }
@@ -375,8 +382,10 @@ impl ProcessorPartitionMoves {
     }
 
     /// Takes the end of the save [`Self::store_owed_lifecycle`] started, or nothing when the
-    /// runtime ended it as it shut down. Returns whether the unit's own snapshot is due now,
-    /// because no save beside the unit's loop can hold a lifecycle as large as this one.
+    /// runtime ended it as it shut down. Returns whether the unit's own snapshot is due now, because
+    /// a claim waits for a lifecycle that is too large for a save beside the unit's loop. Where only
+    /// forgets wait for one, they wait until the snapshot falls due: it tells the unit's replicas
+    /// that the forgotten keys are gone, which is no sooner than they are to hear of it.
     ///
     /// A failed save is reported and not repeated: its claims and forgets wait for the unit's next
     /// snapshot, or for whatever else stores the lifecycle before it.
@@ -399,7 +408,7 @@ impl ProcessorPartitionMoves {
                     "the branch lifecycle that keys moved into or out of is too large for a save \
                      of its own; the unit's snapshot stores it"
                 );
-                return true;
+                return self.lifecycle.awaits_claim();
             }
             // The unit ends, and its own end decides what its claims and forgets do.
             Some(LifecycleSaveEnd::Withdrawn) | None => {}
@@ -603,7 +612,7 @@ impl ProcessorPartitionMoves {
     /// Reports the installed claim of `key` once a lifecycle that names it, which the unit's does
     /// since `revision`, is stored. The end of these moves ends the wait without a report.
     fn spawn_recorded(&mut self, revision: u64, key: BranchKey, holder: Unit) {
-        let stored = self.lifecycle.await_stored(revision);
+        let stored = self.lifecycle.await_claim(revision);
         let commands = self.commands.clone();
         nervix_primitives::task::spawn(async move {
             if stored.reached().await {
@@ -953,7 +962,7 @@ impl ProcessorPartitionMoves {
         if owed.is_empty() {
             return;
         }
-        let stored = self.await_next_lifecycle(instances);
+        let stored = self.lifecycle.await_claim(Self::next_lifecycle(instances));
         self.spawn_owed_forgets(runtime, domain, owed, stored);
     }
 
@@ -1412,7 +1421,7 @@ pub(super) fn begin_holder_step(
     let Some(slot) = instances.get(&request.key) else {
         match request.step {
             HolderStep::Release(reply) => reply.answer(Ok(PartitionClaimOutcome::NotHeld)),
-            HolderStep::Forget(reply) => reply.answer(Ok(moves.await_next_lifecycle(instances))),
+            HolderStep::Forget(reply) => reply.answer(Ok(moves.await_forgotten(instances))),
         }
         return HolderStepStart::Answered;
     };
@@ -1434,7 +1443,7 @@ pub(super) fn begin_holder_step(
                         template,
                         &request.key,
                     );
-                    reply.answer(Ok(moves.await_next_lifecycle(instances)));
+                    reply.answer(Ok(moves.await_forgotten(instances)));
                 }
             }
             HolderStepStart::Answered
@@ -1539,7 +1548,7 @@ pub(super) fn finish_forget(
         .runtime_handle
         .retire_moved_branch_state(&context.domain, template, &branch.key);
     let answer = match moves {
-        Some(moves) => Ok(moves.await_next_lifecycle(instances)),
+        Some(moves) => Ok(moves.await_forgotten(instances)),
         None => Err(RemoteOperationFailure::not_ready(
             RemoteOperationSubject::entity(
                 &context.domain,

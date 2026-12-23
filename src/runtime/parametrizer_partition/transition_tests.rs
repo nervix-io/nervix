@@ -1672,7 +1672,7 @@ async fn a_branch_a_replaced_owner_took_over_stays_with_its_former_partition() {
         .claim_moved_keys(&node.service(moving.claimant))
         .await;
 
-    let given = node.ask(moving.claim(PartitionClaimStep::Release)).await;
+    let given = node.ask(moving.release()).await;
     assert!(
         matches!(
             given,

@@ -16,7 +16,7 @@ use nervix_models::{
     CorrelatorMatchPolicy, FieldName, FieldPath, InferencerExecutionMode,
     InferencerTensorDeclaration, MessageErrorClass, MessageErrorOperation, ModelKind, ModelName,
     NodeUnitRef, ParametrizerName, RaisedMessageError, RelayName, ResourceName, RouteConstruction,
-    Timestamp, i256,
+    Timestamp, UnitKind, i256,
 };
 use nervix_primitives::sync::{Arc, StdArc};
 use nervix_roto::UdfExecutor;
@@ -261,6 +261,21 @@ impl BranchTemplate {
         };
         let partitioning = relay.services.partitioning;
         !partitioning.is_inherited() && partitioning.places_outside(self.owner.unit, key)
+    }
+
+    /// Whether other units of the processor may have had this one forget keys, during the partition
+    /// transition its parametrizer is in or during an earlier one.
+    ///
+    /// A single unit has given none away: it is the only one, or it takes keys over from the units
+    /// of a previous count, unless a transition is under way.
+    pub(super) fn may_have_given_keys_away(&self) -> bool {
+        if self.partition_transition.is_some() {
+            return true;
+        }
+        match self.owner.unit.kind() {
+            UnitKind::Partition(_) => true,
+            UnitKind::Single | UnitKind::Instance(_) => false,
+        }
     }
 }
 

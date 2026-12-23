@@ -121,6 +121,7 @@ impl HoldingNode {
     /// Saves the holder's rows as they are now. Until the save ends a crash brings back the ones
     /// stored before, so the unit still has to publish them as held.
     async fn save(&self) {
+        let rows = self.persistence.read().rows_lineage();
         let saving = self.persistence.read().capture();
         nervix_primitives::task::yield_now().await;
         let published = self.published().await;
@@ -139,7 +140,7 @@ impl HoldingNode {
             .checkpoint_lineage
             .current();
         self.persistence
-            .record_persisted(CheckpointRevision::new(lineage, saving.revision()));
+            .record_persisted(CheckpointRevision::new(lineage, saving.revision()), rows);
     }
 
     /// Begins a planned move of the unit and captures the rows its next owner starts from. A unit
@@ -216,7 +217,7 @@ impl RunningHolder {
                 .await
                 .assured("the holder retains the other rows that will move");
         }
-        persistence.record_persisted(read.current_revision());
+        persistence.record_persisted(read.current_revision(), read.rows_lineage());
         install_test_domain_revision(
             &runtime,
             &domain,

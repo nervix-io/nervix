@@ -198,10 +198,10 @@ impl Runtime {
         round: CatchUpRound,
     ) {
         let announced = lifecycle.take_announcements();
-        // An owner's offer of what changed among the entity's branches names its newest lifecycle
-        // and how far its catalog reached, so a round it alone starts asks only for what this
-        // replica lacks of either. The first round and a round an offered checkpoint starts ask for
-        // both.
+        // An owner's offer of what changed among the entity's branches names the lifecycle its
+        // replicas are to hold and how far its catalog reached, so a round it alone starts asks only
+        // for what this replica lacks of either. The first round and a round an offered checkpoint
+        // starts ask for both.
         let offered = match round {
             CatchUpRound::First => None,
             CatchUpRound::Offered if announced.lifecycle.is_some() => None,
