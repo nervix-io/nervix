@@ -339,12 +339,22 @@ it from after those rows. A live capture does not close the generation.
 The generation stays open for as long as the capture waits. A publisher can have to wait itself
 before it leaves: a guest that is saving gives its worker thread up when it runs for long or needs
 memory, and the owner of a parametrizer partition waits for its followers on other nodes. If the
-capture kept new publishers out meanwhile, they would hold the worker threads they wait on, and with
-every worker held the one publisher it waits for could never leave. The wait ends with the cut's
-budget. A capture whose cut has ended can go on reading for a moment, and the next capture waits
-until it has opened the generation again. [Data-Plane Concurrency](./data-plane-concurrency.md)
-defines the fence's orderings; its Loom models are listed under [Qualification
-Evidence](#qualification-evidence).
+capture kept every new publisher out meanwhile, they would hold the worker threads they wait on, and
+with every worker held the one publisher it waits for could never leave. The wait ends with the
+cut's budget. A capture whose cut has ended can go on reading for a moment, and the next capture
+waits until it has opened the generation again.
+
+Two publications would make the archive wrong if they entered while the capture waits. They wait
+until its cut has ended, and give their worker thread up for that:
+
+- **The save of a guest that had not begun it.** The owner's windows have published their rows for
+  the cut by then, and a window's timer can still hand a result on. A guest that counted this result
+  would lie in the archive beside the rows it was made of.
+- **A parametrizer partition that lets a [moved key](./partitioned-branches.md#repartitioning) go.**
+  The key's new partition may have been captured on its own node before the key arrived there.
+
+[Data-Plane Concurrency](./data-plane-concurrency.md) defines the fence's orderings; its Loom models
+are listed under [Qualification Evidence](#qualification-evidence).
 
 ## The Live Cut
 
@@ -1344,7 +1354,7 @@ header switches removed. Every archive retention pass publishes `nervix_restore_
 | --- | --- |
 | Archive fidelity | Registered Bolero properties over complete archives, records and descriptors, streamed records against rkyv's encoding, Arrow groups, native lifecycle and Kafka conversion, the capture section mapping, and the restore installation and staging records, each with a malformed-input target; [Property Testing And Fuzzing](./property-testing-and-fuzzing.md) lists them. |
 | Cut and capture | `backup.feature` and `backup_wait.feature` on one and three nodes: configuration-only, stopped, live and quiesced cuts, a quiesced cut of an idle domain taken as soon as every node confirms it is quiet and one taken as soon as the publish its drain waited for completes, parked `REQUIRED WAIT` work, including work whose every re-evaluation reads its state slowly, a drain whose every node holds its runtime installation, an unavailable emitter, alone and after a pause application held for most of the cut's budget, whose drain is refused at the cut's own deadline, a committing transaction's lease, also after a lapsed leader lease refused that commit's first publication, a leader change during a cut and between cuts, and a leader change while the leader holds a backup's outcome before recording it, after which the backup runs again under its reference, holds its delayed cuts again and returns the second domain's expiry again; `backup_owners.feature` on three nodes, where a quiesced and a stopped cut, with no replica and with one, refuse once their deduplicator's scheduled owner has stopped and the leader no longer reports it live, a quiesced cut refuses before it pauses once the deduplicator's owner, or a node that only runs the domain's work, has stopped, and a quiesced and a live cut refuse while no node can host the deduplicator; `live_backup.feature`, where a branch is reset, a domain stops and a processor moves while the owner of its state is held before its copy, on one and three nodes, and the live archive then holds what a paused backup holds, and where a domain that changed until the budget ended fails the backup with that change; the coordinator's tests of an attempt that is taken again after a change or an owner's failure, and of one that is not; `backup_stored_branch_capture.feature`, `backup_metadata.feature` and `backup_guest_saves.feature` for stored and large state within the bulk budget. |
-| Capture fence | The Loom models `server.backup.cut-includes-publication` and `server.backup.cut-generation`, each qualified by weakenings that must fail, and the Shuttle checks of the fence, which also hold that a waiting cut keeps no publisher out, of forced deduplicator and window publication at the cut, and of materialized capture against eviction. |
+| Capture fence | The Loom models `server.backup.cut-includes-publication` and `server.backup.cut-generation`, each qualified by weakenings that must fail, and the Shuttle checks of the fence, which also hold that a waiting cut lets other publishers in and keeps a guest's save out that begins after it asked, of forced deduplicator and window publication at the cut, and of materialized capture against eviction. |
 | Downloads and retention | `backup.feature` and `backup_delivery.feature`, and the Shuttle checks that a download stays bounded, a lost client releases its hold once, and concurrent downloads collect an archive once. |
 | Restore progress | `restore.feature` on one and three nodes: verification refusals, a failed step, an interrupted upload, joined retries and a leader change while applying; the Shuttle checks that a resumed restore never repeats a recorded effect, an abandoned upload releases its quota once, concurrent retries join one execution, and a restore that ended releases its archive's quota once, after any read still in progress. |
 | Conversion memory | `backup_branch_state_room.feature` on one and three nodes: a keyspace that converts beside an operation waiting for the whole `restore_metadata` class, a keyspace and a window that convert within the bulk share each holds while the class has room for nothing else, and a keyspace the class could never hold beside its archive's description; the owner tests of `application::restore::memory_tests`, which also plan two restores that fill the class and read a section within its conversion's share; the registered keyspace property, which checks the room counted from an archive against what its conversion takes. |
