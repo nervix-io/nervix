@@ -21,6 +21,7 @@ use std::{
     panic::AssertUnwindSafe,
 };
 
+use futures_util::FutureExt as _;
 use meticulous::OptionExt as _;
 use nervix_client_core::{
     AutocompleteOutcome, Client, ConnectOptions, DomainName, ExecutionHandle,
@@ -361,24 +362,22 @@ impl SessionRuntime {
         cancel: Option<&Cancel>,
         work: impl Future<Output = Result<T, Failure>>,
     ) -> Result<T, Failure> {
-        let ran = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            runtime.block_on(async {
-                let bounded = async {
-                    match cancel {
-                        Some(cancel) => cancel.bound(work).await,
-                        None => work.await,
-                    }
-                };
-                match client {
-                    Some(client) => nervix_primitives::select! {
-                        biased;
-                        poisoned = client.poisoned() => Err(Failure::from(poisoned)),
-                        result = bounded => result,
-                    },
-                    None => bounded.await,
-                }
-            })
-        }));
+        // The session's poison is one more branch of the one race the work runs in, and the catch
+        // is the future's own, so the host's thread holds the work's future no more often than it
+        // did without them: a JVM thread's stack is small.
+        let poisoned = async {
+            match client {
+                Some(client) => Failure::from(client.poisoned().await),
+                None => std::future::pending().await,
+            }
+        };
+        let call = async {
+            match cancel {
+                Some(cancel) => cancel.bound(work, poisoned).await,
+                None => Self::until_poisoned(work, poisoned).await,
+            }
+        };
+        let ran = runtime.block_on(AssertUnwindSafe(call).catch_unwind());
         match ran {
             // A call that failed while a panic elsewhere poisoned its session fails with that
             // panic: its own failure may only be the panic's consequence.
@@ -393,6 +392,19 @@ impl SessionRuntime {
                 }
                 Err(Failure::fatal(CALL_ON_SESSION))
             }
+        }
+    }
+
+    /// Runs `work` until it finishes, or until `poisoned` ends the call with the failure it
+    /// resolves with: its session's poison.
+    async fn until_poisoned<T>(
+        work: impl Future<Output = Result<T, Failure>>,
+        poisoned: impl Future<Output = Failure>,
+    ) -> Result<T, Failure> {
+        nervix_primitives::select! {
+            biased;
+            failure = poisoned => Err(failure),
+            result = work => result,
         }
     }
 

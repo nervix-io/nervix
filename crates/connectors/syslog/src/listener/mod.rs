@@ -693,13 +693,11 @@ impl SyslogStreamListener {
                     return Ok(SyslogReceived::Message(frame.into_message()));
                 }
                 joined = self.connections.join_next(), if !self.connections.is_empty() => {
-                    match joined {
-                        Some(Ok(Err(error))) => {
-                            debug!(error = ?error, "closed malformed or failed syslog connection");
-                        }
-                        // A connection task's panic re-raises in this join, where no panic
-                        // endpoint ended the process first; a cancellation is the stop's.
-                        Some(Ok(Ok(()))) | Some(Err(_)) | None => {}
+                    // A connection task's panic re-raises in this join, where no panic endpoint
+                    // ended the process first; a cancellation is the stop's, and a connection
+                    // that closed cleanly leaves nothing to record.
+                    if let Some(Ok(Err(error))) = joined {
+                        debug!(error = ?error, "closed malformed or failed syslog connection");
                     }
                 }
             }

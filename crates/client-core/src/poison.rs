@@ -100,19 +100,17 @@ impl Poison {
         nervix_primitives::task::spawn(self.guard(work, future))
     }
 
-    /// Starts `future` as a task of the session on the runtime `handle` names, as [`Self::spawn`]
-    /// does on the current one.
-    pub(crate) fn spawn_on<F>(
+    /// Starts `future` as a detached task of the session on the runtime `handle` names, which
+    /// nothing joins: a panic in its own code poisons the session as [`Self::spawn`]'s does.
+    pub(crate) fn spawn_detached_on<F>(
         &self,
         handle: &nervix_primitives::runtime::Handle,
         work: &'static str,
         future: F,
-    ) -> JoinHandle<F::Output>
-    where
-        F: Future + Send + 'static,
-        F::Output: Send + 'static,
+    ) where
+        F: Future<Output = ()> + Send + 'static,
     {
-        nervix_primitives::task::spawn_on(handle, self.guard(work, future))
+        drop(handle.spawn(self.guard(work, future)));
     }
 
     /// `future`, poisoning the session when its own poll unwinds.

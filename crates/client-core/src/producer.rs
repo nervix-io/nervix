@@ -1473,14 +1473,12 @@ impl Drop for Producer {
         };
         let deadline = self.inner.client.inner.connector.request_timeout();
         let poison = attachment.exchange.poison.clone();
-        drop(
-            poison.spawn_on(&runtime, "a dropped producer's release", async move {
-                // A producer dropped by its application is released without anyone waiting for it.
-                close_attachment(attachment, deadline)
-                    .await
-                    .discarded("a dropped producer's close has nobody left to tell");
-            }),
-        );
+        poison.spawn_detached_on(&runtime, "a dropped producer's release", async move {
+            // A producer dropped by its application is released without anyone waiting for it.
+            close_attachment(attachment, deadline)
+                .await
+                .discarded("a dropped producer's close has nobody left to tell");
+        });
     }
 }
 

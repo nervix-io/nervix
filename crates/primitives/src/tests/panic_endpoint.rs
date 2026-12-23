@@ -43,8 +43,12 @@ fn child() {
                 .assured("the endpoint exits before the join returns");
         }
         "concurrent" => {
+            /// One of the threads that panic at once.
+            fn concurrent_panic() {
+                panic!("one of many concurrent panics")
+            }
             let threads: Vec<_> = (0..8)
-                .map(|_| std::thread::spawn(|| panic!("one of many concurrent panics")))
+                .map(|_| std::thread::spawn(concurrent_panic))
                 .collect();
             for thread in threads {
                 thread

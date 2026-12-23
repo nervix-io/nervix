@@ -404,7 +404,7 @@ async fn verify_guest_trap_is_ordinary(world: &mut ScenarioWorld, node: String) 
         "a guest's trap ends no process"
     );
     cluster
-        .run_commands(&domain, "SHOW DOMAINS;")
+        .run_commands(&domain, "LIST DOMAINS;")
         .await
         .expect("the node still answers commands after its guest trapped");
 }

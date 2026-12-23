@@ -113,8 +113,9 @@ pub(super) async fn a_joined_panic_re_raises_in_the_awaiting_task() {
         let Err(payload) = rejoined else {
             panic!("a panicked task's join never returns a value");
         };
-        *payload
+        payload
             .downcast_ref::<&'static str>()
+            .copied()
             .assured("every task below panics with a fixed message")
     }
 

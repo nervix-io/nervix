@@ -928,15 +928,11 @@ impl Drop for EmitterConsumer {
         let deadline = self.inner.client.inner.connector.request_timeout();
         if let Ok(runtime) = nervix_primitives::runtime::Handle::try_current() {
             let poison = attachment.exchange.poison.clone();
-            drop(
-                poison.spawn_on(&runtime, "an emitter consumer's release", async move {
-                    close_consumer(attachment.exchange.clone(), attachment.id, deadline)
-                        .await
-                        .discarded(
-                            "consumer Drop cannot report a close error to its former caller",
-                        );
-                }),
-            );
+            poison.spawn_detached_on(&runtime, "an emitter consumer's release", async move {
+                close_consumer(attachment.exchange.clone(), attachment.id, deadline)
+                    .await
+                    .discarded("consumer Drop cannot report a close error to its former caller");
+            });
         }
     }
 }
@@ -1040,6 +1036,7 @@ mod shuttle_tests {
                 limits: nervix_client_wire::SessionLimits::DEFAULT,
                 frames,
                 pending: Arc::new(SyncMutex::new(PendingReplies::new())),
+                poison: crate::poison::Poison::default(),
             }),
             generation: generation.clone(),
             closed: AtomicBool::new(false),
