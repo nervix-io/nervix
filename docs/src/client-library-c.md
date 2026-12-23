@@ -6,7 +6,7 @@ The Nervix C ABI runs the [Rust Client Library](client-library.md) in your proce
 programs use the same session, execution recovery, subscriptions, clocks, server notices and client
 endpoints as other Nervix clients. Include `nervix_client.h` and link the shared binding. The
 [Client Implementation Manual](client-implementation-manual.md#using-the-c-abi) gives
-the normative B-1 to B-17 host rules.
+the normative B-1 to B-18 host rules.
 
 Every example below comes from the C11 or C++17 application suite under
 `tests/client_conformance/{c,cpp}/suite`. The common cases compile and execute in both languages;
@@ -571,6 +571,14 @@ The [Execute Plexus](#execute-plexus) example checks cancellation and the execut
 [Publish](#publish-through-a-client-ingestor) and [Consume](#consume-a-client-emitter) examples
 check endpoint and settlement results. No exception crosses the C ABI. C++ callers can turn an
 error into an application exception after copying its message and releasing its owner.
+
+`NX_ERROR_FATAL` reports a defect in the Nervix client, never an outcome of the call: it poisoned
+the session the call was made on, so every later call on that session, and on what was opened on
+it, that can fail returns it too. A function that returns a plain value, such as a count, a flag, a
+kind or a handle, has no failure to return: after such a defect it returns 0, false, NULL or a
+fixed kind, and the next call on the session that can fail returns `NX_ERROR_FATAL`. The library
+never ends the process and never unwinds into it; release what you hold, and stop the process
+([Fatal Client Errors](./client-host-bindings.md#fatal-client-errors)).
 
 ## Threads, Cancellation And Deadlines
 

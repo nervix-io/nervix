@@ -4,8 +4,8 @@
 //!
 //! Layer: control plane.
 //! - **Owns.** The leader maintenance loop, the inputs it waits on, the work a pass keeps between
-//!   passes (running, waiting for new inputs, parked for the tenure) and the due instant it sleeps
-//!   until.
+//!   passes (running, waiting for new inputs, parked for the tenure), the due instant it sleeps
+//!   until, and ending the node when resumed work finds a broken invariant.
 //! - **Depends on.** The consensus observer and its write readiness, the runtime admission's
 //!   registry view, and the transaction, command-execution and restore archive owners.
 //! - **Must not know.** Wire protocols, client sessions or data-plane execution.
@@ -26,13 +26,18 @@ use nervix_consensus::WritableTenure;
 use nervix_models::{CommandExecutionReference, Timestamp};
 use nervix_primitives::{
     sync::{CancellationToken, watch},
+    task::Cancelled,
     time::{Instant, sleep_until},
 };
 use tracing::error;
 
 use super::failure::{FatalCause, StepFailure};
 use crate::{
-    application::{domain_clock::current_timestamp, session_service::SessionServiceImpl},
+    application::{
+        domain_clock::current_timestamp,
+        session_service::SessionServiceImpl,
+        shutdown::{self, ShutdownCoordinator},
+    },
     metrics::MaintenanceLoop,
 };
 
@@ -51,6 +56,37 @@ pub(in crate::application) enum LeaderWork {
     History,
     /// Committing the cluster's first continuation secret.
     ContinuationSecret,
+}
+
+/// What kind of work the leader's maintenance resumed, as a fatal stop names it. The work itself,
+/// such as the command or the transaction, is logged before the node ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
+pub(in crate::application) enum LeaderWorkKind {
+    #[strum(serialize = "a resumed command")]
+    Command,
+    #[strum(serialize = "a resumed commit")]
+    Recovery,
+    #[strum(serialize = "an idle transaction's expiry")]
+    Expiry,
+    #[strum(serialize = "the removal of transaction tombstones")]
+    Tombstones,
+    #[strum(serialize = "the reclaim of command history")]
+    History,
+    #[strum(serialize = "the cluster's first continuation secret")]
+    ContinuationSecret,
+}
+
+impl LeaderWork {
+    fn kind(&self) -> LeaderWorkKind {
+        match self {
+            Self::Command(_) => LeaderWorkKind::Command,
+            Self::Recovery(_) => LeaderWorkKind::Recovery,
+            Self::Expiry(_) => LeaderWorkKind::Expiry,
+            Self::Tombstones => LeaderWorkKind::Tombstones,
+            Self::History => LeaderWorkKind::History,
+            Self::ContinuationSecret => LeaderWorkKind::ContinuationSecret,
+        }
+    }
 }
 
 /// A failure that holds every write of the pass until consensus can take one again.
@@ -93,6 +129,9 @@ struct LeaderState {
     awaiting_inputs: BTreeSet<LeaderWork>,
     /// Work whose failure no retry of this tenure can clear.
     parked: BTreeSet<LeaderWork>,
+    /// The node's shutdown owner, which a broken invariant ends the process through. A test that
+    /// drives a pass without a node has none, and parks the work instead.
+    shutdown: Option<ShutdownCoordinator>,
     /// A failure that holds every write until it clears.
     hold: Option<WriteHold>,
 }
@@ -175,7 +214,21 @@ impl LeaderState {
             }
             // The step spent its own operation budget, so the next pass starts it again.
             StepFailure::Again => {}
-            StepFailure::Fatal(_) => {
+            StepFailure::Fatal(FatalCause::BrokenInvariant) => {
+                // Nervix broke one of its own invariants on this work: nothing it does next can
+                // be trusted, so the node ends at once. The next leader resumes the same work.
+                error!(
+                    ?work,
+                    "the leader's resumed work found a broken invariant; ending this node"
+                );
+                if let Some(shutdown) = &self.shutdown {
+                    shutdown.require_immediate_fatal_exit(shutdown::FatalCause::BrokenInvariant(
+                        work.kind(),
+                    ));
+                }
+                self.parked.insert(work);
+            }
+            StepFailure::Fatal(FatalCause::Storage) => {
                 self.parked.insert(work);
             }
         }
@@ -216,19 +269,11 @@ impl LeaderPass<'_> {
         let ended = work.clone();
         self.state.running.insert(work);
         self.children.push(Box::pin(async move {
+            // A task's panic ends the process: its join re-raises it where nothing did.
             let failure = match handle.await {
                 Ok(Some(failure)) => failure,
                 // The node began turning off; nothing waits for this work any more.
-                Ok(None) => None,
-                Err(panicked) => {
-                    error!(
-                        work = ?ended,
-                        error = %panicked,
-                        "leader maintenance task panicked: a broken invariant, not retried by this \
-                         tenure"
-                    );
-                    Some(StepFailure::Fatal(FatalCause::BrokenInvariant))
-                }
+                Ok(None) | Err(Cancelled) => None,
             };
             ChildEnd {
                 work: ended,
@@ -300,6 +345,7 @@ impl PassInputs {
 pub(in crate::application) async fn run_leader_maintenance(
     service: SessionServiceImpl,
     shutdown: CancellationToken,
+    stop: ShutdownCoordinator,
 ) {
     let consensus = &service.inner.consensus;
     let local = consensus.local_node_id().clone();
@@ -314,7 +360,10 @@ pub(in crate::application) async fn run_leader_maintenance(
     ]);
     let mut progress = service.inner.application_progress.subscribe_local();
     let mut registry_views = service.inner.runtime_admission.subscribe_registry_views();
-    let mut state = LeaderState::default();
+    let mut state = LeaderState {
+        shutdown: Some(stop),
+        ..LeaderState::default()
+    };
     let mut children = FuturesUnordered::<Child>::new();
     loop {
         nervix_primitives::task::consume_budget().await;

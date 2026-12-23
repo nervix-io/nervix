@@ -33,8 +33,13 @@ remains the composition root; enabling a mode changes how its dependencies execu
 a decision or a protocol into the primitive layer.
 
 Ordinary execution re-exports the governed library items directly, with no boundary wrapper,
-allocation, dispatch or scheduling point. Explicit mechanisms such as detached-thread creation
-perform their named operation through ordinary primitives. The atomic and shared-ownership
+allocation, dispatch or scheduling point. The task join is the one exception: `task::JoinHandle`,
+`JoinSet` and `AbortOnDropHandle` wrap the runtime's own handle in every build, so that a join
+never hands back a panic. Each is a newtype over the runtime's handle that adds one branch when a
+join completes, where it turns the runtime's cancellation into `Cancelled` and re-raises a caught
+panic in the awaiting task, and no allocation, lock, refcount or scheduling point ([Panics End The
+Process](./errors-and-diagnostics.md#panics-end-the-process)). Explicit mechanisms such as
+detached-thread creation perform their named operation through ordinary primitives. The atomic and shared-ownership
 families are portable and build for the
 browser console. Everything else is the explicit `native` capability, and asking for a capability or
 a mode the target cannot provide is a compile error rather than another implementation: a mode or
@@ -703,7 +708,8 @@ held for the job meanwhile. Every inferencer moves its branch's native session i
 runs its model behind the data-path semaphore this way; dropping the wait leaves the session
 installed and returns the charge. Shuttle checks a withdrawal racing the permit that frees to take
 the job: either the job runs, taking its state with it, or its state is the owner's again. Only a
-job that panicked, or one a stopping runtime abandoned, takes its state with it.
+job a stopping runtime abandoned takes its state with it, and a job's panic ends the process
+([Panics End The Process](./errors-and-diagnostics.md#panics-end-the-process)).
 
 The storage submission adapter and each job's invocation carry explicit dispatch contracts for
 the caller-owned synchronous callback. Its effects remain the caller's responsibility; the
@@ -713,9 +719,8 @@ callback.
 A caller withdrawing while its job still waits for the consensus lane removes that exact entry and
 immediately returns its memory charge. Once the worker takes the job, the job owns its charge until
 its callback exits and observes the caller's cancellation between bounded units. A detached storage
-submission returns only after the worker has taken its job. Each callback catches its own panic,
-returns `JobPanicked` to its caller, records its completed service and leaves successors runnable.
-The worker publishes its next selection or its idle transition before delivering the completed
+submission returns only after the worker has taken its job. A callback's panic ends the process
+before its caller hears of it, so no caller receives a panic as a job failure. The worker publishes its next selection or its idle transition before delivering the completed
 result. The lane's admission, completion, wait-time and work-time counters retain their meanings;
 work time measures callbacks, excluding dispatch and the wait for the worker. The lane also reports
 how many jobs wait for its worker: a job the free worker takes at once never counts, one that finds

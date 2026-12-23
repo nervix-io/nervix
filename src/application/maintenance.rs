@@ -27,6 +27,6 @@ pub(in crate::application) use archives::run_archive_retention;
 pub(in crate::application) use failure::FatalCause;
 pub(in crate::application) use failure::{ApplyingRefusal, StepFailure};
 pub(in crate::application) use leader::{
-    LeaderPass, LeaderWork, PassInputs, run_leader_maintenance,
+    LeaderPass, LeaderWork, LeaderWorkKind, PassInputs, run_leader_maintenance,
 };
 pub(in crate::application) use staging::{StagingRound, run_restore_staging_maintenance};

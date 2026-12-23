@@ -27,6 +27,8 @@ mod planned_holds;
 
 #[derive(Default)]
 struct DrainOwners {
+    /// The controls of the held ingestors, which count the reads they have yet to finish.
+    ingestors: Vec<Arc<IngestorQuiesceControl>>,
     counters: Vec<Arc<NodeQuiesceCounters>>,
     roots: Vec<Arc<AckRootTracker>>,
     /// What the relays hold in transit on this node, and the relays whose readers free room.
@@ -64,6 +66,9 @@ impl DrainOwners {
     /// announces work that enters one of its buffers.
     fn observe(&self, purpose: EntityGatePurpose) -> Vec<DrainCountObserver<'_>> {
         let mut counts = Vec::new();
+        for control in &self.ingestors {
+            counts.push(control.reads_underway().observe());
+        }
         for counters in &self.counters {
             counts.push(counters.drain_count(purpose).observe());
             if !purpose.keeps_parked_work() {
@@ -303,6 +308,7 @@ impl Runtime {
             }
         }
         let units = self.entity_gate_units(&scope.domain, &scope.targets);
+        owners.ingestors = self.ingestor_controls_of(&scope.domain, &units);
         owners.counters = self.quiesce_counters_of(&scope.domain, &units);
         for unit in units {
             let key = DomainNodeUnitRef::new(unit.node.in_domain(&scope.domain), unit.unit);

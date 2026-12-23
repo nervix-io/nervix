@@ -185,8 +185,15 @@ pub enum ClientError {
     BuildAuthenticationMetadata(#[source] InvalidMetadataValue),
     #[error("session exchange closed")]
     SessionClosed,
+    /// A panic in the client's own code poisoned the session: a defect in the Nervix client, never
+    /// an outcome of a call. Every later call on the session fails with it. Stop the process.
+    #[error(
+        "a defect in the Nervix client ended this session in {work}; the session cannot be used \
+         again, and the process should stop"
+    )]
+    Fatal { work: &'static str },
     #[error("a subscription operation task stopped before completing")]
-    SubscriptionTask(#[source] nervix_primitives::task::JoinError),
+    SubscriptionTask(#[source] nervix_primitives::task::Cancelled),
     #[error("session exchange failed")]
     Transport(#[source] Box<tonic::Status>),
     #[error("the {request} request exceeded its deadline")]
