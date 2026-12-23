@@ -118,29 +118,6 @@ fn saved_quiesce_cycles(world: &ScenarioWorld, name: &str) -> BTreeMap<String, f
     saved
 }
 
-/// A publication pauses every instance it replaces once, wherever the instance runs, so the nodes
-/// are counted together.
-#[then(
-    expr = "the nodes added {int} ingestor quiesce cycles in domain {string} to those saved as \
-            {string}"
-)]
-async fn quiesce_cycles_grew_by(
-    world: &mut ScenarioWorld,
-    added: u32,
-    domain: String,
-    name: String,
-) {
-    let domain = scenario_domain(world, &domain);
-    let saved = saved_quiesce_cycles(world, &name);
-    let current = quiesce_cycles(world, &domain).await;
-    let expected = saved.values().sum::<f64>() + f64::from(added);
-    assert_eq!(
-        current.values().sum::<f64>(),
-        expected,
-        "the nodes add {added} cycles together; by node before: {saved:?}, now: {current:?}"
-    );
-}
-
 /// Reads every node's quiesce cycles throughout `duration`, from now, and requires that no node
 /// adds one to those it saved as `name`. A cycle that appears is still read to the window's end, so
 /// the failure states how far the count went.

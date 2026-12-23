@@ -651,7 +651,7 @@ Feature: Readers keep running while the cluster cannot publish their grown parti
   # several seconds, and the watcher of the other parametrizer finds the topic grown meanwhile. Its
   # publication would hand over the same readers, so it waits until the running one ended and then
   # finds nothing left to publish.
-  Scenario Outline: An ingestor that feeds two inherited parametrizers is paused once for its grown topic
+  Scenario Outline: The grown topic of an ingestor that feeds two inherited parametrizers is published in one try
     Given Kafka is running
     And runtime replication is configured with replica count <replicas> and snapshot interval "100ms"
     And the production sticky scheduler is configured
@@ -719,7 +719,6 @@ Feature: Readers keep running while the cluster cannot publish their grown parti
       | {"tenant":"alpha","seq":1}                  | none       | 7         |
       | {"tenant":"beta","region":"south","seq":1}  | none       | 2         |
       | {"tenant":"beta","seq":1}                   | none       | 2         |
-    And each node's ingestor quiesce cycles in domain "{{domain}}" are saved as "before_growth"
     Given every ownership handoff checkpoint read in domain "{{domain}}" takes "100ms"
     # The statement runs in a session of its own, which holds no error from before the topic grew.
     When these Plexus commands are executed on the leader node
@@ -744,8 +743,12 @@ Feature: Readers keep running while the cluster cannot publish their grown parti
     And within "60s" every instance of emitter "event_writer" reports running on its scheduled owner
     And within "60s" every instance of emitter "visit_writer" reports running on its scheduled owner
     And the active session observes no server error containing "partition topology could not be published" within "3s"
-    # Each of the 12 readers was paused once.
-    And the nodes added 12 ingestor quiesce cycles in domain "{{domain}}" to those saved as "before_growth"
+    # The count of a new reader begins at zero, and no second publication paused one.
+    And cluster observability metric "nervix_ingestor_suspends_total" with labels totals 0 throughout "3s"
+      """
+      domain="{{domain}}"
+      cause="quiesce"
+      """
     When Kafka message is published to topic "shared_input_{{test_id}}" partition 7
       """
       {"tenant":"alpha","region":"north","seq":2}
