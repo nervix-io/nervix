@@ -360,6 +360,8 @@ impl Default for StateReplicationRouting {
 }
 
 impl StateReplicationRouting {
+    /// Take the replication of every published route of the units in `lineages` into the later
+    /// owner history each names, which the placements of those routes carry already.
     pub(in crate::runtime) fn set_checkpoint_lineages(
         &self,
         lineages: &std::collections::BTreeMap<
@@ -367,7 +369,10 @@ impl StateReplicationRouting {
             nervix_models::CheckpointLineage,
         >,
     ) {
-        let published = self.current.load_full();
+        // The routes are read by a read-modify-write, which orders this read against every
+        // publication of a route. One that this read misses is published after it, and reads the
+        // later history from its placement itself ([`Self::install`]).
+        let published = self.current.rcu(|current| StdArc::clone(current));
         for route in published.routes.values() {
             if let Some(state) = route.state.load_full()
                 && let Some(lineage) = lineages.get(&route.placement.unit_ref())
@@ -376,6 +381,7 @@ impl StateReplicationRouting {
             }
         }
     }
+
     /// Visit scalar facts only, on the caller's charged worker, without retaining a tensor or key.
     #[cfg_attr(
         nervix_lint,
@@ -685,14 +691,15 @@ impl StateReplicationRouting {
         assignment: SharedStateAssignment,
         state: ReplicatedState,
     ) {
+        let state = StdArc::new(state);
         state
             .replication()
             .set_lineage(placement.checkpoint_lineage.current());
-        let materialized = matches!(&state, ReplicatedState::MaterializedRelay(_));
+        let materialized = matches!(state.as_ref(), ReplicatedState::MaterializedRelay(_));
         let route = Arc::new(StateReplicationRoute {
             placement: placement.clone(),
             assignment,
-            state: ArcSwapOption::from(Some(StdArc::new(state))),
+            state: ArcSwapOption::from(Some(state.clone())),
         });
         self.current.rcu(|current| {
             let mut next = current.as_ref().clone();
@@ -710,6 +717,11 @@ impl StateReplicationRouting {
             }
             next
         });
+        // A later history of the owner can begin before the route is there to be taken into it
+        // ([`Self::set_checkpoint_lineages`]), so the history is read once more now that it is.
+        state
+            .replication()
+            .set_lineage(placement.checkpoint_lineage.current());
         if materialized && let Some(published) = self.materialized_unit(&placement.unit_ref()) {
             published.install(&route);
         }

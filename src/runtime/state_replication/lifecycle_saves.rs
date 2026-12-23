@@ -2,7 +2,8 @@
 //!
 //! Layer: data plane.
 //! - **Owns.** The order in which a lifecycle is stored, held for the unit's replicas and offered to
-//!   them, the owner history it is saved in, and which answer of the store counts as stored.
+//!   them, the owner history it is saved in, how it follows its owner into a later one, and which
+//!   answer of the store counts as stored.
 //! - **Depends on.** State placements and the history they carry, the state store, the lifecycle
 //!   this node holds and the offers of checkpoints to replicas.
 //! - **Must not know.** When a unit saves its lifecycle, how a lifecycle is encoded, branch tasks,
@@ -13,16 +14,24 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+use std::collections::BTreeMap;
+
 use error_stack::{Report, ResultExt as _};
+use nervix_models::{CheckpointLineage, DomainNodeUnitRef};
+use nervix_primitives::sync::Arc;
 
 use super::{
-    BranchLruSnapshotError, PersistedRuntimeStateEntry, Runtime, RuntimeStatePlacement,
-    RuntimeStateStore,
+    BranchLruSnapshotError, PersistedRuntimeStateEntry, ReplicatedBranchLifecycle, Runtime,
+    RuntimeStatePlacement, RuntimeStateStore,
 };
 
 #[cfg(test)]
 #[path = "lifecycle_saves_tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "shuttle"))]
+#[path = "lifecycle_saves_shuttle_tests.rs"]
+mod shuttle_tests;
 
 impl Runtime {
     /// Persist the branch lifecycle a run of a unit formed, hold it as the lifecycle replicas
@@ -75,6 +84,45 @@ impl Runtime {
         let lifecycle = self.replicated_branch_lifecycle(&placement);
         if lifecycle.publish_own(snapshot, &placement.checkpoint_lineage) {
             self.announce_checkpoint(&placement, lifecycle.replication(), lsm);
+        }
+    }
+
+    /// Take the lifecycles this node holds of the units in `lineages` into the later history each
+    /// names, in which this node goes on owning the unit, and offer them to the units' replicas.
+    ///
+    /// The units' assignments, the histories their placements carry and their routes have gone on
+    /// before. The held lifecycles are read only now, so none is left behind that a run saves at the
+    /// same time: either it is held already and goes on here, or the save finds the later history as
+    /// it holds the lifecycle. The replicas confirmed nothing in the later history yet, and an offer
+    /// that was just starting ended with the earlier one, so each held lifecycle is offered again.
+    pub(super) fn continue_held_lifecycles(
+        &self,
+        lineages: &BTreeMap<DomainNodeUnitRef, CheckpointLineage>,
+    ) {
+        struct ContinuingLifecycle {
+            placement: RuntimeStatePlacement,
+            lifecycle: Arc<ReplicatedBranchLifecycle>,
+            history: CheckpointLineage,
+        }
+
+        let continuing = self
+            .inner
+            .replicated_branch_lifecycles
+            .iter()
+            .filter_map(|entry| {
+                let history = lineages.get(&entry.key().unit_ref())?;
+                Some(ContinuingLifecycle {
+                    placement: entry.key().clone(),
+                    lifecycle: entry.value().clone(),
+                    history: *history,
+                })
+            })
+            .collect::<Vec<_>>();
+        for unit in continuing {
+            unit.lifecycle.advance_lineage(unit.history);
+            if let Some(held) = unit.lifecycle.latest() {
+                self.announce_checkpoint(&unit.placement, unit.lifecycle.replication(), held.lsm());
+            }
         }
     }
 

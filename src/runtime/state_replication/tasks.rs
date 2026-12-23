@@ -1181,17 +1181,26 @@ impl Runtime {
             .iter()
             .filter_map(|unit| lineages.get(unit).map(|lineage| (unit.clone(), *lineage)))
             .collect::<std::collections::BTreeMap<_, _>>();
-        let continuing_lifecycles = self
-            .inner
-            .replicated_branch_lifecycles
-            .iter()
-            .filter_map(|entry| {
-                let unit = entry.key().unit_ref();
-                continuing_lineages
-                    .get(&unit)
-                    .map(|lineage| (entry.value().clone(), *lineage))
-            })
-            .collect::<Vec<_>>();
+        // The assignments of the units that continue go first. An owner offers a checkpoint only in
+        // the history its assignment names, and drops an offer made in another one. So whatever
+        // reads the later history from a placement below finds the assignment in it.
+        let mut changed = false;
+        for unit in &locally_continued {
+            let Some(entry) = self.inner.state_identities.get(unit) else {
+                continue;
+            };
+            let Some(current) = entry.value().load_full() else {
+                continue;
+            };
+            let lineage = continuing_lineages[unit];
+            if current.checkpoint_lineage == lineage {
+                continue;
+            }
+            let mut assignment = (*current).clone();
+            assignment.checkpoint_lineage = lineage;
+            entry.value().store(Some(StdArc::new(assignment)));
+            changed = true;
+        }
         let retired = self
             .inner
             .checkpoint_lineages
@@ -1221,29 +1230,10 @@ impl Runtime {
         self.inner
             .state_replication_routing
             .set_checkpoint_lineages(&continuing_lineages);
-        let mut changed = false;
-        for unit in &locally_continued {
-            let Some(entry) = self.inner.state_identities.get(unit) else {
-                continue;
-            };
-            let Some(current) = entry.value().load_full() else {
-                continue;
-            };
-            let lineage = continuing_lineages[unit];
-            if current.checkpoint_lineage == lineage {
-                continue;
-            }
-            let mut assignment = (*current).clone();
-            assignment.checkpoint_lineage = lineage;
-            entry.value().store(Some(StdArc::new(assignment)));
-            changed = true;
-        }
         if changed {
             self.announce_state_assignments();
         }
-        for (lifecycle, lineage) in continuing_lifecycles {
-            lifecycle.advance_lineage(lineage);
-        }
+        self.continue_held_lifecycles(&continuing_lineages);
     }
 
     /// The announcements of every change of a state assignment this node published.
