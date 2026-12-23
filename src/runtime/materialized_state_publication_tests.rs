@@ -412,6 +412,139 @@ async fn rebinding_reseals_the_current_revision_under_its_current_fence() {
         .assured("successor originates");
 }
 
+/// How long a test watches an operation that must not end while the staging room it needs is held.
+/// The room is released only afterwards, so a loaded host can never fail the watch.
+const HELD_BACK: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// How long a test waits for an operation nothing holds back any more.
+const PROGRESS: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// A staging area of `mebibytes`, each of which one staged file takes at least one of.
+fn staging_of(
+    executor: &Executor,
+    mebibytes: u64,
+) -> (tempfile::TempDir, crate::runtime::SnapshotStaging) {
+    let directory = tempfile::tempdir().assured("the staging directory opens");
+    let staging = crate::runtime::SnapshotStaging::new(
+        directory.path().to_path_buf(),
+        executor.clone(),
+        crate::runtime::SnapshotStagingLimits {
+            staging_bytes: mebibytes
+                .checked_mul(1024 * 1024)
+                .assured("a test staging area is small"),
+        },
+    );
+    (directory, staging)
+}
+
+/// A relay that keeps one row, with the originator that may still change it.
+fn relay_of_one_row(value: i64) -> MaterializedRelayStateOriginator {
+    let first = row(value, 1, 1);
+    let state = Arc::new(ReplicatedMaterializedRelayState::new(
+        1,
+        placement(),
+        first.arrow_schema(),
+    ));
+    let mut originator = owner(&state);
+    originator
+        .update_last_by_timestamp(&None, first)
+        .assured("current assignment");
+    originator
+}
+
+/// A save that finds the staging area full waits for room, however long that takes, and ends as
+/// soon as there is some.
+#[nervix_primitives::test]
+async fn a_save_waits_for_staging_room_and_ends_once_it_frees() {
+    let executor = Executor::default();
+    let (_directory, staging) = staging_of(&executor, 1);
+    let held = staging
+        .stage(1024 * 1024)
+        .await
+        .assured("an empty staging area holds a file of its size");
+    let relay = relay_of_one_row(1);
+    let read = relay.read().clone();
+    let mut save = nervix_primitives::task::spawn({
+        let executor = executor.clone();
+        let staging = staging.clone();
+        async move { read.seal_after(&executor, &staging, None).await }
+    });
+    if let Ok(ended) = nervix_primitives::time::timeout(HELD_BACK, &mut save).await {
+        let saved = ended.assured("the save task does not panic");
+        panic!(
+            "a save must wait while the staging area is full, but it ended: {:?}",
+            saved.map(|sealed| sealed.is_some())
+        );
+    }
+
+    drop(held);
+    let sealed = nervix_primitives::time::timeout(PROGRESS, save)
+        .await
+        .expect("the save ends once the staging area has room")
+        .assured("the save task does not panic")
+        .assured("the save succeeds")
+        .assured("the relay holds an unsaved revision");
+    assert_eq!(sealed.descriptor.revision, relay.read().current_lsm());
+}
+
+/// A save needs the room of the one file it leaves, not that of its parts beside it.
+#[nervix_primitives::test]
+async fn a_save_takes_the_room_of_its_file_once() {
+    let executor = Executor::default();
+    let (_directory, staging) = staging_of(&executor, 1);
+    let relay = relay_of_one_row(1);
+    let sealed = nervix_primitives::time::timeout(
+        PROGRESS,
+        relay.read().seal_after(&executor, &staging, None),
+    )
+    .await
+    .expect("nothing holds the save back")
+    .assured("a file that fits the staging area is saved")
+    .assured("the relay holds an unsaved revision");
+    assert!(sealed.descriptor.length <= 1024 * 1024);
+}
+
+/// A relay keeps the copy it saved last for the next node that reads it. That copy never holds
+/// another relay's save back: the area gives it up.
+#[nervix_primitives::test]
+async fn a_save_is_given_the_room_of_a_copy_another_relay_keeps() {
+    let executor = Executor::default();
+    let (_directory, staging) = staging_of(&executor, 1);
+    let first = relay_of_one_row(1);
+    let kept = nervix_primitives::time::timeout(
+        PROGRESS,
+        first.read().seal_after(&executor, &staging, None),
+    )
+    .await
+    .expect("nothing holds the first save back")
+    .assured("the first save succeeds")
+    .assured("the first relay holds an unsaved revision");
+    let revision = nervix_models::CheckpointRevision::new(
+        kept.descriptor.lineage,
+        kept.descriptor.revision,
+    );
+    drop(kept);
+    assert!(
+        first.read().sealed_at(revision).is_some(),
+        "the first relay keeps the copy it saved while nobody needs its room"
+    );
+
+    let second = relay_of_one_row(2);
+    let sealed = nervix_primitives::time::timeout(
+        PROGRESS,
+        second.read().seal_after(&executor, &staging, None),
+    )
+    .await
+    .expect("a kept copy never holds a save back")
+    .assured("the second save succeeds")
+    .assured("the second relay holds an unsaved revision");
+    assert_eq!(sealed.descriptor.revision, second.read().current_lsm());
+    assert!(
+        first.read().sealed_at(revision).is_none(),
+        "the first relay's copy gave its room to the second save"
+    );
+}
+
 #[test]
 fn bolero_materialized_sequences_preserve_selection_lifetimes_and_complete_snapshots() {
     bolero::check!()
