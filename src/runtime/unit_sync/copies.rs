@@ -32,7 +32,7 @@ use nervix_interconnect::{
     BranchCheckpointCursor,
     domain_sync::{StateMark, UnitCopyRequest, UnitCopyStatus},
 };
-use nervix_models::{CheckpointRevision, NodeUnitRef};
+use nervix_models::{CheckpointRevision, ClusterNodeName, NodeUnitRef};
 use nervix_primitives::sync::watch;
 use thiserror::Error;
 
@@ -297,8 +297,9 @@ impl FollowedCopy<'_> {
 }
 
 impl Runtime {
-    /// Tell `announce` whether this server's copy of a unit has reached the marks of `request`: what
-    /// it is now, and each time that changes, until the caller drops the future.
+    /// Tell `announce` whether the copy of a unit that this server, `server`, keeps has reached the
+    /// marks of `request`: what it is now, and each time that changes, until the caller drops the
+    /// future.
     ///
     /// A copy counts once this server stored it, because a failover starts from stored copies, and,
     /// when the request asks for that, once it is forced to disk. The unit's own tasks fetch it, at
@@ -306,6 +307,7 @@ impl Runtime {
     /// copy any more.
     pub(crate) async fn follow_unit_copy(
         &self,
+        server: &ClusterNodeName,
         request: &UnitCopyRequest,
         mut announce: impl FnMut(UnitCopyStatus),
     ) -> error_stack::Result<Infallible, UnitCopyError> {
@@ -324,7 +326,7 @@ impl Runtime {
         loop {
             nervix_primitives::task::consume_budget().await;
             let mut signals = UnitSignals::subscribe(self, &request.domain);
-            let Some(mut copy) = self.followed_copy(store, request) else {
+            let Some(mut copy) = self.followed_copy(server, store, request) else {
                 forced = false;
                 announce(UnitCopyStatus::Behind);
                 signals.changed().await;
@@ -356,10 +358,12 @@ impl Runtime {
         }
     }
 
-    /// This server's copy of the unit `request` names, or nothing while this server is not one of
-    /// the unit's replicas, or has not installed the revision the owner saved the unit under.
+    /// The copy that this server, `server`, keeps of the unit `request` names, or nothing while it
+    /// is not one of the unit's replicas, or has not installed the revision the owner saved the unit
+    /// under.
     fn followed_copy<'a>(
         &'a self,
+        server: &ClusterNodeName,
         store: &'a RuntimeStateStore,
         request: &'a UnitCopyRequest,
     ) -> Option<FollowedCopy<'a>> {
@@ -369,10 +373,9 @@ impl Runtime {
             marks,
             ..
         } = request;
-        let dispatcher = self.inner.remote_dispatcher.load_full()?;
         let assignment = self.installed_assignment(domain, unit)?;
         let owners = assignment.checkpoint_owners.as_ref()?;
-        if !owners.replicas.contains(dispatcher.local_node_id()) {
+        if !owners.replicas.contains(server) {
             return None;
         }
         let mut writers = HashMap::<RuntimeStateKind, UnitSaves>::default();

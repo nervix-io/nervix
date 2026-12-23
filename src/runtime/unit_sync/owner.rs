@@ -71,6 +71,8 @@ pub(crate) enum UnitSaveError {
 /// The unit a sync has its owner save.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct UnitSave<'a> {
+    /// The name under which the cluster knows this server.
+    pub(crate) server: &'a ClusterNodeName,
     pub(crate) domain: &'a DomainName,
     pub(crate) unit: &'a NodeUnitRef,
     /// The history the server owns the unit under.
@@ -82,6 +84,7 @@ pub(crate) struct UnitSave<'a> {
 /// What a unit's owner saved for a sync.
 #[derive(Debug, Clone)]
 pub(crate) struct SavedUnit {
+    server: ClusterNodeName,
     domain: DomainName,
     unit: NodeUnitRef,
     standing: UnitStanding,
@@ -267,7 +270,8 @@ impl Runtime {
         loop {
             nervix_primitives::task::consume_budget().await;
             let mut signals = UnitSignals::subscribe(self, asked.domain);
-            let ending = match self.running_unit(asked.domain, asked.unit, asked.lineage) {
+            let running = self.running_unit(asked.server, asked.domain, asked.unit, asked.lineage);
+            let ending = match running {
                 Some(unit) => {
                     self.save_running_unit(store, asked, unit.standing, &mut waiting)
                         .await?
@@ -294,6 +298,7 @@ impl Runtime {
         known: Option<&BTreeSet<ClusterNodeName>>,
     ) -> Option<BTreeSet<ClusterNodeName>> {
         let SavedUnit {
+            server,
             domain,
             unit,
             standing,
@@ -303,7 +308,7 @@ impl Runtime {
         loop {
             nervix_primitives::task::consume_budget().await;
             let mut signals = UnitSignals::subscribe(self, domain);
-            let running = self.running_unit(domain, unit, lineage)?;
+            let running = self.running_unit(server, domain, unit, lineage)?;
             if !standing.continues_as(&running.standing) {
                 return None;
             }
@@ -321,23 +326,22 @@ impl Runtime {
         }
     }
 
-    /// The unit when this server runs it under `lineage`: both the state assignment it published
-    /// and the execution it installed say so. During a change one of the two is ahead of the other,
-    /// and the unit's tasks are those of neither.
+    /// The unit when this server, `server`, runs it under `lineage`: both the state assignment it
+    /// published and the execution it installed say so. During a change one of the two is ahead of
+    /// the other, and the unit's tasks are those of neither.
     fn running_unit(
         &self,
+        server: &ClusterNodeName,
         domain: &DomainName,
         unit: &NodeUnitRef,
         lineage: CheckpointLineage,
     ) -> Option<RunningUnit> {
-        let dispatcher = self.inner.remote_dispatcher.load_full()?;
-        let local = dispatcher.local_node_id();
         let assignment = self.installed_assignment(domain, unit)?;
         if assignment.checkpoint_lineage != lineage {
             return None;
         }
         let owners = assignment.checkpoint_owners.as_ref()?;
-        if !owners.executors.contains(local) {
+        if !owners.executors.contains(server) {
             return None;
         }
         let replicas = owners.replicas.clone();
@@ -346,7 +350,7 @@ impl Runtime {
             return None;
         }
         let node = execution.revision.nodes.get(&unit.node)?;
-        if !node.unit_executes_on(unit.unit, local) {
+        if !node.unit_executes_on(unit.unit, server) {
             return None;
         }
         let mut states = BTreeSet::new();
@@ -470,6 +474,7 @@ impl Runtime {
         waiting: &mut impl FnMut(SyncWait),
     ) -> error_stack::Result<SaveEnding, UnitSaveError> {
         let UnitSave {
+            server,
             domain,
             unit,
             durable,
@@ -581,6 +586,7 @@ impl Runtime {
                 .change_context_lazy(|| UnitSaveError::Flush { unit: unit.clone() })?;
         }
         Ok(SaveEnding::Saved(SavedUnit {
+            server: server.clone(),
             domain: domain.clone(),
             unit: unit.clone(),
             standing,
@@ -598,7 +604,8 @@ impl Runtime {
         error: Report<UnitSaveError>,
     ) -> error_stack::Result<SaveEnding, UnitSaveError> {
         let lineage = standing.assignment.checkpoint_lineage;
-        if let Some(current) = self.running_unit(asked.domain, asked.unit, lineage)
+        let current = self.running_unit(asked.server, asked.domain, asked.unit, lineage);
+        if let Some(current) = current
             && standing.continues_as(&current.standing)
         {
             return Err(error);

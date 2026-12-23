@@ -170,6 +170,7 @@ impl SessionServiceImpl {
         loop {
             nervix_primitives::task::consume_budget().await;
             let save = UnitSave {
+                server: self.inner.consensus.local_node_id(),
                 domain: asked.domain,
                 unit: asked.unit,
                 lineage: asked.lineage,
@@ -301,7 +302,11 @@ impl SessionServiceImpl {
         request: UnitCopyRequest,
         progress: impl FnMut(UnitCopyStatus),
     ) -> Result<Infallible, RemoteOperationFailure> {
-        let followed = self.inner.runtime.follow_unit_copy(&request, progress);
+        let server = self.inner.consensus.local_node_id();
+        let followed = self
+            .inner
+            .runtime
+            .follow_unit_copy(server, &request, progress);
         followed.await.map_err(|error: Report<_>| {
             warn!(
                 domain = request.domain.as_str(),

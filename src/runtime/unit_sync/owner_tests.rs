@@ -46,6 +46,7 @@ impl SyncedServer {
     /// What a sync asks this server about `unit`.
     fn asked<'a>(&'a self, unit: &'a NodeUnitRef, durable: bool) -> UnitSave<'a> {
         UnitSave {
+            server: &self.local,
             domain: &self.domain,
             unit,
             lineage: self.lineage(unit),
@@ -210,6 +211,7 @@ async fn a_unit_this_server_does_not_run_yet_is_saved_once_it_does() {
     let ledger = unit(ModelKind::Deduplicator, "ledger");
     let mut waits = Vec::new();
     let asked = UnitSave {
+        server: &server.local,
         domain: &server.domain,
         unit: &ledger,
         lineage: CheckpointLineage::new(0),

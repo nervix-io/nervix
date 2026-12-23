@@ -122,9 +122,10 @@ impl SyncedServer {
             marks,
         };
         let runtime = self.runtime.clone();
+        let local = self.local.clone();
         let (announced, readings) = mpsc::channel(UNREAD_READINGS);
         let following = nervix_primitives::task::spawn(async move {
-            let ended = runtime.follow_unit_copy(&request, |status| {
+            let ended = runtime.follow_unit_copy(&local, &request, |status| {
                 announced
                     .try_send(status)
                     .assured("the test reads what the replica announces");

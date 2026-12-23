@@ -168,7 +168,8 @@ pub(super) struct SyncedServer {
     pub(super) runtime: Runtime,
     pub(super) domain: DomainName,
     pub(super) directory: TempDir,
-    local: ClusterNodeName,
+    /// The name under which the cluster knows the server.
+    pub(super) local: ClusterNodeName,
 }
 
 impl SyncedServer {
