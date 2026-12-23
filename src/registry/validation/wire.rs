@@ -252,7 +252,12 @@ pub(in crate::registry) fn ensure_codec_schema_compatibility(
     schema: &CreateSchema,
     encoding_rules: &[CodecEncodingRule],
 ) -> Result<(), Report<RegistryError>> {
-    ensure_codec_carries_no_decimal(domain, identifier, schema)?;
+    if !matches!(
+        wire_format,
+        ResolvedCodecWireFormat::Avro(_) | ResolvedCodecWireFormat::Cbor(_)
+    ) {
+        ensure_codec_carries_no_decimal(domain, identifier, schema)?;
+    }
     let field_encodings = if let ResolvedCodecWireFormat::Syslog = wire_format {
         if !encoding_rules.is_empty() {
             return Err(Report::new(RegistryError::InvalidModel {
@@ -318,8 +323,7 @@ pub(in crate::registry) fn ensure_codec_schema_compatibility(
     }
 }
 
-/// Refuses a codec whose internal schema holds a `DECIMAL`, alone or as a list element, naming the
-/// first such field: no wire schema binds a decimal, and no JAQ or protobuf view shows one.
+/// Refuses the first scalar or list `DECIMAL` field on a codec without a decimal wire type.
 fn ensure_codec_carries_no_decimal(
     domain: &DomainName,
     identifier: &ModelName,
@@ -591,6 +595,7 @@ impl WireTypeBinding for CborType {
             Self::Float => number_refusal(ty, encoding, ty_is_float(ty)),
             Self::Integer => number_refusal(ty, encoding, ty_is_integer(ty)),
             Self::Boolean => refused_unless(*ty == ParseAsType::Bool),
+            Self::Decimal => refused_unless(matches!(ty, ParseAsType::Decimal(_))),
             Self::Array => {
                 if ty.list_depth() == 0 {
                     return Some(WireBindingRefusal::Type);
@@ -603,6 +608,7 @@ impl WireTypeBinding for CborType {
                     ParseAsType::Duration => {
                         required_encoding(encoding, RequiredEncoding::AnyDuration)
                     }
+                    ParseAsType::Decimal(_) => Some(WireBindingRefusal::Type),
                     _ => None,
                 }
             }
@@ -644,6 +650,7 @@ fn avro_item_refusal(
         | (AvroType::Long, ParseAsType::I64)
         | (AvroType::Float, ParseAsType::F32)
         | (AvroType::Double, ParseAsType::F64) => None,
+        (AvroType::Decimal(wire), ParseAsType::Decimal(internal)) if wire == internal => None,
         // A DURATION counts 64 bits of nanoseconds, so of AVRO's numbers only the 64-bit `long`
         // and `double` carry one; `int` and `float` would narrow it.
         (AvroType::Long | AvroType::Double, ParseAsType::Duration) => {
@@ -1373,6 +1380,11 @@ mod tests {
         ];
         let plain_lists = vec![lists[0].clone(), lists[1].clone()];
         let duration_list = lists[2].clone();
+        let digits = nervix_models::DecimalType::new(10, 2).assured("valid example digits");
+        let decimal = ParseAsType::Decimal(digits);
+        let decimal_list = ParseAsType::Vec {
+            element: Box::new(decimal.clone()),
+        };
         let counts = vec![
             Some(CodecEncoding::Nanos),
             Some(CodecEncoding::Micros { rounding: None }),
@@ -1440,6 +1452,7 @@ mod tests {
             row(Cbor(CborType::Float), vec![Duration], counts.clone()),
             row(Cbor(CborType::Boolean), vec![Bool], vec![None]),
             row(Cbor(CborType::Bytes), vec![Bytes], vec![None]),
+            row(Cbor(CborType::Decimal), vec![decimal.clone()], vec![None]),
             row(Cbor(CborType::Array), plain_lists.clone(), vec![None]),
             row(
                 Cbor(CborType::Array),
@@ -1466,6 +1479,12 @@ mod tests {
             ),
             row(Avro(AvroType::String), vec![Duration], iso8601.clone()),
             row(Avro(AvroType::Bytes), vec![Bytes], vec![None]),
+            row(Avro(AvroType::Decimal(digits)), vec![decimal], vec![None]),
+            row(
+                Avro(AvroType::array_of(AvroType::Decimal(digits))),
+                vec![decimal_list.clone()],
+                vec![None],
+            ),
             row(
                 Avro(AvroType::array_of(AvroType::String)),
                 vec![lists[0].clone()],
@@ -1492,9 +1511,9 @@ mod tests {
                 counts.clone(),
             ),
         ];
-        // Every scalar kind, a DECIMAL among them, which no codec binds by any wire type or rule.
         let mut types = every_scalar_type();
         types.extend(lists);
+        types.push(decimal_list);
         let wires = [
             Json(JsonType::String),
             Json(JsonType::Integer),
@@ -1507,6 +1526,7 @@ mod tests {
             Cbor(CborType::Boolean),
             Cbor(CborType::Bytes),
             Cbor(CborType::Array),
+            Cbor(CborType::Decimal),
             Avro(AvroType::Boolean),
             Avro(AvroType::Int),
             Avro(AvroType::Long),
@@ -1514,6 +1534,8 @@ mod tests {
             Avro(AvroType::Double),
             Avro(AvroType::String),
             Avro(AvroType::Bytes),
+            Avro(AvroType::Decimal(digits)),
+            Avro(AvroType::array_of(AvroType::Decimal(digits))),
             Avro(AvroType::array_of(AvroType::String)),
             Avro(AvroType::array_of(AvroType::Long)),
             Avro(AvroType::array_of(AvroType::Double)),
@@ -1678,7 +1700,11 @@ mod tests {
             Some(CodecEncoding::Rfc3339),
             Some(CodecEncoding::Base64),
         ];
-        for item in AvroType::scalar_variants() {
+        let digits = nervix_models::DecimalType::new(10, 2).assured("valid example digits");
+        for item in AvroType::scalar_variants()
+            .iter()
+            .chain([&AvroType::Decimal(digits)])
+        {
             for element in &every_scalar_type() {
                 for encoding in encodings {
                     let scalar = CodecBindingCase::new(
@@ -1716,7 +1742,7 @@ mod tests {
     }
 
     #[test]
-    fn a_codec_whose_schema_holds_a_decimal_at_any_depth_is_refused_naming_the_field() {
+    fn a_json_codec_with_a_decimal_at_any_depth_is_refused_naming_the_field() {
         let decimal = ParseAsType::Decimal(
             nervix_models::DecimalType::new(40, 4).assured("forty digits, four after the point"),
         );
@@ -1728,7 +1754,7 @@ mod tests {
         ] {
             let error = CodecBindingCase::new(WireCase::Json(JsonType::String), internal, None)
                 .validate()
-                .expect_err("no codec carries a DECIMAL");
+                .expect_err("a JSON codec does not carry a DECIMAL");
             assert!(
                 matches!(
                     error.current_context(),
