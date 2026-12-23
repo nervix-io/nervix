@@ -3,7 +3,8 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Focused tests of a save and of an offer that find the lifecycle of a later owner in
-//!   the node's store or in its memory, and of a save that finds a later one of its own run.
+//!   the node's store or in its memory, of a save that finds a later one of its own run, and of the
+//!   announcement that wakes what waits for a lifecycle on this node.
 //! - **Depends on.** The production save, a state store in a temporary directory and a published
 //!   state identity.
 //! - **Must not know.** When a unit saves its lifecycle, branch tasks or schedules.
@@ -123,6 +124,15 @@ impl SavingRun {
         let held = self.runtime.branch_lifecycle(&self.placement)?.latest()?;
         Some(held.snapshot().clone())
     }
+
+    /// Whether `act` announced a lifecycle to what waits for one on this node, as a restore does.
+    fn announces(&self, act: impl FnOnce(&Self)) -> bool {
+        let installs = self.runtime.branch_lifecycle_installs();
+        act(self);
+        installs
+            .has_changed()
+            .expect("the runtime that announces lives as long as the run")
+    }
 }
 
 /// Lifecycle `number` of `history`, which names the branch of each of `tenants`.
@@ -224,4 +234,50 @@ async fn a_run_that_begins_again_holds_what_it_saves_in_place_of_a_higher_number
 
     assert_eq!(run.stored(), Some(saved.clone()));
     assert_eq!(run.held(), Some(saved));
+}
+
+/// A restore waits for the lifecycle of the branches it took over. A run brings one to this node by
+/// saving or offering it, and either wakes the restore. A lifecycle the node didn't take, because it
+/// keeps a later owner's, wakes nobody: there is nothing new to read.
+#[nervix_primitives::test]
+async fn only_a_lifecycle_the_node_takes_is_announced_to_what_waits_for_one() {
+    let run = SavingRun::new();
+
+    assert!(
+        run.announces(|run| {
+            run.save(lifecycle(OWN_HISTORY, 7, &["alpha"]))
+                .expect("the run saves its lifecycle");
+        }),
+        "a saved lifecycle is announced"
+    );
+    assert!(
+        run.announces(|run| {
+            run.runtime.publish_branch_lru_snapshot(
+                run.placement.clone(),
+                lifecycle(OWN_HISTORY, 8, &["alpha", "beta"]),
+            );
+        }),
+        "an offered lifecycle is announced"
+    );
+
+    run.hold(&lifecycle(LATER_HISTORY, 3, &["alpha", "beta"]));
+
+    assert!(
+        !run.announces(|run| {
+            run.runtime.publish_branch_lru_snapshot(
+                run.placement.clone(),
+                lifecycle(OWN_HISTORY, 9, &["alpha", "gamma"]),
+            );
+        }),
+        "an offer the node did not take announces nothing"
+    );
+    assert!(
+        !run.announces(|run| {
+            assert_superseded(
+                run.save(lifecycle(OWN_HISTORY, 10, &["alpha", "gamma"])),
+                10,
+            );
+        }),
+        "a save the node did not take announces nothing"
+    );
 }

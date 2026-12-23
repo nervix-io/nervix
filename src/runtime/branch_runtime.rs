@@ -909,6 +909,35 @@ impl BranchRuntime {
             .is_some_and(|processor| !processor.pending_materialized.is_empty())
     }
 
+    /// The inputs a read of the dependencies of the messages `processor_id` parked consults now,
+    /// under the domain's current routing. Every message this branch parks belongs to its key, so
+    /// the read of the first one consults what the read of any other does, however many wait.
+    pub(super) fn parked_materialized_scope(
+        &mut self,
+        processor_id: &ModelName,
+    ) -> super::materialized_wait::MaterializedWaitScope {
+        if let Err(error) = self.refresh_domain_routing() {
+            // The domain's next installed revision, which every registration follows, brings the
+            // routing back.
+            debug!(error = %format_args!("{error:#}"), "failed to refresh routing for parked processor work");
+            return super::materialized_wait::MaterializedWaitScope::default();
+        }
+        let (Ok(routing), Some(processor)) =
+            (self.domain_routing(), self.processors.get(processor_id))
+        else {
+            return super::materialized_wait::MaterializedWaitScope::default();
+        };
+        let Some(parked) = processor.pending_materialized.front() else {
+            return super::materialized_wait::MaterializedWaitScope::default();
+        };
+        self.runtime.materialized_wait_scope(
+            routing,
+            &self.domain,
+            parked.branch_key(),
+            &processor.materialized_state,
+        )
+    }
+
     pub(super) fn snapshot_processor_live_state(
         &mut self,
         processor_id: &ModelName,

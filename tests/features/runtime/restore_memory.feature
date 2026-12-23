@@ -184,7 +184,7 @@ Feature: Saved state restores without waiting for memory its own restores hold
   # of the first restart holds the startup preflight's pair of 80 KiB relay operations and either part,
   # never both. No wait could help, so the restore is refused at once, again at each attempt, until the
   # node starts with more room.
-  Scenario Outline: A window larger than its node's pool is refused at once and continues once the pool holds it on <cluster_size> nodes
+  Scenario Outline: A window larger than its node's pool is refused once and continues once a restart gives the pool room for it on <cluster_size> nodes
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
@@ -237,7 +237,8 @@ Feature: Saved state restores without waiting for memory its own restores hold
     And node-1 starts with execution-relay-scratch-bytes = 16KiB
     And node-1 starts with execution-state-read-memory-bytes = 200000
     When the cluster is restarted
-    Then within "60s" node "node-1" observability metric "nervix_execution_memory_rejections_total" with labels eventually reaches at least 2
+    # The refusal fails the same way however often the restore is tried, so it is not tried again.
+    Then within "60s" node "node-1" observability metric "nervix_execution_memory_rejections_total" with labels eventually reaches at least 1
       """
       class="state_read"
       """
