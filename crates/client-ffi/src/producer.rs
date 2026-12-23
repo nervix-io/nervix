@@ -33,20 +33,24 @@ pub unsafe extern "C" fn nx_session_open_ingestor(
     cancel: *const Cancel,
     out: *mut *mut Producer,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe {
-        write_opened(
-            session,
-            domain,
-            domain_len,
-            ingestor,
-            ingestor_len,
-            fields,
-            batches,
-            bytes,
-            cancel,
-            out,
-        )
+    // SAFETY: the header requires `session` to be live or null, as the call itself does.
+    let boundary = unsafe { abi::boundary_of(session) };
+    abi::guarded(boundary, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe {
+            write_opened(
+                session,
+                domain,
+                domain_len,
+                ingestor,
+                ingestor_len,
+                fields,
+                batches,
+                bytes,
+                cancel,
+                out,
+            )
+        })
     })
 }
 
@@ -97,8 +101,12 @@ pub unsafe extern "C" fn nx_producer_schema(
     producer: *const Producer,
     out: *mut *mut Schema,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_schema(producer, out) })
+    // SAFETY: the header requires `producer` to be live or null, as the call itself does.
+    let boundary = unsafe { abi::boundary_of(producer) };
+    abi::guarded(boundary, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_schema(producer, out) })
+    })
 }
 
 /// # Safety
@@ -120,8 +128,12 @@ unsafe fn write_schema(producer: *const Producer, out: *mut *mut Schema) -> Resu
 /// `producer` is a live producer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_producer_generation(producer: *const Producer) -> u64 {
-    // SAFETY: the header requires a live producer.
-    unsafe { abi::accessor(producer) }.description().generation
+    // SAFETY: the header requires `producer` to be live or null, as the call itself does.
+    let boundary = unsafe { abi::boundary_of(producer) };
+    abi::guarded_value(boundary, || {
+        // SAFETY: the header requires a live producer.
+        unsafe { abi::accessor(producer) }.description().generation
+    })
 }
 
 /// # Safety
@@ -133,12 +145,16 @@ pub unsafe extern "C" fn nx_producer_contract(
     digest: *mut *const u8,
     digest_len: *mut usize,
 ) {
-    // SAFETY: the header requires a live producer and writable out-parameters.
-    unsafe {
-        let producer = abi::accessor(producer);
-        let contract = producer.description().contract.as_digest();
-        abi::write_bytes(digest, digest_len, contract);
-    }
+    // SAFETY: the header requires `producer` to be live or null, as the call itself does.
+    let boundary = unsafe { abi::boundary_of(producer) };
+    abi::guarded_value(boundary, || {
+        // SAFETY: the header requires a live producer and writable out-parameters.
+        unsafe {
+            let producer = abi::accessor(producer);
+            let contract = producer.description().contract.as_digest();
+            abi::write_bytes(digest, digest_len, contract);
+        }
+    })
 }
 
 /// # Safety
@@ -152,14 +168,18 @@ pub unsafe extern "C" fn nx_producer_grant(
     max_batch_rows: *mut u32,
     max_batch_bytes: *mut u64,
 ) {
-    // SAFETY: the header requires a live producer and writable out-parameters.
-    unsafe {
-        let grant = abi::accessor(producer).description().grant;
-        abi::write(batches, grant.batches.get());
-        abi::write(bytes, grant.bytes.get());
-        abi::write(max_batch_rows, grant.max_batch_rows.get());
-        abi::write(max_batch_bytes, grant.max_batch_bytes.get());
-    }
+    // SAFETY: the header requires `producer` to be live or null, as the call itself does.
+    let boundary = unsafe { abi::boundary_of(producer) };
+    abi::guarded_value(boundary, || {
+        // SAFETY: the header requires a live producer and writable out-parameters.
+        unsafe {
+            let grant = abi::accessor(producer).description().grant;
+            abi::write(batches, grant.batches.get());
+            abi::write(bytes, grant.bytes.get());
+            abi::write(max_batch_rows, grant.max_batch_rows.get());
+            abi::write(max_batch_bytes, grant.max_batch_bytes.get());
+        }
+    })
 }
 
 /// # Safety
@@ -174,16 +194,20 @@ pub unsafe extern "C" fn nx_producer_policy(
     retry_backoff_nanos: *mut u64,
     retry_max_backoff_nanos: *mut u64,
 ) {
-    // SAFETY: the header requires a live producer and writable out-parameters.
-    unsafe {
-        let policy = abi::accessor(producer).description().policy;
-        let acknowledged = Window::from(policy.window);
-        abi::write(window, acknowledged.kind);
-        abi::write(outstanding, acknowledged.outstanding);
-        abi::write(ack_timeout_nanos, nanos(policy.ack_timeout));
-        abi::write(retry_backoff_nanos, nanos(policy.retry_backoff));
-        abi::write(retry_max_backoff_nanos, nanos(policy.retry_max_backoff));
-    }
+    // SAFETY: the header requires `producer` to be live or null, as the call itself does.
+    let boundary = unsafe { abi::boundary_of(producer) };
+    abi::guarded_value(boundary, || {
+        // SAFETY: the header requires a live producer and writable out-parameters.
+        unsafe {
+            let policy = abi::accessor(producer).description().policy;
+            let acknowledged = Window::from(policy.window);
+            abi::write(window, acknowledged.kind);
+            abi::write(outstanding, acknowledged.outstanding);
+            abi::write(ack_timeout_nanos, nanos(policy.ack_timeout));
+            abi::write(retry_backoff_nanos, nanos(policy.retry_backoff));
+            abi::write(retry_max_backoff_nanos, nanos(policy.retry_max_backoff));
+        }
+    })
 }
 
 /// # Safety
@@ -191,8 +215,12 @@ pub unsafe extern "C" fn nx_producer_policy(
 /// `producer` is a live producer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_producer_admission(producer: *const Producer) -> Admission {
-    // SAFETY: the header requires a live producer.
-    unsafe { abi::accessor(producer) }.admission()
+    // SAFETY: the header requires `producer` to be live or null, as the call itself does.
+    let boundary = unsafe { abi::boundary_of(producer) };
+    abi::guarded_value(boundary, || {
+        // SAFETY: the header requires a live producer.
+        unsafe { abi::accessor(producer) }.admission()
+    })
 }
 
 /// # Safety
@@ -200,8 +228,12 @@ pub unsafe extern "C" fn nx_producer_admission(producer: *const Producer) -> Adm
 /// `producer` is a live producer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_producer_state(producer: *const Producer) -> EndpointState {
-    // SAFETY: the header requires a live producer.
-    unsafe { abi::accessor(producer) }.state()
+    // SAFETY: the header requires `producer` to be live or null, as the call itself does.
+    let boundary = unsafe { abi::boundary_of(producer) };
+    abi::guarded_value(boundary, || {
+        // SAFETY: the header requires a live producer.
+        unsafe { abi::accessor(producer) }.state()
+    })
 }
 
 /// # Safety
@@ -213,18 +245,22 @@ pub unsafe extern "C" fn nx_producer_reopen_reason(
     reason: *mut ReopenReason,
     refusal: *mut OpenRefusal,
 ) -> bool {
-    // SAFETY: the header requires a live producer.
-    let Some(reopen) = unsafe { abi::accessor(producer) }.reopen() else {
-        return false;
-    };
-    // SAFETY: the header requires writable out-parameters.
-    unsafe {
-        abi::write(reason, reopen.reason());
-        if let Some(refused) = reopen.refusal() {
-            abi::write(refusal, refused);
+    // SAFETY: the header requires `producer` to be live or null, as the call itself does.
+    let boundary = unsafe { abi::boundary_of(producer) };
+    abi::guarded_value(boundary, || {
+        // SAFETY: the header requires a live producer.
+        let Some(reopen) = unsafe { abi::accessor(producer) }.reopen() else {
+            return false;
+        };
+        // SAFETY: the header requires writable out-parameters.
+        unsafe {
+            abi::write(reason, reopen.reason());
+            if let Some(refused) = reopen.refusal() {
+                abi::write(refusal, refused);
+            }
         }
-    }
-    true
+        true
+    })
 }
 
 /// # Safety
@@ -238,8 +274,12 @@ pub unsafe extern "C" fn nx_producer_submit(
     cancel: *const Cancel,
     submission: *mut u64,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_submitted(producer, batch, cancel, submission) })
+    // SAFETY: the header requires `producer` to be live or null, as the call itself does.
+    let boundary = unsafe { abi::boundary_of(producer) };
+    abi::guarded(boundary, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_submitted(producer, batch, cancel, submission) })
+    })
 }
 
 /// # Safety
@@ -278,8 +318,12 @@ pub unsafe extern "C" fn nx_producer_submit_ipc(
     cancel: *const Cancel,
     submission: *mut u64,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_submitted_ipc(producer, ipc, ipc_len, cancel, submission) })
+    // SAFETY: the header requires `producer` to be live or null, as the call itself does.
+    let boundary = unsafe { abi::boundary_of(producer) };
+    abi::guarded(boundary, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_submitted_ipc(producer, ipc, ipc_len, cancel, submission) })
+    })
 }
 
 /// # Safety
@@ -317,8 +361,12 @@ pub unsafe extern "C" fn nx_producer_rejoin(
     cancel: *const Cancel,
     out: *mut *mut SubmissionOutcome,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_rejoined(producer, submission, cancel, out) })
+    // SAFETY: the header requires `producer` to be live or null, as the call itself does.
+    let boundary = unsafe { abi::boundary_of(producer) };
+    abi::guarded(boundary, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_rejoined(producer, submission, cancel, out) })
+    })
 }
 
 /// # Safety
@@ -351,8 +399,12 @@ pub unsafe extern "C" fn nx_producer_pending(
     capacity: usize,
     count: *mut usize,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_pending(producer, submissions, resolved, capacity, count) })
+    // SAFETY: the header requires `producer` to be live or null, as the call itself does.
+    let boundary = unsafe { abi::boundary_of(producer) };
+    abi::guarded(boundary, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_pending(producer, submissions, resolved, capacity, count) })
+    })
 }
 
 /// # Safety
@@ -400,8 +452,12 @@ pub unsafe extern "C" fn nx_producer_release(
     submission: u64,
     out: *mut *mut SubmissionOutcome,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_released(producer, submission, out) })
+    // SAFETY: the header requires `producer` to be live or null, as the call itself does.
+    let boundary = unsafe { abi::boundary_of(producer) };
+    abi::guarded(boundary, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_released(producer, submission, out) })
+    })
 }
 
 /// # Safety
@@ -432,8 +488,12 @@ pub unsafe extern "C" fn nx_producer_close(
     producer: *const Producer,
     cancel: *const Cancel,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { closed(producer, cancel) })
+    // SAFETY: the header requires `producer` to be live or null, as the call itself does.
+    let boundary = unsafe { abi::boundary_of(producer) };
+    abi::guarded(boundary, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { closed(producer, cancel) })
+    })
 }
 
 /// # Safety
@@ -451,7 +511,9 @@ unsafe fn closed(producer: *const Producer, cancel: *const Cancel) -> Result<(),
 /// other thread is using it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_producer_free(producer: *mut Producer) {
-    // SAFETY: the header requires an unreleased producer no other thread uses, or null. Dropping
-    // it releases it inside its session's runtime.
-    unsafe { abi::release(producer) };
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires an unreleased producer no other thread uses, or null. Dropping
+        // it releases it inside its session's runtime.
+        unsafe { abi::release(producer) };
+    })
 }

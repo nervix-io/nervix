@@ -48,7 +48,12 @@ fn inspection_has_table<'local>(
     _class: JClass<'local>,
     handle: jlong,
 ) -> Result<jboolean, Error> {
-    Ok(value!(handle).inspection()?.table().is_some())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || Ok(value!(handle).inspection()?.table().is_some()),
+    )
 }
 
 native!(inspection_table_name(handle: long) -> JString);
@@ -57,8 +62,15 @@ fn inspection_table_name<'local>(
     _class: JClass<'local>,
     handle: jlong,
 ) -> Result<JString<'local>, Error> {
-    let inspection = value!(handle).inspection()?;
-    Ok(env.new_string(require_table(inspection)?.table.as_str())?)
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let inspection = value!(handle).inspection()?;
+            Ok(env.new_string(require_table(inspection)?.table.as_str())?)
+        },
+    )
 }
 
 native!(inspection_table_rows(handle: long) -> long);
@@ -67,8 +79,15 @@ fn inspection_table_rows<'local>(
     _class: JClass<'local>,
     handle: jlong,
 ) -> Result<jlong, Error> {
-    let inspection = value!(handle).inspection()?;
-    Ok(require_table(inspection)?.rows.cast_signed())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let inspection = value!(handle).inspection()?;
+            Ok(require_table(inspection)?.rows.cast_signed())
+        },
+    )
 }
 
 native!(inspection_table_columns_len(handle: long) -> int);
@@ -77,8 +96,15 @@ fn inspection_table_columns_len<'local>(
     _class: JClass<'local>,
     handle: jlong,
 ) -> Result<jint, Error> {
-    let inspection = value!(handle).inspection()?;
-    marshal::count(require_table(inspection)?.columns.len())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let inspection = value!(handle).inspection()?;
+            marshal::count(require_table(inspection)?.columns.len())
+        },
+    )
 }
 
 native!(inspection_table_column_scope(handle: long, column: int) -> int);
@@ -88,10 +114,17 @@ fn inspection_table_column_scope<'local>(
     handle: jlong,
     column: jint,
 ) -> Result<jint, Error> {
-    let inspection = value!(handle).inspection()?;
-    Ok(marshal::inspection_column_scope(
-        require_column(inspection, column)?.scope,
-    ))
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let inspection = value!(handle).inspection()?;
+            Ok(marshal::inspection_column_scope(
+                require_column(inspection, column)?.scope,
+            ))
+        },
+    )
 }
 
 native!(inspection_table_column_name(handle: long, column: int) -> JString);
@@ -101,8 +134,15 @@ fn inspection_table_column_name<'local>(
     handle: jlong,
     column: jint,
 ) -> Result<JString<'local>, Error> {
-    let inspection = value!(handle).inspection()?;
-    Ok(env.new_string(require_column(inspection, column)?.field.name.as_str())?)
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let inspection = value!(handle).inspection()?;
+            Ok(env.new_string(require_column(inspection, column)?.field.name.as_str())?)
+        },
+    )
 }
 
 native!(inspection_table_column_display_name(handle: long, column: int) -> JString);
@@ -112,8 +152,15 @@ fn inspection_table_column_display_name<'local>(
     handle: jlong,
     column: jint,
 ) -> Result<JString<'local>, Error> {
-    let inspection = value!(handle).inspection()?;
-    Ok(env.new_string(require_column(inspection, column)?.display_name())?)
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let inspection = value!(handle).inspection()?;
+            Ok(env.new_string(require_column(inspection, column)?.display_name())?)
+        },
+    )
 }
 
 native!(inspection_table_schema(handle: long) -> long);
@@ -122,8 +169,15 @@ fn inspection_table_schema<'local>(
     _class: JClass<'local>,
     handle: jlong,
 ) -> Result<jlong, Error> {
-    let schema = value!(handle).inspection()?.table_schema()?;
-    Ok(Value::Schema(schema).into_handle())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let schema = value!(handle).inspection()?.table_schema()?;
+            Ok(Value::Schema(schema).into_handle())
+        },
+    )
 }
 
 native!(inspection_table_frames_len(handle: long) -> int);
@@ -132,8 +186,15 @@ fn inspection_table_frames_len<'local>(
     _class: JClass<'local>,
     handle: jlong,
 ) -> Result<jint, Error> {
-    let inspection = value!(handle).inspection()?;
-    marshal::count(require_table(inspection)?.frames.len())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let inspection = value!(handle).inspection()?;
+            marshal::count(require_table(inspection)?.frames.len())
+        },
+    )
 }
 
 native!(inspection_table_frame(handle: long, frame: int) -> long);
@@ -143,10 +204,17 @@ fn inspection_table_frame<'local>(
     handle: jlong,
     frame: jint,
 ) -> Result<jlong, Error> {
-    let frame = value!(handle)
-        .inspection()?
-        .table_row_frame(marshal::size(frame, "frame")?)?;
-    Ok(Value::InspectionFrame(Arc::new(frame)).into_handle())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let frame = value!(handle)
+                .inspection()?
+                .table_row_frame(marshal::size(frame, "frame")?)?;
+            Ok(Value::InspectionFrame(Arc::new(frame)).into_handle())
+        },
+    )
 }
 
 #[cfg(all(test, feature = "jvm-tests"))]

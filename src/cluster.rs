@@ -1797,10 +1797,10 @@ impl ClusterHandle {
         let membership_task = self.membership_task.lock().take();
         if let Some(membership_task) = membership_task {
             membership_task.abort();
-            if let Err(error) = membership_task.await
-                && !error.is_cancelled()
-            {
-                return Err(io::Error::other(error));
+            // The abort asked for the cancellation; the task's panic would have ended the
+            // process.
+            match membership_task.await {
+                Ok(()) | Err(nervix_primitives::task::Cancelled) => {}
             }
         }
 
