@@ -4,9 +4,11 @@
 //! Layer: test harness.
 //! - **Owns.** The registration, wake and cancellation invariants a stop's held drain steps, the
 //!   report a node owes its stop's owner and a teardown's wait for the publishes on the wire are held
-//!   to while the domain's work leaves its owners.
-//! - **Depends on.** The runtime's stop steps and teardown ledger, the emitter counts and statuses
-//!   and the force-flush participant they read, and the model harness's Shuttle runner.
+//!   to while the domain's work leaves its owners, and the invariant that a view which finds a row
+//!   gone finds its acknowledgement.
+//! - **Depends on.** The runtime's stop steps and teardown ledger, the emitter counts and statuses,
+//!   the force-flush participant, the acknowledgement roots and the relay counts they read, the
+//!   delivery of a row another node forwarded, and the model harness's Shuttle runner.
 //! - **Must not know.** How the stop's owner carries the questions, or what the work is.
 
 #![cfg_attr(
@@ -20,16 +22,26 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_interconnect::domain_stop::{StopDrainStatus, StopReportAnswer, StopWaitKind};
 use nervix_model_harness::shuttle::{check_pct, check_random};
 use nervix_models::{
-    DomainName, DomainNodeRef, DomainNodeUnitRef, EmitterName, ModelKind, ModelName, NodeRef,
-    StopCuts, Unit,
+    AckMode, DomainName, DomainNodeRef, DomainNodeUnitRef, EmitterName, ModelKind, ModelName,
+    NodeRef, RelayName, StopCuts, Unit,
 };
-use nervix_primitives::sync::{Arc, watch};
+use nervix_primitives::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    watch,
+};
 
 use super::{
-    super::{Runtime, emitter_buffer::EmitterHeldMessages, emitter_supervision::EmitterRetryKind},
+    super::{
+        RelayRuntimeFanIn, RowHolder, Runtime, emitter_buffer::EmitterHeldMessages,
+        emitter_supervision::EmitterRetryKind, forwarded_row, quiesce_test_batch, receiving_relay,
+    },
     StopTeardown,
 };
-use crate::runtime_drain_count::DrainCount;
+use crate::{
+    runtime_ack::{AckOutcome, AckProgress},
+    runtime_drain_count::DrainCount,
+};
 
 const RANDOM_ITERATIONS: usize = 1_000;
 const PCT_ITERATIONS: usize = 1_000;
@@ -42,6 +54,8 @@ const CHECK_TASK_JOINS: &str =
 const ON_THE_WIRE: usize = 3;
 /// Messages the emitter holds for its next flush while the stop drains.
 const BUFFERED: usize = 2;
+/// Acknowledgements on their way to their source while the stop drains, each arriving on its own.
+const ON_THEIR_WAY: usize = 3;
 
 /// The stop the checks' teardowns serve.
 const TEARDOWN: StopTeardown = StopTeardown {
@@ -71,6 +85,10 @@ fn emitter_key(domain: &DomainName, emitter: &str) -> DomainNodeUnitRef {
         DomainNodeRef::node_in(domain.clone(), ModelKind::Emitter, emitter_name(emitter)),
         Unit::SINGLE,
     )
+}
+
+fn emitter_node(emitter: &str) -> NodeRef {
+    NodeRef::new(ModelKind::Emitter, emitter_name(emitter))
 }
 
 /// The count of publishes the emitter `emitter` of `domain` has on the wire on `runtime`.
@@ -134,6 +152,190 @@ fn shuttle_a_stop_release_question_announces_its_node_quiet_once_its_last_publis
             wait_for_quiet_view(&mut views).await;
             question.abort();
             drop(wire);
+        });
+    });
+}
+
+/// An acknowledgement on its way to its source holds its node in motion. A release question
+/// registers with the count of confirmed roots before it reads it, so it announces its node quiet
+/// once the last one arrived, wherever the arrivals fall between its registration, its read and its
+/// wait.
+#[test]
+fn shuttle_a_stop_release_question_announces_its_node_quiet_once_its_last_acknowledgement_arrives()
+{
+    explore(|| {
+        shuttle::future::block_on(async {
+            let runtime = Runtime::default();
+            let domain = domain();
+            let emitter = RowHolder::install(&runtime, &domain, emitter_node("out"));
+            let mut on_their_way = Vec::with_capacity(ON_THEIR_WAY);
+            for _ in 0..ON_THEIR_WAY {
+                let (row, completion) = emitter.take_row();
+                row.finish();
+                on_their_way.push(completion);
+            }
+            let (announced, mut views) = watch::channel(None);
+
+            let asking = runtime.clone();
+            let asked = domain.clone();
+            let question = nervix_primitives::task::spawn(async move {
+                match asking
+                    .release_stopping_domain(&asked, |view| {
+                        announced.send_replace(Some(view));
+                    })
+                    .await {}
+            });
+            let arriving = nervix_primitives::task::spawn(async move {
+                for completion in on_their_way {
+                    drop(completion);
+                    nervix_primitives::task::yield_now().await;
+                }
+            });
+            arriving.await.assured(CHECK_TASK_JOINS);
+            wait_for_quiet_view(&mut views).await;
+            question.abort();
+        });
+    });
+}
+
+/// Whoever holds a row answers for it before it lets go of it, and a view reads the
+/// acknowledgements after everything that holds rows. So no view finds a node at rest between the
+/// two: once the row is gone the view shows its acknowledgement on its way, until the source
+/// confirmed it.
+#[test]
+fn shuttle_a_stops_view_never_overlooks_an_acknowledgement_on_its_way() {
+    explore(|| {
+        shuttle::future::block_on(async {
+            let runtime = Runtime::default();
+            let domain = domain();
+            let emitter = RowHolder::install(&runtime, &domain, emitter_node("out"));
+            let (row, mut completion) = emitter.take_row();
+            let confirmed = Arc::new(AtomicBool::new(false));
+
+            let finishing = nervix_primitives::task::spawn(async move { row.finish() });
+            let confirms = confirmed.clone();
+            let confirming = nervix_primitives::task::spawn(async move {
+                assert_eq!(
+                    completion.wait_for_progress().await,
+                    AckProgress::Complete(AckOutcome::Ack)
+                );
+                nervix_primitives::task::yield_now().await;
+                confirms.store(true, Ordering::SeqCst);
+                drop(completion);
+            });
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                if !runtime.observe_stopping_domain(&domain).moving() {
+                    assert!(
+                        confirmed.load(Ordering::SeqCst),
+                        "a view found the node at rest while an acknowledgement was on its way"
+                    );
+                    break;
+                }
+                nervix_primitives::task::yield_now().await;
+            }
+            finishing.await.assured(CHECK_TASK_JOINS);
+            confirming.await.assured(CHECK_TASK_JOINS);
+        });
+    });
+}
+
+/// A graph node counts a batch among its work before it takes the batch from its relay, and a view
+/// reads the relays before the graph nodes. So the view finds the batch at one of the two, wherever
+/// the node takes it against the view's reads.
+#[test]
+fn shuttle_a_stops_view_never_overlooks_a_batch_a_graph_node_takes_from_its_relay() {
+    explore(|| {
+        shuttle::future::block_on(async {
+            let runtime = Runtime::default();
+            let domain = domain();
+            let relay = RelayName::parse("received").assured("valid relay");
+            let services = receiving_relay(&runtime, &domain, &relay);
+            let counters = runtime.node_quiesce_counters(&domain, emitter_node("out"));
+            let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
+            services
+                .dispatch_routed_message(Unit::SINGLE, &quiesce_test_batch())
+                .await
+                .assured("the consumer's queue has room for its first batch");
+
+            let taking = nervix_primitives::task::spawn(async move {
+                std::future::poll_fn(|cx| consumer.poll_recv_with_quiesce(cx, Some(&counters)))
+                    .await
+            });
+            assert!(
+                runtime.observe_stopping_domain(&domain).moving(),
+                "a view found the node at rest while a graph node took a batch from its relay"
+            );
+            let taken = taking.await.assured(CHECK_TASK_JOINS);
+            assert!(taken.is_some(), "the graph node holds the batch it took");
+        });
+    });
+}
+
+/// The consumer of a relay takes one row as a graph node does, answers for it and lets go of it.
+async fn consume_one_row(mut consumer: RelayRuntimeFanIn, runtime: Runtime, domain: DomainName) {
+    let counters = runtime.node_quiesce_counters(&domain, emitter_node("out"));
+    let taken = std::future::poll_fn(|cx| consumer.poll_recv_with_quiesce(cx, Some(&counters)));
+    let (row, work) = taken
+        .await
+        .assured("the relay holds its consumers' queue open until the check ends");
+    row.ack_success();
+    drop(work);
+}
+
+/// The delivery of a row another node forwarded holds a share of the row's acknowledgement of its
+/// own, and answers it before the relay's count of the row falls. So a view that finds the row gone
+/// from this node counts its answer: nothing sets out after it. The delivery answers for the row
+/// alone where no consumer takes it, and beside its consumer where one does.
+#[test]
+fn shuttle_a_view_finds_a_forwarded_row_gone_only_once_the_node_answered_it() {
+    explore(|| {
+        shuttle::future::block_on(async {
+            for consumed in [false, true] {
+                let runtime = Runtime::default();
+                let domain = domain();
+                let relay = RelayName::parse("received").assured("valid relay");
+                let services = receiving_relay(&runtime, &domain, &relay);
+                let payload = forwarded_row(&runtime, &domain, &relay).await;
+                let consuming = consumed.then(|| {
+                    let consumer = services.add_local_runtime_consumer(AckMode::Attached);
+                    nervix_primitives::task::spawn(consume_one_row(
+                        consumer,
+                        runtime.clone(),
+                        domain.clone(),
+                    ))
+                });
+                let taking = runtime.clone();
+                let delivering = nervix_primitives::task::spawn(async move {
+                    let delivered = taking
+                        .handle_remote_stream_payload_with_owner_ingress(payload, false)
+                        .await;
+                    assert_eq!(
+                        delivered.is_ok(),
+                        consumed,
+                        "a node refuses a row that none of its consumers waits for"
+                    );
+                });
+
+                // The motion counts the row's admission, so a quiet view with any has seen it.
+                let gone = loop {
+                    nervix_primitives::task::consume_budget().await;
+                    let view = runtime.observe_stopping_domain(&domain);
+                    if !view.moving() && view.motion != 0 {
+                        break view;
+                    }
+                    nervix_primitives::task::yield_now().await;
+                };
+                delivering.await.assured(CHECK_TASK_JOINS);
+                if let Some(consuming) = consuming {
+                    consuming.await.assured(CHECK_TASK_JOINS);
+                }
+                assert_eq!(
+                    runtime.observe_stopping_domain(&domain).motion,
+                    gone.motion,
+                    "a view found a forwarded row gone while the node had yet to answer it"
+                );
+            }
         });
     });
 }

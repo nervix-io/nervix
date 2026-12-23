@@ -14,10 +14,17 @@
 //! every node starts the generation that confirms nothing is still moving and answers with its
 //! view. The third settles: each node answers once that generation completed on it, or as soon as
 //! it holds work in motion again. The drain rests only when every node's settled view is quiet with
-//! every obligation complete and no relay of any node admitted a batch between its confirming view
-//! and its settled one. A node that has not applied the stop yet starts no generation and announces
-//! its view alone, in which each of its ingestors that still admits holds the drain open. Held work
-//! never holds the drain open: the stop does not wait for it, and its teardown cuts it.
+//! every obligation complete and no relay of any node admitted a batch, and no acknowledgement set
+//! out from any node, between its confirming view and its settled one. A node that has not applied
+//! the stop yet starts no generation and announces its view alone, in which each of its ingestors
+//! that still admits holds the drain open. Held work never holds the drain open: the stop does not
+//! wait for it, and its teardown cuts it.
+//!
+//! An acknowledgement that crosses to the node its record came from is in the sender's view until
+//! the other node queued it, and in the other node's view once that node applied it. Each node
+//! therefore settles only after it applied what had reached it, and it is asked to settle only
+//! after every node confirmed: whatever set out before a node's confirming view shows at the node
+//! it went to, and whatever set out later changed the motion of the node it left.
 //!
 //! Nothing here waits on a timer but a clause's own instant. A commit that changes neither the
 //! stop's record nor the licensing time its licensing request runs against wakes nothing, and a
@@ -323,8 +330,8 @@ enum StepOutcome {
 }
 
 /// Whether a round rests: every node's settled view is quiet with every obligation complete, the
-/// same nodes answered both steps, and each node's motion stands where its confirming view counted
-/// it.
+/// same nodes answered both steps, and each node's motion, the batches its relays admitted and the
+/// acknowledgements that set out from it, stands where its confirming view counted it.
 fn rested(
     confirming: &BTreeMap<ClusterNodeName, StopDrainStatus>,
     settled: &BTreeMap<ClusterNodeName, StopDrainStatus>,
@@ -931,6 +938,9 @@ pub(super) async fn collect_stop_report(
         }
     }
 }
+
+#[cfg(all(test, feature = "shuttle"))]
+mod shuttle_tests;
 
 #[cfg(test)]
 #[cfg_attr(
