@@ -28,6 +28,8 @@ use std::{
 pub use bytecheck;
 pub use error_stack;
 pub use futures_core;
+/// A future's panic adapter, which the panic boundary rule refuses outside a declared boundary.
+pub use futures_util;
 use indexmap::IndexMap;
 pub use meticulous;
 /// The policy APIs whose numeric arguments the hidden-tunable rule recognizes.
@@ -45,6 +47,8 @@ pub use nervix_primitives::{
 pub use nervix_recovery;
 use nervix_recovery::Discarded as _;
 pub use thiserror;
+/// A task's join error, whose panic accessors the panic boundary rule refuses outside the join.
+pub use tokio;
 pub use tracing;
 pub use web_sys;
 

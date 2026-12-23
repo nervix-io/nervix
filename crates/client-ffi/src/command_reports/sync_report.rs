@@ -24,19 +24,21 @@ pub unsafe extern "C" fn nx_outcome_sync_report(
     outcome: *const Outcome,
     out: *mut *mut SyncReport,
 ) -> *mut Failure {
-    abi::outcome((|| unsafe {
-        abi::require_out(out, "out")?;
-        let report = abi::handle(outcome, "outcome")?
-            .sync_report()
-            .ok_or_else(|| {
-                Failure::new(
-                    FailureKind::InvalidArgument,
-                    "the command reported no ended sync",
-                )
-            })?;
-        abi::write(out, abi::into_handle(report));
-        Ok(())
-    })())
+    abi::guarded(None, || {
+        abi::outcome((|| unsafe {
+            abi::require_out(out, "out")?;
+            let report = abi::handle(outcome, "outcome")?
+                .sync_report()
+                .ok_or_else(|| {
+                    Failure::new(
+                        FailureKind::InvalidArgument,
+                        "the command reported no ended sync",
+                    )
+                })?;
+            abi::write(out, abi::into_handle(report));
+            Ok(())
+        })())
+    })
 }
 
 /// # Safety
@@ -47,22 +49,26 @@ pub unsafe extern "C" fn nx_sync_report_domain(
     domain: *mut *const u8,
     domain_len: *mut usize,
 ) {
-    // SAFETY: the caller guarantees a live handle and writable out-parameters.
-    unsafe {
-        abi::write_bytes(
-            domain,
-            domain_len,
-            abi::accessor(report).domain().as_bytes(),
-        );
-    }
+    abi::guarded_value(None, || {
+        // SAFETY: the caller guarantees a live handle and writable out-parameters.
+        unsafe {
+            abi::write_bytes(
+                domain,
+                domain_len,
+                abi::accessor(report).domain().as_bytes(),
+            );
+        }
+    })
 }
 
 /// # Safety
 /// The report is a live handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_sync_report_level(report: *const SyncReport) -> SyncLevel {
-    // SAFETY: the caller guarantees a live handle.
-    unsafe { abi::accessor(report) }.level()
+    abi::guarded_value(None, || {
+        // SAFETY: the caller guarantees a live handle.
+        unsafe { abi::accessor(report) }.level()
+    })
 }
 
 /// # Safety
@@ -72,23 +78,27 @@ pub unsafe extern "C" fn nx_sync_report_level_replicas(
     report: *const SyncReport,
     replicas: *mut u32,
 ) -> bool {
-    // SAFETY: the caller guarantees a live handle.
-    let Some(count) = (unsafe { abi::accessor(report) }).level_replicas() else {
-        return false;
-    };
-    // SAFETY: the caller guarantees a writable out-parameter when non-null.
-    unsafe {
-        abi::write(replicas, count);
-    }
-    true
+    abi::guarded_value(None, || {
+        // SAFETY: the caller guarantees a live handle.
+        let Some(count) = (unsafe { abi::accessor(report) }).level_replicas() else {
+            return false;
+        };
+        // SAFETY: the caller guarantees a writable out-parameter when non-null.
+        unsafe {
+            abi::write(replicas, count);
+        }
+        true
+    })
 }
 
 /// # Safety
 /// The report is a live handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_sync_report_ending(report: *const SyncReport) -> SyncEnding {
-    // SAFETY: the caller guarantees a live handle.
-    unsafe { abi::accessor(report) }.ending()
+    abi::guarded_value(None, || {
+        // SAFETY: the caller guarantees a live handle.
+        unsafe { abi::accessor(report) }.ending()
+    })
 }
 
 /// # Safety
@@ -98,23 +108,27 @@ pub unsafe extern "C" fn nx_sync_report_cancel_after(
     report: *const SyncReport,
     nanos: *mut u64,
 ) -> bool {
-    // SAFETY: the caller guarantees a live handle.
-    let Some(after) = (unsafe { abi::accessor(report) }).cancel_after() else {
-        return false;
-    };
-    // SAFETY: the caller guarantees a writable out-parameter when non-null.
-    unsafe {
-        abi::write(nanos, nervix_client_host::nanos(after));
-    }
-    true
+    abi::guarded_value(None, || {
+        // SAFETY: the caller guarantees a live handle.
+        let Some(after) = (unsafe { abi::accessor(report) }).cancel_after() else {
+            return false;
+        };
+        // SAFETY: the caller guarantees a writable out-parameter when non-null.
+        unsafe {
+            abi::write(nanos, nervix_client_host::nanos(after));
+        }
+        true
+    })
 }
 
 /// # Safety
 /// The report is a live handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_sync_report_partition_count(report: *const SyncReport) -> usize {
-    // SAFETY: the caller guarantees a live handle.
-    unsafe { abi::accessor(report) }.partitions().len()
+    abi::guarded_value(None, || {
+        // SAFETY: the caller guarantees a live handle.
+        unsafe { abi::accessor(report) }.partitions().len()
+    })
 }
 
 /// The partition a host addresses, or nothing when the report lists fewer.
@@ -151,23 +165,25 @@ pub unsafe extern "C" fn nx_sync_report_partition(
     confirmed: *mut u32,
     asked: *mut u32,
 ) -> bool {
-    // SAFETY: the caller guarantees a live handle.
-    let Some(partition) = (unsafe { partition(report, index) }) else {
-        return false;
-    };
-    // SAFETY: the caller guarantees writable out-parameters when non-null.
-    unsafe {
-        abi::write_bytes(
-            entity_kind,
-            entity_kind_len,
-            partition.entity_kind().as_bytes(),
-        );
-        abi::write_bytes(entity, entity_len, partition.entity().as_bytes());
-        abi::write(outcome, partition.outcome());
-        abi::write(confirmed, partition.confirmed);
-        abi::write(asked, partition.asked);
-    }
-    true
+    abi::guarded_value(None, || {
+        // SAFETY: the caller guarantees a live handle.
+        let Some(partition) = (unsafe { partition(report, index) }) else {
+            return false;
+        };
+        // SAFETY: the caller guarantees writable out-parameters when non-null.
+        unsafe {
+            abi::write_bytes(
+                entity_kind,
+                entity_kind_len,
+                partition.entity_kind().as_bytes(),
+            );
+            abi::write_bytes(entity, entity_len, partition.entity().as_bytes());
+            abi::write(outcome, partition.outcome());
+            abi::write(confirmed, partition.confirmed);
+            abi::write(asked, partition.asked);
+        }
+        true
+    })
 }
 
 /// # Safety
@@ -179,18 +195,20 @@ pub unsafe extern "C" fn nx_sync_report_partition_unit(
     kind: *mut InspectionUnitKind,
     number: *mut u64,
 ) -> bool {
-    // SAFETY: the caller guarantees a live handle.
-    let Some(partition) = (unsafe { partition(report, index) }) else {
-        return false;
-    };
-    // SAFETY: the caller guarantees writable out-parameters when non-null.
-    unsafe {
-        abi::write(kind, partition.unit_kind());
-        if let Some(index) = partition.unit_index() {
-            abi::write(number, index);
+    abi::guarded_value(None, || {
+        // SAFETY: the caller guarantees a live handle.
+        let Some(partition) = (unsafe { partition(report, index) }) else {
+            return false;
+        };
+        // SAFETY: the caller guarantees writable out-parameters when non-null.
+        unsafe {
+            abi::write(kind, partition.unit_kind());
+            if let Some(index) = partition.unit_index() {
+                abi::write(number, index);
+            }
         }
-    }
-    true
+        true
+    })
 }
 
 /// # Safety
@@ -202,18 +220,20 @@ pub unsafe extern "C" fn nx_sync_report_partition_owner(
     owner: *mut *const u8,
     owner_len: *mut usize,
 ) -> bool {
-    // SAFETY: the caller guarantees a live handle.
-    let Some(partition) = (unsafe { partition(report, index) }) else {
-        return false;
-    };
-    let Some(name) = partition.owner() else {
-        return false;
-    };
-    // SAFETY: the caller guarantees writable out-parameters when non-null.
-    unsafe {
-        abi::write_bytes(owner, owner_len, name.as_bytes());
-    }
-    true
+    abi::guarded_value(None, || {
+        // SAFETY: the caller guarantees a live handle.
+        let Some(partition) = (unsafe { partition(report, index) }) else {
+            return false;
+        };
+        let Some(name) = partition.owner() else {
+            return false;
+        };
+        // SAFETY: the caller guarantees writable out-parameters when non-null.
+        unsafe {
+            abi::write_bytes(owner, owner_len, name.as_bytes());
+        }
+        true
+    })
 }
 
 /// # Safety
@@ -224,18 +244,20 @@ pub unsafe extern "C" fn nx_sync_report_partition_failure(
     index: usize,
     failure: *mut SyncFailure,
 ) -> bool {
-    // SAFETY: the caller guarantees a live handle.
-    let Some(partition) = (unsafe { partition(report, index) }) else {
-        return false;
-    };
-    let Some(reason) = partition.failure() else {
-        return false;
-    };
-    // SAFETY: the caller guarantees a writable out-parameter when non-null.
-    unsafe {
-        abi::write(failure, reason);
-    }
-    true
+    abi::guarded_value(None, || {
+        // SAFETY: the caller guarantees a live handle.
+        let Some(partition) = (unsafe { partition(report, index) }) else {
+            return false;
+        };
+        let Some(reason) = partition.failure() else {
+            return false;
+        };
+        // SAFETY: the caller guarantees a writable out-parameter when non-null.
+        unsafe {
+            abi::write(failure, reason);
+        }
+        true
+    })
 }
 
 /// # Safety
@@ -248,25 +270,27 @@ pub unsafe extern "C" fn nx_sync_report_partition_wait(
     states: *mut usize,
     nodes: *mut usize,
 ) -> bool {
-    // SAFETY: the caller guarantees a live handle.
-    let Some(wait) = (unsafe { waiting_for(report, index) }) else {
-        return false;
-    };
-    let state_count = match wait.states() {
-        Some(states) => states.len(),
-        None => 0,
-    };
-    let node_count = match wait.nodes() {
-        Some(nodes) => nodes.len(),
-        None => 0,
-    };
-    // SAFETY: the caller guarantees writable out-parameters when non-null.
-    unsafe {
-        abi::write(kind, wait.kind());
-        abi::write(states, state_count);
-        abi::write(nodes, node_count);
-    }
-    true
+    abi::guarded_value(None, || {
+        // SAFETY: the caller guarantees a live handle.
+        let Some(wait) = (unsafe { waiting_for(report, index) }) else {
+            return false;
+        };
+        let state_count = match wait.states() {
+            Some(states) => states.len(),
+            None => 0,
+        };
+        let node_count = match wait.nodes() {
+            Some(nodes) => nodes.len(),
+            None => 0,
+        };
+        // SAFETY: the caller guarantees writable out-parameters when non-null.
+        unsafe {
+            abi::write(kind, wait.kind());
+            abi::write(states, state_count);
+            abi::write(nodes, node_count);
+        }
+        true
+    })
 }
 
 /// # Safety
@@ -277,18 +301,20 @@ pub unsafe extern "C" fn nx_sync_report_partition_wait_assigned(
     index: usize,
     assigned: *mut u32,
 ) -> bool {
-    // SAFETY: the caller guarantees a live handle.
-    let Some(wait) = (unsafe { waiting_for(report, index) }) else {
-        return false;
-    };
-    let Some(servers) = wait.assigned() else {
-        return false;
-    };
-    // SAFETY: the caller guarantees a writable out-parameter when non-null.
-    unsafe {
-        abi::write(assigned, servers);
-    }
-    true
+    abi::guarded_value(None, || {
+        // SAFETY: the caller guarantees a live handle.
+        let Some(wait) = (unsafe { waiting_for(report, index) }) else {
+            return false;
+        };
+        let Some(servers) = wait.assigned() else {
+            return false;
+        };
+        // SAFETY: the caller guarantees a writable out-parameter when non-null.
+        unsafe {
+            abi::write(assigned, servers);
+        }
+        true
+    })
 }
 
 /// # Safety
@@ -300,21 +326,23 @@ pub unsafe extern "C" fn nx_sync_report_partition_wait_state(
     state_index: usize,
     state: *mut OwnershipStateComponent,
 ) -> bool {
-    // SAFETY: the caller guarantees a live handle.
-    let Some(wait) = (unsafe { waiting_for(report, index) }) else {
-        return false;
-    };
-    let Some(states) = wait.states() else {
-        return false;
-    };
-    let Some(waited) = states.get(state_index) else {
-        return false;
-    };
-    // SAFETY: the caller guarantees a writable out-parameter when non-null.
-    unsafe {
-        abi::write(state, *waited);
-    }
-    true
+    abi::guarded_value(None, || {
+        // SAFETY: the caller guarantees a live handle.
+        let Some(wait) = (unsafe { waiting_for(report, index) }) else {
+            return false;
+        };
+        let Some(states) = wait.states() else {
+            return false;
+        };
+        let Some(waited) = states.get(state_index) else {
+            return false;
+        };
+        // SAFETY: the caller guarantees a writable out-parameter when non-null.
+        unsafe {
+            abi::write(state, *waited);
+        }
+        true
+    })
 }
 
 /// # Safety
@@ -327,29 +355,33 @@ pub unsafe extern "C" fn nx_sync_report_partition_wait_node(
     name: *mut *const u8,
     name_len: *mut usize,
 ) -> bool {
-    // SAFETY: the caller guarantees a live handle.
-    let Some(wait) = (unsafe { waiting_for(report, index) }) else {
-        return false;
-    };
-    let Some(nodes) = wait.nodes() else {
-        return false;
-    };
-    let Some(node) = nodes.get(node_index) else {
-        return false;
-    };
-    // SAFETY: the caller guarantees writable out-parameters when non-null.
-    unsafe {
-        abi::write_bytes(name, name_len, node.as_str().as_bytes());
-    }
-    true
+    abi::guarded_value(None, || {
+        // SAFETY: the caller guarantees a live handle.
+        let Some(wait) = (unsafe { waiting_for(report, index) }) else {
+            return false;
+        };
+        let Some(nodes) = wait.nodes() else {
+            return false;
+        };
+        let Some(node) = nodes.get(node_index) else {
+            return false;
+        };
+        // SAFETY: the caller guarantees writable out-parameters when non-null.
+        unsafe {
+            abi::write_bytes(name, name_len, node.as_str().as_bytes());
+        }
+        true
+    })
 }
 
 /// # Safety
 /// The report is a live handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_sync_report_unsaved_count(report: *const SyncReport) -> usize {
-    // SAFETY: the caller guarantees a live handle.
-    unsafe { abi::accessor(report) }.unsaved().len()
+    abi::guarded_value(None, || {
+        // SAFETY: the caller guarantees a live handle.
+        unsafe { abi::accessor(report) }.unsaved().len()
+    })
 }
 
 /// # Safety
@@ -364,21 +396,23 @@ pub unsafe extern "C" fn nx_sync_report_unsaved(
     entity_len: *mut usize,
     states: *mut usize,
 ) -> bool {
-    // SAFETY: the caller guarantees a live handle.
-    let Some(unsaved) = (unsafe { abi::accessor(report) }).unsaved().get(index) else {
-        return false;
-    };
-    // SAFETY: the caller guarantees writable out-parameters when non-null.
-    unsafe {
-        abi::write_bytes(
-            entity_kind,
-            entity_kind_len,
-            unsaved.entity_kind().as_bytes(),
-        );
-        abi::write_bytes(entity, entity_len, unsaved.entity().as_bytes());
-        abi::write(states, unsaved.states().len());
-    }
-    true
+    abi::guarded_value(None, || {
+        // SAFETY: the caller guarantees a live handle.
+        let Some(unsaved) = (unsafe { abi::accessor(report) }).unsaved().get(index) else {
+            return false;
+        };
+        // SAFETY: the caller guarantees writable out-parameters when non-null.
+        unsafe {
+            abi::write_bytes(
+                entity_kind,
+                entity_kind_len,
+                unsaved.entity_kind().as_bytes(),
+            );
+            abi::write_bytes(entity, entity_len, unsaved.entity().as_bytes());
+            abi::write(states, unsaved.states().len());
+        }
+        true
+    })
 }
 
 /// # Safety
@@ -390,26 +424,30 @@ pub unsafe extern "C" fn nx_sync_report_unsaved_state(
     state_index: usize,
     state: *mut OwnershipStateComponent,
 ) -> bool {
-    // SAFETY: the caller guarantees a live handle.
-    let Some(unsaved) = (unsafe { abi::accessor(report) }).unsaved().get(index) else {
-        return false;
-    };
-    let Some(kept) = unsaved.states().get(state_index) else {
-        return false;
-    };
-    // SAFETY: the caller guarantees a writable out-parameter when non-null.
-    unsafe {
-        abi::write(state, *kept);
-    }
-    true
+    abi::guarded_value(None, || {
+        // SAFETY: the caller guarantees a live handle.
+        let Some(unsaved) = (unsafe { abi::accessor(report) }).unsaved().get(index) else {
+            return false;
+        };
+        let Some(kept) = unsaved.states().get(state_index) else {
+            return false;
+        };
+        // SAFETY: the caller guarantees a writable out-parameter when non-null.
+        unsafe {
+            abi::write(state, *kept);
+        }
+        true
+    })
 }
 
 /// # Safety
 /// The caller transfers the live handle, or passes null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_sync_report_free(report: *mut SyncReport) {
-    // SAFETY: the caller transfers the handle.
-    unsafe {
-        abi::release(report);
-    }
+    abi::guarded_value(None, || {
+        // SAFETY: the caller transfers the handle.
+        unsafe {
+            abi::release(report);
+        }
+    })
 }

@@ -32,43 +32,50 @@ fn outcome_sync_report<'local>(
     _class: JClass<'local>,
     handle: jlong,
 ) -> Result<JObjectArray<'local>, Error> {
-    let Some(report) = value!(handle).outcome()?.sync_report() else {
-        return Ok(JObjectArray::<JObject>::null());
-    };
-    let domain = Auto::new(env.new_string(report.domain())?);
-    let level: jint = marshal::sync_level(report.level());
-    let ending: jint = marshal::sync_ending(report.ending());
-    let numbers = Auto::new(marshal::longs(env, &[level.into(), ending.into()])?);
-    let replicas = Auto::new(optional_unsigned(
-        env,
-        report.level_replicas().map(u64::from),
-    )?);
-    let cancel_after = Auto::new(optional_unsigned(
-        env,
-        report.cancel_after().map(nervix_client_host::nanos),
-    )?);
-    let partitions = report.partitions();
-    let encoded_partitions = objects(env, partitions.len())?;
-    for (index, partition) in partitions.iter().enumerate() {
-        let encoded = Auto::new(partition_sync(env, partition)?);
-        put(env, &encoded_partitions, index, encoded.as_ref())?;
-    }
-    let encoded_partitions = Auto::new(encoded_partitions);
-    let unsaved = report.unsaved();
-    let encoded_unsaved = objects(env, unsaved.len())?;
-    for (index, entity) in unsaved.iter().enumerate() {
-        let encoded = Auto::new(unsaved_states(env, entity)?);
-        put(env, &encoded_unsaved, index, encoded.as_ref())?;
-    }
-    let encoded_unsaved = Auto::new(encoded_unsaved);
-    let fields = objects(env, 6)?;
-    put(env, &fields, 0, domain.as_ref())?;
-    put(env, &fields, 1, numbers.as_ref())?;
-    put(env, &fields, 2, replicas.as_ref())?;
-    put(env, &fields, 3, cancel_after.as_ref())?;
-    put(env, &fields, 4, encoded_partitions.as_ref())?;
-    put(env, &fields, 5, encoded_unsaved.as_ref())?;
-    Ok(fields)
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let Some(report) = value!(handle).outcome()?.sync_report() else {
+                return Ok(JObjectArray::<JObject>::null());
+            };
+            let domain = Auto::new(env.new_string(report.domain())?);
+            let level: jint = marshal::sync_level(report.level());
+            let ending: jint = marshal::sync_ending(report.ending());
+            let numbers = Auto::new(marshal::longs(env, &[level.into(), ending.into()])?);
+            let replicas = Auto::new(optional_unsigned(
+                env,
+                report.level_replicas().map(u64::from),
+            )?);
+            let cancel_after = Auto::new(optional_unsigned(
+                env,
+                report.cancel_after().map(nervix_client_host::nanos),
+            )?);
+            let partitions = report.partitions();
+            let encoded_partitions = objects(env, partitions.len())?;
+            for (index, partition) in partitions.iter().enumerate() {
+                let encoded = Auto::new(partition_sync(env, partition)?);
+                put(env, &encoded_partitions, index, encoded.as_ref())?;
+            }
+            let encoded_partitions = Auto::new(encoded_partitions);
+            let unsaved = report.unsaved();
+            let encoded_unsaved = objects(env, unsaved.len())?;
+            for (index, entity) in unsaved.iter().enumerate() {
+                let encoded = Auto::new(unsaved_states(env, entity)?);
+                put(env, &encoded_unsaved, index, encoded.as_ref())?;
+            }
+            let encoded_unsaved = Auto::new(encoded_unsaved);
+            let fields = objects(env, 6)?;
+            put(env, &fields, 0, domain.as_ref())?;
+            put(env, &fields, 1, numbers.as_ref())?;
+            put(env, &fields, 2, replicas.as_ref())?;
+            put(env, &fields, 3, cancel_after.as_ref())?;
+            put(env, &fields, 4, encoded_partitions.as_ref())?;
+            put(env, &fields, 5, encoded_unsaved.as_ref())?;
+            Ok(fields)
+        },
+    )
 }
 
 /// One partition as its entity's kind and name, its unit's kind, outcome and counts, its unit's

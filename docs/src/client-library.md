@@ -135,6 +135,15 @@ and the cause from the frame beneath it. The client decides retries, session rec
 uncertainty from those typed contexts, and a caller needs no text to decide either; `{report:#}`
 renders the whole chain for display.
 
+A panic in a task the client runs for the session, such as its exchange reader, an upload's or a
+restore's feeder, or a follower that restores subscriptions, consumers, producers or a clock,
+poisons the session. Every call waiting on the session, the events waits included, and every later
+call on it fails with `ClientError::Fatal`, which names the task, and `Client::poisoned_by` reports
+it. The client never ends the process and installs no panic hook; a panic in a call the application
+itself awaits keeps unwinding into the application, as Rust panics do. A fatal failure is never
+expected, because it is a defect in the client: stop the process once one is reported. The [host
+bindings](./client-host-bindings.md#fatal-client-errors) poison a session the same way.
+
 `ConnectOptions` also owns `retry_backoff` and `retry_max_backoff` (100 ms and 1 s by default),
 `restoration_backoff` and `restoration_max_backoff` (1 s and 30 s), positive subscription
 record/frame retention and aggregate retention multipliers, upload, restore and request frame queue

@@ -71,6 +71,21 @@ fn failure_kind(failure: *mut crate::Failure) -> FailureKind {
     }
 }
 
+#[test]
+fn a_panic_in_a_call_returns_the_fatal_failure_or_a_neutral_value() {
+    let failed = crate::abi::guarded(None, || panic!("injected panic in a fallible call"));
+    assert_eq!(failure_kind(failed), FailureKind::Fatal);
+    let count: u64 = crate::abi::guarded_value(None, || panic!("injected panic in a count"));
+    assert_eq!(count, 0);
+    let flag: bool = crate::abi::guarded_value(None, || panic!("injected panic in a flag"));
+    assert!(!flag);
+    let kind: EventKind = crate::abi::guarded_value(None, || panic!("injected panic in a kind"));
+    assert_eq!(kind, EventKind::Interrupted);
+    let handle: *mut Event =
+        crate::abi::guarded_value(None, || panic!("injected panic in a handle"));
+    assert!(handle.is_null());
+}
+
 fn succeeded(failure: *mut crate::Failure) {
     if failure.is_null() {
         return;

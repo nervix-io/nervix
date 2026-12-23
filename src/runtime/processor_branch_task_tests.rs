@@ -1532,31 +1532,6 @@ async fn scheduled_processor_handoff_reports_an_unavailable_command_receiver() {
     ));
 }
 
-#[nervix_primitives::test]
-async fn scheduled_processor_handoff_reports_a_failed_task_join() {
-    let (commands, mut command_rx) = mpsc::channel(1);
-    let task = nervix_primitives::task::spawn(async move {
-        let Some(ProcessorNodeCommand::Handoff { response }) = command_rx.recv().await else {
-            panic!("scheduled processor must receive its handoff command")
-        };
-        response
-            .send(Vec::new())
-            .expect("handoff receiver must remain while the task responds");
-        panic!("test processor task failure");
-    });
-    let scheduled = scheduled_unit_without_reads(commands, task);
-
-    let error = scheduled
-        .handoff()
-        .await
-        .expect_err("a failed processor task must fail handoff");
-
-    assert!(matches!(
-        error.current_context(),
-        ScheduledNodeHandoffError::TaskJoin
-    ));
-}
-
 mod beside_a_waiting_batch {
     //! A real processor branch answering its commands while one of its batches waits for a
     //! data-path permit: the semaphore the batch's program runs behind is held full, so the batch

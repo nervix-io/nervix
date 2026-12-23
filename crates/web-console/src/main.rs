@@ -1931,6 +1931,15 @@ const THEMES: [ThemeView; 4] = [
     },
 ];
 
+/// The console's own panic endpoint: a panic in the browser reports itself on the browser's
+/// console, and the WebAssembly instance traps and ends.
+#[cfg_attr(
+    nervix_lint,
+    nervix::panic_boundary(
+        process,
+        reason = "the browser console executable installs its own panic hook first"
+    )
+)]
 fn main() {
     console_error_panic_hook::set_once();
     mount_to_body(App);

@@ -46,53 +46,57 @@ impl SyncReport {
 #[pymethods]
 impl SyncReport {
     #[getter]
-    fn domain(&self) -> &str {
-        self.owner.domain()
+    fn domain(&self) -> PyResult<&str> {
+        crate::errors::guarded_value(None, || self.owner.domain())
     }
 
     #[getter]
-    fn level(&self) -> SyncLevel {
-        self.owner.level().into()
+    fn level(&self) -> PyResult<SyncLevel> {
+        crate::errors::guarded_value(None, || self.owner.level().into())
     }
 
     /// How many replicas of each partition the statement named, or `None` for a level that names
     /// no number.
     #[getter]
-    fn level_replicas(&self) -> Option<u32> {
-        self.owner.level_replicas()
+    fn level_replicas(&self) -> PyResult<Option<u32>> {
+        crate::errors::guarded_value(None, || self.owner.level_replicas())
     }
 
     #[getter]
-    fn ending(&self) -> SyncEnding {
-        self.owner.ending().into()
+    fn ending(&self) -> PyResult<SyncEnding> {
+        crate::errors::guarded_value(None, || self.owner.ending().into())
     }
 
     /// The `CANCEL AFTER` that passed, in nanoseconds, or `None` unless it ended the statement.
     #[getter]
-    fn cancel_after_nanos(&self) -> Option<u64> {
-        self.owner.cancel_after().map(host::nanos)
+    fn cancel_after_nanos(&self) -> PyResult<Option<u64>> {
+        crate::errors::guarded_value(None, || self.owner.cancel_after().map(host::nanos))
     }
 
     #[getter]
-    fn partitions(&self) -> Vec<PartitionSync> {
-        self.owner
-            .partitions()
-            .iter()
-            .map(|partition| PartitionSync {
-                partition: partition.clone(),
-            })
-            .collect()
+    fn partitions(&self) -> PyResult<Vec<PartitionSync>> {
+        crate::errors::guarded_value(None, || {
+            self.owner
+                .partitions()
+                .iter()
+                .map(|partition| PartitionSync {
+                    partition: partition.clone(),
+                })
+                .collect()
+        })
     }
 
     #[getter]
-    fn unsaved(&self) -> Vec<UnsavedStates> {
-        self.owner
-            .unsaved()
-            .iter()
-            .map(|entity| UnsavedStates {
-                entity: entity.clone(),
-            })
-            .collect()
+    fn unsaved(&self) -> PyResult<Vec<UnsavedStates>> {
+        crate::errors::guarded_value(None, || {
+            self.owner
+                .unsaved()
+                .iter()
+                .map(|entity| UnsavedStates {
+                    entity: entity.clone(),
+                })
+                .collect()
+        })
     }
 }
 
@@ -105,60 +109,62 @@ pub(crate) struct PartitionSync {
 #[pymethods]
 impl PartitionSync {
     #[getter]
-    fn entity_kind(&self) -> &str {
-        self.partition.entity_kind()
+    fn entity_kind(&self) -> PyResult<&str> {
+        crate::errors::guarded_value(None, || self.partition.entity_kind())
     }
 
     #[getter]
-    fn entity(&self) -> &str {
-        self.partition.entity()
+    fn entity(&self) -> PyResult<&str> {
+        crate::errors::guarded_value(None, || self.partition.entity())
     }
 
     #[getter]
-    fn unit_kind(&self) -> InspectionUnitKind {
-        self.partition.unit_kind().into()
+    fn unit_kind(&self) -> PyResult<InspectionUnitKind> {
+        crate::errors::guarded_value(None, || self.partition.unit_kind().into())
     }
 
     /// The unit's number among the entity's partitions or instances, or `None` for its single unit.
     #[getter]
-    fn unit_index(&self) -> Option<u64> {
-        self.partition.unit_index()
+    fn unit_index(&self) -> PyResult<Option<u64>> {
+        crate::errors::guarded_value(None, || self.partition.unit_index())
     }
 
     /// The server that ran the partition last, or `None` while no server ran it.
     #[getter]
-    fn owner(&self) -> Option<&str> {
-        self.partition.owner()
+    fn owner(&self) -> PyResult<Option<&str>> {
+        crate::errors::guarded_value(None, || self.partition.owner())
     }
 
     /// How many replicas confirmed the partition's whole state at the level.
     #[getter]
-    fn confirmed(&self) -> u32 {
-        self.partition.confirmed
+    fn confirmed(&self) -> PyResult<u32> {
+        crate::errors::guarded_value(None, || self.partition.confirmed)
     }
 
     /// How many replicas had to confirm it.
     #[getter]
-    fn asked(&self) -> u32 {
-        self.partition.asked
+    fn asked(&self) -> PyResult<u32> {
+        crate::errors::guarded_value(None, || self.partition.asked)
     }
 
     #[getter]
-    fn outcome(&self) -> PartitionSyncOutcome {
-        self.partition.outcome().into()
+    fn outcome(&self) -> PyResult<PartitionSyncOutcome> {
+        crate::errors::guarded_value(None, || self.partition.outcome().into())
     }
 
     /// What the partition was waiting for, or `None` unless it was cancelled.
     #[getter]
-    fn waiting_for(&self) -> Option<SyncWait> {
-        let wait = self.partition.waiting_for()?;
-        Some(SyncWait { wait: wait.clone() })
+    fn waiting_for(&self) -> PyResult<Option<SyncWait>> {
+        crate::errors::guarded_value(None, || {
+            let wait = self.partition.waiting_for()?;
+            Some(SyncWait { wait: wait.clone() })
+        })
     }
 
     /// Why the partition can no longer reach the level, or `None` unless it failed.
     #[getter]
-    fn failure(&self) -> Option<SyncFailure> {
-        self.partition.failure().map(Into::into)
+    fn failure(&self) -> PyResult<Option<SyncFailure>> {
+        crate::errors::guarded_value(None, || self.partition.failure().map(Into::into))
     }
 }
 
@@ -171,27 +177,29 @@ pub(crate) struct SyncWait {
 #[pymethods]
 impl SyncWait {
     #[getter]
-    fn kind(&self) -> SyncWaitKind {
-        self.wait.kind().into()
+    fn kind(&self) -> PyResult<SyncWaitKind> {
+        crate::errors::guarded_value(None, || self.wait.kind().into())
     }
 
     /// The states that still had to be saved, or `None` for a wait that names none.
     #[getter]
-    fn states(&self) -> Option<Vec<OwnershipStateComponent>> {
-        self.wait.states().map(listed)
+    fn states(&self) -> PyResult<Option<Vec<OwnershipStateComponent>>> {
+        crate::errors::guarded_value(None, || self.wait.states().map(listed))
     }
 
     /// How many servers keep a copy, or `None` unless the partition waited for more of them.
     #[getter]
-    fn assigned(&self) -> Option<u32> {
-        self.wait.assigned()
+    fn assigned(&self) -> PyResult<Option<u32>> {
+        crate::errors::guarded_value(None, || self.wait.assigned())
     }
 
     /// The servers that had not confirmed their copies, or `None` for a wait that names none.
     #[getter]
-    fn nodes(&self) -> Option<Vec<&str>> {
-        let nodes = self.wait.nodes()?;
-        Some(nodes.iter().map(|node| node.as_str()).collect())
+    fn nodes(&self) -> PyResult<Option<Vec<&str>>> {
+        crate::errors::guarded_value(None, || {
+            let nodes = self.wait.nodes()?;
+            Some(nodes.iter().map(|node| node.as_str()).collect())
+        })
     }
 }
 
@@ -204,17 +212,17 @@ pub(crate) struct UnsavedStates {
 #[pymethods]
 impl UnsavedStates {
     #[getter]
-    fn entity_kind(&self) -> &str {
-        self.entity.entity_kind()
+    fn entity_kind(&self) -> PyResult<&str> {
+        crate::errors::guarded_value(None, || self.entity.entity_kind())
     }
 
     #[getter]
-    fn entity(&self) -> &str {
-        self.entity.entity()
+    fn entity(&self) -> PyResult<&str> {
+        crate::errors::guarded_value(None, || self.entity.entity())
     }
 
     #[getter]
-    fn states(&self) -> Vec<OwnershipStateComponent> {
-        listed(self.entity.states())
+    fn states(&self) -> PyResult<Vec<OwnershipStateComponent>> {
+        crate::errors::guarded_value(None, || listed(self.entity.states()))
     }
 }

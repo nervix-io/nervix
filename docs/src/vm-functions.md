@@ -856,8 +856,8 @@ permit the same way, within their own limit (a statement's deadline, a request's
 lifetime); `RuntimeError::ExecutionNotAdmitted` answers one only when the executor admits no more
 work or its charge is larger than its whole memory class. Permits go to the jobs that asked first,
 so a waiting accepted job takes a freed permit ahead of a later request. An admitted job's
-panic still returns `RuntimeError::ExecutionPanicked`; actual cancellation and evaluation failures
-keep the planned step's existing handling.
+panic ends the process; actual cancellation and evaluation failures keep the planned step's existing
+handling.
 
 The compiling node resolves these admission and cache capabilities once and carries them in the
 compiled program. Set `--vm-inline-row-limit 0` to run every nonempty batch behind the data-path
@@ -1282,10 +1282,11 @@ The injectors:
 - **UDFs.** `nervix-roto`'s `UdfExecutor` answers UDF calls:
   - It receives one call per batch or selection, and masks rows whose required arguments are null
     or already failed.
-  - Every execution that calls a UDF runs behind the node's data-path semaphore, and a panic there
-    is a batch error.
-  - It reports per-row errors as side errors, and fails the batch for a trap, a wrong type or row
-    count, an unexplained null, or a call that returns after its 5-second watchdog.
+  - Every execution that calls a UDF runs behind the node's data-path semaphore. A panic there, in
+    a native function the UDF calls or in the Roto runtime, is a defect of the node and ends its
+    process ([Panics End The Process](./errors-and-diagnostics.md#panics-end-the-process)).
+  - It reports per-row errors as side errors, and fails the batch for a bridge failure, a wrong
+    type or row count, an unexplained null, or a call that returns after its 5-second watchdog.
   - The watchdog is checked only after the call returns. It cannot reclaim a permit from native
     code that never returns, as [User-Defined Functions](./udfs.md) explains.
 

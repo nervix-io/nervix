@@ -4,11 +4,11 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** The invariants that a drain observation acquires what moving work released: a batch
-//!   a node publishes into a relay, a batch a consumer takes from a relay, and a batch a relay's
-//!   owner hands on to its consumer are each visible to an observation that saw the move's source
-//!   let the batch go, a message a force flush resumed is visible to an observation that saw the
-//!   flush complete, and a batch that reached what a node keeps until a flush is counted for an
-//!   observation made after it did.
+//!   a node publishes into a relay, a batch a consumer takes from a relay, a batch a relay's owner
+//!   hands on to its consumer, and a row an ingestor takes in from a read are each visible to an
+//!   observation that saw the move's source let it go, a message a force flush resumed is visible
+//!   to an observation that saw the flush complete, and a batch that reached what a node keeps
+//!   until a flush is counted for an observation made after it did.
 //! - **Depends on.** The production observation order, relay fan-out and transit, node quiesce
 //!   counters, and the Loom runner of `nervix-model-harness`.
 //! - **Must not know.** What the work is, which relay or node holds it, or why the node drains.
@@ -29,6 +29,7 @@ use nervix_model_harness::{
     InvariantId,
     loom::{explore, spawn},
 };
+use nervix_models::{IngestorEntityKind, KafkaIngestorEntity, Unit};
 use nervix_primitives::{
     sync::{
         Arc,
@@ -38,12 +39,15 @@ use nervix_primitives::{
 };
 
 use super::{
-    LocalDomainDrainStatus, NodeQuiesceWorkGuard, OneRelayAndNode, OutputBufferQuiesceGauge, domain,
+    IngestQuiesceMode, IngestorQuiesceCause, IngestorQuiesceControl, LocalDomainDrainStatus,
+    NodeQuiesceWorkGuard, OneRelayAndNode, OutputBufferQuiesceGauge, RuntimeMetrics, domain,
+    ingestor_quiesce::IngestorLoopRead, named,
 };
 
 const MOVING_BATCH: InvariantId = InvariantId::new("runtime.local-drain.moving-batch");
 const TAKEN_BATCH: InvariantId = InvariantId::new("runtime.local-drain.taken-batch");
 const HANDED_ON_BATCH: InvariantId = InvariantId::new("runtime.local-drain.handed-on-batch");
+const TAKEN_IN_ROW: InvariantId = InvariantId::new("runtime.local-drain.taken-in-row");
 const HANDOFF_FLUSH_COMPLETION: InvariantId =
     InvariantId::new("runtime.ownership-handoff.flush-completion");
 const FLUSH_COMPLETION: InvariantId = InvariantId::new("runtime.local-drain.flush-completion");
@@ -116,6 +120,44 @@ fn loom_a_batch_its_owner_hands_on_while_a_drain_observes_is_never_missing_from_
             "a drain observation reported no work while a relay handed a batch on to its consumer"
         );
         drop(consumer);
+    });
+}
+
+#[test]
+fn loom_a_row_an_ingestor_takes_in_while_a_drain_observes_is_never_missing_from_it() {
+    explore(TAKEN_IN_ROW, || {
+        let metrics = RuntimeMetrics::default();
+        let metric_labels = metrics.register_ingestor_quiesce(
+            &domain("default"),
+            &named("orders_in"),
+            Unit::SINGLE,
+            None,
+            IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic),
+        );
+        let control = Arc::new(IngestorQuiesceControl::new(
+            IngestQuiesceMode::Suspend,
+            metrics,
+            metric_labels,
+        ));
+        let sources = Arc::new(OneRelayAndNode::behind_ingestor(Arc::clone(&control)));
+        let mut read = IngestorLoopRead::none_underway(Arc::clone(&control));
+        assert!(read.begin(), "an ingestor that nothing quiesces reads");
+        control.engage(IngestorQuiesceCause::Shutdown);
+        let counters = Arc::clone(&sources.counters);
+        let taking_in = spawn(move || {
+            let in_hand = NodeQuiesceWorkGuard::begin(counters);
+            read.end();
+            in_hand
+        });
+        let status = LocalDomainDrainStatus::observe(domain("default"), &*sources);
+        let in_hand = taking_in
+            .join()
+            .assured("the reading side only takes one row in and ends its read");
+        assert!(
+            status.holds_admitted_work(),
+            "a drain observation reported no work while an ingestor took a row in from its read"
+        );
+        drop(in_hand);
     });
 }
 

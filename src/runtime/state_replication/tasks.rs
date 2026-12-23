@@ -136,7 +136,7 @@ impl StateSnapshotTasks {
             .or_insert_with(closed_domain_tracker);
         let task = domain_tasks.track_future(task);
         drop(domain_tasks);
-        self.tracker.spawn(task)
+        nervix_primitives::task::spawn(self.tracker.track_future(task))
     }
 
     /// Start `writer`, the checkpoint writer of the `state` a placement of `domain` keeps, with the

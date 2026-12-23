@@ -33,19 +33,23 @@ impl DropReport {
         Self { owner }
     }
 
-    fn entities(&self) -> RArray {
-        let ruby = Ruby::get().assured("a native Ruby getter holds the GVL");
-        ruby.ary_from_iter(self.owner.entities().iter().map(|entity| DroppedEntity {
-            entity: entity.clone(),
-        }))
+    fn entities(&self) -> Result<RArray, Error> {
+        crate::errors::guarded_value(None, || {
+            let ruby = Ruby::get().assured("a native Ruby getter holds the GVL");
+            ruby.ary_from_iter(self.owner.entities().iter().map(|entity| DroppedEntity {
+                entity: entity.clone(),
+            }))
+        })
     }
 
-    fn unreported(&self) -> Vec<String> {
-        self.owner
-            .unreported()
-            .iter()
-            .map(|node| node.to_string())
-            .collect()
+    fn unreported(&self) -> Result<Vec<String>, Error> {
+        crate::errors::guarded_value(None, || {
+            self.owner
+                .unreported()
+                .iter()
+                .map(|node| node.to_string())
+                .collect()
+        })
     }
 }
 
@@ -56,21 +60,23 @@ struct DroppedEntity {
 }
 
 impl DroppedEntity {
-    fn kind(&self) -> &str {
-        self.entity.kind()
+    fn kind(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.entity.kind())
     }
 
-    fn name(&self) -> &str {
-        self.entity.name()
+    fn name(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.entity.name())
     }
 
     fn discarded(&self) -> Result<RHash, Error> {
-        let ruby = Ruby::get().assured("a native Ruby getter holds the GVL");
-        let discarded = ruby.hash_new();
-        for work in self.entity.discarded() {
-            discarded.aset(enums::DiscardedWorkKind::code(work.kind), work.items)?;
-        }
-        Ok(discarded)
+        crate::errors::guarded(None, || {
+            let ruby = Ruby::get().assured("a native Ruby getter holds the GVL");
+            let discarded = ruby.hash_new();
+            for work in self.entity.discarded() {
+                discarded.aset(enums::DiscardedWorkKind::code(work.kind), work.items)?;
+            }
+            Ok(discarded)
+        })
     }
 }
 
@@ -85,28 +91,32 @@ impl StopReport {
         Self { owner }
     }
 
-    fn domain(&self) -> &str {
-        self.owner.domain()
+    fn domain(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.owner.domain())
     }
 
-    fn ending(&self) -> i32 {
-        enums::StopEnding::code(self.owner.ending())
+    fn ending(&self) -> Result<i32, Error> {
+        crate::errors::guarded_value(None, || enums::StopEnding::code(self.owner.ending()))
     }
 
-    fn enforcing_request(&self) -> Option<&str> {
-        self.owner
-            .enforcing_request()
-            .map(|reference| reference.as_str())
-    }
-
-    fn nodes(&self) -> RArray {
-        let ruby = Ruby::get().assured("a native Ruby getter holds the GVL");
-        ruby.ary_from_iter(
+    fn enforcing_request(&self) -> Result<Option<&str>, Error> {
+        crate::errors::guarded_value(None, || {
             self.owner
-                .nodes()
-                .iter()
-                .map(|node| StopNode { node: node.clone() }),
-        )
+                .enforcing_request()
+                .map(|reference| reference.as_str())
+        })
+    }
+
+    fn nodes(&self) -> Result<RArray, Error> {
+        crate::errors::guarded_value(None, || {
+            let ruby = Ruby::get().assured("a native Ruby getter holds the GVL");
+            ruby.ary_from_iter(
+                self.owner
+                    .nodes()
+                    .iter()
+                    .map(|node| StopNode { node: node.clone() }),
+            )
+        })
     }
 }
 
@@ -117,14 +127,16 @@ struct StopNode {
 }
 
 impl StopNode {
-    fn node(&self) -> &str {
-        self.node.node()
+    fn node(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.node.node())
     }
 
-    fn cuts(&self) -> Option<RArray> {
-        let cuts = self.node.cuts()?;
-        let ruby = Ruby::get().assured("a native Ruby getter holds the GVL");
-        Some(ruby.ary_from_iter(cuts.iter().map(|cut| StopCut { cut: cut.clone() })))
+    fn cuts(&self) -> Result<Option<RArray>, Error> {
+        crate::errors::guarded_value(None, || {
+            let cuts = self.node.cuts()?;
+            let ruby = Ruby::get().assured("a native Ruby getter holds the GVL");
+            Some(ruby.ary_from_iter(cuts.iter().map(|cut| StopCut { cut: cut.clone() })))
+        })
     }
 }
 
@@ -135,24 +147,24 @@ struct StopCut {
 }
 
 impl StopCut {
-    fn entity_kind(&self) -> &str {
-        self.cut.entity_kind()
+    fn entity_kind(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.cut.entity_kind())
     }
 
-    fn entity(&self) -> &str {
-        self.cut.entity()
+    fn entity(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.cut.entity())
     }
 
-    fn kind(&self) -> i32 {
-        enums::StopCutKind::code(self.cut.kind)
+    fn kind(&self) -> Result<i32, Error> {
+        crate::errors::guarded_value(None, || enums::StopCutKind::code(self.cut.kind))
     }
 
-    fn reason(&self) -> i32 {
-        enums::StopCutReason::code(self.cut.reason)
+    fn reason(&self) -> Result<i32, Error> {
+        crate::errors::guarded_value(None, || enums::StopCutReason::code(self.cut.reason))
     }
 
-    fn items(&self) -> u64 {
-        self.cut.items
+    fn items(&self) -> Result<u64, Error> {
+        crate::errors::guarded_value(None, || self.cut.items)
     }
 }
 

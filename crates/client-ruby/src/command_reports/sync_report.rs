@@ -37,43 +37,47 @@ impl SyncReport {
         Self { owner }
     }
 
-    fn domain(&self) -> &str {
-        self.owner.domain()
+    fn domain(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.owner.domain())
     }
 
-    fn level(&self) -> i32 {
-        enums::SyncLevel::code(self.owner.level())
+    fn level(&self) -> Result<i32, Error> {
+        crate::errors::guarded_value(None, || enums::SyncLevel::code(self.owner.level()))
     }
 
-    fn level_replicas(&self) -> Option<u32> {
-        self.owner.level_replicas()
+    fn level_replicas(&self) -> Result<Option<u32>, Error> {
+        crate::errors::guarded_value(None, || self.owner.level_replicas())
     }
 
-    fn ending(&self) -> i32 {
-        enums::SyncEnding::code(self.owner.ending())
+    fn ending(&self) -> Result<i32, Error> {
+        crate::errors::guarded_value(None, || enums::SyncEnding::code(self.owner.ending()))
     }
 
-    fn cancel_after_nanos(&self) -> Option<u64> {
-        self.owner.cancel_after().map(host::nanos)
+    fn cancel_after_nanos(&self) -> Result<Option<u64>, Error> {
+        crate::errors::guarded_value(None, || self.owner.cancel_after().map(host::nanos))
     }
 
-    fn partitions(&self) -> RArray {
-        let ruby = Ruby::get().assured("a native Ruby getter holds the GVL");
-        ruby.ary_from_iter(
-            self.owner
-                .partitions()
-                .iter()
-                .map(|partition| PartitionSync {
-                    partition: partition.clone(),
-                }),
-        )
+    fn partitions(&self) -> Result<RArray, Error> {
+        crate::errors::guarded_value(None, || {
+            let ruby = Ruby::get().assured("a native Ruby getter holds the GVL");
+            ruby.ary_from_iter(
+                self.owner
+                    .partitions()
+                    .iter()
+                    .map(|partition| PartitionSync {
+                        partition: partition.clone(),
+                    }),
+            )
+        })
     }
 
-    fn unsaved(&self) -> RArray {
-        let ruby = Ruby::get().assured("a native Ruby getter holds the GVL");
-        ruby.ary_from_iter(self.owner.unsaved().iter().map(|entity| UnsavedStates {
-            entity: entity.clone(),
-        }))
+    fn unsaved(&self) -> Result<RArray, Error> {
+        crate::errors::guarded_value(None, || {
+            let ruby = Ruby::get().assured("a native Ruby getter holds the GVL");
+            ruby.ary_from_iter(self.owner.unsaved().iter().map(|entity| UnsavedStates {
+                entity: entity.clone(),
+            }))
+        })
     }
 }
 
@@ -84,45 +88,53 @@ struct PartitionSync {
 }
 
 impl PartitionSync {
-    fn entity_kind(&self) -> &str {
-        self.partition.entity_kind()
+    fn entity_kind(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.partition.entity_kind())
     }
 
-    fn entity(&self) -> &str {
-        self.partition.entity()
+    fn entity(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.partition.entity())
     }
 
-    fn unit_kind(&self) -> i32 {
-        enums::InspectionUnitKind::code(self.partition.unit_kind())
+    fn unit_kind(&self) -> Result<i32, Error> {
+        crate::errors::guarded_value(None, || {
+            enums::InspectionUnitKind::code(self.partition.unit_kind())
+        })
     }
 
-    fn unit_index(&self) -> Option<u64> {
-        self.partition.unit_index()
+    fn unit_index(&self) -> Result<Option<u64>, Error> {
+        crate::errors::guarded_value(None, || self.partition.unit_index())
     }
 
-    fn owner(&self) -> Option<&str> {
-        self.partition.owner()
+    fn owner(&self) -> Result<Option<&str>, Error> {
+        crate::errors::guarded_value(None, || self.partition.owner())
     }
 
-    fn confirmed(&self) -> u32 {
-        self.partition.confirmed
+    fn confirmed(&self) -> Result<u32, Error> {
+        crate::errors::guarded_value(None, || self.partition.confirmed)
     }
 
-    fn asked(&self) -> u32 {
-        self.partition.asked
+    fn asked(&self) -> Result<u32, Error> {
+        crate::errors::guarded_value(None, || self.partition.asked)
     }
 
-    fn outcome(&self) -> i32 {
-        enums::PartitionSyncOutcome::code(self.partition.outcome())
+    fn outcome(&self) -> Result<i32, Error> {
+        crate::errors::guarded_value(None, || {
+            enums::PartitionSyncOutcome::code(self.partition.outcome())
+        })
     }
 
-    fn waiting_for(&self) -> Option<SyncWait> {
-        let wait = self.partition.waiting_for()?;
-        Some(SyncWait { wait: wait.clone() })
+    fn waiting_for(&self) -> Result<Option<SyncWait>, Error> {
+        crate::errors::guarded_value(None, || {
+            let wait = self.partition.waiting_for()?;
+            Some(SyncWait { wait: wait.clone() })
+        })
     }
 
-    fn failure(&self) -> Option<i32> {
-        self.partition.failure().map(enums::SyncFailure::code)
+    fn failure(&self) -> Result<Option<i32>, Error> {
+        crate::errors::guarded_value(None, || {
+            self.partition.failure().map(enums::SyncFailure::code)
+        })
     }
 }
 
@@ -133,21 +145,23 @@ struct SyncWait {
 }
 
 impl SyncWait {
-    fn kind(&self) -> i32 {
-        enums::SyncWaitKind::code(self.wait.kind())
+    fn kind(&self) -> Result<i32, Error> {
+        crate::errors::guarded_value(None, || enums::SyncWaitKind::code(self.wait.kind()))
     }
 
-    fn states(&self) -> Option<Vec<i32>> {
-        self.wait.states().map(codes)
+    fn states(&self) -> Result<Option<Vec<i32>>, Error> {
+        crate::errors::guarded_value(None, || self.wait.states().map(codes))
     }
 
-    fn assigned(&self) -> Option<u32> {
-        self.wait.assigned()
+    fn assigned(&self) -> Result<Option<u32>, Error> {
+        crate::errors::guarded_value(None, || self.wait.assigned())
     }
 
-    fn nodes(&self) -> Option<Vec<String>> {
-        let nodes = self.wait.nodes()?;
-        Some(nodes.iter().map(|node| node.to_string()).collect())
+    fn nodes(&self) -> Result<Option<Vec<String>>, Error> {
+        crate::errors::guarded_value(None, || {
+            let nodes = self.wait.nodes()?;
+            Some(nodes.iter().map(|node| node.to_string()).collect())
+        })
     }
 }
 
@@ -158,16 +172,16 @@ struct UnsavedStates {
 }
 
 impl UnsavedStates {
-    fn entity_kind(&self) -> &str {
-        self.entity.entity_kind()
+    fn entity_kind(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.entity.entity_kind())
     }
 
-    fn entity(&self) -> &str {
-        self.entity.entity()
+    fn entity(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.entity.entity())
     }
 
-    fn states(&self) -> Vec<i32> {
-        codes(self.entity.states())
+    fn states(&self) -> Result<Vec<i32>, Error> {
+        crate::errors::guarded_value(None, || codes(self.entity.states()))
     }
 }
 
