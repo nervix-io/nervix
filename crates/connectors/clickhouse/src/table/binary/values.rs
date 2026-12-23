@@ -105,11 +105,14 @@ fn native_type(data_type: &DataType) -> Option<TypeDesc> {
         DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => {
             let decimal = DecimalType::of_arrow(data_type)?;
             let precision = decimal.precision();
-            let size = match precision {
-                ..=DECIMAL32_PRECISION => DecimalSize::Bits32,
-                ..=DECIMAL64_PRECISION => DecimalSize::Bits64,
-                ..=DECIMAL128_PRECISION => DecimalSize::Bits128,
-                _ => DecimalSize::Bits256,
+            let size = if precision <= DECIMAL32_PRECISION {
+                DecimalSize::Bits32
+            } else if precision <= DECIMAL64_PRECISION {
+                DecimalSize::Bits64
+            } else if precision <= DECIMAL128_PRECISION {
+                DecimalSize::Bits128
+            } else {
+                DecimalSize::Bits256
             };
             TypeDesc::Decimal {
                 precision,
