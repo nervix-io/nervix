@@ -119,7 +119,43 @@ burst_load_produce stand-in chaos_stand_in "${tmp_dir}/payloads.ndjson" one-by-o
 cmp -s "${tmp_dir}/payloads.ndjson" "${topic_file}" || fail 'a one-by-one burst changed its payloads or their order'
 jq -e -s '.[2].arrival == "one-by-one" and .[0].arrival == "at-once" and .[2].producer_exit == 0' \
     "${artifact_dir}/traffic/stand-in-bursts.ndjson" >/dev/null || fail 'a burst does not record how its payloads arrived'
-unset -f kcat compose topic_end_offset epoch_ms update_manifest
+# What the broker's tool says of a group: the offset it committed, "-" for a reader that committed
+# nothing yet, and one of two sentences for a group without readers that never committed. A tool that
+# failed or said anything else tells nothing about the group.
+broker_offset_query() {
+    printf '%s\n' "${group_answer}"
+    return "${group_status}"
+}
+group_status=0
+group_rows() {
+    printf '\nGROUP  TOPIC  PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG  CONSUMER-ID  HOST  CLIENT-ID\n'
+    printf 'readers  another  0  7  9  2  -  -  -\n'
+    printf 'readers  chaos_stand_in  1  5  9  4  -  -  -\n'
+    printf 'readers  chaos_stand_in  0  %s  9  -  -  -  -\n' "$1"
+}
+committed_as() {
+    local expected="$1"
+    local committed
+    committed="$(burst_load_committed readers chaos_stand_in)" || fail "the position of a group was refused: ${group_answer}"
+    [[ "${committed}" == "${expected}" ]] || fail "a group that committed ${expected} was read as ${committed}: ${group_answer}"
+}
+group_answer="$(group_rows 3)"
+committed_as 3
+group_answer="Consumer group 'readers' has no active members.$(group_rows 9)"
+committed_as 9
+group_answer="$(group_rows -)"
+committed_as -1
+group_answer=$'\nConsumer group \'readers\' has no active members.'
+committed_as -1
+group_answer=$'\nError: Consumer group \'readers\' does not exist.'
+committed_as -1
+for group_answer in '' "Error: Consumer group 'others' does not exist." 'Error: Executing consumer group command failed due to a timeout'; do
+    ! burst_load_committed readers chaos_stand_in >/dev/null || fail "an answer that says nothing of the group was read: ${group_answer}"
+done
+group_answer="$(group_rows 3)"
+group_status=1
+! burst_load_committed readers chaos_stand_in >/dev/null || fail 'the position of a failed query was read'
+unset -f kcat compose topic_end_offset epoch_ms update_manifest broker_offset_query
 
 # --- The negative-outcome counters ---------------------------------------------------------------
 

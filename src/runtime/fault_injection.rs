@@ -19,7 +19,8 @@ use std::{net::SocketAddr, time::Duration};
 #[cfg(not(feature = "testing"))]
 use nervix_models::{
     ClusterNodeIncarnation, ClusterNodeName, DomainName, DomainNodeRef, DomainNodeUnitRef,
-    EmitterName, IngestorName, ModelKind, ModelName, NodeRef, RelayName, Unit,
+    EmitterName, IngestorName, ModelKind, ModelName, NodeRef, RelayName, RemoteAckRegistration,
+    Unit,
 };
 
 #[cfg(not(feature = "testing"))]
@@ -287,6 +288,20 @@ impl ConfiguredFaultInjection {
         _registrar: &ClusterNodeName,
     ) -> bool {
         false
+    }
+
+    pub(in crate::runtime) async fn hold_unsent_remote_acknowledgement_if_armed(
+        &self,
+        _resolver: &ClusterNodeName,
+        _record: &RemoteAckRegistration,
+    ) {
+    }
+
+    pub(in crate::runtime) async fn hold_unapplied_remote_acknowledgement_if_armed(
+        &self,
+        _resolver: &ClusterNodeName,
+        _resolved: &RemoteAckRegistration,
+    ) {
     }
 
     pub(in crate::runtime) fn registrar_live_view_override(

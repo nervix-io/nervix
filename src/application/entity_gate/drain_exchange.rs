@@ -317,8 +317,8 @@ impl Drop for RegisteredQuestion {
 }
 
 /// When a coordinator asks a node again after the node's question ended without an answer.
-/// Nothing is asked again on a timer: the operation's own ceiling ends a wait for an event that
-/// never comes.
+/// Nothing is asked again on a timer. An operation with a ceiling ends a wait for an event that
+/// never comes by it, and a statement that changes state ends one when it is cancelled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::application) enum AskAgain {
     /// At once.
