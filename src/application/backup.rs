@@ -314,6 +314,35 @@ struct StateInventory {
     sections: Vec<CapturedSectionInventory>,
 }
 
+/// What the scheduled state owners of one cut answered.
+#[derive(Default)]
+struct OwnerCaptures {
+    /// Every owner that was asked, with the sections it reported. One that failed reported none and
+    /// can hold what it staged all the same, when only its answer was lost.
+    inventories: Vec<StateInventory>,
+    /// Why the cut lacks an owner's state: the first owner's failure, or the refusal that kept every
+    /// owner from being asked. An owner logs its own failure, so the others are not kept.
+    failure: Option<Report<BackupError>>,
+}
+
+impl OwnerCaptures {
+    /// A cut that asked no owner.
+    fn refused(failure: Report<BackupError>) -> Self {
+        Self {
+            inventories: Vec::new(),
+            failure: Some(failure),
+        }
+    }
+
+    /// What every owner staged, for a cut nothing can change while they capture it.
+    fn complete(self) -> error_stack::Result<Vec<StateInventory>, BackupError> {
+        match self.failure {
+            Some(failure) => Err(failure),
+            None => Ok(self.inventories),
+        }
+    }
+}
+
 impl SessionServiceImpl {
     /// Executes the admitted `backup` that `execution` records, and reports the archive it
     /// assembled.
@@ -608,7 +637,8 @@ impl SessionServiceImpl {
                 progress.enter_within(CutPhase::OwnerCapture, deadline)?;
                 let inventories = self
                     .capture_owner_state(domain, &before_cut, CaptureHold::Stopped, deadline)
-                    .await?;
+                    .await
+                    .complete()?;
                 progress.ensure_within(deadline)?;
                 progress.log_completed();
                 return Ok((
@@ -693,7 +723,8 @@ impl SessionServiceImpl {
                     progress.enter_within(CutPhase::OwnerCapture, deadline)?;
                     let inventories = self
                         .capture_owner_state(domain, &capture, CaptureHold::Quiesced, deadline)
-                        .await;
+                        .await
+                        .complete();
                     let inventories = match inventories {
                         Ok(inventories) => inventories,
                         Err(error) => {
@@ -888,33 +919,33 @@ impl SessionServiceImpl {
         capture: &ConfigurationCapture,
         hold: CaptureHold,
         deadline: nervix_primitives::time::Instant,
-    ) -> error_stack::Result<Vec<StateInventory>, BackupError> {
+    ) -> OwnerCaptures {
         let reach = CutReach::of(capture.schedule.domain(domain));
         if let Some(entity) = reach.unplaced_state() {
-            return Err(Report::new(BackupError::state_unplaced(domain, entity)));
+            return OwnerCaptures::refused(Report::new(BackupError::state_unplaced(
+                domain, entity,
+            )));
         }
         let live = self.cut_live_nodes().await;
         if let Some(unreached) = reach.unreached_state_owner(&live) {
-            return Err(Report::new(BackupError::state_owner_unreachable(
+            return OwnerCaptures::refused(Report::new(BackupError::state_owner_unreachable(
                 domain, unreached,
             )));
         }
         let owners: BTreeSet<ClusterNodeName> = reach.state_owners().cloned().collect();
         let revision = capture.applied.index;
         let quiesced = hold.is_quiesced();
-        let coordination = self
-            .inner
-            .interconnect
-            .next_coordination_identity()
-            .map_err(|error| {
-                error.change_context(BackupError::CaptureDomain {
+        let coordination = match self.inner.interconnect.next_coordination_identity() {
+            Ok(coordination) => coordination,
+            Err(error) => {
+                return OwnerCaptures::refused(error.change_context(BackupError::CaptureDomain {
                     domain: domain.clone(),
                     reason: "capture coordination allocation failed".to_string(),
-                })
-            })?;
-        let results = futures_util::future::join_all(owners.into_iter().map(|node| {
+                }));
+            }
+        };
+        let results = futures_util::future::join_all(owners.iter().map(|node| {
             let coordination = coordination.clone();
-            let domain = domain.clone();
             async move {
                 let mut progress = CutProgress::at(
                     domain.clone(),
@@ -935,14 +966,14 @@ impl SessionServiceImpl {
                     revision,
                     quiesced,
                 };
-                let captured = if &node == self.inner.consensus.local_node_id() {
-                    self.handle_backup_capture_request(&node, capture_request)
+                let captured = if node == self.inner.consensus.local_node_id() {
+                    self.handle_backup_capture_request(node, capture_request)
                         .await
                 } else {
                     self.inner
                         .interconnect
                         .request_by(
-                            &node,
+                            node,
                             capture_request,
                             nervix_interconnect::ExchangeDeadline::OperationCeiling(deadline),
                         )
@@ -952,17 +983,17 @@ impl SessionServiceImpl {
                 captured.change_context_lazy(|| failed("owner capture failed"))?;
                 progress.enter_within(CutPhase::OwnerInventory, deadline)?;
                 let inventory_request = CaptureInventoryRequest {
-                    coordination: coordination.clone(),
+                    coordination,
                     domain: domain.clone(),
                 };
-                let inventory = if &node == self.inner.consensus.local_node_id() {
-                    self.handle_backup_inventory_request(&node, inventory_request)
+                let inventory = if node == self.inner.consensus.local_node_id() {
+                    self.handle_backup_inventory_request(node, inventory_request)
                         .await
                 } else {
                     self.inner
                         .interconnect
                         .request_by(
-                            &node,
+                            node,
                             inventory_request,
                             nervix_interconnect::ExchangeDeadline::OperationCeiling(deadline),
                         )
@@ -973,16 +1004,29 @@ impl SessionServiceImpl {
                     inventory.change_context_lazy(|| failed("owner inventory failed"))?;
                 progress.ensure_within(deadline)?;
                 progress.log_completed();
-                Ok::<_, Report<BackupError>>(StateInventory {
-                    node,
-                    coordination,
-                    domain,
-                    sections,
-                })
+                Ok::<_, Report<BackupError>>(sections)
             }
         }))
         .await;
-        results.into_iter().collect()
+        let mut captures = OwnerCaptures::default();
+        for (node, result) in owners.into_iter().zip(results) {
+            let sections = match result {
+                Ok(sections) => sections,
+                Err(failure) => {
+                    if captures.failure.is_none() {
+                        captures.failure = Some(failure);
+                    }
+                    Vec::new()
+                }
+            };
+            captures.inventories.push(StateInventory {
+                node,
+                coordination: coordination.clone(),
+                domain: domain.clone(),
+                sections,
+            });
+        }
+        captures
     }
 
     /// Fetches one owner-staged section over the bulk pool, staging and verifying it before its

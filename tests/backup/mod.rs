@@ -31,6 +31,7 @@ mod cleanup;
 mod cli_lifecycle;
 pub(crate) mod client_inspection;
 pub(crate) mod console;
+mod copy_order;
 mod cut_diagnostics;
 mod delivery;
 mod fidelity;
@@ -494,45 +495,6 @@ fn when_backup_drain_pause_released(world: &mut ScenarioWorld, raw_domain: Strin
     world
         .fault_injection
         .release_backup_cut_pause(&domain, BackupCutBoundary::Drain);
-}
-
-/// Every owner a cut of the domain asks for its state waits there, one a repeated cut asks again
-/// included, until the scenario releases them.
-#[given(
-    expr = "the owners in domain {string} will pause a backup between their schedule and their \
-            state"
-)]
-fn given_backup_owners_pause(world: &mut ScenarioWorld, raw_domain: String) {
-    let domain = scenario_domain(world, &raw_domain);
-    world
-        .fault_injection
-        .pause_backup_cut_on(domain, BackupCutBoundary::OwnerCapture);
-}
-
-#[then(
-    expr = "an owner in domain {string} has read its schedule for a backup and none of its state"
-)]
-async fn then_backup_owner_paused(world: &mut ScenarioWorld, raw_domain: String) {
-    let domain = scenario_domain(world, &raw_domain);
-    // The owner reaches this pause after it applied the cut's revision, which a loaded runner
-    // delays; the wait ends as soon as the pause is reached.
-    nervix_primitives::time::timeout(
-        Duration::from_secs(120),
-        world
-            .fault_injection
-            .wait_for_backup_cut_pause(&domain, BackupCutBoundary::OwnerCapture),
-    )
-    .await
-    .expect("an owner reads its schedule and reaches the pause before it reads its state");
-}
-
-/// Every owner waiting before it reads its state continues, and every later one passes.
-#[when(expr = "the owners in domain {string} go on to back up their state")]
-fn when_backup_owners_released(world: &mut ScenarioWorld, raw_domain: String) {
-    let domain = scenario_domain(world, &raw_domain);
-    world
-        .fault_injection
-        .release_backup_cut_pause(&domain, BackupCutBoundary::OwnerCapture);
 }
 
 #[then("the background CLI backup finishes")]

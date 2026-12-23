@@ -416,9 +416,10 @@ impl SessionServiceImpl {
             #[cfg(feature = "testing")]
             self.inner
                 .runtime
-                .pause_backup_cut_if_armed(
+                .pause_backup_copy_if_armed(
                     &request.domain,
-                    crate::fault_injection::BackupCutBoundary::OwnerCapture,
+                    self.inner.consensus.local_node_id(),
+                    crate::fault_injection::BackupCopyBoundary::Start,
                 )
                 .await;
             // The cut keeps what it captured while it stages it, and staging takes more of the same
@@ -494,6 +495,15 @@ impl SessionServiceImpl {
                 );
             }
             self.announce_backup_stage();
+            #[cfg(feature = "testing")]
+            self.inner
+                .runtime
+                .pause_backup_copy_if_armed(
+                    &request.domain,
+                    self.inner.consensus.local_node_id(),
+                    crate::fault_injection::BackupCopyBoundary::End,
+                )
+                .await;
             Ok(())
         }
         .await;

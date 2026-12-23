@@ -3,7 +3,8 @@
 //! Layer: control plane.
 //! - **Owns.** Having a domain's owners capture it for a live cut again until the domain's committed
 //!   records were the same before and after their captures, within the one budget all the attempts
-//!   share, and releasing what an attempt staged that a write overtook.
+//!   share, judging an owner's failure by the same comparison, and releasing what an attempt staged
+//!   that does not become the cut.
 //! - **Depends on.** The committed records of the domain and their strict read, the capture of the
 //!   domain's scheduled state owners, and the domain drain timeout.
 //! - **Must not know.** What an owner stages or how it reads it, how sections travel, or how the
@@ -12,9 +13,10 @@
 //! A live cut holds no lease, so a reset, a move, a stop or any other change of the domain can commit
 //! while its owners read. An owner that applied such a change stages what it found then: an ended
 //! lifetime's state, an older copy of a unit that moved away, or nothing of a relay whose rows left
-//! memory. Every owner captures at least the revision the attempt began with, and nothing an owner
-//! applied is newer than the strict read that ends the attempt. Equal records at both ends therefore
-//! mean that each owner captured the domain as that one schedule places it.
+//! memory; or it fails, because the task or partition it asks is gone. Every owner captures at least
+//! the revision the attempt began with, and nothing an owner applied is newer than the strict read
+//! that ends the attempt. Equal records at both ends therefore mean that each owner captured the
+//! domain as that one schedule places it, or failed for a reason of its own.
 
 #![cfg_attr(
     nervix_lint,
@@ -25,13 +27,13 @@
 )]
 
 use error_stack::{Report, ResultExt as _};
-use nervix_consensus::ConfigurationCapture;
+use nervix_consensus::{ConfigurationCapture, DomainReadConflict, DomainRecords};
 use nervix_models::{CommandExecutionReference, DomainName, Timestamp};
 use nervix_primitives::time::{Instant, timeout_at};
 use tracing::info;
 
 use super::{
-    BackupError, CaptureHold, StateInventory,
+    BackupError, CaptureHold, OwnerCaptures, StateInventory,
     cut_progress::{CaptureContext, CutPhase, CutProgress},
 };
 use crate::application::{domain_clock::current_timestamp, session_service::SessionServiceImpl};
@@ -42,6 +44,16 @@ pub(super) struct LiveCapture {
     pub(super) configuration: ConfigurationCapture,
     pub(super) captured_at: Timestamp,
     pub(super) inventories: Vec<StateInventory>,
+}
+
+/// What one attempt came to.
+enum Attempt {
+    /// The domain held still and every owner captured its state.
+    Complete,
+    /// The domain changed, so what its owners answered says nothing about it.
+    Overtaken(DomainReadConflict),
+    /// The cut ends with this failure.
+    Failed(Report<BackupError>),
 }
 
 impl SessionServiceImpl {
@@ -78,57 +90,39 @@ impl SessionServiceImpl {
             }
             let captured_at = current_timestamp();
             progress.enter_within(CutPhase::OwnerCapture, deadline)?;
-            let captured = self
+            let OwnerCaptures {
+                inventories,
+                failure,
+            } = self
                 .capture_owner_state(domain, &configuration, CaptureHold::Live, deadline)
                 .await;
-            let inventories = match captured {
-                Ok(inventories) => inventories,
-                Err(error) => {
-                    if Instant::now() >= deadline {
-                        return Err(error.change_context(progress.timeout()));
-                    }
-                    return Err(error);
-                }
-            };
-            progress.enter(CutPhase::DomainRecheck);
-            let confirmed = nervix_primitives::declare_timer!(
-                deadline,
-                "The recheck of the domain spends the live cut's own budget",
-                timeout_at(
-                    deadline,
-                    self.inner.consensus.confirmed_domain_records(domain)
-                )
-            )
-            .await;
-            let after = match confirmed {
-                Ok(Ok(after)) => after,
-                Ok(Err(error)) => {
-                    // The read ends without an answer only with the leader's tenure, and the next
-                    // leader takes the backup.
-                    self.release_captured_sections(&inventories).await;
-                    return Err(error.change_context(BackupError::CoordinatorChanged {
-                        domain: domain.clone(),
-                    }));
-                }
-                Err(_) => {
-                    let timeout = progress.timeout();
-                    self.release_captured_sections(&inventories).await;
-                    return Err(Report::new(timeout));
-                }
-            };
-            let Some(change) = after.changed_since(&before) else {
-                progress.log_completed();
-                return Ok(LiveCapture {
-                    configuration,
-                    captured_at,
-                    inventories,
-                });
-            };
-            if Instant::now() >= deadline {
-                let timeout = progress.timeout();
-                self.release_captured_sections(&inventories).await;
-                return Err(Report::new(change).change_context(timeout));
+            if let Some(failure) = &failure {
+                info!(
+                    domain = %domain,
+                    execution = %execution,
+                    error = %format_args!("{failure:#}"),
+                    "an owner could not capture its state for a live backup"
+                );
             }
+            progress.enter(CutPhase::DomainRecheck);
+            let attempt = self
+                .judge_live_attempt(domain, &before, failure, &progress, deadline)
+                .await;
+            let change = match attempt {
+                Attempt::Complete => {
+                    progress.log_completed();
+                    return Ok(LiveCapture {
+                        configuration,
+                        captured_at,
+                        inventories,
+                    });
+                }
+                Attempt::Overtaken(change) => change,
+                Attempt::Failed(failure) => {
+                    self.release_captured_sections(&inventories).await;
+                    return Err(failure);
+                }
+            };
             info!(
                 domain = %domain,
                 execution = %execution,
@@ -138,6 +132,56 @@ impl SessionServiceImpl {
             // The next attempt stages the same state again, within the same quota.
             self.release_captured_sections(&inventories).await;
             progress.start_over(CutPhase::ConfigurationRead);
+        }
+    }
+
+    /// Judges the attempt whose owners answered with `failure`, or in full without one, by whether
+    /// the committed records of `domain` still are what they were `before` it.
+    async fn judge_live_attempt(
+        &self,
+        domain: &DomainName,
+        before: &DomainRecords,
+        failure: Option<Report<BackupError>>,
+        progress: &CutProgress,
+        deadline: Instant,
+    ) -> Attempt {
+        let confirmed = nervix_primitives::declare_timer!(
+            deadline,
+            "The recheck of the domain spends the live cut's own budget",
+            timeout_at(
+                deadline,
+                self.inner.consensus.confirmed_domain_records(domain)
+            )
+        )
+        .await;
+        let after = match confirmed {
+            Ok(Ok(after)) => after,
+            Ok(Err(error)) => {
+                // The read fails only once this leader's tenure or its node ends, and the next
+                // leader takes the backup.
+                return Attempt::Failed(error.change_context(BackupError::CoordinatorChanged {
+                    domain: domain.clone(),
+                }));
+            }
+            Err(_) => {
+                let timeout = progress.timeout();
+                return Attempt::Failed(match failure {
+                    Some(failure) => failure.change_context(timeout),
+                    None => Report::new(timeout),
+                });
+            }
+        };
+        let expired = Instant::now() >= deadline;
+        if let Some(change) = after.changed_since(before) {
+            if expired {
+                return Attempt::Failed(Report::new(change).change_context(progress.timeout()));
+            }
+            return Attempt::Overtaken(change);
+        }
+        match failure {
+            None => Attempt::Complete,
+            Some(failure) if expired => Attempt::Failed(failure.change_context(progress.timeout())),
+            Some(failure) => Attempt::Failed(failure),
         }
     }
 }

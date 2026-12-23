@@ -158,6 +158,7 @@ mod wasm_state_page_reply;
 
 pub(crate) use application_progress::ApplicationProgressQuery;
 pub use application_progress::ApplicationProgressQueryError;
+pub(crate) use backup_cut::BackupCopyBoundary;
 pub use backup_cut::BackupCutBoundary;
 use backup_cut::{BackupCutGate, BackupCutGateKey};
 use cluster_identity::BootstrapProposals;
