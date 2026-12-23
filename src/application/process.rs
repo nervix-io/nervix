@@ -15,7 +15,7 @@
     feature = "testing",
     not(any(feature = "shuttle", feature = "turmoil"))
 ))]
-pub(super) mod native_panic_testing;
+pub(super) mod panic_testing;
 
 #[cfg(not(feature = "shuttle"))]
 use clap::Parser as _;
@@ -166,7 +166,7 @@ pub fn run_server_process() -> Result<(), Report<AppError>> {
             nervix_primitives::select! {
                 biased;
                 ran = running => ran,
-                never = native_panic_testing::panic_main_thread_when_asked() => match never {},
+                never = panic_testing::panic_main_thread_when_asked() => match never {},
             }
         };
         running.await

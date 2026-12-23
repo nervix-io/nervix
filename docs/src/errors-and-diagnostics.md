@@ -4512,7 +4512,9 @@ exit.
 
 Each Nervix executable installs its own panic endpoint as one of its first steps:
 `nervix-server`, `nervix-cli`, `nervix-plexus-format`, `nervix-deadlock-report` and the paced
-simulation each call `nervix_primitives::panic_endpoint::install`. The endpoint is the process's
+simulation each call `nervix_primitives::panic_endpoint::install`; an executable whose `main` has no
+typed error to carry a failure to install it calls `install_or_exit`, which writes the failure and
+exits with the status the executable names. The endpoint is the process's
 panic hook. It runs on the panicking thread before anything unwinds, and:
 
 1. claims the process's one report, so a second panic, on another thread or inside the report,

@@ -1085,9 +1085,7 @@ impl SessionServiceImpl {
                     feature = "testing",
                     not(any(feature = "shuttle", feature = "turmoil"))
                 ))]
-                super::process::native_panic_testing::panic_creating_domain_if_asked(
-                    state.id.as_str(),
-                );
+                super::process::panic_testing::panic_creating_domain_if_asked(state.id.as_str());
                 let Some(mutation) = execution.domain_mutation(&state.id) else {
                     return command_error(format!(
                         "durable domain creation lost mutation ownership for '{}'",

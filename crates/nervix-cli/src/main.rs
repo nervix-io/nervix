@@ -514,12 +514,7 @@ impl GrpcCompleter {
 
 #[nervix_primitives::main]
 async fn main() -> Result<RunEnd, StackReport<ClientError>> {
-    // A panic anywhere in the command line, the session client's tasks included, ends it with one
-    // record before anything unwinds.
-    if let Err(error) = nervix_primitives::panic_endpoint::install() {
-        eprintln!("nervix-cli: cannot install the process's panic endpoint: {error}");
-        std::process::exit(1);
-    }
+    nervix_primitives::panic_endpoint::install_or_exit("nervix-cli", 1);
     let args = Args::parse();
     let repetition = repetition_of(&args);
     match args.subcommand.clone() {

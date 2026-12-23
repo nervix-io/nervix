@@ -94,6 +94,16 @@ pub fn install() -> io::Result<()> {
     Ok(())
 }
 
+/// Installs the endpoint, or, when it cannot start its watchdog thread, writes why to standard
+/// error under `program`'s name and ends the process with `status`. For an executable whose `main`
+/// has no typed error to carry that failure.
+pub fn install_or_exit(program: &str, status: i32) {
+    if let Err(error) = install() {
+        eprintln!("{program}: cannot install the process's panic endpoint: {error}");
+        std::process::exit(status);
+    }
+}
+
 /// The watchdog's whole life: wait without a lock until a panic is due, give its record
 /// [`RECORD_BUDGET`], then end the process.
 fn watch() {

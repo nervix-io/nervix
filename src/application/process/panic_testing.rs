@@ -17,6 +17,7 @@ use std::{future::pending, path::PathBuf, time::Duration};
 
 use meticulous::ResultExt as _;
 use nervix_execution::{CpuSemaphore, Executor, MemoryClass};
+use nervix_primitives::{sync::CancellationToken, task::JoinHandle};
 
 /// The variable naming the directory in which the fixture writes one file per owner to panic.
 const TRIGGERS: &str = "NERVIX_TEST_PANIC_TRIGGERS";
@@ -50,13 +51,28 @@ async fn requested(trigger: &str) {
     std::fs::remove_file(trigger).assured("the test's panic trigger is used once");
 }
 
+/// Spawns the task that makes the owner the fixture names panic, when the fixture armed its
+/// triggers. The task ends with `shutdown`.
+pub(in crate::application) fn spawn(
+    shutdown: &CancellationToken,
+    executor: &Executor,
+) -> Option<JoinHandle<()>> {
+    std::env::var_os(TRIGGERS)?;
+    let shutdown = shutdown.clone();
+    let executor = executor.clone();
+    Some(nervix_primitives::task::spawn(async move {
+        nervix_primitives::select! {
+            biased;
+            () = shutdown.cancelled() => {},
+            () = panic_running_owners(executor) => {},
+        }
+    }))
+}
+
 /// Makes the owner the fixture names panic: a detached task the node spawns and never joins, a
 /// CPU job behind the data-path semaphore, or a job on the executor's shared blocking threads. The
 /// jobs' panic messages carry text formatted at run time, which the process's report withholds.
-pub(in crate::application) async fn panic_running_owners(executor: Executor) {
-    if std::env::var_os(TRIGGERS).is_none() {
-        return;
-    }
+async fn panic_running_owners(executor: Executor) {
     nervix_primitives::select! {
         () = requested("detached-task") => {
             block_log_sink_if_asked();

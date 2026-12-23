@@ -1026,23 +1026,11 @@ impl Application {
             not(any(feature = "shuttle", feature = "turmoil"))
         ))]
         {
-            let test_shutdown = shutdown.clone();
-            let executor = runtime.executor().clone();
-            background_tasks.push(nervix_primitives::task::spawn(async move {
-                nervix_primitives::select! {
-                    biased;
-                    _ = test_shutdown.cancelled() => {},
-                    () = process::native_panic_testing::panic_running_owners(executor) => {},
-                }
-            }));
+            background_tasks.extend(process::panic_testing::spawn(&shutdown, runtime.executor()));
+            background_tasks.extend(local_database_testing::spawn_background_failure_if_asked(
+                &shutdown, &db,
+            ));
         }
-        #[cfg(all(
-            feature = "testing",
-            not(any(feature = "shuttle", feature = "turmoil"))
-        ))]
-        background_tasks.extend(local_database_testing::spawn_background_failure_if_asked(
-            &shutdown, &db,
-        ));
         // Armed before this node can begin its first installation, so the hold takes that
         // installation's registry view build.
         #[cfg(all(
@@ -2412,17 +2400,11 @@ impl Application {
                 .await;
         }));
 
-        let leader_maintenance_service = service.clone();
-        let leader_maintenance_shutdown = shutdown.clone();
-        let leader_maintenance_stop = shutdown_coordinator.clone();
-        background_tasks.push(nervix_primitives::task::spawn(async move {
-            maintenance::run_leader_maintenance(
-                leader_maintenance_service,
-                leader_maintenance_shutdown,
-                leader_maintenance_stop,
-            )
-            .await;
-        }));
+        background_tasks.push(nervix_primitives::task::spawn(maintenance::run_leader_maintenance(
+            service.clone(),
+            shutdown.clone(),
+            shutdown_coordinator.clone(),
+        )));
 
         // A backup archive outlives leadership on the node that assembled it, so every node
         // releases the archives and stages nothing can take any more.
@@ -2840,7 +2822,7 @@ impl Application {
             feature = "testing",
             not(any(feature = "shuttle", feature = "turmoil"))
         ))]
-        process::native_panic_testing::panic_in_phase_if_asked("save");
+        process::panic_testing::panic_in_phase_if_asked("save");
 
         // The save has no limit of its own: it waits only for work in motion, which ends on its
         // own. The shutdown timeout bounds only the moves that follow it.
@@ -2865,12 +2847,10 @@ impl Application {
             feature = "testing",
             not(any(feature = "shuttle", feature = "turmoil"))
         ))]
-        fatal_shutdown_testing::hold_phase("teardown").await;
-        #[cfg(all(
-            feature = "testing",
-            not(any(feature = "shuttle", feature = "turmoil"))
-        ))]
-        process::native_panic_testing::panic_in_phase_if_asked("teardown");
+        {
+            fatal_shutdown_testing::hold_phase("teardown").await;
+            process::panic_testing::panic_in_phase_if_asked("teardown");
+        }
         // A teardown still running past the shutdown timeout names the step it stays on. The task
         // ends with the teardown.
         let teardown_report = nervix_primitives::task::spawn(

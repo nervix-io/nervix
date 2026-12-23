@@ -72,10 +72,7 @@ impl Outcome {
 
 fn main() -> ExitCode {
     // A panic anywhere in the formatter ends it with one record before anything unwinds.
-    if let Err(error) = nervix_primitives::panic_endpoint::install() {
-        eprintln!("nervix-plexus-format: cannot install the process's panic endpoint: {error}");
-        return ExitCode::FAILURE;
-    }
+    nervix_primitives::panic_endpoint::install_or_exit("nervix-plexus-format", 1);
     let args = Args::parse();
 
     let reads_stdin = args.paths.iter().any(|path| path.as_os_str() == "-");

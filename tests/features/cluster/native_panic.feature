@@ -9,7 +9,7 @@ Feature: A native panic ends the Nervix process at once
     Given a <nodes> node process cluster can inject native panics
     When the "<owner>" of process node "<node>" panics
     Then process node "<node>" exits with failure within "10s" of the trigger
-    And process node "<node>" recorded one native panic at "src/application/native_panic_testing.rs"
+    And process node "<node>" recorded one native panic at "src/application/process/panic_testing.rs"
     And the native panic record of process node "<node>" shows its message "<message>"
     And process node "<node>" did nothing after its panic
 
@@ -22,7 +22,7 @@ Feature: A native panic ends the Nervix process at once
     Given a <nodes> node process cluster can inject native panics
     When the "<owner>" of process node "<node>" panics
     Then process node "<node>" exits with failure within "10s" of the trigger
-    And process node "<node>" recorded one native panic at "src/application/native_panic_testing.rs"
+    And process node "<node>" recorded one native panic at "src/application/process/panic_testing.rs"
     And the native panic record of process node "<node>" withholds its message
     And process node "<node>" did nothing after its panic
 
@@ -35,7 +35,7 @@ Feature: A native panic ends the Nervix process at once
     Given a <nodes> node process cluster panics in its "<phase>" phase when it stops
     When process node "<node>" begins an ordinary stop
     Then process node "<node>" exits with failure within "30s" of the trigger
-    And process node "<node>" recorded one native panic at "src/application/native_panic_testing.rs"
+    And process node "<node>" recorded one native panic at "src/application/process/panic_testing.rs"
     And process node "<node>" did not finish its "<phase>" phase
 
     Examples:
@@ -51,7 +51,7 @@ Feature: A native panic ends the Nervix process at once
   Scenario: Every leader that applies a command whose work panics ends in turn
     Given a 3 node process cluster whose leaders panic creating domain "doomed"
     When a client asks the process cluster to create domain "doomed"
-    Then two process nodes in turn exit with failure within "60s", each recording one native panic at "src/application/native_panic_testing.rs"
+    Then two process nodes in turn exit with failure within "60s", each recording one native panic at "src/application/process/panic_testing.rs"
 
   Scenario: A guest's trap stays the guest's own failure in a node that ends on a panic
     Given a 1 node process cluster can inject native panics
