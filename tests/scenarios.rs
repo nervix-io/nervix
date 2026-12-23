@@ -337,6 +337,7 @@ mod store_encodings;
 mod subscription_restoration;
 mod unit_stops;
 mod waiting_operations;
+mod wasm_guest_memory;
 mod wasm_state_inspection;
 mod web_console_command_retry;
 mod web_console_connections;
@@ -13355,6 +13356,33 @@ async fn given_node_has_state_counting_wasm_processor_fixture_resource_directory
 }
 
 #[given(
+    expr = "node {string} has memory-growing WASM processor fixture growing {int} MiB a batch in \
+            resource directory {string}"
+)]
+async fn given_node_has_memory_growing_wasm_processor_fixture_resource_directory(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    mebibytes: u32,
+    placeholder: String,
+) {
+    assert!(
+        (1..=8).contains(&mebibytes),
+        "a few batches of growth fit the guest memory limit the scenarios declare"
+    );
+    // A page of linear memory is 64 KiB, so a mebibyte is sixteen pages.
+    let pages = mebibytes
+        .checked_mul(16)
+        .assured("the growth is bounded above");
+    place_generated_wasm_processor_fixture(
+        world,
+        &node_id,
+        &placeholder,
+        state_counting_wasm_fixture_growing("counted_events", 4, pages),
+    )
+    .await;
+}
+
+#[given(
     expr = "node {string} has state-counting WASM reset fixture with {int} MiB saves in resource \
             directory {string}"
 )]
@@ -13950,6 +13978,23 @@ fn oversized_state_description() -> Vec<u8> {
 }
 
 fn state_counting_wasm_fixture_with_size(output_relay: &str, state_bytes: usize) -> Vec<u8> {
+    state_counting_wasm_fixture_growing(output_relay, state_bytes, 0)
+}
+
+/// A state-counting guest that also grows its linear memory by `grow_pages` pages of 64 KiB at the
+/// start of every batch it processes, keeping all of it for as long as it lives.
+fn state_counting_wasm_fixture_growing(
+    output_relay: &str,
+    state_bytes: usize,
+    grow_pages: u32,
+) -> Vec<u8> {
+    // A guest that does not grow runs no growth instruction at all, so every other state-counting
+    // fixture stays exactly as it was.
+    let growth = if grow_pages == 0 {
+        String::new()
+    } else {
+        format!("i32.const {grow_pages} memory.grow drop")
+    };
     let memory_bytes = state_bytes
         .checked_add(65536)
         .assured("the bounded fixture save fits beside its input and output buffers");
@@ -14058,6 +14103,7 @@ fn state_counting_wasm_fixture_with_size(output_relay: &str, state_bytes: usize)
           (func (export "nervix_init") (param i32 i32) (result i32) (i32.const 0))
           (func (export "nervix_current_domain_time_nanos") (result i64) (i64.const 0))
           (func (export "nervix_process_batch") (param $ptr i32) (param i32) (result i32)
+            {growth}
             local.get $ptr call $ack_input
             global.get $count
             i32.const 1

@@ -26,11 +26,13 @@ use nervix_execution::{
     Cancellation, CpuForm, CpuSemaphore, Executor, HeldBytes, HeldLine, MemoryClass,
 };
 use nervix_models::{InferencerStateInitial, InferencerTensorDimension, Timestamp};
-use nervix_primitives::sync::{Arc, blocking::Mutex};
+use nervix_primitives::sync::{Arc, StdArc, blocking::Mutex};
 use nervix_roto::UdfExecutor;
 use ort::value::{DynValue, Tensor};
 
-use super::{InferencerError, RuntimeTensorSchema, session::PreparedState};
+use super::{
+    InferencerError, RuntimeTensorSchema, session::PreparedState, session_memory::SessionPool,
+};
 use crate::{
     registry::InferencerStatePlan,
     runtime::{
@@ -210,6 +212,9 @@ pub(in crate::runtime) struct NativeGeneration {
     tensors: GenerationTensors,
     /// Lives with an owned generation, including when a checkpoint is its remaining owner.
     held: Option<HeldBytes>,
+    /// The pool of the session whose run returned the generation, for a session that keeps its
+    /// working memory: the tensors live in it, so its count lives as long as they do.
+    pool: Option<StdArc<SessionPool>>,
 }
 
 impl std::fmt::Debug for NativeGeneration {
@@ -225,6 +230,7 @@ impl NativeGeneration {
         Self {
             tensors: GenerationTensors::Initial(CarriedInitial::new(initial)),
             held: None,
+            pool: None,
         }
     }
 
@@ -240,11 +246,26 @@ impl NativeGeneration {
         Self {
             tensors: GenerationTensors::Owned(tensors),
             held: None,
+            pool: None,
         }
     }
 
     pub(in crate::runtime) fn account(mut self, line: &HeldLine, bytes: u64) -> Self {
         self.held = Some(line.hold(bytes));
+        self
+    }
+
+    /// Counts a generation a run of a session that keeps its working memory returned: its tensors
+    /// live in that session's `pool`, whose count holds their memory in the node's total, so they
+    /// count in `line` alone, and the generation keeps the pool's count for as long as it lives.
+    pub(super) fn account_in_pool(
+        mut self,
+        line: &HeldLine,
+        bytes: u64,
+        pool: StdArc<SessionPool>,
+    ) -> Self {
+        self.held = Some(line.hold_shared(bytes));
+        self.pool = Some(pool);
         self
     }
 
