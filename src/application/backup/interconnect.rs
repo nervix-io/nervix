@@ -413,6 +413,14 @@ impl SessionServiceImpl {
                 let local_node = self.inner.consensus.local_node_id();
                 primaries.extend(scheduled.placement.primary_units_on(local_node));
             }
+            #[cfg(feature = "testing")]
+            self.inner
+                .runtime
+                .pause_backup_cut_if_armed(
+                    &request.domain,
+                    crate::fault_injection::BackupCutBoundary::OwnerCapture,
+                )
+                .await;
             // The cut keeps what it captured while it stages it, and staging takes more of the same
             // classes, so the cut and its staging are one attempt within shares of restore metadata
             // and then bulk memory, which the capture waits for while it holds nothing of either.

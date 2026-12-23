@@ -2,8 +2,9 @@
 //!
 //! Layer: test harness, outside the product layer order.
 //! - **Owns.** Domain-scoped gates a backup cut reaches once it holds its lease, while the cluster
-//!   applies its pause, once its pause commits, once its domain is paused, and before its owners
-//!   capture state, and how each gate holds every cut or node wait that reaches it.
+//!   applies its pause, once its pause commits, once its domain is paused, before its owners capture
+//!   state, and once an owner read its schedule, and how each gate holds every cut, owner or node
+//!   wait that reaches it.
 //! - **Depends on.** Execution-sensitive watch channels, timers and cooperative budget, and
 //!   vocabulary identities.
 //! - **Must not know.** Archive contents, the nodes a cut must reach or backup recovery policy.
@@ -60,6 +61,9 @@ pub enum BackupCutBoundary {
     /// Before any owner captures state: a quiesced cut after its drain, and a stopped cut once it
     /// holds its lease.
     Capture,
+    /// Once an owner read which state the schedule gives it for a cut, before it reads any of that
+    /// state. A hold here lets the domain change under a live cut, which holds no lease.
+    OwnerCapture,
 }
 
 /// The gate of one domain's backup cuts at one boundary.
@@ -206,9 +210,9 @@ impl FaultInjection {
         self.backup_cut_gate(domain, boundary).release();
     }
 
-    /// Releases every armed lease, committed-pause, pause-application, drain and capture gate before
-    /// forgetting them. Cuts and waits that already borrowed a gate observe its release; those that arrive
-    /// later find no gate to hold them. Returns how many gates cleanup released.
+    /// Releases every armed gate before forgetting it. Cuts, owners and waits that already borrowed a
+    /// gate observe its release; those that arrive later find no gate to hold them. Returns how many
+    /// gates cleanup released.
     pub fn release_all_backup_cut_pauses(&self) -> usize {
         let released = self.inner.backup_cut_gates.len();
         for gate in &self.inner.backup_cut_gates {
