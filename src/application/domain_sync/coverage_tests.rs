@@ -336,7 +336,10 @@ fn listener(name: &str, servers: &[&str]) -> NodeSchedule {
     for server in servers {
         assigned.push(node_named(server));
     }
-    listener.placed_on(Some(node_named(servers[0])), assigned)
+    // A schedule entry takes its units from the declaration it is created with, and a listener
+    // declares no instances.
+    NodeSchedule::new(*listener.node.config, listener.node.schema_fingerprint)
+        .placed_on(Some(node_named(servers[0])), assigned)
 }
 
 /// The part `server` keeps of the listener `name`.

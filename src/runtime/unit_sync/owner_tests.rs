@@ -192,6 +192,7 @@ async fn a_unit_this_server_does_not_run_yet_is_saved_once_it_does() {
         let mut save = pin!(server.runtime.save_unit(asked, |wait| waits.push(wait)));
         assert!(poll!(&mut save).is_pending());
         server.install(&[]).await;
+        server.work().await;
         timeout(WAIT, save)
             .await
             .assured("the installed unit saves in time")
@@ -200,8 +201,9 @@ async fn a_unit_this_server_does_not_run_yet_is_saved_once_it_does() {
     assert_eq!(waits.first(), Some(&SyncWait::Owner));
     assert!(
         server
-            .stored(&ledger, RuntimeStateKind::BranchLru)
-            .is_some()
+            .stored(&ledger, RuntimeStateKind::Deduplicator)
+            .is_some(),
+        "the sync had what the unit remembers by then saved"
     );
 }
 

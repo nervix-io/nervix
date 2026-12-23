@@ -14,14 +14,17 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use fjall::Database;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::DomainOffsetPosition;
 use nervix_models::{
     CheckpointLineage, CheckpointRevision, ClusterNodeName, DomainName, ModelKind, ModelName,
-    NodeRef, NodeUnitRef, ParseAsType, RelayName, ScheduledDomain, Statement, Unit,
+    NodeRef, NodeUnitRef, ParseAsType, RelayName, ScheduledDomain, Statement,
 };
 use nervix_primitives::{
     sync::StdArc,
@@ -30,11 +33,12 @@ use nervix_primitives::{
 use tempfile::TempDir;
 
 use crate::{
+    application::test_fixtures::test_interconnect,
     runtime::{
         AckOutcome, AckSet, RelayRecordBatch, ReplicatedKafkaOffsetState,
         ReplicatedMaterializedRelayState, Runtime, RuntimeStateKind, RuntimeStatePlacement,
-        RuntimeStateStore, attach_loopback_cluster, named, scheduled_model,
-        state_replication::routing::ReplicatedState, test_schema, unpaced_domain_state,
+        RuntimeStateStore, named, scheduled_model, state_replication::routing::ReplicatedState,
+        test_fixtures::attach_loopback_cluster_over, test_schema, unpaced_domain_state,
     },
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
@@ -82,9 +86,17 @@ const GRAPH: [&str; 12] = [
      INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE",
 ];
 
-/// The one unit of the graph node `name`.
+/// The one unit of the graph node `name`, as the node's declaration makes it: the reader of the
+/// topic declares one instance, and every other node runs as a single unit.
 pub(super) fn unit(kind: ModelKind, name: &str) -> NodeUnitRef {
-    NodeUnitRef::new(NodeRef::new(kind, named::<ModelName>(name)), Unit::SINGLE)
+    let node = NodeRef::new(kind, named::<ModelName>(name));
+    let declared = graph(&crate::runtime::domain("default"), &[]);
+    for (unit, _) in declared.placement.units() {
+        if unit.node == node {
+            return unit;
+        }
+    }
+    panic!("the graph has no {node:?}");
 }
 
 /// The graph with every unit owned by [`OWNER`] and copied by `replicas`.
@@ -159,7 +171,11 @@ impl SyncedServer {
         let runtime = Runtime::with_persistence(Some(database), Duration::from_secs(3_600))
             .assured("the runtime opens its state store");
         let local = named::<ClusterNodeName>(name);
-        attach_loopback_cluster(&runtime, &local).await;
+        // Membership lists this server alone, so a round that asks a unit's owner for its state
+        // ends at once, and a task that stops does not wait for an answer nobody gives.
+        let interconnect = test_interconnect("test", &local).await;
+        interconnect.replace_live_nodes(&BTreeSet::from([local.clone()]));
+        attach_loopback_cluster_over(&runtime, &local, interconnect).await;
         let domain = crate::runtime::domain("default");
         runtime.sync_domains(&BTreeMap::from([(
             domain.clone(),
@@ -307,10 +323,13 @@ impl SyncedServer {
             for (_, kind) in Runtime::replicated_states(declared) {
                 kinds.push(kind);
             }
-            if !kinds.is_empty() {
+            if kinds.is_empty() {
+                continue;
+            }
+            for unit in declared.units.keys() {
                 keepers.push(StateKeeper {
-                    unit: NodeUnitRef::new(node.clone(), Unit::SINGLE),
-                    kinds,
+                    unit: NodeUnitRef::new(node.clone(), *unit),
+                    kinds: kinds.clone(),
                 });
             }
         }

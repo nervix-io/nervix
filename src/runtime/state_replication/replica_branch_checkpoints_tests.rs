@@ -158,9 +158,13 @@ fn unparametrized_work_is_caught_up_whatever_the_lifecycle_names() {
         replica.settle(held, StepOutcome::Settled(Held::Revision(rev(3))));
     }
     replica.follow_lifecycle(Some(&lifecycle), &lifecycle);
+    let known = replica
+        .known
+        .get(&None)
+        .expect("the catalog lists the unparametrized work");
     assert_eq!(
-        replica.held.get(&None),
-        Some(&Held::Revision(rev(3))),
+        known.held,
+        Some(Held::Revision(rev(3))),
         "a lifecycle that does not name unparametrized work never drops what this node holds of it"
     );
 }
@@ -354,6 +358,49 @@ fn a_dropped_branch_is_read_again_from_this_nodes_copy_once_named_again() {
     replica.follow_lifecycle(Some(&without_acme), &with_acme);
 
     assert_eq!(replica.plan(&with_acme), vec![step(&acme, None, 2)]);
+}
+
+/// What this node holds of a branch is read from its own copy once. The task keeps it while the
+/// owner's catalog does not list the branch, as after the owner started over or replaced the
+/// branch's state with the same one.
+#[test]
+fn what_this_node_holds_outlives_the_listing_that_named_the_branch() {
+    let catalog = BranchCheckpointCatalog::with_epoch(1);
+    let acme = tenant("acme");
+    let entry = catalog.register(acme.clone(), state(), 2);
+    let lifecycle = named(std::slice::from_ref(&acme));
+    let mut replica = ReplicaBranchCheckpoints::default();
+    replica.follow_lifecycle(None, &lifecycle);
+    read_catalog(&mut replica, &catalog);
+    for planned in replica.plan(&lifecycle) {
+        replica.settle(planned, StepOutcome::Settled(Held::Revision(rev(2))));
+    }
+
+    drop(entry);
+    read_catalog(&mut replica, &catalog);
+    assert_eq!(replica.plan(&lifecycle), Vec::new());
+    let _again = catalog.register(acme.clone(), state(), 3);
+    read_catalog(&mut replica, &catalog);
+    assert_eq!(
+        replica.plan(&lifecycle),
+        vec![step(&acme, Some(Held::Revision(rev(2))), 3)]
+    );
+
+    let restarted = BranchCheckpointCatalog::with_epoch(2);
+    let _restarted = restarted.register(acme.clone(), state(), 4);
+    read_catalog(&mut replica, &restarted);
+    assert_eq!(
+        replica.plan(&lifecycle),
+        vec![step(&acme, Some(Held::Revision(rev(2))), 4)]
+    );
+
+    let without_acme = named(&[]);
+    replica.forget_owner();
+    replica.follow_lifecycle(Some(&lifecycle), &without_acme);
+    assert!(
+        replica.known.is_empty(),
+        "nothing is kept of a branch neither the catalog nor the lifecycle names"
+    );
 }
 
 /// A replica that holds save 30 of a guest, whose owner then lists the first save of the lifetime a
@@ -826,14 +873,13 @@ impl CatchUpProperty {
     /// What the replica records as held of a state never differs from what its storage holds of
     /// that state.
     fn check_held(&self) {
-        for (branch, held) in &self.replica.held {
-            let Some(catalogued) = self.replica.owner.get(branch) else {
+        for (branch, known) in &self.replica.known {
+            let Some(held) = known.held else {
                 continue;
             };
-            let lifetime = self.lifetime_of(branch, catalogued.state);
             assert_eq!(
-                *held,
-                self.stored(lifetime),
+                held,
+                self.stored(self.lifetime_of(branch, known.state)),
                 "the replica's record of what it holds matches its storage"
             );
         }
