@@ -424,6 +424,36 @@ services:
     networks:
       - chaos
 
+  # The stopped-poll scenario's Prometheus server gives each answer file of CHAOS_ANSWERS_DIR to one
+  # query, and every other query a vector without samples. Its ledger goes to its log.
+  prometheus:
+    image: ${CHAOS_PYTHON_IMAGE:?CHAOS_PYTHON_IMAGE is required}
+    hostname: prometheus
+    profiles:
+      - stopped-poll
+    entrypoint:
+      - python3
+      - -I
+      - /opt/chaos/prometheus-answers.py
+      - --port
+      - "9090"
+      - --answers
+      - /opt/chaos/answers
+    init: true
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: load
+    volumes:
+      - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/prometheus-answers.py:/opt/chaos/prometheus-answers.py:ro
+      - ${CHAOS_ANSWERS_DIR:?CHAOS_ANSWERS_DIR is required}:/opt/chaos/answers:ro
+    logging:
+      driver: local
+      options:
+        max-file: "2"
+        max-size: 2m
+    networks:
+      - chaos
+
   # The stopped-requests client posts every record once, never again, from three workers through the
   # nodes in turn, and waits for the outcome of each before its worker posts the next, until the
   # controller's stop file appears. On three nodes each worker keeps to one node. Its ledger of

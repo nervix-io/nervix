@@ -157,7 +157,7 @@ impl RemoteRequestFailure {
         }
         match error.downcast_ref::<ExecutionError>() {
             Some(ExecutionError::PoolClosed { .. }) => return Self::ExecutionPoolClosed { class },
-            Some(ExecutionError::JobPanicked { .. }) | None => {}
+            None => {}
         }
         Self::InvalidPayload(format!("{error:#}"))
     }

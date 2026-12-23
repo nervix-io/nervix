@@ -172,11 +172,11 @@ impl BranchRules {
                     | "nervix_lint_fixtures::branch_ownership::ParametrizerPartition",
                 "registry"
             ) | (
-                "nervix_server::runtime::parametrizer_partition::BranchTable"
+                "nervix_server::runtime::parametrizer_partition::table::BranchTable"
                     | "nervix_lint_fixtures::branch_ownership::BranchTable",
                 "branches"
             ) | (
-                "nervix_server::runtime::parametrizer_partition::BranchTableView"
+                "nervix_server::runtime::parametrizer_partition::table::BranchTableView"
                     | "nervix_lint_fixtures::branch_ownership::BranchTableView",
                 "branches"
             )
