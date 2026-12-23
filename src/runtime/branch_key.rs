@@ -338,6 +338,15 @@ impl RelayPartitioning {
         }
     }
 
+    /// Whether this partitioning gives `key` to another unit than `unit`. A key it gives to no unit
+    /// is no other unit's either.
+    pub(super) fn places_outside(self, unit: Unit, key: &Option<BranchKey>) -> bool {
+        match self.unit_of(key) {
+            Ok(owner) => owner != unit,
+            Err(_) => false,
+        }
+    }
+
     /// The unit that owns the branch `key` names. A relay divided into partitions has a concrete
     /// key on every batch, so an absent key there is refused rather than given a unit.
     pub(crate) fn unit_of(

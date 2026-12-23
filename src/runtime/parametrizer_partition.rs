@@ -1119,7 +1119,40 @@ impl Runtime {
         key: &BranchKey,
     ) -> error_stack::Result<Option<LiveBranch>, BranchOwnershipError> {
         let subject = self.branch_partition_subject(domain, parametrizer, key)?;
-        let service = self.branch_partition_service(&subject)?;
+        self.viewed_live_branch(&subject, key)
+    }
+
+    /// The incarnation that a unit in `transition` finds for `key`, a key of its own partition, in
+    /// that partition's table of the epoch the unit runs in.
+    ///
+    /// An activation starts the unit before it publishes the revision that entry points route by.
+    /// Until then [`Self::entrypoint_branch_incarnation`] still answers from the previous epoch,
+    /// where the key can belong to another partition.
+    pub(super) fn transition_branch_incarnation(
+        &self,
+        domain: &DomainName,
+        transition: &UnitPartitionTransition,
+        key: &BranchKey,
+    ) -> error_stack::Result<Option<u64>, BranchOwnershipError> {
+        let subject = BranchPartitionSubject {
+            domain: domain.clone(),
+            parametrizer: transition.parametrizer.clone(),
+            unit: transition.unit,
+            epoch: transition.epoch,
+        };
+        let live = self.viewed_live_branch(&subject, key)?;
+        Ok(live.map(|branch| branch.incarnation))
+    }
+
+    /// The live branch this node's view of the partition `subject` holds for `key`, unless the
+    /// branch drains there, with whether the partition's owner runs on another node. A view that is
+    /// not the scheduled owner's is unknown.
+    fn viewed_live_branch(
+        &self,
+        subject: &BranchPartitionSubject,
+        key: &BranchKey,
+    ) -> error_stack::Result<Option<LiveBranch>, BranchOwnershipError> {
+        let service = self.branch_partition_service(subject)?;
         let owner = &service.scheduled_owner;
         let view = service.view.load();
         if view.owner.as_ref() != Some(owner) {
@@ -2271,11 +2304,30 @@ impl Runtime {
         unit: Unit,
         owner: ClusterNodeName,
     ) -> TestBranchPartition {
+        self.install_test_branch_partition_of_epoch(
+            domain,
+            parametrizer,
+            unit,
+            PartitionEpochNumber::FIRST,
+            owner,
+        )
+    }
+
+    /// The same for the partition `unit` of the count that `epoch` began, as a node holds it once
+    /// the parametrizer's partition count changed.
+    pub(super) fn install_test_branch_partition_of_epoch(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        unit: Unit,
+        epoch: PartitionEpochNumber,
+        owner: ClusterNodeName,
+    ) -> TestBranchPartition {
         let subject = BranchPartitionSubject {
             domain: domain.clone(),
             parametrizer: parametrizer.clone(),
             unit,
-            epoch: PartitionEpochNumber::FIRST,
+            epoch,
         };
         let service = ParametrizerPartitionService::new(
             subject.clone(),

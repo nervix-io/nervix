@@ -2243,13 +2243,13 @@ mod owed_activity_reports {
         branch.stop(ProcessorBranchStopMode::Detach).await;
     }
 
-    /// A branch that stops while it holds a batch whose report travels runs that batch once the
-    /// owner recorded the report, and ends only then.
+    /// A branch its partition evicts while it holds a batch whose report travels runs that batch
+    /// once the owner recorded the report, and ends only then.
     #[nervix_primitives::test(start_paused = true)]
-    async fn a_stopping_branch_runs_its_held_batch_once_the_owner_recorded_its_report() {
+    async fn an_evicted_branch_runs_its_held_batch_once_the_owner_recorded_its_report() {
         let branch = ReportingBranch::start().await;
         let (answer, held) = branch.hand_owing_report().await;
-        let mut stopping = std::pin::pin!(branch.stop(ProcessorBranchStopMode::Detach));
+        let mut stopping = std::pin::pin!(branch.stop(ProcessorBranchStopMode::Evict));
         assert!(
             timeout(SETTLE, stopping.as_mut()).await.is_err(),
             "the branch ended before its owner answered the report of the batch it holds"
@@ -2263,6 +2263,21 @@ mod owed_activity_reports {
         timeout(PROMPTLY, stopping)
             .await
             .expect("the branch ends once it ran the batch it held");
+        assert_eq!(held.wait().await, AckOutcome::Ack);
+    }
+
+    /// A branch that ends with its unit runs a batch whose report travels without waiting for the
+    /// owner, as the unit's own end asks the owner nothing: a domain's teardown takes the owner's
+    /// execution off the node first, so the report could never be answered.
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_branch_ending_with_its_unit_runs_its_held_batch_without_waiting_for_its_report() {
+        let branch = ReportingBranch::start().await;
+        let (_unanswered, held) = branch.hand_owing_report().await;
+
+        timeout(PROMPTLY, branch.stop(ProcessorBranchStopMode::Detach))
+            .await
+            .expect("a branch ending with its unit does not wait for the owner's answer");
+
         assert_eq!(held.wait().await, AckOutcome::Ack);
     }
 
