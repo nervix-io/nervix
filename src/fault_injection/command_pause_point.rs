@@ -54,6 +54,9 @@ pub(super) enum CommandPausePoint {
     Admission(ClusterNodeName),
     ClientInspectionAdmission(DomainName),
     RuntimeInstallation(ClusterNodeName),
+    /// A node's installation of a revision, after it applied the first domain the revision changes
+    /// and before it goes on to the next one or publishes anything further.
+    RuntimeInstallationDomain(ClusterNodeName),
     /// A node's build of the registry view of an admitted revision, after it built one domain and
     /// before it builds the next or publishes the view.
     RegistryViewBuild(ClusterNodeName),
@@ -69,6 +72,12 @@ pub(super) enum CommandPausePoint {
     InitialClusterParameters(ClusterNodeName),
     ForcedRecoveryMissingSchedule(ClusterNodeName),
     RuntimePreparation(ClusterNodeName),
+    /// The start of a domain's ingestors on one node, once the revision that runs the domain is
+    /// prepared.
+    RuntimeActivation {
+        node: ClusterNodeName,
+        domain: DomainName,
+    },
     RuntimeReadiness {
         node: ClusterNodeName,
         domain: DomainName,

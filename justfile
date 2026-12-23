@@ -4537,8 +4537,9 @@ client-wire-tls-cost output_dir="target/client-wire-tls-cost": build-web-console
         --retry 0
 
 # Measure runtime-state replication on the owner and on a replica: a Kafka offset commit its one
-# replica acknowledges, and the branch lifecycle check a replica makes before it installs each
-# branch checkpoint, for lifecycles of 16, 128 and 1,024 branches.
+# replica acknowledges, the branch lifecycle check a replica makes before it installs each branch
+# checkpoint, for lifecycles of 16, 128 and 1,024 branches, and a materialized relay unit's update
+# path, for a newer row of a branch it holds and for a branch's first row and its removal.
 bench-state-replication *args: build-web-console
     cargo bench --package nervix-server --bench state_replication --features benchmarks -- {{ args }}
 
@@ -4767,7 +4768,7 @@ clippy_language_packages_1 := ["nervix-plexus", "nervix-plexus-format", "nervix-
 
 clippy_language_packages_2 := ["nervix-benchmark", "nervix-cli", "nervix-client-ffi", "nervix-client-host", "nervix-client-jvm", "nervix-client-python", "nervix-client-ruby"]
 
-clippy_foundation_packages_1 := ["nervix-approx-into", "nervix-bounded-write", "nervix-crypto", "nervix-crypto-policy", "nervix-dataflow-graph", "nervix-decimal", "nervix-duration-interchange", "nervix-expiry-map", "nervix-primitives-macros", "nervix-recovery"]
+clippy_foundation_packages_1 := ["nervix-approx-into", "nervix-bounded-write", "nervix-crypto", "nervix-crypto-policy", "nervix-dataflow-graph", "nervix-decimal", "nervix-duration-interchange", "nervix-expiry-map", "nervix-primitives-macros", "nervix-recovery", "nervix-revision-installation"]
 
 clippy_foundation_packages_2 := [
     "nervix-arbitrary",
@@ -6181,10 +6182,20 @@ test-chaos-stopped-requests:
 test-chaos-iceberg-commit-drop:
     exec bash scripts/chaos/tests/iceberg-commit-drop-self-test.sh
 
+# Run the kept-connections option checks, its record generator, its statements, its client's
+# connections mode and its verdict without the other external harness checks.
+test-chaos-kept-connections:
+    exec bash scripts/chaos/tests/kept-connections-self-test.sh
+
 # Run the crowded-relays option checks, its record generator, its graph and placement, its readings of
 # the small server and its verdict without the other external harness checks.
 test-chaos-crowded-relays:
     exec bash scripts/chaos/tests/crowded-relays-self-test.sh
+
+# Run the hostname-handover option checks, its record generator, its client's routes mode and its
+# verdict without the other external harness checks.
+test-chaos-hostname-handover:
+    exec bash scripts/chaos/tests/hostname-handover-self-test.sh
 
 # Retain shell coverage of the lifetimes verifier controls.
 coverage-chaos-lifetimes-verifiers:

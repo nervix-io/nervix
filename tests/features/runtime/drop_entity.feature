@@ -484,15 +484,17 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       | 1            |
       | 3            |
 
-  # A branch reads the state a parked message waits for again, at its recheck interval and as state
-  # changes, and on several nodes that read goes to the node that owns the state. The message still
-  # waits while it is read for, so a drop that arrives then counts it like any other.
+  # A branch reads the state a parked message waits for again once that state changes: here the first
+  # setting of another tenant in the unit that holds both parked tenants' rows. On several nodes that
+  # read goes to the node that owns the state. The message still waits while it is read for, so a
+  # drop that arrives then counts it like any other.
   @drop_entity_required_wait_read
   Scenario Outline: DROP JUNCTION discards the messages whose required state it is reading again on <cluster_size> nodes
     Given Kafka is running
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And Kafka topic "drop_reread_{{test_id}}" exists with 1 partitions
+    And Kafka topic "drop_reread_settings_{{test_id}}" exists with 1 partitions
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
@@ -503,6 +505,8 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       CREATE SCHEMA event ( tenant STRING, id STRING );
       CREATE SCHEMA tenant_setting ( tenant STRING, limit_value I64 );
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE JAQ JSON CODEC settings_codec TO SCHEMA tenant_setting
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
@@ -518,6 +522,13 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC INGESTOR settings_ingestor
+        FROM kafka_main TOPIC 'drop_reread_settings_{{test_id}}'
+          OFFSET BY CONSUMER GROUP 'drop_reread_settings_group_{{test_id}}' START AT EARLIEST
+          MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING settings_codec
+        TO settings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
       CREATE JUNCTION resolve FROM incoming
         PARAMETRIZED BY by_tenant
         USING MATERIALIZED STATE settings REQUIRED WAIT
@@ -526,6 +537,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       START;
       """
     Then Kafka consumer group "drop_reread_group_{{test_id}}" eventually has 1 consumers
+    And Kafka consumer group "drop_reread_settings_group_{{test_id}}" eventually has 1 consumers
     When Kafka message is published to topic "drop_reread_{{test_id}}"
       """
       [{"tenant":"acme","id":"1"},{"tenant":"globex","id":"2"}]
@@ -536,6 +548,12 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
     And junction "resolve" has parked 2 messages on its materialized state
     And within "2s" Kafka consumer group "drop_reread_group_{{test_id}}" next offset for topic "drop_reread_{{test_id}}" partition 0 is "below 1"
     Given junction "resolve" takes "1h" to read its materialized state
+    # Another tenant's first setting changes which tenants hold a row in the unit, so both parked
+    # messages read their own rows again, which are still missing.
+    When Kafka message is published to topic "drop_reread_settings_{{test_id}}"
+      """
+      [{"tenant":"initech","limit_value":1}]
+      """
     Then junction "resolve" is reading its materialized state for 2 parked messages
     # A second session runs the drop, so the subscription stays open across it.
     Given client "operator" is connected to the leader node
@@ -1294,11 +1312,84 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       """
       ingestor 'incoming' discarded retained payloads (2), state removed
       """
+    # The senders of the discarded payloads learn it from the drop, not from their ACK TIMEOUT.
+    And endpoint request "waiting" answers HTTP 503
+    And endpoint request "also_waiting" answers HTTP 503
 
     Examples:
       | cluster_size |
       | 1            |
       | 3            |
+
+  # A name can pass from a polling ingestor to an endpoint's in one transaction. What a pause kept for
+  # the polling one is written for it alone, so the endpoint's starts with nothing kept, and at once.
+  @drop_entity_name_taken_by_another_kind
+  Scenario Outline: An endpoint's ingestor that takes the name of a polling one dropped with it serves its endpoint at once on <cluster_size> nodes
+    Given HTTP receiver "polled" is running
+    And HTTP receiver "polled" answers unscripted requests with "respond 204"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE HTTP CLIENT polled_api CONFIG {
+        'endpoint' = '{{http_receiver.polled}}/readings', 'timeout_ms' = 5000
+      };
+      CREATE HTTP REQUEST INGESTOR readings FROM polled_api METHOD 'GET'
+        ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
+        MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB ON OVERFLOW DROP OLDEST
+        DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE VHOST edge drop-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT posted ON edge PATH '/readings';
+      START;
+      """
+    Then HTTP receiver "polled" eventually receives at least 1 request
+    And within "20s" these Plexus commands complete on node "node-1"
+      """
+      CREATE SUBSCRIPTION observed TO events;
+      BEGIN;
+      DROP INGESTOR readings;
+      CREATE HTTP ENDPOINT INGESTOR readings FROM posted MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      COMMIT;
+      """
+    When endpoint request "first" is posted on node "<intake>" host "drop-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"acme","seq":1}
+      """
+    Then endpoint request "first" answers HTTP 202
+    When endpoint request "second" is posted on node "<intake>" host "drop-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"globex","seq":1}
+      """
+    Then endpoint request "second" answers HTTP 202
+    When endpoint request "third" is posted on node "<intake>" host "drop-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"acme","seq":2}
+      """
+    Then endpoint request "third" answers HTTP 202
+    And within "60s" the relay subscription receives the "seq" values of each "tenant" exactly once in order
+      """
+      acme: 1 2
+      globex: 1
+      """
+
+    Examples:
+      | cluster_size | intake |
+      | 1            | node-1 |
+      | 3            | node-3 |
 
   @drop_entity_cancelled
   Scenario Outline: A transaction that drops an entity and creates it again unchanged reports no drop and waits for nothing on <cluster_size> nodes

@@ -583,10 +583,15 @@ pub(crate) fn ownership_handoff_gate_participants(
 /// the owner of a relay the gate closes engages before that owner, while what it still sends can
 /// enter the relay.
 ///
-/// Cluster nodes that hand batches to each other, directly or through others, cannot each go after
-/// the others. Once every cluster node still to go waits for another, one of them goes first: the
-/// first by name that only such cluster nodes hand batches to, so a cluster node outside them still
-/// goes before the one it hands batches to. The cluster nodes nothing orders keep name order.
+/// The committed schedule does not name every such cluster node. One that is behind runs what an
+/// earlier revision placed there, and one that installed a revision can still run an ingestor the
+/// revision dropped, until the hostname it answers passes to another domain. Batches go to owners
+/// only, so every cluster node that runs none of the relays engages before the owners.
+///
+/// Owners that hand batches to each other, directly or through others, cannot each go after the
+/// others. Once every owner still to go waits for another, one of them goes first: the first by name
+/// that only such owners hand batches to, so an owner outside them still goes before the one it
+/// hands batches to. The cluster nodes nothing orders keep name order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct EntityGateEngagementOrder {
     /// For each relay, the cluster nodes that run its units, each with the other cluster nodes that
@@ -601,6 +606,16 @@ impl EntityGateEngagementOrder {
     pub(crate) fn of(running: &ScheduledDomain, relays: &[RelayName]) -> Self {
         let closed = relays.iter().collect::<BTreeSet<_>>();
         let mut order = Self::default();
+        for relay in &closed {
+            let Some(owner) = running.node(&NodeRef::new(ModelKind::Relay, *relay)) else {
+                continue;
+            };
+            for unit in owner.placement.units.keys() {
+                if let Some(owned_on) = owner.unit_execution_node(*unit) {
+                    order.record_owner(relay, owned_on);
+                }
+            }
+        }
         for writer in running.nodes() {
             for write in writer.node.config.relay_access().writes {
                 if !closed.contains(write.relay) {
@@ -615,20 +630,26 @@ impl EntityGateEngagementOrder {
         order
     }
 
-    /// `nodes`, in the order a gate that closes `relays` engages them: each one after every one of
-    /// them that hands it batches of those relays, unless it hands batches to that one in turn,
-    /// directly or through others, and otherwise by name.
+    /// `nodes`, in the order a gate that closes `relays` engages them: first the ones that run none
+    /// of those relays, by name, then each other one after every one of them that hands it batches
+    /// of those relays, unless it hands batches to that one in turn, directly or through others, and
+    /// otherwise by name.
     pub(crate) fn arrange(
         &self,
         nodes: &BTreeSet<ClusterNodeName>,
         relays: &[RelayName],
     ) -> Vec<ClusterNodeName> {
-        let handoffs = self.handoffs_among(nodes, relays);
-        let mut waiting = nodes.iter().collect::<BTreeSet<_>>();
+        let mut waiting = self.owners_among(nodes, relays);
         let mut order = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            if !waiting.contains(node) {
+                order.push(node.clone());
+            }
+        }
+        let handoffs = self.handoffs_among(nodes, relays);
         while let Some(first) = waiting.first().copied() {
-            // Some waiting cluster node always qualifies: one no other hands batches to, or else one
-            // of several that hand batches to each other. Name order only stands in for it.
+            // Some waiting owner always qualifies: one no other hands batches to, or else one of
+            // several that hand batches to each other. Name order only stands in for it.
             let next = handoffs.next(&waiting).unwrap_or(first);
             waiting.remove(next);
             order.push(next.clone());
@@ -679,12 +700,41 @@ impl EntityGateEngagementOrder {
         if sender == owner {
             return;
         }
+        self.record_owner(relay, owner).insert(sender.clone());
+    }
+
+    /// Records that `owner` runs a unit of `relay`, and returns the other cluster nodes that hand
+    /// batches to the units of it `owner` runs.
+    fn record_owner(
+        &mut self,
+        relay: &RelayName,
+        owner: &ClusterNodeName,
+    ) -> &mut BTreeSet<ClusterNodeName> {
         self.senders
             .entry(relay.clone())
             .or_default()
             .entry(owner.clone())
             .or_default()
-            .insert(sender.clone());
+    }
+
+    /// The ones of `nodes` that run a unit of one of `relays`.
+    fn owners_among<'n>(
+        &self,
+        nodes: &'n BTreeSet<ClusterNodeName>,
+        relays: &[RelayName],
+    ) -> BTreeSet<&'n ClusterNodeName> {
+        let mut among = BTreeSet::new();
+        for relay in relays {
+            let Some(owners) = self.senders.get(relay) else {
+                continue;
+            };
+            for owner in owners.keys() {
+                if let Some(owner) = nodes.get(owner) {
+                    among.insert(owner);
+                }
+            }
+        }
+        among
     }
 
     /// Which of `nodes` hand batches of one of `relays` to which others of them.
@@ -1897,11 +1947,6 @@ mod tests {
             "a phase that closes no relay keeps name order"
         );
         assert_eq!(
-            order.arrange(&cluster_nodes(&["node-1", "node-2"]), plan.relays()),
-            engaged(&["node-1", "node-2"]),
-            "a writer the gate does not engage orders nothing"
-        );
-        assert_eq!(
             order.arrange(&cluster_nodes(&["node-2", "node-3"]), plan.relays()),
             engaged(&["node-2", "node-3"]),
             "an owner the gate does not engage orders nothing"
@@ -1913,14 +1958,24 @@ mod tests {
         );
     }
 
+    /// An ingestor that a revision dropped can go on writing into a relay of its domain on a cluster
+    /// node, and nothing in the schedule places it there.
     #[test]
-    fn a_writer_beside_the_relay_it_writes_into_hands_nothing_on() {
-        let running = writer_into_shared("node-1");
-
+    fn a_cluster_node_that_runs_none_of_the_closed_relays_engages_before_their_owners() {
+        let shared = [named::<RelayName>("shared")];
+        let beside = writer_into_shared("node-1");
         assert_eq!(
-            EntityGateEngagementOrder::of(&running, &[named("shared")]),
-            EntityGateEngagementOrder::default(),
-            "`writer` and `shared` both run on node-1"
+            EntityGateEngagementOrder::of(&beside, &shared)
+                .arrange(&cluster_nodes(&["node-1", "node-2", "node-3"]), &shared),
+            engaged(&["node-2", "node-3", "node-1"]),
+            "`writer` runs beside `shared` on node-1, yet node-2 or node-3 may still send into it"
+        );
+        let away = writer_into_shared("node-3");
+        assert_eq!(
+            EntityGateEngagementOrder::of(&away, &shared)
+                .arrange(&cluster_nodes(&["node-1", "node-2"]), &shared),
+            engaged(&["node-2", "node-1"]),
+            "the gate does not engage the cluster node of `writer`"
         );
     }
 
@@ -1951,14 +2006,28 @@ mod tests {
         assert_eq!(
             EntityGateEngagementOrder::of(&beside, std::slice::from_ref(&aside))
                 .arrange(&all, std::slice::from_ref(&aside)),
-            engaged(&["node-1", "node-2", "node-3"]),
-            "each partition of `changed` writes into the partition of `aside` beside it"
+            engaged(&["node-3", "node-1", "node-2"]),
+            "node-3 runs no partition of `aside`, and each partition of `changed` writes into the \
+             partition of `aside` beside it"
         );
         assert_eq!(
             EntityGateEngagementOrder::of(&away, std::slice::from_ref(&aside))
                 .arrange(&all, std::slice::from_ref(&aside)),
-            engaged(&["node-2", "node-3", "node-1"]),
-            "partition 0 of `changed` runs on node-3 and writes into partition 0 of `aside` on \
+            engaged(&["node-3", "node-1", "node-2"]),
+            "partition 0 of `changed` runs on node-3, which runs no partition of `aside`, and \
+             partition 1 of it hands nothing to partition 0 of `aside` on node-1"
+        );
+
+        let mut across = beside;
+        let moved = across.placement.unit_mut(&chain_partition("changed", 0));
+        let moved = moved.assured("the chain schedules both partitions of every node");
+        moved.primary_node = Some(named("node-2"));
+        moved.assigned_nodes = vec![named("node-2")];
+        assert_eq!(
+            EntityGateEngagementOrder::of(&across, std::slice::from_ref(&aside))
+                .arrange(&all, std::slice::from_ref(&aside)),
+            engaged(&["node-3", "node-2", "node-1"]),
+            "partition 0 of `changed` runs on node-2 and writes into partition 0 of `aside` on \
              node-1"
         );
     }
@@ -1981,8 +2050,8 @@ mod tests {
         );
         assert_eq!(
             order.arrange(&all, std::slice::from_ref(&second)),
-            engaged(&["node-2", "node-1", "node-3"]),
-            "a phase that closes `second` alone orders only node-2 before node-1"
+            engaged(&["node-2", "node-3", "node-1"]),
+            "a phase that closes `second` alone engages its owner, node-1, last"
         );
     }
 
@@ -2093,7 +2162,12 @@ mod tests {
 
         assert_eq!(
             EntityGateEngagementOrder::of(&writer_unplaced, &shared),
-            EntityGateEngagementOrder::default(),
+            EntityGateEngagementOrder {
+                senders: BTreeMap::from([(
+                    named("shared"),
+                    BTreeMap::from([(named("node-1"), BTreeSet::new())]),
+                )]),
+            },
             "`writer` runs on no cluster node yet"
         );
         assert_eq!(

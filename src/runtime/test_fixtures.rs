@@ -515,6 +515,63 @@ pub(super) async fn attach_loopback_cluster_over(
     incarnation
 }
 
+/// The owner of a partition on another node, which takes every question about its branches and
+/// answers none, as an owner does that is itself held up while its connection stays alive.
+pub(super) struct SilentOwner {
+    pub(super) node: ClusterNodeName,
+    /// The transport of the node beside the owner, which hears of the owner's departure.
+    local: Transport,
+    /// Kept so that the owner's listener stays up for as long as the test runs.
+    _transport: Transport,
+    asked: watch::Receiver<bool>,
+}
+
+impl SilentOwner {
+    /// Attaches `runtime` to a cluster as `node-1`, whose peer `node-2` is a silent owner.
+    pub(super) async fn beside(runtime: &Runtime) -> Self {
+        let authority = crate::application::test_fixtures::TestCertificateAuthority::generate();
+        let local_node = named::<ClusterNodeName>("node-1");
+        let node = named::<ClusterNodeName>("node-2");
+        let transport = authority.interconnect("test", &node).await;
+        let (asking, asked) = watch::channel(false);
+        transport
+            .register_handler::<nervix_interconnect::BranchOwnershipRequest, _, _>(
+                move |_context, _request| {
+                    asking.send_replace(true);
+                    std::future::pending()
+                },
+            )
+            .expect("the owner registers its handler once");
+        let local = authority.interconnect("test", &local_node).await;
+        local.register_outbound_target(node.clone(), transport.local_addr().into());
+        attach_loopback_cluster_over(runtime, &local_node, local.clone()).await;
+        Self {
+            node,
+            local,
+            _transport: transport,
+            asked,
+        }
+    }
+
+    /// Waits until this owner was asked about a branch.
+    pub(super) async fn until_asked(&mut self) {
+        timeout(Duration::from_secs(30), self.asked.wait_for(|asked| *asked))
+            .await
+            .expect("the partition's owner is asked about a branch")
+            .expect("the owner keeps its handler");
+    }
+
+    /// Takes the owner's node out of the membership of the node beside it, as a node that died or
+    /// left is taken out, so that no question to the owner is answered any more.
+    pub(super) fn leave(&self) {
+        self.local
+            .replace_live_nodes(&std::collections::BTreeSet::from([self
+                .local
+                .node_id()
+                .clone()]));
+    }
+}
+
 pub(super) fn test_ingestor_quiesce_control(
     runtime: &super::Runtime,
     domain: &DomainName,
@@ -1613,6 +1670,35 @@ pub(super) fn install_test_domain_revision(
     );
 }
 
+/// Schedules the parametrizer `by_tenant` in `domain`, through which a node finds the partition
+/// that decides about a key's branch.
+pub(super) fn schedule_parametrizer(runtime: &Runtime, domain: &DomainName) {
+    let key_schema = nervix_models::Model::Schema(nervix_models::CreateSchema {
+        labels: Default::default(),
+        name: named("tenant_key"),
+        fields: vec![nervix_models::SchemaField {
+            name: named("tenant"),
+            ty: ParseAsType::String,
+            optional: false,
+            sensitive: false,
+        }],
+    });
+    let parametrizer = nervix_models::Model::Parametrizer(nervix_models::CreateParametrizer {
+        labels: Default::default(),
+        name: named("by_tenant"),
+        schema: named("tenant_key"),
+        ttl: "5m".to_string(),
+        partitions: nervix_models::ParametrizerPartitions::ONE,
+        max_branches: nonzero_ext::nonzero!(1024u64),
+    });
+    install_test_domain_execution(
+        runtime,
+        domain,
+        vec![scheduled_model(key_schema), scheduled_model(parametrizer)],
+        DomainRoutingSnapshot::default(),
+    );
+}
+
 /// What a handoff of the single unit of `node` is planned against while `scheduled` is committed.
 pub(super) fn single_unit_base(scheduled: &ScheduledDomain, node: &NodeRef) -> [u8; 32] {
     crate::registry::OwnershipFingerprints::of(scheduled)
@@ -1633,6 +1719,47 @@ pub(super) fn test_execution_revision(
 ) -> Arc<ExecutionRevision> {
     ExecutionRevision::from_scheduled(&ScheduledDomain::new(domain.clone(), nodes, Vec::new()))
         .assured("the test fixture schedules a complete domain revision")
+}
+
+/// Adds `entity` to `revision`, a revision built here and not yet installed, with each of `units`
+/// running on `node`. A partition claim step that asks one of those units then finds its owner.
+pub(super) fn place_test_units(
+    revision: &mut Arc<ExecutionRevision>,
+    entity: &NodeRef,
+    units: impl IntoIterator<Item = Unit>,
+    node: &ClusterNodeName,
+) {
+    let units = units
+        .into_iter()
+        .map(|unit| {
+            let placement = crate::registry::ExecutionUnit {
+                primary_node: Some(node.clone()),
+                assigned_nodes: vec![node.clone()],
+                ownership_transition: None,
+                wasm_state_generations: None,
+                wasm_state_reset: None,
+            };
+            (unit, placement)
+        })
+        .collect();
+    let placed = crate::registry::ExecutionNode {
+        identifier: entity.identifier.clone(),
+        identity: entity.clone(),
+        resolved_parametrization: None,
+        schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
+        inferencer_model: None,
+        units,
+        materialized_relay: false,
+        parametrizer: None,
+        ownership_state_components: Vec::new(),
+        gate_relays: Vec::new(),
+        executes_on_every_cluster_node: false,
+        partition_transition: None,
+    };
+    Arc::get_mut(revision)
+        .assured("the revision was built here and is not shared yet")
+        .nodes
+        .insert(entity.clone(), placed);
 }
 
 pub(super) fn junction_branch_template(
