@@ -6064,7 +6064,7 @@ unit's published holdings tell which copies of its keys it answers for.
 | State | What a page reads |
 | --- | --- |
 | The records of a materialized relay | The state installed for the whole unit, which the page takes once as it begins, so a unit that moves away meanwhile hides none of its records. A graph no scheduler has placed keeps one state for each branch instead. Where no state is installed, as in a stopped domain, the page opens the copy this node stored last and walks its keys in key order. |
-| The keys of a deduplicator and the rows of a window processor | The immutable generation the branch published last, which the node's registry of published states finds by the branch's placement. The registry's guard ends before the generation is read. |
+| The keys of a deduplicator and the rows of a window processor | The immutable generation the branch published last, which the node's registry of published states finds by the branch's placement. The registry's guard ends before the generation is read. A deduplicator's branch keeps its keys in the order it admitted them, so the page brings them into the order of their names itself, a bounded number at a time. |
 | The state an inferencer carries | The generation the branch published last, which the installed replication routes find. A page keeps the generations its condition was asked about. Where no condition is asked about the records, it finds each branch's generation again as it copies it, one after another, so it holds one of them in memory beside its columns, and it leaves out a branch that has given up its state by then. The header table also reads the branch's replication progress, under that branch's own progress lock, which no wait crosses. |
 | The rows a reorderer or a correlator holds | What the branch task answers: the ready copy of what the branch held at the end of its last event ([Rows a branch task holds](#rows-a-branch-task-holds)). |
 
@@ -6085,12 +6085,13 @@ whole class could never hold is refused as too large.
 
 A page needs a charge only while it has examined nothing. Afterwards it takes a charge only while
 the share has room for it now (`Reservation::try_grow_to`), and where one does not fit it ends with
-its position, also when it has found no row yet. Taking a row charges what gathering it into columns
-allocates and, for a page another node reads, the row's part of the encoded reply, so writing the
-reply waits for no memory. A window whose branch has not continued from its checkpoint yet has only
-its sealed bytes to show, and opening those follows the same rule: the first one a page opens takes
-what it needs of the page's shares, and every later one opens only within what the node has free at
-that moment.
+its position, also when it has found no row yet. The keys of a deduplicator that a page keeps while
+it looks for the next ones are charged before it reads their branch. Taking a row charges what
+gathering it into columns allocates and, for a page another node reads, the row's part of the
+encoded reply, so writing the reply waits for no memory. A window whose branch has not continued
+from its checkpoint yet has only its sealed bytes to show, and opening those follows the same rule:
+the first one a page opens takes what it needs of the page's shares, and every later one opens only
+within what the node has free at that moment.
 
 A page looks for rows until its deadline. While it has examined nothing it may wait for memory
 longer, until the last instant at which its reader still has use for it. An owner that has not yet
@@ -6202,6 +6203,8 @@ memory-ordering claim, so they have no Loom model. What they do rest on is check
 
 - The Bolero property `state-table-pages` draws a table that changes between the pages of one read
   and requires that every row that lasts through the read arrives exactly once and in its order.
+  `deduplicator-key-order` requires the same of the keys of one deduplicator branch, whichever keys
+  it forgets between two pages, and compares each page with a sorted reference.
 - The Shuttle checks of `runtime::processor_state_inspection::shuttle_tests` race inspections with a
   branch task that runs its batches beside its commands through the production driver, using the
   production request, answer, reorderer buffer and ready copy. Every answered copy holds exactly the
