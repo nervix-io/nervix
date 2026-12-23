@@ -379,10 +379,13 @@ pub enum ClientSubmissionRefusal {
     /// batch's: it is stopping, for one. A full memory class or worker queue holds a batch back
     /// rather than refusing it. The producer retries the same batch on its declared backoff.
     Busy,
-    /// The ingestor's execution is stopping or moving to another node. The producer's attachment
-    /// ends; a new producer can be opened once the ingestor runs again.
+    /// The ingestor's execution is stopping or moving to another node, which ends the producer's
+    /// attachment unless the move is called off. The producer sends the same batch again on its
+    /// next attachment, or on this one once admission reopens.
     Draining,
-    /// The producer was closed or its attachment ended before the batch was admitted.
+    /// The attachment the batch was sent on was closed or ended before the batch was admitted. A
+    /// producer that is attached again sends the same batch there. A client also reports this for
+    /// a batch its producer still held when the producer itself ended.
     ProducerEnded,
     /// The batch named no granted credit of its producer, a credit already used, or a credit smaller
     /// than the batch, which also ends the producer.
@@ -390,17 +393,6 @@ pub enum ClientSubmissionRefusal {
 }
 
 impl ClientSubmissionRefusal {
-    /// Whether the same batch may be sent again on the same producer and succeed. Only a suspended
-    /// admission and a busy node pass; every other refusal is final for this attachment.
-    pub const fn is_temporary(&self) -> bool {
-        match self {
-            Self::Suspended | Self::Busy => true,
-            Self::InvalidBatch(_) | Self::Draining | Self::ProducerEnded | Self::CreditExceeded => {
-                false
-            }
-        }
-    }
-
     pub const fn label(&self) -> &'static str {
         match self {
             Self::InvalidBatch(_) => "invalid_batch",

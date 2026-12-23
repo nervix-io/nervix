@@ -249,10 +249,12 @@ for name in "${names[@]}"; do
         '.[$name] = $ledger[0]' <<<"${ledgers}")"
 done
 
-# The four parts are read from a pipe: a large loss makes a ledger longer than one argument may be.
-printf '%s\n' "${ledgers}" "${outcomes_json}" "${events_json}" "${failures_json}" \
-    | jq -n --slurpfile unattributed "${work}-unattributed.ndjson" '
-    [inputs] as [$ledgers, $outcomes, $events, $failures]
+# The evidence grows with the damage: a run can report thousands of events and lose thousands of
+# records, more than one argument of a process can hold. So the verdict reads it as files.
+jq -n --slurpfile ledgers <(printf '%s' "${ledgers}") --slurpfile unattributed "${work}-unattributed.ndjson" \
+    --slurpfile outcomes <(printf '%s' "${outcomes_json}") --slurpfile events <(printf '%s' "${events_json}") \
+    --slurpfile failures <(printf '%s' "${failures_json}") '
+    $ledgers[0] as $ledgers | $outcomes[0] as $outcomes | $events[0] as $events | $failures[0] as $failures
     | def per_source(f): [$ledgers | to_entries[] | {source: .key, count: (.value | f)} | select(.count > 0)];
     (per_source(.duplicate_records)) as $duplicates
     | (per_source(.missing_ids | length)) as $missing

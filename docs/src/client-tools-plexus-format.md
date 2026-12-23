@@ -92,7 +92,9 @@ Formatting a hand-written file for the first time normalizes more than layout:
   before it.
 - Values that were left implicit are written out, such as a relay's `CAPACITY` and an ingestor's
   `INSTANCES`.
-- Redundant parentheses are dropped from expressions, keeping only those that change grouping.
+- Redundant parentheses are dropped from expressions, keeping only those that change grouping. An
+  inferencer's `INPUTS` reads a value that begins with `state.<field>` as that field alone, so a
+  longer expression that begins with one keeps the parentheses around it.
 
 Durations and byte sizes keep the spelling you wrote: `250ms` stays `250ms`, and `1MiB` stays
 `1MiB`. A domain's `PERIOD` and `SKEW`, a generator's `EACH` and a polling ingestor's `EVERY` are

@@ -281,12 +281,16 @@ node. Its listener takes the existing advertised endpoint and forwards opaque by
 interconnect listener on the restarted node. The advertised endpoint stays fixed so retained peer
 routes also reach the pacer. Its port remains reserved for the test run, as for other retired test
 endpoints. The host, TLS identity, resolver policy and product deadlines stay fixed. Each accepted
-connection uses a 1024-byte inbound buffer. The first chunk waits for its byte-rate interval;
-later chunks follow one monotonic byte schedule, so a late timer wake is not charged again on the
-next chunk. After a source has been idle, one available chunk can go promptly and the schedule
-resumes at its configured rate. Responses go promptly. A scenario-owned task set retains and reaps
-connections. Cancellation or fixture drop closes the listener and aborts all its connections; the
-fixture cannot survive its node specification.
+connection uses a 1024-byte inbound buffer. The first chunk waits for its byte-rate interval, and
+each later chunk is due one interval after the one before it. A busy runtime wakes the pacer late,
+often by more than one chunk's interval. That delay is the pacer's own, so the chunks that were
+already there keep their due times and go at once until the schedule is caught up, and the
+connection holds its configured rate. Time the sender left idle is not caught up: the pacer waited
+for that chunk, which goes promptly, and the schedule resumes from there at its configured rate.
+Responses go promptly. A scenario-owned task set retains and reaps connections. Cancellation or
+fixture drop closes the listener and aborts all its connections; the fixture cannot survive its node
+specification. Focused tests run the paced direction over real sockets beside a task that keeps the
+runtime busy, and after an idle sender.
 
 A scenario can release the byte cadence once. That wakes every delayed chunk and leaves existing
 sockets, buffered bytes and the reserved listener intact; future connections also run without
@@ -3393,6 +3397,7 @@ ports and admits no replacement.
 | Snapshot receive probe | 1 interconnect port from the shared pool | After its transport has shut down; setup failure returns the reservation as well |
 | TCP forwarders | 1 port, shared by every forwarder a scenario stands in front of a dependency | At the end of cleanup, after the cluster has stopped |
 | Stallable and silent endpoints | 1 per endpoint a scenario stands | When cleanup drops the endpoint, after the cluster has stopped |
+| Mock Kafka broker | 1, which librdkafka draws and the harness claims in the pool | When the broker is dropped with its scenario, after the cluster has stopped |
 | Server process | 6, and 1 more for each port a relaunch after a lost bind moved it off | When the process is dropped, the ports it gave up included |
 | A node moved to a new interconnect address | 1 new interconnect port | The port it gave up stays reserved for the rest of the run |
 
@@ -3447,6 +3452,28 @@ and soon outgrows the step that waits for it. Two measures keep these addresses 
 
 A port an address moved off stays reserved with it until cleanup, since the socket that took it may
 still hold it.
+
+### The Mock Kafka Broker's Port
+
+A scenario's own mock Kafka broker listens on a port librdkafka draws from the operating system
+itself. The harness claims that port in the pool until the broker is gone, so no node or fixture of
+the process gets it. A broker on a port the pool had already given to another scenario is replaced
+by a fresh one, at most eight brokers in all.
+
+A scenario can take the broker down and bring it back up on the same port. While the broker is down,
+librdkafka keeps the port with a socket that is bound and does not listen, and a listener with
+`SO_REUSEADDR` binds past such a socket. A container that another scenario starts during the outage
+can take the port that way. When librdkafka then cannot listen again, it ends the whole process, and
+every running scenario with it. Two measures prevent that.
+
+- **The keeper.** As for an address a node binds, a second listener stands on the port on
+  `127.0.255.254`, from the broker's start until it is gone. Linux then refuses the port to every
+  listener on the wildcard address, and Docker publishes the container on another one.
+- **The check before the broker returns.** A server of another process can still bind the broker's
+  own address, `127.0.0.1`, while the broker is down. The harness therefore binds that address once,
+  as librdkafka does, right before the broker is to listen again. If the bind is refused, the broker
+  stays down and only the step that wanted it back fails. Its error names the address and what the
+  kernel's socket tables list on the port.
 
 ## Server Processes
 
@@ -3510,6 +3537,13 @@ takes about a minute. Threads whose stacks are the same are listed once with the
 so a server's idle runtime workers take one entry. The read has 180 seconds and its description at
 most 64 KiB. A host without `gdb` gets the observation alone, and the failure says why the stacks
 are missing. A startup that fails is described with the same stacks.
+
+**A process held on a file.** A scenario about a file that a node never finishes reading puts a FIFO
+at the file's path. The step that holds the node there goes on only once one of the process's
+threads waits in the kernel, either to open a FIFO that nothing writes to or to read one that is
+open and empty. Having the FIFO open is not enough: a signal that arrives between the open and the
+read makes the node abandon the read before any thread waits in it. The process then exits at once,
+and the scenario checks an exit that had nothing to wait for.
 
 A whole-cluster restart polls every persisted voter's executable read, launch and readiness
 concurrently, then checks convergence through public status endpoints. Each voter retains its own
@@ -3678,8 +3712,10 @@ scenario starts a broker of its own: librdkafka's in-process mock cluster of one
 scenario keeps until it ends, across its cluster's restarts. While the scenario asks it to, that
 broker refuses produce requests with `NOT_ENOUGH_REPLICAS`, which a producer retries, or offset
 commits with `GROUP_AUTHORIZATION_FAILED`, which a consumer does not retry; a scenario can also
-refuse only the next commit. The scenario publishes to it, observes its topics and reads a consumer
-group's committed offset through clients of its own, so no refusal reaches the shared broker.
+refuse only the next commit. It can also take that broker down and bring it back up on the same
+address, whose port [the harness keeps for it](#the-mock-kafka-brokers-port). The scenario publishes
+to it, observes its topics and reads a consumer group's committed offset through clients of its own,
+so no refusal and no outage reaches the shared broker.
 
 The shared Kafka broker also signs clients in on two TLS listeners, each presenting the scenario
 certificate authority's certificate for `localhost`: `{{kafka_scram_addr}}` with SCRAM-SHA-512 and
@@ -5119,8 +5155,10 @@ Its limits:
   what the read brought in before the process touches it, and the shared libraries a server loads
   are not read.
 - A process observation reads procfs at one moment. A thread's wait channel names the kernel
-  function it waits in, not the call in the process that led there, and a futex wait does not say
-  whether the thread waits for a lock or for work.
+  function it waits in, not the call in the process that led there. A futex wait does not say whether
+  the thread waits for a lock or for work, and a pipe wait does not say which pipe. Kernels rename
+  these functions, so a step that waits for one lists every name it is known by and fails on a
+  kernel that uses another.
 - A server process says why its startup ended only in the text of its report, so a lost bind is
   recognised by comparing the report's outermost context with how the node's application error
   renders. Until the process binds its gRPC port, a readiness probe dials whatever holds that port:
@@ -5130,6 +5168,8 @@ Its limits:
   `SO_REUSEADDR` or over UDP, after a statement named the address still fails the node's bind,
   because the address can no longer move. Outside Linux the move names no holder, because the
   kernel's socket tables cannot be read.
+- A server of another process that binds a mock Kafka broker's own address while the broker is down
+  keeps it from coming back up, and the step that asks for it fails.
 
 ## Qualification Evidence
 
@@ -5157,16 +5197,18 @@ tasks, most of them on a paused clock, stand-in executable images and stand-in c
 | A `measured` run starts with no more CPUs than its suite's declared memory per scenario fits in, and its pool grows by its suite's slots for one CPU at a time, when the owner finds one idle and its memory fits, once a scenario has waited a whole period for a run slot, never for a feature's limit; it admits the waiters the added slots cover with their shares of the larger pool, never shrinks, asks nothing while no scenario waits or when a slot frees up within the period, stops at the slots of every usable CPU or with the owner's failure, and the summary measures utilization against the slot time the run had | `a_grown_pool_admits_the_scenarios_its_added_slots_cover_and_never_shrinks`, `a_retry_waiting_in_a_growing_pool_takes_its_share_of_the_larger_pool`, `a_scenario_waiting_for_its_feature_does_not_wait_for_a_run_slot`, `a_run_grows_by_its_suite_slots_for_each_added_cpu_up_to_every_usable_cpu`, `a_run_that_holds_the_slots_of_every_usable_cpu_does_not_grow`, `a_run_asks_the_owner_only_after_its_scenarios_waited_a_whole_period_and_grows`, `a_slot_that_frees_up_within_the_period_spares_the_question`, `a_run_the_owner_finds_no_room_for_asks_again_after_another_period`, `a_run_stops_growing_once_it_holds_the_slots_of_every_usable_cpu`, `an_owner_that_fails_ends_growth_with_its_report`, `a_run_that_never_grows_had_its_slots_for_its_whole_length`, `a_grown_run_had_the_slot_time_of_each_size_for_as_long_as_it_held_it`, `each_suite_declares_the_memory_its_scenarios_take_for_each_granted_cpu`; in `nervix-test-environment` `a_running_run_reads_the_owner_growth_answer_and_refuses_any_other_outcome`; and the owner's `test_a_runner_starts_with_no_more_cpus_than_the_memory_it_declares_fits` and `test_a_running_runner_adds_a_cpu_only_when_the_memory_it_declares_for_one_fits` |
 | Feature waits do not occupy run slots, and limited chains start before and progress beside bulk work | `a_queued_web_console_scenario_does_not_hold_a_run_slot`, `limited_features_are_taken_up_before_the_bulk`, `the_next_limited_scenario_gets_a_slot_beside_bulk_work`, `releasing_a_limited_scenario_hands_its_slot_to_the_next_in_its_chain`, `each_web_console_feature_starts_before_one_feature_consumes_the_group` |
 | A declared long-running scenario is admitted ahead of ordinary first attempts and behind retries, runs beside the bulk instead of after it, and the suite summary names every undeclared attempt of two minutes, finished or still running | `a_declared_long_scenario_is_admitted_before_queued_ordinary_first_attempts`, `a_retry_runs_before_a_declared_long_first_attempt`, `a_declared_long_scenario_queued_last_runs_beside_the_bulk_instead_of_after_it`, `long_running_is_declared_by_a_tag_of_the_scenario_its_rule_or_its_feature`, `an_undeclared_attempt_of_two_minutes_names_its_scenario_long_running`, `the_suite_summary_names_every_undeclared_attempt_of_two_minutes_finished_or_running` |
-| The port pool is bounded and gives ports back | `a_draw_that_keeps_landing_on_reserved_ports_ends_at_the_draw_limit`, `an_exhausted_draw_gives_back_the_ports_it_had_reserved`, `a_draw_the_operating_system_refuses_is_reported_as_its_own_failure`, `ports_drawn_from_the_operating_system_are_distinct_and_reserved`, `a_released_port_can_be_drawn_again` |
+| The port pool is bounded and gives ports back | `a_draw_that_keeps_landing_on_reserved_ports_ends_at_the_draw_limit`, `an_exhausted_draw_gives_back_the_ports_it_had_reserved`, `a_draw_the_operating_system_refuses_is_reported_as_its_own_failure`, `ports_drawn_from_the_operating_system_are_distinct_and_reserved`, `a_released_port_can_be_drawn_again`, `a_claimed_port_is_held_until_its_claim_is_dropped` |
 | A stallable or silent endpoint listens only on a port the pool holds for it until it stops, and records each connection it accepted with its client's address, when it accepted it and when it stopped forwarding or holding it | `an_endpoint_listens_on_a_port_the_pool_holds_for_it_until_it_stops`, `an_endpoint_records_each_connections_peer_and_when_it_ended`, `an_endpoint_records_when_it_accepted_each_connection_in_order` |
 | A stallable endpoint's armed cut forwards exactly the client bytes it allows, ends the dependency's stream after them or leaves it open until the endpoint stops, resets the client that wrote past it and fires once; an endpoint that waits for its dependency holds a client it accepted while the dependency refused connections and forwards it once the dependency listens | `an_armed_cut_forwards_its_bytes_then_resets_one_connection`, `an_armed_cut_can_spare_the_dependency_whose_stream_then_ends_with_the_proxy`, `a_waiting_proxy_holds_a_client_until_its_dependency_listens` |
 | An address a node binds keeps its drawn port off every ephemeral pick, closed to every socket on the wildcard address and out of its node's way, moves off a port another socket took at its first use and only then, names what held that port, and gives back every port it drew | `a_held_port_is_no_ephemeral_pick`, `a_held_syslog_port_is_no_ephemeral_pick_of_a_udp_socket_on_every_address`, `a_held_port_refuses_a_socket_on_every_address`, `a_node_listener_binds_beside_the_hold_on_any_loopback_address_and_after_a_restart`, `naming_a_free_address_binds_its_port_once_and_keeps_it`, `naming_moves_an_address_off_a_port_another_listener_took`, `naming_moves_a_syslog_address_off_a_port_a_udp_socket_took`, `a_zeromq_address_keeps_a_port_only_a_udp_socket_holds`, `a_refusal_other_than_a_taken_port_fails_and_leaves_the_address_unnamed`, `an_address_whose_every_port_is_taken_ends_at_the_draw_limit`, `release_gives_back_every_port_the_address_drew`, `the_listing_names_a_listener_on_the_port_and_its_process`, `a_socket_table_row_reads_its_address_state_owner_and_inode` |
+| A mock Kafka broker is on a port the pool gave to no other scenario and holds until the broker is gone, keeps every server on the wildcard address off that port during an outage, and stays down, naming the server, where one took its address all the same | `a_start_passes_over_a_broker_whose_port_the_pool_gave_away`, `a_start_whose_every_broker_has_a_port_the_pool_gave_away_fails_and_names_them`, `the_pool_holds_a_brokers_port_until_its_cluster_is_gone`, `a_broker_that_is_down_keeps_its_port_from_a_server_on_every_address`, `a_broker_whose_address_another_server_took_stays_down_and_names_that_server` |
 | An HTTP receiver answers as scripted, records what it cannot capture, and stops within its budget | `the_receiver_captures_requests_and_answers_its_script_in_order`, `a_lost_response_is_captured_and_the_connection_closes_without_an_answer`, `chunked_bodies_interim_responses_and_raw_bytes_are_served_as_scripted`, `held_responses_and_stalled_bodies_end_within_the_stop_budget`, `requests_awaiting_a_response_are_counted_until_their_final_head_begins`, `a_client_that_leaves_an_unfinished_response_abandons_it`, `a_wait_for_a_request_line_ends_once_that_request_is_captured`, `requests_beyond_the_receiver_bounds_are_faults_not_captures`, `a_tls_receiver_offering_http2_captures_and_answers_requests_over_http2`, `a_tls_receiver_accepts_the_client_certificate_it_issued_and_refuses_others`, `a_tls_receiver_is_refused_by_a_client_that_dials_a_name_its_certificate_lacks`, `every_documented_script_form_parses_and_unknown_forms_are_refused` |
 | A gRPC receiver answers as scripted, records what it cannot capture, and stops within its budget | `the_grpc_receiver_captures_calls_and_answers_its_script_in_order`, `a_lost_grpc_answer_is_captured_and_its_connection_closes_without_one`, `held_grpc_calls_end_when_the_client_resets_them_or_the_receiver_stops`, `a_request_that_is_not_one_bounded_message_is_a_fault_not_a_capture` |
 | A real-process cluster converges only once every node answers and reaches every other node, a relaunched voter through a target newer than the one its killed process had and on the port its new process answers on, and a wait that cannot converge names why | `a_relaunched_member_converges_only_once_every_peer_reaches_its_new_process`, `a_member_that_had_stopped_observing_the_exited_process_converges_on_its_first_target`, `a_started_cluster_converges_once_every_member_reaches_every_peer`, `a_one_member_cluster_converges_without_peers`, `a_member_that_stops_answering_keeps_the_cluster_from_converging`, `a_status_line_convergence_cannot_read_ends_the_wait_with_its_member_and_line`, `an_expired_wait_names_the_condition_a_member_did_not_meet`, `convergence_ends_at_its_budget_with_what_had_not_converged_and_what_each_member_said`, `a_relaunch_relaunches_nothing_while_a_running_member_has_not_reported_its_targets`, `a_failed_relaunch_keeps_its_cause_beneath_the_member_it_relaunched`, `a_relaunched_member_is_asked_where_its_new_process_answers` |
 | A server process launch reads exactly the ranges its executable maps, refuses an image it cannot read, and reads nothing once its deadline has passed | `a_preparation_reads_each_mapped_range_once_and_nothing_else`, `the_server_executable_maps_less_than_its_whole_file`, `a_file_that_is_not_an_elf_image_is_refused`, `a_file_shorter_than_an_elf_header_is_refused`, `a_program_header_table_outside_the_file_is_refused`, `program_headers_of_another_size_are_refused`, `a_mapped_range_past_the_end_of_the_file_is_refused`, `a_preparation_whose_deadline_has_passed_reads_nothing` |
 | A server process report names the listener another socket held only when its outermost context is a lost bind, read without its emphasis | `a_report_names_its_outermost_context_without_its_emphasis`, `the_last_report_a_launch_wrote_is_the_one_read`, `a_log_without_a_report_names_no_context`, `control_sequences_are_removed_and_the_text_between_them_is_kept`, `a_report_of_a_lost_bind_names_the_listener_the_next_launch_moves`, `a_report_of_any_other_failure_names_no_listener` |
 | A failed server process startup keeps what its readiness probes saw and what the still-running process was doing, within a bound | `a_history_without_probes_says_none_completed`, `consecutive_probes_of_one_kind_form_one_run`, `a_kind_that_returns_starts_a_new_run`, `a_long_history_keeps_its_first_and_latest_runs`, `a_sleeping_child_is_described_with_its_thread_and_its_host`, `a_stopped_child_is_described_as_stopped`, `a_reaped_child_is_described_as_ended`, `a_description_lists_a_bounded_number_of_groups_and_names`, `a_description_orders_groups_from_the_largest` |
+| A step that holds a process on a FIFO goes on only once the kernel holds one of its threads there, opening the FIFO or reading it | `a_child_opening_a_fifo_nothing_writes_to_is_counted_in_its_kernel_wait`, `a_child_that_has_a_fifo_open_counts_as_reading_it_only_once_it_reads` |
 | Synchronous step work leaves the runner task polling, and a stall of that task is measured | `a_step_job_leaves_the_runner_task_polling_other_scenarios`, `a_step_job_returns_its_result_to_the_step`, `a_step_job_fails_its_step_with_its_own_panic`, `a_step_that_blocks_the_runner_task_is_reported_with_its_length` |
 | The actual Syslog TLS sender completes its handshake and full write while its runner stops polling it, under the unchanged one-second peer deadline | `a_syslog_tls_publication_finishes_while_the_runner_is_unpolled`, `a_syslog_tls_split_write_finishes_while_the_runner_is_unpolled` |
 | The actual Syslog TLS sender, presenting no certificate, observes a peer that requires one refuse it, whether as its handshake's failure or as the alert or end its session's first read returns | `a_syslog_tls_sender_without_a_certificate_observes_a_peer_that_requires_one_refuse_it` |

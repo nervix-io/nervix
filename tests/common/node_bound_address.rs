@@ -6,7 +6,8 @@
 //! - **Owns.** The port a node-bound fixture address uses, the sockets that hold that port from its
 //!   draw, the check when a scenario first names the address with the move to a fresh port when
 //!   another socket took it, what a move reports of the taken port's holders, and giving back every
-//!   port the address drew.
+//!   port the address drew. The mock Kafka cluster keeps its broker's port with the same keeper and
+//!   reports its holders the same way.
 //! - **Depends on.** The port pool, the boundary's TCP and UDP sockets, and on Linux the kernel's
 //!   socket tables under `/proc`.
 //! - **Must not know.** Nodes, clusters, statements, or scenario steps.
@@ -81,7 +82,7 @@ const NODE_HOSTS: [Ipv4Addr; 3] = [
 
 /// The loopback address the hold listens on. Nodes and fixtures bind `127.0.0.<n>` to
 /// `127.0.6.<n>`, and nothing else binds this one.
-const KEEPER_HOST: Ipv4Addr = Ipv4Addr::new(127, 0, 255, 254);
+pub(crate) const KEEPER_HOST: Ipv4Addr = Ipv4Addr::new(127, 0, 255, 254);
 
 /// The most ports one address draws, its first included. A drawn port is free when the pool hands
 /// it out and held at once, so even a second taken port is remote: the limit only ends an address
@@ -204,10 +205,25 @@ struct HeldPort {
 struct PortHold {
     /// Bound to the port on the wildcard address with `SO_REUSEADDR`, and never listening.
     _bound: TcpSocket,
-    /// Listens on the port on [`KEEPER_HOST`].
-    _listening: TcpListener,
+    _keeper: PortKeeper,
     /// Bound to the port on [`KEEPER_HOST`], where a node may bind the port over UDP.
     _datagram: Option<UdpSocket>,
+}
+
+/// A listener on one port on [`KEEPER_HOST`]. While it lives, Linux refuses every other listener on
+/// that port that would bind the wildcard address, one with `SO_REUSEADDR` included.
+pub(crate) struct PortKeeper {
+    _listening: TcpListener,
+}
+
+impl PortKeeper {
+    pub(crate) fn on(port: u16) -> io::Result<Self> {
+        // Nothing connects to the keeper, so it needs no room for connections.
+        let listening = bind_reusable(SocketAddr::from((KEEPER_HOST, port)))?.listen(1)?;
+        Ok(Self {
+            _listening: listening,
+        })
+    }
 }
 
 impl HeldPort {
@@ -243,24 +259,22 @@ impl PortHold {
     /// Holds `port` for the nodes that bind `listener` on it.
     fn on(listener: NodeBoundListener, port: u16) -> io::Result<Self> {
         let bound = bind_reusable(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))?;
-        let keeper = SocketAddr::from((KEEPER_HOST, port));
-        // Nothing connects to the keeper, so it needs no room for connections.
-        let listening = bind_reusable(keeper)?.listen(1)?;
+        let keeper = PortKeeper::on(port)?;
         let datagram = if listener.may_bind_udp() {
-            Some(bind_udp(keeper)?)
+            Some(bind_udp(SocketAddr::from((KEEPER_HOST, port)))?)
         } else {
             None
         };
         Ok(Self {
             _bound: bound,
-            _listening: listening,
+            _keeper: keeper,
             _datagram: datagram,
         })
     }
 }
 
 /// Binds a TCP socket to `address` with `SO_REUSEADDR`, as a Tokio listener does, without listening.
-fn bind_reusable(address: SocketAddr) -> io::Result<TcpSocket> {
+pub(crate) fn bind_reusable(address: SocketAddr) -> io::Result<TcpSocket> {
     let socket = TcpSocket::new_v4()?;
     socket.set_reuseaddr(true)?;
     socket.bind(address)?;
@@ -470,6 +484,13 @@ impl fmt::Display for PortHolders {
             )?;
         }
         Ok(())
+    }
+}
+
+/// Reads as the listing's display: its fields would print every socket this process holds.
+impl fmt::Debug for PortHolders {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, formatter)
     }
 }
 

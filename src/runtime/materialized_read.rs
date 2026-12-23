@@ -1293,23 +1293,23 @@ impl Runtime {
                             branch: branch_key.clone(),
                             field: assignment.target.field.clone(),
                         };
-                        let expression = super::lower_constant_expression_vm(
-                            &assignment.value,
-                            nervix_vm::DeclaredResult::Field {
-                                schema: spec.schema.as_ref(),
-                                field: &assignment.target.field,
-                            },
-                        )
-                        .change_context_lazy(refused)?;
+                        let field = spec
+                            .schema
+                            .field_with_name(assignment.target.field.as_str())
+                            .change_context_lazy(refused)?;
                         let value = evaluate_constant_expression_vm(
                             self.executor(),
-                            expression,
+                            &assignment.value,
+                            field.data_type(),
                             Some(&routing.udfs),
                             execution_now,
                             self.inner.vm_settings,
                         )
                         .await
                         .change_context_lazy(refused)?;
+                        let Some(value) = value else {
+                            continue;
+                        };
                         resolved.insert(
                             format!(
                                 "relay_state.{}.{}",
@@ -1701,6 +1701,23 @@ mod tests {
                     ty: ParseAsType::Datetime,
                     optional: true,
                 },
+                OptionalTestField {
+                    name: "level",
+                    ty: ParseAsType::U8,
+                    optional: true,
+                },
+                OptionalTestField {
+                    name: "ratio",
+                    ty: ParseAsType::F32,
+                    optional: true,
+                },
+                OptionalTestField {
+                    name: "weights",
+                    ty: ParseAsType::Vec {
+                        element: Box::new(ParseAsType::F32),
+                    },
+                    optional: true,
+                },
             ]);
             let (shutdown, _) = watch::channel(false);
             let materialized_stream_specs = ["profiles", "rules"]
@@ -1836,6 +1853,113 @@ mod tests {
                     .to_string()
             )
         );
+    }
+
+    /// The values a `DEFAULT` of the relay `profiles`, which assigns `defaults` to its fields,
+    /// binds while the relay holds no state.
+    async fn resolve_defaults(
+        defaults: &[(&str, &str)],
+    ) -> error_stack::Result<HashMap<String, RuntimeValue>, MaterializedReadError> {
+        let MaterializedDomain {
+            runtime,
+            domain,
+            mut routing,
+            ..
+        } = MaterializedDomain::install();
+        let routing_snapshot = routing.load().clone();
+        let assignments = defaults
+            .iter()
+            .map(|(field, value)| Assignment {
+                target: AssignmentTarget::bare(named(field)),
+                value: nervix_plexus::parse_expression(value)
+                    .expect("the default is a valid expression"),
+            })
+            .collect();
+        let default = nervix_models::MaterializedStateDependency {
+            relay: named("profiles"),
+            policy: nervix_models::MaterializedStatePolicy::Default(assignments),
+        };
+        let resolved = runtime
+            .resolve_materialized_dependencies(
+                &routing_snapshot,
+                &domain,
+                &None,
+                std::slice::from_ref(&default),
+                Timestamp::from_unix_nanos(0),
+            )
+            .await?;
+        let MaterializedDependencyResolution::Ready(values) = resolved else {
+            panic!("a default is ready at once");
+        };
+        Ok(values)
+    }
+
+    /// Creation types a default's literal by the field it fills, so the value bound at run time has
+    /// that type too: a literal left at `I64` or `F64` would fail every batch that reads the state.
+    #[nervix_primitives::test]
+    async fn a_literal_default_has_the_type_of_the_field_it_fills() {
+        let values = resolve_defaults(&[
+            ("status", "'unknown'"),
+            ("level", "5"),
+            ("ratio", "-0.5"),
+            ("weights", "vec(0.0, 1.5)"),
+        ])
+        .await
+        .expect("every default resolves");
+        let bound = ["level", "ratio", "weights"].map(|field| {
+            values
+                .get(&format!("relay_state.profiles.{field}"))
+                .cloned()
+        });
+        assert_eq!(
+            bound,
+            [
+                Some(RuntimeValue::U8(5)),
+                Some(RuntimeValue::F32((-0.5_f32).into())),
+                Some(RuntimeValue::Vec(vec![
+                    RuntimeValue::F32(0.0_f32.into()),
+                    RuntimeValue::F32(1.5_f32.into()),
+                ])),
+            ]
+        );
+    }
+
+    /// Creation accepts a default that can give null for an optional field, and the field then
+    /// reads as null, as an omitted one does.
+    #[nervix_primitives::test]
+    async fn a_default_that_gives_null_leaves_its_optional_field_null() {
+        let values = resolve_defaults(&[
+            ("status", "'unknown'"),
+            ("level", "TRY_PARSE('not a number')"),
+            ("evaluated_at", "TRY_PARSE('2024-02-29T12:00:00Z')"),
+        ])
+        .await
+        .expect("every default resolves");
+        assert!(!values.contains_key("relay_state.profiles.level"));
+        assert!(matches!(
+            values.get("relay_state.profiles.evaluated_at"),
+            Some(RuntimeValue::Datetime(_))
+        ));
+    }
+
+    /// A strict conversion that fails is the default's own error. Read as a null, it would leave an
+    /// optional field empty with nothing reported.
+    #[nervix_primitives::test]
+    async fn a_default_whose_conversion_fails_reports_that_failure() {
+        let error = resolve_defaults(&[("status", "'unknown'"), ("level", "PARSE('300')")])
+            .await
+            .expect_err("300 does not fit U8");
+        assert!(matches!(
+            error.current_context(),
+            MaterializedReadError::DefaultExpression { field, .. } if field.as_str() == "level"
+        ));
+        assert!(matches!(
+            error.downcast_ref::<RuntimeVmCompileError>(),
+            Some(RuntimeVmCompileError::ConstantExpressionFailed {
+                code: nervix_vm::ErrorCode::CastFailed,
+                ..
+            })
+        ));
     }
 
     #[nervix_primitives::test]
