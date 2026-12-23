@@ -1330,11 +1330,10 @@ the exchange until it registered its handler, and the coordinator opens it again
 request is sent again](#sending-a-request-again). A lost connection closes both directions of the
 stream, and only the answers' direction, or the response while the exchange opens, ends with the
 cause, so the coordinator reads the cause there also when it was sending a question. The
-coordinator's operation
-ceiling ends every question it asked. A question that ended without an answer is asked again, under
-a new identity, once its node can answer: once it is live again when it left, and once the run the
-question reached ended and the node is live after any other failure. Nothing is asked again on a
-timer.
+coordinator's operation ceiling, where its operation has one, ends every question it asked. A
+question that ended without an answer is asked again, under a new identity, once its node can
+answer: once it is live again when it left, and once the run the question reached ended and the
+node is live after any other failure. Nothing is asked again on a timer.
 
 ## Liveness And Deadlines
 
