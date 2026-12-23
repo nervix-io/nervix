@@ -54,10 +54,17 @@ pub(in crate::registry) fn sample_transport_model(name: &str) -> Model {
     })
 }
 
-/// Schedules `models` unplaced, resolving each relay's parametrization against the branch and
-/// schema Models among them as registry validation would.
 /// The domain `sales` of `models`, its units placed on no node.
 pub(in crate::registry) fn unplaced_schedule(models: Vec<Model>) -> ScheduledDomain {
+    unplaced_domain(named("sales"), models)
+}
+
+/// Schedules `models` unplaced as `domain`, resolving each relay's parametrization against the
+/// branch and schema Models among them as registry validation would.
+pub(in crate::registry) fn unplaced_domain(
+    domain: DomainName,
+    models: Vec<Model>,
+) -> ScheduledDomain {
     let index = models.iter().cloned().collect::<ModelIndex>();
     let mut nodes = Vec::new();
     for model in models {
@@ -86,7 +93,7 @@ pub(in crate::registry) fn unplaced_schedule(models: Vec<Model>) -> ScheduledDom
             .with_resolved_parametrization(parametrization);
         nodes.push(node);
     }
-    ScheduledDomain::new(named("sales"), nodes, Vec::new())
+    ScheduledDomain::new(domain, nodes, Vec::new())
 }
 
 /// Plans the ingestors and reingestors of `models` as the installed schedule would.

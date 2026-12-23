@@ -157,7 +157,7 @@ impl PlannedOperation {
             Operation::Rebuild | Operation::Backup => {
                 self.runtime.engage_domain_ingestor_quiesce(self.domain());
                 self.runtime
-                    .record_applied_runtime_revision(PAUSING_REVISION);
+                    .record_applied_runtime_revision(PAUSING_REVISION, []);
             }
             Operation::Alteration | Operation::Move => self.hold_gate().await,
         }
