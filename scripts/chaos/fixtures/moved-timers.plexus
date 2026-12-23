@@ -1,0 +1,85 @@
+BEGIN;
+
+CREATE SCHEMA timer_reading (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  value I64
+);
+CREATE SCHEMA timer_key (
+  branch_name STRING
+);
+CREATE SCHEMA timer_total (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  content STRING,
+  samples I64,
+  total I64,
+  readings VEC<STRING>
+);
+
+CREATE JAQ JSON CODEC timer_reading_json
+  TO SCHEMA timer_reading
+  WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+CREATE WIRE JSON SCHEMA timer_total_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  content STRING,
+  samples INTEGER,
+  total INTEGER,
+  readings ARRAY
+);
+CREATE WIRE JSON CODEC timer_total_json
+  FROM WIRE SCHEMA timer_total_wire
+  TO SCHEMA timer_total;
+
+CREATE PARAMETRIZER by_timer_key SCHEMA timer_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
+CREATE RELAY timer_input SCHEMA timer_reading PARAMETRIZED BY by_timer_key CAPACITY 16;
+CREATE RELAY timer_totals SCHEMA timer_total PARAMETRIZED BY by_timer_key CAPACITY 16;
+
+CREATE KAFKA CLIENT timer_source
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092'
+  };
+CREATE KAFKA CLIENT timer_destination
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092',
+    'enable.idempotence' = 'true'
+  };
+
+CREATE KAFKA TOPIC INGESTOR timer_readings
+  FROM timer_source TOPIC 'chaos_timers_input' OFFSET BY CONSUMER GROUP 'chaos_timers' START AT EARLIEST MODE NO ACK ON QUIESCE SUSPEND
+  DECODE USING timer_reading_json
+  TIMESTAMP NOW
+  TO timer_input
+    INHERIT ALL
+    PARAMETRIZED BY by_timer_key SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE WINDOW PROCESSOR timer_window
+  FROM timer_input
+  ATTACHED
+  WIDTH 3s DURATION
+  STEP 3s DURATION
+  PARAMETRIZED BY by_timer_key
+  TO timer_totals
+    SET event_id = last(input.event_id),
+        branch_name = last(input.branch_name),
+        sequence = last(input.sequence),
+        content = first(input.event_id),
+        samples = count(input.value),
+        total = sum(input.value),
+        readings = collect_vec(input.event_id);
+
+CREATE KAFKA TOPIC EMITTER timer_totals_out
+  FROM timer_totals
+  ATTACHED
+  TO timer_destination TOPIC 'chaos_timers_totals'
+    MODE ACK SEQUENTIAL ACK TIMEOUT 1m RETRY POLICY BACKOFF 200ms MAX 1s
+    ENCODE USING timer_total_json
+  INHERIT ALL
+  FLUSH EACH 50ms MAX BATCH SIZE 1MiB;
+
+COMMIT;

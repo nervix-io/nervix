@@ -163,6 +163,8 @@ declare -A scenario_verdict_symptoms=(
     [held-rows]='missing-records duplicate-records changed-records unexpected-records order-broken'
     [relocated-chain]='chain-readings-lost direct-readings-lost moves-refused chain-results
         direct-results negative-acknowledgements emitter-failures'
+    [moved-timers]='duplicate-records missing-records changed-records unexpected-records
+        moves-refused negative-acknowledgements emitter-failures'
     [observed-handoff]='change-reported-failed records-stalled duplicate-records missing-records
         changed-records unexpected-records'
     [traded-keys]='records-stalled change-not-ended misplaced-records window-results
@@ -336,7 +338,7 @@ while [[ "$#" -gt 0 ]]; do
             elif [[ "${scenario}" == returning-branch || "${scenario}" == moved-branch \
                 || "${scenario}" == observed-handoff || "${scenario}" == traded-keys \
                 || "${scenario}" == new-keys || "${scenario}" == paused-endpoint \
-                || "${scenario}" == crowded-relays ]]; then
+                || "${scenario}" == crowded-relays || "${scenario}" == moved-timers ]]; then
                 record_count=180
                 overall_timeout=1200
             elif [[ "${scenario}" == stopped-requests ]]; then
@@ -647,6 +649,7 @@ case "${scenario}" in
     correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | iceberg-commit-drop | acknowledgements | inferencer-errors | crowded-relays) ;;
     capability-roll | parameter-return | parameter-live | prerequisite-refusal | repartition | database-failure | credential-renewal) ;;
     held-rows) ;;
+    moved-timers) ;;
     kept-connections) ;;
     *) setup_error "unknown scenario: ${scenario}" ;;
 esac
@@ -733,6 +736,7 @@ case "${scenario}" in
     correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | iceberg-commit-drop | acknowledgements | inferencer-errors | crowded-relays) recovery_scenario=true ;;
     repartition | database-failure | credential-renewal) recovery_scenario=true ;;
     held-rows) recovery_scenario=true ;;
+    moved-timers) recovery_scenario=true ;;
     kept-connections) recovery_scenario=true ;;
 esac
 if [[ "${node_settings_scenario}" == true ]]; then
@@ -765,7 +769,7 @@ esac
 uses_pumba=true
 case "${scenario}" in
     baseline | backup | backup-cycles | restore-fresh-cluster | restore-volume | stopped-intake | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | traded-keys | new-keys | paused-endpoint | stopped-requests | iceberg-commit-drop | parameter-live | acknowledgements | inferencer-errors | credential-renewal | crowded-relays) uses_pumba=false ;;
-    kept-connections) uses_pumba=false ;;
+    moved-timers | kept-connections) uses_pumba=false ;;
 esac
 if [[ "${scenario}" != baseline && "${scenario}" != backup && "${scenario}" != backup-cycles && "${scenario}" != rolling-restart && "${scenario}" != leader-crash && "${scenario}" != cluster-restart && "${scenario}" != stateful && "${scenario}" != endpoints && "${scenario}" != binding-endpoints && "${scenario}" != lifetimes && "${scenario}" != domain-time && "${scenario}" != stopped-intake && "${scenario}" != stopped-poll && "${scenario}" != alteration-handover && "${scenario}" != correlator-comparison && "${scenario}" != returning-branch && "${scenario}" != moved-branch && "${scenario}" != traded-keys && "${scenario}" != paused-endpoint && "${scenario}" != stopped-requests && "${scenario}" != iceberg-commit-drop && "${scenario}" != kept-connections && "${node_count}" != 3 ]]; then
     setup_error "${scenario} requires --nodes 3"
@@ -1122,6 +1126,10 @@ case "${scenario}" in
         ;;
     held-rows)
         # One record a second keeps the fixture flowing until the held notifications have left.
+        load_interval_ms=1000
+        ;;
+    moved-timers)
+        # One record a second keeps the fixture flowing through most of the moves.
         load_interval_ms=1000
         ;;
     mixed-instability)
@@ -1857,6 +1865,10 @@ finish() {
         kill "${relocated_chain_trickle_pid}" 2>/dev/null
         wait "${relocated_chain_trickle_pid}" 2>/dev/null
     fi
+    if [[ -n "${moved_timers_trickle_pid:-}" ]]; then
+        kill "${moved_timers_trickle_pid}" 2>/dev/null
+        wait "${moved_timers_trickle_pid}" 2>/dev/null
+    fi
     if declare -F outward_tls_stop_commit >/dev/null; then
         outward_tls_stop_commit
     fi
@@ -2107,7 +2119,7 @@ finish() {
             || "${scenario}" == relocated-chain || "${scenario}" == traded-keys || "${scenario}" == new-keys \
             || "${scenario}" == paused-endpoint || "${scenario}" == stopped-requests \
             || "${scenario}" == iceberg-commit-drop \
-            || "${scenario}" == kept-connections \
+            || "${scenario}" == kept-connections || "${scenario}" == moved-timers \
             || "${scenario}" == inferencer-errors ]]; then
             # These runs take no option beyond their records and what an alteration replaces;
             # window-terminal's restart is part of the scenario. An expected failure is part of their
@@ -2303,7 +2315,7 @@ finish() {
             local case_directory
             for case_directory in stale former-owner restart stateful stateful/database-failure repartition endpoints lifetimes domain-time mixed graceful-stop \
                 stopped-intake stopped-poll alteration-handover key-failures correlator-comparison window-result window-terminal returning-branch moved-branch observed-handoff relocated-chain traded-keys new-keys paused-endpoint stopped-requests iceberg-commit-drop inferencer-errors crowded-relays capability-roll parameter-return \
-                parameter-live prerequisite-refusal credential-renewal kept-connections; do
+                parameter-live prerequisite-refusal credential-renewal kept-connections moved-timers; do
                 [[ -d "${artifact_dir}/${case_directory}" ]] || continue
                 while IFS= read -r evidence_path; do
                     evidence_paths+=("${evidence_path#"${artifact_dir}/"}")
@@ -3208,6 +3220,8 @@ elif [[ "${scenario}" == held-rows ]]; then
 elif [[ "${scenario}" == relocated-chain ]]; then
     scenario_topics=(chaos_chain_ack_input chaos_chain_no_ack_input chaos_chain_direct_input
         chaos_chain_totals chaos_direct_totals)
+elif [[ "${scenario}" == moved-timers ]]; then
+    scenario_topics=(chaos_timers_input chaos_timers_totals)
 elif [[ "${scenario}" == observed-handoff ]]; then
     # The reader runs one instance for each partition of its topic.
     scenario_topics=(chaos_observed_input chaos_observed_output chaos_observed_copy)
@@ -3704,6 +3718,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=relocated-chain-scenario.sh
         source "${script_dir}/relocated-chain-scenario.sh"
         run_relocated_chain
+    elif [[ "${scenario}" == moved-timers ]]; then
+        # shellcheck source=moved-timers-scenario.sh
+        source "${script_dir}/moved-timers-scenario.sh"
+        run_moved_timers
     elif [[ "${scenario}" == observed-handoff ]]; then
         # shellcheck source=observed-handoff-scenario.sh
         source "${script_dir}/observed-handoff-scenario.sh"
