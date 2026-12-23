@@ -18,13 +18,13 @@ use error_stack::Report;
 use futures_util::{StreamExt as _, future::join_all, stream};
 use nervix_execution::{CpuPermitCounts, ExecutionConfig, ExecutorSnapshot};
 use nervix_interconnect::{
-    ConnectionDirection, IncomingByteStream, InterconnectStreamRequest, RelayAdmissionDecision,
-    RelayAdmissionStatus, StreamHandlerError, StreamingResponse, TransferDirection,
-    TransportSnapshot,
+    ConnectionDirection, IncomingByteStream, InterconnectStreamRequest, ReceivedEnvelope,
+    RelayAdmissionDecision, RelayAdmissionStatus, StreamHandlerError, StreamingResponse,
+    TransferDirection, TransportSnapshot,
 };
 use nervix_models::{RemoteAckOutcome, RemoteAckResolution};
 use nervix_primitives::{
-    sync::{blocking::Mutex, oneshot},
+    sync::{blocking::Mutex, mpsc, oneshot},
     task::JoinHandle,
 };
 use strum::EnumCount as _;
@@ -177,7 +177,7 @@ async fn bind_host(
     credentials: Credentials,
     seed: u64,
     executor: Executor,
-) -> (Transport, mpsc::Receiver<ReceivedEnvelope>) {
+) -> (Transport, IncomingEnvelopes) {
     let mut options = TransportOptions::default();
     let entropy = SimulatedEntropy::new(seed, name);
     options.entropy = TransportEntropy::from_source(move || entropy.next_u64());
@@ -449,7 +449,7 @@ impl PeerLink {
 struct PeerHost {
     name: &'static str,
     transport: Transport,
-    incoming: mpsc::Receiver<ReceivedEnvelope>,
+    incoming: IncomingEnvelopes,
     executor: Executor,
     hub: ClusterNodeName,
     trace: SemanticTrace,
@@ -820,7 +820,7 @@ impl PeerHost {
 /// The hub's application side of relay delivery: it admits a batch and sends its terminal outcome,
 /// or holds it unadmitted.
 struct RelayIngress {
-    incoming: mpsc::Receiver<ReceivedEnvelope>,
+    incoming: IncomingEnvelopes,
     transport: Transport,
 }
 
