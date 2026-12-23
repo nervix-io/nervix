@@ -31,6 +31,15 @@ struct ReservedAttempt {
     grant: RelayGrant,
 }
 
+/// What an application holds of the granted delivery `record` describes, none of whose rows asks
+/// for its acknowledgement.
+fn intake_of(record: StdArc<RelayAdmissionRecord>) -> RelayAdmission {
+    RelayAdmission {
+        record,
+        ack_watches: None,
+    }
+}
+
 #[test]
 fn a_continued_channel_on_a_fresh_receiver_is_definitely_unopened() {
     let fixture = PeerFixture::new(2);
@@ -291,6 +300,7 @@ impl PeerFixture {
                 .executor
                 .try_reserve(MemoryClass::Relay, 1)
                 .assured("one fixture byte fits"),
+            ack_watches: None,
             admission: record.clone(),
             _expiry: CancelOnDrop::new(CancellationToken::new()),
         };
@@ -362,10 +372,7 @@ impl PeerFixture {
             .assured("the delivery's body claims its exact grant");
         assert!(record.mark_body_received());
         assert_eq!(
-            RelayAdmission {
-                record: record.clone()
-            }
-            .admit(),
+            intake_of(record.clone()).admit(),
             RelayAdmissionDecision::Admitted
         );
         drop(claimed);
@@ -479,11 +486,11 @@ fn ending_a_peer_releases_capacity_even_when_an_intake_keeps_the_record() {
     assert_eq!(fixture.owner.snapshot().attempts, 0);
     assert_eq!(fixture.executor.snapshot().relay_memory.reserved_bytes, 512);
     assert_eq!(
-        RelayAdmission { record: admitted }.admit(),
+        intake_of(admitted).admit(),
         RelayAdmissionDecision::Admitted
     );
     assert_eq!(
-        RelayAdmission { record: pending }.admit(),
+        intake_of(pending).admit(),
         RelayAdmissionDecision::Cancelled
     );
     assert!(!fixture.owner.bind_epoch(202, 2, true));
@@ -498,12 +505,8 @@ fn a_held_intake_observes_the_cancellation_of_its_attempt() {
 
     let fixture = PeerFixture::new(2);
     let withdrawn = fixture.register(1, 1);
-    let held = RelayAdmission {
-        record: fixture.register(2, 2),
-    };
-    let withdrawn_intake = RelayAdmission {
-        record: withdrawn.clone(),
-    };
+    let held = intake_of(fixture.register(2, 2));
+    let withdrawn_intake = intake_of(withdrawn.clone());
     assert!(withdrawn_intake.cancelled().now_or_never().is_none());
     assert!(held.cancelled().now_or_never().is_none());
 
@@ -543,10 +546,7 @@ fn remote_relay_frame_cost_with_another_peers_guard_held() {
                 .assured("the exact frame claims its grant");
             assert!(record.mark_body_received());
             assert_eq!(
-                RelayAdmission {
-                    record: record.clone()
-                }
-                .admit(),
+                intake_of(record.clone()).admit(),
                 RelayAdmissionDecision::Admitted
             );
             fixture
@@ -1081,7 +1081,7 @@ fn shuttle_a_claimed_body_racing_cancellation_keeps_one_reconcilable_verdict() {
             if let Some(grant) = claiming.claim_grant(1, 101, 201, claim_at)
                 && intake.mark_body_received()
             {
-                let decision = RelayAdmission { record: intake }.admit();
+                let decision = intake_of(intake).admit();
                 drop(grant);
                 return Some(decision);
             }
@@ -1277,9 +1277,7 @@ fn shuttle_peer_retirement_racing_runtime_admission_releases_the_exact_intake() 
     check_interleavings(|| {
         let fixture = PeerFixture::new(1);
         let record = fixture.register(1, 1);
-        let intake = RelayAdmission {
-            record: record.clone(),
-        };
+        let intake = intake_of(record.clone());
         let admit = thread::spawn(move || intake.admit());
         let owner = fixture.owner.clone();
         let end = thread::spawn(move || owner.end());

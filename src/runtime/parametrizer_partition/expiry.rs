@@ -104,19 +104,19 @@ enum BranchWorkError {
 }
 
 impl BranchWorkError {
-    /// Whether a node cannot say it because it follows no table of the partition, as when it
+    /// The follower that cannot say it because it holds no table of the partition, as when it
     /// started again. Only the owner gives it one.
-    fn node_has_no_table(&self) -> bool {
+    fn follower_without_table(&self) -> Option<&ClusterNodeName> {
         match self {
-            Self::NoTable
-            | Self::Refused {
+            Self::Refused {
+                node,
                 failure: RemoteOperationFailure::NotReady { .. },
-                ..
-            } => true,
+            } => Some(node),
             Self::Refused { .. }
             | Self::Unanswered { .. }
             | Self::UnexpectedAnswer { .. }
-            | Self::Unheard => false,
+            | Self::NoTable
+            | Self::Unheard => None,
         }
     }
 }
@@ -282,13 +282,8 @@ impl ParametrizerPartition {
         if changes.is_empty() {
             return (draining, None);
         }
-        let version = self.next_revision();
-        let publication = BranchTablePublication {
-            subject: self.subject.clone(),
-            version,
-            changes,
-        };
-        (draining, Some(publication))
+        self.advance_revision();
+        (draining, Some(self.publish_changes(changes)))
     }
 
     /// Settle what the nodes said about draining branches in two successive rounds, and remove
@@ -328,12 +323,7 @@ impl ParametrizerPartition {
         }
         let removal = (!changes.is_empty()).then(|| {
             self.refresh_holdings();
-            self.table.version = self.registry.version();
-            BranchTablePublication {
-                subject: self.subject.clone(),
-                version: self.table.version,
-                changes,
-            }
+            self.publish_changes(changes)
         });
         SettledBranches {
             removal,
@@ -457,9 +447,11 @@ impl Runtime {
         );
         if let Some(owner) = guard.as_mut() {
             owner.expiry.ask_again();
-            // The owner's next decision would show that the node missed the table, but a partition
-            // that takes no input decides nothing until its branches expire.
-            owner.needs_resync |= error.current_context().node_has_no_table();
+            // The owner's next decision would show that the node lost the table it had confirmed,
+            // but a partition that takes no input decides nothing until its branches expire.
+            if let Some(follower) = error.current_context().follower_without_table() {
+                owner.followers.tell_again(follower);
+            }
         }
     }
 
@@ -479,7 +471,7 @@ impl Runtime {
         let owner = guard.as_mut()?;
         // A partition that was installed again decides in its newest service alone. An owner whose
         // followers miss a decision sends them its whole table before it asks them anything.
-        if !self.is_installed(service) || owner.needs_resync {
+        if !self.is_installed(service) || !service.table_is_current(owner, self) {
             return None;
         }
         let nodes = nodes_with_branch_parts(&dispatcher, owner)?;
@@ -550,16 +542,15 @@ impl Runtime {
         let Some(publication) = publication else {
             return Ok(draining);
         };
-        self.follow_publication(service, &publication);
+        let former = self.former_views(service);
         let sent = nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
             "the nodes hear once that a branch is draining, before the owner asks them what it \
              still has in motion",
-            self.send_partition_publication(owner, publication),
+            service.publish_table(owner, Some(&publication), &former, self),
         )
         .await;
         if let Err(error) = sent {
-            owner.needs_resync = true;
             self.events().report_error(format!(
                 "failed to publish draining branches of parametrizer '{}' in domain '{}': {error}",
                 owner.subject.parametrizer.as_str(),
@@ -608,8 +599,10 @@ impl Runtime {
             self.publish_partition_removals(service, owner, removal, BranchEvictionReason::Ttl)
                 .await;
         }
-        owner.needs_resync |= settled.unheard;
-        if owner.needs_resync {
+        if settled.unheard {
+            owner.followers.tell_all_again();
+        }
+        if !service.table_is_current(owner, self) {
             return Err(Report::new(BranchWorkError::Unheard));
         }
         Ok(())
@@ -769,7 +762,10 @@ fn nodes_with_branch_parts(
         })
     };
     let mut nodes = scheduled.iter().map(run).collect::<Option<Vec<_>>>()?;
-    let others = owner.peers.iter().filter(|node| !scheduled.contains(*node));
+    let others = owner
+        .followers
+        .nodes()
+        .filter(|node| !scheduled.contains(*node));
     nodes.extend(others.filter_map(run));
     Some(nodes)
 }
@@ -898,7 +894,7 @@ fn named_branches(
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
-mod tests;
+pub(super) mod tests;
 
 #[cfg(all(test, feature = "shuttle"))]
 #[cfg_attr(

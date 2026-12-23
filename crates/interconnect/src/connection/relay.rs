@@ -26,9 +26,13 @@
 
 use error_stack::ResultExt as _;
 use futures_util::StreamExt as _;
+use nervix_execution::AdmissionError;
 use nervix_primitives::time::timeout_at;
 
-use super::*;
+use super::{
+    relay_delivery_charge::{RelayDeliveryCharge, RelayDeliveryReservations},
+    *,
+};
 
 /// Whether the sends of one relay delivery started an exchange with its receiver, with which run of
 /// it, and whether a run may have taken the delivery's body without its sender learning what became
@@ -912,6 +916,22 @@ impl TransportState {
             .await
     }
 
+    /// Ask a grant's sender for its batch in parts within `bounds`, and count the grant as refused
+    /// for this node's bounds. The delivery leaves no attempt here, so its first part takes its
+    /// position.
+    async fn resize_relay_grant(
+        &self,
+        respond: server::SendResponse<Bytes>,
+        bounds: nervix_models::PeerReceiveBounds,
+    ) -> Result<(), Report<TransportError>> {
+        self.observations.relay_grant_refused(
+            ConnectionDirection::Inbound,
+            RelayGrantRefusal::ReceiveBounds,
+        );
+        self.send_relay_grant_response(respond, RelayGrantDisposition::Resize(bounds))
+            .await
+    }
+
     async fn send_relay_grant_response(
         &self,
         mut respond: server::SendResponse<Bytes>,
@@ -1107,42 +1127,17 @@ impl TransportState {
         if grant.body_bytes > bounds.relay_batch_bytes.get()
             || grant.metadata.decoded_bytes > bounds.relay_decoded_bytes.get()
         {
-            self.observations.relay_grant_refused(
-                ConnectionDirection::Inbound,
-                RelayGrantRefusal::ReceiveBounds,
-            );
-            return self
-                .send_relay_grant_response(respond, RelayGrantDisposition::Resize(bounds))
-                .await;
+            return self.resize_relay_grant(respond, bounds).await;
         }
-        let operation_bytes = grant
-            .body_bytes
-            .checked_add(self.executor.limits().relay_decoded_bytes.as_u64())
-            .ok_or_else(|| {
-                TransportError::RelayGrant("relay operation limits overflow".to_string())
-            })?;
-        let operation_bytes = operation_bytes
-            .checked_add(self.executor.limits().relay_scratch_bytes.as_u64())
-            .ok_or_else(|| {
-                TransportError::RelayGrant("relay operation limits overflow".to_string())
-            })?;
-        // The grant's metadata stays charged with its record, and the watermark the delivery's
-        // outcome records is part of what the delivery needs. The metadata's charge is given back
-        // while the grant waits for its operation's room, and all three are taken again as one
-        // charge, so the wait holds nothing of the class; the connection's stream places bound the
-        // metadata meanwhile. A grant whose wait ends without room is refused as a capacity refusal
-        // the sender holds its delivery back on.
-        let metadata_bytes = metadata_memory.bytes();
+        // One charge covers everything the delivery needs of the class until its rows are
+        // acknowledged, so no later step of the delivery asks the class for more while it holds
+        // part of it. The metadata's charge is given back while the grant waits for that room and
+        // is taken again as a part of it, so the wait holds nothing of the class; the connection's
+        // stream places bound the metadata meanwhile. A grant whose wait ends without room is
+        // refused as a capacity refusal the sender holds its delivery back on.
+        let delivery_charge =
+            RelayDeliveryCharge::of(&grant, metadata_memory.bytes(), self.executor.limits())?;
         drop(metadata_memory);
-        let watermark_charge = RelayChannelWatermarks::watermark_charge();
-        let delivery_bytes = operation_bytes
-            .checked_add(watermark_charge)
-            .ok_or_else(|| {
-                TransportError::RelayGrant("relay operation limits overflow".to_string())
-            })?;
-        let whole = delivery_bytes.checked_add(metadata_bytes).ok_or_else(|| {
-            TransportError::RelayGrant("relay operation limits overflow".to_string())
-        })?;
         let grant_trace = tracing::debug_span!(
             target: "nervix_relay_admission",
             "relay_grant",
@@ -1151,7 +1146,7 @@ impl TransportState {
             domain = %grant.metadata.domain,
             relay = %grant.metadata.relay,
             delivery = ?grant.delivery,
-            bytes = whole,
+            bytes = delivery_charge.bytes(),
         );
         let started = (!grant_trace.is_disabled()).then(Instant::now);
         debug!(
@@ -1162,7 +1157,7 @@ impl TransportState {
         let charging = nervix_primitives::declare_timer!(
             deadline,
             "Bounds the wait by the operation's deadline",
-            timeout_at(held_until, self.executor.reserve(MemoryClass::Relay, whole))
+            timeout_at(held_until, delivery_charge.reserve(&self.executor))
         );
         let charging = async { Ok::<_, Report<TransportError>>(charging.await) };
         let charged = until_reset(&mut respond, charging).await;
@@ -1175,12 +1170,23 @@ impl TransportState {
                 "relay grant memory wait finished"
             );
         }
-        let charge = match charged? {
+        let RelayDeliveryReservations {
+            operation,
+            ack_watches,
+            metadata: metadata_memory,
+            watermark,
+        } = match charged? {
             None => return Ok(()),
-            Some(Ok(Ok(charge))) => charge,
+            Some(Ok(Ok(reservations))) => reservations,
             Some(Ok(Err(error))) => {
-                // An operation the whole class could never hold, or a closed class, is refused.
                 debug!(error = %format_args!("{error:#}"), "relay grant refused by memory admission");
+                // Waiting brings no room for a delivery the whole class could never hold, so its
+                // sender is asked for the batch in smaller parts.
+                if let AdmissionError::ExceedsBudget { .. } = error.current_context()
+                    && let Some(half) = delivery_charge.half_within(bounds)
+                {
+                    return self.resize_relay_grant(respond, half).await;
+                }
                 return self
                     .refuse_relay_grant(respond, RelayGrantRefusal::Memory)
                     .await;
@@ -1192,12 +1198,6 @@ impl TransportState {
                     .await;
             }
         };
-        let (metadata_memory, charge) = charge
-            .split(metadata_bytes)
-            .map_err(|error| TransportError::with_cause(error, TransportError::RelayGrant))?;
-        let (note, reservation) = charge
-            .split(watermark_charge)
-            .verified("the charge above includes the watermark's charge");
         let Ok(item) = StdArc::clone(&self.relay_items).try_acquire_owned() else {
             return self
                 .refuse_relay_grant(respond, RelayGrantRefusal::QueueItem)
@@ -1231,7 +1231,7 @@ impl TransportState {
                     _item: item,
                     _terminal: terminal,
                 }),
-                note: Some(note),
+                note: Some(watermark),
                 last_progress: Instant::now(),
             }),
             cancellation: CancellationToken::new(),
@@ -1251,7 +1251,8 @@ impl TransportState {
             // The room for the body, its decoded batch and the scratch to decode it is what the
             // delivery holds on this node until the hand-off, so the node's line for deliveries
             // shows this charge as it narrows to the body and the decoded batch.
-            reservation: reservation.held_as(&self.held_deliveries),
+            reservation: operation.held_as(&self.held_deliveries),
+            ack_watches,
             admission: StdArc::clone(&record),
             _expiry: CancelOnDrop::new(expiry.clone()),
         };
@@ -1449,6 +1450,7 @@ impl TransportState {
             payload,
             RelayAdmission {
                 record: StdArc::clone(&grant.admission),
+                ack_watches: grant.ack_watches,
             },
         );
         debug!(

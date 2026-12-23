@@ -1,0 +1,831 @@
+//! What the rounds of a partition's owner leave its followers with.
+//!
+//! Layer: test harness.
+//! - **Owns.** The claim that a follower its owner counts as current holds exactly the owner's
+//!   table, whatever was lost, cut short, out of reach or restarted before.
+//! - **Depends on.** The production owner, its rounds and the production views of every node, over
+//!   a model of the way between them.
+//! - **Must not know.** How news travels, or what an entry point does while it waits.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "owns the test harness boundary declared above")
+)]
+
+use std::collections::BTreeSet;
+
+use futures_util::FutureExt as _;
+use meticulous::ResultExt as _;
+use nonzero_ext::nonzero;
+
+use super::{
+    super::{
+        expiry::tests::{drain_idle, remove_drained},
+        tests::{at, clock_at, subject, tenant},
+    },
+    *,
+};
+
+/// The tenants whose branches these tests place. The partition keeps two branches, so there is
+/// always a tenant without one.
+const TENANTS: [&str; 4] = ["acme", "beta", "delta", "gamma"];
+
+/// The nodes that follow the partition. The first two are in its schedule. The last one runs an
+/// entry point, and follows once it asked the owner for a branch.
+const FOLLOWING: [&str; 3] = ["node-2", "node-3", ENTRY_POINT];
+const ENTRY_POINT: &str = "node-4";
+
+pub(super) fn node(name: &str) -> ClusterNodeName {
+    ClusterNodeName::parse(name).assured("the fixture node is valid")
+}
+
+/// The node that owns the partition.
+pub(super) fn owning() -> ClusterNodeName {
+    node("node-1")
+}
+
+/// The followers the partition's schedule names.
+fn scheduled() -> [ClusterNodeName; 2] {
+    let [first, second, _] = FOLLOWING;
+    [node(first), node(second)]
+}
+
+/// One table of the partition, in a form that compares and prints.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Table {
+    version: u64,
+    branches: BTreeMap<&'static str, BranchTableEntry>,
+}
+
+impl Table {
+    pub(super) fn of_owner(owner: &ParametrizerPartition) -> Self {
+        let branches = owner.table.branches.iter();
+        Self::of(
+            owner.table.version,
+            branches.map(|(key, entry)| (key, *entry)),
+        )
+    }
+
+    /// The owner's table `service` holds, if it holds one.
+    pub(super) fn held_by(service: &ParametrizerPartitionService) -> Option<Self> {
+        let view = service.view.load_full();
+        view.owner.as_ref()?;
+        Some(Self::of(view.version, view.decided()))
+    }
+
+    fn of<'a>(
+        version: u64,
+        entries: impl IntoIterator<Item = (&'a BranchKey, BranchTableEntry)>,
+    ) -> Self {
+        let mut branches = BTreeMap::new();
+        for (key, entry) in entries {
+            let name = TENANTS
+                .into_iter()
+                .find(|name| tenant(name) == *key)
+                .assured("a table holds only branches these tests place");
+            branches.insert(name, entry);
+        }
+        Self { version, branches }
+    }
+}
+
+/// What becomes of one message of the owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, bolero::TypeGenerator)]
+enum Fate {
+    /// The follower takes it, and the owner hears the answer.
+    Answered,
+    /// The follower never gets it.
+    Lost,
+    /// The follower takes it, and its answer gets lost.
+    AnswerLost,
+    /// The round ends before the follower gets it.
+    CutShort,
+    /// The follower takes it, and the round ends before the owner hears the answer.
+    CutShortAfterwards,
+}
+
+/// What goes wrong in one round.
+#[derive(Clone, Debug, Default, bolero::TypeGenerator)]
+struct Troubles {
+    /// What becomes of the first messages. Every later one is answered.
+    #[generator(bolero::generator::produce_with::<Vec<Fate>>().len(0_usize..=6))]
+    fates: Vec<Fate>,
+    /// The registry cannot be stored.
+    store_fails: bool,
+}
+
+/// What happens around the owner before it runs a round.
+#[derive(Clone, Copy, Debug, bolero::TypeGenerator)]
+enum Event {
+    /// A follower's node goes out of the owner's reach, or comes back.
+    ReachChanges {
+        #[generator(0..FOLLOWING.len())]
+        follower: usize,
+    },
+    /// A follower's node restarts, and has no table any more.
+    FollowerRestarts {
+        #[generator(0..FOLLOWING.len())]
+        follower: usize,
+    },
+    /// A newly applied schedule keeps the owner.
+    Rescheduled,
+    /// The entry point asks the owner for the first time.
+    EntryPointEnrolls,
+    /// The owner's node restarts, and goes on from the registry it stored last.
+    OwnerRestarts,
+}
+
+/// Why the owner runs a round.
+#[derive(Clone, Copy, Debug, bolero::TypeGenerator)]
+enum Occasion {
+    /// An entry point asks for the branch of a tenant.
+    Place {
+        #[generator(0..TENANTS.len())]
+        tenant: usize,
+    },
+    /// Idle branches end.
+    Expire,
+    /// The owner took no decision, and looks whether somebody missed one.
+    Look,
+}
+
+#[derive(Clone, Debug, bolero::TypeGenerator)]
+struct Step {
+    event: Option<Event>,
+    occasion: Occasion,
+    /// Nothing goes wrong in the round without them.
+    troubles: Option<Troubles>,
+}
+
+/// The registry the owner's node stored last.
+#[derive(Clone, Default)]
+pub(super) struct Stored {
+    entries: Vec<BranchSnapshotEntry<BranchKey>>,
+    version: u64,
+}
+
+struct Follower {
+    service: Arc<ParametrizerPartitionService>,
+    within_reach: bool,
+}
+
+/// The nodes around a partition's owner.
+struct Nodes {
+    /// The service on the owner's own node. Followers read the complete table from its view.
+    home: Arc<ParametrizerPartitionService>,
+    followers: BTreeMap<ClusterNodeName, Follower>,
+    stored: blocking::Mutex<Stored>,
+}
+
+/// One message as it left the owner.
+struct Sent {
+    follower: ClusterNodeName,
+    /// Whether it announced the complete table instead of one change.
+    complete: bool,
+    fate: Fate,
+}
+
+/// The way from the owner to its followers in one round.
+struct Way<'a> {
+    nodes: &'a Nodes,
+    store_fails: bool,
+    fates: blocking::Mutex<std::vec::IntoIter<Fate>>,
+    sent: blocking::Mutex<Vec<Sent>>,
+}
+
+impl<'a> Way<'a> {
+    fn new(nodes: &'a Nodes, troubles: Troubles) -> Self {
+        Self {
+            nodes,
+            store_fails: troubles.store_fails,
+            fates: blocking::Mutex::new(troubles.fates.into_iter()),
+            sent: blocking::Mutex::default(),
+        }
+    }
+}
+
+impl FollowerNews for Way<'_> {
+    fn reaches(&self, follower: &ClusterNodeName) -> bool {
+        self.nodes.followers[follower].within_reach
+    }
+
+    fn store(&self, owner: &mut ParametrizerPartition) -> Result<(), RemoteOperationFailure> {
+        if self.store_fails {
+            return Err(RemoteOperationFailure::failed(
+                subject_failure(&owner.subject),
+                "the model's store has no room",
+            ));
+        }
+        *self.nodes.stored.lock() = Stored {
+            entries: owner.registry.snapshot_entries(),
+            version: owner.registry.version(),
+        };
+        Ok(())
+    }
+
+    async fn tell(
+        &self,
+        follower: &ClusterNodeName,
+        news: BranchPublicationRequest,
+    ) -> Result<HeldBranchTable, RemoteOperationFailure> {
+        let complete = match &news {
+            BranchPublicationRequest::Publish(_) => false,
+            BranchPublicationRequest::ReplaceTable { version, .. } => {
+                assert!(
+                    self.nodes.stored.lock().version >= *version,
+                    "the registry is stored before a follower gets the complete table"
+                );
+                true
+            }
+        };
+        let fate = self.fates.lock().next().unwrap_or(Fate::Answered);
+        self.sent.lock().push(Sent {
+            follower: follower.clone(),
+            complete,
+            fate,
+        });
+        let unheard =
+            RemoteOperationFailure::failed(subject_failure(&subject()), "the model lost it");
+        match fate {
+            Fate::Lost => return Err(unheard),
+            Fate::CutShort => std::future::pending::<()>().await,
+            Fate::Answered | Fate::AnswerLost | Fate::CutShortAfterwards => {}
+        }
+        let held = self.nodes.followers[follower]
+            .service
+            .take_news(&owning(), news, FormerViews::default, |version| {
+                std::future::ready(complete_table(&self.nodes.home, version))
+            })
+            .await;
+        match fate {
+            Fate::AnswerLost => return Err(unheard),
+            Fate::CutShortAfterwards => std::future::pending::<()>().await,
+            Fate::Answered | Fate::Lost | Fate::CutShort => {}
+        }
+        held
+    }
+}
+
+/// The table at `version` as the owner's node serves it to a follower.
+pub(super) fn complete_table(
+    home: &ParametrizerPartitionService,
+    version: u64,
+) -> error_stack::Result<OwnersTable, BranchOwnershipError> {
+    let view = home.view.load_full();
+    if view.version != version {
+        return Err(Report::new(BranchOwnershipError::Unavailable));
+    }
+    let decided = view.decided();
+    Ok(OwnersTable {
+        owner: owning(),
+        table: BranchTable {
+            branches: decided.map(|(key, entry)| (key.clone(), entry)).collect(),
+            version,
+        },
+    })
+}
+
+/// The service of a node that installed the partition: the owner's when it holds one, and otherwise
+/// a follower's without a table.
+pub(super) fn service(owner: Option<ParametrizerPartition>) -> Arc<ParametrizerPartitionService> {
+    ParametrizerPartitionService::new(
+        subject(),
+        owner,
+        owning(),
+        RelayPartitioning::Whole,
+        1,
+        clock_at(at(0)),
+        ServiceOrigin::default(),
+    )
+}
+
+/// The owner that goes on from `stored` with `followers`, and the service on its node. The
+/// partition keeps two branches, and ends each of them three milliseconds after its last record.
+pub(super) fn owner_from(
+    stored: Stored,
+    followers: Vec<ClusterNodeName>,
+) -> (ParametrizerPartition, Arc<ParametrizerPartitionService>) {
+    let mut owner = ParametrizerPartition::new(
+        subject(),
+        nonzero!(2usize),
+        std::time::Duration::from_millis(3),
+        followers,
+        BranchRegistry::new(),
+    );
+    for BranchSnapshotEntry {
+        key,
+        last_ingestion,
+        incarnation,
+    } in stored.entries
+    {
+        owner.restore_entry(key, last_ingestion, incarnation);
+    }
+    owner.registry.set_version(stored.version);
+    owner.table.version = stored.version;
+    let home = service(Some(owner));
+    let owner = home
+        .owner
+        .try_lock()
+        .assured("nobody else knows this service yet")
+        .take()
+        .verified("the service was made with its owner");
+    (owner, home)
+}
+
+/// A partition with its owner and the nodes that follow it.
+struct Partition {
+    owner: ParametrizerPartition,
+    nodes: Nodes,
+    /// The time of the present step, in milliseconds.
+    now: i64,
+    /// Every table the owner had so far, before and after a restart.
+    tables: Vec<Table>,
+}
+
+impl Partition {
+    fn start() -> Self {
+        let mut followers = BTreeMap::new();
+        for name in FOLLOWING {
+            followers.insert(
+                node(name),
+                Follower {
+                    service: service(None),
+                    within_reach: true,
+                },
+            );
+        }
+        let (owner, home) = owner_from(Stored::default(), scheduled().to_vec());
+        Self {
+            tables: vec![Table::of_owner(&owner)],
+            owner,
+            nodes: Nodes {
+                home,
+                followers,
+                stored: blocking::Mutex::default(),
+            },
+            now: 0,
+        }
+    }
+
+    fn follower(&mut self, name: &str) -> &mut Follower {
+        self.nodes
+            .followers
+            .get_mut(&node(name))
+            .assured("these tests name only nodes that can follow the partition")
+    }
+
+    fn take(&mut self, step: Step) {
+        self.now += 1;
+        match step.event {
+            Some(Event::ReachChanges { follower }) => {
+                let follower = self.follower(FOLLOWING[follower]);
+                follower.within_reach = !follower.within_reach;
+            }
+            Some(Event::FollowerRestarts { follower }) => {
+                self.follower(FOLLOWING[follower]).service = service(None);
+            }
+            Some(Event::Rescheduled) => self.owner.followers.reschedule(&scheduled()),
+            Some(Event::EntryPointEnrolls) => {
+                self.owner.followers.enroll(&node(ENTRY_POINT));
+            }
+            Some(Event::OwnerRestarts) => {
+                let stored = self.nodes.stored.lock().clone();
+                (self.owner, self.nodes.home) = owner_from(stored, scheduled().to_vec());
+                self.tables.push(Table::of_owner(&self.owner));
+            }
+            None => {}
+        }
+        let troubles = step.troubles.unwrap_or_default();
+        match step.occasion {
+            Occasion::Place { tenant } => self.place(TENANTS[tenant], troubles),
+            Occasion::Expire => self.expire(troubles),
+            Occasion::Look => self.look_after_followers(troubles),
+        }
+        self.assert_followers_hold_tables_of_the_owner();
+    }
+
+    /// An entry point asks for the branch of tenant `name`.
+    fn place(&mut self, name: &str, troubles: Troubles) {
+        let placed = self.owner.place(tenant(name), at(self.now));
+        self.publish(placed.publication, troubles);
+    }
+
+    /// The owner ends its idle branches. They have nothing in motion, so each of them drains and is
+    /// removed at once.
+    fn expire(&mut self, troubles: Troubles) {
+        self.drain_idle_branches(troubles.clone());
+        self.remove_drained_branches(troubles);
+    }
+
+    fn drain_idle_branches(&mut self, troubles: Troubles) {
+        let change = drain_idle(&mut self.owner, at(self.now));
+        if change.is_some() {
+            self.publish(change, troubles);
+        }
+    }
+
+    /// The owner removes the branches that are drained. It stores that before anyone hears of it,
+    /// its own node included.
+    fn remove_drained_branches(&mut self, troubles: Troubles) {
+        let Some(change) = remove_drained(&mut self.owner) else {
+            return;
+        };
+        let stored = Way::new(&self.nodes, troubles.clone()).store(&mut self.owner);
+        if stored.is_ok() {
+            self.publish(Some(change), troubles);
+        } else {
+            self.tables.push(Table::of_owner(&self.owner));
+        }
+    }
+
+    /// The owner took no decision, and looks whether somebody missed one.
+    fn look_after_followers(&mut self, troubles: Troubles) {
+        self.publish(None, troubles);
+    }
+
+    /// Runs the round the owner owes after `change`, or after it looked at its followers without
+    /// one, and checks whom it told what.
+    fn publish(&mut self, change: Option<BranchTablePublication>, troubles: Troubles) {
+        self.tables.push(Table::of_owner(&self.owner));
+        // The followers that lack nothing but this change.
+        let mut lack_only_the_change = BTreeSet::new();
+        if let Some(change) = &change {
+            for (name, confirmed) in &self.owner.followers.confirmed {
+                let held = Table::held_by(&self.nodes.followers[name].service);
+                if *confirmed == Some(change.follows)
+                    && held.is_some_and(|held| held.version == change.follows)
+                {
+                    lack_only_the_change.insert(name.clone());
+                }
+            }
+        }
+        let store_fails = troubles.store_fails;
+        let way = Way::new(&self.nodes, troubles);
+        if change.is_none() && self.nodes.home.table_is_current(&self.owner, &way) {
+            return;
+        }
+        let round = self
+            .nodes
+            .home
+            .publish_table(
+                &mut self.owner,
+                change.as_ref(),
+                &FormerViews::default(),
+                &way,
+            )
+            .now_or_never();
+        let current = self.nodes.home.table_is_current(&self.owner, &way);
+        let sent = way.sent.into_inner();
+
+        let mut told = BTreeSet::new();
+        for message in &sent {
+            assert!(
+                self.nodes.followers[&message.follower].within_reach,
+                "a round passes over a follower out of reach"
+            );
+            assert!(
+                told.insert((message.follower.clone(), message.complete)),
+                "a round tells a follower everything once"
+            );
+            assert!(
+                !message.complete || !lack_only_the_change.contains(&message.follower),
+                "a follower that lacks only the change does not get the complete table"
+            );
+        }
+        match round {
+            None => {
+                let last = sent
+                    .last()
+                    .verified("a round that sent nothing had nothing to wait for");
+                assert!(
+                    matches!(last.fate, Fate::CutShort | Fate::CutShortAfterwards),
+                    "a round waits for nothing but its own messages"
+                );
+            }
+            Some(Ok(())) => assert!(
+                current,
+                "a round that succeeded leaves every follower within reach current"
+            ),
+            Some(Err(_)) if store_fails => {}
+            Some(Err(_)) => {
+                let mut unanswered = BTreeSet::new();
+                for message in sent {
+                    if message.fate != Fate::Answered {
+                        unanswered.insert(message.follower);
+                    }
+                }
+                assert!(!unanswered.is_empty(), "a round without troubles succeeds");
+                for (name, confirmed) in &self.owner.followers.confirmed {
+                    assert!(
+                        unanswered.contains(name)
+                            || *confirmed == Some(self.owner.table.version)
+                            || !self.nodes.followers[name].within_reach,
+                        "one follower that does not answer keeps no news from the others"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Every table a follower holds is one its owner had. A follower the owner counts as current
+    /// holds the table the owner has now, unless its node restarted in the meantime.
+    fn assert_followers_hold_tables_of_the_owner(&self) {
+        for (name, follower) in &self.nodes.followers {
+            let Some(held) = Table::held_by(&follower.service) else {
+                continue;
+            };
+            assert!(
+                self.tables.contains(&held),
+                "{} holds {held:?}, which its owner never had",
+                name.as_str()
+            );
+            if self.owner.followers.confirmed_by(name) == Some(self.owner.table.version) {
+                assert_eq!(
+                    held,
+                    Table::of_owner(&self.owner),
+                    "{} holds the table its owner counts it to hold",
+                    name.as_str()
+                );
+            }
+        }
+    }
+
+    /// Everything works again. The owner's own look repairs every follower that missed something,
+    /// and its next change also those whose nodes restarted.
+    fn settle(&mut self) {
+        for follower in self.nodes.followers.values_mut() {
+            follower.within_reach = true;
+        }
+        self.look_after_followers(Troubles::default());
+        for name in self.owner.followers.confirmed.keys() {
+            if let Some(held) = Table::held_by(&self.nodes.followers[name].service) {
+                assert_eq!(
+                    held,
+                    Table::of_owner(&self.owner),
+                    "{} holds the owner's table once the owner looked after it",
+                    name.as_str()
+                );
+            }
+        }
+
+        let absent = TENANTS
+            .into_iter()
+            .find(|name| !self.owner.registry.contains_key(&tenant(name)))
+            .verified("the partition keeps fewer branches than there are tenants");
+        self.now += 1;
+        self.place(absent, Troubles::default());
+        for name in self.owner.followers.confirmed.keys() {
+            assert_eq!(
+                Table::held_by(&self.nodes.followers[name].service),
+                Some(Table::of_owner(&self.owner)),
+                "{} holds the owner's table once nothing goes wrong any more",
+                name.as_str()
+            );
+        }
+    }
+}
+
+/// However decisions, lost news, lost answers, rounds that were cut short, failed stores, nodes out
+/// of reach and restarts follow each other, a follower the owner counts as current holds exactly
+/// the owner's table. Once nothing goes wrong any more, the next change leaves all of them with it.
+#[test]
+fn bolero_rounds_leave_every_current_follower_with_the_owners_table() {
+    bolero::check!()
+        .with_iterations(256)
+        .with_max_len(512)
+        .with_generator(bolero::generator::produce_with::<Vec<Step>>().len(0_usize..=24))
+        .cloned()
+        .for_each(|steps| {
+            let mut partition = Partition::start();
+            for step in steps {
+                partition.take(step);
+            }
+            partition.settle();
+        });
+}
+
+/// A follower whose answer is missing stays behind, and the others hear the news all the same.
+#[test]
+fn one_follower_that_does_not_answer_keeps_no_news_from_the_others() {
+    let mut partition = Partition::start();
+    partition.place("acme", Troubles::default());
+    partition.place(
+        "beta",
+        Troubles {
+            fates: vec![Fate::Lost],
+            store_fails: false,
+        },
+    );
+
+    let version = Some(partition.owner.table.version);
+    let followers = &partition.owner.followers;
+    assert_ne!(followers.confirmed_by(&node("node-2")), version);
+    assert_eq!(followers.confirmed_by(&node("node-3")), version);
+    partition.settle();
+}
+
+/// A follower that answers the complete table with another revision did not take it. Its owner does
+/// not count it as current, and brings it the table again with the next round.
+#[test]
+fn a_follower_that_answers_with_another_table_stays_behind() {
+    /// A way on which every follower answers that it holds no table.
+    struct HoldsNone<'a>(Way<'a>);
+
+    impl FollowerNews for HoldsNone<'_> {
+        fn reaches(&self, follower: &ClusterNodeName) -> bool {
+            self.0.reaches(follower)
+        }
+
+        fn store(&self, owner: &mut ParametrizerPartition) -> Result<(), RemoteOperationFailure> {
+            self.0.store(owner)
+        }
+
+        async fn tell(
+            &self,
+            _: &ClusterNodeName,
+            _: BranchPublicationRequest,
+        ) -> Result<HeldBranchTable, RemoteOperationFailure> {
+            Ok(HeldBranchTable { version: None })
+        }
+    }
+
+    let mut partition = Partition::start();
+    let change = partition.owner.place(tenant("acme"), at(1)).publication;
+    let way = HoldsNone(Way::new(&partition.nodes, Troubles::default()));
+    let round = partition
+        .nodes
+        .home
+        .publish_table(
+            &mut partition.owner,
+            change.as_ref(),
+            &FormerViews::default(),
+            &way,
+        )
+        .now_or_never();
+
+    assert!(matches!(
+        round,
+        Some(Err(RemoteOperationFailure::Failed { .. }))
+    ));
+    for follower in scheduled() {
+        assert_eq!(partition.owner.followers.confirmed_by(&follower), None);
+    }
+    partition.settle();
+}
+
+/// The next change alone would leave out what a follower lost when its node restarted, so the
+/// follower gets the complete table in the same round.
+#[test]
+fn a_follower_that_lost_its_table_gets_all_of_it_with_the_next_change() {
+    let mut partition = Partition::start();
+    partition.place("acme", Troubles::default());
+    partition.follower("node-2").service = service(None);
+
+    partition.place("beta", Troubles::default());
+    assert_eq!(
+        Table::held_by(&partition.follower("node-2").service),
+        Some(Table::of_owner(&partition.owner))
+    );
+}
+
+/// A follower may install the partition anew with a new schedule, and has no table then. The owner
+/// that keeps the partition brings every follower the complete table again.
+#[test]
+fn a_new_schedule_brings_every_follower_the_complete_table_again() {
+    let mut partition = Partition::start();
+    partition.place("acme", Troubles::default());
+    partition.follower("node-2").service = service(None);
+
+    partition.owner.followers.reschedule(&scheduled());
+    partition.look_after_followers(Troubles::default());
+    assert_eq!(
+        Table::held_by(&partition.follower("node-2").service),
+        Some(Table::of_owner(&partition.owner))
+    );
+}
+
+/// An entry point follows the partition once it enrolled, and gets the complete table first.
+#[test]
+fn an_entry_point_that_enrolls_gets_the_complete_table() {
+    let mut partition = Partition::start();
+    partition.place("acme", Troubles::default());
+    assert_eq!(
+        Table::held_by(&partition.follower(ENTRY_POINT).service),
+        None
+    );
+
+    assert!(partition.owner.followers.enroll(&node(ENTRY_POINT)));
+    assert!(!partition.owner.followers.enroll(&node(ENTRY_POINT)));
+    partition.look_after_followers(Troubles::default());
+    assert_eq!(
+        Table::held_by(&partition.follower(ENTRY_POINT).service),
+        Some(Table::of_owner(&partition.owner))
+    );
+}
+
+/// Only the node the schedule names as the partition's owner can change what a follower shows.
+#[test]
+fn a_follower_refuses_news_of_a_node_that_does_not_own_the_partition() {
+    let mut partition = Partition::start();
+    partition.place("acme", Troubles::default());
+    let follower = partition.follower("node-2").service.clone();
+    let held = Table::held_by(&follower);
+
+    let change = partition
+        .owner
+        .place(tenant("beta"), at(1))
+        .publication
+        .verified("a new branch changes the table");
+    let answer = follower
+        .take_news(
+            &node("node-3"),
+            BranchPublicationRequest::Publish(change),
+            FormerViews::default,
+            |version| std::future::ready(complete_table(&partition.nodes.home, version)),
+        )
+        .now_or_never();
+    assert!(matches!(
+        answer,
+        Some(Err(RemoteOperationFailure::Rejected { .. }))
+    ));
+    assert_eq!(Table::held_by(&follower), held);
+}
+
+/// A round that was cut short no longer waits for the table it announced, while the follower may
+/// still be reading it. What the owner told the follower afterwards stays.
+#[nervix_primitives::test]
+async fn a_table_that_arrives_late_does_not_replace_later_news() {
+    let mut partition = Partition::start();
+    partition.place("acme", Troubles::default());
+    let follower = partition.follower("node-2").service.clone();
+    let announced = partition.owner.table.version;
+    let read = complete_table(&partition.nodes.home, announced)
+        .assured("the owner's node serves the table it published last");
+    let (arrive, arrival) = nervix_primitives::sync::oneshot::channel();
+    let arrival = blocking::Mutex::new(Some(arrival));
+    let home = partition.nodes.home.clone();
+    let owner = owning();
+    let mut late = std::pin::pin!(follower.take_news(
+        &owner,
+        BranchPublicationRequest::ReplaceTable {
+            subject: subject(),
+            version: announced,
+        },
+        FormerViews::default,
+        |version| {
+            let first = arrival.lock().take();
+            let home = home.clone();
+            async move {
+                match first {
+                    Some(arrival) => Ok(arrival
+                        .await
+                        .assured("this test keeps the sender until it sends")),
+                    None => complete_table(&home, version),
+                }
+            }
+        },
+    ));
+    assert!(
+        late.as_mut().now_or_never().is_none(),
+        "the follower is still reading the table"
+    );
+
+    partition.place("beta", Troubles::default());
+    assert!(
+        arrive.send(read).is_ok(),
+        "the follower waits for the table"
+    );
+    late.await
+        .expect_err("the owner no longer serves the table it had announced");
+    assert_eq!(
+        Table::held_by(&follower),
+        Some(Table::of_owner(&partition.owner))
+    );
+}
+
+/// Nobody hears of a removal the owner's node cannot store, that node's own view included. The view
+/// catches up with the next change, and counts only the branches it did not show before as created.
+#[test]
+fn a_view_that_missed_a_decision_shows_and_counts_all_of_it_later() {
+    let mut partition = Partition::start();
+    partition.place("acme", Troubles::default());
+    let created = *partition.nodes.home.created.borrow();
+
+    partition.now += 10;
+    partition.drain_idle_branches(Troubles::default());
+    let before = Table::of_owner(&partition.owner);
+    partition.remove_drained_branches(Troubles {
+        fates: Vec::new(),
+        store_fails: true,
+    });
+    assert_ne!(Table::of_owner(&partition.owner), before);
+    assert_eq!(Table::held_by(&partition.nodes.home), Some(before));
+
+    partition.place("beta", Troubles::default());
+    assert_eq!(
+        Table::held_by(&partition.nodes.home),
+        Some(Table::of_owner(&partition.owner))
+    );
+    assert_eq!(*partition.nodes.home.created.borrow(), created + 1);
+    partition.assert_followers_hold_tables_of_the_owner();
+}

@@ -22,15 +22,17 @@
 )]
 
 use error_stack::ResultExt as _;
-use nervix_interconnect::{RelayGrantRefusal, RelaySendProgress, RetryEnd, TransportError};
+use nervix_interconnect::{
+    RelayGrantRefusal, RelaySendProgress, RemoteAckWatchCharge, RetryEnd, TransportError,
+};
 
 use super::{
     relay_boundary::{RelayDeliveryChannel, UnusedRelayPosition, payload_branch},
     relay_held_messages::RelayHeldMessages,
     relay_send_attempts::{RelaySendAttempts, RelaySendEnd, RelaySendFailure, RelaySendStep},
+    relay_slicing::OutboundRelayBody,
     remote_ack_owner::RecordStorage,
     remote_ack_registrar::{RegistrarLook, RegistrarPresence},
-    remote_ack_watch_charge::{RemoteAckWatchCharge, RemoteAckWatchHold},
     *,
 };
 use crate::runtime_schema::batch_payload_bytes;
@@ -264,18 +266,11 @@ pub(super) enum RelayAdmissionUpdate {
     Rejected(String),
 }
 
-/// What a receiver holds for the acknowledgement watches of a batch delivered to it.
-enum RemoteAckWatchAdmission {
-    /// No row asks this node to report its acknowledgement, or this node has not joined a cluster
-    /// to report one to.
-    Unwatched,
-    /// The relay budget took the watches' charge, and `dispatcher` reports their outcomes.
-    Charged {
-        dispatcher: StdArc<RemoteDispatcher>,
-        charge: RemoteAckWatchCharge,
-    },
-    /// The delivery stopped being admissible while it was held for that charge.
-    Cancelled,
+/// A relay delivery as the transport hands it to the runtime, for tests that build one themselves.
+#[cfg(test)]
+pub(super) struct GrantedRelayPayload {
+    payload: RelayPayload,
+    ack_watches: Option<RemoteAckWatchCharge>,
 }
 
 struct RemoteRelayAdmissionContext<'a> {
@@ -1213,7 +1208,7 @@ impl RemoteDispatcher {
         // and the first one serializes it inside its own outbound slot: the slot is what orders
         // the batches a node receives, so an encode performed ahead of it lets a later batch
         // overtake an earlier one.
-        let mut encoded_body: Option<(ChargedBytes, u64)> = None;
+        let mut outbound = OutboundRelayBody::new(&batch.batch);
         for node_id in interested_nodes.keys() {
             nervix_primitives::task::consume_budget().await;
             if node_id == local_node_id || excluded_nodes.contains(node_id) {
@@ -1225,29 +1220,17 @@ impl RemoteDispatcher {
             let Some(_slot) = outbound_slot.lock_for_delivery().await else {
                 continue;
             };
-            let (batch_ipc, decoded_bytes) = match encoded_body.clone() {
-                Some(bytes) => bytes,
-                // A subscription delivery answers no waiting caller, so a full queue holds the
-                // batch back rather than dropping it for its subscribers.
-                None => match batch.batch.encode_arrow_ipc(self.executor()).await {
-                    Ok(bytes) => {
-                        let bytes = (
-                            bytes.held_as(&self.held_deliveries),
-                            batch_payload_bytes(batch.batch.batch()),
-                        );
-                        encoded_body = Some(bytes.clone());
-                        bytes
-                    }
-                    Err(error) => {
-                        warn!(
-                            domain = domain.as_str(),
-                            relay = relay.as_str(),
-                            error = %format_args!("{error:#}"),
-                            "failed to serialize remote subscription batch"
-                        );
-                        return;
-                    }
-                },
+            let encoded = match outbound.encoded(self).await {
+                Ok(encoded) => encoded,
+                Err(error) => {
+                    warn!(
+                        domain = domain.as_str(),
+                        relay = relay.as_str(),
+                        error = %format_args!("{error:#}"),
+                        "failed to serialize remote subscription batch"
+                    );
+                    return;
+                }
             };
             let timing = self.registry.timing();
             let deadline = self.delivery_deadline(timing);
@@ -1268,7 +1251,7 @@ impl RemoteDispatcher {
                 node_id,
                 RelayPayload {
                     ack_timing: timing,
-                    decoded_bytes,
+                    decoded_bytes: encoded.decoded_bytes,
                     delivery,
                     route: RelayPayloadRoute::SubscriptionFanout,
                     domain: domain.clone(),
@@ -1276,12 +1259,12 @@ impl RemoteDispatcher {
                     unit,
                     branch: payload_branch(batch),
                     key: BranchKey::to_remote_key(&batch.key),
-                    batch_ipc: batch_ipc.clone(),
+                    batch_ipc: encoded.batch_ipc,
                     metadata: batch.metadata.to_remote(),
                     acks: vec![None; batch.acks.len()],
                     admission: None,
                 },
-                &batch.batch,
+                &mut outbound,
                 RelayDeliveryChannel::new(&outbound_slot, None),
                 deadline,
                 None,
@@ -1639,7 +1622,7 @@ impl Runtime {
     pub(crate) async fn handle_remote_stream(
         &self,
         payload: RelayPayload,
-        transport_admission: RelayAdmission,
+        mut transport_admission: RelayAdmission,
         routing: &mut DomainRoutingCache,
     ) -> Result<(), Report<RuntimeError>> {
         let Some(admission) = payload.admission.clone() else {
@@ -1656,11 +1639,13 @@ impl Runtime {
             .fault_injection
             .pause_remote_relay_admission_if_armed(&payload.domain, branch.as_deref())
             .await;
+        let ack_watches = transport_admission.take_ack_watches();
         let mut admitted = false;
         let result = match payload.route {
             RelayPayloadRoute::Routed(_) => {
                 self.handle_remote_stream_payload_with_admission(
                     payload,
+                    ack_watches,
                     false,
                     routing,
                     Some(RemoteRelayAdmissionContext {
@@ -1686,6 +1671,7 @@ impl Runtime {
             RelayPayloadRoute::Ingress => {
                 self.handle_remote_stream_payload_with_admission(
                     payload,
+                    ack_watches,
                     true,
                     routing,
                     Some(RemoteRelayAdmissionContext {
@@ -1853,14 +1839,62 @@ impl Runtime {
         remote: RelayPayload,
         owner_ingress: bool,
     ) -> error_stack::Result<(), RuntimeError> {
-        let Some(mut routing) = self.domain_routing_cache(&remote.domain) else {
+        self.handle_granted_relay_payload(self.granted_relay_payload(remote), owner_ingress)
+            .await
+    }
+
+    /// `payload` as the transport hands it to the runtime once it granted the delivery: its body
+    /// under the grant's charge, beside the grant's charge of the watches of the rows it registers.
+    #[cfg(test)]
+    pub(super) fn granted_relay_payload(&self, mut payload: RelayPayload) -> GrantedRelayPayload {
+        let body = payload.batch_ipc.to_vec();
+        payload.batch_ipc = crate::runtime_schema::granted_relay_body(self.executor(), body);
+        let watches = NonZeroUsize::new(payload.acks.iter().flatten().count());
+        let ack_watches = watches.map(|watches| self.charged_ack_watches(watches));
+        GrantedRelayPayload {
+            payload,
+            ack_watches,
+        }
+    }
+
+    /// The charge of `watches` acknowledgement watches, as the grant of their delivery takes it.
+    #[cfg(test)]
+    pub(super) fn charged_ack_watches(&self, watches: NonZeroUsize) -> RemoteAckWatchCharge {
+        let bytes = RemoteAckWatchCharge::bytes(watches);
+        let charge = self
+            .executor()
+            .try_reserve(nervix_execution::MemoryClass::Relay, bytes)
+            .assured("the fixture grants its delivery while the relay budget has room");
+        let (ack_watches, rest) = RemoteAckWatchCharge::split_from(charge, watches)
+            .assured("the charge covers exactly the watches");
+        assert_eq!(rest.bytes(), 0);
+        ack_watches
+    }
+
+    #[cfg(test)]
+    pub(super) async fn handle_granted_relay_payload(
+        &self,
+        granted: GrantedRelayPayload,
+        owner_ingress: bool,
+    ) -> error_stack::Result<(), RuntimeError> {
+        let GrantedRelayPayload {
+            payload,
+            ack_watches,
+        } = granted;
+        let Some(mut routing) = self.domain_routing_cache(&payload.domain) else {
             return Err(Report::new(RuntimeError::relay_not_instantiated(
-                &remote.domain,
-                &remote.relay,
+                &payload.domain,
+                &payload.relay,
             )));
         };
-        self.handle_remote_stream_payload_with_admission(remote, owner_ingress, &mut routing, None)
-            .await
+        self.handle_remote_stream_payload_with_admission(
+            payload,
+            ack_watches,
+            owner_ingress,
+            &mut routing,
+            None,
+        )
+        .await
     }
 
     /// The rows `remote` carries, decoded against `schema` and checked against the metadata and
@@ -1888,16 +1922,8 @@ impl Runtime {
                 .get(),
             None => self.executor().limits().relay_decoded_bytes.as_u64(),
         };
-        let held = dispatcher
-            .as_ref()
-            .map(|dispatcher| &dispatcher.held_deliveries);
         let batch = schema
-            .decode_held_arrow_body(
-                self.executor(),
-                remote.batch_ipc.clone(),
-                decoded_limit,
-                held,
-            )
+            .decode_arrow_body(self.executor(), &mut remote.batch_ipc, decoded_limit)
             .await
             .change_context(RemoteRelayDecodeError::Body)?;
         remote
@@ -1962,9 +1988,16 @@ impl Runtime {
         .await
     }
 
+    /// Take the rows `remote` carries into this node's relay.
+    ///
+    /// The delivery holds all the relay memory it needs when it comes here: its body carries the
+    /// grant's charge, which pays for the decoding too, and `ack_watches` is the grant's charge of
+    /// the watches of the rows it registers. No step here asks the relay class for more, because
+    /// it would wait behind the deliveries that wait for this one's memory.
     async fn handle_remote_stream_payload_with_admission(
         &self,
         mut remote: RelayPayload,
+        ack_watches: Option<RemoteAckWatchCharge>,
         owner_ingress: bool,
         routing: &mut DomainRoutingCache,
         admission: Option<RemoteRelayAdmissionContext<'_>>,
@@ -1989,27 +2022,17 @@ impl Runtime {
         else {
             return Ok(());
         };
-        // The watches are charged before the rows are decoded, so a delivery held for that charge
-        // holds its received body and grant, not a decoded batch beside them.
-        let watch_count = remote.acks.iter().flatten().count();
-        let watches_held = trace_relay_admission_step(
-            "acknowledgement watch memory",
-            self.hold_remote_ack_watches(
-                watch_count,
-                until_delivery_cancelled(admission.as_ref()),
-                remote.ack_timing.remote_relay_total_timeout,
-            ),
-        )
-        .await;
-        let watch_owner = match watches_held {
-            Ok(RemoteAckWatchAdmission::Cancelled) => return Ok(()),
-            Ok(watch_owner) => watch_owner,
-            Err(report) => {
-                return Err(report.change_context(RuntimeError::RemoteAckAdmission {
-                    domain: remote.domain.clone(),
-                }));
-            }
-        };
+        let dispatcher = self.inner.remote_dispatcher.load_full();
+        if let Some(dispatcher) = &dispatcher
+            && ack_watches.is_some()
+        {
+            self.inner
+                .fault_injection
+                .fill_relay_memory_before_decoding_if_armed(
+                    dispatcher.local_node_id(),
+                    &dispatcher.executor,
+                );
+        }
         let row_decode = trace_relay_admission_step(
             "relay row decode",
             self.decode_remote_rows(&schema, &mut remote),
@@ -2062,7 +2085,7 @@ impl Runtime {
         let work = branch
             .zip(remote.branch)
             .map(|(branch, rows)| branch.carry_on(rows.origin.into()));
-        let mut watches = Vec::with_capacity(watch_count);
+        let mut watches = Vec::with_capacity(remote.acks.iter().flatten().count());
         let mut acks = Vec::with_capacity(remote.acks.len());
         for registration in remote.acks {
             let Some(registration) = registration else {
@@ -2078,7 +2101,12 @@ impl Runtime {
             ));
             acks.push(record_acks);
         }
-        if let RemoteAckWatchAdmission::Charged { dispatcher, charge } = watch_owner {
+        // A node that has not joined a cluster has no registrar to report an acknowledgement to.
+        if let Some(dispatcher) = dispatcher
+            && !watches.is_empty()
+        {
+            let charge = ack_watches
+                .assured("a grant charges the watches of every row its delivery registers");
             self.spawn_remote_ack_watchers(
                 remote.domain.clone(),
                 dispatcher,
@@ -2250,7 +2278,8 @@ impl Runtime {
                 &remote.relay,
             )));
         };
-        self.handle_remote_subscription_payload_with_admission(remote, &mut routing, None)
+        let GrantedRelayPayload { payload, .. } = self.granted_relay_payload(remote);
+        self.handle_remote_subscription_payload_with_admission(payload, &mut routing, None)
             .await
     }
 
@@ -2304,73 +2333,6 @@ impl Runtime {
                 "received remote acknowledgement for an unknown registration"
             );
         }
-    }
-
-    /// Charge the relay budget for the acknowledgement watches of `watches` delivered rows,
-    /// holding the delivery back while the budget has no room for them.
-    ///
-    /// The delivery is not admitted while it is held, so its sender keeps waiting for the
-    /// admission and the transport keeps reporting the delivery alive to it. The hold ends when
-    /// `cancelled` resolves.
-    async fn hold_remote_ack_watches(
-        &self,
-        watches: usize,
-        cancelled: impl std::future::Future<Output = ()>,
-        total_timeout: Duration,
-    ) -> error_stack::Result<RemoteAckWatchAdmission, nervix_execution::AdmissionError> {
-        let Some(watches) = NonZeroUsize::new(watches) else {
-            return Ok(RemoteAckWatchAdmission::Unwatched);
-        };
-        let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
-            return Ok(RemoteAckWatchAdmission::Unwatched);
-        };
-        self.inner
-            .fault_injection
-            .fill_relay_memory_before_acknowledgement_watches_if_armed(
-                dispatcher.local_node_id(),
-                &dispatcher.executor,
-            );
-        match RemoteAckWatchCharge::hold(
-            &dispatcher.executor,
-            watches,
-            cancelled,
-            total_timeout,
-            self.inner.remote_dispatch.relay_memory_recheck(),
-        )
-        .await?
-        {
-            RemoteAckWatchHold::Charged(charge) => {
-                Ok(RemoteAckWatchAdmission::Charged { dispatcher, charge })
-            }
-            RemoteAckWatchHold::Cancelled => Ok(RemoteAckWatchAdmission::Cancelled),
-        }
-    }
-
-    #[cfg(test)]
-    pub(in crate::runtime) async fn spawn_remote_ack_watcher(
-        &self,
-        domain: DomainName,
-        completion: AckCompletion,
-        ack: Option<RemoteAckRegistration>,
-    ) -> error_stack::Result<(), nervix_execution::AdmissionError> {
-        let Some(ack) = ack else {
-            return Ok(());
-        };
-        let timing = self.inner.remote_dispatch.timing();
-        let RemoteAckWatchAdmission::Charged { dispatcher, charge } = self
-            .hold_remote_ack_watches(1, std::future::pending(), timing.remote_relay_total_timeout)
-            .await?
-        else {
-            return Ok(());
-        };
-        self.spawn_remote_ack_watchers(
-            domain,
-            dispatcher,
-            vec![RemoteAckWatch::new(completion, ack, timing)],
-            charge,
-            timing,
-        );
-        Ok(())
     }
 
     #[cfg_attr(

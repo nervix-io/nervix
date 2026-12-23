@@ -39,9 +39,9 @@ mod authentication;
 mod branch_ownership;
 pub use branch_ownership::{
     BranchDecisionChange, BranchDecisionKind, BranchOwnershipAnswer, BranchOwnershipRequest,
-    BranchOwnershipResponse, BranchPartitionSubject, BranchPlaceMode, BranchReference,
-    BranchTableEntryWire, BranchTablePageRequest, BranchTablePublication, BranchTableStanding,
-    BranchWorkReport,
+    BranchOwnershipResponse, BranchPartitionSubject, BranchPlaceMode, BranchPublicationRequest,
+    BranchPublicationResponse, BranchReference, BranchTableEntryWire, BranchTablePageRequest,
+    BranchTablePublication, BranchTableStanding, BranchWorkReport, HeldBranchTable,
 };
 pub mod backup;
 mod capability_publication;
@@ -50,9 +50,11 @@ pub mod domain_stop;
 pub mod entity_drop;
 mod relay_message_span;
 mod relay_slicing;
+mod remote_ack_watch_charge;
 pub use relay_message_span::{RelayMessagePosition, RelayMessageSpan};
 #[doc(hidden)]
 pub use relay_slicing::RelaySliceCursor;
+pub use remote_ack_watch_charge::RemoteAckWatchCharge;
 mod connection;
 mod entropy;
 mod health;
@@ -114,10 +116,11 @@ pub use observation::{
 };
 pub use operation::{RemoteOperationFailure, RemoteOperationFailureKind, RemoteOperationSubject};
 pub use partition_transition::{
-    PartitionCatalogKey, PartitionCatalogShard, PartitionClaimOutcome, PartitionClaimStep,
-    PartitionClaimSubject, PartitionKeyLocation, PartitionTransitionAnswer,
-    PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PartitionTransitionRequest,
-    PartitionTransitionResponse, ReleasedBranch, ReleasedCheckpoint, ReleasedKey, ReleasedRow,
+    BranchClaimRequest, PartitionCatalogKey, PartitionCatalogShard, PartitionClaimOutcome,
+    PartitionClaimStep, PartitionClaimSubject, PartitionHoldingsRequest, PartitionHoldingsResponse,
+    PartitionKeyLocation, PartitionTransitionAnswer, PartitionTransitionDrainRequest,
+    PartitionTransitionDrainStatus, PartitionTransitionRequest, PartitionTransitionResponse,
+    ReleasedBranch, ReleasedCheckpoint, ReleasedKey, ReleasedRow, StateClaimRequest,
     UnitPartitionHoldings,
 };
 pub use peer_resolver::PeerResolver;
@@ -390,8 +393,10 @@ impl RelayAdmissionStatus {
 #[strum(serialize_all = "snake_case")]
 pub enum RelayGrantRefusal {
     /// The receiver had no room for the grant within the wait its sender declared: relay memory for
-    /// the request, the body, the largest decoded batch and the decode scratch a grant reserves, or a
-    /// worker to decode the request. A grant larger than the whole budget is refused this way too.
+    /// the request, or for the body, the largest decoded batch, the decode scratch and the
+    /// acknowledgement watches a grant reserves together, or a worker to decode the request. A grant
+    /// the whole budget could never hold is refused this way only when its batch decodes into too
+    /// little to be asked for in parts.
     Memory,
     /// The application queue has no item left for another delivery, or the application that reads it
     /// has ended, as a stopping node's does before its transport.
@@ -402,7 +407,9 @@ pub enum RelayGrantRefusal {
     ChannelBusy,
     /// The grant names a sender process epoch other than its authenticated connection's.
     SenderEpoch,
-    /// The grant names a body longer than the relay body limit.
+    /// The grant names a body or a decoded batch beyond the receiver's bounds, or rows whose
+    /// acknowledgement watches the receiver's whole relay budget could never hold beside them. The
+    /// receiver answers with the bounds it asks for the batch's parts within.
     ReceiveBounds,
     /// The grant carries no admission registration.
     MissingAdmission,

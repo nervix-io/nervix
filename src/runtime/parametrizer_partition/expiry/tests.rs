@@ -2,6 +2,8 @@
 
 use std::slice;
 
+use futures_util::FutureExt as _;
+
 use super::{
     super::tests::{clock_at, subject, tenant},
     *,
@@ -59,6 +61,31 @@ fn kinds(publication: &BranchTablePublication) -> Vec<(BranchKey, BranchDecision
             (key, change.kind)
         })
         .collect()
+}
+
+/// The decision of `owner` to drain the branches that were idle for their `TTL` at `now`, while no
+/// node has anything of them in motion.
+pub(in crate::runtime::parametrizer_partition) fn drain_idle(
+    owner: &mut ParametrizerPartition,
+    now: Timestamp,
+) -> Option<BranchTablePublication> {
+    let mut quiet = Vec::new();
+    for branch in owner.quiet_branches(now) {
+        quiet.push(asked(&branch, [NodeWork::UNKNOWN; 2]));
+    }
+    owner.drain_idle_branches(now, quiet).1
+}
+
+/// The decision of `owner` to remove its draining branches, once no node has anything of them in
+/// motion.
+pub(in crate::runtime::parametrizer_partition) fn remove_drained(
+    owner: &mut ParametrizerPartition,
+) -> Option<BranchTablePublication> {
+    let mut rounds = Vec::new();
+    for branch in owner.draining_branches() {
+        rounds.push((asked(&branch, [FINISHED; 2]), asked(&branch, [FINISHED; 2])));
+    }
+    owner.settle_draining_branches(rounds).removal
 }
 
 #[test]
@@ -319,7 +346,15 @@ fn a_node_names_a_finished_branch_once_and_again_after_it_took_in_the_whole_tabl
         "the owner asks every node itself about the branches it has just begun to drain"
     );
 
-    follower.replace_view_after_handoff(owners_table(&owner), &former);
+    let whole_table = || std::future::ready(Ok(owners_table(&owner)));
+    let installed = follower
+        .install_table(FormerViews::default, whole_table)
+        .now_or_never()
+        .expect("the owner's table is at hand");
+    assert!(
+        installed.is_ok(),
+        "nothing else reached the follower meanwhile"
+    );
     assert_eq!(follower.take_finished_branches(), slice::from_ref(&acme));
     drop(output);
     assert_eq!(follower.take_finished_branches(), slice::from_ref(&beta));

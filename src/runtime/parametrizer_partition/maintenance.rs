@@ -64,22 +64,22 @@ impl Runtime {
             }
         }
         if let Err(error) = self.persist_partition_registry(owner) {
-            owner.needs_resync = true;
+            // Nobody was told of the removal, this node's view included. All of them are behind
+            // the owner's table now, and get it whole once the registry is stored.
             self.events().report_error(format!(
                 "failed to persist parametrizer partition removal: {error:#}"
             ));
             return false;
         }
-        self.follow_publication(service, &publication);
+        let former = self.former_views(service);
         if let Err(error) = nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
-            "each persisted partition removal reaches its scheduled followers or triggers a \
-             full-table retry",
-            self.send_partition_publication(owner, publication),
+            "each persisted partition removal is sent once to this partition's followers, and one \
+             that did not take it gets the complete table later",
+            service.publish_table(owner, Some(&publication), &former, self),
         )
         .await
         {
-            owner.needs_resync = true;
             self.events().report_error(format!(
                 "failed to publish parametrizer partition removal: {error}"
             ));
@@ -93,21 +93,19 @@ impl Runtime {
         owner: &mut ParametrizerPartition,
     ) {
         for reader in service.readers.take() {
-            if reader != service.scheduled_owner && !owner.peers.contains(&reader) {
-                owner.peers.push(reader);
-                owner.needs_resync = true;
+            if reader != service.scheduled_owner {
+                owner.followers.enroll(&reader);
             }
         }
     }
 
-    /// Store the owner's registry and send its whole table to every follower, when one of them
-    /// missed a decision or began to follow. Returns whether every follower has the table.
+    /// Send the owner's whole table to every follower within reach that missed a decision or began
+    /// to follow. Returns whether each of them has the table now.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
             recurring,
-            reason = "each maintenance tick retries one full follower snapshot until every \
-                      follower has the owner's table"
+            reason = "each maintenance tick looks for a follower that is behind the owner's table"
         )
     )]
     async fn resynchronize_partition_followers(
@@ -115,30 +113,26 @@ impl Runtime {
         service: &Arc<ParametrizerPartitionService>,
         owner: &mut ParametrizerPartition,
     ) -> bool {
-        if !owner.needs_resync {
+        if service.table_is_current(owner, self) {
             return true;
         }
-        if let Err(error) = self.persist_partition_registry(owner) {
-            self.events().report_error(format!(
-                "failed to persist parametrizer partition before handoff: {error:#}"
-            ));
-            return false;
-        }
-        service.replace_from_owner(owner, &self.former_views(service));
-        match nervix_primitives::expect_lint!(
+        let former = self.former_views(service);
+        let published = nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
-            "a missed expiry publication makes this owner retry one full follower snapshot on the \
-             next maintenance tick",
-            self.send_partition_table_snapshot(owner),
+            "a follower that missed a branch-table revision, or was out of reach for it, gets the \
+             complete table on the next maintenance tick",
+            service.publish_table(owner, None, &former, self),
         )
-        .await
-        {
-            Ok(()) => owner.needs_resync = false,
-            Err(error) => self.events().report_error(format!(
-                "failed to resynchronize parametrizer partition followers: {error}"
-            )),
+        .await;
+        match published {
+            Ok(()) => true,
+            Err(error) => {
+                self.events().report_error(format!(
+                    "failed to resynchronize parametrizer partition followers: {error}"
+                ));
+                false
+            }
         }
-        !owner.needs_resync
     }
 
     #[cfg_attr(
