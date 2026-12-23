@@ -577,7 +577,7 @@ fn shuttle_a_pause_dispatches_what_a_composed_unit_of_a_suspending_entity_read()
 
 /// The work counters of the unit `node` composes, which a graceful stop, a drain and an ownership
 /// handoff read.
-fn unit_work(node: &ComposingNode) -> Arc<NodeQuiesceCounters> {
+pub(super) fn unit_work(node: &ComposingNode) -> Arc<NodeQuiesceCounters> {
     let ingestor = node.ingestor();
     node.runtime.unit_quiesce_counters(
         &node.domain,
