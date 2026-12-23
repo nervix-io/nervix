@@ -1724,7 +1724,6 @@ mod tests {
         };
         let state = Arc::new(ReplicatedMaterializedRelayState::restored(
             1,
-            1,
             placement,
             schema.clone(),
             generation(10, 50, 5, "acme"),

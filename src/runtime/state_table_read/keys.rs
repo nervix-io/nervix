@@ -13,6 +13,8 @@
     nervix::layer(data_plane, reason = "owns the boundary declared above")
 )]
 
+#[cfg(all(test, feature = "shuttle"))]
+mod shuttle_tests;
 #[cfg(test)]
 mod tests;
 

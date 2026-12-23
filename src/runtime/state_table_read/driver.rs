@@ -15,7 +15,6 @@
 
 use std::future::Future;
 
-use arrow_array::ArrayRef;
 use error_stack::Report;
 use meticulous::OptionExt as _;
 use nervix_execution::{
