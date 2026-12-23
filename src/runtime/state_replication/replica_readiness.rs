@@ -39,6 +39,7 @@ impl ReadinessScope {
     /// The unit-level placement this scope names, which the owner resolves.
     fn placement(&self) -> RuntimeStatePlacement {
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: self.unit.entity.domain.clone(),
             state: self.state,
             kind: self.unit.entity.node.kind,
@@ -134,6 +135,7 @@ impl RuntimeStatePlacement {
         match self.branch_lifecycle() {
             Some(lifecycle) => lifecycle,
             None => RuntimeStatePlacement {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
                 branch_key: None,
                 ..self.clone()
             },
@@ -302,6 +304,7 @@ mod tests {
         branch_key: Option<BranchKey>,
     ) -> RuntimeStatePlacement {
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain("shop"),
             state,
             kind,

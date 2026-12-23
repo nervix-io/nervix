@@ -284,13 +284,13 @@ configuration and leader tenure that requested them. A delayed result cannot rep
 configuration or a successor leader's decision. Publication changes the affected entities while the
 rest of the domain continues running.
 
-A publication may commit while a statement changes the same domain. A statement that has not
-committed yet was planned from the earlier topology, so it is refused. A statement that has committed
-finishes: an observation gives no unit another owner and changes no state a [planned
-handoff](execution-plans.md#placement-resources-and-recovery) carries, so the units the statement
-moved still activate, with what they handed over. A publication that deals a reader's units anew is a
-planned handoff of its own. While another one still holds those units it fails, and the leader
-publishes the topology again at its next observation.
+After Nervix accepts a transaction's plan, a topic update waits while the transaction still has a
+step to commit in that domain. This also applies to a standalone statement, which uses a transaction
+internally. Once the last step commits, the leader can observe and publish the new layout while the
+servers _apply_ the committed change. The units the statement moved still activate with the state
+they took during the [planned handoff](execution-plans.md#placement-resources-and-recovery). A
+publication that rearranges a reader's units has its own handoff. If another handoff still holds
+those units, the leader publishes the topology again at its next observation.
 
 Before readers change, Nervix drains admitted work, including pending key claims, and transfers
 committed offsets into the new reader layout. Intake resumes after the affected owners install the
@@ -498,9 +498,11 @@ Keys then move one at a time, when they are needed:
 - A **claim** moves one key's state from the unit that holds it to the unit the current count
   places it in, the first time that unit receives one of the key's records. The record waits, and
   so do the key's later records, while the holder drains the key's pending work, checkpoints its
-  state and releases it. The claimant installs the state, runs the waiting records in arrival order
-  and only then tells the holder to forget the key. Release and forget can be repeated, so a failure
-  of either side loses nothing.
+  state and releases it. The claimant installs the state and saves its own list of branches with the
+  key in it. Then it runs the waiting records in arrival order and tells the holder to forget the
+  key. Until that save the holder's copy is the one a crash goes back to, and after it the
+  claimant's is, so a server of either side that crashes and starts again loses nothing. Release and
+  forget can be repeated.
 - A materialized relay's unit claims every row its catalog names as soon as it starts, since a row
   is read far more often than it is written.
 - A record that `REQUIRED WAIT` held in the old partition when its key moved is refused, and its
@@ -534,7 +536,10 @@ gives the protocol and its bounds.
   unit keeps its owner, state and tasks. A unit's replicated state, such as materialized rows,
   processor state and domain-owned Kafka offsets, continues from its replicas. A relay owner's
   buffered batches and relay metrics are not replicated and are lost with the owner; a source that
-  acknowledges sends those records again.
+  acknowledges sends those records again. A key that has just moved in a repartition is exposed for
+  a moment: its new unit's replicas fetch its state after the unit it left has given its copy up, so
+  a new owner whose node is lost for good before that [loses the key's
+  state](https://app.clickup.com/t/1k5v1m7944m).
 - **Disagreeing sources.** Co-producing topics whose counts disagree suspend their readers, which
   keep their offsets and lifecycles until the counts agree.
 - **Failed publications.** A topology publication that cannot finish its offset transfer within the

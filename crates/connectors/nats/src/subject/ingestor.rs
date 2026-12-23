@@ -33,8 +33,9 @@
     nervix::host_services(
         executor,
         cancellation,
-        reason = "the NATS subject ingestor runs its client's credential work on its node's \
-                  bounded executor and stops its instance on a receive-limit failure"
+        reason = "the NATS subject ingestor runs its client's credential work and the look at its \
+                  refused TLS files on its node's bounded executor, and stops its instance on a \
+                  receive-limit failure"
     )
 )]
 
@@ -270,9 +271,13 @@ impl NatsSubjectIngestorPlan {
             options = options.subscription_capacity(capacity.get());
         }
         let connected = options.connect(prepared.address).await;
-        match connected {
-            Ok(client) => Ok(client),
-            Err(source) => Err(Self::connection_failure(source)),
+        let source = match connected {
+            Ok(client) => return Ok(client),
+            Err(source) => source,
+        };
+        match prepared.tls_files.refusal(&source).await {
+            Some(refused) => Err(refused.change_context(NatsSubjectIngestorError::Connect)),
+            None => Err(Self::connection_failure(source)),
         }
     }
 

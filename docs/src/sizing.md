@@ -27,11 +27,10 @@ work; changing the interval changes their retry pace, not the work of healthy co
 
 The leader's maintenance, archive retention and restore staging maintenance have no polling rate
 either: each runs when what it reads changes and at the exact instant something it keeps becomes
-due. A failed registry synchronization after a leadership change is retried on
-`--control-plane-leadership-sync-retry`, 250 milliseconds by default. A restore staging round that
-finds no room for its working set in the `bulk` memory class is skipped and retried on
-`--control-plane-restore-staging-memory-retry-interval`, one second by default; a larger `bulk`
-class makes such skips rarer, and the interval changes only how soon a skipped round runs again.
+due. A restore staging round that finds no room for its working set in the `bulk` memory class is
+skipped and retried on `--control-plane-restore-staging-memory-retry-interval`, one second by
+default; a larger `bulk` class makes such skips rarer, and the interval changes only how soon a
+skipped round runs again.
 
 ## The Two Inputs
 
@@ -418,7 +417,7 @@ them.
 | Prerequisite | Comes from | Two nodes run together when the values are | How to change it |
 | --- | --- | --- | --- |
 | Cluster identity | `--cluster-id`, `default` unless given, which the node's certificate also names | Equal | Provision it with the cluster; a node with another identity is refused |
-| Trust root | The trust anchors in `--interconnect-tls-ca` | Equal | Replace the anchors on every node; a node reloads its credentials without a restart, every `--interconnect-tls-reload-interval` (`1s`), and connections between nodes that hold different anchors are refused until both ends hold the same ones |
+| Trust root | The trust anchors in `--interconnect-tls-ca` | Equal | Replace the anchors on every node and send each node SIGHUP, which [reloads its credentials](node-file-reload.md) without a restart; connections between nodes that hold different anchors are refused until both ends hold the same ones |
 | Wire contract | The build | Equal | Run every node on a build that speaks the same contract |
 | Largest command and largest management event | The build: 1 MiB and 68 KiB | Equal | Run every node on a build with the same floors |
 | Durability promise | The build: `fsync every append` | Equal | Run every node on a build with the same promise |
@@ -484,7 +483,7 @@ leader: node-1
 timing drift: node-3
 node: node-3
   incarnation: 1763747012882043911
-  held memory: total=0 ingest=0 buffers=0 relays=0 waiting_for_room=0 deliveries=0 emitters=0 generators=0
+  held memory: total=0 ingest=0 buffers=0 relays=0 waiting_for_room=0 deliveries=0 emitters=0 generators=0 state=0 sessions=0 runs=0 guests=0
   capabilities: awaiting this incarnation; retained node-3#1763746870315562047
   raft-heartbeat-interval: 400ms, the leader's 250ms
   record: revision 41 (incarnation 1763746870315562047)
@@ -498,7 +497,7 @@ node=node-3 cluster parameters running=not installed
 | Line | What it tells you |
 | --- | --- |
 | `timing drift: node-3` | The nodes whose Raft heartbeat, gossip interval or clock-skew tolerance differs from the leader's; `none` when none does, or `unknown, no leader record is published` |
-| `held memory: total=0 ingest=0 buffers=0 relays=0 waiting_for_room=0 deliveries=0 emitters=0 generators=0` | What the node's graphs hold, in bytes, read from the node when the command asked it: the total, with every buffer that batches share counted once, and what the holders of each kind hold now. A batch that two kinds hold counts in both lines, so the lines need not add up to the total. `held memory: not available: <reason>` when the node did not answer. The same figures are `nervix_held_memory_bytes` and `nervix_held_memory_by_holder_bytes` |
+| `held memory: total=0 ingest=0 buffers=0 relays=0 waiting_for_room=0 deliveries=0 emitters=0 generators=0 state=0 sessions=0 runs=0 guests=0` | What the node's graphs hold, in bytes, read from the node when the command asked it: the total, with every buffer that batches share counted once, and what the holders of each kind hold now. A batch that two kinds hold counts in both lines, so the lines need not add up to the total. `held memory: not available: <reason>` when the node did not answer. The same figures are `nervix_held_memory_bytes` and `nervix_held_memory_by_holder_bytes` |
 | `capabilities: committed node-3#1763747012882043911 node-cpu-count=8 memory-bytes=8589934592 database-volume-bytes=107374182400 execution-data-path-permits=8 execution-password-permits=1 execution-control-permits=1` | The claim committed for the node's current run: its CPU count, memory, database volume and CPU semaphore permits, followed on the same line by its receive bounds, engine, connector host and runtime capabilities, its shutdown timeout and task grace period, listener bounds and operational capabilities. The lines after it give its interconnect, membership, DNS, database and consensus capacities |
 | `capabilities: awaiting this incarnation; retained node-3#1763746870315562047` | The node has restarted and its new claim has not committed yet; the retained claim is its previous run's |
 | `capabilities: awaiting committed claim` | The node has no committed claim at all, as when it joins for the first time |

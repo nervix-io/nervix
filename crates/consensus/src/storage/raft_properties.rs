@@ -143,8 +143,13 @@ fn bolero_consensus_raft_records_round_trip_through_the_storage_codec() {
                     }),
                 }),
                 crate::ConsensusResponse::Conflict(crate::ConsensusConflict::RestoreInstallation {
-                    cause: Box::new(crate::RestoreStateInstallationError::Authority { domain }),
+                    cause: Box::new(crate::RestoreStateInstallationError::Authority {
+                        domain: domain.clone(),
+                    }),
                 }),
+                crate::ConsensusResponse::Conflict(
+                    crate::ConsensusConflict::PartitionTopologyCommitPending { domain },
+                ),
                 crate::ConsensusResponse::Conflict(crate::ConsensusConflict::LicensingStop {
                     reason: arbitrary.licensing_stop_reason(),
                 }),

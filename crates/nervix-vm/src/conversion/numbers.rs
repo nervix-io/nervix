@@ -226,7 +226,10 @@ where
         ),
         RegisterType::Datetime => integer_to_instant(values),
         RegisterType::Utf8 => Converted::unfailed(text::write_integers(values, rows_per_value)?),
-        RegisterType::Binary | RegisterType::Duration | RegisterType::Generic => {
+        RegisterType::Binary
+        | RegisterType::Duration
+        | RegisterType::Decimal(_)
+        | RegisterType::Generic => {
             return Err(unsupported(values.data_type().clone(), target));
         }
     };
@@ -283,7 +286,10 @@ where
             utc_instants(checked)
         }
         RegisterType::Utf8 => Converted::unfailed(text::write_floats(values, rows_per_value)?),
-        RegisterType::Binary | RegisterType::Duration | RegisterType::Generic => {
+        RegisterType::Binary
+        | RegisterType::Duration
+        | RegisterType::Decimal(_)
+        | RegisterType::Generic => {
             return Err(unsupported(values.data_type().clone(), target));
         }
     };
@@ -312,6 +318,7 @@ pub(super) fn from_boolean(
         | RegisterType::Datetime
         | RegisterType::Binary
         | RegisterType::Duration
+        | RegisterType::Decimal(_)
         | RegisterType::Generic => {
             return Err(unsupported(values.data_type().clone(), target));
         }
@@ -346,6 +353,7 @@ pub(super) fn from_instant(
         | RegisterType::Datetime
         | RegisterType::Binary
         | RegisterType::Duration
+        | RegisterType::Decimal(_)
         | RegisterType::Generic => {
             return Err(unsupported(values.data_type().clone(), target));
         }

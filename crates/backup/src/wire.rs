@@ -404,6 +404,9 @@ pub enum StateValue {
     Datetime(String),
     /// A `DURATION`, as its signed count of nanoseconds.
     Duration(i64),
+    /// A `DECIMAL`, as its digits and unscaled bytes. It is boxed, so no value of another variant
+    /// grows.
+    Decimal(Box<nervix_models::RemoteDecimal>),
     F32Bits(u32),
     F64Bits(u64),
     Array(#[rkyv(omit_bounds)] Vec<StateValue>),

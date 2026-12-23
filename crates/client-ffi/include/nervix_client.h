@@ -255,7 +255,11 @@ typedef enum nx_type {
     NX_TYPE_FIXED_LIST = 15,
     NX_TYPE_LIST = 16,
     /* A DURATION: a signed count of nanoseconds, read as int64_t. */
-    NX_TYPE_DURATION = 17
+    NX_TYPE_DURATION = 17,
+    /* A DECIMAL: its unscaled integer, the value times ten to its scale, in native byte order: 16
+       bytes for a precision up to 38 and 32 above it. nx_schema_field_level_decimal reads its
+       precision and scale, and nx_decimal_text writes its canonical text. */
+    NX_TYPE_DECIMAL = 18
 } nx_type;
 
 /* Which cells of a schema or a batch an accessor reads. */
@@ -755,7 +759,9 @@ typedef enum nx_inspection_column_scope {
     /* A branch key field (`branch.<field>`). */
     NX_INSPECTION_COLUMN_BRANCH = 2,
     /* A column of the inspected state table (`state.<column>`). */
-    NX_INSPECTION_COLUMN_STATE = 3
+    NX_INSPECTION_COLUMN_STATE = 3,
+    /* A field of the key a reorderer's held row is ordered by (`ordering_key.<field>`). */
+    NX_INSPECTION_COLUMN_ORDERING_KEY = 4
 } nx_inspection_column_scope;
 
 /* Retain the typed state envelope independently of outcome. Free with nx_inspection_free. */
@@ -883,6 +889,12 @@ nx_error *nx_schema_field_levels(const nx_schema *schema, int32_t part, size_t i
    NX_ERROR_INVALID_ARGUMENT. */
 nx_error *nx_schema_field_level(const nx_schema *schema, int32_t part, size_t index, size_t level,
                                 nx_type *type, uint32_t *length);
+/* The precision and scale of a DECIMAL level of a field: `precision` digits in all, from 1 to 76,
+   `scale` of them after the point, from 0 to the precision. A level that holds no DECIMAL fails
+   with NX_ERROR_TYPE, and a level past the field's innermost element with
+   NX_ERROR_INVALID_ARGUMENT. */
+nx_error *nx_schema_field_level_decimal(const nx_schema *schema, int32_t part, size_t index,
+                                        size_t level, uint8_t *precision, uint8_t *scale);
 /* Whether the relay is parametrized, and its parametrizer's name when it is. An endpoint's schema is
    never parametrized. */
 bool nx_schema_parametrizer(const nx_schema *schema, const uint8_t **name, size_t *name_len);
@@ -927,9 +939,10 @@ nx_error *nx_event_frame(const nx_event *event, const uint8_t **frame, size_t *f
 nx_error *nx_event_column_states(const nx_event *event, int32_t part, size_t column,
                                  uint8_t *states, size_t states_len);
 /* Copies a fixed-width column in native byte order: 1 byte for U8, I8 and BOOL, 2 for U16 and
-   I16, 4 for U32, I32 and F32, 8 for U64, I64, F64, DATETIME and DURATION. `values_len` is the
-   cell count times that width. A null or redacted cell is written as zero bytes; its state tells
-   it apart. */
+   I16, 4 for U32, I32 and F32, 8 for U64, I64, F64, DATETIME and DURATION, and a DECIMAL's
+   unscaled integer, 16 bytes for a precision up to 38 and 32 above it. `values_len` is the cell
+   count times that width. A null or redacted cell is written as zero bytes; its state tells it
+   apart. */
 nx_error *nx_event_column_fixed(const nx_event *event, int32_t part, size_t column, void *values,
                                 size_t values_len);
 /* Copies a STRING or BYTES column: `offsets` receives cell count + 1 offsets into `data`, and
@@ -1135,8 +1148,35 @@ nx_fields *nx_fields_new(void);
 nx_error *nx_fields_add(nx_fields *fields, const uint8_t *name, size_t name_len, int32_t type,
                         uint32_t length, bool nullable, bool sensitive);
 /* Adds the element of the innermost list of the last field, with nx_fields_add's `type` and
-   `length`. A field nests at most 32 lists. */
+   `length`. A field nests at most 32 lists. NX_TYPE_DECIMAL names its digits, so it is added
+   with nx_fields_add_decimal or nx_fields_element_decimal and refused here and in nx_fields_add. */
 nx_error *nx_fields_element(nx_fields *fields, int32_t type, uint32_t length);
+/* Adds a field of a DECIMAL of `precision` digits, from 1 to 76, `scale` of them after the point,
+   from 0 to the precision; digits outside those bounds fail with NX_ERROR_INVALID_ARGUMENT. */
+nx_error *nx_fields_add_decimal(nx_fields *fields, const uint8_t *name, size_t name_len,
+                                uint8_t precision, uint8_t scale, bool nullable, bool sensitive);
+/* Adds a DECIMAL of `precision` digits, `scale` of them after the point, as the element of the
+   innermost list of the last field. */
+nx_error *nx_fields_element_decimal(nx_fields *fields, uint8_t precision, uint8_t scale);
+
+/* ---- Decimals ----------------------------------------------------------------------------- */
+
+/* Writes the canonical text of the DECIMAL whose unscaled integer `words` holds in native byte
+   order, under `precision` and `scale`: every digit of the scale written, no exponent, a '-' below
+   zero. `words_len` is 16 for a precision up to 38 and 32 above it; words of another length, or
+   that hold more digits than the precision, fail with NX_ERROR_INVALID_ARGUMENT. `text_len`
+   receives the text's length; with `text` NULL only `text_len` is written, so a caller can size
+   its buffer first, and a `text_capacity` below `text_len` fails with NX_ERROR_INVALID_ARGUMENT
+   after writing `text_len`. The text is not NUL-terminated. */
+nx_error *nx_decimal_text(const uint8_t *words, size_t words_len, uint8_t precision, uint8_t scale,
+                          uint8_t *text, size_t text_capacity, size_t *text_len);
+/* Writes the unscaled integer of the DECIMAL `text` names under `precision` and `scale`, in
+   native byte order, into `words`, whose `words_len` is 16 for a precision up to 38 and 32 above
+   it. The text is read exactly: text with more digits after the point than the scale, or more
+   before it than the precision leaves room for, fails with NX_ERROR_INVALID_ARGUMENT instead of
+   being rounded. */
+nx_error *nx_decimal_words(const uint8_t *text, size_t text_len, uint8_t precision, uint8_t scale,
+                           uint8_t *words, size_t words_len);
 void nx_fields_free(nx_fields *fields);
 
 /* ---- Producers ---------------------------------------------------------------------------- */
@@ -1394,7 +1434,9 @@ nx_error *nx_batch_builder_states(nx_batch_builder *builder, size_t column, cons
    end, starting at zero and never decreasing. A FIXED_LIST level needs none. */
 nx_error *nx_batch_builder_offsets(nx_batch_builder *builder, size_t column, size_t level,
                                    const uint64_t *offsets, size_t offsets_len);
-/* Sets the fixed-width values of a column's innermost level, in native byte order. */
+/* Sets the fixed-width values of a column's innermost level, in native byte order. A DECIMAL
+   level takes unscaled integers, and nx_batch_builder_finish refuses a value with more digits than
+   its field's precision with NX_ERROR_INVALID_ARGUMENT, before the batch can be sent. */
 nx_error *nx_batch_builder_fixed(nx_batch_builder *builder, size_t column, size_t level,
                                  const void *values, size_t values_len);
 /* Sets the STRING or BYTES values of a column's innermost level: one offset per value and a final

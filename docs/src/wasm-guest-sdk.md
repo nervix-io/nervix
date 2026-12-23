@@ -180,7 +180,9 @@ types Nervix compares, including `Datetime` as
 `Timestamp(Nanosecond, "+00:00")`, `Duration` as `Duration(Nanosecond)` and `Bytes` as Arrow
 `Binary`. Use it when constructing generated arrays for non-trivial destination fields. A
 `DURATION` field reaches the guest as a `DurationNanosecondArray`, whose values are `i64` counts of
-nanoseconds under Arrow's `DurationNanosecondType`, and the guest returns one the same way.
+nanoseconds under Arrow's `DurationNanosecondType`, and the guest returns one the same way. No
+`DECIMAL` reaches a guest: a processor whose input or output schema holds one is refused when it is
+created.
 
 ## Error Handling
 

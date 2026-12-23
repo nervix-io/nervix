@@ -6,11 +6,13 @@ use std::path::Path;
 use base64::Engine as _;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_crypto::secret::SecretBytes;
+use nervix_primitives::sync::Arc;
 
 use crate::{
     CheckOutcome, DocumentLimits, KeyError, KeyProvider as _, KeySelection, KeySource, Loader,
-    Name, ProviderState, ReplacementFailure, Selector, SelectorComponent, SelectorValue,
+    Name, ProviderState, ReloadApplied, ReloadRefusal, Selector, SelectorComponent, SelectorValue,
     StorageKeys, Subject, Unavailability,
+    derivation::KeyKind,
     document::DocumentError,
     keyset::{KeySet, Refusal, Resolved},
 };
@@ -60,11 +62,11 @@ fn document(scope: &str, active: &str) -> String {
 
 async fn node(text: &str) -> StorageKeys {
     let keys = StorageKeys::new(ProviderState::NoSource);
-    let mut loader = Loader::new(
+    let loader = Loader::new(
         KeySource::Inline(zeroize::Zeroizing::new(text.to_owned())),
         LIMITS,
     );
-    let outcome = loader.check(&keys).await;
+    let outcome = loader.start(&keys).await;
     assert!(
         matches!(outcome, CheckOutcome::Adopted { .. }),
         "{outcome:?}"
@@ -339,179 +341,240 @@ fn file_document(metadata: &Path, generation: &Path) -> String {
     )
 }
 
-#[nervix_primitives::test]
-async fn a_document_replaced_during_a_check_is_read_by_the_next_check() {
-    let directory = tempfile::tempdir().assured("a temporary directory");
-    let metadata = directory.path().join("metadata");
-    let generation = directory.path().join("v1");
-    let document_path = directory.path().join("keys.json");
-    let replacement_path = directory.path().join("replacement.json");
-    std::fs::write(&metadata, secret_text(1)).assured("write the metadata secret");
-    std::fs::write(&generation, secret_text(3)).assured("write the dictionary secret");
-    std::fs::write(&document_path, file_document(&metadata, &generation))
-        .assured("write the key document");
-    let replacement = serde_json::json!({
-        "scope": "acme-prod",
-        "metadata": {"secret": {"file": &metadata}},
-    });
-    std::fs::write(&replacement_path, replacement.to_string()).assured("stage the replacement");
+/// The files of one key document whose dictionary entry has one generation.
+struct KeyFiles {
+    _directory: tempfile::TempDir,
+    metadata: std::path::PathBuf,
+    generation: std::path::PathBuf,
+    document: std::path::PathBuf,
+}
 
-    let mut loader = Loader::new(KeySource::File(document_path.clone()), LIMITS);
-    let keys = StorageKeys::new(loader.initial_state());
-    assert!(matches!(
-        loader.check(&keys).await,
-        CheckOutcome::Adopted { .. }
-    ));
+impl KeyFiles {
+    fn written() -> Self {
+        let directory = tempfile::tempdir().assured("a temporary directory");
+        let metadata = directory.path().join("metadata");
+        let generation = directory.path().join("v1");
+        let document = directory.path().join("keys.json");
+        std::fs::write(&metadata, secret_text(1)).assured("write the metadata secret");
+        std::fs::write(&generation, format!("{}\n", secret_text(3)))
+            .assured("write the dictionary secret");
+        std::fs::write(&document, file_document(&metadata, &generation))
+            .assured("write the key document");
+        Self {
+            _directory: directory,
+            metadata,
+            generation,
+            document,
+        }
+    }
+}
 
-    std::fs::remove_file(&generation).assured("remove the dictionary secret");
-    assert_eq!(
-        loader.check(&keys).await,
-        CheckOutcome::LossPending { losses: 1 }
-    );
-    assert!(matches!(
-        loader.check(&keys).await,
-        CheckOutcome::Adopted { .. }
-    ));
+/// Checks a reload and applies what it found, as a node file reload does when every other
+/// participant passes too.
+async fn reload(loader: &Loader, keys: &StorageKeys) -> Result<ReloadApplied, ReloadRefusal> {
+    match loader.check_reload(keys).await {
+        Ok(candidate) => Ok(loader.apply_reload(keys, candidate)),
+        Err(report) => Err(report.current_context().clone()),
+    }
+}
 
-    std::fs::write(&generation, secret_text(3)).assured("restore the dictionary secret");
-    loader.after_publish = Some(Box::new(move || {
-        std::fs::rename(replacement_path, document_path).assured("replace the key document");
-    }));
-    assert!(matches!(
-        loader.check(&keys).await,
-        CheckOutcome::Adopted { .. }
-    ));
-    let entry = name("billing-default");
-    let selection = KeySelection::Lookup(&entry);
-    assert!(keys.generate_data_key(selection).await.is_ok());
+fn entry() -> Name {
+    name("billing-default")
+}
 
-    let outcome = loader.check(&keys).await;
-    let observed = match keys.generate_data_key(selection).await {
-        Ok(_) => Ok(()),
-        Err(report) => Err(class(&report)),
-    };
-    assert_eq!(
-        observed,
-        Err(Some(Unavailability::NotConfigured)),
-        "{outcome:?}"
-    );
-    assert!(matches!(outcome, CheckOutcome::Adopted { .. }));
-    assert_eq!(loader.check(&keys).await, CheckOutcome::Unchanged);
+fn state(keys: &StorageKeys) -> &'static str {
+    match &*keys.lease() {
+        ProviderState::NoSource => "no source",
+        ProviderState::Unavailable(_) => "unavailable",
+        ProviderState::Adopted { refused: None, .. } => "adopted",
+        ProviderState::Adopted {
+            refused: Some(_), ..
+        } => "kept",
+    }
 }
 
 #[nervix_primitives::test]
-async fn file_sources_follow_the_replacement_rules() {
-    let directory = tempfile::tempdir().assured("a temporary directory");
-    let metadata = directory.path().join("metadata");
-    let generation = directory.path().join("v1");
-    let document_path = directory.path().join("keys.json");
-    std::fs::write(&metadata, secret_text(1)).assured("write");
-    std::fs::write(&generation, format!("{}\n", secret_text(3))).assured("write");
-    std::fs::write(&document_path, file_document(&metadata, &generation)).assured("write");
-
-    let keys = StorageKeys::new(ProviderState::NoSource);
-    let mut loader = Loader::new(KeySource::File(document_path.clone()), LIMITS);
+async fn a_reload_of_the_same_files_changes_nothing_and_a_reload_reads_every_file_again() {
+    let files = KeyFiles::written();
+    let loader = Loader::new(KeySource::File(files.document.clone()), LIMITS);
+    let keys = StorageKeys::new(loader.initial_state());
     assert!(matches!(
-        loader.check(&keys).await,
+        loader.start(&keys).await,
         CheckOutcome::Adopted { .. }
     ));
-    assert_eq!(loader.check(&keys).await, CheckOutcome::Unchanged);
-    let entry = name("billing-default");
+    let adopted = match &*keys.lease() {
+        ProviderState::Adopted { keys, .. } => Arc::clone(keys),
+        ProviderState::NoSource | ProviderState::Unavailable(_) => {
+            panic!("the first read adopted the document")
+        }
+    };
+    assert_eq!(reload(&loader, &keys).await, Ok(ReloadApplied::Unchanged));
+    let kept = match &*keys.lease() {
+        ProviderState::Adopted { keys, .. } => Arc::clone(keys),
+        ProviderState::NoSource | ProviderState::Unavailable(_) => {
+            panic!("an unchanged reload keeps the set")
+        }
+    };
+    assert!(
+        Arc::ptr_eq(&adopted, &kept),
+        "an unchanged reload publishes nothing new"
+    );
+
+    // A replacement whose modification time is set back to the original's is read all the same.
+    let modified = std::fs::metadata(&files.document)
+        .and_then(|metadata| metadata.modified())
+        .assured("the document has a modification time");
+    let without_entry = serde_json::json!({
+        "scope": "acme-prod",
+        "metadata": {"secret": {"file": &files.metadata}},
+    })
+    .to_string();
+    std::fs::write(&files.document, &without_entry).assured("replace the key document");
+    std::fs::File::options()
+        .write(true)
+        .open(&files.document)
+        .and_then(|file| file.set_modified(modified))
+        .assured("restore the modification time");
+    let applied = reload(&loader, &keys).await;
+    assert!(
+        matches!(applied, Ok(ReloadApplied::Adopted { .. })),
+        "{applied:?}"
+    );
+    let entry = entry();
+    let removed = keys
+        .generate_data_key(KeySelection::Lookup(&entry))
+        .await
+        .map(|_| ())
+        .map_err(|report| class(&report));
+    assert_eq!(removed, Err(Some(Unavailability::NotConfigured)));
+}
+
+#[nervix_primitives::test]
+async fn a_reload_refuses_a_missing_unreadable_or_invalid_input_and_keeps_the_keys_in_use() {
+    let files = KeyFiles::written();
+    let loader = Loader::new(KeySource::File(files.document.clone()), LIMITS);
+    let keys = StorageKeys::new(loader.initial_state());
+    assert!(matches!(
+        loader.start(&keys).await,
+        CheckOutcome::Adopted { .. }
+    ));
+    let entry = entry();
     let written = keys
         .generate_data_key(KeySelection::Lookup(&entry))
         .await
         .assured("v1 is readable");
+    let generation = Subject::Generation {
+        kind: KeyKind::Dictionary,
+        name: entry.clone(),
+        generation: name("v1"),
+    };
 
-    // A half-written document is refused and the adopted keys stay in use.
-    std::fs::write(&document_path, "{\"scope\": \"acme-pr").assured("write");
-    let outcome = loader.check(&keys).await;
+    // A half-written document.
+    std::fs::write(&files.document, "{\"scope\": \"acme-pr").assured("write");
+    let refused = loader.check_reload(&keys).await.map(|_| ());
+    let Err(report) = refused else {
+        panic!("a half-written document is refused")
+    };
     assert!(
         matches!(
-            &outcome,
-            CheckOutcome::Refused {
-                failure: ReplacementFailure::Document(DocumentError::Syntax { .. }),
-                kept: true
+            report.current_context(),
+            ReloadRefusal::DocumentInvalid {
+                error: DocumentError::Syntax { .. }
             }
         ),
-        "{outcome:?}"
+        "{report:?}"
     );
-    assert!(
-        keys.unwrap_data_key(KeySelection::Lookup(&entry), &written.wrapped)
-            .await
-            .is_ok()
-    );
+    loader.record_refused_reload(&keys, report.current_context());
+    assert_eq!(state(&keys), "kept");
+    std::fs::write(
+        &files.document,
+        file_document(&files.metadata, &files.generation),
+    )
+    .assured("write");
 
-    // A secret file holding invalid material keeps the generation's held bytes.
-    std::fs::write(&document_path, file_document(&metadata, &generation)).assured("write");
-    std::fs::write(&generation, "garbage").assured("write");
-    assert!(matches!(
-        loader.check(&keys).await,
-        CheckOutcome::Adopted { .. }
-    ));
-    assert!(
-        keys.unwrap_data_key(KeySelection::Lookup(&entry), &written.wrapped)
-            .await
-            .is_ok()
-    );
-
-    // A missing secret file drops its generation once the next check confirms it.
-    std::fs::remove_file(&generation).assured("remove");
+    // A secret file holding invalid material: refused, though the held bytes are still right.
+    std::fs::write(&files.generation, "garbage").assured("write");
     assert_eq!(
-        loader.check(&keys).await,
-        CheckOutcome::LossPending { losses: 1 }
+        reload(&loader, &keys).await,
+        Err(ReloadRefusal::SecretUnavailable {
+            subject: generation.clone(),
+            class: Unavailability::InvalidMaterial
+        })
+    );
+
+    // A missing secret file: refused, the first time and every time after.
+    std::fs::remove_file(&files.generation).assured("remove");
+    for _ in 0..2 {
+        assert_eq!(
+            reload(&loader, &keys).await,
+            Err(ReloadRefusal::SecretUnavailable {
+                subject: generation.clone(),
+                class: Unavailability::SourceUnreachable
+            })
+        );
+    }
+
+    // A missing document: refused, and the keys stay in use.
+    std::fs::write(&files.generation, secret_text(3)).assured("write");
+    std::fs::remove_file(&files.document).assured("remove");
+    assert_eq!(
+        reload(&loader, &keys).await,
+        Err(ReloadRefusal::DocumentUnavailable {
+            class: Unavailability::SourceUnreachable
+        })
     );
     assert!(
         keys.unwrap_data_key(KeySelection::Lookup(&entry), &written.wrapped)
             .await
             .is_ok(),
-        "an unconfirmed loss keeps the key"
+        "no refused reload drops a key"
     );
-    assert!(matches!(
-        loader.check(&keys).await,
-        CheckOutcome::Adopted { .. }
-    ));
-    let dropped = keys
-        .unwrap_data_key(KeySelection::Lookup(&entry), &written.wrapped)
-        .await
-        .map(|_| ())
-        .map_err(|report| class(&report));
-    assert_eq!(dropped, Err(Some(Unavailability::SourceUnreachable)));
 
-    // The secret returns: a valid configuration replaces the unavailable one.
-    std::fs::write(&generation, secret_text(3)).assured("write");
-    assert!(matches!(
-        loader.check(&keys).await,
-        CheckOutcome::Adopted { .. }
-    ));
+    // The corrected files: the reload applies them, and the kept mark is cleared.
+    std::fs::write(
+        &files.document,
+        file_document(&files.metadata, &files.generation),
+    )
+    .assured("write");
+    assert_eq!(reload(&loader, &keys).await, Ok(ReloadApplied::Unchanged));
+    assert_eq!(state(&keys), "adopted");
     assert!(
         keys.unwrap_data_key(KeySelection::Lookup(&entry), &written.wrapped)
             .await
             .is_ok()
     );
+}
 
-    // The document disappears: confirmed, every key it supplied is dropped.
-    std::fs::remove_file(&document_path).assured("remove");
+#[nervix_primitives::test]
+async fn a_node_that_started_without_its_document_adopts_it_on_a_reload_once_it_is_whole() {
+    let files = KeyFiles::written();
+    let document = std::fs::read_to_string(&files.document).assured("read the key document");
+    std::fs::remove_file(&files.document).assured("remove");
+    let loader = Loader::new(KeySource::File(files.document.clone()), LIMITS);
+    let keys = StorageKeys::new(loader.initial_state());
     assert_eq!(
-        loader.check(&keys).await,
-        CheckOutcome::LossPending { losses: 1 }
-    );
-    assert_eq!(
-        loader.check(&keys).await,
+        loader.start(&keys).await,
         CheckOutcome::Unavailable {
             class: Unavailability::SourceUnreachable
         }
     );
-    let gone = keys
-        .unwrap_data_key(KeySelection::Lookup(&entry), &written.wrapped)
-        .await
-        .map(|_| ())
-        .map_err(|report| report.current_context().clone());
     assert_eq!(
-        gone,
-        Err(KeyError::Unavailable {
-            subject: Subject::Source,
+        reload(&loader, &keys).await,
+        Err(ReloadRefusal::DocumentUnavailable {
             class: Unavailability::SourceUnreachable
         })
+    );
+    assert_eq!(state(&keys), "unavailable");
+    std::fs::write(&files.document, document).assured("write");
+    let applied = reload(&loader, &keys).await;
+    assert!(
+        matches!(applied, Ok(ReloadApplied::Adopted { .. })),
+        "{applied:?}"
+    );
+    assert!(
+        keys.generate_data_key(KeySelection::Lookup(&entry()))
+            .await
+            .is_ok()
     );
 }
 
@@ -527,13 +590,13 @@ async fn a_node_without_a_source_or_document_reports_why() {
     assert_eq!(none, Err(Some(Unavailability::NoKeySource)));
 
     let directory = tempfile::tempdir().assured("a temporary directory");
-    let mut loader = Loader::new(
+    let loader = Loader::new(
         KeySource::File(directory.path().join("absent.json")),
         LIMITS,
     );
     let keys = StorageKeys::new(loader.initial_state());
     assert_eq!(
-        loader.check(&keys).await,
+        loader.start(&keys).await,
         CheckOutcome::Unavailable {
             class: Unavailability::SourceUnreachable
         }
@@ -542,11 +605,10 @@ async fn a_node_without_a_source_or_document_reports_why() {
         KeySource::Inline(zeroize::Zeroizing::new("[]".to_owned())),
         LIMITS,
     );
-    let mut invalid = invalid;
     let keys = StorageKeys::new(invalid.initial_state());
     assert!(matches!(
-        invalid.check(&keys).await,
-        CheckOutcome::Refused { kept: false, .. }
+        invalid.start(&keys).await,
+        CheckOutcome::Refused { .. }
     ));
     let refused = keys
         .generate_data_key(KeySelection::Lookup(&entry))

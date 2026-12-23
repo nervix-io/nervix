@@ -14,7 +14,7 @@
 use std::num::NonZeroU32;
 
 use nervix_execution::HeldMemory;
-use nervix_models::{HeldMemoryHolder, ParseAsType};
+use nervix_models::{DecimalType, DecimalValue, HeldMemoryHolder, ParseAsType};
 use ordered_float::OrderedFloat;
 
 use super::{relay_held_messages::RelayHeldMessages, test_fixtures::test_schema};
@@ -37,6 +37,13 @@ fn datetime(text: &str) -> RuntimeValue {
 
 #[test]
 fn an_open_builder_reports_the_bytes_its_finished_batch_carries() {
+    // A decimal column holds 16 bytes a value up to 38 digits and 32 above.
+    let price = DecimalType::new(10, 2).expect("ten digits are within the bounds");
+    let notional = DecimalType::new(40, 4).expect("forty digits are within the bounds");
+    let decimal = |text: &str, ty: DecimalType| {
+        let value = DecimalValue::read(text, ty.digits()).expect("the text is a value of its type");
+        RuntimeValue::Decimal(Box::new(value))
+    };
     // Every column type a runtime schema has but `BYTES`, whose values only a codec appends.
     let schema = test_schema(&[
         ("u8", ParseAsType::U8),
@@ -52,6 +59,8 @@ fn an_open_builder_reports_the_bytes_its_finished_batch_carries() {
         ("at", ParseAsType::Datetime),
         ("ratio", ParseAsType::F32),
         ("score", ParseAsType::F64),
+        ("price", ParseAsType::Decimal(price)),
+        ("notional", ParseAsType::Decimal(notional)),
         (
             "triple",
             ParseAsType::Array {
@@ -84,6 +93,8 @@ fn an_open_builder_reports_the_bytes_its_finished_batch_carries() {
             datetime("2026-12-07T10:00:00+00:00"),
             RuntimeValue::F32(OrderedFloat(f32::from(row))),
             RuntimeValue::F64(OrderedFloat(f64::from(row))),
+            decimal("-19.99", price),
+            decimal("19.9999", notional),
             RuntimeValue::Array(vec![
                 RuntimeValue::I32(1),
                 RuntimeValue::I32(2),

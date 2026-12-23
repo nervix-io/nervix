@@ -26,8 +26,8 @@ use nervix_models::{
     CoordinationIdentity, DomainClockProgress, DomainName, EmitterName, FieldName, IngestorName,
     LookupName, ModelKind, ModelName, NodeEndpoint, NodePrerequisites, NodeRef,
     OwnershipStateRecoveryOutcome, OwnershipStateReset, PrerequisiteMismatch, RelayName,
-    RemoteAckRegistration, RemoteAckResolution, RemoteRuntimeRecordMetadata, ReportedError,
-    ResourceName, SHORTEST_POSITIVE_DURATION, SubscriptionBinding, Timestamp, Unit,
+    RemoteAckRegistration, RemoteAckResolution, RemoteRuntimeRecordMetadata, ReordererName,
+    ReportedError, ResourceName, SHORTEST_POSITIVE_DURATION, SubscriptionBinding, Timestamp, Unit,
     WasmStateResetScope,
 };
 use nervix_primitives::sync::{mpsc, watch};
@@ -955,10 +955,31 @@ impl EntityDrainStatusEnvelope {
     }
 }
 
+/// One step of the drain of an entity gate's hold, which the coordinator asks every participant.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum EntityDrainStep {
+    /// The relays the hold closed handed on every batch they had accepted. What the units that read
+    /// them hold does not count.
+    EmptyRelays,
+    /// The node's share of the hold handed on everything it held. The acknowledgements its ingestors
+    /// still wait for do not count, since other nodes settle them. Nothing freezes: until every
+    /// participant answered this step, another one can still hand a batch on to the share.
+    HandOn,
+    /// The share holds nothing and no acknowledgement of its ingestors is outstanding. The units a
+    /// planned move takes from the node freeze with that reading, and no deadline ends the hold from
+    /// then on.
+    Settle,
+}
+
+/// Asks a participant of an entity gate's hold to drain its share of it, up to one step.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EntityDrainRequest {
+    /// This question's own identity.
     pub coordination: CoordinationIdentity,
+    /// The identity the hold was engaged under, by the same coordinator.
+    pub gate: CoordinationIdentity,
     pub domain: DomainName,
+    pub step: EntityDrainStep,
 }
 
 /// Asks a node to drain its part of a paused domain under a state that includes the pause, and to
@@ -970,6 +991,11 @@ pub struct PausedDomainDrainRequest {
     /// The runtime revision whose application paused the domain on the asking node. The node
     /// announces a reading only once it applied this revision itself.
     pub revision: u64,
+    /// The reorderers whose ordering key the change that paused the domain replaces, each named
+    /// once. Every branch of theirs on the node releases the rows it holds, in the order of the key
+    /// that admitted them, before the node's part drains, and every row that reaches it during the
+    /// pause at once.
+    pub ending_orderings: Vec<ReordererName>,
 }
 
 /// Asks a node to deliver the rows the named graph nodes hold on it, and those that reach them
@@ -991,7 +1017,7 @@ pub struct RecordDeliveryRequest {
 /// part drained still releases work that reaches it later.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub enum DrainWatch {
-    /// Settles once the node's part of an entity gate's hold drained.
+    /// Settles once the node's part of an entity gate's hold reached the asked step of its drain.
     Entity(EntityDrainRequest),
     /// Stands: the node's part of a paused domain.
     PausedDomain(PausedDomainDrainRequest),
@@ -1011,6 +1037,20 @@ pub enum DrainWatch {
 }
 
 impl DrainWatch {
+    /// The identity of the hold the question asks about, when it names one beside its own.
+    pub fn gate(&self) -> Option<&CoordinationIdentity> {
+        match self {
+            Self::Entity(request) => Some(&request.gate),
+            Self::PausedDomain(_)
+            | Self::BackupCut(_)
+            | Self::DropReport(_)
+            | Self::StopDrain(_)
+            | Self::StopReport(_)
+            | Self::PartitionTransition(_)
+            | Self::RecordDelivery(_) => None,
+        }
+    }
+
     pub fn coordination(&self) -> &CoordinationIdentity {
         match self {
             Self::Entity(request) => &request.coordination,
@@ -1109,6 +1149,8 @@ pub struct DescribeMetricsResponse {
 pub struct DescribeMetricsEnvelope {
     pub metrics: Vec<String>,
     pub checkpoints: Vec<nervix_models::WasmCheckpointInspection>,
+    /// What the guests of each unit the answering node executes hold, for a WASM processor.
+    pub guests: Vec<nervix_models::WasmUnitGuests>,
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]

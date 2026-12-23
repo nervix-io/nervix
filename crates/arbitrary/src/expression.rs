@@ -33,25 +33,6 @@ const FUNCTIONS: [&str; 22] = [
     "log",
 ];
 
-/// Every scalar type a conversion names.
-const SCALAR_TYPES: [ParseAsType; 15] = [
-    ParseAsType::U8,
-    ParseAsType::I8,
-    ParseAsType::U16,
-    ParseAsType::I16,
-    ParseAsType::U32,
-    ParseAsType::I32,
-    ParseAsType::U64,
-    ParseAsType::I64,
-    ParseAsType::Bool,
-    ParseAsType::String,
-    ParseAsType::Datetime,
-    ParseAsType::Duration,
-    ParseAsType::F32,
-    ParseAsType::F64,
-    ParseAsType::Bytes,
-];
-
 const BINARY_OPERATORS: [BinaryOperator; 15] = [
     BinaryOperator::Add,
     BinaryOperator::Subtract,
@@ -251,12 +232,12 @@ impl Arbitrary<'_> {
             ExpressionForm::JsonValue => Expression::JsonValue {
                 document: Box::new(self.expression_within(below)),
                 path: self.json_path(),
-                target: self.declared_type(),
+                target: self.written_type(),
             },
             ExpressionForm::TryJsonValue => Expression::TryJsonValue {
                 document: Box::new(self.expression_within(below)),
                 path: self.json_path(),
-                target: self.declared_type(),
+                target: self.written_type(),
             },
             ExpressionForm::JsonExists => Expression::JsonExists {
                 document: Box::new(self.expression_within(below)),
@@ -267,15 +248,21 @@ impl Arbitrary<'_> {
 
     fn conversion(&mut self, function: ConversionFunction, depth: u8) -> Expression {
         let expression = Box::new(self.expression_within(depth));
-        let target = if self.entropy.flag() {
-            Some(self.declared_type())
-        } else {
-            None
-        };
+        let target = self.written_type();
         Expression::Conversion {
             expression,
             function,
             target,
+        }
+    }
+
+    /// The type argument a conversion or a JSON value read writes, or none, where a declared
+    /// assignment supplies the type.
+    fn written_type(&mut self) -> Option<ParseAsType> {
+        if self.entropy.flag() {
+            Some(self.declared_type())
+        } else {
+            None
         }
     }
 
@@ -401,7 +388,7 @@ impl Arbitrary<'_> {
 
     /// A reference to a field in any scope.
     pub fn field_reference(&mut self) -> FieldReference {
-        let scope = match self.entropy.byte() % 14 {
+        let scope = match self.entropy.byte() % 15 {
             0 => FieldScope::Bare,
             1 => FieldScope::Message,
             2 => FieldScope::Input,
@@ -417,7 +404,8 @@ impl Arbitrary<'_> {
             10 => FieldScope::PartialOutput,
             11 => FieldScope::Error,
             12 => FieldScope::Node,
-            _ => FieldScope::State,
+            13 => FieldScope::State,
+            _ => FieldScope::OrderingKey,
         };
         FieldReference {
             scope,
@@ -446,7 +434,7 @@ impl Arbitrary<'_> {
 
     fn declared_type_within(&mut self, depth: u8) -> ParseAsType {
         if depth == 0 {
-            return self.entropy.pick(SCALAR_TYPES);
+            return self.scalar_type();
         }
         let below = operand_depth(depth);
         match self.entropy.byte() % 4 {
@@ -462,7 +450,7 @@ impl Arbitrary<'_> {
                     len: NonZeroU32::new(len).verified("the range above starts at one"),
                 }
             }
-            _ => self.entropy.pick(SCALAR_TYPES),
+            _ => self.scalar_type(),
         }
     }
 

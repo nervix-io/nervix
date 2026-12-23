@@ -24,10 +24,10 @@ use nervix_client_wire::{
 use nervix_consensus::{Administrator, CommandExecutionTransactionTarget, Proposer};
 use nervix_interconnect::Transport;
 use nervix_models::{
-    BuiltinFunctionScope, CodecDirection, CommandExecutionReference, DomainName, Model, ModelIndex,
-    ModelKind, ModelName, NodeRef, PlacementPolicy, RelayQuestion, ReportedError,
-    RequestedResourceVersion, ResourceId, ResourceName, ResourceVersionStatus, SchemaField,
-    SemanticReference, Setting, Statement, TransactionPosition,
+    BuiltinFunctionScope, CodecDirection, CommandExecutionReference, DomainName, KeyedProcessor,
+    Model, ModelIndex, ModelKind, ModelName, NodeRef, PlacementPolicy, RelayQuestion,
+    ReportedError, RequestedResourceVersion, ResourceId, ResourceName, ResourceVersionStatus,
+    SchemaField, SemanticReference, Setting, Statement, TransactionPosition,
 };
 use nervix_plexus::{
     Token, Word,
@@ -75,12 +75,7 @@ use super::{
     tls::HttpsListenerCertificates,
     transaction::{SessionTransactionBindingError, TransactionRecovery},
 };
-use crate::{
-    cluster,
-    registry::{Registry, RegistryError},
-    resource::ResourceStore,
-    runtime::Runtime,
-};
+use crate::{cluster, registry::RegistryError, resource::ResourceStore, runtime::Runtime};
 
 mod runtime_application;
 mod state_table_completion;
@@ -205,8 +200,6 @@ pub(in crate::application) struct SessionServiceInner {
     pub(in crate::application) consensus: Proposer,
     /// Membership changes requested by authenticated cluster commands.
     pub(in crate::application) consensus_administrator: Administrator,
-    /// Also held by the application and by the registry reconciliation tasks it spawns.
-    pub(in crate::application) registry: Arc<Registry>,
     /// Also held by the application startup that opened it, and published by the runtime.
     pub(in crate::application) resource_store: StdArc<ResourceStore>,
     /// Also held by the HTTPS server, which reads the current certificate on every accept, and by
@@ -360,12 +353,11 @@ pub(in crate::application) fn create_registry_error_response(
             }
         }
         RegistryError::NotFound { .. }
-        | RegistryError::StoredModelKindMismatch { .. }
         | RegistryError::DeleteInUse { .. }
         | RegistryError::InvalidModel { .. } => {
             failed_at(format!("{err}"), find_identifier_span(query, model_id))
         }
-        RegistryError::DeduplicatorKey { .. } => {
+        RegistryError::ProcessorKey { .. } => {
             failed_at(format!("{err:#}"), find_identifier_span(query, model_id))
         }
         RegistryError::MissingReference { reference, .. } => {
@@ -608,12 +600,24 @@ impl CompletionSnapshot<'_> {
             SemanticReference::RelayField(relay_name) => {
                 self.relay_field_candidates(&relay_name, &prefix)
             }
-            SemanticReference::DeduplicatorInputField(name) => {
-                let node = NodeRef::new(ModelKind::Deduplicator, &name);
-                let Some(Model::Deduplicator(deduplicator)) = self.models.get(&node) else {
-                    return Vec::new();
+            SemanticReference::KeyInputField(processor) => {
+                let inputs = match &processor {
+                    KeyedProcessor::Deduplicator(name) => {
+                        let node = NodeRef::new(ModelKind::Deduplicator, name);
+                        let Some(Model::Deduplicator(deduplicator)) = self.models.get(&node) else {
+                            return Vec::new();
+                        };
+                        &deduplicator.from
+                    }
+                    KeyedProcessor::Reorderer(name) => {
+                        let node = NodeRef::new(ModelKind::Reorderer, name);
+                        let Some(Model::Reorderer(reorderer)) = self.models.get(&node) else {
+                            return Vec::new();
+                        };
+                        &reorderer.from
+                    }
                 };
-                let Some(relay) = deduplicator.from.first() else {
+                let Some(relay) = inputs.first() else {
                     return Vec::new();
                 };
                 self.relay_field_candidates(relay, &prefix)
@@ -623,6 +627,9 @@ impl CompletionSnapshot<'_> {
             }
             SemanticReference::StateTableColumn { target, table } => {
                 self.state_table_column_candidates(&target, &table, &prefix)
+            }
+            SemanticReference::StateTableOrderingKeyField(reorderer) => {
+                self.state_table_ordering_key_candidates(&reorderer, &prefix)
             }
             SemanticReference::BuiltinFunction(scope) => {
                 let mut names = FunctionName::ordinary_completion_names();
@@ -1471,17 +1478,12 @@ impl SessionServiceImpl {
                 )
             })
             .map_err(|_| ChoiceStatus::StaleContext)?;
-        let models = self
-            .inner
-            .registry
-            .resulting_models(domain, &queued.models)
-            .inspect_err(|error| {
-                nervix_recovery::Reported::reported(
-                    Err::<(), _>(error),
-                    "resolve configured choices",
-                )
-            })
-            .map_err(|_| ChoiceStatus::LookupFailed)?;
+        // A node that has not installed an admitted revision yet has no Models to offer choices
+        // from, and says so rather than wait inside an interactive lookup.
+        let Some(view) = self.inner.runtime_admission.registry_view() else {
+            return Err(ChoiceStatus::LookupFailed);
+        };
+        let models = view.resulting_models(domain, &queued.models);
         let resources = self.inner.consensus.current_resources().await;
         let staged_resources = queued.resource_suggestions("");
         let resolved = ConfiguredChoices::new(domain.clone(), models, resources, staged_resources)
@@ -1549,13 +1551,13 @@ impl SessionServiceImpl {
             }
             let models = if selected_exists {
                 match domain.as_ref() {
-                    Some(selected) => match self
-                        .inner
-                        .registry
-                        .resulting_models(selected, &queued.models)
-                    {
-                        Ok(models) => models.into_iter().collect::<ModelIndex<_>>(),
-                        Err(_) => {
+                    // Without an admitted revision there are no Models to complete from yet.
+                    Some(selected) => match self.inner.runtime_admission.registry_view() {
+                        Some(view) => view
+                            .resulting_models(selected, &queued.models)
+                            .into_iter()
+                            .collect::<ModelIndex<_>>(),
+                        None => {
                             return SuggestOutcome {
                                 status: SuggestionStatus::LookupFailed,
                                 continuation: None,

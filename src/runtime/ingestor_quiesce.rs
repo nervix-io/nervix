@@ -579,15 +579,9 @@ pub(in crate::runtime) enum IngestorQuiesceIntake {
 mod arriving;
 pub(in crate::runtime) use arriving::ArrivingQuiesceIntake;
 
-pub(super) enum EndpointPauseIntake<'a> {
-    Live,
-    Buffered,
-    Waiting(EndpointPauseWait<'a>),
-    Refused {
-        cause: EndpointAdmissionRefusal,
-        retry_after: Option<Duration>,
-    },
-}
+#[path = "ingestor_quiesce_endpoint.rs"]
+mod endpoint_decision;
+pub(super) use endpoint_decision::EndpointPauseIntake;
 
 #[derive(Debug)]
 #[cfg_attr(
@@ -912,149 +906,31 @@ impl IngestorQuiesceControl {
         self.sync_buffered_metrics();
     }
 
-    /// Decides admission for a complete request. The live path only reads the pause publication
-    /// and the retained count. Retention rechecks its decision under the queue lock so a request
-    /// arriving during replay cannot jump over the queue.
-    pub(super) fn pause_endpoint(
+    /// Waits as [`Self::wait_for_change_since`] does, and also returns once the ingestor can take a
+    /// retained payload out for delivery. A stand-in of the ingestor keeps a request for it while
+    /// this quiesce is open, which can land after the ingestor's last look found nothing to
+    /// deliver: the wait registers for the notification that retention sends before it looks at
+    /// the buffer, so that notification is never missed.
+    pub(in crate::runtime) async fn wait_for_change_or_delivery(
         &self,
-        payload: &[u8],
-        metadata: IngestMetadataRow<'_>,
-        observed_at: Timestamp,
-        deadline: Option<nervix_primitives::time::Instant>,
-    ) -> EndpointPauseIntake<'_> {
-        match self.decision() {
-            IngestorQuiesceDecision::Open if self.buffered_records.load(Ordering::SeqCst) == 0 => {
-                return EndpointPauseIntake::Live;
-            }
-            IngestorQuiesceDecision::Quiesced { handling, .. }
-                if !matches!(handling, IngestorQuiesceHandling::EndpointBuffer { .. }) =>
-            {
-                self.record_rejected(1);
-                return EndpointPauseIntake::Refused {
-                    cause: EndpointAdmissionRefusal::Suspended,
-                    retry_after: handling.retry_after(),
-                };
-            }
-            _ => {}
-        }
-        let payload = BufferedIngestPayload::new(
-            payload,
-            BufferedIngestMetadata::retain(&metadata),
-            observed_at,
-        );
-        self.retain_endpoint(payload, deadline)
-    }
-
-    fn retain_endpoint(
-        &self,
-        payload: BufferedIngestPayload,
-        deadline: Option<nervix_primitives::time::Instant>,
-    ) -> EndpointPauseIntake<'_> {
-        let mut buffer = self.buffer.lock();
-        if buffer.endpoint().ended {
-            return EndpointPauseIntake::Refused {
-                cause: EndpointAdmissionRefusal::IntakeEnded,
-                retry_after: None,
-            };
-        }
-        let (max_size, response) = match self.decision() {
-            IngestorQuiesceDecision::Open => {
-                if buffer.retained_records() == 0 {
-                    return EndpointPauseIntake::Live;
-                }
-                let max_size = buffer
-                    .endpoint()
-                    .max_size
-                    .verified("an endpoint has a budget while its pause buffer drains");
-                (max_size, EndpointPauseResponse::AfterResume)
-            }
-            IngestorQuiesceDecision::Quiesced {
-                handling: IngestorQuiesceHandling::EndpointBuffer { max_size, response },
-                ..
-            } => (max_size, response),
-            IngestorQuiesceDecision::Quiesced { handling, .. } => {
-                self.record_rejected(1);
-                return EndpointPauseIntake::Refused {
-                    cause: EndpointAdmissionRefusal::Suspended,
-                    retry_after: handling.retry_after(),
-                };
-            }
-        };
-        let bytes = payload.byte_len();
-        if buffer.charge(bytes) > buffer.remaining_capacity(max_size) {
-            self.record_rejected(1);
-            if let Some(metrics) = self.metric_labels.endpoint() {
-                metrics.record_pause_refusal(crate::metrics::EndpointPauseRefusal::BufferFull);
-            }
-            return EndpointPauseIntake::Refused {
-                cause: EndpointAdmissionRefusal::PauseBufferFull,
-                retry_after: None,
-            };
-        }
-        buffer.endpoint().max_size = Some(max_size);
-        let intake = match response {
-            EndpointPauseResponse::Immediate => {
-                buffer.admit(payload, bytes);
-                EndpointPauseIntake::Buffered
-            }
-            EndpointPauseResponse::AfterResume => {
-                buffer.account(bytes);
-                let queue = buffer.endpoint();
-                let id = queue.begin_waiting();
-                let (reply, wait) = EndpointPauseReply::channel(self, id, bytes, deadline);
-                queue.push_awaited(id, payload, Some(reply));
-                EndpointPauseIntake::Waiting(wait)
-            }
-        };
-        self.count_retained(bytes);
-        self.changed.notify_waiters();
-        intake
-    }
-
-    pub(super) fn remove_waiting_endpoint(&self, id: EndpointPauseId) {
-        let mut buffer = self.buffer.lock();
-        let Some(payload) = buffer.endpoint().remove_waiting(id) else {
+        observation: &mut IngestorQuiesceObservation,
+    ) {
+        let changed = self.changed.notified();
+        let mut changed = std::pin::pin!(changed);
+        changed.as_mut().enable();
+        let current = self.published.load_full();
+        if !StdArc::ptr_eq(&observation.publication, &current) {
+            observation.publication = current;
             return;
-        };
-        let bytes = payload.byte_len();
-        buffer.release(bytes);
-        self.count_released(bytes);
-        self.record_dropped(1);
-        self.changed.notify_waiters();
-    }
-
-    /// Whether this ingestor's quiesce lets a new endpoint request in now, or the retry delay its
-    /// refusal names. Nothing is counted, so a request answered elsewhere is not counted twice.
-    pub(super) fn endpoint_availability(&self) -> Result<(), Option<Duration>> {
-        let IngestorQuiesceDecision::Quiesced { handling, .. } = self.decision() else {
-            return Ok(());
-        };
-        if let IngestorQuiesceHandling::EndpointBuffer { .. } = handling {
-            return Ok(());
         }
-        Err(handling.retry_after())
-    }
-
-    /// Admits a new endpoint request as [`Self::endpoint_availability`] decides, counting a
-    /// refusal as rejected.
-    pub(super) fn endpoint_admission(&self) -> Result<(), Option<Duration>> {
-        let availability = self.endpoint_availability();
-        if availability.is_err() {
-            self.record_rejected(1);
+        if current.decision.cause().is_none()
+            && self.buffered_records.load(Ordering::SeqCst) != 0
+            && self.buffer.lock().can_take()
+        {
+            return;
         }
-        availability
-    }
-
-    /// A replacement endpoint can receive requests during an existing pause or its replay.
-    /// A WebSocket then watches for a departing peer even if the new policy will use `REJECT`.
-    pub(super) fn has_endpoint_pause_replies(&self) -> bool {
-        matches!(
-            &self.published.load().modes.active,
-            IngestQuiesceMode::EndpointBuffer {
-                response: EndpointPauseResponse::AfterResume,
-                ..
-            }
-        ) || self.buffered_records.load(Ordering::SeqCst) != 0
+        changed.await;
+        observation.publication = self.published.load_full();
     }
 
     /// Waits until this ingestor is quiesced, which a delivery of a retained payload must not
@@ -1511,6 +1387,8 @@ impl Runtime {
         if let Some((_, control)) = self.inner.ingestor_quiescence.remove(&key) {
             control.terminate();
         }
+        // An endpoint ingestor's stand-ins admit only into the quiesce that ended here.
+        self.inner.endpoint_intake_routes.end_stand_ins(&key.entity);
     }
 
     pub(super) fn clear_domain_ingestor_quiescence(&self, domain: &DomainName) {

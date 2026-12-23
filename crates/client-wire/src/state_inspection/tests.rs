@@ -702,7 +702,7 @@ fn every_current_stage_and_refusal_has_a_lossless_wire_variant() {
             ReplyBody::Command(Box::new(original))
         );
     }
-    assert_eq!(codec::ALL_STATE_TABLE_COLUMN_SCOPES.len(), 3);
+    assert_eq!(codec::ALL_STATE_TABLE_COLUMN_SCOPES.len(), 4);
     for &stage in codec::ALL_STATE_INSPECTION_STAGES {
         let mut state = inspection(1);
         let StateInspectionResult::Page(page) = &mut state.result else {
@@ -739,7 +739,7 @@ fn bolero_state_inspection_envelope_round_trips() {
                     arbitrary.name::<nervix_models::RelayName>(),
                 )),
             };
-            match arbitrary.entropy().byte() % 3 {
+            match arbitrary.entropy().byte() % 4 {
                 0 => {
                     let reason = codec::ALL_STATE_INSPECTION_REJECTIONS[arbitrary.entropy().index(
                         std::num::NonZeroUsize::new(codec::ALL_STATE_INSPECTION_REJECTIONS.len())
@@ -761,6 +761,15 @@ fn bolero_state_inspection_envelope_round_trips() {
                             .flag()
                             .then(|| arbitrary.non_empty_string()),
                     );
+                }
+                2 => {
+                    state = ordering_key_inspection();
+                    if let StateInspectionResult::Table(table) = &mut state.result {
+                        table.continuation = arbitrary
+                            .entropy()
+                            .flag()
+                            .then(|| arbitrary.non_empty_string());
+                    }
                 }
                 _ => {
                     let StateInspectionResult::Page(page) = &mut state.result else {
@@ -972,10 +981,14 @@ fn every_render_stage_has_a_lossless_wire_variant_and_a_section_keeps_every_fiel
     };
     let unit = page.units[0].wasm.as_mut().assured("WASM facts");
     let mut fields = Vec::new();
-    for (index, ty) in ParseAsType::scalar_variants().iter().enumerate() {
+    // A guest declares no DECIMAL, so its description names every scalar type without parameters.
+    for (index, kind) in nervix_models::ScalarKind::ALL.into_iter().enumerate() {
+        let Some(ty) = kind.parameterless() else {
+            continue;
+        };
         fields.push(WasmGuestStateField {
             name: name(&format!("scalar_{index}")),
-            ty: ty.clone(),
+            ty,
             optional: index % 2 == 0,
         });
     }
@@ -1697,6 +1710,91 @@ fn state_table_page_round_trips_and_renders_scoped_columns() {
     assert_eq!(json["columns"][3]["scope"], "state");
     assert_eq!(json["columns"][3]["name"], "id");
     assert_eq!(json["columns"][3]["display_name"], "state.id");
+}
+
+/// A reorderer's `pending` table: the held row's own `sequence`, then the `sequence` field of
+/// the key it is ordered by, which shares the row field's name in a scope of its own.
+pub(crate) fn ordering_key_inspection() -> StateInspection {
+    let limits = SessionLimits::DEFAULT;
+    let column = |scope, field: &str, ty| StateTableColumn {
+        scope,
+        field: SchemaField {
+            name: name(field),
+            ty,
+            optional: false,
+            sensitive: false,
+        },
+    };
+    let columns = vec![
+        column(StateTableColumnScope::State, "sequence", ParseAsType::I64),
+        column(StateTableColumnScope::State, "output", ParseAsType::U32),
+        column(
+            StateTableColumnScope::OrderingKey,
+            "sequence",
+            ParseAsType::I64,
+        ),
+    ];
+    let mut encoder = StateRowsEncoder::unparametrized(&limits);
+    encoder
+        .push_row(|writer| {
+            writer.push_i64(7)?;
+            writer.push_u32(0)?;
+            writer.push_i64(-7)
+        })
+        .assured("a held row encodes");
+    let frame = encoder
+        .finish(&limits)
+        .assured("the held rows' frame finishes");
+    StateInspection {
+        entity: StateInspectionEntity::DomainNode(DomainNodeRef::node_in(
+            name("events"),
+            ModelKind::Reorderer,
+            name::<nervix_models::ReordererName>("held"),
+        )),
+        result: StateInspectionResult::Table(StateTablePage {
+            table: name("pending"),
+            columns,
+            frames: vec![frame],
+            rows: 1,
+            continuation: None,
+        }),
+    }
+}
+
+/// The ordering key's columns keep their declared names beside a `state` column of the same name:
+/// they round trip in their scope, text writes them as `ordering_key.<field>`, and a key column
+/// that comes before a `state` column, or repeats a key field, makes no valid table.
+#[test]
+fn ordering_key_columns_keep_their_names_apart_from_state_columns() {
+    let state = ordering_key_inspection();
+    let original = outcome(state.clone());
+    let decoded = round_trip_reply(&Reply {
+        request_id: request(1),
+        body: ReplyBody::Command(Box::new(original.clone())),
+    });
+    assert_eq!(decoded.body, ReplyBody::Command(Box::new(original)));
+    let text = state.display_text().assured("the table renders text");
+    assert!(text.contains("\"state.sequence\":7"), "{text}");
+    assert!(text.contains("\"ordering_key.sequence\":-7"), "{text}");
+    let json: serde_json::Value =
+        serde_json::from_str(&state.to_json()).assured("the table renders valid JSON");
+    assert_eq!(json["columns"][2]["scope"], "ordering_key");
+    assert_eq!(json["columns"][2]["name"], "sequence");
+    assert_eq!(json["columns"][2]["display_name"], "ordering_key.sequence");
+
+    let StateInspectionResult::Table(table) = &state.result else {
+        panic!("the fixture is a table");
+    };
+    assert!(table.valid_structure());
+    let mut key_first = table.clone();
+    key_first.columns.rotate_right(1);
+    assert!(
+        !key_first.valid_structure(),
+        "a key column before the state columns"
+    );
+    let mut repeated = table.clone();
+    repeated.columns.push(repeated.columns[2].clone());
+    assert!(!repeated.valid_structure(), "a repeated key field");
 }
 
 #[test]

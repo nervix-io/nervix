@@ -20,6 +20,7 @@ use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_checkpoint_replication::CheckpointReplication;
 use nervix_interconnect::{BranchCheckpointCursor, RuntimeState};
+use nervix_models::CheckpointRevision;
 use nervix_primitives::{
     publication::{ArcSwap, ArcSwapOption},
     sync::{
@@ -31,7 +32,8 @@ use nervix_primitives::{
 use nervix_recovery::Discarded as _;
 
 use super::{
-    BranchKey, PersistedRuntimeStateEntry, RuntimeStatePlacement, SharedStateAssignment,
+    BranchKey, CheckpointLineageHandle, PersistedRuntimeStateEntry, RuntimeStatePlacement,
+    SharedStateAssignment,
     branch_checkpoint_catalog::BranchCheckpointCatalog,
     branch_lru_state::{BranchLruSnapshotError, decode_branch_lru_snapshot},
 };
@@ -81,7 +83,7 @@ impl Drop for ReplicatedBranchLifecycle {
 /// The revision of every branch checkpoint this replica installed in its store and has not yet
 /// taken over. The checkpoints themselves stay in the store; nothing holds them in memory.
 type PassiveCheckpoints =
-    GenericHashMap<RuntimeStatePlacement, u64, ahash::RandomState, DefaultSharedPtr>;
+    GenericHashMap<RuntimeStatePlacement, CheckpointRevision, ahash::RandomState, DefaultSharedPtr>;
 
 impl Default for ReplicatedBranchLifecycle {
     fn default() -> Self {
@@ -105,6 +107,18 @@ impl ReplicatedBranchLifecycle {
             offers_end: CancellationToken::new(),
             offers_started: AtomicBool::new(false),
         }
+    }
+
+    /// Carry an already held lifecycle and every idle branch into a newer committed history.
+    /// Its bytes and local number remain the same; the owner history changes their order.
+    pub(super) fn advance_lineage(&self, lineage: nervix_models::CheckpointLineage) {
+        self.latest.rcu(|current| {
+            let Some(current) = current else {
+                return None;
+            };
+            Some(BranchLifecycleCheckpoint::in_lineage(current, lineage))
+        });
+        self.catalog.advance_lineage(lineage);
     }
 
     /// Whether the caller is the first to start the task offering the entity's changed branches.
@@ -146,22 +160,29 @@ impl ReplicatedBranchLifecycle {
     }
 
     /// The revision of the copy of `placement` this replica installed and holds passively.
-    pub(super) fn passive_checkpoint(&self, placement: &RuntimeStatePlacement) -> Option<u64> {
+    pub(super) fn passive_checkpoint(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) -> Option<CheckpointRevision> {
         self.passive.load().get(placement).copied()
     }
 
     /// Record that this replica's store holds revision `lsm` of `placement`, only when the
     /// revision advances.
-    pub(super) fn hold_passive_checkpoint(&self, placement: &RuntimeStatePlacement, lsm: u64) {
+    pub(super) fn hold_passive_checkpoint(
+        &self,
+        placement: &RuntimeStatePlacement,
+        revision: CheckpointRevision,
+    ) {
         self.passive.rcu(|current| {
             if let Some(held) = current.get(placement)
-                && *held >= lsm
+                && *held >= revision
             {
                 return current.clone();
             }
             #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"))]
             let mut next = current.as_ref().clone();
-            next.insert(placement.clone(), lsm);
+            next.insert(placement.clone(), revision);
             StdArc::new(next)
         });
     }
@@ -205,7 +226,10 @@ impl ReplicatedBranchLifecycle {
             reason = "ownership activation consumes the entity's passive checkpoint once"
         )
     )]
-    pub(super) fn take_passive_checkpoint(&self, placement: &RuntimeStatePlacement) -> Option<u64> {
+    pub(super) fn take_passive_checkpoint(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) -> Option<CheckpointRevision> {
         let previous = self.passive.rcu(|current| {
             #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"))]
             let mut next = current.as_ref().clone();
@@ -220,7 +244,7 @@ impl ReplicatedBranchLifecycle {
 #[derive(Debug, Default)]
 pub(super) struct AnnouncedCheckpoints {
     /// The newest branch lifecycle revision the owner announced.
-    pub(super) lifecycle: Option<u64>,
+    pub(super) lifecycle: Option<CheckpointRevision>,
     /// The newest checkpoint the owner announced for each branch. Unparametrized work is the absent
     /// key.
     #[cfg_attr(
@@ -240,7 +264,7 @@ pub(super) struct AnnouncedCheckpoints {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ChangedBranches {
     /// The newest lifecycle revision the owner held, or nothing before it held one.
-    pub(super) lifecycle: Option<u64>,
+    pub(super) lifecycle: Option<CheckpointRevision>,
     pub(super) catalog: BranchCheckpointCursor,
 }
 
@@ -250,7 +274,7 @@ pub(super) struct AnnouncedCheckpoint {
     /// The state the checkpoint belongs to, which names the lifetime of guest state for a WASM
     /// processor branch.
     pub(super) state: RuntimeState,
-    pub(super) lsm: u64,
+    pub(super) revision: CheckpointRevision,
 }
 
 /// One branch lifecycle checkpoint, with the branches it names.
@@ -306,6 +330,7 @@ impl RuntimeStatePlacement {
             identifier: self.identifier.clone(),
             unit: self.unit,
             branch_key: None,
+            checkpoint_lineage: self.checkpoint_lineage.clone(),
         })
     }
 }
@@ -334,15 +359,37 @@ impl ReplicatedBranchLifecycle {
             let Some(current) = current else {
                 return Some(StdArc::clone(&checkpoint));
             };
-            if current.lsm() >= checkpoint.lsm() {
+            if current.revision() >= checkpoint.revision() {
                 return Some(StdArc::clone(current));
             }
             Some(StdArc::clone(&checkpoint))
         });
         match previous {
-            Some(previous) if previous.lsm() >= checkpoint.lsm() => previous,
+            Some(previous) if previous.revision() >= checkpoint.revision() => previous,
             _ => checkpoint,
         }
+    }
+
+    /// Hold `checkpoint`, a lifecycle this node's own unit formed beside its loop, unless this node
+    /// already holds the same revision or a newer one.
+    ///
+    /// The unit's owner history can have gone on since `checkpoint` was formed, and the lifecycle
+    /// held here went on with it ([`Self::advance_lineage`]). So `checkpoint` is held in the
+    /// history that `lineage` names by now, and never loses to its own predecessor.
+    pub(super) fn install_own(
+        &self,
+        checkpoint: &StdArc<BranchLifecycleCheckpoint>,
+        lineage: &CheckpointLineageHandle,
+    ) {
+        self.latest.rcu(|current| {
+            let checkpoint = BranchLifecycleCheckpoint::in_lineage(checkpoint, lineage.current());
+            match current {
+                Some(current) if current.revision() >= checkpoint.revision() => {
+                    Some(StdArc::clone(current))
+                }
+                _ => Some(checkpoint),
+            }
+        });
     }
 
     /// Whether the newest lifecycle checkpoint this node holds names the branch `key` identifies.
@@ -367,12 +414,12 @@ impl ReplicatedBranchLifecycle {
     }
 
     /// Record the owner's announcement of lifecycle revision `lsm`, and wake the replica task.
-    pub(super) fn announce_lifecycle(&self, lsm: u64) {
+    pub(super) fn announce_lifecycle(&self, revision: CheckpointRevision) {
         {
             let mut announced = self.announcements();
             let newest = match announced.lifecycle {
-                Some(earlier) => earlier.max(lsm),
-                None => lsm,
+                Some(earlier) => earlier.max(revision),
+                None => revision,
             };
             announced.lifecycle = Some(newest);
         }
@@ -389,7 +436,7 @@ impl ReplicatedBranchLifecycle {
         {
             let mut announced = self.announcements();
             let newer = match announced.branches.get(&branch) {
-                Some(earlier) => earlier.lsm < checkpoint.lsm,
+                Some(earlier) => earlier.revision < checkpoint.revision,
                 None => true,
             };
             if newer {
@@ -403,7 +450,7 @@ impl ReplicatedBranchLifecycle {
     /// task. Of two offers of one catalog, the one that reached further is kept.
     pub(super) fn announce_branches_changed(
         &self,
-        lifecycle: Option<u64>,
+        lifecycle: Option<CheckpointRevision>,
         catalog: BranchCheckpointCursor,
     ) {
         {
@@ -453,8 +500,26 @@ impl BranchLifecycleCheckpoint {
         }
     }
 
+    /// `checkpoint` in the owner history `lineage`, which changes its order, and neither its bytes
+    /// nor its local number.
+    fn in_lineage(
+        checkpoint: &StdArc<Self>,
+        lineage: nervix_models::CheckpointLineage,
+    ) -> StdArc<Self> {
+        if checkpoint.revision().lineage == lineage {
+            return StdArc::clone(checkpoint);
+        }
+        let mut snapshot = checkpoint.snapshot().clone();
+        snapshot.lineage = lineage;
+        StdArc::new(Self::new(snapshot))
+    }
+
     pub(super) fn lsm(&self) -> u64 {
         self.snapshot.lsm
+    }
+
+    pub(super) fn revision(&self) -> CheckpointRevision {
+        self.snapshot.revision()
     }
 
     pub(super) fn snapshot(&self) -> &PersistedRuntimeStateEntry {

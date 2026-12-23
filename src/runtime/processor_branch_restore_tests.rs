@@ -820,6 +820,7 @@ async fn a_retired_transition_runs_the_input_its_processor_unit_parked() {
             unit,
         ),
         ScheduledStateAssignment {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
             identity: ScheduledStateIdentity {
                 schema_fingerprint: nervix_models::SchemaFingerprint::from_digest([7; 32]),
                 inferencer_model: None,
@@ -923,6 +924,7 @@ async fn a_claimed_branch_that_finds_the_bulk_class_full_waits_for_a_place_while
             unit,
         ),
         ScheduledStateAssignment {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
             identity: ScheduledStateIdentity {
                 schema_fingerprint: nervix_models::SchemaFingerprint::from_digest([7; 32]),
                 inferencer_model: None,
@@ -1061,13 +1063,18 @@ async fn a_claimed_branch_that_finds_the_bulk_class_full_waits_for_a_place_while
         vec![(beta.clone(), 4)],
         "the claimed branch resumes with the lifetime its holder gave it"
     );
-    assert_eq!(
-        fixture
+    // The input its key parked runs once a stored lifecycle names the key.
+    timeout(WAIT, async {
+        while fixture
             .published_latencies(&runtime, &domain, &beta, 4)
-            .await,
-        Some(vec![100, 20]),
-        "the claimed branch keeps the window the claim brought and runs the input its key parked"
-    );
+            .await
+            != Some(vec![100, 20])
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the claimed branch keeps the claimed window and runs the input its key parked");
     processor.stop().await;
 }
 
@@ -1105,6 +1112,7 @@ async fn a_resumed_branch_is_installed_only_while_its_released_slot_holds_its_li
             unit,
         ),
         ScheduledStateAssignment {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
             identity: ScheduledStateIdentity {
                 schema_fingerprint: nervix_models::SchemaFingerprint::from_digest([7; 32]),
                 inferencer_model: None,
@@ -2737,6 +2745,12 @@ async fn a_processor_restoring_its_branches_refuses_to_name_the_branches_an_insp
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
+#[path = "processor_claim_settlement_tests.rs"]
+mod claim_settlement;
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
 #[path = "processor_unit_steps_loop_tests.rs"]
 mod unit_steps;
 
@@ -2755,6 +2769,7 @@ fn assign_replicas(
             fixture.processor.clone(),
         ),
         ScheduledStateAssignment {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
             identity: ScheduledStateIdentity {
                 schema_fingerprint: nervix_models::SchemaFingerprint::from_digest([7; 32]),
                 inferencer_model: None,

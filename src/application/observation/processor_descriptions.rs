@@ -27,17 +27,10 @@ impl SessionServiceImpl {
             .described_model::<CreateDeduplicator>(domain, &describe.name)
             .await
         {
-            Ok(Some(described)) => described,
-            Ok(None) => {
+            Some(described) => described,
+            None => {
                 return command_error(format!(
                     "deduplicator '{}' does not exist in domain '{}'",
-                    describe.name.as_str(),
-                    domain.as_str()
-                ));
-            }
-            Err(error) => {
-                return command_error(format!(
-                    "failed to read deduplicator '{}' in domain '{}': {error:?}",
                     describe.name.as_str(),
                     domain.as_str()
                 ));
@@ -66,8 +59,8 @@ impl SessionServiceImpl {
         output: &mut CommandRecordOutput<'_>,
     ) -> CommandResult {
         let configuration = match self
-            .inner
-            .registry
+            .read_view()
+            .await
             .window_configuration(domain, &ModelName::from(&describe.name))
         {
             Ok(Some(processor)) => processor,
@@ -180,17 +173,10 @@ impl SessionServiceImpl {
             .described_model::<CreateCorrelator>(domain, &describe.name)
             .await
         {
-            Ok(Some(described)) => described,
-            Ok(None) => {
+            Some(described) => described,
+            None => {
                 return command_error(format!(
                     "correlator '{}' does not exist in domain '{}'",
-                    describe.name.as_str(),
-                    domain.as_str()
-                ));
-            }
-            Err(error) => {
-                return command_error(format!(
-                    "failed to read correlator '{}' in domain '{}': {error:?}",
                     describe.name.as_str(),
                     domain.as_str()
                 ));
@@ -221,17 +207,10 @@ impl SessionServiceImpl {
             .described_model::<CreateReorderer>(domain, &describe.name)
             .await
         {
-            Ok(Some(described)) => described,
-            Ok(None) => {
+            Some(described) => described,
+            None => {
                 return command_error(format!(
                     "reorderer '{}' does not exist in domain '{}'",
-                    describe.name.as_str(),
-                    domain.as_str()
-                ));
-            }
-            Err(error) => {
-                return command_error(format!(
-                    "failed to read reorderer '{}' in domain '{}': {error:?}",
                     describe.name.as_str(),
                     domain.as_str()
                 ));

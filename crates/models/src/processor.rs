@@ -287,17 +287,19 @@ pub struct DescribeInferencer {
     pub name: InferencerName,
 }
 
-/// What a branch's model keeps, from one run to the next, of the memory a run computes
-/// in: the intermediate tensors between the model's operators and the tensors it answers with.
+/// What a model's session keeps, from one run to the next, of the memory a run computes in: the
+/// intermediate tensors between the model's operators and the tensors it answers with.
 ///
-/// Every inferencer states it with `WORKING MEMORY`; the language gives it no default. Each
-/// branch runs its own copy of the model, so the policy applies once per branch.
+/// Every inferencer states it with `WORKING MEMORY`; the language gives it no default. Every branch
+/// on a server that runs the model with the same policy runs one session of it, so the policy
+/// applies once per model and server.
 #[derive(
     Debug,
     Clone,
     Copy,
     PartialEq,
     Eq,
+    Hash,
     Serialize,
     Deserialize,
     Archive,
@@ -307,10 +309,12 @@ pub struct DescribeInferencer {
 )]
 #[strum(serialize_all = "UPPERCASE")]
 pub enum InferencerWorkingMemory {
-    /// A run frees its working memory when it ends, so between runs a branch holds only its model.
+    /// A run frees its working memory when it ends, so between runs the session holds only the
+    /// model.
     Released,
-    /// A branch keeps its runs' working memory for the next run, in a memory pool and a memory
-    /// plan per set of input shapes of its own, up to the largest run's, until the branch ends.
+    /// The session keeps its runs' working memory for the next run, whichever branch's, in one
+    /// memory pool and one memory plan per set of input shapes, up to what its runs at once took,
+    /// until the last branch that runs it ends.
     Retained,
 }
 
@@ -1025,7 +1029,9 @@ pub struct CreateReorderer {
     pub from: ProcessorInputs,
     pub output_routes: ProcessorOutputs,
     pub parametrized_by: NodeParametrization,
-    pub order_by: Vec<crate::Expression>,
+    /// The key each held row is released in the order of: the fields of its schema compared in
+    /// declaration order, as its construction builds them.
+    pub order_by: ProcessorKey,
     pub max_time: String,
     #[serde(default)]
     pub mode: AckMode,
@@ -1050,7 +1056,7 @@ pub struct AlterReorderer {
 )]
 pub enum AlterReordererOperation {
     Processor(Box<AlterProcessorOperation>),
-    SetOrderBy { expressions: Vec<crate::Expression> },
+    SetOrderBy { key: ProcessorKey },
     SetMaxTime { max_time: String },
 }
 
@@ -1083,8 +1089,8 @@ impl CreateReorderer {
                 AlterReordererOperation::Processor(operation) => {
                     candidate.processor_alter_target().apply(operation)?;
                 }
-                AlterReordererOperation::SetOrderBy { expressions } => {
-                    candidate.order_by = expressions.clone();
+                AlterReordererOperation::SetOrderBy { key } => {
+                    candidate.order_by = key.clone();
                 }
                 AlterReordererOperation::SetMaxTime { max_time } => {
                     candidate.max_time = max_time.clone();

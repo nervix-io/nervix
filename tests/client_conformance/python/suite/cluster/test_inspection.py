@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import gc
 import json
+import re
 import weakref
 
 import nervix_client as nx
-from support import Cluster, Row, build, completed, deadline, execute, input_fields
+from support import Cluster, Row, build, completed, deadline, execute, input_fields, wait_until
 
 
 def test_node_preview_retains_committed_facts(session: nx.Session) -> None:
@@ -23,6 +24,41 @@ def test_node_preview_retains_committed_facts(session: nx.Session) -> None:
     assert row["held_memory"]["Reported"]["total_bytes"] >= 0
     # ANCHOR_END: node_inspection
     assert execute(session, "DESCRIBE LICENSE;").node_inspection is None
+
+
+def state_memory(session: nx.Session) -> list[int]:
+    """The bytes in the `State` line of every node that reports its held memory, in node order. The
+    same reply shows the figures in the server's own text, and both must agree."""
+
+    outcome = execute(session, "SHOW NODES;")
+    nodes = outcome.node_inspection
+    assert nodes is not None
+    reports = [row["held_memory"] for row in json.loads(nodes.json)["nodes"]]
+    typed = [
+        line["bytes"]
+        for report in reports
+        if report is not None and "Reported" in report
+        for line in report["Reported"]["lines"]
+        if line["holder"] == "State"
+    ]
+    assert typed == [int(shown) for shown in re.findall(r" state=([0-9]+)", outcome.message)]
+    return typed
+
+
+def test_state_memory_is_the_state_line_of_the_node_that_holds_it(
+    cluster: Cluster, session: nx.Session, unique: str
+) -> None:
+    relay = f"remembered_{unique}"
+    ingestor = f"remember_in_{unique}"
+    completed(session, f"CREATE RELAY {relay} SCHEMA suite_row UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;")
+    completed(session, f"""CREATE CLIENT PRODUCER INGESTOR {ingestor}
+        FROM SCHEMA suite_row MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW TO {relay} INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;""")
+    with session.open_ingestor(cluster.domain, ingestor, input_fields(), batches=2, bytes=1 << 20, cancel=deadline()) as producer:
+        submission = producer.submit(build(producer.schema, [Row(72)]), cancel=deadline())
+        assert producer.rejoin(submission, cancel=deadline()).result == nx.SubmissionResult.COMPLETED
+    # The relay keeps its last row as state, on whichever node owns it.
+    wait_until(lambda: any(state_memory(session)), "a node holding state memory")
 
 
 def test_inspection_metadata_and_verified_frames_survive_their_parents(
@@ -103,3 +139,41 @@ def test_inspection_metadata_and_verified_frames_survive_their_parents(
     assert bytes(view) == expected and schema.fields[0].name == "id"
     view.release()
     # ANCHOR_END: inspection
+
+
+def test_held_rows_name_the_columns_of_their_ordering_key(
+    cluster: Cluster, session: nx.Session, unique: str
+) -> None:
+    held = f"held_{unique}"
+    ordered = f"ordered_{unique}"
+    key = f"held_key_{unique}"
+    reorderer = f"holding_{unique}"
+    ingestor = f"held_in_{unique}"
+    completed(session, f"CREATE RELAY {held} SCHEMA suite_row UNPARAMETRIZED;")
+    completed(session, f"CREATE RELAY {ordered} SCHEMA suite_row UNPARAMETRIZED;")
+    completed(session, f"CREATE SCHEMA {key} (amount I64, id U32);")
+    completed(session, f"""CREATE REORDERER {reorderer} FROM {held} DETACHED
+        BY SCHEMA {key} INHERIT id SET amount = -input.amount MAX TIME 1h UNPARAMETRIZED
+        TO {ordered} INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;""")
+    completed(session, f"""CREATE CLIENT PRODUCER INGESTOR {ingestor}
+        FROM SCHEMA suite_row MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW TO {held} INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;""")
+    with session.open_ingestor(cluster.domain, ingestor, input_fields(), batches=2, bytes=1 << 20, cancel=deadline()) as producer:
+        # The key negates the row's amount, so the held row's key reads -5 beside its own 5.
+        submission = producer.submit(build(producer.schema, [Row(73, amount=5)]), cancel=deadline())
+        assert producer.rejoin(submission, cancel=deadline()).result == nx.SubmissionResult.COMPLETED
+    # ANCHOR: ordering_key
+    def held_rows() -> nx.InspectionTable:
+        read = f"SHOW REORDERER {reorderer} STATE pending WHERE ordering_key.amount < 0 FORMAT JSON;"
+        inspection = execute(session, read).state_inspection
+        assert inspection is not None and inspection.table is not None
+        return inspection.table
+
+    wait_until(lambda: held_rows().rows == 1, "the reorderer holding the row")
+    columns = held_rows().columns
+    key_columns = [column for column in columns if column.scope == nx.InspectionColumnScope.ORDERING_KEY]
+    # The key's fields keep their declared names, in the key schema's order, beside the held row's
+    # own amount and id.
+    assert [column.display_name for column in key_columns] == ["ordering_key.amount", "ordering_key.id"]
+    assert "state.amount" in [column.display_name for column in columns]
+    # ANCHOR_END: ordering_key

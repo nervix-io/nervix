@@ -507,6 +507,24 @@ configuration still requires multiple majorities; `raft.membership_committed` sa
 effective configuration is committed. A converged voter list requires `membership_joint: false`
 and `membership_committed: true`, as well as the expected voter identities.
 
+### The Registry Is A View Of One Admitted Revision
+
+Consensus is the one durable home of the graph definitions. Each domain's Models live in its schedule
+records, and the registry keeps no stored copy of its own. A node, including a returning one or the
+single voter of a one-node cluster, builds its registry view only after it has caught up with a
+majority since it started: its runtime admission confirms a log boundary with a strict read,
+waits until the local state machine applied it, and builds the view from the state applied there.
+Log replay and snapshot installation both lead to the same admitted state, so a node rebuilds the
+same view whichever brought it current. A domain the revision no longer holds is not in the view,
+even when the node last saw it before it stopped.
+
+The view replaces the previous one as a whole, never domain by domain, and never with a view of an
+older revision. An installation that stops part way, as when the process dies, publishes nothing
+and leaves nothing behind: the next start begins from consensus again. A node that has not caught
+up builds no view from its local log alone, so it never judges a combination of definitions the
+cluster did not commit. [The Registry View](./control-plane.md#the-registry-view) describes what
+such a node still serves and what waits.
+
 ## Bounded Log Reading
 
 Committed-range application, startup replay, and leader-bounded replication streams read the log in
@@ -693,10 +711,11 @@ waiter one extra read. Callers subscribe before reading, and a burst coalesces i
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. A deduplicator Model carries its named key schema and
 construction, an inferencer Model its state schema, `INITIALIZE` and `SAVE` records and the
-`INPUTS` bindings that read a state field, and a call of `SUM`, `AVG`, `sum` or `mean` the result
-type it wrote, if any. The dedicated database owns exactly four current keyspaces:
-`raft_a94c7b077f0ed4a3_logs`, `raft_a94c7b077f0ed4a3_meta`, `raft_a94c7b077f0ed4a3_state` and
-`raft_a94c7b077f0ed4a3_snapshots`, named by the stored-shape marker `a94c7b077f0ed4a3` ([Keyspace
+`INPUTS` bindings that read a state field, and a call of `SUM`, `AVG`, `sum` or `mean` and a
+`JSON_VALUE` or `TRY_JSON_VALUE` read the result type it wrote, if any. The dedicated database
+owns exactly four current keyspaces: `raft_23f7911e7cfc5e69_logs`,
+`raft_23f7911e7cfc5e69_meta`, `raft_23f7911e7cfc5e69_state` and
+`raft_23f7911e7cfc5e69_snapshots`, named by the stored-shape marker `23f7911e7cfc5e69` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -720,7 +739,7 @@ writes beside its publishing mode, its retained-publication flag and MQTT 5 prop
 `REDIS PUBSUB` ingestor's `CHANNEL` or `PATTERN` subscription, the ordered `RATE LIMIT` clauses
 an ingestor body writes, an emitter's `INSTANCES` declaration, the error arms each route and emitter
 writes, the `DURATION` type with the duration literals expressions, subscription bindings and branch
-selections hold,
+selections hold, the `DECIMAL` type with the precision and scale each declaration writes,
 whether a polled HTTP request's header holds a literal or names a client secret, the endpoint kind
 whose signaling data exists only on its WebSockets variant, the parametrizer partition count every
 resolved parametrization of the committed Models carries, and the partition epoch the
@@ -742,7 +761,7 @@ the record of each of its units](#domain-schedule-records). Record-family tag `M
 MQTT session retirements a write of its Models left owed: each owing ingestor instance with the
 generation of the Models write the debt arose at, which a `PayMqttSessionRetirement` command naming
 that generation clears. Its state metadata
-requires the current `ClusterState` encoding, 107. It retains the ordered `ON RESPONSE` arms of HTTP
+requires the current `ClusterState` encoding, 110. It retains the ordered `ON RESPONSE` arms of HTTP
 poll ingestors and emitters, each with its `WHERE JAQ` condition and `CODE JAQ` program, the
 `RESPONSE FORMAT` and `MAX RESPONSE SIZE` they read a body in, and the required `ANY` action. Stored
 expressions carry the conversion function
@@ -754,7 +773,7 @@ choice, domain, resource and user labels, placement node rules, the label edit a
 parameters, the durable restore installation gate and the committed schedule, in which a relay of a
 partitioned parametrizer is scheduled as one unit per partition.
 The current shape also requires inferencer state bindings and their initial expressions, each inferencer's working memory,
-the `DURATION` type with the duration literals its Models hold,
+the `DURATION` type with the duration literals its Models hold, the `DECIMAL` type with its digits,
 typed ingestor and emitter instancing, exact-unit placement-group members
 and entity-versus-unit transaction gate targets. Placement Models carry corridor or domain-wide
 coverage; domain records carry pace, and relocation statements retain exact partition or instance
@@ -880,6 +899,13 @@ with it. A definition of a node, or an observation of an ingestor's source, neve
 move of its units that it was not planned for, so what a move prepared stays good. A transaction's
 commit plan keeps what each of its steps depends on, each derived from what the steps before it
 write, and a resumed commit is refused only when one of those inputs changed.
+
+An observed partition topology changes the generation of the Models. Consensus therefore defers
+that publication while an admitted transaction for the same domain has an uncommitted step.
+Raft orders the topology proposal and the transaction's commit progress, so this rule also holds
+when the two race. The watcher retries on committed transaction progress after releasing any
+holds from a deferred proposal. The last step releases the publication when its effect is
+committed, before the servers finish applying it.
 
 ### Keyspace Names And The Stored-Shape Marker
 
@@ -1231,10 +1257,9 @@ creation policy and every recovered user before publishing the state. Snapshot m
 user records preserve the complete values. The namespace and state-encoding checks above fence
 this shape before rkyv reads any user record or log entry.
 
-Domain Model archives use a current fixed header followed by the four committed label acceptance
-limits as `u64` words and the Model archive. Readers validate the complete decoded map against
-those recorded limits; a permissive node-local default cannot reinterpret the stored policy.
-The consensus state and a backup domain cut carry their own committed policy publication, so
+Recovery checks every recovered label map against the committed label acceptance limits
+recovered with it; a permissive node-local default cannot reinterpret the stored policy. The
+consensus state and a backup domain cut carry their own committed policy publication, so
 snapshot/replay and restore validate metadata under the policy captured with that configuration.
 
 ## Declared Engine And Database Capacities

@@ -27,6 +27,10 @@ use crate::runtime::test_fixtures::{
 /// The real owner answers after the replica's polling cadence, within the operation's deadline.
 const OWNER_ANSWER_DELAY: Duration = Duration::from_millis(1200);
 
+fn rev(lsm: u64) -> nervix_models::CheckpointRevision {
+    nervix_models::CheckpointRevision::new(nervix_models::CheckpointLineage::new(0), lsm)
+}
+
 #[derive(Clone, Copy)]
 enum CheckpointStreamCase {
     Complete,
@@ -72,6 +76,7 @@ async fn observed_remote_owner(
             sleep(answer_delay).await;
             StateSyncResponse {
                 result: Ok(Some(StateSnapshotEnvelope {
+                    lineage: nervix_models::CheckpointLineage::new(0),
                     lsm: 7,
                     length: if matches!(stream_case, CheckpointStreamCase::UnboundedLength) {
                         u64::MAX
@@ -153,7 +158,7 @@ async fn checkpoint_answer_after_the_poll_interval_uses_its_operation_deadline()
     let (owner, placement, _directory) =
         remote_owner(OWNER_ANSWER_DELAY, CheckpointStreamCase::Complete).await;
     let checkpoint = owner
-        .checkpoint_after(&placement, Some(6))
+        .checkpoint_after(&placement, Some(rev(6)))
         .await
         .expect("a checkpoint answer inside its operation deadline is accepted")
         .expect("the owner holds a newer checkpoint");
@@ -164,7 +169,7 @@ async fn checkpoint_answer_after_the_poll_interval_uses_its_operation_deadline()
             .install_if_newer()
             .await
             .expect("the received copy installs"),
-        Some(7)
+        Some(rev(7))
     );
     assert_eq!(
         owner
@@ -172,6 +177,7 @@ async fn checkpoint_answer_after_the_poll_interval_uses_its_operation_deadline()
             .stored_runtime_state_snapshot(&placement)
             .expect("the installed copy reads"),
         Some(PersistedRuntimeStateEntry {
+            lineage: nervix_models::CheckpointLineage::new(0),
             lsm: 7,
             payload: vec![1, 2, 3],
         })
@@ -221,10 +227,9 @@ async fn a_lifecycle_fetch_waits_for_restore_metadata_before_it_opens_its_stream
         .assured("joining the loopback cluster attached the dispatcher")
         .interconnect
         .clone();
-    let fetch =
-        nervix_primitives::task::spawn(
-            async move { owner.lifecycle_after(&placement, Some(6)).await },
-        );
+    let fetch = nervix_primitives::task::spawn(async move {
+        owner.lifecycle_after(&placement, Some(rev(6))).await
+    });
     timeout(Duration::from_secs(30), async {
         while executor.memory(class).available_bytes() != 0 {
             nervix_primitives::task::consume_budget().await;
@@ -284,10 +289,9 @@ async fn a_checkpoint_receive_waits_for_its_chunk_before_it_opens_its_stream() {
         .assured("joining the loopback cluster attached the dispatcher")
         .interconnect
         .clone();
-    let fetch =
-        nervix_primitives::task::spawn(
-            async move { owner.checkpoint_after(&placement, Some(6)).await },
-        );
+    let fetch = nervix_primitives::task::spawn(async move {
+        owner.checkpoint_after(&placement, Some(rev(6))).await
+    });
     timeout(Duration::from_secs(30), async {
         while executor.memory(class).available_bytes() != 0 {
             nervix_primitives::task::consume_budget().await;
@@ -320,7 +324,7 @@ async fn checkpoint_stream_with_a_different_digest_never_becomes_installable() {
     let (owner, placement, _directory) =
         remote_owner(Duration::ZERO, CheckpointStreamCase::WrongDigest).await;
     let failure = owner
-        .checkpoint_after(&placement, Some(6))
+        .checkpoint_after(&placement, Some(rev(6)))
         .await
         .expect_err("a complete stream with the wrong digest cannot be installed");
     assert!(matches!(
@@ -355,7 +359,7 @@ async fn checkpoint_stream_requires_the_complete_declared_byte_count() {
     ] {
         let (owner, placement, _directory) = remote_owner(Duration::ZERO, stream_case).await;
         let failure = owner
-            .checkpoint_after(&placement, Some(6))
+            .checkpoint_after(&placement, Some(rev(6)))
             .await
             .expect_err("a mismatched stream cannot become an installable checkpoint");
         assert!(matches!(
@@ -445,7 +449,7 @@ async fn a_checkpoint_request_waits_for_an_owner_that_answers_slowly() {
     let (owner, placement, _directory) =
         remote_owner(Duration::from_secs(6), CheckpointStreamCase::Complete).await;
     let checkpoint = owner
-        .checkpoint_after(&placement, Some(6))
+        .checkpoint_after(&placement, Some(rev(6)))
         .await
         .expect("a live owner's slow answer arrives")
         .expect("the owner holds a checkpoint after revision 6");

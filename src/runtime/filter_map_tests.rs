@@ -429,6 +429,102 @@ fn nested_appenders_preserve_typed_builder_and_shape_errors() {
     ));
 }
 
+#[test]
+fn decimal_appenders_build_both_widths_and_refuse_other_digits() {
+    let price = nervix_models::DecimalType::new(10, 2).verified("ten digits are declared");
+    let notional = nervix_models::DecimalType::new(40, 4).verified("forty digits are declared");
+    let value = |text: &str, decimal: nervix_models::DecimalType| {
+        RuntimeValue::Decimal(Box::new(
+            nervix_models::DecimalValue::read(text, decimal.digits())
+                .verified("each text below fits its digits"),
+        ))
+    };
+    let price_type = price.arrow_data_type();
+    let price_field = arrow_schema::Field::new("price", price_type.clone(), true);
+    let mut builder = make_builder(&price_type, 3);
+    for cell in [
+        Some(value("19.90", price)),
+        Some(value("-0.05", price)),
+        None,
+    ] {
+        append_filter_map_nested_value(builder.as_mut(), &price_type, cell.as_ref(), &price_field)
+            .verified("a DECIMAL<10, 2> value or null fills its column");
+    }
+    let built = builder.finish();
+    let built = built
+        .as_any()
+        .downcast_ref::<arrow_array::Decimal128Array>()
+        .verified("a DECIMAL<10, 2> column is 128 bits wide");
+    assert_eq!(built.data_type(), &price_type);
+    assert_eq!(built.value(0), 1990);
+    assert_eq!(built.value(1), -5);
+    assert!(built.is_null(2));
+
+    let notional_type = notional.arrow_data_type();
+    let notional_field = arrow_schema::Field::new("notional", notional_type.clone(), false);
+    let mut builder = make_builder(&notional_type, 1);
+    let largest = nervix_models::DecimalValue::read(
+        "999999999999999999999999999999999999.9999",
+        notional.digits(),
+    )
+    .verified("the largest DECIMAL<40, 4> fits its digits");
+    append_filter_map_nested_value(
+        builder.as_mut(),
+        &notional_type,
+        Some(&RuntimeValue::Decimal(Box::new(largest))),
+        &notional_field,
+    )
+    .verified("the largest DECIMAL<40, 4> fills its column");
+    let built = builder.finish();
+    let built = built
+        .as_any()
+        .downcast_ref::<arrow_array::Decimal256Array>()
+        .verified("a DECIMAL<40, 4> column is 256 bits wide");
+    assert_eq!(built.value(0), largest.unscaled());
+
+    // A decimal of other digits is no value of the column's type, even of the same width.
+    let mut builder = make_builder(&price_type, 1);
+    let wider = value(
+        "19.9",
+        nervix_models::DecimalType::new(12, 1).verified("declared"),
+    );
+    let error =
+        append_filter_map_nested_value(builder.as_mut(), &price_type, Some(&wider), &price_field)
+            .err()
+            .verified("a DECIMAL<12, 1> does not fill a DECIMAL<10, 2> column");
+    assert!(matches!(
+        error.current_context(),
+        RuntimeSchemaError::RuntimeValueTypeMismatch {
+            expected: ParseAsType::Decimal(_),
+            found: RuntimeValueKind::Decimal,
+            ..
+        }
+    ));
+    let error = append_filter_map_nested_value(
+        builder.as_mut(),
+        &price_type,
+        Some(&RuntimeValue::I64(1990)),
+        &price_field,
+    )
+    .err()
+    .verified("an integer does not fill a decimal column");
+    assert!(matches!(
+        error.current_context(),
+        RuntimeSchemaError::RuntimeValueTypeMismatch {
+            found: RuntimeValueKind::I64,
+            ..
+        }
+    ));
+    let mut wrong_builder = BooleanBuilder::new();
+    let error = append_filter_map_nested_value(&mut wrong_builder, &price_type, None, &price_field)
+        .err()
+        .verified("a BOOL builder cannot accept a decimal");
+    assert!(matches!(
+        error.current_context(),
+        RuntimeSchemaError::ArrowBuilderTypeMismatch { .. }
+    ));
+}
+
 #[nervix_primitives::test]
 async fn filter_map_can_read_branch_namespace() {
     let input_schema = test_schema(&[
@@ -1327,9 +1423,8 @@ async fn large_vm_batches_preserve_results_through_public_vm_api() {
     ]);
     let program = compile_reorderer_program(
         &named("order_notifications"),
-        &[named("incoming_notifications")],
-        &[expression("input.sequence")],
-        input_schema.arrow_schema(),
+        &test_inherited_key_plan("sequence", ParseAsType::U32),
+        &input_schema,
         None,
         nervix_vm::VmSettings::default(),
     )

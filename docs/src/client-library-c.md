@@ -167,8 +167,9 @@ C++ can own both handles with a typed deleter.
 `SHOW ... STATE <table> [WHERE <condition>]` statements return a flat `StateTablePage` inside the
 command outcome's `nx_inspection` handle. `nx_inspection_table` reports the table name, returned
 row count, column count, frame count, and optional continuation; `nx_inspection_table_column`
-reports each column's scope (`NX_INSPECTION_COLUMN_SCOPE_PARTITION`, `BRANCH`, or `STATE`), field
-name, and display name (`partition`, `branch.<field>`, `state.<column>`);
+reports each column's scope (`NX_INSPECTION_COLUMN_PARTITION`, `BRANCH`, `STATE`, or
+`ORDERING_KEY`), field name, and display name (`partition`, `branch.<field>`, `state.<column>`,
+`ordering_key.<field>`, the fields of the key a reorderer's held row is ordered by);
 `nx_inspection_table_schema` returns an owned flat schema; and `nx_inspection_table_row_frame`
 borrows each verified `NXRB` Row batch frame. `nx_inspection_rejection_detail` reads any refusal
 detail string (such as offered table names for `UNKNOWN_TABLE` or column names for
@@ -233,6 +234,25 @@ signed length of time, over their whole ranges.
 
 ```c
 {{#include ../../tests/client_conformance/c/suite/contract.h:columns}}
+```
+
+A `DECIMAL` (`NX_TYPE_DECIMAL`) is copied as its unscaled integer, the number times ten to its
+scale, in native byte order: 16 bytes per cell for a precision up to 38 and 32 above it.
+`nx_schema_field_level_decimal` reads the precision and scale of a decimal level, and fails with
+`NX_ERROR_TYPE` for a level that holds none.
+
+```c
+{{#include ../../tests/client_conformance/c/suite/contract.h:decimal_digits}}
+```
+
+C has no exact decimal type, so the binding writes a decimal's canonical text with
+`nx_decimal_text`, every digit of its scale written and no exponent, and reads text back into
+unscaled words with `nx_decimal_words`, exactly: text with a digit the scale would lose, or more
+digits than the precision holds, is refused rather than rounded. A null text buffer asks
+`nx_decimal_text` for the text's length.
+
+```c
+{{#include ../../tests/client_conformance/c/suite/contract.h:decimal_text_and_words}}
 ```
 
 An interrupted event names a subscription gap: rows between sessions are unavailable. A restoration
@@ -475,6 +495,21 @@ column.
 
 ```c
 {{#include ../../tests/client_conformance/c/suite/contract.h:build_submit}}
+```
+
+A `DECIMAL` field names its digits, so it is described with `nx_fields_add_decimal`, or
+`nx_fields_element_decimal` inside a list, and never as a bare `NX_TYPE_DECIMAL` level. Its column
+takes unscaled words in native byte order, which `nx_decimal_words` writes from text, and
+`nx_batch_builder_finish` refuses a value with more digits than its field holds with
+`NX_ERROR_INVALID_ARGUMENT`, before anything is sent. In an IPC stream a decimal is an Arrow
+`Decimal128` column up to 38 digits and a `Decimal256` column above.
+
+```c
+{{#include ../../tests/client_conformance/c/suite/contract.h:decimal_fields}}
+```
+
+```c
+{{#include ../../tests/client_conformance/c/suite/contract.h:decimal_column}}
 ```
 
 A submission owns credit until its outcome is taken with `nx_producer_rejoin` or released with
