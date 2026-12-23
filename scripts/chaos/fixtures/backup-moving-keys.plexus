@@ -36,8 +36,7 @@ CREATE WIRE JSON CODEC moving_order_json
 CREATE PARAMETRIZER by_moving_key SCHEMA moving_key TTL 1h PARTITIONS 4 MAX BRANCHES 8192 EVICT LRU;
 // A partition of this relay takes as many rows over at once as the capacity says, so over a slow link the
 // rows keep moving for about twenty seconds.
-CREATE RELAY moving_first_orders SCHEMA moving_order PARAMETRIZED BY by_moving_key CAPACITY 2
-  WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+CREATE RELAY moving_first_orders SCHEMA moving_order PARAMETRIZED BY by_moving_key CAPACITY 2 WITH MATERIALIZED STATE LAST BY TIMESTAMP;
 CREATE RELAY moving_orders SCHEMA moving_order PARAMETRIZED BY by_moving_key CAPACITY 16;
 CREATE RELAY moving_accepted SCHEMA moving_order PARAMETRIZED BY by_moving_key CAPACITY 16;
 CREATE RELAY moving_recalled SCHEMA moving_order PARAMETRIZED BY by_moving_key CAPACITY 16;
