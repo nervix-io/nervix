@@ -26,7 +26,7 @@
     )
 )]
 
-use error_stack::{Report, ResultExt as _};
+use error_stack::Report;
 use nervix_consensus::{ConfigurationCapture, DomainReadConflict, DomainRecords};
 use nervix_models::{CommandExecutionReference, DomainName, Timestamp};
 use nervix_primitives::time::{Instant, timeout_at};

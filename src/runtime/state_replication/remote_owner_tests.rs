@@ -195,8 +195,12 @@ impl AskedOwner {
         self.transport.replace_live_nodes(&BTreeSet::new());
     }
 
-    /// Lists the owner as live again.
+    /// Hears the owner again at the address it advertises, and lists it as live.
     fn returns(&self) {
+        self.transport.register_outbound_target(
+            self.owner.node.clone(),
+            NodeEndpoint::from(self.transport.local_addr()),
+        );
         self.transport
             .replace_live_nodes(&BTreeSet::from([self.owner.node.clone()]));
     }

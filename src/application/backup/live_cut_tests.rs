@@ -22,12 +22,15 @@ use nervix_models::{DataPlaneSettings, ModelName};
 use nervix_recovery::Discarded as _;
 
 use super::*;
-use crate::application::{
-    subscription::SessionSubscriptions,
-    test_fixtures::{
-        TestService, build_test_service_with_fault_injection, named, test_command_request,
-        test_execution_reference,
+use crate::{
+    application::{
+        subscription::SessionSubscriptions,
+        test_fixtures::{
+            TestService, build_test_service_inner, named, test_command_request,
+            test_execution_reference,
+        },
     },
+    runtime::{Runtime, RuntimeEnvironment, RuntimeSettings},
 };
 
 /// The default domain of a one-node service, running with the materialized relay `kept`.
@@ -36,18 +39,32 @@ struct RunningDomain {
     faults: crate::FaultInjection,
     domain: DomainName,
     owner: ClusterNodeName,
+    /// Holds the node database an owner reads its stored state from.
+    _state: tempfile::TempDir,
 }
 
 impl RunningDomain {
     async fn start() -> Self {
         let faults = crate::FaultInjection::default();
-        let fixture = build_test_service_with_fault_injection(true, faults.clone()).await;
+        let state = tempfile::tempdir().assured("the fixture's state directory opens");
+        let database = fjall::Database::builder(state.path())
+            .open()
+            .assured("the fixture's node database opens");
+        let environment = RuntimeEnvironment {
+            db: Some(database),
+            fault_injection: faults.clone(),
+            ..RuntimeEnvironment::transient(nervix_execution::Executor::default())
+        };
+        let runtime = Runtime::with_environment(environment, RuntimeSettings::default())
+            .assured("the fixture's runtime opens its state store");
+        let (fixture, _consensus) = build_test_service_inner(true, None, runtime).await;
         let owner = fixture.service.inner.consensus.local_node_id().clone();
         let running = Self {
             fixture,
             faults,
             domain: DomainName::parse("default").assured("the fixture domain name is valid"),
             owner,
+            _state: state,
         };
         for statement in [
             "CREATE SCHEMA event ( id I64 );",
