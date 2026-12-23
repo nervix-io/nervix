@@ -1129,14 +1129,14 @@ impl SessionServiceImpl {
         let subscriber = self.inner.cluster.local_node_identity().await;
         // Subscription delivery may begin as soon as a prepared schedule activates. A member can
         // be application-unavailable while it finishes that activation, then immediately own this
-        // relay. Include every live membership node in the visibility handshake so that owner
-        // cannot publish before it sees the subscriber's interest.
+        // relay. A member gossip lost for a moment can own it too while it answers its probes.
+        // Include both in the visibility handshake so that owner cannot publish before it sees the
+        // subscriber's interest.
         let target_nodes = self
             .inner
             .cluster
-            .gossip_state()
+            .possible_relay_owners()
             .await
-            .live_node_ids()
             .into_iter()
             .filter(|node_id| node_id != subscriber.node_id())
             .collect::<BTreeSet<_>>();
