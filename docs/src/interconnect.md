@@ -471,15 +471,16 @@ stop's drain, and the node's reading is its view of the stopping domain, entity 
 motion (an ingestor still admitting or [finishing the read it was
 in](./data-plane-concurrency.md#when-an-ingestor-has-stopped-admitting), a generator still
 producing, work a node holds or a flush releases, batches a relay delivers, records an emitter's
-next flush publishes, a publish on the wire, a relay admitting during the view) and held work the
-stop does not wait for (`REQUIRED WAIT` messages, records an emitter holds for a retry, rows a
-reorderer or correlator holds), the force-flush obligations of participants that still take work,
-and the node's count of relay admissions, which the owner compares across its confirming round. A
-node that has not applied the stopping record still runs its intake and reports its ingestors as
-admitting. A stop report question names the domain and the start version the stop ended it at; the
-answer is what the node's teardown cut, with one count of an entity for each kind, work in motion
-under the state it was in, or that the node holds no report for that stop because it restarted or
-never ran the domain.
+next flush publishes, a publish on the wire, a relay admitting during the view, and, for the whole
+domain, acknowledgements on their way to their source) and held work the stop does not wait for
+(`REQUIRED WAIT` messages, records an emitter holds for a retry, rows a reorderer or correlator
+holds), the force-flush obligations of participants that still take work, and the node's motion: how
+many batches its relays admitted and how many acknowledgements set out from it, which the owner
+compares across its confirming round. A node that has not applied the stopping record still runs its
+intake and reports its ingestors as admitting. A stop report question names the domain and the start
+version the stop ended it at; the answer is what the node's teardown cut, with one count of an
+entity for each kind, work in motion under the state it was in, or that the node holds no report for
+that stop because it restarted or never ran the domain.
 
 A change that drops entities collects what every node discarded with one management-pool request
 from the leader that committed it, `entity_drop_report`, carrying the coordinator's identity, which
@@ -716,7 +717,8 @@ The current fingerprint also covers materialized inspection page requests and th
 descriptors, so checkpoint identity and inspection operations advance as one wire contract. It also
 covers processor state pages whose sections name every one of their bounded bodies, the drain
 exchange's questions with their progress and answers, among them the drop report's revision bounds
-and its answers with the kinds of discarded work, the recorded
+and its answers with the kinds of discarded work, and a stopping node's view with its
+acknowledgements on their way, the recorded
 runtime publication of each transaction drop step, and the drop report and the stop report a
 command's replicated result carries, the stop report with one count of an entity for each kind a
 node's teardown cut, the replicated command that calls off or forces through a waiting
@@ -1289,7 +1291,9 @@ withdraws it:
   for a hostname that passes to another domain settles after the hostname passed.
 - **Stop drain.** One step of a domain's stop drain: the release step stands, the confirming
   force-flush generation settles at once, and the settling step settles once that generation
-  completed on the node, or as soon as the node holds work in motion again. [A Domain's
+  completed on the node, or as soon as the node holds work in motion again. The settling step reads
+  the domain only after the application [applied what had
+  arrived](#waiting-until-received-envelopes-are-applied). [A Domain's
   Stop](./shutdown.md#a-domains-stop) owns the steps.
 - **Stop report.** Settles once the node's teardown of the stopped domain ended, with what it cut,
   or at once when the node holds no report for that stop.
@@ -1642,6 +1646,28 @@ unadmitted and fits once that terminal send completes. A second one-slot test le
 batch's terminal outcome reach the sender's application without its delivery returning to the
 receiver, and verifies that the channel's next relay grant takes its position with the queue item
 and terminal capacity the first batch held.
+
+### Waiting Until Received Envelopes Are Applied
+
+A node answers for an envelope, such as a record's terminal acknowledgement, once the envelope has a
+place in the application's incoming queue. The application applies it later, so for a moment the
+sender is done and nothing on the receiving node shows the outcome yet. Whoever reads the receiving
+node's state to conclude that nothing is on its way, as the settling step of a domain's stop does,
+first calls `Transport::wait_until_incoming_applied`.
+
+The call puts a mark into the same queue, behind everything that had arrived. The application's end
+of the queue takes the mark itself, never handing it to the application, and does so only when the
+application comes back for its next envelope, which is after it applied the ones before the mark.
+The call then ends. A mark waits for a place while the queue is full, like an envelope, and holds up
+nothing else: envelopes that arrive behind it are applied as they always are. The call has no
+deadline of its own. It ends too when the application's end of the queue is gone, because nothing is
+applied from then on. An envelope pays nothing for it.
+
+The unit tests of `crates/interconnect/src/connection/incoming.rs` cover the order, a mark behind and
+in front of envelopes and the end of the queue. The Shuttle checks
+`shuttle_a_wait_ends_only_after_everything_that_had_arrived_was_applied` and
+`shuttle_a_wait_ends_when_the_applications_end_goes` explore them against senders and an application
+that run at the same time.
 
 ### Acknowledgement Registrations
 

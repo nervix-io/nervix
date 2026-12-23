@@ -308,6 +308,13 @@
           "run": ["stopped-requests", "--nodes", "3"]
         },
         {
+          "id": "stopped-confirmations",
+          "shard": 7,
+          "budget_minutes": 12,
+          "note": "domain STOPs whose deliveries another node acknowledges to the source over a slow link",
+          "run": ["stopped-confirmations", "--nodes", "3"]
+        },
+        {
           "id": "iceberg-commit-drop-1",
           "shard": 15,
           "budget_minutes": 8,
@@ -933,7 +940,7 @@
         },
         {
           "id": "moved-branch-holder-crash",
-          "shard": 11,
+          "shard": 16,
           "budget_minutes": 15,
           "note": "the chaos reproduction of the partitions that confirmed a forget before they saved it; budget estimated before the first CI measurement",
           "run": ["moved-branch", "--nodes", "3", "--fault", "holder-crash"]
