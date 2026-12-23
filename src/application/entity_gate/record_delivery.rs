@@ -1,5 +1,5 @@
 //! Keeping an ingestor's records moving on every cluster node that can hold them, while a hold
-//! waits until they are finished.
+//! waits until they are finished or a rehearsal of one does.
 //!
 //! Layer: control plane.
 //! - **Owns.** Asking each cluster node a hold's record carriers name to deliver what its graph
@@ -86,10 +86,10 @@ impl SessionServiceImpl {
         while_a_participant_waits(waiting, || self.ask_every_record_carrier(domain, carriers)).await
     }
 
-    /// Asks every cluster node of `carriers` at once, and again once it can answer whenever its
-    /// question ends: when the node returns, or when the run that failed ended. Dropping the future
-    /// withdraws every question.
-    async fn ask_every_record_carrier(
+    /// Asks every cluster node of `carriers` at once to deliver the rows its graph nodes hold in
+    /// `domain`, and again once it can answer whenever its question ends: when the node returns, or
+    /// when the run that failed ended. Dropping the future withdraws every question.
+    pub(in crate::application) async fn ask_every_record_carrier(
         &self,
         domain: &DomainName,
         carriers: &RecordCarriers,
