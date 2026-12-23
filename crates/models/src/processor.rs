@@ -287,17 +287,19 @@ pub struct DescribeInferencer {
     pub name: InferencerName,
 }
 
-/// What a branch's model keeps, from one run to the next, of the memory a run computes
-/// in: the intermediate tensors between the model's operators and the tensors it answers with.
+/// What a model's session keeps, from one run to the next, of the memory a run computes in: the
+/// intermediate tensors between the model's operators and the tensors it answers with.
 ///
-/// Every inferencer states it with `WORKING MEMORY`; the language gives it no default. Each
-/// branch runs its own copy of the model, so the policy applies once per branch.
+/// Every inferencer states it with `WORKING MEMORY`; the language gives it no default. Every branch
+/// on a server that runs the model with the same policy runs one session of it, so the policy
+/// applies once per model and server.
 #[derive(
     Debug,
     Clone,
     Copy,
     PartialEq,
     Eq,
+    Hash,
     Serialize,
     Deserialize,
     Archive,
@@ -307,10 +309,12 @@ pub struct DescribeInferencer {
 )]
 #[strum(serialize_all = "UPPERCASE")]
 pub enum InferencerWorkingMemory {
-    /// A run frees its working memory when it ends, so between runs a branch holds only its model.
+    /// A run frees its working memory when it ends, so between runs the session holds only the
+    /// model.
     Released,
-    /// A branch keeps its runs' working memory for the next run, in a memory pool and a memory
-    /// plan per set of input shapes of its own, up to the largest run's, until the branch ends.
+    /// The session keeps its runs' working memory for the next run, whichever branch's, in one
+    /// memory pool and one memory plan per set of input shapes, up to what its runs at once took,
+    /// until the last branch that runs it ends.
     Retained,
 }
 

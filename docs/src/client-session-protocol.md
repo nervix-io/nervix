@@ -3064,11 +3064,14 @@ The JSON projection names the verdict `lost`: `null`, or an object with `incarna
 A row of a live node carries its `held_memory`, which the answering node asked that node for when
 the command ran: a `NodeHeldMemoryReport` with the required total and a line, holder and bytes, for
 each kind of holder the node reported (`Ingest`, `Buffers`, `Relays`, `WaitingForRoom`,
-`Deliveries`, `Emitters`, `Generators`, `State`), or a `NodeHeldMemoryUnavailable` with the reason,
-display text only, when the node gave no figures. The total counts a buffer that batches share once;
-a line counts what holders of its kind hold now, so a batch that two kinds hold counts in both and
-the lines need not add up to the total. `State` counts what stateful processors, materialized relays
-and loaded lookup tables keep. A row of a node that is not live carries none. The JSON projection
+`Deliveries`, `Emitters`, `Generators`, `State`, `Sessions`, `Runs`, `Guests`), or a
+`NodeHeldMemoryUnavailable` with the reason, display text only, when the node gave no figures. The
+total counts a buffer that batches share once; a line counts what holders of its kind hold now, so a
+batch that two kinds hold counts in both and the lines need not add up to the total. `State` counts
+what stateful processors, materialized relays and loaded lookup tables keep; `Sessions` the
+inferencers' loaded model sessions, each once on the node; `Runs` the working memory of model runs
+in progress; and `Guests` the linear memory and tables of WASM guests. A row of a node that is not
+live carries none. The JSON projection
 names it `held_memory`: `null`, `{"Reported":{"total_bytes":…,"lines":[{"holder":…,"bytes":…}]}}` or
 `{"Unavailable":{"reason":…}}`, with each `holder` under its schema name, such as `"State"`. A
 decoder accepts lines of any holder it knows in any order.
@@ -3205,7 +3208,8 @@ terminal `CommandOutcome`, in the order its parts became ready. `DescribeStarted
 node, the zero-based statement index, how many units will report and the lines of the description
 that need no owner. Each `DescribeUnitRecord` gives a unit's `PlacementUnit`, its owner when it has
 one, the `DescribeUnitResult` union (`StateInspectionCounts`, an inferencer's `InferencerUnitFacts`
-with its state, loaded model sessions and their native memory and each scheduled replica's
+with its state, the loaded model sessions its branches run and the native memory they hold, the
+working memory of their runs in progress and each scheduled replica's
 `InferencerReplicaFacts`, or the `StateInspectionRefused` that takes their place) and the lines a
 reader prints for it; units arrive as their owners answer, in no fixed order, and a later record for
 a unit replaces an earlier one. `DescribeMetricsRecord` carries the metrics lines the owners
