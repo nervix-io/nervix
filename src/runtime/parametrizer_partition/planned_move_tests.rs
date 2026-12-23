@@ -1269,7 +1269,8 @@ async fn a_key_asks_the_next_owner_while_the_rest_of_the_change_waits() {
     let copied = planned.copy().await;
     let gate = planned.payments_gate();
     let on_its_way = gate.acquire_dispatch().await;
-    let mut placing = pin!(planned.place(&tenant("acme"), at(1)));
+    let acme = tenant("acme");
+    let mut placing = pin!(planned.place(&acme, at(1)));
     assert!(
         poll!(placing.as_mut()).is_pending(),
         "the key waits until the move ends"

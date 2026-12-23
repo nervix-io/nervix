@@ -577,13 +577,12 @@ impl Runtime {
             };
             // A relay is rebound unit by unit: the units this node owned, the owner each unit had,
             // and the units it owns now decide which owner and state tasks stop and start.
-            let mut ingestor_layout_replaced = false;
             let mut changed_units = desired_node.units.keys().copied().collect::<BTreeSet<_>>();
             let (previous_local_units, previous_unit_owners) = if let Some(execution) =
                 self.inner.executions.get(domain)
                 && let Some(existing) = Self::scheduled_node(&execution.revision, entity)
             {
-                ingestor_layout_replaced = entity.kind == ModelKind::Ingestor
+                let ingestor_layout_replaced = entity.kind == ModelKind::Ingestor
                     && existing.units.keys().ne(desired_node.units.keys());
                 if ingestor_layout_replaced {
                     // Retire the previous placement tasks even for units removed by a shrink.
