@@ -338,8 +338,6 @@ struct FaultInjectionState {
     refused_model_publications: DashMap<DomainName, ModelPublicationRefusal, RandomState>,
     entity_drain: EntityDrainFaults,
     domain_drain: DomainDrainFaults,
-    /// A stale drain observation on one node omits already buffered relay-owner batches.
-    stale_owner_buffer_drain_reports: DashMap<(DomainName, ClusterNodeName), (), RandomState>,
     /// Entity-swap failures armed for one node and domain, met while a swap replaces the named
     /// processor, until the scenario clears them.
     entity_swap_replacement_failures: DashMap<EntitySwapFaultKey, NodeRef, RandomState>,
@@ -742,7 +740,6 @@ impl Default for FaultInjection {
                 refused_model_publications: DashMap::default(),
                 entity_drain: EntityDrainFaults::default(),
                 domain_drain: DomainDrainFaults::default(),
-                stale_owner_buffer_drain_reports: DashMap::default(),
                 entity_swap_replacement_failures: DashMap::default(),
                 window_swaps_on_relay_capacity: DashMap::default(),
                 entity_swap_replacement_pauses: EntitySwapPauses::default(),
@@ -1449,18 +1446,6 @@ impl FaultInjection {
             return false;
         };
         *failure == HandoffEngagementTransportFailure::Delivered
-    }
-
-    /// Simulates an incomplete drain observation so a scenario can exercise the local schedule
-    /// fence independently of the coordinator's normal quiescence check.
-    pub fn report_no_owner_buffered_batches_for_entity_drain(
-        &self,
-        domain: DomainName,
-        node: ClusterNodeName,
-    ) {
-        self.inner
-            .stale_owner_buffer_drain_reports
-            .insert((domain, node), ());
     }
 
     pub fn drop_transaction_bindings_on(&self, node_id: ClusterNodeName) {
@@ -2298,16 +2283,6 @@ impl FaultInjection {
         }
         *failure = HandoffEngagementTransportFailure::Delivered;
         true
-    }
-
-    pub(crate) fn report_no_owner_buffered_batches(
-        &self,
-        domain: &DomainName,
-        node: &ClusterNodeName,
-    ) -> bool {
-        self.inner
-            .stale_owner_buffer_drain_reports
-            .contains_key(&(domain.clone(), node.clone()))
     }
 
     /// Consumes an armed listener failure for `node_id` at its next HTTPS listener installation.
