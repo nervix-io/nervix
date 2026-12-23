@@ -569,9 +569,11 @@ Keys then move one at a time, when they are needed:
 - A **claim** moves one key's state from the unit that holds it to the unit the current count
   places it in, the first time that unit receives one of the key's records. The record waits, and
   so do the key's later records, while the holder drains the key's pending work, checkpoints its
-  state and releases it. The claimant installs the state, runs the waiting records in arrival order
-  and only then tells the holder to forget the key. Release and forget can be repeated, so a failure
-  of either side loses nothing.
+  state and releases it. The claimant installs the state and saves its own list of branches with the
+  key in it. Then it runs the waiting records in arrival order and tells the holder to forget the
+  key. Until that save the holder's copy is the one a crash goes back to, and after it the
+  claimant's is, so a server of either side that crashes and starts again loses nothing. Release and
+  forget can be repeated.
 - A materialized relay's unit claims every row its catalog names as soon as it starts, since a row
   is read far more often than it is written.
 - A record that `REQUIRED WAIT` held in the old partition when its key moved is refused, and its
@@ -605,7 +607,10 @@ gives the protocol and its bounds.
   unit keeps its owner, state and tasks. A unit's replicated state, such as materialized rows,
   processor state and domain-owned Kafka offsets, continues from its replicas. A relay owner's
   buffered batches and relay metrics are not replicated and are lost with the owner; a source that
-  acknowledges sends those records again.
+  acknowledges sends those records again. A key that has just moved in a repartition is exposed for
+  a moment: its new unit's replicas fetch its state after the unit it left has given its copy up, so
+  a new owner whose node is lost for good before that [loses the key's
+  state](https://app.clickup.com/t/1k5v1m7944m).
 - **Disagreeing sources.** Co-producing topics whose counts disagree suspend their readers, which
   keep their offsets and lifecycles until the counts agree.
 - **Failed publications.** A topology publication that fails leaves the readers running on the

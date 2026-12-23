@@ -251,6 +251,9 @@ NODE_HELD_LINE holder=Deliveries bytes=4
 NODE_HELD_LINE holder=Emitters bytes=5
 NODE_HELD_LINE holder=Generators bytes=6
 NODE_HELD_LINE holder=State bytes=7
+NODE_HELD_LINE holder=Sessions bytes=8
+NODE_HELD_LINE holder=Runs bytes=9
+NODE_HELD_LINE holder=Guests bytes=10
 NODE_RECORD revision=18446744073709551615 cpu_count=24 memory_limit=none architecture=str:7838365f3634
 NODE_TAG key=str:6f776e6572 value=str:4461746120ce943d4f7073
 NODE_TAG key=str:7a6f6e65 value=str:6575
@@ -479,7 +482,7 @@ DESCRIBE_LINE str:696e666572656e6365723a2072756e6e696e67
 DESCRIBE_LINE str:73746174653a2063617272696564
 FRAME server_describe_inferencer_2_unit_sessions.nxsm
 REPLY 33 DESCRIBE_UNIT placement=single owner=node-1
-DESCRIBE_INFERENCER branches=3 state_bytes=18446744073709551615 sessions=2 session_bytes=268435456 published_revision=18446744073709551615 persisted_revision=none
+DESCRIBE_INFERENCER branches=3 state_bytes=18446744073709551615 sessions=2 session_bytes=268435456 run_bytes=65536 published_revision=18446744073709551615 persisted_revision=none
 DESCRIBE_REPLICA node=node-2 replicated_revision=0
 DESCRIBE_REPLICA node=node-3 replicated_revision=none
 DESCRIBE_LINE str:6f776e65723d6e6f64652d31206272616e636865733d332073746174655f62797465733d31383434363734343037333730393535313631352073657373696f6e733d322073657373696f6e5f62797465733d323638343335343536

@@ -64,7 +64,7 @@ jq -e -s 'map(.event_id) | unique | length == 24' "${tmp_dir}/accepted.ndjson" >
 
 # The results a window produces when it counts exactly the readings of STDIN.
 results() {
-    jq -sc -f "${chaos_dir}/relocated-chain-expected.jq"
+    jq -sc -f "${chaos_dir}/window-readings-expected.jq"
 }
 results <"${tmp_dir}/accepted.ndjson" >"${tmp_dir}/expected.ndjson"
 jq -e -s '
@@ -90,7 +90,7 @@ judge_window() {
         >"${tmp_dir}/ledger.txt" 2>&1 || status=$?
     ((status <= 1)) || fail "verify-ledger could not judge ${observed}: $(cat "${tmp_dir}/ledger.txt")"
     jq -nc --slurpfile accepted "${tmp_dir}/accepted.ndjson" --slurpfile totals "${observed}" \
-        -f "${chaos_dir}/relocated-chain-lost.jq" >"${tmp_dir}/${label}-lost.json"
+        -f "${chaos_dir}/window-readings-lost.jq" >"${tmp_dir}/${label}-lost.json"
 }
 # The verdict over the CHAIN window's results, the DIRECT window's and the negative OUTCOMES.
 verdict() {
