@@ -105,6 +105,7 @@ mod relay;
 mod relay_admission_choice;
 mod relay_delivery_charge;
 mod relay_owner;
+mod relay_turns;
 mod relay_watermarks;
 use relay_admission_choice::{AdmissionChoice, ChosenAdmission};
 mod stream;
@@ -133,6 +134,7 @@ pub use relay::RelaySendProgress;
 use relay_owner::{
     PeerRuns, RelayControl, RelayGrantPosition, RelayOwnersPublication, RelayPeerOwner,
 };
+pub use relay_turns::RelayTurn;
 pub(crate) use relay_watermarks::RelayChannelWatermarks;
 pub use stream::IncomingByteStream;
 pub(crate) use stream::OutboundByteStreamRequest;
@@ -418,6 +420,7 @@ impl OutboundTarget {
                 capabilities: crate::capability_publication::CapabilityPublication::default(),
                 slots,
                 releases: StreamReleases::new(),
+                relay_turns: relay_turns::RelayTurns::new(),
             }),
         }
     }
@@ -470,13 +473,15 @@ impl OutboundTarget {
     }
 }
 
-/// What every dial of one registered endpoint shares: its connection slots, and the wakeups of the
-/// operations waiting for one of their streams. The same endpoint dialled another way keeps both,
-/// so a waiter of the earlier target still hears a later release.
+/// What every dial of one registered endpoint shares: its connection slots, the wakeups of the
+/// operations waiting for one of their streams, and the line of the deliveries that ask the peer to
+/// take a relay batch. The same endpoint dialled another way keeps them all, so a waiter of the
+/// earlier target still hears a later release.
 struct OutboundPool {
     capabilities: crate::capability_publication::CapabilityPublication,
     slots: [Box<[Arc<SlotControl>]>; PoolClass::COUNT],
     releases: StreamReleases,
+    relay_turns: relay_turns::RelayTurns,
 }
 
 struct ClientConnection {
@@ -2137,8 +2142,9 @@ impl TransportState {
         envelope: Envelope,
     ) -> Result<(), Report<TransportError>> {
         if let Envelope::RelayPayload(payload) = envelope {
+            let ask = self.relay_ask(payload).await?;
             return self
-                .send_relay(node_id, payload, &RelaySendProgress::default())
+                .send_relay(node_id, &ask, &RelaySendProgress::default())
                 .await;
         }
         let mut completed_admission = None;

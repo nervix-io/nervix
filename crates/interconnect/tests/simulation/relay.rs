@@ -6,7 +6,9 @@
 //! - **Depends on.** The transport fixture, production relay APIs, and Turmoil network faults.
 //! - **Must not know.** Runtime graphs, persistent ACK stores, or connector behavior.
 
-use nervix_interconnect::{RelayAdmissionDecision, RelayAdmissionStatus, RelaySendProgress};
+use nervix_interconnect::{
+    RelayAdmissionDecision, RelayAdmissionStatus, RelayAsk, RelaySendProgress,
+};
 use nervix_models::{CoordinationIdentity, RemoteAckOutcome, RemoteAckResolution, Unit};
 use nervix_primitives::{
     sync::atomic::{AtomicU8, AtomicUsize, Ordering},
@@ -109,6 +111,14 @@ fn relay_payload(delivery: RelayDelivery, ack_id: u64, sender: &Transport) -> Re
         acks: Vec::new(),
         admission: Some(fixture_registration(ack_id, sender)),
     }
+}
+
+/// The ask with which `sender` hands over the fixture batch of `delivery`.
+async fn relay_ask(sender: &Transport, delivery: RelayDelivery, ack_id: u64) -> RelayAsk {
+    sender
+        .relay_ask(relay_payload(delivery, ack_id, sender))
+        .await
+        .assured("the fixture's request fits relay memory")
 }
 
 fn exercise_relay(case: RelayCase, run: ScenarioRun) -> Result<(), SimulationError> {
@@ -963,10 +973,8 @@ fn restarted_receiver_fences_unresolved_relay(
                         let target = peer.clone();
                         let sending_progress = progress.clone();
                         let first = nervix_primitives::task::spawn(async move {
-                            let payload = relay_payload(FIRST, 81, &sending);
-                            sending
-                                .send_relay(&target, payload, &sending_progress)
-                                .await
+                            let ask = relay_ask(&sending, FIRST, 81).await;
+                            sending.send_relay(&target, &ask, &sending_progress).await
                         });
                         wait_for_count(&mut ready, 2).await;
                         let first_outcome = first.await.assured("first relay task joins");
@@ -1017,10 +1025,8 @@ fn restarted_receiver_fences_unresolved_relay(
                                 RelayAdmissionStatus::Indeterminate
                             );
                         } else {
-                            let error = match client
-                                .send_relay(&peer, relay_payload(FIRST, 81, &client), &progress)
-                                .await
-                            {
+                            let ask = relay_ask(&client, FIRST, 81).await;
+                            let error = match client.send_relay(&peer, &ask, &progress).await {
                                 Ok(()) => {
                                     panic!("the retained relay cannot cross the receiver epoch")
                                 }
@@ -1045,8 +1051,9 @@ fn restarted_receiver_fences_unresolved_relay(
                             ..FIRST
                         };
                         let unopened = RelaySendProgress::default();
+                        let ask = relay_ask(&client, continued, 83).await;
                         let error = client
-                            .send_relay(&peer, relay_payload(continued, 83, &client), &unopened)
+                            .send_relay(&peer, &ask, &unopened)
                             .await
                             .expect_err("a new receiver cannot continue a channel it never opened");
                         assert!(

@@ -48,10 +48,12 @@ mod capability_publication;
 mod client_endpoints;
 pub mod domain_stop;
 pub mod entity_drop;
+mod relay_ask;
 mod relay_message_span;
 mod relay_payload_route;
 mod relay_slicing;
 mod remote_ack_watch_charge;
+pub use relay_ask::{RelayAsk, RelayAskWriter};
 pub use relay_message_span::{RelayMessagePosition, RelayMessageSpan};
 pub use relay_payload_route::{
     RelayPayloadBranch, RelayPayloadRoute, RoutedReader, RoutedRelayBatch, RoutedSessions,
@@ -60,6 +62,7 @@ pub use relay_payload_route::{
 #[doc(hidden)]
 pub use relay_slicing::RelaySliceCursor;
 pub use remote_ack_watch_charge::RemoteAckWatchCharge;
+pub use wire::RelayMetadata;
 mod connection;
 mod entropy;
 mod health;
@@ -98,7 +101,7 @@ pub use connection::IncomingQueue;
 pub use connection::{
     ChargedItem, DuplexCodec, DuplexItems, DuplexReceiver, DuplexResponses, DuplexSendProgress,
     DuplexSender, EncodedMessage, IncomingByteStream, IncomingEnvelopes, MemberLink,
-    RelayAdmission, RelayCancellationGuard, RelaySendProgress,
+    RelayAdmission, RelayCancellationGuard, RelaySendProgress, RelayTurn,
 };
 pub use entropy::TransportEntropy;
 pub use health::{
@@ -315,9 +318,7 @@ pub struct RelayPayload {
     pub unit: Unit,
     /// The branch the records belong to, or `None` for a relay outside any parametrization.
     pub branch: Option<RelayPayloadBranch>,
-    /// The batch's Arrow IPC body, encoded once and shared. Every destination in a fanout and
-    /// every retry of one delivery carries this same allocation, charged once, and writes a slice
-    /// of it to its socket.
+    /// The batch's Arrow IPC body.
     pub batch_ipc: ChargedBytes,
     pub metadata: Vec<RemoteRuntimeRecordMetadata>,
     pub acks: Vec<Option<RemoteAckRegistration>>,
@@ -1504,17 +1505,44 @@ impl Transport {
         self.inner.send(peer_node_id, envelope).await
     }
 
-    /// Send one relay payload, as [`Self::send`] does, and record in `progress` whether the send
-    /// started an exchange with `peer_node_id`. A sender that must learn whether a failed or
+    /// Waits for a delivery's turn to ask `peer_node_id` to take a batch.
+    ///
+    /// Deliveries get their turns in the order they came, and each keeps its turn until it drops
+    /// it. There are as many turns as the peer has relay streams, so a delivery prepares its ask
+    /// only once it can be sent, and one that a receiver keeps waiting holds up no other receiver.
+    /// The wait lasts for as long as the peer is none of this node's targets, and ends without a
+    /// turn only when this transport shuts down.
+    pub async fn relay_turn(
+        &self,
+        peer_node_id: &ClusterNodeName,
+    ) -> Result<RelayTurn, Report<TransportError>> {
+        self.inner.relay_turn(peer_node_id).await
+    }
+
+    /// The writer of the asks this node's run sends.
+    pub fn relay_ask_writer(&self) -> RelayAskWriter {
+        self.inner.relay_ask_writer()
+    }
+
+    /// Writes the ask that `payload` makes, once relay memory has room for its request.
+    pub async fn relay_ask(
+        &self,
+        payload: RelayPayload,
+    ) -> Result<RelayAsk, Report<TransportError>> {
+        self.inner.relay_ask(payload).await
+    }
+
+    /// Asks `peer_node_id` to take one relay batch and hands the batch over, and records in
+    /// `progress` whether the exchange started. A sender that must learn whether a failed or
     /// abandoned delivery can have reached its receiver keeps one `progress` across every send of
     /// that delivery and reads it afterwards.
     pub async fn send_relay(
         &self,
         peer_node_id: &ClusterNodeName,
-        payload: RelayPayload,
+        ask: &RelayAsk,
         progress: &RelaySendProgress,
     ) -> Result<(), Report<TransportError>> {
-        self.inner.send_relay(peer_node_id, payload, progress).await
+        self.inner.send_relay(peer_node_id, ask, progress).await
     }
 
     /// Ask `peer_node_id` to cancel `delivery`, whose sender captured `timing`. A cancellation

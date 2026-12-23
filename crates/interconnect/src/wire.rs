@@ -48,7 +48,7 @@ use super::{
                   its exact encoded size"
     )
 )]
-const INITIAL_MESSAGE_CHARGE: u64 = 4 * 1024;
+pub(crate) const INITIAL_MESSAGE_CHARGE: u64 = 4 * 1024;
 
 /// Changes whenever the one supported interconnect contract changes.
 #[cfg_attr(
@@ -192,42 +192,44 @@ impl<T> Decoded<T> {
     }
 }
 
-/// The rkyv metadata admitted before an Arrow relay body stream starts.
+/// What a receiver is told about a relay batch before the batch's Arrow body starts.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
-pub(crate) struct RelayMetadata {
-    pub(crate) ack_timing: nervix_models::RemoteAckTiming,
-    pub(crate) decoded_bytes: u64,
-    pub(crate) route: RelayPayloadRoute,
-    pub(crate) domain: nervix_models::DomainName,
-    pub(crate) relay: nervix_models::RelayName,
-    pub(crate) unit: nervix_models::Unit,
-    pub(crate) branch: Option<RelayPayloadBranch>,
-    pub(crate) metadata: Vec<nervix_models::RemoteRuntimeRecordMetadata>,
-    pub(crate) acks: Vec<Option<nervix_models::RemoteAckRegistration>>,
-    pub(crate) admission: Option<nervix_models::RemoteAckRegistration>,
+pub struct RelayMetadata {
+    /// The sender's validated policy, retained for this delivery across live updates.
+    pub ack_timing: nervix_models::RemoteAckTiming,
+    /// Logical decoded bytes measured by the canonical runtime batch owner.
+    pub decoded_bytes: u64,
+    pub route: RelayPayloadRoute,
+    pub domain: nervix_models::DomainName,
+    pub relay: nervix_models::RelayName,
+    /// The unit of `relay` that the batch is addressed to.
+    pub unit: nervix_models::Unit,
+    pub branch: Option<RelayPayloadBranch>,
+    pub metadata: Vec<nervix_models::RemoteRuntimeRecordMetadata>,
+    pub acks: Vec<Option<nervix_models::RemoteAckRegistration>>,
+    pub admission: Option<nervix_models::RemoteAckRegistration>,
 }
 
-impl RelayMetadata {
-    pub(crate) fn from_payload(payload: &RelayPayload) -> Self {
+impl From<RelayPayload> for RelayMetadata {
+    fn from(payload: RelayPayload) -> Self {
         Self {
             ack_timing: payload.ack_timing,
             decoded_bytes: payload.decoded_bytes,
-            route: payload.route.clone(),
-            domain: payload.domain.clone(),
-            relay: payload.relay.clone(),
+            route: payload.route,
+            domain: payload.domain,
+            relay: payload.relay,
             unit: payload.unit,
-            branch: payload.branch.clone(),
-            metadata: payload.metadata.clone(),
-            acks: payload.acks.clone(),
-            admission: payload.admission.clone(),
+            branch: payload.branch,
+            metadata: payload.metadata,
+            acks: payload.acks,
+            admission: payload.admission,
         }
     }
+}
 
-    pub(crate) fn into_payload(
-        self,
-        delivery: RelayDelivery,
-        batch_ipc: ChargedBytes,
-    ) -> RelayPayload {
+impl RelayMetadata {
+    /// The payload that `batch_ipc` makes with this description.
+    pub fn into_payload(self, delivery: RelayDelivery, batch_ipc: ChargedBytes) -> RelayPayload {
         RelayPayload {
             ack_timing: self.ack_timing,
             decoded_bytes: self.decoded_bytes,
@@ -295,11 +297,33 @@ where
     }
 }
 
+/// One attempt at encoding `value` under `charge`, for a caller whose job writes more than this
+/// message. An output that outgrows the charge while its class has no room for more hands `value`
+/// back with the charge it needs.
+pub(crate) fn encode_rkyv_attempt<T>(
+    value: T,
+    charge: Reservation,
+    limit: u64,
+    cancellation: &Cancellation,
+) -> Attempt<Result<ChargedBytes, Report<TransportError>>, T>
+where
+    T: for<'a, 'b> Serialize<MessageSerializer<'a, 'b>>,
+{
+    match (RkyvEncoding { value }).encode(charge, limit, cancellation) {
+        Attempt::Finished(Ok(buffer)) => Attempt::Finished(Ok(ChargedBytes::from_buffer(buffer))),
+        Attempt::Finished(Err(error)) => Attempt::Finished(Err(error)),
+        Attempt::Short { input, needed } => Attempt::Short {
+            input: input.value,
+            needed,
+        },
+    }
+}
+
 /// How the codec runs one encoding attempt or decoding: inline while the message is small, and on a
 /// blocking thread behind the data-path semaphore once it is larger than a cooperative unit. A
 /// message's time follows its bytes, and most messages are small: acknowledgements, answers,
 /// heartbeats and control requests never leave the async worker that handles them.
-const WIRE_FORM: CpuForm = CpuForm::BySize(WIRE_SEMAPHORE);
+pub(crate) const WIRE_FORM: CpuForm = CpuForm::BySize(WIRE_SEMAPHORE);
 
 /// The semaphore the interconnect's own messages wait behind once they are larger than an inline
 /// job: what the cluster's nodes exchange is data-path work. A caller whose message serves other

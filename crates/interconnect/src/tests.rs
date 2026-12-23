@@ -715,6 +715,7 @@ mod relay_body_queue;
 mod relay_grant_capacity;
 mod relay_owners;
 mod relay_send_progress;
+mod relay_turns;
 pub(crate) mod resolver;
 mod stream_opening;
 

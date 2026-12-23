@@ -527,9 +527,7 @@ fn an_admitted_intake_observes_that_its_sender_stopped_waiting() {
 
     let fixture = PeerFixture::new(2);
     let record = fixture.register(1, 1);
-    let intake = RelayAdmission {
-        record: record.clone(),
-    };
+    let intake = intake_of(record.clone());
     assert_eq!(intake.admit(), RelayAdmissionDecision::Admitted);
     assert!(intake.cancelled().now_or_never().is_none());
 

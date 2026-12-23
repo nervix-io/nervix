@@ -342,8 +342,8 @@ fn assert_same_payload(actual: &RelayPayload, expected: &RelayPayload) {
         "the delivery position is kept"
     );
     assert_same_metadata(
-        &RelayMetadata::from_payload(actual),
-        &RelayMetadata::from_payload(expected),
+        &RelayMetadata::from(actual.clone()),
+        &RelayMetadata::from(expected.clone()),
     );
     assert_eq!(
         actual.batch_ipc, expected.batch_ipc,
@@ -517,7 +517,7 @@ impl WireCase {
             sender_epoch: self.sender_epoch,
             delivery: self.payload.delivery,
             body_bytes: u64::try_from(self.payload.batch_ipc.len()).assured("a bounded body"),
-            metadata: RelayMetadata::from_payload(&self.payload),
+            metadata: RelayMetadata::from(self.payload.clone()),
         }
     }
 }
