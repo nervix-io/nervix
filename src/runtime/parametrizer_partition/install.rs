@@ -178,15 +178,10 @@ impl Runtime {
             .filter(|service| {
                 &service.key().entity.domain == domain && !expected.contains(service.key())
             })
-            .map(|service| (service.key().clone(), service.value().clone()))
+            .map(|service| service.key().clone())
             .collect::<Vec<_>>();
-        for (key, service) in stale {
-            // The service is reachable by its epoch before it leaves its place, so it is found all
-            // along.
-            self.inner
-                .previous_parametrizer_partitions
-                .insert((key.clone(), service.subject.epoch), service);
-            self.withdraw_partition_service(&key);
+        for key in stale {
+            self.set_partition_service_aside(&key);
         }
     }
 
@@ -315,14 +310,8 @@ impl Runtime {
             owner.last_persisted_lsm = lsm;
             self.release_restored_branch_lru_snapshot(restored);
         }
-        owner.transition = UnitPartitionTransition::of(node, subject.unit);
-        if let Some(transition) = owner.transition.as_ref() {
-            owner.holdings = Some(HoldingsTracker::begin(
-                self,
-                partition_key(subject),
-                transition,
-                owner.registry.branches().map(|(key, _)| Some(key.clone())),
-            ));
+        if let Some(unit) = UnitPartitionTransition::of(node, subject.unit) {
+            owner.transition = Some(OwnerTransition::begin(self, subject, unit, &owner.registry));
         }
         self.enforce_installed_partition_limit(&mut owner, None)?;
         self.register_branch_lifecycle_metrics(&subject.domain, Some(&subject.parametrizer));
@@ -356,7 +345,11 @@ impl Runtime {
             .get(&service_key)
             .map(|service| service.value().clone());
         let mut retained = None;
+        // Held until the next service is installed, so that no claim ends in an owner that no
+        // longer decides.
+        let mut _claiming = None;
         if let Some(existing) = &existing {
+            _claiming = Some(existing.claims.lock().await);
             let goes_on = existing.subject == partition.subject
                 && existing.scheduled_owner == partition.owner;
             let mut current = existing.owner.lock().await;

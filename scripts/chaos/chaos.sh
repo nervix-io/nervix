@@ -48,6 +48,8 @@ Usage:
   just chaos run relocated-chain --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run observed-handoff --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run moved-partition --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run traded-keys --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run new-keys --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run paused-endpoint --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-requests --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run iceberg-commit-drop --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -257,6 +259,13 @@ moved-partition  New customers whose branches begin while DRAIN NODE moves the p
                  partition over slow links, three times, and then every payment a second time, judged
                  strictly: the first payment of every customer exactly once and no second one
                  (three-node)
+traded-keys  Changes of a partition count in which two partitions take keys over from each other,
+             fed by an acknowledged and an unacknowledged Kafka source, judged strictly: every
+             reading delivered exactly once from its own partition, every window whole across a
+             change, and every change ended (one-node, three-node by default)
+new-keys  New customers after a change of a partition count ended and DRAIN NODE moved the partitions
+          that would have held them before, with the graph, sources and strict verdict of traded-keys
+          (three-node)
 paused-endpoint  Posts to an HTTP endpoint that keeps its records during a pause, each sent once,
                  while statements pause and rebuild its domain thirty times, judged strictly: every
                  post answered, none with 404 or 503, and every record answered 202 delivered
@@ -320,7 +329,7 @@ case "${command_name}" in
             stale-follower | former-owner-restart | cluster-restart)
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
-            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | moved-partition | relocated-chain | paused-endpoint | stopped-requests | iceberg-commit-drop | acknowledgements | inferencer-errors | crowded-relays)
+            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | moved-partition | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | iceberg-commit-drop | acknowledgements | inferencer-errors | crowded-relays)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal)

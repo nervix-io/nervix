@@ -2,11 +2,13 @@
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Telling every local unit of an entity that keeps state per key that its
-//!   parametrizer's transition retired, and ending each local unit the retired schedule no longer
-//!   holds, with its placement tasks and its materialized relay owner route.
+//! - **Owns.** Telling every local unit of an entity that keeps state per key, a parametrizer's
+//!   own partitions included, that its parametrizer's transition retired, and ending each local
+//!   unit the retired schedule no longer holds, with its placement tasks and its materialized relay
+//!   owner route.
 //! - **Depends on.** The installed execution's processor supervisors, materialized relay state
-//!   tasks and placement tasks, and the revision the retirement installs.
+//!   tasks and placement tasks, the parametrizer's partition owners, and the revision the
+//!   retirement installs.
 //! - **Must not know.** How the leader decides that a transition retired, how a unit parks input or
 //!   moves keys, or Plexus text.
 
@@ -48,6 +50,8 @@ enum RetiringUnit {
 
 /// The local tasks of one entity a retirement changes.
 struct RetiringEntity {
+    /// The units the retired schedule still holds.
+    kept: BTreeSet<Unit>,
     units: Vec<RetiringUnit>,
     placements: Vec<PlacementTasks>,
 }
@@ -55,7 +59,8 @@ struct RetiringEntity {
 impl Runtime {
     /// Retires the partition transition of `node`'s parametrizer on this cluster node, as `desired`
     /// schedules it after the retirement. Every local unit `desired` keeps stops claiming keys
-    /// and runs the input it parked, and every local unit it no longer holds ends.
+    /// and runs the input it parked, and every local unit it no longer holds ends. A parametrizer's
+    /// own units are its partitions, whose owners leave the transition the same way.
     ///
     /// The leader retires a transition only once no unit holds or claims a key outside its
     /// partition, and no unit gains such a key afterwards: a unit that ends holds nothing, and a
@@ -71,7 +76,11 @@ impl Runtime {
         let Some(retiring) = self.take_retiring_entity(domain, node, desired) else {
             return;
         };
-        let RetiringEntity { units, placements } = retiring;
+        let RetiringEntity {
+            kept,
+            units,
+            placements,
+        } = retiring;
         for unit in units {
             nervix_primitives::task::consume_budget().await;
             match unit {
@@ -111,6 +120,10 @@ impl Runtime {
             nervix_primitives::task::consume_budget().await;
             tasks.abort().await;
         }
+        if node.kind == ModelKind::Parametrizer {
+            self.retire_partition_owner_transitions(domain, node, &kept)
+                .await;
+        }
     }
 
     /// Takes from the installed execution what retiring `node`'s transition changes: the command
@@ -135,11 +148,12 @@ impl Runtime {
             _ => None,
         };
         let mut retiring = RetiringEntity {
+            kept,
             units: Vec::new(),
             placements: Vec::new(),
         };
         for unit in units {
-            let keeps = kept.contains(&unit);
+            let keeps = retiring.kept.contains(&unit);
             if !keeps
                 && let Some(tasks) = execution
                     .placement_tasks

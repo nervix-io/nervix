@@ -243,8 +243,8 @@ impl Runtime {
     }
 
     /// Copies the registry of the partition `unit` for the move `coordination`. The copy names every
-    /// decision made before it, one in progress included, and the owner makes none after it until
-    /// the move ends.
+    /// decision made before it, one in progress and the claim of a key included, and the owner makes
+    /// none after it until the move ends.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -264,6 +264,7 @@ impl Runtime {
             Some(service) => service.value().clone(),
             None => return Err(Report::new(BranchOwnershipError::Unavailable)),
         };
+        let _claiming = service.claims.lock().await;
         let Some(owner) = self.installed_partition_owner(&service).await else {
             return Err(Report::new(BranchOwnershipError::Unavailable));
         };

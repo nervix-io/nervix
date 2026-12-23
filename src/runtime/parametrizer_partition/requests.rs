@@ -14,6 +14,42 @@
 use super::*;
 
 impl Runtime {
+    /// The owner that decides a place request of `source` for `key`, checked against the request
+    /// each time its lock is taken for it.
+    async fn placing_owner<'service>(
+        &self,
+        service: &'service ParametrizerPartitionService,
+        key: &BranchKey,
+        source: &ClusterNodeName,
+    ) -> Result<InstalledOwner<'service>, RemoteOperationFailure> {
+        let subject = &service.subject;
+        let mut owner = self.partition_owner_for_request(service).await?;
+        // This node may have prepared a newer epoch than the source still runs.
+        // Validate against the requested service's layout, not the node's newest
+        // execution, while the old service remains available.
+        let belongs = service
+            .partitioning
+            .unit_of(&Some(key.clone()))
+            .is_ok_and(|unit| unit == subject.unit);
+        if !belongs {
+            return Err(RemoteOperationFailure::rejected(subject_failure(subject)));
+        }
+        if owner.table.is_draining(key) {
+            return Err(RemoteOperationFailure::not_ready(subject_failure(subject)));
+        }
+        // An HTTP or reingestor entry point can run on a node without a scheduled graph unit.
+        // Give that node the complete table once, then include it in later publications. Without
+        // this enrollment, each new key on that node fetches the growing table again.
+        if source != &service.scheduled_owner && owner.followers.enroll(source) {
+            tracing::info!(
+                ?source,
+                ?subject,
+                "enrolled branch entry point for owner publications"
+            );
+        }
+        Ok(owner)
+    }
+
     async fn answer_place_branch(
         &self,
         peer: &ClusterNodeName,
@@ -40,46 +76,59 @@ impl Runtime {
             .ok()
             .flatten()
             .ok_or_else(|| RemoteOperationFailure::rejected(subject_failure(&subject)))?;
-        let mut owner = self.partition_owner_for_request(&service).await?;
-        let owner = &mut *owner;
-        // This node may have prepared a newer epoch than the source still runs.
-        // Validate against the requested service's layout, not the node's newest
-        // execution, while the old service remains available.
-        let belongs = service
-            .partitioning
-            .unit_of(&Some(key.clone()))
-            .is_ok_and(|unit| unit == subject.unit);
-        if !belongs {
-            return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
+        let mut owner = self.placing_owner(&service, &key, &source).await?;
+        if !owner.placing_takes_turn(&key) {
+            return self
+                .place_and_publish(&service, &mut owner, &subject, key, accepted_at)
+                .await;
         }
-        if owner
-            .table
-            .branches
-            .get(&key)
-            .is_some_and(|entry| entry.draining)
-        {
-            return Err(RemoteOperationFailure::not_ready(subject_failure(&subject)));
-        }
-        // An HTTP or reingestor entry point can run on a node without a scheduled graph unit.
-        // Give that node the complete table once, then include it in later publications. Without
-        // this enrollment, each new key on that node fetches the growing table again.
-        if source != service.scheduled_owner && owner.followers.enroll(&source) {
-            tracing::info!(
-                ?source,
-                ?subject,
-                "enrolled branch entry point for owner publications"
-            );
-        }
-        let _backup_publication = self.backup_publication(&subject.domain);
-        if !owner.registry.contains_key(&key) {
+        // The partition that has to answer a claim may be asking this one for another key, and that
+        // answer takes the owner. So whoever has the turn leaves the owner free meanwhile.
+        drop(owner);
+        let turn = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "a new key waits for its partition's turn at most once per place request during the \
+             current repartition epoch",
+            service.claims.lock().await,
+        );
+        let former = nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "a new key makes at most one claim from its previous partition during the current \
+             repartition epoch",
+            self.claim_partition_key(&service, &turn, &key, Some(accepted_at)),
+        )
+        .await?;
+        let mut owner = self.placing_owner(&service, &key, &source).await?;
+        let placed = self
+            .place_and_publish(&service, &mut owner, &subject, key.clone(), accepted_at)
+            .await?;
+        drop(owner);
+        if let Some(former) = former {
+            // The owner keeps its mark until the former partition confirms, so its maintenance
+            // asks again.
             nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
-                "a new key makes at most one claim from its previous partition during the current \
-                 repartition epoch",
-                self.claim_partition_key(&service, owner, &key),
+                "a claimed key is forgotten by its previous partition at most once per place \
+                 request during the current repartition epoch",
+                self.forget_claimed_partition_key(&service, &turn, &key, former),
             )
-            .await?;
+            .await
+            .reported("have a claimed key's former partition forget it");
         }
+        Ok(placed)
+    }
+
+    /// Decides the branch of `key` in its partition's `owner`, and answers once every running
+    /// follower knows what that changed.
+    async fn place_and_publish(
+        &self,
+        service: &ParametrizerPartitionService,
+        owner: &mut ParametrizerPartition,
+        subject: &BranchPartitionSubject,
+        key: BranchKey,
+        accepted_at: Timestamp,
+    ) -> Result<BranchOwnershipAnswer, RemoteOperationFailure> {
+        let _backup_publication = self.backup_publication(&subject.domain);
         let placed = owner.place(key, accepted_at);
         if let Some(publication) = &placed.publication {
             // The route waits for the owner decision and its publication. The registry's
