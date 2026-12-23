@@ -186,7 +186,8 @@ impl StateOwner for RemoteStateOwner {
 pub(in crate::runtime) enum CatchUpRound {
     /// The task's first round, which learns everything the owner holds.
     First,
-    /// The owner's offer of a checkpoint or of what changed among the entity's branches.
+    /// The owner's offer of a checkpoint or of what changed among the entity's branches, or a sync
+    /// that finds this node's copy behind.
     Offered,
 }
 
@@ -217,11 +218,13 @@ impl Runtime {
         let announced = lifecycle.take_announcements();
         // An owner's offer of what changed among the entity's branches names its newest lifecycle
         // and how far its catalog reached, so a round it alone starts asks only for what this
-        // replica lacks of either. The first round and a round an offered checkpoint starts ask for
-        // both.
+        // replica lacks of either. The first round, a round an offered checkpoint starts and a round
+        // a sync wants ask for both.
         let offered = match round {
             CatchUpRound::First => None,
-            CatchUpRound::Offered if announced.lifecycle.is_some() => None,
+            CatchUpRound::Offered if announced.lifecycle.is_some() || announced.newest_wanted => {
+                None
+            }
             CatchUpRound::Offered => announced.changed,
         };
         let held_lifecycle = lifecycle.latest().map(|held| held.revision());

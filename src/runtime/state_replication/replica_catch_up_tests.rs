@@ -22,6 +22,7 @@ use super::{
     in_process_owner::{InProcessOwner, OwnerRequest},
     *,
 };
+use crate::runtime::branch_lifecycle_state::ChangedBranches;
 
 const DEDUPLICATOR: &str = "dedup_orders";
 
@@ -166,18 +167,31 @@ impl<State> CaughtUpReplica<State> {
         self.owner.take_requests()
     }
 
-    /// Leave with the replica's lifecycle the owner's offer of the entity's changes as the owner
-    /// holds them now: its newest lifecycle and how far its catalog reached.
-    fn offer_owner_changes(&self) {
+    /// What the owner offers of the entity's changes as it holds them now: its newest lifecycle and
+    /// how far its catalog reached.
+    fn owner_changes(&self) -> ChangedBranches {
         let owner = self
             .owner
             .runtime
             .branch_lifecycle(&self.branch_lru)
             .expect("the owner keeps the entity's lifecycle");
-        self.lifecycle.announce_branches_changed(
-            owner.latest().map(|held| held.revision()),
-            owner.catalog().cursor(),
-        );
+        ChangedBranches {
+            lifecycle: owner.latest().map(|held| held.revision()),
+            catalog: owner.catalog().cursor(),
+        }
+    }
+
+    /// Leave `offered`, which the owner offered of the entity's changes, with the replica's
+    /// lifecycle.
+    fn offer(&self, offered: ChangedBranches) {
+        self.lifecycle
+            .announce_branches_changed(offered.lifecycle, offered.catalog);
+    }
+
+    /// Leave with the replica's lifecycle the owner's offer of the entity's changes as the owner
+    /// holds them now.
+    fn offer_owner_changes(&self) {
+        self.offer(self.owner_changes());
     }
 
     /// The requests of a round that finds nothing to fetch.
@@ -388,6 +402,48 @@ async fn an_offer_of_the_entitys_changes_asks_only_for_what_the_replica_lacks() 
         "an offer of a newer catalog reads it and fetches the branch that changed, and asks for \
          no lifecycle the replica holds"
     );
+}
+
+/// An offer the owner made before it saved for a sync can reach the replica together with that
+/// sync, and the two then start one round. The offer names only what the replica holds already, so
+/// the round goes by what the sync wants and asks the owner for its newest state.
+#[nervix_primitives::test]
+async fn a_round_a_sync_wants_asks_the_owner_whatever_an_earlier_offer_names() {
+    for the_offer_arrives_first in [true, false] {
+        let mut replica = CaughtUpReplica::new(2);
+        replica.round().await;
+        let earlier = replica.owner_changes();
+        let saved = replica.revise(1);
+        assert!(saved > 0, "the branch published a new generation");
+        if the_offer_arrives_first {
+            replica.offer(earlier);
+        }
+        replica.lifecycle.ask_for_newest();
+        if !the_offer_arrives_first {
+            replica.offer(earlier);
+        }
+
+        let fetches_saved_branch = OwnerRequest::Checkpoint {
+            branch: replica.branches[1].clone(),
+            after_lsm: Some(0),
+        };
+        let mut asks_for_everything = replica.quiet_round();
+        asks_for_everything.push(fetches_saved_branch.clone());
+        assert_eq!(
+            replica.offered_round().await,
+            asks_for_everything,
+            "the round reads the owner's newest list and catalog, and fetches the branch that was \
+             saved"
+        );
+
+        replica.offer_owner_changes();
+        assert_eq!(
+            replica.offered_round().await,
+            vec![fetches_saved_branch],
+            "the next round goes by its offer again, and only looks at the branch this node \
+             refused to install"
+        );
+    }
 }
 
 #[nervix_primitives::test]

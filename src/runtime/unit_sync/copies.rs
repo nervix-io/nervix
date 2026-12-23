@@ -266,10 +266,7 @@ impl FollowedCopy<'_> {
             let brought_nothing = woken_at.as_ref() == Some(&reading);
             if !brought_nothing {
                 for placement in &wanted {
-                    self.runtime
-                        .inner
-                        .state_replication_routing
-                        .with_replication(placement, |replication| replication.announced());
+                    self.runtime.ask_owner_for_newest(placement);
                 }
                 woken_at = Some(reading);
             }
@@ -356,6 +353,20 @@ impl Runtime {
             announce(UnitCopyStatus::Held);
             signals.changed().await;
         }
+    }
+
+    /// Have the task that keeps this server's copy at `placement` ask the unit's owner for its newest
+    /// state.
+    fn ask_owner_for_newest(&self, placement: &RuntimeStatePlacement) {
+        // The task that copies the branches asks for nothing that the owner's last offer says this
+        // server holds, and that offer may be older than what the sync waits for.
+        if let Some(list) = self.branch_lifecycle(placement) {
+            list.ask_for_newest();
+            return;
+        }
+        self.inner
+            .state_replication_routing
+            .with_replication(placement, |replication| replication.announced());
     }
 
     /// The copy that this server, `server`, keeps of the unit `request` names, or nothing while it

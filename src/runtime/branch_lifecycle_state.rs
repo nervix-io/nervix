@@ -257,6 +257,9 @@ pub(super) struct AnnouncedCheckpoints {
     pub(super) branches: HashMap<Option<BranchKey>, AnnouncedCheckpoint>,
     /// The newest offer of what changed among the entity's branches, when the owner made one.
     pub(super) changed: Option<ChangedBranches>,
+    /// Whether a sync wants the newest of everything the owner holds of the entity. An offer names
+    /// what the owner held when it made it, so it does not say what such a round has to ask for.
+    pub(super) newest_wanted: bool,
 }
 
 /// An owner's offer of what changed among the branches of an entity: the newest lifecycle revision
@@ -482,6 +485,14 @@ impl ReplicatedBranchLifecycle {
                 announced.changed = Some(offered);
             }
         }
+        self.replication.announced();
+    }
+
+    /// Have the replica task ask the owner for the newest of everything it holds of the entity, and
+    /// wake it. A sync wants that once the owner saved: an offer the owner made before may arrive
+    /// after the sync did, and names nothing of what was saved.
+    pub(super) fn ask_for_newest(&self) {
+        self.announcements().newest_wanted = true;
         self.replication.announced();
     }
 

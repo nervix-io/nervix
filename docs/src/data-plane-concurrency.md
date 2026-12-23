@@ -2330,13 +2330,15 @@ whose earlier step failed.
 The owner offers what changed among an entity's branches through one task for the entity, woken by
 every change of its catalog. It offers each replica that takes the entity's offers the newest
 lifecycle revision and how far the catalog reached, at most once every publication interval, and an
-entity whose branches do not change holds no timer. A round that such an offer alone starts asks
-the owner for the lifecycle only when this replica holds an older one, and reads the catalog only
-when its cursor is behind the one offered, so an offer of nothing new costs one message. The task reads what this node holds of a branch once, from its own copy,
-and keeps that current itself. A round in which no branch changed therefore sends two requests to
-the owner, reaches no shared map for any branch on either node, and does no work per branch, however
-many branches the entity has. The branches that changed are fetched and installed at most 16 at a
-time.
+entity whose branches do not change holds no timer. A round that such an offer alone starts asks the
+owner for the lifecycle only when this replica holds an older one, and reads the catalog only when
+its cursor is behind the one offered, so an offer of nothing new costs one message. A round that a
+sync wants asks for both whatever was offered, because an offer made before the owner saved for the
+sync can arrive together with it and names nothing of what was saved. The task reads what this node
+holds of a branch once, from its own copy, and keeps that current itself. A round in which no branch
+changed therefore sends two requests to the owner, reaches no shared map for any branch on either
+node, and does no work per branch, however many branches the entity has. The branches that changed
+are fetched and installed at most 16 at a time.
 
 The owner's announcements of the entity's lifecycle and branch checkpoints are left with the
 entity's lifecycle handle on the replica, the newest one of each, under a short lock that belongs to
@@ -2422,12 +2424,13 @@ the follower subscribes to the rounds first, compares, and then wakes the tasks,
 always comes after its subscription.
 
 While the copy is behind, the follower wakes the unit's replica tasks, as an offer of the owner
-does, and looks again after each round one of them finishes. While rounds bring something, the next
-follows at once. A round that brought nothing failed, and nothing announces when it would succeed,
-so it is repeated after `--runtime-state-publication-interval`, the pace at which an owner offers
-new states. The follower holds that timer only while it owes such a retry. It wakes no task whose
-offers the replica [declines](#checkpoint-replication), because the owner offers its newest state
-again once the replica takes offers.
+does, and has the task of the branches ask for the owner's newest list and catalog whatever the
+owner offered last. It looks again after each round one of them finishes. While rounds bring
+something, the next follows at once. A round that brought nothing failed, and nothing announces when
+it would succeed, so it is repeated after `--runtime-state-publication-interval`, the pace at which
+an owner offers new states. The follower holds that timer only while it owes such a retry. It wakes
+no task whose offers the replica [declines](#checkpoint-replication), because the owner offers its
+newest state again once the replica takes offers.
 
 Once the copy is complete, the follower ends its subscription to the rounds and, for a durable
 level, forces the store to disk once. The copy stays complete for as long as the node keeps it,
