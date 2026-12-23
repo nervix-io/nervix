@@ -171,6 +171,8 @@ declare -A scenario_verdict_symptoms=(
     [stopped-requests]='statement-refused stop-reported-cut failed-answers unknown-answers
         unanswered-requests unexpected-answers duplicate-records missing-records changed-records
         unexpected-records'
+    [iceberg-commit-drop]='committed-records-refused unanswered-posts unexpected-answers missing-records
+        duplicate-records drop-refused committed-records-discarded'
     [inferencer-errors]='inferencer-scores inferencer-audit inferencer-error-duplicates
         inferencer-error-records negative-acknowledgements emitter-failures'
     [credential-renewal]='reload-outcome-missing reload-outcome-repeated unchanged-reload-changed
@@ -318,6 +320,9 @@ while [[ "$#" -gt 0 ]]; do
                 overall_timeout=1200
             elif [[ "${scenario}" == stopped-requests ]]; then
                 record_count=1000
+            elif [[ "${scenario}" == iceberg-commit-drop ]]; then
+                # The paced load must outlast the destination's start and the commit's wait.
+                record_count=300
                 overall_timeout=1200
             elif [[ "${scenario}" == capability-roll || "${scenario}" == parameter-return \
                 || "${scenario}" == parameter-live || "${scenario}" == prerequisite-refusal \
@@ -617,7 +622,7 @@ if [[ "${scenario}" == binding-endpoints && -z "${binding_image_ref}" ]]; then
 fi
 case "${scenario}" in
     baseline | rolling-restart | leader-crash | follower-crash | ingestor-owner-crash | ingestor-instances-owner-crash | emitter-owner-crash | pause-resume | partition-recovery | degraded-links | backup | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | graceful-stop | stopped-intake | alteration-handover | key-failures) ;;
-    correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | surviving-copy | reset-guest-copy | missing-copy | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | acknowledgements | inferencer-errors) ;;
+    correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | surviving-copy | reset-guest-copy | missing-copy | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | iceberg-commit-drop | acknowledgements | inferencer-errors) ;;
     capability-roll | parameter-return | parameter-live | prerequisite-refusal | repartition | credential-renewal) ;;
     *) setup_error "unknown scenario: ${scenario}" ;;
 esac
@@ -700,7 +705,7 @@ case "${repartition_state_replicas}" in
 esac
 case "${scenario}" in
     stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | alteration-handover | key-failures) recovery_scenario=true ;;
-    correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | surviving-copy | reset-guest-copy | missing-copy | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | acknowledgements | inferencer-errors) recovery_scenario=true ;;
+    correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | surviving-copy | reset-guest-copy | missing-copy | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | iceberg-commit-drop | acknowledgements | inferencer-errors) recovery_scenario=true ;;
     repartition | credential-renewal) recovery_scenario=true ;;
 esac
 if [[ "${node_settings_scenario}" == true ]]; then
@@ -732,9 +737,9 @@ esac
 # renewal only signals its nodes, through Docker itself.
 uses_pumba=true
 case "${scenario}" in
-    baseline | backup | backup-cycles | restore-fresh-cluster | restore-volume | stopped-intake | alteration-handover | key-failures | correlator-comparison | window-result | paused-endpoint | stopped-requests | parameter-live | acknowledgements | inferencer-errors | credential-renewal) uses_pumba=false ;;
+    baseline | backup | backup-cycles | restore-fresh-cluster | restore-volume | stopped-intake | alteration-handover | key-failures | correlator-comparison | window-result | paused-endpoint | stopped-requests | iceberg-commit-drop | parameter-live | acknowledgements | inferencer-errors | credential-renewal) uses_pumba=false ;;
 esac
-if [[ "${scenario}" != baseline && "${scenario}" != backup && "${scenario}" != backup-cycles && "${scenario}" != rolling-restart && "${scenario}" != leader-crash && "${scenario}" != cluster-restart && "${scenario}" != stateful && "${scenario}" != endpoints && "${scenario}" != binding-endpoints && "${scenario}" != lifetimes && "${scenario}" != domain-time && "${scenario}" != stopped-intake && "${scenario}" != alteration-handover && "${scenario}" != correlator-comparison && "${scenario}" != returning-branch && "${scenario}" != moved-branch && "${scenario}" != paused-endpoint && "${scenario}" != stopped-requests && "${node_count}" != 3 ]]; then
+if [[ "${scenario}" != baseline && "${scenario}" != backup && "${scenario}" != backup-cycles && "${scenario}" != rolling-restart && "${scenario}" != leader-crash && "${scenario}" != cluster-restart && "${scenario}" != stateful && "${scenario}" != endpoints && "${scenario}" != binding-endpoints && "${scenario}" != lifetimes && "${scenario}" != domain-time && "${scenario}" != stopped-intake && "${scenario}" != alteration-handover && "${scenario}" != correlator-comparison && "${scenario}" != returning-branch && "${scenario}" != moved-branch && "${scenario}" != paused-endpoint && "${scenario}" != stopped-requests && "${scenario}" != iceberg-commit-drop && "${node_count}" != 3 ]]; then
     setup_error "${scenario} requires --nodes 3"
 fi
 case "${scenario}" in
@@ -1027,6 +1032,14 @@ export CHAOS_PYTHON_IMAGE="${chaos_python_image}"
 # Compose validates even inactive services; the binding profile is enabled only with its image.
 export CHAOS_BINDING_IMAGE="${image_ref}"
 export CHAOS_POSTGRES_IMAGE="${chaos_postgres_image}"
+export CHAOS_OBJECT_STORE_IMAGE="${chaos_object_store_image}"
+export CHAOS_AWS_CLI_IMAGE="${chaos_aws_cli_image}"
+export CHAOS_ICEBERG_CATALOG_IMAGE="${chaos_iceberg_catalog_image}"
+export CHAOS_STORAGE_IMAGE="${chaos_storage_image}"
+# The filesystems storage-faults.sh prepares for the nodes' temporary files, one directory each,
+# which the iceberg-commit-drop overlay binds into its node.
+staging_dir="${artifact_dir}/storage"
+export CHAOS_STAGING_DIR="${staging_dir}"
 export CHAOS_LOAD_FILE="${artifact_dir}/fixtures/input.ndjson"
 export CHAOS_TRAFFIC_DIR="${artifact_dir}/traffic"
 export CHAOS_SCRIPT_DIR="${script_dir}"
@@ -1051,7 +1064,7 @@ case "${scenario}" in
         # One record every two seconds keeps the bounded fixture flowing through all four cases.
         load_interval_ms=2000
         ;;
-    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | repartition | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | surviving-copy | reset-guest-copy | missing-copy | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | inferencer-errors | capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal)
+    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | repartition | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | surviving-copy | reset-guest-copy | missing-copy | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | iceberg-commit-drop | inferencer-errors | capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal)
         # One record a second keeps the bounded fixture flowing through the slowest case.
         load_interval_ms=1000
         ;;
@@ -1360,6 +1373,8 @@ elif [[ "${scenario}" == paused-endpoint ]]; then
     compose_args+=(--profile paused-endpoint)
 elif [[ "${scenario}" == stopped-requests ]]; then
     compose_args+=(--profile stopped-requests)
+elif [[ "${scenario}" == iceberg-commit-drop ]]; then
+    compose_args+=(--file "${script_dir}/compose.iceberg-commit-drop.yaml" --profile iceberg-commit-drop)
 elif [[ "${scenario}" == binding-endpoints ]]; then
     compose_args+=(--profile binding)
 elif [[ "${scenario}" == lifetimes ]]; then
@@ -1716,6 +1731,19 @@ finish() {
         chaos_verifier_end "${artifact_dir}/diagnostics/verifier-self-test" \
             || printf 'cleanup could not remove what the verifier self-check left; see diagnostics/verifier-self-test/cleanup\n' >&2
     fi
+    if [[ "${scenario}" == iceberg-commit-drop ]]; then
+        # A frozen filesystem holds every process that writes to it, so every node's staging is thawed
+        # before anything else reads or stops the nodes. cleanup.sh unmounts it once the nodes are gone.
+        if [[ -n "${iceberg_drop_pid:-}" ]]; then
+            kill "${iceberg_drop_pid}" 2>/dev/null
+            wait "${iceberg_drop_pid}" 2>/dev/null
+        fi
+        timeout --foreground --kill-after=5s 90s "${script_dir}/storage-faults.sh" heal --run-id "${run_id}" \
+            --image "${CHAOS_STORAGE_IMAGE}" --directory "${staging_dir}" \
+            --output "${artifact_dir}/diagnostics/storage-heal.txt" \
+            >"${artifact_dir}/diagnostics/storage-heal-status.txt" 2>&1 \
+            || printf 'the staging of a node could not be thawed; see diagnostics/storage-heal.txt\n' >&2
+    fi
     if [[ "${scenario}" == mixed-instability ]]; then
         # The sampler and every pause the controller still waits for end before anything is healed.
         if declare -F mixed_stop_sampler >/dev/null; then
@@ -1981,7 +2009,8 @@ finish() {
             || "${scenario}" == correlator-comparison || "${scenario}" == window-result || "${scenario}" == window-terminal || "${scenario}" == returning-branch || "${scenario}" == moved-branch \
             || "${scenario}" == surviving-copy || "${scenario}" == reset-guest-copy \
             || "${scenario}" == missing-copy || "${scenario}" == relocated-chain || "${scenario}" == paused-endpoint \
-            || "${scenario}" == stopped-requests || "${scenario}" == inferencer-errors ]]; then
+            || "${scenario}" == stopped-requests || "${scenario}" == iceberg-commit-drop \
+            || "${scenario}" == inferencer-errors ]]; then
             # These runs take no option beyond their records and what an alteration replaces;
             # window-terminal's restart is part of the scenario. An expected failure is part of their
             # reproduction.
@@ -2167,7 +2196,7 @@ finish() {
             done
             local case_directory
             for case_directory in stale former-owner restart stateful repartition endpoints lifetimes domain-time mixed graceful-stop \
-                stopped-intake alteration-handover key-failures correlator-comparison window-result window-terminal returning-branch moved-branch surviving-copy reset-guest-copy missing-copy observed-handoff relocated-chain paused-endpoint stopped-requests inferencer-errors capability-roll parameter-return \
+                stopped-intake alteration-handover key-failures correlator-comparison window-result window-terminal returning-branch moved-branch surviving-copy reset-guest-copy missing-copy observed-handoff relocated-chain paused-endpoint stopped-requests iceberg-commit-drop inferencer-errors capability-roll parameter-return \
                 parameter-live prerequisite-refusal credential-renewal; do
                 [[ -d "${artifact_dir}/${case_directory}" ]] || continue
                 while IFS= read -r evidence_path; do
@@ -2682,9 +2711,16 @@ if [[ "${uses_pumba}" == true ]]; then
     pumba_image_id="${tool_image_ids[pumba]}"
 fi
 if [[ "${scenario}" == endpoints || "${scenario}" == paused-endpoint || "${scenario}" == stopped-requests \
+    || "${scenario}" == iceberg-commit-drop \
     || ( "${scenario}" == leader-crash && "${node_count}" == "3" ) \
     || "${scenario}" == credential-renewal ]]; then
     resolve_tool_image python "${CHAOS_PYTHON_IMAGE}"
+fi
+if [[ "${scenario}" == iceberg-commit-drop ]]; then
+    resolve_tool_image object_store "${CHAOS_OBJECT_STORE_IMAGE}"
+    resolve_tool_image aws_cli "${CHAOS_AWS_CLI_IMAGE}"
+    resolve_tool_image iceberg_catalog "${CHAOS_ICEBERG_CATALOG_IMAGE}"
+    resolve_tool_image storage "${CHAOS_STORAGE_IMAGE}"
 fi
 if [[ -n "${binding_image_ref}" ]]; then
     command -v python3 >/dev/null || setup_error 'the binding verifier requires Python 3'
@@ -2802,6 +2838,32 @@ if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || 
         fi
         setup_error "network fault preflight failed: ${network_preflight_reason}; see ${artifact_dir}/diagnostics/network-preflight.txt and network-preflight/"
     fi
+fi
+if [[ "${scenario}" == iceberg-commit-drop ]]; then
+    # The storage stall must take effect on this worker: a privileged helper mounts a loop-backed
+    # filesystem that the host and an unprivileged container then see, and a removal there waits
+    # while it is frozen and completes once it is thawed.
+    run_bounded 180 "${script_dir}/storage-faults.sh" preflight --run-id "${run_id}" \
+        --image "${tool_image_ids[storage]}" --probe "${tool_image_ids[probe]}" \
+        --directory "${staging_dir}" --output "${artifact_dir}/diagnostics/storage-preflight" \
+        >"${artifact_dir}/diagnostics/storage-preflight.txt" 2>&1 \
+        || setup_error "storage fault preflight failed; see ${artifact_dir}/diagnostics/storage-preflight.txt and storage-preflight/"
+    # Each node's temporary directory belongs to the user the image runs its server as.
+    storage_owner="$(run_bounded 30 docker run --rm --network none --label "io.nervix.chaos.run=${run_id}" \
+        --label io.nervix.chaos.role=admin --entrypoint /bin/sh "${image_id}" -c 'printf "%s:%s\n" "$(id -u)" "$(id -g)"')" \
+        || setup_error 'the user of the Nervix image could not be read'
+    [[ "${storage_owner}" =~ ^[0-9]+:[0-9]+$ ]] || setup_error "the Nervix image runs as '${storage_owner}', not a numeric user"
+    storage_hosts=(nervix-1)
+    if [[ "${node_count}" == "3" ]]; then
+        storage_hosts+=(nervix-2 nervix-3)
+    fi
+    for storage_host in "${storage_hosts[@]}"; do
+        run_bounded 180 "${script_dir}/storage-faults.sh" prepare --run-id "${run_id}" \
+            --image "${tool_image_ids[storage]}" --directory "${staging_dir}" --name "${storage_host}" \
+            --owner "${storage_owner}" --output "${artifact_dir}/diagnostics/storage-prepare-${storage_host}.txt" \
+            >>"${artifact_dir}/diagnostics/storage-prepare.txt" 2>&1 \
+            || setup_error "the temporary-file storage of ${storage_host} could not be prepared; see ${artifact_dir}/diagnostics/storage-prepare.txt"
+    done
 fi
 
 update_manifest '.status = "running"'
@@ -3499,6 +3561,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=stopped-requests-scenario.sh
         source "${script_dir}/stopped-requests-scenario.sh"
         run_stopped_requests
+    elif [[ "${scenario}" == iceberg-commit-drop ]]; then
+        # shellcheck source=iceberg-commit-drop-scenario.sh
+        source "${script_dir}/iceberg-commit-drop-scenario.sh"
+        run_iceberg_commit_drop
     elif [[ "${scenario}" == acknowledgements ]]; then
         # shellcheck source=acknowledgements-scenario.sh
         source "${script_dir}/acknowledgements-scenario.sh"
@@ -3619,18 +3685,18 @@ observed_count="$(wc -l <"${artifact_dir}/traffic/observed-output.ndjson")"
 phase "external ledger verification"
 ledger_args=()
 # The graceful stop, stopped intake, alteration handover, key failures, correlator comparison,
-# inferencer errors, window result, observed handoff, paused endpoint and stopped requests
-# scenarios use their own
-# domains, so their baseline paths keep a strict ledger. The
-# node-settings scenarios crash no node. Their graceful stops or parameter changes retain
-# every accepted payload, so their ledger is strict too, as is a credential renewal's, which only
-# retires connections.
+# inferencer errors, window result, observed handoff, paused endpoint, stopped requests and Iceberg
+# commit drop scenarios use their own domains, so their baseline paths keep a strict ledger. The
+# node-settings scenarios crash no node. Their graceful stops or parameter changes retain every
+# accepted payload, so their ledger is strict too, as is a credential renewal's, which only retires
+# connections.
 if [[ "${scenario}" == *-crash || "${scenario}" == pause-resume || "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${backup_graph}" == true || "${recovery_scenario}" == true ]] \
     && [[ "${scenario}" != graceful-stop && "${scenario}" != stopped-intake \
         && "${scenario}" != alteration-handover && "${scenario}" != key-failures \
         && "${scenario}" != correlator-comparison && "${scenario}" != window-result \
         && "${scenario}" != inferencer-errors && "${scenario}" != observed-handoff \
         && "${scenario}" != paused-endpoint && "${scenario}" != stopped-requests \
+        && "${scenario}" != iceberg-commit-drop \
         && "${node_settings_scenario}" != true \
         && "${scenario}" != credential-renewal ]]; then
     ledger_args+=(--allow-replay-duplicates)

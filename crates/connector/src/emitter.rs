@@ -1335,6 +1335,13 @@ pub trait EmitterLifecycle: Send {
     /// for a retry or a drain, which commit whatever is staged without waiting for the cadence or
     /// reading the domain clock. A emitter that writes each batch as it arrives stages nothing and has
     /// nothing to commit.
+    ///
+    /// The host can end the call at any wait, as a drop or a stop deadline does. Once the
+    /// destination has applied rows, the emitter resolves their acknowledgements, stops counting
+    /// them as staged and keeps their report before it waits for anything else, such as the
+    /// removal of a local file: a drop then neither leaves them unanswered nor releases them
+    /// through [`EmitterLifecycle::release_staged_as_done`], and the next call that succeeds
+    /// reports them.
     async fn commit(&mut self) -> EmitterWriteResult<Option<EmitterCommitReport>> {
         Ok(None)
     }
