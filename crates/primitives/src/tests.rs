@@ -14,6 +14,11 @@ mod families;
 mod findings;
 #[cfg(all(feature = "native", not(feature = "loom")))]
 mod notification;
+#[cfg(all(
+    feature = "native",
+    not(any(feature = "loom", feature = "shuttle", feature = "turmoil"))
+))]
+mod panic_endpoint;
 #[cfg(all(feature = "native", feature = "shuttle", not(feature = "loom")))]
 mod shuttle_races;
 #[cfg(all(feature = "native", feature = "turmoil"))]
@@ -240,14 +245,20 @@ mod ordinary {
             crate::sync::blocking::OnceLock<u8>,
             std::sync::OnceLock<u8>,
         >());
-        assert!(is_same_type::<
-            crate::task::JoinHandle<u8>,
-            tokio::task::JoinHandle<u8>,
-        >());
-        assert!(is_same_type::<
-            crate::task::AbortOnDropHandle<u8>,
-            tokio_util::task::AbortOnDropHandle<u8>,
-        >());
+        // The task join is the one adaptation: a newtype over the runtime's own handle, which a
+        // join completing reads once and which adds no field or allocation.
+        assert_eq!(
+            size_of::<crate::task::JoinHandle<u8>>(),
+            size_of::<tokio::task::JoinHandle<u8>>()
+        );
+        assert_eq!(
+            size_of::<crate::task::AbortOnDropHandle<u8>>(),
+            size_of::<tokio_util::task::AbortOnDropHandle<u8>>()
+        );
+        assert_eq!(
+            size_of::<crate::task::JoinSet<u8>>(),
+            size_of::<tokio::task::JoinSet<u8>>()
+        );
         assert!(is_same_type::<
             crate::runtime::Runtime,
             tokio::runtime::Runtime,
@@ -456,6 +467,14 @@ mod ordinary {
         super::tasks::abort_on_drop_handles_end_their_tasks().await;
     }
 
+    /// A task's panic re-raises in the task that joins it, on the multi-threaded runtime a node
+    /// runs.
+    #[cfg(feature = "native")]
+    #[crate::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_joined_panic_re_raises_in_the_awaiting_task() {
+        super::tasks::a_joined_panic_re_raises_in_the_awaiting_task().await;
+    }
+
     /// Tokio keeps a cooperative budget, so the control shows the pass spends it before the
     /// unconstrained pass reads every value it would refuse.
     #[cfg(feature = "native")]
@@ -561,10 +580,11 @@ mod shuttle_mode {
             crate::sync::blocking::mpsc::Sender<u8>,
             shuttle::sync::mpsc::Sender<u8>,
         >());
-        assert!(is_same_type::<
-            crate::task::JoinHandle<u8>,
-            shuttle_tokio::task::JoinHandle<u8>,
-        >());
+        // The task join wraps the modeled runtime's own handle, as it wraps Tokio's in every build.
+        assert_eq!(
+            size_of::<crate::task::JoinHandle<u8>>(),
+            size_of::<shuttle_tokio::task::JoinHandle<u8>>()
+        );
         assert!(is_same_type::<
             crate::runtime::Runtime,
             shuttle_tokio::runtime::Runtime,
@@ -786,10 +806,11 @@ mod loom_mode {
             crate::sync::blocking::Mutex<u8>,
             parking_lot::Mutex<u8>,
         >());
-        assert!(is_same_type::<
-            crate::task::JoinHandle<u8>,
-            tokio::task::JoinHandle<u8>,
-        >());
+        // The task join wraps Tokio's own handle, as it does in every build.
+        assert_eq!(
+            size_of::<crate::task::JoinHandle<u8>>(),
+            size_of::<tokio::task::JoinHandle<u8>>()
+        );
         assert!(is_same_type::<
             crate::collections::DashMap<u8, u8>,
             dashmap::DashMap<u8, u8>,

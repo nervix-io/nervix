@@ -91,18 +91,25 @@ fn producer_open<'local>(
     bytes: jlong,
     token: jlong,
 ) -> Result<jlong, crate::error::Error> {
-    let (batches, bytes) = credit(batches, bytes)?;
-    let domain = domain.try_to_string(env)?;
-    let name = name.try_to_string(env)?;
-    let producer = host::Producer::open(
-        value!(session).session()?,
-        &domain,
-        &name,
-        value!(fields).fields()?,
-        ClientProducerLimits { batches, bytes },
-        cancel!(token),
-    )?;
-    Ok(Value::Producer(Arc::new(producer)).into_handle())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(session) },
+        || {
+            let (batches, bytes) = credit(batches, bytes)?;
+            let domain = domain.try_to_string(env)?;
+            let name = name.try_to_string(env)?;
+            let producer = host::Producer::open(
+                value!(session).session()?,
+                &domain,
+                &name,
+                value!(fields).fields()?,
+                ClientProducerLimits { batches, bytes },
+                cancel!(token),
+            )?;
+            Ok(Value::Producer(Arc::new(producer)).into_handle())
+        },
+    )
 }
 native!(
     consumer_open(
@@ -132,18 +139,25 @@ fn consumer_open<'local>(
     bytes: jlong,
     token: jlong,
 ) -> Result<jlong, crate::error::Error> {
-    let (batches, bytes) = credit(batches, bytes)?;
-    let domain = domain.try_to_string(env)?;
-    let name = name.try_to_string(env)?;
-    let consumer = host::Consumer::open(
-        value!(session).session()?,
-        &domain,
-        &name,
-        value!(fields).fields()?,
-        ClientConsumerLimits { batches, bytes },
-        cancel!(token),
-    )?;
-    Ok(Value::Consumer(Arc::new(consumer)).into_handle())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(session) },
+        || {
+            let (batches, bytes) = credit(batches, bytes)?;
+            let domain = domain.try_to_string(env)?;
+            let name = name.try_to_string(env)?;
+            let consumer = host::Consumer::open(
+                value!(session).session()?,
+                &domain,
+                &name,
+                value!(fields).fields()?,
+                ClientConsumerLimits { batches, bytes },
+                cancel!(token),
+            )?;
+            Ok(Value::Consumer(Arc::new(consumer)).into_handle())
+        },
+    )
 }
 native!(producer_schema(handle: long) -> long);
 
@@ -152,7 +166,12 @@ fn producer_schema<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jlong, crate::error::Error> {
-    Ok(Value::Schema(value!(handle).producer()?.schema().clone()).into_handle())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || Ok(Value::Schema(value!(handle).producer()?.schema().clone()).into_handle()),
+    )
 }
 native!(consumer_schema(handle: long) -> long);
 
@@ -161,7 +180,12 @@ fn consumer_schema<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jlong, crate::error::Error> {
-    Ok(Value::Schema(value!(handle).consumer()?.schema().clone()).into_handle())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || Ok(Value::Schema(value!(handle).consumer()?.schema().clone()).into_handle()),
+    )
 }
 native!(producer_state(handle: long) -> int);
 
@@ -170,7 +194,12 @@ fn producer_state<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jint, crate::error::Error> {
-    Ok(marshal::endpoint_state(value!(handle).producer()?.state()))
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || Ok(marshal::endpoint_state(value!(handle).producer()?.state())),
+    )
 }
 native!(consumer_state(handle: long) -> int);
 
@@ -179,7 +208,12 @@ fn consumer_state<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jint, crate::error::Error> {
-    Ok(marshal::endpoint_state(value!(handle).consumer()?.state()))
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || Ok(marshal::endpoint_state(value!(handle).consumer()?.state())),
+    )
 }
 native!(producer_admission(handle: long) -> int);
 
@@ -188,7 +222,12 @@ fn producer_admission<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jint, crate::error::Error> {
-    Ok(marshal::admission(value!(handle).producer()?.admission()))
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || Ok(marshal::admission(value!(handle).producer()?.admission())),
+    )
 }
 native!(producer_reopen(handle: long) -> [int]);
 
@@ -197,7 +236,12 @@ fn producer_reopen<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jni::objects::JIntArray<'local>, crate::error::Error> {
-    reopen(env, value!(handle).producer()?.reopen())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || reopen(env, value!(handle).producer()?.reopen()),
+    )
 }
 native!(consumer_reopen(handle: long) -> [int]);
 
@@ -206,7 +250,12 @@ fn consumer_reopen<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jni::objects::JIntArray<'local>, crate::error::Error> {
-    reopen(env, value!(handle).consumer()?.reopen())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || reopen(env, value!(handle).consumer()?.reopen()),
+    )
 }
 native!(producer_description(handle: long) -> JObject);
 
@@ -215,24 +264,31 @@ fn producer_description<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jni::objects::JObject<'local>, crate::error::Error> {
-    let d = value!(handle).producer()?.description();
-    let window = host::Window::from(d.policy.window);
-    description(
-        env,
-        &[
-            d.generation.cast_signed(),
-            i64::from(d.grant.batches.get()),
-            d.grant.bytes.get().cast_signed(),
-            i64::from(d.grant.max_batch_rows.get()),
-            d.grant.max_batch_bytes.get().cast_signed(),
-            i64::from(marshal::window(window.kind)),
-            window.outstanding.cast_signed(),
-            host::nanos(d.policy.ack_timeout).cast_signed(),
-            host::nanos(d.policy.retry_backoff).cast_signed(),
-            host::nanos(d.policy.retry_max_backoff).cast_signed(),
-        ],
-        d.contract.as_digest(),
-        Some(&d.attachment.to_string()),
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let d = value!(handle).producer()?.description();
+            let window = host::Window::from(d.policy.window);
+            description(
+                env,
+                &[
+                    d.generation.cast_signed(),
+                    i64::from(d.grant.batches.get()),
+                    d.grant.bytes.get().cast_signed(),
+                    i64::from(d.grant.max_batch_rows.get()),
+                    d.grant.max_batch_bytes.get().cast_signed(),
+                    i64::from(marshal::window(window.kind)),
+                    window.outstanding.cast_signed(),
+                    host::nanos(d.policy.ack_timeout).cast_signed(),
+                    host::nanos(d.policy.retry_backoff).cast_signed(),
+                    host::nanos(d.policy.retry_max_backoff).cast_signed(),
+                ],
+                d.contract.as_digest(),
+                Some(&d.attachment.to_string()),
+            )
+        },
     )
 }
 native!(consumer_description(handle: long) -> JObject);
@@ -242,24 +298,31 @@ fn consumer_description<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jni::objects::JObject<'local>, crate::error::Error> {
-    let d = value!(handle).consumer()?.description();
-    let window = host::Window::from(d.window);
-    description(
-        env,
-        &[
-            d.generation.cast_signed(),
-            i64::from(d.granted.batches.get()),
-            d.granted.bytes.get().cast_signed(),
-            i64::from(d.max_batch_rows),
-            d.max_batch_bytes.cast_signed(),
-            i64::from(marshal::window(window.kind)),
-            window.outstanding.cast_signed(),
-            host::nanos(d.ack_timeout).cast_signed(),
-            host::nanos(d.retry_backoff).cast_signed(),
-            host::nanos(d.retry_max_backoff).cast_signed(),
-        ],
-        d.contract.as_digest(),
-        None,
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let d = value!(handle).consumer()?.description();
+            let window = host::Window::from(d.window);
+            description(
+                env,
+                &[
+                    d.generation.cast_signed(),
+                    i64::from(d.granted.batches.get()),
+                    d.granted.bytes.get().cast_signed(),
+                    i64::from(d.max_batch_rows),
+                    d.max_batch_bytes.cast_signed(),
+                    i64::from(marshal::window(window.kind)),
+                    window.outstanding.cast_signed(),
+                    host::nanos(d.ack_timeout).cast_signed(),
+                    host::nanos(d.retry_backoff).cast_signed(),
+                    host::nanos(d.retry_max_backoff).cast_signed(),
+                ],
+                d.contract.as_digest(),
+                None,
+            )
+        },
     )
 }
 native!(producer_submit(handle: long, batch: long, token: long) -> long);
@@ -271,10 +334,17 @@ fn producer_submit<'local>(
     batch: jlong,
     token: jlong,
 ) -> Result<jlong, crate::error::Error> {
-    Ok(value!(handle)
-        .producer()?
-        .submit(value!(batch).batch()?, cancel!(token))?
-        .cast_signed())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            Ok(value!(handle)
+                .producer()?
+                .submit(value!(batch).batch()?, cancel!(token))?
+                .cast_signed())
+        },
+    )
 }
 native!(producer_submit_ipc(handle: long, ipc: [byte], token: long) -> long);
 
@@ -285,11 +355,18 @@ fn producer_submit_ipc<'local>(
     ipc: jni::objects::JByteArray<'local>,
     token: jlong,
 ) -> Result<jlong, crate::error::Error> {
-    let ipc = env.convert_byte_array(ipc)?;
-    Ok(value!(handle)
-        .producer()?
-        .submit_ipc(&ipc, cancel!(token))?
-        .cast_signed())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let ipc = env.convert_byte_array(ipc)?;
+            Ok(value!(handle)
+                .producer()?
+                .submit_ipc(&ipc, cancel!(token))?
+                .cast_signed())
+        },
+    )
 }
 native!(producer_rejoin(handle: long, id: long, token: long) -> long);
 
@@ -300,10 +377,17 @@ fn producer_rejoin<'local>(
     id: jlong,
     token: jlong,
 ) -> Result<jlong, crate::error::Error> {
-    let outcome = value!(handle)
-        .producer()?
-        .rejoin(id.cast_unsigned(), cancel!(token))?;
-    Ok(Value::Submission(Arc::new(outcome)).into_handle())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let outcome = value!(handle)
+                .producer()?
+                .rejoin(id.cast_unsigned(), cancel!(token))?;
+            Ok(Value::Submission(Arc::new(outcome)).into_handle())
+        },
+    )
 }
 native!(producer_release(handle: long, id: long) -> long);
 
@@ -313,10 +397,15 @@ fn producer_release<'local>(
     handle: jlong,
     id: jlong,
 ) -> Result<jlong, crate::error::Error> {
-    match value!(handle).producer()?.release(id.cast_unsigned())? {
-        Some(outcome) => Ok(Value::Submission(Arc::new(outcome)).into_handle()),
-        None => Ok(0),
-    }
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || match value!(handle).producer()?.release(id.cast_unsigned())? {
+            Some(outcome) => Ok(Value::Submission(Arc::new(outcome)).into_handle()),
+            None => Ok(0),
+        },
+    )
 }
 native!(producer_close(handle: long, token: long) -> ());
 
@@ -326,7 +415,12 @@ fn producer_close<'local>(
     handle: jlong,
     token: jlong,
 ) -> Result<(), crate::error::Error> {
-    Ok(value!(handle).producer()?.close(cancel!(token))?)
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || Ok(value!(handle).producer()?.close(cancel!(token))?),
+    )
 }
 native!(consumer_close(handle: long, token: long) -> ());
 
@@ -336,7 +430,12 @@ fn consumer_close<'local>(
     handle: jlong,
     token: jlong,
 ) -> Result<(), crate::error::Error> {
-    Ok(value!(handle).consumer()?.close(cancel!(token))?)
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || Ok(value!(handle).consumer()?.close(cancel!(token))?),
+    )
 }
 native!(consumer_next(handle: long, token: long) -> long);
 
@@ -346,7 +445,17 @@ fn consumer_next<'local>(
     handle: jlong,
     token: jlong,
 ) -> Result<jlong, crate::error::Error> {
-    Ok(Value::Delivery(Arc::new(value!(handle).consumer()?.next(cancel!(token))?)).into_handle())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            Ok(
+                Value::Delivery(Arc::new(value!(handle).consumer()?.next(cancel!(token))?))
+                    .into_handle(),
+            )
+        },
+    )
 }
 native!(delivery_identity(handle: long) -> [byte]);
 
@@ -355,7 +464,12 @@ fn delivery_identity<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jni::objects::JByteArray<'local>, crate::error::Error> {
-    Ok(env.byte_array_from_slice(value!(handle).delivery()?.identity())?)
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || Ok(env.byte_array_from_slice(value!(handle).delivery()?.identity())?),
+    )
 }
 native!(delivery_reference(handle: long) -> [byte]);
 
@@ -364,7 +478,12 @@ fn delivery_reference<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jni::objects::JByteArray<'local>, crate::error::Error> {
-    Ok(env.byte_array_from_slice(value!(handle).delivery()?.reference())?)
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || Ok(env.byte_array_from_slice(value!(handle).delivery()?.reference())?),
+    )
 }
 native!(delivery_source(handle: long) -> JString);
 
@@ -373,7 +492,12 @@ fn delivery_source<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jni::objects::JString<'local>, crate::error::Error> {
-    Ok(env.new_string(value!(handle).delivery()?.source_relay())?)
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || Ok(env.new_string(value!(handle).delivery()?.source_relay())?),
+    )
 }
 native!(delivery_branch(handle: long) -> [byte]);
 
@@ -382,10 +506,15 @@ fn delivery_branch<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jni::objects::JByteArray<'local>, crate::error::Error> {
-    match value!(handle).delivery()?.branch_fingerprint() {
-        Some(bytes) => Ok(env.byte_array_from_slice(bytes)?),
-        None => Ok(JByteArray::null()),
-    }
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || match value!(handle).delivery()?.branch_fingerprint() {
+            Some(bytes) => Ok(env.byte_array_from_slice(bytes)?),
+            None => Ok(JByteArray::null()),
+        },
+    )
 }
 native!(delivery_members(handle: long) -> long);
 
@@ -394,7 +523,12 @@ fn delivery_members<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jlong, crate::error::Error> {
-    Ok(i64::from(value!(handle).delivery()?.members()))
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || Ok(i64::from(value!(handle).delivery()?.members())),
+    )
 }
 native!(delivery_now(handle: long) -> long);
 
@@ -403,7 +537,12 @@ fn delivery_now<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jlong, crate::error::Error> {
-    Ok(value!(handle).delivery()?.execution_now())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || Ok(value!(handle).delivery()?.execution_now()),
+    )
 }
 native!(delivery_ipc(handle: long) -> [byte]);
 
@@ -412,7 +551,12 @@ fn delivery_ipc<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jni::objects::JByteArray<'local>, crate::error::Error> {
-    Ok(env.byte_array_from_slice(value!(handle).delivery()?.ipc())?)
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || Ok(env.byte_array_from_slice(value!(handle).delivery()?.ipc())?),
+    )
 }
 native!(delivery_batch(handle: long) -> long);
 
@@ -421,7 +565,12 @@ fn delivery_batch<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jlong, crate::error::Error> {
-    Ok(Value::Batch(value!(handle).delivery()?.batch()?.clone()).into_handle())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || Ok(Value::Batch(value!(handle).delivery()?.batch()?.clone()).into_handle()),
+    )
 }
 native!(delivery_ack(handle: long, token: long) -> int);
 
@@ -431,9 +580,16 @@ fn delivery_ack<'local>(
     handle: jlong,
     token: jlong,
 ) -> Result<jint, crate::error::Error> {
-    Ok(marshal::settlement(
-        value!(handle).delivery()?.ack(cancel!(token))?,
-    ))
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            Ok(marshal::settlement(
+                value!(handle).delivery()?.ack(cancel!(token))?,
+            ))
+        },
+    )
 }
 native!(delivery_retry(handle: long, token: long) -> int);
 
@@ -443,9 +599,16 @@ fn delivery_retry<'local>(
     handle: jlong,
     token: jlong,
 ) -> Result<jint, crate::error::Error> {
-    Ok(marshal::settlement(
-        value!(handle).delivery()?.retry(cancel!(token))?,
-    ))
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            Ok(marshal::settlement(
+                value!(handle).delivery()?.retry(cancel!(token))?,
+            ))
+        },
+    )
 }
 native!(delivery_reject(handle: long, reason: JString, token: long) -> int);
 
@@ -456,10 +619,17 @@ fn delivery_reject<'local>(
     reason: jni::objects::JString<'local>,
     token: jlong,
 ) -> Result<jint, crate::error::Error> {
-    let reason = reason.try_to_string(env)?;
-    Ok(marshal::settlement(
-        value!(handle).delivery()?.reject(&reason, cancel!(token))?,
-    ))
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let reason = reason.try_to_string(env)?;
+            Ok(marshal::settlement(
+                value!(handle).delivery()?.reject(&reason, cancel!(token))?,
+            ))
+        },
+    )
 }
 
 fn summary<'local>(
@@ -513,7 +683,12 @@ fn submission_info<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jni::objects::JObject<'local>, crate::error::Error> {
-    summary(env, value!(handle).submission()?)
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || summary(env, value!(handle).submission()?),
+    )
 }
 native!(producer_pending(handle: long) -> [JObject]);
 
@@ -522,25 +697,32 @@ fn producer_pending<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jni::objects::JObjectArray<'local>, crate::error::Error> {
-    let pending = value!(handle).producer()?.pending_submissions();
-    marshal::count(pending.len())?;
-    let array = JObjectArray::<JObject>::new(env, pending.len(), JObject::null())?;
-    for (index, pending) in pending.into_iter().enumerate() {
-        let outcome = Auto::new(match pending.outcome {
-            Some(outcome) => summary(env, &host::SubmissionOutcome::new(outcome))?,
-            None => JObject::null(),
-        });
-        let object = Auto::new(env.new_object(
-            jni_str!("io/nervix/client/Nervix$Pending"),
-            jni_sig!("(JLio/nervix/client/Nervix$SubmissionInfo;)V"),
-            &[
-                JValue::Long(pending.id.get().get().cast_signed()),
-                JValue::Object(outcome.as_ref()),
-            ],
-        )?);
-        array.set_element(env, index, object.as_ref())?;
-    }
-    Ok(array)
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let pending = value!(handle).producer()?.pending_submissions();
+            marshal::count(pending.len())?;
+            let array = JObjectArray::<JObject>::new(env, pending.len(), JObject::null())?;
+            for (index, pending) in pending.into_iter().enumerate() {
+                let outcome = Auto::new(match pending.outcome {
+                    Some(outcome) => summary(env, &host::SubmissionOutcome::new(outcome))?,
+                    None => JObject::null(),
+                });
+                let object = Auto::new(env.new_object(
+                    jni_str!("io/nervix/client/Nervix$Pending"),
+                    jni_sig!("(JLio/nervix/client/Nervix$SubmissionInfo;)V"),
+                    &[
+                        JValue::Long(pending.id.get().get().cast_signed()),
+                        JValue::Object(outcome.as_ref()),
+                    ],
+                )?);
+                array.set_element(env, index, object.as_ref())?;
+            }
+            Ok(array)
+        },
+    )
 }
 
 #[cfg(all(test, feature = "jvm-tests"))]

@@ -32,23 +32,30 @@ fn outcome_cluster_status<'local>(
     _class: JClass<'local>,
     handle: jlong,
 ) -> Result<JObjectArray<'local>, Error> {
-    let Some(status) = value!(handle).outcome()?.cluster_status() else {
-        return Ok(JObjectArray::<JObject>::null());
-    };
-    let fields = objects(env, 4)?;
-    let node = Auto::new(env.new_string(status.node())?);
-    put(env, &fields, 0, node.as_ref())?;
-    if let Some(revision) = status.loaded_revision() {
-        let loaded = Auto::new(marshal::unsigned_longs(env, &[revision])?);
-        put(env, &fields, 1, loaded.as_ref())?;
-    }
-    if let Some(refused) = status.refused_graphs() {
-        let refused = Auto::new(refused_graphs(env, refused)?);
-        put(env, &fields, 2, refused.as_ref())?;
-    }
-    let json = Auto::new(env.new_string(status.json())?);
-    put(env, &fields, 3, json.as_ref())?;
-    Ok(fields)
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let Some(status) = value!(handle).outcome()?.cluster_status() else {
+                return Ok(JObjectArray::<JObject>::null());
+            };
+            let fields = objects(env, 4)?;
+            let node = Auto::new(env.new_string(status.node())?);
+            put(env, &fields, 0, node.as_ref())?;
+            if let Some(revision) = status.loaded_revision() {
+                let loaded = Auto::new(marshal::unsigned_longs(env, &[revision])?);
+                put(env, &fields, 1, loaded.as_ref())?;
+            }
+            if let Some(refused) = status.refused_graphs() {
+                let refused = Auto::new(refused_graphs(env, refused)?);
+                put(env, &fields, 2, refused.as_ref())?;
+            }
+            let json = Auto::new(env.new_string(status.json())?);
+            put(env, &fields, 3, json.as_ref())?;
+            Ok(fields)
+        },
+    )
 }
 
 /// The refused graphs as their revision, their domain and the reason.

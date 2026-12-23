@@ -43,6 +43,7 @@
 mod arrow;
 mod batch;
 mod batch_builder;
+mod boundary;
 mod cancel;
 mod clock_event;
 mod cluster_status;
@@ -76,6 +77,7 @@ mod suggestions;
 pub use arrow::ExportedArray;
 pub use batch::Batch;
 pub use batch_builder::BatchBuilder;
+pub use boundary::{SessionBoundary, enter, enter_infallible};
 pub use cancel::Cancel;
 pub use clock_event::{ClockEndReason, ClockEvent, ClockEventKind, ClockState};
 pub use consumer::Consumer;

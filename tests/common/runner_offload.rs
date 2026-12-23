@@ -14,8 +14,6 @@
 //! run for that long, and the watchdog cannot end such a stall. A job handed here keeps its step
 //! waiting while the runner task goes on polling the others.
 
-use std::panic::resume_unwind;
-
 use meticulous::ResultExt as _;
 use nervix_primitives::task::AbortOnDropHandle;
 
@@ -32,14 +30,8 @@ where
 {
     let task = AbortOnDropHandle::new(nervix_primitives::task::spawn_blocking(job));
     async move {
-        match task.await {
-            Ok(output) => output,
-            Err(failure) => {
-                let panic = failure
-                    .try_into_panic()
-                    .assured("the future owns the job's only handle, so nothing cancelled it");
-                resume_unwind(panic)
-            }
-        }
+        // The join re-raises the job's panic in the step, with its own message.
+        task.await
+            .assured("the future owns the job's only handle, so nothing cancelled it")
     }
 }

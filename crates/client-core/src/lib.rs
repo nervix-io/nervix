@@ -37,6 +37,7 @@ mod events;
 mod exchange;
 mod leader_retry;
 mod outcome;
+mod poison;
 mod producer;
 mod refused_opens;
 mod restoration;

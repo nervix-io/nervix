@@ -5,7 +5,8 @@
 //!   committed ones, which voter leads in its place, and asking the voters to elect it, once in each
 //!   term this node leads.
 //! - **Depends on.** The application progress this incarnation records and the others report to it,
-//!   the leadership and membership consensus publishes, and the cluster's availability view.
+//!   the leadership and membership consensus publishes, and the cluster's availability view, which
+//!   the node's service holds.
 //! - **Must not know.** What a graph holds, why it does not build, schedules, or how voters elect.
 
 #![cfg_attr(
@@ -27,11 +28,14 @@ use nervix_primitives::{
 };
 use tracing::{info, warn};
 
-use super::completion::{
-    ApplicationProgressState,
-    observation::{
-        AvailabilityWatch as _, LeadershipWatch as _, ObservedAvailability, ObservedLeadership,
+use super::{
+    completion::{
+        ApplicationProgressState,
+        observation::{
+            AvailabilityWatch as _, LeadershipWatch as _, ObservedAvailability, ObservedLeadership,
+        },
     },
+    session_service::SessionServiceImpl,
 };
 use crate::cluster::ClusterHandle;
 
@@ -204,20 +208,15 @@ impl<E: Electorate> LeadershipHandOver<E> {
 }
 
 /// Hands leadership to a voter that runs graphs whenever this node leads without any.
-pub(super) fn spawn(
-    progress: ApplicationProgressState,
-    administrator: Administrator,
-    cluster: Arc<ClusterHandle>,
-    shutdown: CancellationToken,
-) -> JoinHandle<()> {
-    let electorate = ClusterElectorate {
-        consensus: administrator.observer(),
-        administrator,
-        cluster,
-    };
+pub(super) fn spawn(service: &SessionServiceImpl, shutdown: CancellationToken) -> JoinHandle<()> {
+    let administrator = service.inner.consensus_administrator.clone();
     let hand_over = LeadershipHandOver {
-        progress,
-        electorate,
+        progress: service.inner.application_progress.clone(),
+        electorate: ClusterElectorate {
+            consensus: administrator.observer(),
+            administrator,
+            cluster: service.inner.cluster.clone(),
+        },
     };
     task::spawn(hand_over.run(shutdown))
 }

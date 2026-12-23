@@ -34,27 +34,34 @@ fn outcome_drop_report<'local>(
     _class: JClass<'local>,
     handle: jlong,
 ) -> Result<JObjectArray<'local>, Error> {
-    let Some(report) = value!(handle).outcome()?.drop_report() else {
-        return Ok(JObjectArray::<JObject>::null());
-    };
-    let entities = report.entities();
-    let dropped = objects(env, entities.len())?;
-    for (index, entity) in entities.iter().enumerate() {
-        let encoded = Auto::new(dropped_entity(env, entity)?);
-        put(env, &dropped, index, encoded.as_ref())?;
-    }
-    let dropped = Auto::new(dropped);
-    let unreported = report.unreported();
-    let nodes = objects(env, unreported.len())?;
-    for (index, node) in unreported.iter().enumerate() {
-        let name = Auto::new(env.new_string(node.as_str())?);
-        put(env, &nodes, index, name.as_ref())?;
-    }
-    let nodes = Auto::new(nodes);
-    let fields = objects(env, 2)?;
-    put(env, &fields, 0, dropped.as_ref())?;
-    put(env, &fields, 1, nodes.as_ref())?;
-    Ok(fields)
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let Some(report) = value!(handle).outcome()?.drop_report() else {
+                return Ok(JObjectArray::<JObject>::null());
+            };
+            let entities = report.entities();
+            let dropped = objects(env, entities.len())?;
+            for (index, entity) in entities.iter().enumerate() {
+                let encoded = Auto::new(dropped_entity(env, entity)?);
+                put(env, &dropped, index, encoded.as_ref())?;
+            }
+            let dropped = Auto::new(dropped);
+            let unreported = report.unreported();
+            let nodes = objects(env, unreported.len())?;
+            for (index, node) in unreported.iter().enumerate() {
+                let name = Auto::new(env.new_string(node.as_str())?);
+                put(env, &nodes, index, name.as_ref())?;
+            }
+            let nodes = Auto::new(nodes);
+            let fields = objects(env, 2)?;
+            put(env, &fields, 0, dropped.as_ref())?;
+            put(env, &fields, 1, nodes.as_ref())?;
+            Ok(fields)
+        },
+    )
 }
 
 /// One dropped entity as its kind, its name and its discarded work.
@@ -83,32 +90,39 @@ fn outcome_stop_report<'local>(
     _class: JClass<'local>,
     handle: jlong,
 ) -> Result<JObjectArray<'local>, Error> {
-    let Some(report) = value!(handle).outcome()?.stop_report() else {
-        return Ok(JObjectArray::<JObject>::null());
-    };
-    let domain = Auto::new(env.new_string(report.domain())?);
-    let request = report.enforcing_request();
-    let request = Auto::new(marshal::string(
-        env,
-        request.map(|reference| reference.as_str()),
-    )?);
-    let nodes = report.nodes();
-    let encoded_nodes = objects(env, nodes.len())?;
-    for (index, node) in nodes.iter().enumerate() {
-        let encoded = Auto::new(stop_node(env, node)?);
-        put(env, &encoded_nodes, index, encoded.as_ref())?;
-    }
-    let encoded_nodes = Auto::new(encoded_nodes);
-    let ending = Auto::new(marshal::longs(
-        env,
-        &[marshal::stop_ending(report.ending()).into()],
-    )?);
-    let fields = objects(env, 4)?;
-    put(env, &fields, 0, domain.as_ref())?;
-    put(env, &fields, 1, ending.as_ref())?;
-    put(env, &fields, 2, request.as_ref())?;
-    put(env, &fields, 3, encoded_nodes.as_ref())?;
-    Ok(fields)
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let Some(report) = value!(handle).outcome()?.stop_report() else {
+                return Ok(JObjectArray::<JObject>::null());
+            };
+            let domain = Auto::new(env.new_string(report.domain())?);
+            let request = report.enforcing_request();
+            let request = Auto::new(marshal::string(
+                env,
+                request.map(|reference| reference.as_str()),
+            )?);
+            let nodes = report.nodes();
+            let encoded_nodes = objects(env, nodes.len())?;
+            for (index, node) in nodes.iter().enumerate() {
+                let encoded = Auto::new(stop_node(env, node)?);
+                put(env, &encoded_nodes, index, encoded.as_ref())?;
+            }
+            let encoded_nodes = Auto::new(encoded_nodes);
+            let ending = Auto::new(marshal::longs(
+                env,
+                &[marshal::stop_ending(report.ending()).into()],
+            )?);
+            let fields = objects(env, 4)?;
+            put(env, &fields, 0, domain.as_ref())?;
+            put(env, &fields, 1, ending.as_ref())?;
+            put(env, &fields, 2, request.as_ref())?;
+            put(env, &fields, 3, encoded_nodes.as_ref())?;
+            Ok(fields)
+        },
+    )
 }
 
 /// One node as its name and its cuts, or a null reference when its cuts are not known.

@@ -21,19 +21,21 @@ pub unsafe extern "C" fn nx_outcome_cluster_status(
     outcome: *const Outcome,
     out: *mut *mut ClusterStatus,
 ) -> *mut Failure {
-    abi::outcome((|| unsafe {
-        abi::require_out(out, "out")?;
-        let status = abi::handle(outcome, "outcome")?
-            .cluster_status()
-            .ok_or_else(|| {
-                Failure::new(
-                    FailureKind::InvalidArgument,
-                    "the command did not read the cluster status",
-                )
-            })?;
-        abi::write(out, abi::into_handle(status));
-        Ok(())
-    })())
+    abi::guarded(None, || {
+        abi::outcome((|| unsafe {
+            abi::require_out(out, "out")?;
+            let status = abi::handle(outcome, "outcome")?
+                .cluster_status()
+                .ok_or_else(|| {
+                    Failure::new(
+                        FailureKind::InvalidArgument,
+                        "the command did not read the cluster status",
+                    )
+                })?;
+            abi::write(out, abi::into_handle(status));
+            Ok(())
+        })())
+    })
 }
 
 /// # Safety
@@ -44,10 +46,12 @@ pub unsafe extern "C" fn nx_cluster_status_node(
     data: *mut *const u8,
     len: *mut usize,
 ) {
-    // SAFETY: the caller guarantees a live handle and writable out-parameters.
-    unsafe {
-        abi::write_bytes(data, len, abi::accessor(status).node().as_bytes());
-    }
+    abi::guarded_value(None, || {
+        // SAFETY: the caller guarantees a live handle and writable out-parameters.
+        unsafe {
+            abi::write_bytes(data, len, abi::accessor(status).node().as_bytes());
+        }
+    })
 }
 
 /// # Safety
@@ -57,15 +61,17 @@ pub unsafe extern "C" fn nx_cluster_status_loaded_revision(
     status: *const ClusterStatus,
     revision: *mut u64,
 ) -> bool {
-    // SAFETY: the caller guarantees a live handle.
-    let Some(loaded) = (unsafe { abi::accessor(status) }).loaded_revision() else {
-        return false;
-    };
-    // SAFETY: the caller guarantees a writable out-parameter when non-null.
-    unsafe {
-        abi::write(revision, loaded);
-    }
-    true
+    abi::guarded_value(None, || {
+        // SAFETY: the caller guarantees a live handle.
+        let Some(loaded) = (unsafe { abi::accessor(status) }).loaded_revision() else {
+            return false;
+        };
+        // SAFETY: the caller guarantees a writable out-parameter when non-null.
+        unsafe {
+            abi::write(revision, loaded);
+        }
+        true
+    })
 }
 
 /// # Safety
@@ -79,17 +85,19 @@ pub unsafe extern "C" fn nx_cluster_status_refused_graphs(
     reason: *mut *const u8,
     reason_len: *mut usize,
 ) -> bool {
-    // SAFETY: the caller guarantees a live handle.
-    let Some(refused) = (unsafe { abi::accessor(status) }).refused_graphs() else {
-        return false;
-    };
-    // SAFETY: the caller guarantees writable out-parameters when non-null.
-    unsafe {
-        abi::write(revision, refused.revision);
-        abi::write_bytes(domain, domain_len, refused.domain.as_str().as_bytes());
-        abi::write_bytes(reason, reason_len, refused.reason.as_bytes());
-    }
-    true
+    abi::guarded_value(None, || {
+        // SAFETY: the caller guarantees a live handle.
+        let Some(refused) = (unsafe { abi::accessor(status) }).refused_graphs() else {
+            return false;
+        };
+        // SAFETY: the caller guarantees writable out-parameters when non-null.
+        unsafe {
+            abi::write(revision, refused.revision);
+            abi::write_bytes(domain, domain_len, refused.domain.as_str().as_bytes());
+            abi::write_bytes(reason, reason_len, refused.reason.as_bytes());
+        }
+        true
+    })
 }
 
 /// # Safety
@@ -100,16 +108,20 @@ pub unsafe extern "C" fn nx_cluster_status_json(
     data: *mut *const u8,
     len: *mut usize,
 ) {
-    // SAFETY: the caller guarantees a live handle and writable out-parameters.
-    unsafe {
-        abi::write_bytes(data, len, abi::accessor(status).json().as_bytes());
-    }
+    abi::guarded_value(None, || {
+        // SAFETY: the caller guarantees a live handle and writable out-parameters.
+        unsafe {
+            abi::write_bytes(data, len, abi::accessor(status).json().as_bytes());
+        }
+    })
 }
 
 /// # Safety
 /// The caller transfers the live handle, or passes null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_cluster_status_free(status: *mut ClusterStatus) {
-    // SAFETY: the caller transfers ownership exactly once.
-    unsafe { abi::release(status) }
+    abi::guarded_value(None, || {
+        // SAFETY: the caller transfers ownership exactly once.
+        unsafe { abi::release(status) }
+    })
 }

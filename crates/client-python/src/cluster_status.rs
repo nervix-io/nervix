@@ -34,27 +34,29 @@ impl ClusterStatus {
 impl ClusterStatus {
     /// The node that answered.
     #[getter]
-    fn node(&self) -> &str {
-        self.owner.node()
+    fn node(&self) -> PyResult<&str> {
+        crate::errors::guarded_value(None, || self.owner.node())
     }
 
     /// The runtime revision whose graphs the node loaded last, or `None` while it has loaded none
     /// since it started and runs no graph.
     #[getter]
-    fn loaded_revision(&self) -> Option<u64> {
-        self.owner.loaded_revision()
+    fn loaded_revision(&self) -> PyResult<Option<u64>> {
+        crate::errors::guarded_value(None, || self.owner.loaded_revision())
     }
 
     /// The newest revision whose graphs the node could not load, or `None`.
     #[getter]
-    fn refused(&self) -> Option<RefusedGraphs> {
-        let refused = self.owner.refused_graphs()?.clone();
-        Some(RefusedGraphs { refused })
+    fn refused(&self) -> PyResult<Option<RefusedGraphs>> {
+        crate::errors::guarded_value(None, || {
+            let refused = self.owner.refused_graphs()?.clone();
+            Some(RefusedGraphs { refused })
+        })
     }
 
     #[getter]
-    fn json(&self) -> &str {
-        self.owner.json()
+    fn json(&self) -> PyResult<&str> {
+        crate::errors::guarded_value(None, || self.owner.json())
     }
 }
 
@@ -68,19 +70,19 @@ struct RefusedGraphs {
 impl RefusedGraphs {
     /// The runtime revision.
     #[getter]
-    fn revision(&self) -> u64 {
-        self.refused.revision
+    fn revision(&self) -> PyResult<u64> {
+        crate::errors::guarded_value(None, || self.refused.revision)
     }
 
     /// The domain that does not build on the node.
     #[getter]
-    fn domain(&self) -> &str {
-        self.refused.domain.as_str()
+    fn domain(&self) -> PyResult<&str> {
+        crate::errors::guarded_value(None, || self.refused.domain.as_str())
     }
 
     /// Why it does not, as the node describes it.
     #[getter]
-    fn reason(&self) -> &str {
-        &self.refused.reason
+    fn reason(&self) -> PyResult<&str> {
+        crate::errors::guarded_value(None, || self.refused.reason.as_str())
     }
 }

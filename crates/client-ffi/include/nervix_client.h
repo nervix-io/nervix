@@ -194,7 +194,13 @@ typedef enum nx_error_kind {
     /* The endpoint no longer has the START generation, schema or contract the handle was opened
        with, or it stopped or was removed: the handle cannot continue, and the host opens a new
        one. nx_producer_reopen_reason and nx_consumer_reopen_reason say why. */
-    NX_ERROR_REOPEN_REQUIRED = 13
+    NX_ERROR_REOPEN_REQUIRED = 13,
+    /* A panic in the Nervix client, a defect in the library and never an outcome of the call. It
+       poisoned the session the call was made on, so every later call on that session that can
+       fail returns this error too; other sessions keep working. The library never ends the
+       process, but the process should stop. A call that cannot fail, such as reading a count or a
+       kind, returns a neutral value after such a panic: 0, false, NULL or a fixed kind. */
+    NX_ERROR_FATAL = 14
 } nx_error_kind;
 
 /* What became of a command. */

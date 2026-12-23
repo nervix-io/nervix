@@ -23,16 +23,18 @@ impl NodeInspection {
         Self { owner }
     }
 
-    fn names(&self) -> Vec<String> {
-        self.owner
-            .nodes()
-            .iter()
-            .map(|node| node.name.to_string())
-            .collect()
+    fn names(&self) -> Result<Vec<String>, Error> {
+        crate::errors::guarded_value(None, || {
+            self.owner
+                .nodes()
+                .iter()
+                .map(|node| node.name.to_string())
+                .collect()
+        })
     }
 
-    fn json(&self) -> &str {
-        self.owner.json()
+    fn json(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.owner.json())
     }
 }
 

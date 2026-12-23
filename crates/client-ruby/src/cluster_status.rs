@@ -24,25 +24,27 @@ impl ClusterStatus {
         Self { owner }
     }
 
-    fn node(&self) -> &str {
-        self.owner.node()
+    fn node(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.owner.node())
     }
 
-    fn loaded_revision(&self) -> Option<u64> {
-        self.owner.loaded_revision()
+    fn loaded_revision(&self) -> Result<Option<u64>, Error> {
+        crate::errors::guarded_value(None, || self.owner.loaded_revision())
     }
 
-    fn refused(&self) -> Option<RefusedGraphs> {
-        let refused = self.owner.refused_graphs()?;
-        Some(RefusedGraphs {
-            revision: refused.revision,
-            domain: refused.domain.to_string(),
-            reason: refused.reason.clone(),
+    fn refused(&self) -> Result<Option<RefusedGraphs>, Error> {
+        crate::errors::guarded_value(None, || {
+            let refused = self.owner.refused_graphs()?;
+            Some(RefusedGraphs {
+                revision: refused.revision,
+                domain: refused.domain.to_string(),
+                reason: refused.reason.clone(),
+            })
         })
     }
 
-    fn json(&self) -> &str {
-        self.owner.json()
+    fn json(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.owner.json())
     }
 }
 
@@ -55,16 +57,16 @@ struct RefusedGraphs {
 }
 
 impl RefusedGraphs {
-    fn revision(&self) -> u64 {
-        self.revision
+    fn revision(&self) -> Result<u64, Error> {
+        crate::errors::guarded_value(None, || self.revision)
     }
 
-    fn domain(&self) -> &str {
-        &self.domain
+    fn domain(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.domain.as_str())
     }
 
-    fn reason(&self) -> &str {
-        &self.reason
+    fn reason(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.reason.as_str())
     }
 }
 
