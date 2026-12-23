@@ -1163,6 +1163,7 @@ fn every_runtime_state_round_trips_through_its_storage_key() {
         },
         RuntimeState::WindowProcessor { schema },
         RuntimeState::BranchLru { schema },
+        RuntimeState::Reorderer { schema },
     ];
     for state in states {
         for branch_key in [None, Some(tenant_branch("acme"))] {

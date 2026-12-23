@@ -216,7 +216,7 @@ fn processor_branch_task(instance: BranchLaneRuntime) -> ProcessorBranchTask {
         commands,
         delivery_lifetime,
         task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
-        continued_window: false,
+        continued_copy: None,
     }
 }
 

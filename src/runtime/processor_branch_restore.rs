@@ -29,7 +29,11 @@
 use error_stack::ResultExt as _;
 use nervix_execution::CapacityWaits;
 
-use super::{capacity_attempt::CapacityAttempt, *};
+use super::{
+    capacity_attempt::CapacityAttempt,
+    reorderer::held_copy::{report_continued_branches, report_lost_branches},
+    *,
+};
 
 /// Where the branches a processor task restores come from.
 enum ProcessorBranchRestoreSource {
@@ -84,8 +88,9 @@ struct BuiltBranch {
 struct InstalledBranches {
     /// The revision of the lifecycle the branches resumed.
     lsm: u64,
-    /// The window branches among them that continued from running copies.
-    recoveries: WindowRecoveries,
+    /// Whether any of them continued from a copy whose rows the partition's list of branches
+    /// decides about: a window's running copy, or the rows a reorderer held.
+    copies_await_list: bool,
 }
 
 impl PendingProcessorBranchRestore {
@@ -229,8 +234,8 @@ impl PendingProcessorBranchRestore {
     }
 
     /// Install every branch `attempt` built into `parts` and release the lifecycle that names
-    /// them, all of them or none. Returns the window branches among them that continued from
-    /// running copies.
+    /// them, all of them or none. Returns whether any of them continued from a copy whose rows the
+    /// partition's list of branches decides about.
     ///
     /// A failed attempt leaves `parts`, the lifecycle and the handed-over input as they were,
     /// and schedules the next attempt after the backoff.
@@ -249,7 +254,7 @@ impl PendingProcessorBranchRestore {
         template: &BranchTemplate,
         parts: &mut ProcessorParts,
         last_persisted_lru_lsm: &mut u64,
-    ) -> error_stack::Result<WindowRecoveries, ProcessorBranchTaskError> {
+    ) -> error_stack::Result<bool, ProcessorBranchTaskError> {
         let built = attempt
             .into_outcome()
             .verified("the task finishes an attempt only once its build has ended");
@@ -261,14 +266,43 @@ impl PendingProcessorBranchRestore {
             }
         };
         let Some(built) = built else {
-            return Ok(WindowRecoveries::default());
+            return Ok(false);
         };
-        let InstalledBranches { lsm, recoveries } =
-            built.start(context, template, parts, &mut self.source);
+        let InstalledBranches {
+            lsm,
+            copies_await_list,
+        } = built.start(context, template, parts, &mut self.source);
         // The restored lifecycle is the revision this node last persisted or had transferred to
         // it, so the task writes it again only once it changes.
         *last_persisted_lru_lsm = lsm;
-        Ok(recoveries)
+        Ok(copies_await_list)
+    }
+}
+
+/// Report the `branches` branches of a unit that a restore brought back from their copies and that
+/// ended because the partition's list of branches does not name them.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        lifecycle,
+        reason = "a unit compares the copies its restore brought back with its partition's list \
+                  once"
+    )
+)]
+pub(super) fn report_lost_copies(
+    context: &ProcessorRuntimeContext,
+    template: &BranchTemplate,
+    branches: usize,
+) {
+    let processor = ModelName::from(&template.owner.node.identifier);
+    match template.owner.node.kind {
+        ModelKind::Reorderer => report_lost_branches(&context.domain, &processor, branches),
+        _ => WindowRecoveries::report_lost_branches(
+            &context.runtime_handle,
+            &context.domain,
+            &processor,
+            branches,
+        ),
     }
 }
 
@@ -338,8 +372,10 @@ impl BuiltBranches {
                 Some(std::mem::take(handoffs).into_iter())
             }
         };
-        // A window reports once for the restore every branch that continued from a running copy.
+        // A window reports once for the restore every branch that continued from a running copy,
+        // and a reorderer every branch that continued with the rows of its copy.
         let mut recoveries = WindowRecoveries::default();
+        let mut continued_with_rows = 0_usize;
         for mut built in branches {
             let continued_from = built.branch.take_window_recovery(template);
             if let Some(published_at) = continued_from {
@@ -356,7 +392,13 @@ impl BuiltBranches {
                 None => VecDeque::new(),
             };
             let mut task = built.branch.start(pending_materialized);
-            task.continued_window = continued_from.is_some();
+            if continued_from.is_some() {
+                task.continued_copy = Some(ContinuedCopy::Window);
+            } else if task.continued_copy.is_some() {
+                continued_with_rows = continued_with_rows
+                    .checked_add(1)
+                    .verified("a restore builds far fewer branches than usize::MAX");
+            }
             runtime.observe_branch_created(
                 &context.domain,
                 template.parametrizer.as_ref(),
@@ -369,11 +411,9 @@ impl BuiltBranches {
                 ProcessorBranchSlot::Live(task),
             );
         }
-        recoveries.report(
-            runtime,
-            &context.domain,
-            &ModelName::from(&template.owner.node.identifier),
-        );
+        let processor = ModelName::from(&template.owner.node.identifier);
+        recoveries.report(runtime, &context.domain, &processor);
+        report_continued_branches(&context.domain, &processor, continued_with_rows);
         let lsm = lifecycle.lsm();
         parts.set_version(lsm);
         runtime.release_restored_branch_lru_snapshot(lifecycle);
@@ -388,7 +428,10 @@ impl BuiltBranches {
                 "left out branches that had moved to other partitions before the node stopped"
             );
         }
-        InstalledBranches { lsm, recoveries }
+        InstalledBranches {
+            lsm,
+            copies_await_list: recoveries.any() || continued_with_rows > 0,
+        }
     }
 }
 

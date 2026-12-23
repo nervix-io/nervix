@@ -304,6 +304,7 @@ mod wire_properties {
                         },
                         RuntimeState::WindowProcessor { schema },
                         RuntimeState::BranchLru { schema },
+                        RuntimeState::Reorderer { schema },
                     ];
                     let mut actions = Vec::new();
                     for state in states {
@@ -318,6 +319,7 @@ mod wire_properties {
                             RuntimeState::WasmProcessor { .. } => ModelKind::WasmProcessor,
                             RuntimeState::WindowProcessor { .. } => ModelKind::WindowProcessor,
                             RuntimeState::Inferencer { .. } => ModelKind::Inferencer,
+                            RuntimeState::Reorderer { .. } => ModelKind::Reorderer,
                         };
                         for scope in 0..3 {
                             let fields = vec![RemoteRuntimeField {

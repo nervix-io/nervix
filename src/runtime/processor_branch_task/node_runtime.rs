@@ -238,11 +238,11 @@ pub(in crate::runtime) async fn run_processor_unit(
     // event waits.
     let mut ending = None::<UnitEnding>;
     let mut owner_removal_due = false;
-    // Whether the unit brought windows back from running copies and has yet to compare their
-    // branches with its partition's list. A node recovers that list apart from the copies, so the
-    // list can lack a branch whose window came back: the unit ends that branch, and reports the
-    // rows its copy held as lost.
-    let mut windows_await_list = false;
+    // Whether the unit brought windows back from running copies, or a reorderer's branches back
+    // with the rows of theirs, and has yet to compare those branches with its partition's list. A
+    // node recovers that list apart from the copies, so the list can lack a branch whose copy came
+    // back: the unit ends that branch, and reports the rows its copy held as lost.
+    let mut copies_await_list = false;
     let mut reads_open = true;
     // The offers of the unit's lifecycle that its new branches ask for. A WASM branch is offered as
     // it is installed instead, because it acknowledges nothing before its replicas know it.
@@ -322,11 +322,11 @@ pub(in crate::runtime) async fn run_processor_unit(
                 )
             );
             match installed {
-                Ok(recoveries) => {
+                Ok(continued_copies) => {
                     pending_restore = None;
                     lifecycle_offers.resumed(parts.appearances());
-                    if recoveries.any() && template.parametrizer.is_some() {
-                        windows_await_list = true;
+                    if continued_copies && template.parametrizer.is_some() {
+                        copies_await_list = true;
                         owner_removal_due = true;
                     }
                     if let (Some(transition), Some(reports)) =
@@ -406,82 +406,59 @@ pub(in crate::runtime) async fn run_processor_unit(
             if let Some(parametrizer) = template.parametrizer.as_ref() {
                 let read = parts.read();
                 let node = parts.node().clone();
+                let lists = UnitBranchLists {
+                    runtime: &runtime_handle,
+                    domain: &domain,
+                    parametrizer,
+                    transition: template.partition_transition.as_ref(),
+                };
                 // Whether this node knew, for every branch, the table that decides about it.
                 let mut every_branch_compared = true;
                 let stale = read.held(&node).filter_map(|held| {
                     let key = held.key;
-                    let branch_key = key.as_ref()?;
-                    // While an activation starts this unit, the node still routes by the previous
-                    // revision. A key of the unit's own partition is compared with the table of
-                    // the epoch the unit runs in all the same.
-                    let current = match template.partition_transition.as_ref() {
-                        Some(transition) if !transition.misplaces(&key) => runtime_handle
-                            .transition_branch_incarnation(&domain, transition, branch_key),
-                        Some(_) | None => runtime_handle.entrypoint_branch_incarnation(
-                            &domain,
-                            parametrizer,
-                            branch_key,
-                        ),
-                    };
-                    let Ok(current) = current else {
-                        every_branch_compared = false;
-                        return None;
-                    };
-                    // The owner can move the lifetime to another partition before that
-                    // partition's processor claims the state. Retain the old handle while any
-                    // published owner view still holds this incarnation, including a draining
-                    // old view. An eviction has no such owner and can be removed here.
-                    if current.is_none()
-                        && let Some(transition) = template.partition_transition.as_ref()
-                        && transition.misplaces(&key)
-                    {
-                        let held_by_view = runtime_handle.branch_partition_views_hold_incarnation(
-                            &domain,
-                            parametrizer,
-                            transition,
-                            branch_key,
-                            held.incarnation,
-                        );
-                        if held_by_view.is_none() {
+                    match lists.find(&key, held.incarnation) {
+                        ListedLifetime::Named => return None,
+                        ListedLifetime::Unknown => {
                             every_branch_compared = false;
-                        }
-                        if held_by_view != Some(false) {
                             return None;
                         }
+                        ListedLifetime::Unnamed => {}
                     }
                     // While a claim waits for its stored lifecycle, none of its key's input ran
                     // yet, and ending its branch would lose the state it brought. A table that
                     // does not name the key can have missed a publication: the key's first input
                     // reads it again from the partition's owner, and the unit then compares the
                     // branch once more.
-                    if current != Some(held.incarnation)
-                        && let Some(moves) = moves.as_ref()
+                    if let Some(moves) = moves.as_ref()
                         && moves.holds_input_of(&key)
                     {
                         return None;
                     }
-                    (current != Some(held.incarnation)).then_some(key)
+                    Some(key)
                 });
-                let lost_windows = begin_owner_removals(
+                let lost_copies = begin_owner_removals(
                     &restore_context,
                     &template,
                     stale,
                     &mut parts,
                     &mut steps,
                 );
-                if windows_await_list {
+                // A branch that holds back the rows it continued with learns here that the list
+                // names it, and passes them on.
+                let branches_wait = nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "a unit tells the branches its restore brought back what its partition's list \
+                     says when the list changes and at its maintenance cadence",
+                    lists.confirm(&parts)
+                );
+                if copies_await_list {
                     nervix_primitives::expect_lint!(
                         nervix::lifecycle_call,
-                        "a unit compares the windows its restore brought back with its \
-                         partition's list once",
-                        WindowRecoveries::report_lost_branches(
-                            &runtime_handle,
-                            &domain,
-                            &ModelName::from(&processor),
-                            lost_windows,
-                        )
+                        "a unit compares the copies its restore brought back with its partition's \
+                         list once",
+                        report_lost_copies(&restore_context, &template, lost_copies)
                     );
-                    windows_await_list = !every_branch_compared;
+                    copies_await_list = !every_branch_compared || branches_wait;
                 }
                 if let Some(moves) = moves.as_mut() {
                     moves.retain_held(&parts);
@@ -778,7 +755,9 @@ pub(in crate::runtime) async fn run_processor_unit(
                         );
                     }
                     StepDone::Created(followed) => {
-                        owner_removal_due |= followed.ended;
+                        // A copy the unit continued from waits for its partition's list, and what
+                        // the pass followed can be that list without naming the branch.
+                        owner_removal_due |= followed.ended || copies_await_list;
                         if let Some(latest) = followed.created {
                             parts.branches_appeared(latest);
                             // A WASM branch acknowledges nothing before its replicas hold its
@@ -1516,6 +1495,22 @@ pub(in crate::runtime) async fn run_processor_unit(
             // The successor restores the branches this task never installed.
             Some(restore) => restore.into_handoffs(),
             None => {
+                // A branch that still holds back the rows it continued with learns here whether
+                // its partition lists it, so an order key that ends with this unit releases them.
+                if copies_await_list && let Some(parametrizer) = template.parametrizer.as_ref() {
+                    nervix_primitives::expect_lint!(
+                        nervix::lifecycle_call,
+                        "a unit compares the copies its restore brought back with its partition's \
+                         list once more before it hands its branches over",
+                        UnitBranchLists {
+                            runtime: &runtime_handle,
+                            domain: &domain,
+                            parametrizer,
+                            transition: template.partition_transition.as_ref(),
+                        }
+                        .confirm(&parts)
+                    );
+                }
                 nervix_primitives::expect_lint!(
                     nervix::lifecycle_call,
                     "the ownership transfer transition captures and detaches its retained branch \

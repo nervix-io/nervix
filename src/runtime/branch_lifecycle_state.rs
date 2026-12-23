@@ -326,6 +326,7 @@ impl RuntimeStatePlacement {
         let schema = match self.state {
             RuntimeState::Inferencer { schema, .. }
             | RuntimeState::Deduplicator { schema }
+            | RuntimeState::Reorderer { schema }
             | RuntimeState::WindowProcessor { schema }
             | RuntimeState::WasmProcessor { schema, .. } => schema,
             RuntimeState::BranchAggregated
