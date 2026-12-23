@@ -2918,7 +2918,10 @@ ends the exact state handle before replacement, while an already admitted reques
 the state it borrowed. A
 round synchronizes the lifecycle, reads the catalog's changes, and requests only the checkpoints of
 the branches that changed or were announced, so a round in which no branch changed sends two
-requests however many branches the entity has.
+requests however many branches the entity has. A replica requests no checkpoint of a state its own
+schedule does not name. The new state of a reset that committed while the replica was cut off can be
+listed before the replica installs that reset, and is requested in the round that the replica's next
+schedule starts ([Replica catch-up](./data-plane-concurrency.md#replica-catch-up)).
 
 Checkpoint descriptions and catalog listings wait for their owner, admission, connection capacity,
 the answer and decoding included, for as long as the owner and its connection live: an owner that

@@ -14,8 +14,8 @@
     nervix_lint,
     nervix::context(
         recurring,
-        reason = "a replica task's catch-up round runs when the task starts and on every offer of \
-                  the owner that wakes it"
+        reason = "a replica task's catch-up round runs when the task starts, on every offer of \
+                  the owner that wakes it, and on a schedule one of its branches waits for"
     )
 )]
 
@@ -188,6 +188,8 @@ pub(in crate::runtime) enum CatchUpRound {
     First,
     /// The owner's offer of a checkpoint or of what changed among the entity's branches.
     Offered,
+    /// The schedule this node installed while a branch waited for the one that names its state.
+    Scheduled,
 }
 
 /// One planned step of a round, and what happened to it.
@@ -202,9 +204,10 @@ impl Runtime {
     /// The task synchronizes the entity's branch lifecycle, which it keeps in `lifecycle`, and,
     /// when the entity keeps state per branch, reads what changed in the owner's catalog of the
     /// entity's branch checkpoints since its previous round. Only the branches that changed, that
-    /// the lifecycle names for the first time, that the owner announced, or whose earlier step
-    /// failed are looked at, so a round in which no branch changed sends two requests however
-    /// many branches the entity has, and reaches no shared map for any branch.
+    /// the lifecycle names for the first time, that the owner announced, whose earlier step
+    /// failed, or that wait for this node's next schedule are looked at, so a round in which no
+    /// branch changed sends two requests however many branches the entity has, and reaches no
+    /// shared map for any branch.
     pub(super) async fn catch_up_replica_branches(
         &self,
         owner: &impl StateOwner,
@@ -217,10 +220,9 @@ impl Runtime {
         let announced = lifecycle.take_announcements();
         // An owner's offer of what changed among the entity's branches names its newest lifecycle
         // and how far its catalog reached, so a round it alone starts asks only for what this
-        // replica lacks of either. The first round and a round an offered checkpoint starts ask for
-        // both.
+        // replica lacks of either. Every other round asks for both.
         let offered = match round {
-            CatchUpRound::First => None,
+            CatchUpRound::First | CatchUpRound::Scheduled => None,
             CatchUpRound::Offered if announced.lifecycle.is_some() => None,
             CatchUpRound::Offered => announced.changed,
         };
@@ -409,7 +411,12 @@ impl Runtime {
             branch_key: step.branch.clone(),
         };
         if !lifecycle.placement_is_current(&placement) {
-            return StepOutcome::Stale;
+            debug!(
+                %placement,
+                revision = ?step.target,
+                "the owner has a checkpoint of a state this node's schedule does not name"
+            );
+            return StepOutcome::Unscheduled;
         }
         let held = match step.held {
             Some(held) => held,

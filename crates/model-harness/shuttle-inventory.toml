@@ -544,6 +544,7 @@ checks = [
   "runtime::shared_loads::tests::shuttle_tests::shuttle_a_release_racing_a_new_use_never_leaves_a_released_copy_named",
   "runtime::shared_loads::tests::shuttle_tests::shuttle_a_withdrawn_load_hands_its_key_to_a_waiting_use",
   "runtime::shared_loads::tests::shuttle_tests::shuttle_concurrent_first_uses_of_a_key_share_one_load",
+  "runtime::state_replication::assignment_watch::shuttle_tests::shuttle_a_schedule_racing_a_replicas_round_is_never_missed",
   "runtime::state_replication::branch_offers::shuttle_tests::shuttle_an_assignment_racing_the_wait_for_a_first_replica_is_never_missed",
   "runtime::state_replication::checkpoint_announcement::shuttle_tests::shuttle_a_replica_ready_again_is_offered_the_newest_revision",
   "runtime::state_replication::checkpoint_announcement::shuttle_tests::shuttle_a_retired_replication_ends_its_announcer",

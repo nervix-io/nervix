@@ -16,10 +16,13 @@ use nervix_models::{
     CheckpointLineage, CheckpointRevision, DomainNodeRef, ModelKind, ModelName, SchemaFingerprint,
     Timestamp,
 };
-use nervix_primitives::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-    blocking::Mutex,
+use nervix_primitives::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        watch,
+    },
+    time::timeout,
 };
 
 use super::*;
@@ -53,14 +56,15 @@ struct InProcessOwner {
     /// The replica whose store the owner's checkpoints are received into.
     replica: Runtime,
     node: ClusterNodeName,
-    requests: Mutex<Vec<OwnerRequest>>,
+    /// The requests answered since a test last took them, which a test can also wait for.
+    requests: watch::Sender<Vec<OwnerRequest>>,
     /// Whether every catalog read fails, as one does when the owner does not answer in time.
     listing_fails: AtomicBool,
 }
 
 impl InProcessOwner {
     fn record(&self, request: OwnerRequest) {
-        self.requests.lock().push(request);
+        self.requests.send_modify(|requests| requests.push(request));
     }
 }
 
@@ -243,7 +247,7 @@ impl CaughtUpReplica {
                 replica: replica.clone(),
                 runtime: owner,
                 node: ClusterNodeName::parse("node-1").expect("valid node name"),
-                requests: Mutex::new(Vec::new()),
+                requests: watch::Sender::new(Vec::new()),
                 listing_fails: AtomicBool::new(false),
             },
             replica,
@@ -278,7 +282,7 @@ impl CaughtUpReplica {
                 round,
             )
             .await;
-        std::mem::take(&mut *self.owner.requests.lock())
+        self.owner.requests.send_replace(Vec::new())
     }
 
     /// Leave with the replica's lifecycle the owner's offer of the entity's changes as the owner
@@ -315,6 +319,27 @@ impl CaughtUpReplica {
         RuntimeState::Deduplicator {
             schema: SchemaFingerprint::from_digest([7; 32]),
         }
+    }
+
+    /// Install a schedule on the replica that names the deduplicator's state of `schema`. The owner
+    /// keeps the state of [`Self::branch_state`].
+    fn install_schedule(&self, schema: SchemaFingerprint) {
+        self.replica.publish_state_assignment(
+            DomainNodeRef::node_in(
+                domain("default"),
+                ModelKind::Deduplicator,
+                named::<ModelName>(DEDUPLICATOR),
+            ),
+            ScheduledStateAssignment {
+                checkpoint_lineage: CheckpointLineage::new(0),
+                identity: ScheduledStateIdentity {
+                    inferencer_model: None,
+                    schema_fingerprint: schema,
+                    wasm_state_generations: None,
+                },
+                checkpoint_owners: None,
+            },
+        );
     }
 
     /// The requests of a round that finds nothing to fetch.
@@ -405,42 +430,76 @@ async fn a_replica_fetches_only_the_branch_that_changed_and_again_until_it_holds
     );
 }
 
+/// A replica that was cut off can hear of a state before it installs the schedule that names it.
 #[nervix_primitives::test]
-async fn a_replica_drops_the_branches_of_a_state_its_schedule_no_longer_names() {
+async fn a_state_the_schedule_does_not_name_yet_is_fetched_once_a_schedule_does() {
     let mut replica = CaughtUpReplica::new(4);
-    replica.replica.publish_state_assignment(
-        DomainNodeRef::node_in(
-            domain("default"),
-            ModelKind::Deduplicator,
-            named::<ModelName>(DEDUPLICATOR),
-        ),
-        ScheduledStateAssignment {
-            checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
-            identity: ScheduledStateIdentity {
-                inferencer_model: None,
-                schema_fingerprint: SchemaFingerprint::from_digest([8; 32]),
-                wasm_state_generations: None,
-            },
-            checkpoint_owners: None,
-        },
-    );
-
+    replica.install_schedule(SchemaFingerprint::from_digest([8; 32]));
     assert_eq!(replica.round().await, replica.quiet_round());
     replica.revise(2);
     assert_eq!(
         replica.round().await,
         replica.quiet_round(),
-        "a revision of a state this node no longer places is never fetched"
+        "a checkpoint of a state this node does not place is not fetched"
     );
-    let held = replica
-        .lifecycle
-        .latest()
-        .expect("the replica holds the lifecycle");
-    let named = held.branches().expect("the lifecycle decodes");
-    assert!(
-        replica.checkpoints.plan(named).is_empty(),
-        "a dropped branch does not wait to be looked at again"
+    assert!(replica.checkpoints.awaits_schedule());
+
+    replica.install_schedule(SchemaFingerprint::from_digest([7; 32]));
+    let mut fetches_revised_branch = replica.quiet_round();
+    fetches_revised_branch.push(OwnerRequest::Checkpoint {
+        branch: replica.branches[2].clone(),
+        after_lsm: Some(0),
+    });
+    assert_eq!(
+        replica.round_started_by(CatchUpRound::Scheduled).await,
+        fetches_revised_branch,
+        "the branch waited for the schedule, although the owner catalogued it only once"
     );
+    assert!(!replica.checkpoints.awaits_schedule());
+}
+
+/// The owner offers a state once. A replica task that read of it before its node's schedule named
+/// it fetches it when the node installs a schedule that does, and needs no further offer.
+#[nervix_primitives::test]
+async fn a_replica_task_whose_branch_waits_for_a_schedule_follows_the_schedule() {
+    let replica = CaughtUpReplica::new(4);
+    replica.install_schedule(SchemaFingerprint::from_digest([8; 32]));
+    replica.revise(2);
+    let mut asked = replica.owner.requests.subscribe();
+    let (_stop, stopping) = watch::channel(false);
+    let runtime = &replica.replica;
+    let task = runtime.follow_branch_state_owner(
+        &replica.owner,
+        &replica.branch_lru,
+        &replica.lifecycle,
+        Some(RuntimeStateKind::Deduplicator),
+        AssignmentWatch::new(
+            runtime.state_assignment_for_unit(&replica.branch_lru.unit_ref()),
+            runtime.state_assignment_publications(),
+        ),
+        stopping,
+    );
+    let fetched = async {
+        asked
+            .wait_for(|requests| requests.contains(&OwnerRequest::Listing))
+            .await
+            .expect("the owner keeps recording");
+        replica.install_schedule(SchemaFingerprint::from_digest([7; 32]));
+        let fetch = OwnerRequest::Checkpoint {
+            branch: replica.branches[2].clone(),
+            after_lsm: Some(0),
+        };
+        asked
+            .wait_for(|requests| requests.contains(&fetch))
+            .await
+            .expect("the owner keeps recording");
+    };
+    nervix_primitives::select! {
+        () = task => panic!("a replica task runs until it is told to stop"),
+        fetched = timeout(Duration::from_secs(30), fetched) => {
+            fetched.expect("the schedule that names the state starts a round that fetches it");
+        }
+    }
 }
 
 #[nervix_primitives::test]

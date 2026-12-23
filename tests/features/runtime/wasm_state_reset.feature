@@ -1395,6 +1395,66 @@ Feature: Coordinated WASM processor state reset
       key={"tenant":"beta"} | "tenant":"beta" | "note":"even"
       """
 
+  # The owner starts alpha's new lifetime without the replica, which is cut off. Once the replica is
+  # back, the owner tells it a single time what changed meanwhile, and the replica installs the reset
+  # only after that. Beta's copy shows that the replica has asked for the changes by then. Alpha gets
+  # no further message.
+  Scenario: A replica that was cut off during a reset copies the new lifetime once it installs the reset
+    Given runtime replication is configured with replica count 1 and snapshot interval "10m"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
+    And a non-node-1-owned parametrized state-counting WASM reset graph is running
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 10m;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      SHOW CLUSTER STATUS;
+      """
+    Then the last cluster status owner for scheduled "wasm_processor" "counting_guest" is saved as placeholder "owner"
+    And the first replica for scheduled "wasm_processor" "counting_guest" in the last cluster status is saved as placeholder "replica"
+    When leadership is transferred to node "{{owner}}"
+    And http payload is posted to node "{{owner}}" with host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":1}
+      """
+    And http payload is posted to node "{{owner}}" with host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":1}
+      """
+    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have revision 1 on disk and on 1 replicas
+    When runtime installation on node "{{replica}}" is paused
+    And application health probes from node "{{owner}}" to node "{{replica}}" fail
+    And gossip exchanges involving node "{{replica}}" are blocked with a "0s" send delay
+    Then within "60s" node "{{owner}}" omits node "{{replica}}" from its live interconnect targets
+    When WASM processor "counting_guest" state is reset for branch
+      """
+      {"tenant":"alpha"}
+      """
+    Then node "{{replica}}" reaches its runtime installation pause
+    When http payload is posted to node "{{owner}}" with host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":2}
+      """
+    And http payload is posted to node "{{owner}}" with host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":2}
+      """
+    Then within "10s" DESCRIBE WASM PROCESSOR "counting_guest" on the leader node contains
+      """
+      checkpoints awaiting replicas: 2
+      """
+    When gossip exchanges involving node "{{replica}}" are restored
+    And application health probes from node "{{owner}}" to node "{{replica}}" are restored
+    Then within "60s" DESCRIBE WASM PROCESSOR "counting_guest" on the leader node contains
+      """
+      checkpoints awaiting replicas: 1
+      """
+    When runtime installation on node "{{replica}}" is released
+    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have published revision 2 and 1 replicas at revision 2
+
   Scenario: A reset survives owner failover and cannot be resurrected by the former owner
     Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
     And the production sticky scheduler is configured

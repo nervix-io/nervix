@@ -823,12 +823,8 @@ impl Runtime {
     /// entity's branch lifecycle and, for a deduplicator, window, reorderer or WASM processor or
     /// an inferencer that declares state, the state of each of its branches.
     ///
-    /// The task retains the entity's lifecycle handle and owns everything it learns of the
-    /// entity's branch checkpoints, so each round asks the owner only what changed since the
-    /// previous one. It runs a round when it starts and when the owner offers a checkpoint or what
-    /// changed among the entity's branches, which the owner repeats to a replica that missed it. A
-    /// round whose owner leaves goes on once the owner is back, so it still reaches everything the
-    /// owner holds.
+    /// The task retains the entity's lifecycle handle. [`Self::follow_branch_state_owner`] says
+    /// when it asks the owner, and for what.
     pub(in crate::runtime) fn spawn_branch_state_replica_poll_task(
         &self,
         shutdown_tx: &watch::Sender<bool>,
@@ -854,46 +850,90 @@ impl Runtime {
             None,
         )?;
         let lifecycle = self.replicated_branch_lifecycle(&branch_lru);
+        let schedule = AssignmentWatch::new(
+            self.state_assignment_for_unit(&branch_lru.unit_ref()),
+            self.state_assignment_publications(),
+        );
         let runtime = self.clone();
-        let mut shutdown_rx = shutdown_tx.subscribe();
+        let shutdown_rx = shutdown_tx.subscribe();
         Ok(Some(nervix_primitives::task::spawn(async move {
             if let Err(error) = runtime.restore_replica_branch_lifecycle(&branch_lru, &lifecycle) {
                 warn!(error = %format_args!("{error:#}"), "failed to read the stored replicated branch lifecycle");
             }
             runtime.say_ready_if_declined(&primary_node, &branch_lru);
             let owner = RemoteStateOwner::new(runtime.clone(), primary_node, shutdown_rx.clone());
-            let mut checkpoints = ReplicaBranchCheckpoints::default();
-            let mut initial_sync_pending = true;
-            loop {
-                nervix_primitives::task::consume_budget().await;
-                if !runtime
-                    .wait_for_state_replica_sync_trigger(
-                        &mut shutdown_rx,
-                        lifecycle.replication(),
-                        initial_sync_pending,
-                    )
-                    .await
-                {
-                    break;
-                }
-                let round = if initial_sync_pending {
-                    CatchUpRound::First
-                } else {
-                    CatchUpRound::Offered
-                };
-                initial_sync_pending = false;
-                runtime
-                    .catch_up_replica_branches(
-                        &owner,
-                        &branch_lru,
-                        &lifecycle,
-                        &mut checkpoints,
-                        branch_states,
-                        round,
-                    )
-                    .await;
-            }
+            runtime
+                .follow_branch_state_owner(
+                    &owner,
+                    &branch_lru,
+                    &lifecycle,
+                    branch_states,
+                    schedule,
+                    shutdown_rx,
+                )
+                .await;
         })))
+    }
+
+    /// Run the rounds of a branch-keyed entity's replica task until the task is told to stop.
+    ///
+    /// The task owns everything it learns of the entity's branch checkpoints, so each round asks
+    /// `owner` only what changed since the previous one. A round runs when the task starts and when
+    /// the owner offers a checkpoint or what changed among the entity's branches, which the owner
+    /// repeats to a replica that missed it. A round whose owner leaves goes on once the owner is
+    /// back, so it still reaches everything the owner holds.
+    ///
+    /// A round can also find a branch in a state this node's schedule does not name yet, because an
+    /// owner starts the state of a reset without waiting for a replica that was cut off. The owner
+    /// has nothing more to offer for that branch, so the next schedule this node installs, which
+    /// `schedule` watches for, starts a round too.
+    pub(super) async fn follow_branch_state_owner(
+        &self,
+        owner: &impl StateOwner,
+        branch_lru: &RuntimeStatePlacement,
+        lifecycle: &ReplicatedBranchLifecycle,
+        branch_states: Option<RuntimeStateKind>,
+        mut schedule: AssignmentWatch,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) {
+        let mut checkpoints = ReplicaBranchCheckpoints::default();
+        let mut initial_sync_pending = true;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let round = nervix_primitives::select! {
+                biased;
+                synchronize = self.wait_for_state_replica_sync_trigger(
+                    &mut shutdown_rx,
+                    lifecycle.replication(),
+                    initial_sync_pending,
+                ) => {
+                    if !synchronize {
+                        return;
+                    }
+                    if initial_sync_pending {
+                        CatchUpRound::First
+                    } else {
+                        CatchUpRound::Offered
+                    }
+                }
+                () = schedule.replaced(), if checkpoints.awaits_schedule() => {
+                    CatchUpRound::Scheduled
+                }
+            };
+            initial_sync_pending = false;
+            // The task looks before the round's steps read the assignment, so a schedule installed
+            // while the round runs starts another one if a branch waits for it.
+            schedule.look();
+            self.catch_up_replica_branches(
+                owner,
+                branch_lru,
+                lifecycle,
+                &mut checkpoints,
+                branch_states,
+                round,
+            )
+            .await;
+        }
     }
 
     pub(in crate::runtime) fn spawn_materialized_stream_replica_poll_task(

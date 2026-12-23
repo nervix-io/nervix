@@ -95,6 +95,7 @@ mod preparation;
 mod published_branch_state;
 mod replicated_states;
 
+use assignment_watch::AssignmentWatch;
 pub(in crate::runtime) use branch_offers::LifecycleAudience;
 pub(in crate::runtime) use checkpoint_announcement::CheckpointAnnouncementTasks;
 pub(in crate::runtime) use checkpoint_listing::OwnerCheckpointListing;
@@ -111,7 +112,7 @@ pub(in crate::runtime) use preparation::{
 };
 pub(in crate::runtime) use published_branch_state::PublishedBranchState;
 use replica_branch_checkpoints::{BranchStep, Held, ReplicaBranchCheckpoints, StepOutcome};
-use replica_catch_up::{CatchUpRound, RemoteStateOwner};
+use replica_catch_up::{CatchUpRound, RemoteStateOwner, StateOwner};
 pub(in crate::runtime) use replica_readiness::ReplicaReadinessLedger;
 use routing::ReplicatedState;
 pub(crate) use routing::StateReplicationRequest;
@@ -697,9 +698,10 @@ impl Runtime {
     /// the owner offering a newer checkpoint through `replication`. Returns `false` once the task
     /// should stop.
     ///
-    /// Nothing else wakes the task. The owner offers each newer checkpoint until it is delivered,
-    /// and a replica that cannot take an offer tells the owner so and says when it can again, which
-    /// has the owner offer its newest checkpoint then.
+    /// The owner offers each newer checkpoint until it is delivered, and a replica that cannot take
+    /// an offer tells the owner so and says when it can again, which has the owner offer its newest
+    /// checkpoint then. So nothing else has to wake a replica task, except after it took an offer
+    /// of a state its schedule does not name yet, as the task of a branch-keyed entity can.
     async fn wait_for_state_replica_sync_trigger(
         &self,
         shutdown_rx: &mut watch::Receiver<bool>,
@@ -2868,6 +2870,7 @@ impl Runtime {
     }
 }
 
+mod assignment_watch;
 #[cfg(feature = "benchmarks")]
 pub mod benchmark;
 mod branch_offers;
