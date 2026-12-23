@@ -336,6 +336,26 @@ impl RuntimeStatePlacement {
     }
 }
 
+/// What keeps a lifecycle this node already holds in its place, when this node's own run of the
+/// unit formed another one.
+#[derive(Debug, Clone, Copy)]
+enum HeldPrecedence {
+    /// It belongs to a later owner history than the run's.
+    LaterHistory,
+    /// It has the same revision as the run's, or a newer one.
+    SameOrNewerRevision,
+}
+
+impl HeldPrecedence {
+    /// Whether the lifecycle held at revision `held` stays, and not the run's own at `own`.
+    fn keeps(self, held: CheckpointRevision, own: CheckpointRevision) -> bool {
+        match self {
+            Self::LaterHistory => held.lineage > own.lineage,
+            Self::SameOrNewerRevision => held >= own,
+        }
+    }
+}
+
 impl ReplicatedBranchLifecycle {
     /// The newest lifecycle checkpoint this node holds, or nothing before it holds one.
     pub(super) fn latest(&self) -> Option<StdArc<BranchLifecycleCheckpoint>> {
@@ -384,7 +404,7 @@ impl ReplicatedBranchLifecycle {
         lineage: &CheckpointLineageHandle,
     ) -> bool {
         let checkpoint = StdArc::new(BranchLifecycleCheckpoint::new(snapshot));
-        self.hold_own(&checkpoint, lineage, |held, own| held.lineage > own.lineage)
+        self.hold_own(&checkpoint, lineage, HeldPrecedence::LaterHistory)
     }
 
     /// Hold `checkpoint`, a lifecycle this node's own unit formed beside its loop, unless this node
@@ -394,11 +414,11 @@ impl ReplicatedBranchLifecycle {
         checkpoint: &StdArc<BranchLifecycleCheckpoint>,
         lineage: &CheckpointLineageHandle,
     ) {
-        self.hold_own(checkpoint, lineage, |held, own| held >= own);
+        self.hold_own(checkpoint, lineage, HeldPrecedence::SameOrNewerRevision);
     }
 
     /// Put `checkpoint`, which this node's own run of the unit formed, in the place of what is held,
-    /// unless that `outranks` it. Returns whether it did.
+    /// unless that takes `precedence` over it. Returns whether it did.
     ///
     /// The run's owner history can have gone on since `checkpoint` was formed, and the lifecycle
     /// held here went on with it ([`Self::advance_lineage`]). So `checkpoint` is held in the
@@ -409,13 +429,13 @@ impl ReplicatedBranchLifecycle {
         &self,
         checkpoint: &StdArc<BranchLifecycleCheckpoint>,
         lineage: &CheckpointLineageHandle,
-        outranks: impl Fn(CheckpointRevision, CheckpointRevision) -> bool,
+        precedence: HeldPrecedence,
     ) -> bool {
         loop {
             let history = lineage.current();
             let own = BranchLifecycleCheckpoint::in_lineage(checkpoint, history);
             let previous = self.latest.rcu(|current| match current {
-                Some(held) if outranks(held.revision(), own.revision()) => {
+                Some(held) if precedence.keeps(held.revision(), own.revision()) => {
                     Some(StdArc::clone(held))
                 }
                 _ => Some(StdArc::clone(&own)),
@@ -424,7 +444,7 @@ impl ReplicatedBranchLifecycle {
                 continue;
             }
             return match previous {
-                Some(held) => !outranks(held.revision(), own.revision()),
+                Some(held) => !precedence.keeps(held.revision(), own.revision()),
                 None => true,
             };
         }
