@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
-# Sourced by a scenario that crashes nodes between the two saves a processor makes: the window of a
-# branch, and the list of branches that names it. Owns what every such scenario does the same way:
-# installing its domain, sending a step's records and waiting until they settled, moving the state
-# snapshot interval, the crash of every node, and the ledgers its verdict reads. The scenario owns
+# Sourced by a scenario that keeps the two saves a processor makes apart: the window of a branch, and
+# the list of branches that names it. Owns what every such scenario does the same way: installing its
+# domain, sending a step's records and waiting until they settled, moving the state snapshot interval,
+# a crash of every node between the two saves, and the ledgers its verdict reads. The scenario owns
 # its graph, its records, the order of its steps, a crash that spares nodes and its verdict.
 #
 # A processor saves the list of its branches one RUNTIME_STATE_SNAPSHOT_INTERVAL after its last save
 # or its start, as the interval stood then, while each branch's window saves on the interval in
 # force. Once the interval rose to an hour, the list's next save is an hour away. When it falls back,
-# every window saves at once, and the list still names only the branches it named before.
+# every window saves at once, and the list still names only the branches it named before. A scenario
+# whose deployment starts with the hour moves no interval: its lists save as branches appear, and
+# nothing else within the run saves them.
 #
 # The scenario assigns these before it calls a function of this file:
 #
@@ -28,7 +30,8 @@ source "${script_dir}/node-faults.sh"
 # shellcheck source=burst-load.sh
 source "${script_dir}/burst-load.sh"
 
-# The interval the deployment runs with, and the one that keeps the list's next save beyond the run.
+# The interval that a deployment whose scenario moves it starts with, and the one that keeps the
+# list's next save beyond the run.
 branch_saves_interval=1s
 branch_saves_raised_interval=1h
 # How long the run holds after an interval is installed: the list's save the old interval planned,

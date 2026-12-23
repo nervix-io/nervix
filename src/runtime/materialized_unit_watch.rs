@@ -173,7 +173,7 @@ impl Runtime {
             return MaterializedUnitBranches::Absent;
         };
         announcements.push(publication.installed_state_changes());
-        let Ok(placement) = self.state_placement_for_unit(
+        let Ok(placement) = self.owner_state_placement_for_unit(
             &unit.domain,
             RuntimeStateKind::MaterializedRelay,
             unit.entity.kind,

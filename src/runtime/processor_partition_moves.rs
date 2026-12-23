@@ -1618,7 +1618,7 @@ async fn describe_released_checkpoints(
         RemoteOperationSubject::entity(&context.domain, template.owner.node.kind, processor.clone())
     };
     let placement = runtime
-        .state_placement_for_unit(
+        .owner_state_placement_for_unit(
             &context.domain,
             processor_state_kind(template.owner.node.kind),
             template.owner.node.kind,
@@ -1708,7 +1708,7 @@ impl Runtime {
             let holder_placement = RuntimeStatePlacement::from_remote(checkpoint.placement)
                 .change_context(PartitionClaimError::ReleasedPlacement)?;
             let target = self
-                .state_placement_for_unit(
+                .run_state_placement_for_unit(
                     &subject.domain,
                     state,
                     subject.entity.kind,
@@ -1790,7 +1790,7 @@ impl Runtime {
         key: &Option<BranchKey>,
     ) {
         let state = processor_state_kind(template.owner.node.kind);
-        let placement = self.state_placement_for_unit(
+        let placement = self.owner_state_placement_for_unit(
             domain,
             state,
             template.owner.node.kind,
