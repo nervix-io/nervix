@@ -351,9 +351,13 @@ while [[ "$#" -gt 0 ]]; do
                 || "${scenario}" == replaced-owner \
                 || "${scenario}" == observed-handoff || "${scenario}" == traded-keys \
                 || "${scenario}" == new-keys || "${scenario}" == paused-endpoint \
-                || "${scenario}" == paused-subscriber || "${scenario}" == crowded-relays \
-                || "${scenario}" == crowded-sender ]]; then
+                || "${scenario}" == paused-subscriber || "${scenario}" == crowded-relays ]]; then
                 record_count=180
+                overall_timeout=1200
+            elif [[ "${scenario}" == crowded-sender ]]; then
+                # The load, one record a second, outlasts the routes' hold and the settle bound,
+                # which a sender that stops asking uses up. The final boundary ends the load early.
+                record_count=600
                 overall_timeout=1200
             elif [[ "${scenario}" == stopped-requests ]]; then
                 record_count=1000
