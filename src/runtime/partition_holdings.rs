@@ -37,8 +37,8 @@ use nervix_interconnect::{
     RemoteOperationSubject, UnitHoldingsRevision, UnitPartitionHoldings,
 };
 use nervix_models::{
-    BranchKeyFingerprint, CheckpointLineage, DomainName, DomainNodeUnitRef, HolderStart, ModelKind,
-    NodeUnitRef, ParametrizerName, PartitionEpochNumber, RelayName, Unit, UnitPartitionCounts,
+    BranchKeyFingerprint, DomainName, DomainNodeUnitRef, HolderStart, ModelKind, NodeUnitRef,
+    ParametrizerName, PartitionEpochNumber, RelayName, Unit, UnitPartitionCounts,
 };
 use nervix_primitives::{
     collections::DashMap,
