@@ -2070,15 +2070,11 @@ impl Runtime {
                     &remote.relay,
                 ))
         })?;
-        // A routed batch has passed its owner's dispatch gate. Count it on this node before
-        // acknowledging admission releases that owner's dispatch permit, so a cluster drain
-        // cannot see the batch missing from both nodes. Owner ingress still waits for its gate
-        // before entering the owner buffer.
-        let routed = if owner_ingress {
-            None
-        } else {
-            Some(services.begin_routed_admission(remote.unit))
-        };
+        // The batch has passed the sending node's dispatch gate, whether its owner there routed it
+        // to the relay's consumers here or a producer there delivered it to the relay's owner here.
+        // Count it on this node before acknowledging admission ends the sender's count, so a
+        // cluster drain cannot see the batch missing from both nodes.
+        let received = services.begin_received_admission(remote.unit);
         if let Some(span) = span {
             // A peer can observe admission through a status request before its ACK. Publish the
             // hold before either path can tell the sender it may release its copy.
@@ -2115,6 +2111,7 @@ impl Runtime {
                     &remote.relay,
                     &services,
                     &batch,
+                    OwnerEntry::Accepted,
                 ),
             )
             .await
@@ -2125,7 +2122,7 @@ impl Runtime {
             )
             .await
         };
-        drop(routed);
+        drop(received);
         if dispatch.is_ok() {
             for ack in &batch.acks {
                 ack.ack_success();
