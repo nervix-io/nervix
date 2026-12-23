@@ -9,7 +9,9 @@ Feature: A branch that begins while its parametrizer partition moves
   # deduplicator keeps the payments a customer's branch has seen, so a repeated payment that passes
   # shows that the branch was lost.
   Background:
-    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    Given graceful shutdown drain is enabled
+    And shutdown timeout is configured as "30s"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -208,7 +210,8 @@ Feature: A branch that begins while its parametrizer partition moves
       """
       {"tenant":"acme","seq":1}
       """
-    And these Plexus commands are executed on the leader node
+    Then the relay subscription does not receive a payload within "5s"
+    When these Plexus commands are executed on the leader node
       """
       CORDON NODE node-1;
       CORDON NODE node-2;
@@ -242,3 +245,93 @@ Feature: A branch that begins while its parametrizer partition moves
       domain="{{domain}}"
       parametrizer="by_tenant"
       """
+
+  # The node that gives the partition away is told to stop while the move is held, and a payment
+  # that came in through it waits for the move. The node saves what it holds before it ends, so its
+  # save waits for that payment, and the payment waits until the node installed the partition's new
+  # owner. A node that installs nothing any more once it saves never ends, and the step that waits
+  # for its end fails.
+  @ownership-state-handoff
+  Scenario: A node that stops while its partition moves away passes on the payment that waits for the move
+    When leadership is transferred to node "{{kept}}"
+    And these Plexus commands are executed on node "{{kept}}"
+      """
+      CREATE SUBSCRIPTION seen_on_a_staying_node TO unique_payments;
+      """
+    Given ownership handoff for domain "{{domain}}" pauses before its schedule commit
+    When these Plexus commands begin executing in the background
+      """
+      DRAIN NODE {{before}};
+      """
+    Then the ownership handoff commit pause for domain "{{domain}}" is reached
+    When http payload is posted to node "{{before}}" with host "moving-{{test_id}}.example.com" path "/payments"
+      """
+      {"tenant":"acme","seq":1}
+      """
+    Then the relay subscription does not receive a payload within "5s"
+    When node "{{before}}" begins stopping
+    Then node "{{before}}" is still saving or moving its units after "2s"
+    When the ownership handoff commit pause for domain "{{domain}}" is released
+    Then the background Plexus execution succeeds
+    And within "60s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "tenant":"acme" | "seq":1
+      """
+    When node "{{before}}" is stopped
+    And http payload is posted to node "{{kept}}" with host "moving-{{test_id}}.example.com" path "/payments"
+      """
+      {"tenant":"globex","seq":1}
+      """
+    Then within "60s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "tenant":"globex" | "seq":1
+      """
+    When http payload is posted to node "{{kept}}" with host "moving-{{test_id}}.example.com" path "/payments"
+      """
+      {"tenant":"acme","seq":1}
+      """
+    Then the relay subscription does not receive a payload within "20s"
+
+  # The leader that moves the partition is told to stop while the move is held, and a payment waits
+  # on the leader itself. The move ends with the leader's work for the cluster, so nobody commits it
+  # any more. The old owner decides again only once the leader lifted its hold, and the leader's own
+  # save waits for that payment, so the leader has to lift the hold before it ends.
+  @ownership-state-handoff
+  Scenario: A leader that stops while it moves a partition gives the move up and passes on the payment that waits
+    When leadership is transferred to node "{{kept}}"
+    And these Plexus commands are executed on node "{{before}}"
+      """
+      CREATE SUBSCRIPTION seen_on_a_staying_node TO unique_payments;
+      """
+    Given ownership handoff for domain "{{domain}}" pauses before its schedule commit
+    When these Plexus commands begin executing in the background
+      """
+      DRAIN NODE {{before}};
+      """
+    Then the ownership handoff commit pause for domain "{{domain}}" is reached
+    When http payload is posted to node "{{kept}}" with host "moving-{{test_id}}.example.com" path "/payments"
+      """
+      {"tenant":"acme","seq":1}
+      """
+    Then the relay subscription does not receive a payload within "5s"
+    When node "{{kept}}" begins stopping
+    Then within "60s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "tenant":"acme" | "seq":1
+      """
+    When node "{{kept}}" is stopped
+    Then node "{{kept}}" reports that its last shutdown finished cleanly
+    And the background Plexus execution is discarded
+    When http payload is posted to node "{{before}}" with host "moving-{{test_id}}.example.com" path "/payments"
+      """
+      {"tenant":"globex","seq":1}
+      """
+    Then within "60s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "tenant":"globex" | "seq":1
+      """
+    When http payload is posted to node "{{before}}" with host "moving-{{test_id}}.example.com" path "/payments"
+      """
+      {"tenant":"acme","seq":1}
+      """
+    Then the relay subscription does not receive a payload within "20s"
