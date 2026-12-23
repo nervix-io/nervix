@@ -545,6 +545,7 @@ impl SilentOwner {
         let node = named::<ClusterNodeName>("node-2");
         let transport = authority.interconnect("test", &node).await;
         let (asking, asked) = watch::channel(false);
+        let asking_for_table = asking.clone();
         transport
             .register_handler::<nervix_interconnect::BranchOwnershipRequest, _, _>(
                 move |_context, _request| {
@@ -552,7 +553,15 @@ impl SilentOwner {
                     std::future::pending()
                 },
             )
-            .expect("the owner registers its handler once");
+            .expect("the owner registers its handler for decisions once");
+        transport
+            .register_handler::<nervix_interconnect::BranchTablePageRequest, _, _>(
+                move |_context, _request| {
+                    asking_for_table.send_replace(true);
+                    std::future::pending()
+                },
+            )
+            .expect("the owner registers its handler for its table once");
         let local = authority.interconnect("test", &local_node).await;
         local.register_outbound_target(node.clone(), transport.local_addr().into());
         attach_loopback_cluster_over(runtime, &local_node, local.clone()).await;
