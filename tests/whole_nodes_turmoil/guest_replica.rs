@@ -32,7 +32,8 @@ const ANSWER_BOUND: Duration = Duration::from_secs(1);
 /// The pause between two rounds of rows. Several rounds fall into each publication interval, and
 /// several intervals into the partition.
 const ROUND_PAUSE: Duration = Duration::from_millis(400);
-/// The rounds counted after the schedule stopped naming the replica, and again after it returned.
+/// The rounds counted before the replica is cut off, after the schedule stopped naming it, and again
+/// after it returned.
 const SETTLED_ROUNDS: u32 = 3;
 
 /// The guest counts its branch's rows, emits each row with the count it reached and saves the
@@ -84,9 +85,6 @@ pub(super) fn stage_guest(resource_dir: &Path) -> io::Result<()> {
 
 /// Rows of two branches take turns through a counting WASM processor while its replica is
 /// partitioned until the schedule names no replica, while it returns, and after the owner is lost.
-///
-/// The leader takes no unit, so no node can stand in for the replica. The snapshot interval is
-/// longer than the check, so a copy on the replica is one its owner offered from memory.
 pub(super) async fn guest_replica_plan(
     trace: SemanticTrace,
     sessions: [&Client; NODES.len()],
@@ -100,7 +98,61 @@ pub(super) async fn guest_replica_plan(
         .zip(sessions)
         .find(|(name, _)| *name == coordinator)
         .assured("the leader is one of the simulated nodes");
-    command(client, &format!("CORDON NODE {coordinator};")).await?;
+    start_counting(client, coordinator, resource_dir).await?;
+
+    let mut rows = CountedRows::open(client, BTreeMap::new()).await?;
+    rows.count_rounds(READY).await?;
+    let placed = CounterPlacement::read(client).await?;
+    let owner = placed.owner_host()?;
+    let replica = placed.replica_host()?;
+    wait_for_newest_copies(client, &placed.replicas).await?;
+    trace.record(
+        "observer",
+        format!(
+            "{owner} counted {:?} and {replica} holds the newest save of both branches",
+            rows.counted
+        ),
+    );
+
+    count_without_the_replica(&mut rows, faults, replica).await?;
+    trace.record(
+        "observer",
+        format!(
+            "the schedule names no replica any more; every row was answered, now {:?}",
+            rows.counted
+        ),
+    );
+
+    count_while_the_replica_returns(&mut rows, faults, owner, replica).await?;
+    trace.record(
+        "observer",
+        format!(
+            "{replica} returned and holds the newest save of both branches at {:?}",
+            rows.counted
+        ),
+    );
+
+    let counted = rows.counted;
+    request(faults, Fault::Crash(owner)).await?;
+    wait_for_owner(client, replica).await?;
+    let mut rows = CountedRows::open(client, counted).await?;
+    rows.count_each_branch_once(READY).await?;
+    trace.record(
+        "observer",
+        format!(
+            "{replica} took over and counted both branches on to {:?}",
+            rows.counted
+        ),
+    );
+    Ok(())
+}
+
+/// Starts the counting graph with one replica on the two nodes beside `leader`.
+///
+/// The leader takes no unit, so no node can stand in for the replica. The snapshot interval is
+/// longer than the check, so a copy on the replica is one its owner offered from memory.
+async fn start_counting(client: &Client, leader: &str, resource_dir: &Path) -> io::Result<()> {
+    command(client, &format!("CORDON NODE {leader};")).await?;
     command(
         client,
         "ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 1, RUNTIME_STATE_SNAPSHOT_INTERVAL = \
@@ -121,68 +173,49 @@ pub(super) async fn guest_replica_plan(
     command(client, COUNTING_GRAPH).await?;
     command(client, "COMMIT;").await?;
     command(client, "START;").await?;
+    Ok(())
+}
 
-    let mut rows = CountedRows::open(client, BTreeMap::new()).await?;
-    for _ in 0..SETTLED_ROUNDS {
-        consume_budget().await;
-        rows.count_each_branch_once(READY).await?;
-    }
-    let placed = CounterPlacement::read(client).await?;
-    let owner = placed.owner_host()?;
-    let replica = placed.replica_host()?;
-    wait_for_newest_copies(client, &placed.replicas).await?;
-    trace.record(
-        "observer",
-        format!(
-            "{owner} counted {:?} and {replica} holds the newest save of both branches",
-            rows.counted
-        ),
-    );
-
+/// Cuts the replica's links and counts until the schedule names no replica, and a while longer.
+async fn count_without_the_replica(
+    rows: &mut CountedRows<'_>,
+    faults: &mpsc::Sender<FaultRequest>,
+    replica: &'static str,
+) -> io::Result<()> {
     let partitioned = Instant::now();
     request(faults, Fault::Partition(replica)).await?;
     rows.count_until(partitioned, |placed| placed.replicas.is_empty())
         .await?;
-    trace.record(
-        "observer",
-        format!(
-            "the schedule names no replica any more; every row was answered, now {:?}",
-            rows.counted
-        ),
-    );
-    for _ in 0..SETTLED_ROUNDS {
-        sleep(ROUND_PAUSE).await;
-        rows.count_each_branch_once(ANSWER_BOUND).await?;
-    }
+    rows.count_rounds(ANSWER_BOUND).await
+}
 
+/// Repairs the replica's links and counts until it is a replica again, and a while longer. The
+/// counter stayed where it was, and the replica is sent the newest save of both branches.
+async fn count_while_the_replica_returns(
+    rows: &mut CountedRows<'_>,
+    faults: &mpsc::Sender<FaultRequest>,
+    owner: &str,
+    replica: &'static str,
+) -> io::Result<()> {
     let repaired = Instant::now();
     request(faults, Fault::Repair(replica)).await?;
     rows.count_until(repaired, |placed| {
         placed.replicas.iter().any(|name| name.as_str() == replica)
     })
     .await?;
-    for _ in 0..SETTLED_ROUNDS {
-        sleep(ROUND_PAUSE).await;
-        rows.count_each_branch_once(ANSWER_BOUND).await?;
-    }
-    let returned = CounterPlacement::read(client).await?;
+    rows.count_rounds(ANSWER_BOUND).await?;
+    let returned = CounterPlacement::read(rows.client).await?;
     if returned.owner_host()? != owner {
         return Err(io::Error::other(format!(
             "the counter moved from {owner} to {} although only its replica was cut off",
             returned.owner
         )));
     }
-    wait_for_newest_copies(client, &returned.replicas).await?;
-    trace.record(
-        "observer",
-        format!(
-            "{replica} returned and holds the newest save of both branches at {:?}",
-            rows.counted
-        ),
-    );
+    wait_for_newest_copies(rows.client, &returned.replicas).await
+}
 
-    let counted = rows.counted;
-    request(faults, Fault::Crash(owner)).await?;
+/// Waits until the schedule gives the counter to `replica`.
+async fn wait_for_owner(client: &Client, replica: &str) -> io::Result<()> {
     timeout(READY, async {
         loop {
             consume_budget().await;
@@ -195,17 +228,7 @@ pub(super) async fn guest_replica_plan(
         }
     })
     .await
-    .map_err(|_| io::Error::other(format!("{replica} never took the counter over")))?;
-    let mut rows = CountedRows::open(client, counted).await?;
-    rows.count_each_branch_once(READY).await?;
-    trace.record(
-        "observer",
-        format!(
-            "{replica} took over and counted both branches on to {:?}",
-            rows.counted
-        ),
-    );
-    Ok(())
+    .map_err(|_| io::Error::other(format!("{replica} never took the counter over")))
 }
 
 /// The node that runs the counter and the replicas of its state, as the schedule names them.
@@ -306,6 +329,16 @@ impl<'a> CountedRows<'a> {
             producer,
             counted,
         })
+    }
+
+    /// Counts [`SETTLED_ROUNDS`] rounds of rows, each row answered within `bound`.
+    async fn count_rounds(&mut self, bound: Duration) -> io::Result<()> {
+        for _ in 0..SETTLED_ROUNDS {
+            consume_budget().await;
+            self.count_each_branch_once(bound).await?;
+            sleep(ROUND_PAUSE).await;
+        }
+        Ok(())
     }
 
     /// Counts rounds of rows, each answered in time, until the counter's placement satisfies

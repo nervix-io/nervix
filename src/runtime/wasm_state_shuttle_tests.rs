@@ -19,7 +19,7 @@
 use std::{collections::BTreeSet, time::Duration};
 
 use fjall::Database;
-use meticulous::{OptionExt as _, ResultExt as _};
+use meticulous::ResultExt as _;
 use nervix_interconnect::{StateCheckpointRead, StateSnapshotEnvelope};
 use nervix_model_harness::shuttle::{check_interleavings, check_random_and_pct};
 use nervix_models::{
