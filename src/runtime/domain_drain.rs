@@ -363,14 +363,15 @@ impl Runtime {
         self.inner.applied_runtime_revisions.borrow().latest()
     }
 
-    /// Resolves once this run of the node applied `revision` or a later one.
-    pub(crate) async fn wait_until_applied(&self, revision: u64) {
+    /// Resolves once this run of the node applied every change to `domain` of `revision` or of a
+    /// later one.
+    pub(crate) async fn wait_until_applied(&self, domain: &DomainName, revision: u64) {
         let mut applied = self.inner.applied_runtime_revisions.subscribe();
         loop {
             nervix_primitives::task::consume_budget().await;
             if applied
                 .borrow_and_update()
-                .latest()
+                .latest_of(domain)
                 .is_some_and(|latest| latest >= revision)
             {
                 return;
@@ -398,7 +399,7 @@ impl Runtime {
         ending_orderings: &[nervix_models::ReordererName],
         mut progress: impl FnMut(DomainDrainStatus),
     ) -> Infallible {
-        self.wait_until_applied(revision).await;
+        self.wait_until_applied(domain, revision).await;
         self.end_held_row_orderings(domain, ending_orderings);
         loop {
             nervix_primitives::task::consume_budget().await;
