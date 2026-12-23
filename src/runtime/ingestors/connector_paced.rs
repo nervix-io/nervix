@@ -255,7 +255,8 @@ pub(super) async fn run_paced_ingestor<C, H, D>(
                 continue;
             }
             Ok(false) => {}
-            // The stop ended the delivery, which is no failure, and it ends the loop.
+            // An enforced stop, or the end of the node's executor, cut the delivery, which is no
+            // failure, and it ends the loop.
             Err(error) if error.current_context().stopped() => break,
             Err(error) => {
                 host.report_error(format!("{error:#}"));

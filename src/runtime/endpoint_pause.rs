@@ -21,7 +21,7 @@ use nervix_primitives::{
         Arc, CancellationToken, Notify,
         atomic::{AtomicU8, Ordering},
         blocking::Mutex,
-        oneshot, watch,
+        oneshot,
     },
     time::{Instant, sleep_until},
 };
@@ -254,10 +254,12 @@ impl EndpointFramePause {
 
 pub(super) enum EndpointPauseOutcome {
     Finished(EndpointRequestOutcome),
-    /// The request's messages were dispatched, and its answer waits for their acknowledgement.
+    /// The request's messages were dispatched, and its answer waits for their acknowledgement, also
+    /// once the copy of the ingestor that dispatched them has stopped.
     Acknowledging {
         completion: AckCompletion,
-        intake_ending: watch::Receiver<bool>,
+        /// What an enforced stop of that copy cuts its work with, this wait included.
+        cut: CancellationToken,
         /// The refusal of the rest of the request's input, such as a body its codec refused after
         /// the messages before the failure, which answers the request once those messages were
         /// acknowledged.
@@ -388,12 +390,13 @@ impl EndpointPauseWait<'_> {
                 Ok(EndpointPauseOutcome::Finished(result)) => Some(result),
                 Ok(EndpointPauseOutcome::Acknowledging {
                     completion,
-                    mut intake_ending,
+                    cut,
                     refused,
                 }) => Some(nervix_primitives::select! {
                     biased;
                     outcome = await_acknowledgement(completion) => outcome.refused_after(refused),
-                    _ = intake_ending.wait_for(|ending| *ending) => EndpointRequestOutcome::Interrupted,
+                    () = cut.cancelled() => EndpointRequestOutcome::Interrupted,
+                    () = self.control.wait_until_intake_stops() => EndpointRequestOutcome::Interrupted,
                 }),
                 Err(_) => None,
             }

@@ -1324,6 +1324,7 @@ impl RuntimeIngestorHost {
             if !redecided {
                 let metadata = metadata_rows(&messages);
                 self.finish_unacknowledged(
+                    BatchOrigin::Transport,
                     decoding,
                     &metadata,
                     decoded,
@@ -1350,13 +1351,13 @@ impl RuntimeIngestorHost {
     /// was taken in at `ingested_at`. `metadata` holds the metadata row of each payload, by its
     /// place in the batch. Answers whether any message entered the group.
     ///
-    /// From its first run on the batch is work in motion, which only the instance's stop ends: the
-    /// messages decoded and not accepted yet are then dropped, and a transport that keeps the
-    /// batch's positions presents it again. A group that reaches its row bound is executed and
-    /// routed at once. A payload its codec refused is consumed as a decode rejection after the
-    /// messages before the failure.
+    /// From its first run on the batch is work in motion, and its `origin` says what the instance's
+    /// stop does to the rest of it. A group that reaches its row bound is executed and routed at
+    /// once. A payload its codec refused is consumed as a decode rejection after the messages before
+    /// the failure.
     async fn finish_unacknowledged(
         &mut self,
+        origin: BatchOrigin,
         mut decoding: BatchDecoding<'_>,
         metadata: &[IngestMetadataRow<'_>],
         decoded: Vec<DecodeEvent>,
@@ -1380,7 +1381,13 @@ impl RuntimeIngestorHost {
                         status: &self.status,
                         retry: self.retry.clone(),
                     };
-                    match until_stopped(&mut self.delivery_stop, transport.serve(next)).await {
+                    let piece = match origin {
+                        BatchOrigin::Transport => {
+                            until_stopped(&mut self.delivery_stop, transport.serve(next)).await
+                        }
+                        BatchOrigin::PauseBuffer => Some(transport.serve(next).await),
+                    };
+                    match piece {
                         Some(Ok(event)) => event,
                         Some(Err(refusal)) => {
                             self.collector.discard_unaccepted();
@@ -1573,6 +1580,7 @@ impl RuntimeIngestorHost {
                 let metadata = payload.metadata_rows();
                 return self
                     .finish_unacknowledged(
+                        BatchOrigin::Transport,
                         decoding,
                         &metadata,
                         decoded,
@@ -1603,6 +1611,18 @@ impl RuntimeIngestorHost {
             "the ingestor stopped while a payload it took waited for a data-path permit"
         );
     }
+}
+
+/// Where an unacknowledged batch comes from, which decides what its instance's stop does to the part
+/// of it that is not decoded yet.
+#[derive(Debug, Clone, Copy)]
+enum BatchOrigin {
+    /// The transport handed it over. The stop drops that part and leaves the batch's positions
+    /// unconfirmed, so a transport that keeps them presents the batch again.
+    Transport,
+    /// The pause buffer kept it, and nothing else holds it any more. The stop waits until all of it
+    /// is delivered, and only an enforced stop's cut ends it sooner.
+    PauseBuffer,
 }
 
 /// Runs `delivery`, the rest of a batch already in motion, until it completes or `stop` turns
@@ -2057,9 +2077,10 @@ impl RuntimeIngestorHost {
     /// refused, and the payload stays retained, counted with its bytes, until its first run of
     /// messages is decoded. A shutdown or a new quiesce before then ends that wait and leaves the
     /// payload at the front of the buffer, so it is delivered first when the buffer drains again.
-    /// From its first run on the payload leaves the buffer and is work in motion, which only the
-    /// instance's stop ends. A payload its codec refused leaves the buffer as a decode rejection,
-    /// after the messages before the failure.
+    /// From its first run on the payload leaves the buffer and is work in motion: nothing else holds
+    /// it, so a stop waits until all of it is delivered, and only an enforced stop's cut ends it. A
+    /// payload its codec refused leaves the buffer as a decode rejection, after the messages before
+    /// the failure.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -2164,8 +2185,15 @@ impl RuntimeIngestorHost {
         decoded: Vec<DecodeEvent>,
     ) -> IngestorIntakeResult<()> {
         let metadata = payload.metadata_rows();
-        self.finish_unacknowledged(decoding, &metadata, decoded, payload.observed_at(), None)
-            .await?;
+        self.finish_unacknowledged(
+            BatchOrigin::PauseBuffer,
+            decoding,
+            &metadata,
+            decoded,
+            payload.observed_at(),
+            None,
+        )
+        .await?;
         Ok(())
     }
 
@@ -2199,17 +2227,12 @@ impl RuntimeIngestorHost {
             let event = match decoded.pop_front() {
                 Some(event) => event,
                 None => {
-                    let next = decoding.next(&self.runtime, &mut self.collector);
-                    match until_stopped(&mut self.delivery_stop, next).await {
-                        Some(Ok(event)) => event,
-                        Some(Err(refusal)) => {
+                    match decoding.next(&self.runtime, &mut self.collector).await {
+                        Ok(event) => event,
+                        Err(refusal) => {
                             // Dropping the reply tells the request the intake was interrupted.
                             self.collector.discard_unaccepted();
                             return Err(refusal.change_context(IngestorIntakeError::Stopped));
-                        }
-                        None => {
-                            self.collector.discard_unaccepted();
-                            return Err(Report::new(IngestorIntakeError::Stopped));
                         }
                     }
                 }
@@ -2302,7 +2325,7 @@ impl RuntimeIngestorHost {
                 } else {
                     EndpointPauseOutcome::Acknowledging {
                         completion,
-                        intake_ending: self.shutdown.clone(),
+                        cut: self.cut.clone(),
                         refused,
                     }
                 }
@@ -2344,9 +2367,9 @@ pub(super) async fn run_request_ingestor<C>(
         match host.replay_buffered().await {
             Ok(true) => continue,
             Ok(false) => {}
-            // The stop ended the delivery, which is no failure. What the payload delivered before is
-            // flushed as after a failure, and the loop ends: a payload the stop left in the buffer
-            // would only be ended again.
+            // An enforced stop, or the end of the node's executor, cut the delivery, which is no
+            // failure. What the payload delivered before is flushed as after a failure, and the loop
+            // ends: the next delivery would only be cut again.
             Err(error) if error.current_context().stopped() => {
                 flush_for_lifecycle(&mut host).await;
                 break;
@@ -2501,7 +2524,8 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
         match host.replay_buffered().await {
             Ok(true) => continue,
             Ok(false) => {}
-            // The stop ended the delivery, which is no failure, and it ends the loop.
+            // An enforced stop, or the end of the node's executor, cut the delivery, which is no
+            // failure, and it ends the loop.
             Err(error) if error.current_context().stopped() => break,
             Err(error) => host.report_error(format!("{error:#}")),
         }

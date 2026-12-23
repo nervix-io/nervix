@@ -232,7 +232,17 @@ impl Runtime {
                 .map(|entry| (entry.key().clone(), entry.value().start_version))
                 .collect::<HashMap<_, _>>()
         };
-        for domain in existing_domains.difference(&scheduled_domains) {
+        // A rebuild that failed can have removed a domain's execution and left the rest of the
+        // domain, such as the requests its ingestors kept, for the attempt that follows it. None
+        // follows once the domain is no longer scheduled.
+        let half_built_domains = self
+            .inner
+            .domain_instantiation_errors
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        let present_domains = &existing_domains | &half_built_domains;
+        for domain in present_domains.difference(&scheduled_domains) {
             match Box::pin(self.rebuild_domain_from_revision(
                 local_node_id,
                 domain,
@@ -333,7 +343,7 @@ impl Runtime {
                         }
                     }
                 }
-                self.retire_unassigned_endpoint_ingestors(&domain.domain, local_node_id);
+                self.retire_unassigned_ingestors(&domain.domain, local_node_id);
             }
 
             // A stopping domain withdraws its endpoints once its intake holds, so a request that

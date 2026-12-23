@@ -225,7 +225,16 @@ impl IngestorQuiesceControl {
             IngestorQuiesceDecision::Quiesced {
                 handling: IngestorQuiesceHandling::EndpointBuffer { max_size, response },
                 ..
-            } => (max_size, response),
+            } => {
+                // Only a request that is owed its delivery's outcome has a deadline. The intake that
+                // let it in answers, so it waits even when the ingestor has declared since that
+                // its buffer answers at once.
+                let response = match deadline {
+                    Some(_) => EndpointPauseResponse::AfterResume,
+                    None => response,
+                };
+                (max_size, response)
+            }
             IngestorQuiesceDecision::Quiesced { handling, .. } => {
                 self.record_rejected(1);
                 return EndpointPauseIntake::Refused {

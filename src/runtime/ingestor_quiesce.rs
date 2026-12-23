@@ -701,6 +701,12 @@ impl IngestorQuiesceControl {
         }
     }
 
+    /// Whether this is the quiesce of an ingestor that reads `entity`. No other one can deliver what
+    /// it keeps.
+    fn belongs_to(&self, entity: nervix_models::IngestorEntityKind) -> bool {
+        self.metric_labels.entity() == entity
+    }
+
     /// Whether this quiesce lasts until its ingestor ends on this node, rather than only until a
     /// copy of it stops outside a pause. An endpoint's requests reach it also while no copy runs,
     /// and what it keeps then is the next copy's to deliver.
@@ -1228,28 +1234,44 @@ impl Runtime {
         readiness
     }
 
+    /// The quiesce of `ingestor` on this node, which lasts as long as the ingestor is installed
+    /// here, whichever of its copies runs.
+    ///
+    /// It belongs to one entity: what it keeps was read as that entity reads it. When a statement
+    /// gave the ingestor's name to another entity, that entity starts with a quiesce of its own, and
+    /// what the former one still kept is dropped with it.
     pub(in crate::runtime) fn prepare_ingestor_quiescence(
         &self,
         domain: &DomainName,
         ingestor: &IngestorSpec,
     ) -> Arc<IngestorQuiesceControl> {
-        let key = ingestor.runtime_key();
-        if let Some(control) = self.inner.ingestor_quiescence.get(&key) {
-            let active_supported_by_connector =
-                ingestor.declared_input.supports_quiesce(&control.mode());
-            control.update_declared_mode(
-                ingestor.declared_input.quiesce_mode(),
-                active_supported_by_connector,
+        let entity = ingestor.declared_input.entity_kind();
+        if let Some(control) = self.ingestor_quiesce_control(domain, &ingestor.name, ingestor.unit)
+        {
+            if control.belongs_to(entity) {
+                let active_supported_by_connector =
+                    ingestor.declared_input.supports_quiesce(&control.mode());
+                control.update_declared_mode(
+                    ingestor.declared_input.quiesce_mode(),
+                    active_supported_by_connector,
+                );
+                return control;
+            }
+            self.remove_ingestor_quiescence(
+                domain,
+                &ingestor.name,
+                ingestor.unit,
+                IngestorQuiesceEnd::InputRetired,
             );
-            return control.clone();
         }
+        let key = ingestor.runtime_key();
         let dispatcher = self.inner.remote_dispatcher.load();
         let metric_labels = self.inner.metrics.register_ingestor_quiesce(
             domain,
             &ingestor.name,
             ingestor.unit,
             dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
-            ingestor.declared_input.entity_kind(),
+            entity,
         );
         // What the ingestor retains while it is paused is a payload held before decoding.
         let control = Arc::new(IngestorQuiesceControl::held(

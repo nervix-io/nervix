@@ -201,11 +201,14 @@ impl Runtime {
         retiring
     }
 
-    /// Ends the quiesce and the seats of each of `domain`'s endpoint ingestors that its installed
-    /// revision runs on other nodes only. Such an ingestor's copy here has stopped and no next one
-    /// follows it, so a request would wait for nothing: its sender is refused and turns to a node
-    /// that runs the ingestor.
-    pub(super) fn retire_unassigned_endpoint_ingestors(
+    /// Ends the quiesce and the seats of each of `domain`'s ingestors whose copy here has stopped
+    /// and that gets no next one from the installed revision.
+    ///
+    /// The revision can lack the ingestor: a statement dropped it while a failed rebuild had left
+    /// the domain no execution to drop it from, so what it kept ends here as it does with a drop.
+    /// The revision can also run an endpoint ingestor on other nodes only. A request would then wait
+    /// here for nothing, so its sender is refused and turns to a node that runs the ingestor.
+    pub(super) fn retire_unassigned_ingestors(
         &self,
         domain: &DomainName,
         local_node_id: &ClusterNodeName,
@@ -218,24 +221,29 @@ impl Runtime {
             if self.inner.ingestors.contains_key(&unit) {
                 continue;
             }
-            let runs_here = revision.nodes.get(&unit.entity.node).is_some_and(|node| {
-                Self::scheduled_unit_executes_locally(node, unit.unit, Some(local_node_id))
-            });
-            if runs_here {
-                continue;
-            }
             let ingestor = IngestorName::from(unit.entity.identifier());
-            if self
-                .ingestor_quiesce_control(domain, &ingestor, unit.unit)
-                .is_some_and(|control| control.outlives_its_copies())
-            {
-                self.remove_ingestor_quiescence(
-                    domain,
-                    &ingestor,
-                    unit.unit,
-                    IngestorQuiesceEnd::Stopped,
-                );
-            }
+            let end = match revision.nodes.get(&unit.entity.node) {
+                None => IngestorQuiesceEnd::InputRetired,
+                Some(node)
+                    if Self::scheduled_unit_executes_locally(
+                        node,
+                        unit.unit,
+                        Some(local_node_id),
+                    ) =>
+                {
+                    continue;
+                }
+                Some(_) => {
+                    let outlives_its_copies = self
+                        .ingestor_quiesce_control(domain, &ingestor, unit.unit)
+                        .is_some_and(|control| control.outlives_its_copies());
+                    if !outlives_its_copies {
+                        continue;
+                    }
+                    IngestorQuiesceEnd::Stopped
+                }
+            };
+            self.remove_ingestor_quiescence(domain, &ingestor, unit.unit, end);
         }
     }
 
