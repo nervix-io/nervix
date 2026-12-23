@@ -164,6 +164,15 @@ impl StopTeardown {
         })
     }
 
+    /// Whether an enforced stop ended the domain `state` records, whether or not the stop's report
+    /// is committed.
+    pub(in crate::runtime) fn was_enforced(state: &DomainState) -> bool {
+        match state.stop_ending() {
+            Some(ended) => ended.ending.enforced(),
+            None => false,
+        }
+    }
+
     /// The cut a teardown of this ending reports for one entry of the view it took as it began.
     /// Each state of motion an enforced stop ends is cut under its own name. Work in motion appears
     /// in a completed stop's view only when it moved after its drain rested. It is then cut as the
@@ -473,6 +482,22 @@ impl Runtime {
     /// a stop or whose report is already committed, serves none.
     pub(in crate::runtime) fn stop_teardown(&self, domain: &DomainName) -> Option<StopTeardown> {
         self.inner.domains.get(domain)?.stop_teardown
+    }
+
+    /// Whether an enforced stop ended `domain`, which stays stopped. Such a stop leaves the last
+    /// copy of every branch state as it was.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a branch reads how the stop of its domain ended once, as the branch ends"
+        )
+    )]
+    pub(in crate::runtime) fn stop_was_enforced(&self, domain: &DomainName) -> bool {
+        match self.inner.domains.get(domain) {
+            Some(state) => state.stop_enforced,
+            None => false,
+        }
     }
 
     /// How the parametrized routes of `domain` end when its execution stops: at once when an enforced
