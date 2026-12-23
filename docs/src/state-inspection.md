@@ -294,6 +294,9 @@ returns each branch once, from the copy that counts. The claimed copy counts as 
 installed, and the former holder's until then. A row's `partition` is the partition it was read
 from.
 
+A reorderer and a correlator hand over none of the rows they hold. Those rows end as the former
+holder stops the branch, so from then on neither partition lists them.
+
 A parametrizer that places its keys itself also says where each key belongs now. The read goes
 through the new partitions by number. For each of them it asks the former partitions that can still
 hold a key of it, then the partition itself, about the same stretch of keys, and puts their answers
@@ -494,9 +497,9 @@ Until a page has examined anything, it waits for the room it needs: it gives bac
 begins again within a larger share. From then on it takes only what is free. A row, a branch's name
 or a window that does not fit ends the page, which answers with what it has and how far it came, and
 the read goes on from there. So every page brings its read further, and no page waits for memory
-while it holds rows. A window no batch has reached since its unit was restored is still the
-checkpoint its store keeps. A page opens it when the walk comes to its branch, and a description
-opens each such window of the unit to count it.
+while it holds rows. A branch of a window processor that continues from a checkpoint has its rows in
+memory, and a read uses those. Only a window whose branch is still about to continue, as when a
+partition has just taken its key over, is opened from its checkpoint for the read.
 
 A table read holds the memory of a page only until the page's rows are Row frames of its reply, and
 keeps no charge from one page to the next. The description of a materialized relay does keep
