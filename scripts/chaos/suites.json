@@ -897,6 +897,13 @@
           "run": ["missing-copy", "--nodes", "3"]
         },
         {
+          "id": "replaced-replica",
+          "shard": 5,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of the copies Sync 01 has a restarted owner give a new replica",
+          "run": ["replaced-replica", "--nodes", "3"]
+        },
+        {
           "id": "repartition-holder-loss",
           "shard": 18,
           "budget_minutes": 24,

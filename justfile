@@ -6126,6 +6126,11 @@ test-chaos-reset-guest-copy:
 test-chaos-missing-copy:
     exec bash scripts/chaos/tests/missing-copy-self-test.sh
 
+# Run the replaced-replica option checks, its record generator, its evidence predicates and its
+# strict verdict without the other external harness checks.
+test-chaos-replaced-replica:
+    exec bash scripts/chaos/tests/replaced-replica-self-test.sh
+
 # Run the relocated-chain option checks, its burst generator, its expected results, the readings it
 # names as lost and its strict verdict without the other external harness checks.
 test-chaos-relocated-chain:

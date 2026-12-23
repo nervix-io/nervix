@@ -3,7 +3,8 @@
 # of a branch, and the list of branches that names it. Owns what every such scenario does the same
 # way: installing its domain, sending a step's records and waiting until they settled, moving the
 # state snapshot interval, the crash, and the ledgers its verdict reads. The scenario owns its graph,
-# its records, the order of its steps and its verdict.
+# its records, the order of its steps and its verdict. replaced-replica, which judges the results of a
+# window too, uses the records, observations and ledgers without the interval and the crash.
 #
 # A processor saves the list of its branches one RUNTIME_STATE_SNAPSHOT_INTERVAL after its last
 # save, as the interval stood then, while each branch's window saves on the interval in force. Once

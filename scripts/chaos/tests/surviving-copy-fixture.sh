@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Sourced by the surviving-copy and missing-copy self-tests, which name their scenario and set
-# chaos_dir and tmp_dir first. Supplies what the controller gives a scenario it sources, the cluster
-# status of the scenario's two domains, and the rows and ledgers its verdict reads.
+# Sourced by the surviving-copy, missing-copy and replaced-replica self-tests, which name their
+# scenario and set chaos_dir and tmp_dir first. Supplies what the controller gives a scenario it
+# sources and, for the graph of the first two, the cluster status of both domains and the rows and
+# ledgers the verdict reads. replaced-replica brings those of its own graph.
 
 # What the controller supplies to the scenario it sources.
 script_dir="${chaos_dir}"
@@ -40,14 +41,17 @@ wait_for() {
 
 # What raft.cordoned_nodes says in a cluster status.
 cordoned_nodes='(none)'
-# A cluster status of one leader with the units of each DOMAIN on OWNER, copied by REPLICAS. LOST
-# names what raft.lost_nodes says.
-status_of() {
-    local lost="$1"
-    shift
+# A cluster status of one leader up to the units of the scenario's domains. LOST names what
+# raft.lost_nodes says.
+status_head() {
     printf '[raft]\nraft.id: node-2\nraft.current_leader: node-2\nraft.cordoned_nodes: %s\nraft.lost_nodes: %s\n\n[schedule]\n' \
-        "${cordoned_nodes}" "${lost}"
+        "${cordoned_nodes}" "$1"
     printf -- '- domain=chaos_baseline kind=relay name=chaos_records owner=node-3 replicas=-\n'
+}
+# That status with the units of each DOMAIN on OWNER, copied by REPLICAS.
+status_of() {
+    status_head "$1"
+    shift
     local domain owner replicas
     while (($# >= 3)); do
         domain="$1" owner="$2" replicas="$3"
@@ -97,30 +101,40 @@ kcat() {
     cat "${tmp_dir}/topic-${topic}"
 }
 
-# Has VERIFY judge a run whose judged domain showed the rows SHOWN and delivered the ledger
-# DELIVERED, and whose control showed CONTROL_SHOWN and delivered CONTROL_DELIVERED. Sets outcome to
-# "judged", or to the category of the failure that ended the judgement. It has to be a command of its
-# own, because bash ignores set -e inside a condition.
+# Forgets the run judged before, and leaves an empty case directory for the next one's evidence.
+judge_afresh() {
+    rm -rf "${artifact_dir:?}/${scenario}" "${artifact_dir}/results/symptoms.json"
+    mkdir -p "${artifact_dir}/${scenario}"
+    : >"${recovery_findings_ledger}"
+}
+# Has VERIFY judge the evidence in the case directory. Sets outcome to "judged", or to the category of
+# the failure that ended the judgement. It has to be a command of its own, because bash ignores set -e
+# inside a condition.
 outcome=""
+judge_evidence() {
+    local verify="$1"
+    set +e
+    (
+        set -e
+        trap 'printf "%s\n" "${failure_category}" >"${tmp_dir}/outcome.txt"' EXIT
+        "${verify}" "${artifact_dir}/${scenario}"
+        failure_category=judged
+    ) >"${tmp_dir}/judge.txt" 2>&1
+    set -e
+    outcome="$(<"${tmp_dir}/outcome.txt")"
+}
+
+# Has VERIFY judge a run whose judged domain showed the rows SHOWN and delivered the ledger
+# DELIVERED, and whose control showed CONTROL_SHOWN and delivered CONTROL_DELIVERED.
 judge_run() {
     local verify="$1" shown="$2" delivered="$3" control_shown="$4" control_delivered="$5"
     local case_dir="${artifact_dir}/${scenario}"
-    rm -rf "${case_dir}" "${artifact_dir}/results/symptoms.json"
-    mkdir -p "${case_dir}"
-    : >"${recovery_findings_ledger}"
+    judge_afresh
     cp "${tmp_dir}/saved.json" "${case_dir}/chaos_copies-rows-version-3.json"
     cp "${tmp_dir}/saved.json" "${case_dir}/chaos_copies_control-rows-version-3.json"
     cp "${shown}" "${case_dir}/chaos_copies-rows-recovered.json"
     cp "${delivered}" "${tmp_dir}/topic-chaos_copies_output"
     cp "${control_shown}" "${case_dir}/chaos_copies_control-rows-recovered.json"
     cp "${control_delivered}" "${tmp_dir}/topic-chaos_copies_control_output"
-    set +e
-    (
-        set -e
-        trap 'printf "%s\n" "${failure_category}" >"${tmp_dir}/outcome.txt"' EXIT
-        "${verify}" "${case_dir}"
-        failure_category=judged
-    ) >"${tmp_dir}/judge.txt" 2>&1
-    set -e
-    outcome="$(<"${tmp_dir}/outcome.txt")"
+    judge_evidence "${verify}"
 }
