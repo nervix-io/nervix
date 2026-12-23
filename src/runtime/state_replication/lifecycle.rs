@@ -77,8 +77,13 @@ impl Runtime {
         }
     }
 
-    /// End the states this node holds in memory for every placement `ended` names. The caller ends
-    /// the routes of the same placements first, so nothing resolves a state that has ended.
+    /// End everything this node holds in memory for every placement `ended` names: a unit's list of
+    /// branches, its states, and the copies received or prepared for it. The caller ends the routes
+    /// of the same placements first, so nothing resolves a state that has ended.
+    ///
+    /// Every registry keyed by a placement ends here, so none outlives the others. An entry that
+    /// stayed would be found again when its unit's identity returns, and it would publish no route:
+    /// its owner would offer it to no replica, and a replica would take its list for the newest one.
     ///
     /// `ended` runs under one shard lock of a registry at a time, so it takes no lock of its own.
     #[cfg_attr(
@@ -98,6 +103,12 @@ impl Runtime {
         held.replicated_wasm_processor_states
             .retain(|placement, _| !ended(placement));
         held.replicated_branch_aggregated_states
+            .retain(|placement, _| !ended(placement));
+        held.replicated_branch_lifecycles
+            .retain(|placement, _| !ended(placement));
+        held.passive_runtime_state_snapshots
+            .retain(|placement, _| !ended(placement));
+        held.restored_materialized_stream_states
             .retain(|placement, _| !ended(placement));
     }
 
