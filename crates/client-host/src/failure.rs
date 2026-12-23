@@ -417,6 +417,26 @@ mod call_cancellation_tests {
         );
     }
 
+    /// A producer whose session a panic poisoned refuses a new batch. The host sees the kind every
+    /// other call on that session fails with, and the message names the work that panicked.
+    #[test]
+    fn a_batch_refused_by_a_poisoned_session_is_a_fatal_failure() {
+        let failure = Failure::from(
+            Report::new(ClientError::Fatal {
+                work: "a producer's delivery",
+            })
+            .change_context(ProducerError::Fatal),
+        );
+        assert_eq!(failure.kind(), FailureKind::Fatal);
+        assert!(
+            failure.message().contains("a producer's delivery"),
+            "the message names the work: {}",
+            failure.message()
+        );
+        assert_eq!(failure.execution_reference(), None);
+        assert_eq!(failure.open_refusal(), None);
+    }
+
     #[test]
     fn a_foreign_execution_is_reported_as_uncertain_under_the_own_reference() {
         let expected = CommandExecutionReference::parse("own-command").assured("a valid reference");
