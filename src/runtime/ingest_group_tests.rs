@@ -2196,6 +2196,132 @@ async fn a_checkpoint_waits_only_for_the_hand_overs_accepted_before_it() {
         .expect("relay owner should stop");
 }
 
+/// Hands `route` one row of `key` carrying `user_id`, and returns its acknowledgement completion. A
+/// route that stops taking input fails the test instead of holding it forever.
+async fn send_keyed_row(
+    route: &mpsc::Sender<BranchHandOver>,
+    key: &Option<BranchKey>,
+    user_id: u32,
+) -> AckCompletion {
+    let (acks, completion) = AckSet::root();
+    let batch = RelayRecordBatch::single(
+        user_schema(),
+        key.clone(),
+        test_runtime_row([("user_id".to_string(), RuntimeValue::U32(user_id))]),
+        acks.attached(),
+    )
+    .expect("ingestor output batch should build");
+    let sent = timeout(
+        Duration::from_secs(60),
+        route.send(BranchHandOver::counted_apart(batch)),
+    )
+    .await
+    .expect("the route takes each row within a minute");
+    assert!(sent.is_ok(), "the route takes input while it runs");
+    acks.ack_success();
+    completion
+}
+
+/// A branch whose lifetime its parametrizer's partition ends while the entry point's deliveries of
+/// it wait for room keeps delivering: the row in hand, the rows queued behind it and a row of the
+/// key's next lifetime arrive once, in order, and none is refused. The partition ends a lifetime as
+/// its limit retires the least recently used branch, and creates the key anew for a later record.
+/// A refusal fails the row's acknowledgement, and an acknowledging source then sends its whole
+/// batch again, so every path that took that batch the first time takes it twice.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_branch_its_partition_replaces_while_its_deliveries_wait_delivers_every_row_once() {
+    let UnreadRelay {
+        runtime,
+        domain,
+        mut fan_in,
+        owner_task,
+        mut template,
+    } = UnreadRelay::start();
+    let parametrizer = named::<nervix_models::ParametrizerName>("test_branch");
+    template.parametrizer = Some(parametrizer.clone());
+    let acme = string_branch_key("tenant", "acme");
+    let acme_key = acme.clone().expect("one string field forms a key");
+    let partition = runtime.install_test_branch_partition(
+        &domain,
+        &parametrizer,
+        Unit::SINGLE,
+        named("node-1"),
+        [(acme_key.clone(), 1)],
+    );
+    install_test_domain_execution(
+        &runtime,
+        &domain,
+        tenant_parametrizer_schedule(),
+        DomainRoutingSnapshot::default(),
+    );
+    let route = BranchExecutionRuntime::new(
+        runtime,
+        domain,
+        named("notifications_ingestor"),
+        template,
+        Duration::from_secs(30),
+    );
+    let sender = route.sender();
+    let mut completions = Vec::new();
+    for user_id in 1..=ROWS_PAST_THE_RELAY_BUFFERS {
+        completions.push(send_keyed_row(&sender, &acme, user_id).await);
+    }
+    // Every task is idle before the paused clock advances, so the route has taken every row and
+    // its delivery of acme waits for room.
+    nervix_primitives::time::sleep(Duration::from_secs(1)).await;
+    // The partition ends acme's first lifetime and creates acme anew in one publication, so acme's
+    // later rows find their branch in the table.
+    partition.publish(
+        2,
+        [
+            (
+                acme_key.clone(),
+                1,
+                nervix_interconnect::BranchDecisionKind::Remove,
+            ),
+            (acme_key, 3, nervix_interconnect::BranchDecisionKind::Create),
+        ],
+    );
+    nervix_primitives::time::sleep(Duration::from_secs(1)).await;
+    let last_row = ROWS_PAST_THE_RELAY_BUFFERS + 1;
+    completions.push(send_keyed_row(&sender, &acme, last_row).await);
+
+    // A refused row never arrives, so the read ends when the relay stays quiet.
+    let mut delivered = Vec::new();
+    while delivered.len() < completions.len() {
+        let Ok(Some(batch)) = timeout(Duration::from_secs(60), fan_in.recv()).await else {
+            break;
+        };
+        for index in 0..batch.record_batch().num_rows() {
+            let row = batch.runtime_row(index).expect("one Arrow row");
+            delivered.push(row_value(&row, "user_id").expect("every row carries its user id"));
+        }
+        batch.ack_success();
+    }
+    let mut refused = Vec::new();
+    for (user_id, completion) in (1..=last_row).zip(completions) {
+        let outcome = timeout(Duration::from_secs(60), completion.wait())
+            .await
+            .expect("each acknowledgement resolves");
+        if outcome != AckOutcome::Ack {
+            refused.push((user_id, outcome));
+        }
+    }
+    assert!(
+        refused.is_empty(),
+        "no row is refused while its branch still delivers, got {refused:?}"
+    );
+    let expected = (1..=last_row).map(RuntimeValue::U32).collect::<Vec<_>>();
+    assert_eq!(delivered, expected, "every row arrives once, in order");
+    route.stop(RouteStop::Finish).await;
+    owner_task
+        .stop(TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
+        })
+        .await
+        .expect("relay owner should stop");
+}
+
 /// An enforced stop refuses, with its reason, both what an ingestor's route still buffers for its
 /// flush and what it had not taken yet, and none of it reaches the relay.
 #[nervix_primitives::test(start_paused = true)]

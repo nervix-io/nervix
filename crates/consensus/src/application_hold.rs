@@ -209,6 +209,7 @@ mod tests {
             RaftOperationSettings::default(),
             RaftRetentionSettings::default(),
             LicensingEnvironment::default(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Consensus),
         )
         .await?;
         // Nothing is armed, so the first licensing entry applies. An armed write of another kind

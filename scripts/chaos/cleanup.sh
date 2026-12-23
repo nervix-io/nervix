@@ -92,6 +92,47 @@ if [[ -n "${volumes_output}" ]]; then
 fi
 
 status=0
+# The iceberg-commit-drop scenario keeps each node's temporary files on a filesystem of the run's
+# own (storage-faults.sh), mounted on the host as <artifact root>/<run id>/storage/<host>. Every
+# such filesystem the host's mount table holds is thawed before any container is removed, since a
+# frozen filesystem holds every process that writes to it, and is unmounted and removed once the
+# run's containers are gone.
+cleanup_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=tool-images.sh
+source "${cleanup_dir}/tool-images.sh"
+storage_dirs=()
+if [[ -r /proc/self/mountinfo ]]; then
+    mapfile -t storage_dirs < <(awk -v run="/${run_id}/storage/" '
+        {
+            mount_point = $5
+            gsub(/\\040/, " ", mount_point)
+            position = index(mount_point, run)
+            if (position > 0) {
+                print substr(mount_point, 1, position + length(run) - 2)
+            }
+        }' /proc/self/mountinfo | sort -u)
+fi
+# Runs storage-faults.sh COMMAND over DIRECTORY, and names what failed with the helper's output.
+storage_command() {
+    local command="$1"
+    local outcome="$2"
+    local directory="$3"
+    local output
+    output="$(mktemp)"
+    local command_status=0
+    "${cleanup_dir}/storage-faults.sh" "${command}" --run-id "${run_id}" --image "${chaos_storage_image}" \
+        --directory "${directory}" --output "${output}" >/dev/null 2>&1 || command_status=$?
+    if ((command_status != 0)); then
+        printf 'the storage under %s could not be %s:\n' "${directory}" "${outcome}" >&2
+        cat "${output}" >&2
+    fi
+    rm -f "${output}"
+    return "${command_status}"
+}
+storage_status=0
+for storage_dir in ${storage_dirs[@]+"${storage_dirs[@]}"}; do
+    storage_command heal thawed "${storage_dir}" || storage_status=1
+done
 # Pumba runs tc and iptables in sidecars that join a target's network namespace and carry only
 # Pumba's own label. One left by an interrupted injector is owned through the container it joined.
 sidecars=()
@@ -220,6 +261,14 @@ if ((left_behind > 0)); then
     fi
 fi
 
+# The run's containers are gone, so no process holds its storage any more.
+for storage_dir in ${storage_dirs[@]+"${storage_dirs[@]}"}; do
+    storage_command release released "${storage_dir}" || storage_status=1
+done
+if ((storage_status != 0)); then
+    status=1
+fi
+
 if [[ -n "${evidence_dir}" ]] && ((left_behind > 0)); then
     jq -n \
         --arg run_id "${run_id}" \
@@ -240,8 +289,8 @@ if [[ -n "${evidence_dir}" ]] && ((left_behind > 0)); then
 fi
 
 if [[ "${quiet}" != true ]]; then
-    printf 'chaos cleanup run=%s containers=%d pumba_sidecars=%d networks=%d volumes=%d\n' \
-        "${run_id}" "${#containers[@]}" "${#sidecars[@]}" "${#networks[@]}" "${#volumes[@]}"
+    printf 'chaos cleanup run=%s containers=%d pumba_sidecars=%d networks=%d volumes=%d storages=%d\n' \
+        "${run_id}" "${#containers[@]}" "${#sidecars[@]}" "${#networks[@]}" "${#volumes[@]}" "${#storage_dirs[@]}"
 fi
 
 exit "${status}"

@@ -708,6 +708,10 @@ run_stateful() {
             phase "stateful: SIGKILL of every node (${node_count})"
             node_fault_restart_cluster "${case_dir}" "${fault_seconds}" stateful_before_fault
             ;;
+        node-volume | consensus-volume)
+            phase "${scenario}: ${fault} of state owner ${owner_host}"
+            database_failure_fault "${case_dir}" "${owner_host}" "${fault_seconds}" stateful_before_fault stateful_failover
+            ;;
     esac
     if [[ "${fault}" == none ]]; then
         stateful_recovered_source="${stateful_fault_source}"
@@ -775,7 +779,18 @@ run_stateful() {
                      inspection: ($inspection[0] | {verdict, owners, stages, outage, failover_refusals, stale_continuation, failures})},
           evidence_class: (if $fault == "none" then "healthy baseline" else "process and network faults on one host; host power loss and storage corruption are not established" end),
           qualification_limit: $milestone[0].not_observable}' \
-        >"${artifact_dir}/results/stateful-progress.json"
+        >"${artifact_dir}/results/${scenario}-progress.json"
+    if [[ "${scenario}" == database-failure ]]; then
+        jq --slurpfile verdict "${case_dir}/verdict-database-failure.json" \
+            --slurpfile observation "${case_dir}/database-failure/observation.json" '
+            .evidence_class = "the \($observation[0].database) database volume of one node filled on one host; host power loss and storage corruption are not established"
+            | .database_failure = {verdict: $verdict[0].verdict, symptoms: $verdict[0].symptoms,
+                                   ended_by_itself: $observation[0].ended_by_itself, exit: $observation[0].exit,
+                                   observation: "stateful/database-failure/observation.json",
+                                   verdict_file: "stateful/verdict-database-failure.json"}' \
+            "${artifact_dir}/results/${scenario}-progress.json" >"${artifact_dir}/results/${scenario}-progress.json.next"
+        mv -f "${artifact_dir}/results/${scenario}-progress.json.next" "${artifact_dir}/results/${scenario}-progress.json"
+    fi
 
     recovery_final_boundary
 }

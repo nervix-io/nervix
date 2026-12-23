@@ -16,6 +16,9 @@ shuttle = [
   "nervix-execution/shuttle",
   "nervix-primitives/shuttle",
 ]
+# Exposes the hold the server's test harness puts on the removal of an applied commit's staging
+# files. Ordinary builds keep only a zero-sized marker in its place.
+testing = []
 
 [dependencies]
 ahash = { workspace = true }

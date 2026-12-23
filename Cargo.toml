@@ -103,6 +103,7 @@ shuttle = [
 testing = [
   "nervix-interconnect/testing",
   "dep:nervix-connector-fake",
+  "nervix-connector-iceberg/testing",
   "nervix-connector-kafka/testing",
   "nervix-connector-syslog/testing",
   "nervix-consensus/testing",
@@ -1101,9 +1102,12 @@ redis = { git = "https://github.com/nervix-io/redis-rs.git", rev = "a7c08f988427
 rkyv = { git = "https://github.com/glebpom/rkyv.git", rev = "868fa9c3c268560ad3459ddb95e271c7167bc097" }
 # fjall up to 3.1.12 closes a database with a blocking send of each worker's stop message, which
 # waits forever once a worker has failed and the bounded channel is full, so terminal teardown could
-# hang (https://github.com/fjall-rs/fjall/issues/260). Pin the 3.1.10 fix that never blocks on that
-# channel until a release carries one.
-fjall = { git = "https://github.com/glebpom/fjall.git", rev = "f2fad4eeb774943c0ed03af6f1db0319b6af7db5" }
+# hang (https://github.com/fjall-rs/fjall/issues/260). It also tells nobody when a background worker
+# fails: the database refuses later writes, but a node that only reads, or writes rarely, kept running
+# on it, and a write held back for background work that will never run waited forever. Pin the 3.1.10
+# fix that never blocks on that channel, the listener that learns when a database is poisoned, and
+# the end of held back writes once it is, until a release carries them.
+fjall = { git = "https://github.com/glebpom/fjall.git", rev = "1c15795950cec32a130ac4fdf5a4c56469491d2b" }
 # mio 1.2.4 writes a vectored TCP buffer with `writev`, which raises SIGPIPE when the peer has gone,
 # while single-buffer writes send with MSG_NOSIGNAL. A C or C++ host that keeps SIGPIPE's default
 # disposition was terminated when a session's connection broke instead of seeing the transport

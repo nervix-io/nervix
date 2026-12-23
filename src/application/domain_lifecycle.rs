@@ -612,7 +612,7 @@ impl SessionServiceImpl {
                 timeout,
                 ending_orderings,
             } => {
-                self.wait_for_paused_domain_drain_with_timeout(domain, timeout, ending_orderings)
+                self.drain_domain_before_step(domain, timeout, ending_orderings)
                     .await
             }
             DomainDrainMode::Backup { deadline } => {
@@ -650,12 +650,31 @@ impl SessionServiceImpl {
             .change_context_lazy(|| DomainAlterError::StopIngestion {
                 domain: domain.clone(),
             })?;
-        self.wait_for_paused_domain_drain_with_timeout(
+        self.drain_domain_before_step(
             domain,
             self.inner.runtime.domain_drain_timeout(),
             ending_orderings,
         )
         .await
+    }
+
+    /// Drains the paused `domain` before the step that needs its pause changes anything. The
+    /// reorderers of `ending_orderings`, whose ordering key the step replaces, release what they
+    /// hold meanwhile.
+    async fn drain_domain_before_step(
+        &self,
+        domain: &DomainName,
+        timeout: Duration,
+        ending_orderings: &[ReordererName],
+    ) -> Result<(), Report<DomainAlterError>> {
+        #[cfg(feature = "testing")]
+        self.refuse_forced_domain_drain(
+            domain,
+            crate::fault_injection::PausedDomainDrain::BeforeStep,
+        )
+        .await?;
+        self.wait_for_paused_domain_drain_with_timeout(domain, timeout, ending_orderings)
+            .await
     }
 
     /// Drains the paused domain after the change that paused it applied, or while a new leader
@@ -695,14 +714,8 @@ impl SessionServiceImpl {
         nodes.insert(self.inner.consensus.local_node_id().clone());
 
         #[cfg(feature = "testing")]
-        if self.inner.runtime.take_forced_domain_drain_timeout(domain) {
-            return Err(Report::new(DomainAlterError::QuiesceTimeout {
-                outstanding: DrainOutstanding {
-                    domain: domain.clone(),
-                    pending: None,
-                },
-            }));
-        }
+        self.refuse_forced_domain_drain(domain, crate::fault_injection::PausedDomainDrain::Other)
+            .await?;
 
         // Every caller applied the cluster state that paused the domain before it drains, so the
         // newest revision this node applied includes the pause. A node announces its part only
@@ -784,6 +797,34 @@ impl SessionServiceImpl {
                 _ = observed.changed() => {}
             }
         }
+    }
+
+    /// Refuses the `drain` this coordinator begins of the paused `domain` when a scenario forced it
+    /// to time out. The domain's lease is read only while a forced timeout waits for or refuses a
+    /// drain there.
+    #[cfg(feature = "testing")]
+    async fn refuse_forced_domain_drain(
+        &self,
+        domain: &DomainName,
+        drain: crate::fault_injection::PausedDomainDrain,
+    ) -> Result<(), Report<DomainAlterError>> {
+        let faults = self.inner.runtime.fault_injection();
+        if !faults.domain_drain_timeout_is_forced(domain) {
+            return Ok(());
+        }
+        let lease = self.inner.consensus.current_domain_mutation(domain).await;
+        let owner = lease
+            .as_ref()
+            .map(nervix_consensus::DomainMutationLease::owner);
+        if !faults.take_forced_domain_drain_timeout(domain, owner, drain) {
+            return Ok(());
+        }
+        Err(Report::new(DomainAlterError::QuiesceTimeout {
+            outstanding: DrainOutstanding {
+                domain: domain.clone(),
+                pending: None,
+            },
+        }))
     }
 
     /// Asks `node`, once `ask_again` allows, to drain its part of the paused domain as `question`

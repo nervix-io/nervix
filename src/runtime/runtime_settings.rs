@@ -22,7 +22,9 @@ use fjall::Database;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_dns::DnsResolver;
 use nervix_execution::Executor;
-use nervix_models::{NodeCapabilities, Setting, SettingDefinition};
+use nervix_models::{
+    LocalDatabase, LocalDatabaseFailures, NodeCapabilities, Setting, SettingDefinition,
+};
 use ubyte::ByteUnit;
 
 use crate::ConfiguredFaultInjection;
@@ -150,6 +152,8 @@ pub(crate) struct RuntimeEnvironment {
     pub(crate) dns: Option<DnsResolver>,
     /// The node database the runtime persists its state in, absent for a runtime that keeps none.
     pub(crate) db: Option<Database>,
+    /// Reports the node database's genuine failures, which stop the node.
+    pub(crate) database_failures: LocalDatabaseFailures,
     /// The unpublished restore checkpoint bytes the runtime's state store may stage in that
     /// database, as the node resolved them against the database's volume.
     pub(crate) restore_staging_max_bytes: ByteUnit,
@@ -179,6 +183,7 @@ impl RuntimeEnvironment {
             outward_tls: nervix_tls::OutwardTlsPolicy::default(),
             dns: None,
             db: None,
+            database_failures: LocalDatabaseFailures::unowned(LocalDatabase::Node),
             restore_staging_max_bytes: RestoreStagingMaxBytes::default_value(&()),
             fault_injection: ConfiguredFaultInjection::default(),
             temp_dir,

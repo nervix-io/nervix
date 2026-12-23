@@ -106,6 +106,7 @@ async fn an_unconfirmed_learner_never_completes_catch_up_on_a_short_log()
         RaftOperationSettings::default(),
         RaftRetentionSettings::default(),
         LicensingEnvironment::default(),
+        nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Consensus),
     )
     .await?;
     let raft = NervixRaft::new(
@@ -188,6 +189,7 @@ async fn a_confirmed_prefix_keeps_the_existing_catch_up_lag_allowance()
         RaftOperationSettings::default(),
         RaftRetentionSettings::default(),
         LicensingEnvironment::default(),
+        nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Consensus),
     )
     .await?;
     let raft = NervixRaft::new(
@@ -249,6 +251,7 @@ async fn log_growth_while_confirmation_waits_keeps_the_current_lag_gate()
         RaftOperationSettings::default(),
         RaftRetentionSettings::default(),
         LicensingEnvironment::default(),
+        nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Consensus),
     )
     .await?;
     let config = Config {

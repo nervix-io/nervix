@@ -728,6 +728,7 @@ fn table_emitter_config() -> IcebergTableEmitterConfig {
         batch: None,
         commit: commit_policy(100, 1_024),
         writer: "fixture".to_string(),
+        staging_removal_hold: ConfiguredStagingRemovalHold::default(),
     }
 }
 

@@ -65,6 +65,7 @@ mod emitter_start_plan;
 mod fault_injection;
 mod inferencer_state_snapshot;
 pub mod licensing;
+pub(crate) mod local_database;
 pub mod memory_pressure;
 pub mod metrics;
 pub mod node_files;

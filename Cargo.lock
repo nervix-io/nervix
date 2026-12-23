@@ -4057,7 +4057,7 @@ checksum = "5905ec755cc8386d7928353e4d356d2be3e89e81e5ca01fe630a1ca4d08dc175"
 [[package]]
 name = "fjall"
 version = "3.1.10"
-source = "git+https://github.com/glebpom/fjall.git?rev=f2fad4eeb774943c0ed03af6f1db0319b6af7db5#f2fad4eeb774943c0ed03af6f1db0319b6af7db5"
+source = "git+https://github.com/glebpom/fjall.git?rev=1c15795950cec32a130ac4fdf5a4c56469491d2b#1c15795950cec32a130ac4fdf5a4c56469491d2b"
 dependencies = [
  "byteorder-lite",
  "byteview",

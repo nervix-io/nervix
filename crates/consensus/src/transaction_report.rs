@@ -482,15 +482,18 @@ pub(crate) struct TransactionReportRecords {
 }
 
 impl TransactionReportRecords {
-    pub(crate) fn load(keyspace: &Keyspace) -> io::Result<Self> {
+    pub(crate) fn load(
+        keyspace: &Keyspace,
+        failures: &nervix_models::LocalDatabaseFailures,
+    ) -> io::Result<Self> {
         let records = Self {
-            headers: Records::load(REPORT_HEADER_TAG, keyspace)?,
-            operations: Records::load(REPORT_OPERATION_TAG, keyspace)?,
-            execution_steps: Records::load(REPORT_STEP_TAG, keyspace)?,
-            revisions: Records::load(REPORT_REVISION_INDEX_TAG, keyspace)?,
-            topology_headers: Records::load(TOPOLOGY_HEADER_TAG, keyspace)?,
-            topology_nodes: Records::load(TOPOLOGY_NODE_TAG, keyspace)?,
-            topology_edges: Records::load(TOPOLOGY_EDGE_TAG, keyspace)?,
+            headers: Records::load(REPORT_HEADER_TAG, keyspace, failures)?,
+            operations: Records::load(REPORT_OPERATION_TAG, keyspace, failures)?,
+            execution_steps: Records::load(REPORT_STEP_TAG, keyspace, failures)?,
+            revisions: Records::load(REPORT_REVISION_INDEX_TAG, keyspace, failures)?,
+            topology_headers: Records::load(TOPOLOGY_HEADER_TAG, keyspace, failures)?,
+            topology_nodes: Records::load(TOPOLOGY_NODE_TAG, keyspace, failures)?,
+            topology_edges: Records::load(TOPOLOGY_EDGE_TAG, keyspace, failures)?,
         };
         if !records.has_consistent_revision_index() {
             return Err(io::Error::other(StorageFailure::InvalidState));

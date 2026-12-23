@@ -53,6 +53,11 @@ pub(in crate::application) enum FatalCause {
     },
     #[error("node property detection did not finish")]
     NodePropertyDetection,
+    /// One of the node's local databases could not open, read, write or sync, or its storage
+    /// engine failed in the background. What it holds on disk is uncertain until the next start
+    /// recovers it, so nothing may save, drain or hand off work first.
+    #[error("{0}")]
+    LocalDatabase(nervix_models::LocalDatabaseFailure),
     #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
     #[error("secure random generation failed")]
     SecureRandomness,

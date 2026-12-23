@@ -79,9 +79,12 @@ pub(crate) struct TransactionRecords {
 }
 
 impl TransactionRecords {
-    pub(crate) fn load(keyspace: &fjall::Keyspace) -> io::Result<Self> {
+    pub(crate) fn load(
+        keyspace: &fjall::Keyspace,
+        failures: &nervix_models::LocalDatabaseFailures,
+    ) -> io::Result<Self> {
         let entries: Records<String, ReplicatedTransaction> =
-            Records::load(TRANSACTION_TAG, keyspace)?;
+            Records::load(TRANSACTION_TAG, keyspace, failures)?;
         let mut records = Self::default();
         for (id, transaction) in entries.iter() {
             records.place(Placement::of(id, transaction));

@@ -372,10 +372,13 @@ pub(crate) struct TransactionCommitPlanRecords {
 }
 
 impl TransactionCommitPlanRecords {
-    pub(crate) fn load(keyspace: &Keyspace) -> io::Result<Self> {
+    pub(crate) fn load(
+        keyspace: &Keyspace,
+        failures: &nervix_models::LocalDatabaseFailures,
+    ) -> io::Result<Self> {
         Ok(Self {
-            headers: Records::load(COMMIT_PLAN_HEADER_TAG, keyspace)?,
-            steps: Records::load(COMMIT_PLAN_STEP_TAG, keyspace)?,
+            headers: Records::load(COMMIT_PLAN_HEADER_TAG, keyspace, failures)?,
+            steps: Records::load(COMMIT_PLAN_STEP_TAG, keyspace, failures)?,
         })
     }
 

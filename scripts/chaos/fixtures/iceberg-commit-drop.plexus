@@ -1,0 +1,68 @@
+BEGIN;
+
+CREATE SCHEMA chaos_iceberg_record (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  content STRING
+);
+
+CREATE WIRE JSON SCHEMA chaos_iceberg_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  content STRING
+);
+
+CREATE WIRE JSON CODEC chaos_iceberg_json
+  FROM WIRE SCHEMA chaos_iceberg_wire
+  TO SCHEMA chaos_iceberg_record;
+
+CREATE SCHEMA chaos_iceberg_branch_key (
+  branch_name STRING
+);
+
+CREATE PARAMETRIZER chaos_iceberg_branch SCHEMA chaos_iceberg_branch_key TTL 1h MAX BRANCHES 16 EVICT LRU;
+
+CREATE RELAY chaos_iceberg_records SCHEMA chaos_iceberg_record PARAMETRIZED BY chaos_iceberg_branch CAPACITY 1;
+
+CREATE VHOST chaos_iceberg_edge chaos-iceberg.example;
+
+CREATE HTTP ENDPOINT chaos_iceberg_ingress ON chaos_iceberg_edge PATH '/records';
+
+// Every post waits for its records' graph acknowledgement: the endpoint answers 200 once the table
+// holds them, and 503 if anything downstream answers that it failed.
+CREATE HTTP ENDPOINT INGESTOR chaos_iceberg_source
+  FROM chaos_iceberg_ingress MODE ACK MAX 16 ACK TIMEOUT 10m ON QUIESCE REJECT RETRY AFTER 1s
+  DECODE USING chaos_iceberg_json
+  TO chaos_iceberg_records
+    INHERIT ALL
+    PARAMETRIZED BY chaos_iceberg_branch SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE S3 CLIENT chaos_iceberg_objects CONFIG {'endpoint' = 'http://object-store:9000', 'region' = 'us-east-1', 'access_key_id' = 'rustfsadmin', 'secret_access_key' = 'rustfsadmin', 'path_style_access' = 'true'};
+
+CREATE ICEBERG_REST CLIENT chaos_iceberg_catalog
+  CONFIG {
+    'uri' = 'http://catalog:8181',
+    'warehouse' = 's3://nervix-iceberg/warehouse'
+  };
+
+// The emitter stages every carrier in a file of the node's temporary directory, and commits what it
+// staged once the first of it has waited 20 seconds. The scenario freezes that directory's
+// filesystem in between, so the commit that the catalog applies then waits to remove its staging
+// file.
+CREATE ICEBERG TABLE EMITTER chaos_iceberg_rows
+  FROM chaos_iceberg_records
+  ATTACHED
+  TO chaos_iceberg_objects TABLE 'records' NAMESPACE 'chaos_iceberg_drop' LOCATION 's3://nervix-iceberg/tables/chaos-iceberg-drop' CATALOG chaos_iceberg_catalog COMMIT EACH 20s MAX SIZE 1MiB
+    MODE ACK RETRY POLICY BACKOFF 1s MAX 10s
+    VALUES {
+      'event_id' = input.event_id,
+      'branch_name' = input.branch_name,
+      'sequence' = input.sequence,
+      'content' = input.content
+    }
+  FLUSH IMMEDIATE;
+
+COMMIT;

@@ -1098,6 +1098,7 @@ fn forced_recovery_replay_preserves_source_offsets_and_branch_processor_state() 
             db,
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .expect("state store should open");
         store
@@ -1166,6 +1167,7 @@ fn forced_recovery_replay_preserves_source_offsets_and_branch_processor_state() 
             db,
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .expect("state store should reopen");
         let replayed_kafka_recovery = ForcedRuntimeStateRecoveryTransition {
@@ -1275,6 +1277,7 @@ fn runtime_state_store_persists_latest_snapshot_with_monotonic_lsm() {
         db,
         Executor::default(),
         RestoreStagingMaxBytes::default_value(&()).as_u64(),
+        nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
     )
     .expect("state store should open");
     let placement = RuntimeStatePlacement {
@@ -1609,6 +1612,7 @@ fn runtime_state_store_purges_only_stale_schema_fingerprints() {
         db,
         Executor::default(),
         RestoreStagingMaxBytes::default_value(&()).as_u64(),
+        nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
     )
     .expect("state store should open");
     let base = RuntimeStatePlacement {
@@ -1683,6 +1687,7 @@ fn runtime_state_store_purges_only_the_requested_entity() {
         db,
         Executor::default(),
         RestoreStagingMaxBytes::default_value(&()).as_u64(),
+        nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
     )
     .expect("state store should open");
     let removed = RuntimeStatePlacement {
@@ -1743,6 +1748,7 @@ fn kafka_offset_state_roundtrips_partition_schedule_through_fjall() {
         db,
         Executor::default(),
         RestoreStagingMaxBytes::default_value(&()).as_u64(),
+        nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
     )
     .expect("state store should open");
     let placement = RuntimeStatePlacement {

@@ -76,6 +76,7 @@ fn open_store(path: &std::path::Path) -> RuntimeStateStore {
         database,
         nervix_execution::Executor::default(),
         RestoreStagingMaxBytes::default_value(&()).as_u64(),
+        nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
     )
     .assured("a new test database opens as a runtime-state store")
 }

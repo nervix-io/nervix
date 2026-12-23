@@ -1,0 +1,66 @@
+# The database-failure scenario's deployment for --fault node-volume, added over compose.yaml.
+#
+# nervix-3's node database lives alone on a size-limited tmpfs volume, so filling that volume makes
+# the node's next database write fail without touching any other node or store. Docker unmounts a
+# tmpfs volume, and discards its contents, once no container uses it, so the volume-holder keeps it
+# mounted for the whole run: the database survives the node's exit and restart exactly as a disk
+# volume does across a process exit, and the holder is where the run fills and empties the volume.
+# The consensus database and the resource store stay on ordinary volumes mounted inside it, which
+# the holder gives to the node's user before the node starts.
+#
+# The database volume must hold every resource quota, so the bootstrapping node seeds quotas the
+# small volume holds; only that node may supply seeds, and only on the cluster's first start.
+
+services:
+  nervix-1:
+    environment:
+      NERVIX_RESOURCE_MAX_ARCHIVE_BYTES: ${CHAOS_DATABASE_RESOURCE_QUOTA:?CHAOS_DATABASE_RESOURCE_QUOTA is required}
+      NERVIX_RESOURCE_MAX_EXTRACTED_BYTES: ${CHAOS_DATABASE_RESOURCE_QUOTA:?CHAOS_DATABASE_RESOURCE_QUOTA is required}
+
+  nervix-3:
+    depends_on:
+      volume-holder:
+        condition: service_healthy
+    volumes:
+      - node-3-database:/var/lib/nervix/db
+      - node-3-consensus:/var/lib/nervix/db/consensus
+      - node-3-resources:/var/lib/nervix/db/resources
+
+  volume-holder:
+    image: ${CHAOS_PROBE_IMAGE:?CHAOS_PROBE_IMAGE is required}
+    hostname: volume-holder
+    init: true
+    restart: "no"
+    network_mode: none
+    labels:
+      io.nervix.chaos.run: ${CHAOS_RUN_ID:?CHAOS_RUN_ID is required}
+      io.nervix.chaos.role: volume-holder
+    volumes:
+      - node-3-database:/held/database
+      - node-3-consensus:/held/consensus
+      - node-3-resources:/held/resources
+    command:
+      - /bin/sh
+      - -ec
+      - chown 10001:10001 /held/consensus /held/resources && touch /tmp/prepared && exec sleep 2147483647
+    healthcheck:
+      test: ["CMD", "test", "-e", "/tmp/prepared"]
+      interval: 1s
+      timeout: 5s
+      retries: 30
+
+volumes:
+  node-3-database:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=${CHAOS_DATABASE_VOLUME_BYTES:?CHAOS_DATABASE_VOLUME_BYTES is required},uid=10001,gid=10001,mode=0750
+    labels:
+      io.nervix.chaos.run: ${CHAOS_RUN_ID:?CHAOS_RUN_ID is required}
+  node-3-consensus:
+    labels:
+      io.nervix.chaos.run: ${CHAOS_RUN_ID:?CHAOS_RUN_ID is required}
+  node-3-resources:
+    labels:
+      io.nervix.chaos.run: ${CHAOS_RUN_ID:?CHAOS_RUN_ID is required}
