@@ -38,6 +38,8 @@ pub(in crate::runtime) mod endpoint;
 #[cfg(all(test, feature = "shuttle"))]
 mod enforced_stop_shuttle_tests;
 pub(in crate::runtime) mod http;
+#[cfg(all(test, feature = "shuttle"))]
+mod intake_drain_shuttle_tests;
 pub(in crate::runtime) mod kafka;
 pub(in crate::runtime) mod mqtt;
 pub(in crate::runtime) mod nats;
