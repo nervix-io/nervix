@@ -2516,6 +2516,9 @@ schedule notification. Consensus, discovery, administration, shutdown, the inter
 and configured application listeners continue running during the wait. Runtime routes remain
 absent, so listening connectors cannot hand payloads to recovered graph execution. The proof is
 process-start admission only; connectivity loss after admission does not revoke execution.
+The coordinator of a backup `WITHOUT PAUSE` takes the same strict read to confirm that its domain
+did not change while its owners captured it ([The Live
+Cut](./backup-and-restore-architecture.md#the-live-cut)).
 
 Resource archives and runtime-state snapshots use streamed bulk responses with an exact declared
 length. Consensus snapshots use bounded begin, chunk, and finish operations on the same isolated
@@ -2537,13 +2540,13 @@ through a management-class drain request, which starts a force-flush generation 
 while that node holds admitted work, and requests a separate confirming force-flush round after
 all nodes appear quiet. The leader sends a management-class capture request with its coordination
 identity and applied cut revision to the scheduled primary of every placement whose state the
-archive captures, and for a `WITHOUT PAUSE` capture, whose schedule may move, to every other live
-node too, then reads each node's management-class inventory of staged sections. A cut refuses
-before it sends a request when the cluster does not report one of those nodes live, or when the
-schedule places an entity whose state the archive captures on no node, so a scheduled owner is
+archive captures, then reads each node's management-class inventory of staged sections. A cut
+refuses before it sends a request when the cluster does not report one of those nodes live, or when
+the schedule places an entity whose state the archive captures on no node, so a scheduled owner is
 never silently left out of an archive. A capture request's deadline is the remaining
 budget of the domain's cut rather than a fixed request deadline, because an owner stages its share of
-the domain's state before it answers; a `WITHOUT PAUSE` capture takes the default cut budget. A
+the domain's state before it answers; a `WITHOUT PAUSE` capture, which asks its owners again when
+the domain changed meanwhile, takes the default cut budget for all its attempts. A
 receiver waits for its state machine to apply that revision, with no bound of its own because the
 cut's budget bounds the whole capture, installs its current runtime plan, and rechecks the sending
 leader before it captures. A closed applied-state authority refuses the capture; a follower that
@@ -2555,10 +2558,11 @@ archive. The owner keeps a staged section only for the coordinator process that 
 serves it once in 1 MiB reads. When the coordinator's fetch of a domain's sections ends, whether or
 not it completed, the coordinator asks each owner whose inventory it read to release whatever its
 coordination still has staged there with `backup_release_captured_sections`, a Management-class
-request that waits for the owner for as long as the owner lives. A stage that request does not
-reach, such as one an owner staged before another owner's capture failed, is released by the
-owner's [archive retention](./backup-and-restore-architecture.md#archive-retention) as soon as the
-coordinator's run ends, as membership and the interconnect decide, or at the instant the full
+request that waits for the owner for as long as the owner lives. A `WITHOUT PAUSE` capture sends it
+to every owner it asked before it asks them again, and when it fails. A stage that request does not
+reach, such as one an owner staged before another owner's quiesced capture failed, is released by
+the owner's [archive retention](./backup-and-restore-architecture.md#archive-retention) as soon as
+the coordinator's run ends, as membership and the interconnect decide, or at the instant the full
 `COMMAND_RETRY_VALIDITY` has passed since staging, after which no retry of the command could fetch
 it. One owner's inventory of a
 domain's capture is one management reply, at most 68 KiB.

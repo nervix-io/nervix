@@ -886,7 +886,10 @@ Choose checks relevant to the configured graph:
   work and send a fresh backup rather than extending `TIMEOUT`. Read the backup chapter's capacity
   failures before sizing or retrying a capture.
   `WITHOUT PAUSE` reads the state each branch published last, a WASM guest's newest save included,
-  while execution continues; `WITHOUT STATE` captures only configuration.
+  while execution continues, and reads the domain again when a statement, a move or a failover
+  changed it meanwhile. A domain that keeps changing for 60 seconds fails such a backup, which
+  names the last change; send it once the changes are done, or send a normal backup.
+  `WITHOUT STATE` captures only configuration.
   `DESCRIBE BACKUP '<file>';` verifies one offline in `nervix-cli` and inventories
   its state, domains, users, and resource versions. Treat an archive as a secret. Kafka offset and
   branch lifecycle sections stream within the 32 MiB bulk budget up to the 64 MiB record limit;

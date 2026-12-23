@@ -1304,7 +1304,7 @@ the same committed schedule. `FORMAT JSONL` writes each typed record on its own 
 counts in the last record. The command's deadline ends the read and leaves any complete records
 already written available for use.
 
-Each entry of a branch that has run also carries the guest's own description of its state: the owner
+Each entry of a branch that runs also carries the guest's own description of its state: the owner
 restores the branch's newest save on a scratch instance, asks the guest's
 [`nervix_describe_state`](wasm-processor-guests.md#state-description) export for its sections, and
 discards the instance. The entry reports the generation and revision the render restored and each

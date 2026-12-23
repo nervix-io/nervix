@@ -844,9 +844,10 @@ the domain and explicitly releases that domain's lease before transferring its s
 archive. A cluster backup repeats this process per domain, so one domain's archive transfer does
 not hold another domain paused or mutation locked. A stopped domain is confirmed under its lease
 and has no intake to pause; `WITHOUT STATE` takes no mutation lease, and `WITHOUT PAUSE` takes none
-either and reads a live checkpoint without quiescing. A retry still uses the command execution's
-stable identity and outcome, and a new leader re-executes an applying backup under it. [The
-Quiesced Cut](./backup-and-restore-architecture.md#the-quiesced-cut) describes the protocol.
+either and reads a live checkpoint without quiescing, again when the domain changed meanwhile ([The
+Live Cut](./backup-and-restore-architecture.md#the-live-cut)). A retry still uses the command
+execution's stable identity and outcome, and a new leader re-executes an applying backup under it.
+[The Quiesced Cut](./backup-and-restore-architecture.md#the-quiesced-cut) describes the protocol.
 The backup drain reads admitted work on every live node and every node the schedule assigns the
 domain's work to, and uses a separate confirming force-flush
 round after the cluster first appears quiet. A parked materialized-state wait is reported but does

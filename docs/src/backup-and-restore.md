@@ -21,8 +21,9 @@ drain, then captures its committed configuration, WASM guest saves, Kafka ingest
 branch lifecycle, fresh materialized relay generations, deduplicator keyspaces and the rows every
 window retains. It resumes that domain before transferring the captured sections into the
 archive. Stopped domains need no pause. `WITHOUT PAUSE` captures the latest published state while
-the domain runs and has crash-consistent rather than quiesced semantics; `WITHOUT STATE` captures
-configuration only. Queued relay batches and acknowledgements remain volatile.
+the domain runs and has crash-consistent rather than quiesced semantics, and captures a domain again
+that changed meanwhile; `WITHOUT STATE` captures configuration only. Queued relay batches and
+acknowledgements remain volatile.
 
 A restore recreates what an archive holds: every domain and user of a cluster archive in a fresh
 cluster, whatever its nodes are named, or one domain beside the domains a cluster already has,
@@ -57,14 +58,16 @@ BACKUP CLUSTER TO './cluster-config.nvxb' WITHOUT STATE;
   confirmed after the copy it had published. A node reads its guests' saves after its Kafka offsets.
   A source restored on those offsets can therefore send a guest an input its save already holds, and
   skips none that a guest of the same node had not saved.
+  A domain that changes while its nodes read it, by a reset, a move, a `STOP` or another statement,
+  is captured again, so the archive never holds state of two different schedules.
 - `TIMEOUT <duration>` bounds each running domain's cut, from the wait for its mutation lease
   through its owners' staging, the cluster's application of the cut's pause included; the resume
   that follows is not bounded. It is valid with the normal quiesced capture, and without it the cut
   has 60 seconds. Domains are captured in sequence and each receives its own budget. Each remote
   owner stages its share of a domain's state within that same budget, however long its state takes to stage; a stopped domain's remote owners stage within the
-  budget too, and a `WITHOUT PAUSE` capture's remote owners within the default one, while the
-  leader's own share of those two captures has no deadline. The command's total wait includes all
-  cuts, admission and archive assembly.
+  budget too. A `WITHOUT PAUSE` capture has the default 60 seconds for all its attempts together.
+  The leader's own share of those two captures is not cut off at the budget, but the backup fails
+  when it ends later. The command's total wait includes all cuts, admission and archive assembly.
 - The path names a file on the client's machine. A leading `~/` refers to the client user's home
   directory. In the web console it names the file the browser saves the archive as.
 
@@ -87,15 +90,19 @@ expires during the wait, the backup reports the phase where it stopped. After th
 section waits for room to stream for as long as the owning node stays live. A `WITHOUT PAUSE`
 capture takes no lease and reads the latest published checkpoints while the domain runs, and
 reports a live cut even for a stopped domain.
+Once its nodes have read them, it checks whether the domain changed meanwhile, and if it did,
+captures the domain again.
 
 Every state a cut archives comes from the node the domain's schedule names as that placement's
 primary, never from a replica's copy. A cut whose scheduled state owner the cluster does not report
 live fails, and so does a cut whose schedule places such an entity on no node, as when every node
 that could host it is cordoned or down, and a quiesced cut, before it pauses, while a node that
-runs the domain's work is not reported live, so the archive of a quiesced or stopped cut never
-lacks a placement's state.
-A `WITHOUT PAUSE` capture holds no lease, and a placement that failover or relocation moves while it
-runs can be left out. Send the backup again once the node is back, or once failover has moved its
+runs the domain's work is not reported live, so an archive never lacks a placement's state. A
+`WITHOUT PAUSE` capture holds no lease, so failover or a relocation can move a placement while it
+runs. Nothing it read by then counts, and it captures the domain where its placements are now. A
+domain that goes on changing until the 60 seconds end fails the backup, which names the last change;
+send it again once the domain stops changing, or without `WITHOUT PAUSE`. After a refusal over a
+node, send the backup again once the node is back, or once failover has moved its
 placements; with replicas, failover promotes one as soon as the failed cut has released its lease.
 
 The cut captures every kind of runtime state the archive holds: WASM guest saves, Kafka ingestor
