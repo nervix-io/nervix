@@ -35,7 +35,7 @@ use tempfile::TempDir;
 use crate::{
     application::test_fixtures::test_interconnect,
     runtime::{
-        AckOutcome, AckSet, RelayRecordBatch, ReplicatedKafkaOffsetState,
+        AckOutcome, AckSet, OwnerEntry, RelayRecordBatch, ReplicatedKafkaOffsetState,
         ReplicatedMaterializedRelayState, Runtime, RuntimeStateKind, RuntimeStatePlacement,
         RuntimeStateStore, named, scheduled_model, state_replication::routing::ReplicatedState,
         test_fixtures::attach_loopback_cluster_over, test_schema, unpaced_domain_state,
@@ -274,7 +274,13 @@ impl SyncedServer {
             .assured("a one-row batch builds");
         assert!(
             self.runtime
-                .ingest_stream_boundary_message(&self.domain, &relay, &services, &batch)
+                .ingest_stream_boundary_message(
+                    &self.domain,
+                    &relay,
+                    &services,
+                    &batch,
+                    OwnerEntry::Produced,
+                )
                 .await
                 .is_ok(),
             "the relay takes the record in"

@@ -13,7 +13,6 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use error_stack::ResultExt as _;
 use nervix_checkpoint_replication::{SaveDue, SaveShare};
 
 use super::*;
