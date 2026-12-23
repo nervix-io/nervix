@@ -384,11 +384,7 @@ impl Runtime {
             if &ingestor.key().entity.domain != domain {
                 continue;
             }
-            let stopped_admitting = match self.inner.ingestor_quiescence.get(ingestor.key()) {
-                Some(control) => control.is_quiesced(),
-                None => false,
-            };
-            if !stopped_admitting {
+            if !self.ingestor_has_stopped_admitting(ingestor.key()) {
                 view.add(
                     Some(entity_of(&ingestor.key().entity)),
                     StopWaitKind::AdmittingIngestor,

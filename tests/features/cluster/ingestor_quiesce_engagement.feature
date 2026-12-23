@@ -65,3 +65,51 @@ Feature: Ingestor quiesce engagement during dispatch
       | nodes | operation                                                                             |
       | 1     | ALTER KAFKA TOPIC INGESTOR quiesce_ingestor SET DECODE USING quiesce_event_codec_alt; |
       | 3     | DRAIN NODE {{source_owner}};                                                          |
+
+  # The pause holds the ingestor between its read and the hold, when nothing but its loop knows of
+  # the record. The queue hands each record over once, so a change that replaced the ingestor
+  # without waiting for its loop would lose the record.
+  @ingestor_read_before_hold
+  Scenario Outline: An alteration and a move wait for the record an ingestor read just before they held it on a <nodes> node cluster
+    Given unacknowledged source "rabbitmq" is running
+    And the production sticky scheduler is configured
+    And a <nodes> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When the unacknowledged source "rabbitmq" ingestor is created
+    And these Plexus commands are executed
+      """
+      CREATE JAQ JSON CODEC alternate_codec TO SCHEMA unacknowledged_event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.';
+      START;
+      """
+    Then within "30s" DESCRIBE INGESTOR "unacknowledged_source" on the leader node contains
+      """
+      ready: true
+      """
+    And the last command output owner is saved as placeholder "source_owner"
+    Given ingestor "unacknowledged_source" pauses before it takes in what it reads next
+    When the unacknowledged source "rabbitmq" delivers the payload of user 42
+    Then ingestor "unacknowledged_source" reaches the intake pause
+    Given the entity gate for domain "{{domain}}" pauses after engagement
+    When these Plexus commands begin executing in the background
+      """
+      <operation>
+      """
+    Then the entity gate pause for domain "{{domain}}" is reached
+    When the entity gate pause for domain "{{domain}}" is released
+    Then the background Plexus execution is still running after "3s"
+    When ingestor "unacknowledged_source" leaves the intake pause
+    Then the background Plexus execution succeeds
+    And within "30s" the relay subscription receives a payload
+      """
+      "user_id":42
+      """
+    And the relay subscription does not receive a payload within "2s"
+
+    Examples:
+      | nodes | operation                                                                             |
+      | 1     | ALTER RABBITMQ QUEUE INGESTOR unacknowledged_source SET DECODE USING alternate_codec; |
+      | 3     | DRAIN NODE {{source_owner}};                                                          |
