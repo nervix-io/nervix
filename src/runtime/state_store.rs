@@ -24,8 +24,8 @@ pub(crate) use nervix_interconnect::{RuntimeState, RuntimeStateKind, StateSchema
 use nervix_models::{
     BranchKeyFingerprint, CheckpointLineage, CheckpointRevision, ClusterNodeIncarnation,
     ClusterNodeName, CoordinationIdentity, DomainName, DomainNodeRef, InferencerModelFingerprint,
-    ModelKind, ModelName, NodeRef, NodeUnitRef, SchemaFingerprint, Unit, WasmStateGeneration,
-    WasmStateGenerations,
+    LocalDatabaseFailures, LocalDatabaseOperation, LocalDatabaseStore, ModelKind, ModelName,
+    NodeRef, NodeUnitRef, SchemaFingerprint, Unit, WasmStateGeneration, WasmStateGenerations,
 };
 use nervix_primitives::{
     publication::{ArcSwap, ArcSwapOption, Guard},
@@ -35,6 +35,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use thiserror::Error;
 
 use super::{Arc, BranchKey, StdArc, WasmGuestState};
+use crate::local_database::{LocalDatabaseResultExt as _, StoreFailures};
 
 mod backup;
 pub(super) mod checkpoint_reader;
@@ -1042,6 +1043,9 @@ pub(in crate::runtime) struct RuntimeStateStore {
     durability: Arc<DurabilityBarrier>,
     /// Runs the writes that must not occupy an async worker.
     executor: Executor,
+    /// Reports the runtime state's genuine failures, which stop the node, as each storage call
+    /// meets one.
+    failures: StoreFailures,
 }
 
 /// The handles one latest-snapshot write needs, cloned into the storage job that performs it.
@@ -1067,6 +1071,7 @@ struct LatestSnapshotWriter {
     copy_holds: Arc<copies::CopyHolds>,
     replaced_chunk_bytes: Arc<copies::ReplacedChunkBytes>,
     staging_signals: Arc<staging_signals::RestoreStagingSignals>,
+    failures: StoreFailures,
 }
 
 /// The placement a prepared copy was written under, and the one it is published under.
@@ -1087,15 +1092,9 @@ impl LatestSnapshotWriter {
         snapshot: PersistedRuntimeStateEntry,
     ) -> error_stack::Result<bool, RuntimePersistenceError> {
         self.with_installation(|| {
-            let namespace = backup::active_namespace(
-                &self.namespace_view,
-                &self.restore_publications,
-                &placement.domain,
-            )?;
+            let namespace = self.active_namespace(&self.namespace_view, &placement.domain)?;
             let view = self.db.snapshot();
-            if namespace
-                != backup::active_namespace(&view, &self.restore_publications, &placement.domain)?
-            {
+            if namespace != self.active_namespace(&view, &placement.domain)? {
                 return Ok(false);
             }
             let key = namespace.key(placement)?;
@@ -1130,11 +1129,7 @@ impl LatestSnapshotWriter {
         entry: &PersistedRuntimeStateEntry,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
         self.with_installation(|| {
-            let namespace = backup::active_namespace(
-                &self.db.snapshot(),
-                &self.restore_publications,
-                &placement.domain,
-            )?;
+            let namespace = self.active_namespace(&self.db.snapshot(), &placement.domain)?;
             let placement_key = namespace.key(placement)?;
             let current = self.selected(&self.db.snapshot(), &placement_key)?;
             self.select_payload(&placement_key, current, entry.clone())
@@ -1164,18 +1159,8 @@ impl LatestSnapshotWriter {
         require_newer: bool,
     ) -> error_stack::Result<bool, RuntimePersistenceError> {
         self.with_installation(|| {
-            let namespace = backup::active_namespace(
-                &self.namespace_view,
-                &self.restore_publications,
-                &placement.domain,
-            )?;
-            if namespace
-                != backup::active_namespace(
-                    &self.db.snapshot(),
-                    &self.restore_publications,
-                    &placement.domain,
-                )?
-            {
+            let namespace = self.active_namespace(&self.namespace_view, &placement.domain)?;
+            if namespace != self.active_namespace(&self.db.snapshot(), &placement.domain)? {
                 return Ok(false);
             }
             let placement_key = namespace.key(placement)?;
@@ -1209,6 +1194,7 @@ impl LatestSnapshotWriter {
         placement_key: &[u8],
     ) -> error_stack::Result<SelectedCheckpoint, RuntimePersistenceError> {
         let revision = generation::latest_indexed_revision(
+            &self.failures,
             view,
             &self.latest,
             &self.lsm_index,
@@ -1216,6 +1202,7 @@ impl LatestSnapshotWriter {
         )?;
         let chunks = match view
             .size_of(&self.latest, placement_key)
+            .stop_on_failure(&self.failures, LocalDatabaseOperation::Read)
             .change_context(RuntimePersistenceError::ReadValue)?
         {
             Some(bytes)
@@ -1225,6 +1212,7 @@ impl LatestSnapshotWriter {
             {
                 let raw = view
                     .get(&self.latest, placement_key)
+                    .stop_on_failure(&self.failures, LocalDatabaseOperation::Read)
                     .change_context(RuntimePersistenceError::ReadValue)?
                     .ok_or(RuntimePersistenceError::ReadValue)?;
                 match StoredCheckpoint::decode(&raw)? {
@@ -1265,6 +1253,7 @@ impl LatestSnapshotWriter {
             digest: *blake3::hash(&entry.payload).as_bytes(),
         };
         copies::write_chunks(
+            &self.failures,
             &self.checkpoint_chunks,
             &chunk_prefix(placement_key, &metadata),
             &entry.payload,
@@ -1306,6 +1295,7 @@ impl LatestSnapshotWriter {
         );
         batch
             .commit()
+            .stop_on_failure(&self.failures, LocalDatabaseOperation::Write)
             .change_context(RuntimePersistenceError::WriteValue)?;
         if let Some(replaced) = current.chunks
             && chunks.is_none_or(|next| replaced.lsm != next.lsm || replaced.digest != next.digest)
@@ -1329,6 +1319,7 @@ impl LatestSnapshotWriter {
             return Ok(());
         }
         let removed = generation::remove_bounded(
+            &self.failures,
             &self.db,
             &self.checkpoint_chunks,
             &prefix,
@@ -1358,8 +1349,15 @@ impl LatestSnapshotWriter {
     }
 
     fn persist(&self, mode: PersistMode) -> error_stack::Result<(), RuntimePersistenceError> {
+        // Handing buffered writes to the operating system is part of writing them; any other mode
+        // makes them durable.
+        let operation = match mode {
+            PersistMode::Buffer => LocalDatabaseOperation::Write,
+            PersistMode::SyncData | PersistMode::SyncAll => LocalDatabaseOperation::Sync,
+        };
         self.db
             .persist(mode)
+            .stop_on_failure(&self.failures, operation)
             .map_err(|cause| Report::new(cause).change_context(RuntimePersistenceError::WriteValue))
     }
 
@@ -1371,18 +1369,8 @@ impl LatestSnapshotWriter {
         snapshot: PersistedRuntimeStateEntry,
     ) -> error_stack::Result<Option<PersistedRuntimeStateEntry>, RuntimePersistenceError> {
         let installed = self.with_installation(|| {
-            let namespace = backup::active_namespace(
-                &self.namespace_view,
-                &self.restore_publications,
-                &placement.domain,
-            )?;
-            if namespace
-                != backup::active_namespace(
-                    &self.db.snapshot(),
-                    &self.restore_publications,
-                    &placement.domain,
-                )?
-            {
+            let namespace = self.active_namespace(&self.namespace_view, &placement.domain)?;
+            if namespace != self.active_namespace(&self.db.snapshot(), &placement.domain)? {
                 return Ok(false);
             }
             let key = namespace.key(placement)?;
@@ -1610,31 +1598,42 @@ fn keyspace_options() -> KeyspaceCreateOptions {
 }
 
 impl RuntimeStateStore {
+    /// The runtime state store the node database `db` holds, whose genuine failures `failures`
+    /// reports.
     pub(in crate::runtime) fn from_database(
         db: Database,
         executor: Executor,
         restore_staging_max_bytes: u64,
+        failures: LocalDatabaseFailures,
     ) -> error_stack::Result<Self, RuntimePersistenceError> {
+        let failures = &StoreFailures::new(failures, LocalDatabaseStore::RuntimeState);
         let latest = db
             .keyspace("runtime_state_latest", keyspace_options)
+            .stop_on_failure(failures, LocalDatabaseOperation::Open)
             .change_context(RuntimePersistenceError::OpenKeyspace)?;
         let lsm_index = db
             .keyspace("runtime_state_lsm", keyspace_options)
+            .stop_on_failure(failures, LocalDatabaseOperation::Open)
             .change_context(RuntimePersistenceError::OpenKeyspace)?;
         let restore_staging = db
             .keyspace("runtime_state_restore_staging", keyspace_options)
+            .stop_on_failure(failures, LocalDatabaseOperation::Open)
             .change_context(RuntimePersistenceError::OpenKeyspace)?;
         let restore_publications = db
             .keyspace("runtime_state_restore_publications", keyspace_options)
+            .stop_on_failure(failures, LocalDatabaseOperation::Open)
             .change_context(RuntimePersistenceError::OpenKeyspace)?;
         let checkpoint_chunks = db
             .keyspace("runtime_state_checkpoint_chunks", keyspace_options)
+            .stop_on_failure(failures, LocalDatabaseOperation::Open)
             .change_context(RuntimePersistenceError::OpenKeyspace)?;
         let format = db
             .keyspace("runtime_state_format", keyspace_options)
+            .stop_on_failure(failures, LocalDatabaseOperation::Open)
             .change_context(RuntimePersistenceError::OpenKeyspace)?;
         match format
             .get(b"encoding")
+            .stop_on_failure(failures, LocalDatabaseOperation::Read)
             .change_context(RuntimePersistenceError::ReadValue)?
         {
             Some(value) if value.as_ref() == generation::STORAGE_FORMAT => {}
@@ -1649,6 +1648,7 @@ impl RuntimeStateStore {
                 ] {
                     if !keyspace
                         .is_empty()
+                        .stop_on_failure(failures, LocalDatabaseOperation::Read)
                         .change_context(RuntimePersistenceError::ReadValue)?
                     {
                         return Err(Report::new(RuntimePersistenceError::InvalidStorageFormat));
@@ -1656,28 +1656,34 @@ impl RuntimeStateStore {
                 }
                 format
                     .insert(b"encoding", generation::STORAGE_FORMAT)
+                    .stop_on_failure(failures, LocalDatabaseOperation::Write)
                     .change_context(RuntimePersistenceError::WriteValue)?;
                 db.persist(PersistMode::SyncAll)
+                    .stop_on_failure(failures, LocalDatabaseOperation::Sync)
                     .change_context(RuntimePersistenceError::Synchronize)?;
             }
         }
         let handoff_preparations = db
             .keyspace("runtime_state_handoff_preparations", keyspace_options)
+            .stop_on_failure(failures, LocalDatabaseOperation::Open)
             .change_context(RuntimePersistenceError::OpenKeyspace)?;
         let handoff_activations = db
             .keyspace("runtime_state_handoff_activations", keyspace_options)
+            .stop_on_failure(failures, LocalDatabaseOperation::Open)
             .change_context(RuntimePersistenceError::OpenKeyspace)?;
         let forced_recovery_preparations = db
             .keyspace(
                 "runtime_state_forced_recovery_preparations",
                 keyspace_options,
             )
+            .stop_on_failure(failures, LocalDatabaseOperation::Open)
             .change_context(RuntimePersistenceError::OpenKeyspace)?;
         let forced_recovery_completions = db
             .keyspace(
                 "runtime_state_forced_recovery_completions",
                 keyspace_options,
             )
+            .stop_on_failure(failures, LocalDatabaseOperation::Open)
             .change_context(RuntimePersistenceError::OpenKeyspace)?;
         // A stored preparation holds the copies it references for as long as its record exists,
         // across restarts too.
@@ -1686,6 +1692,7 @@ impl RuntimeStateStore {
         for item in handoff_preparations.iter() {
             let raw = item
                 .value()
+                .stop_on_failure(failures, LocalDatabaseOperation::Iterate)
                 .change_context(RuntimePersistenceError::ReadValue)?;
             for address in Self::handoff_record_addresses(&raw)? {
                 copy_holds.add(address);
@@ -1694,6 +1701,7 @@ impl RuntimeStateStore {
         for item in forced_recovery_preparations.iter() {
             let raw = item
                 .value()
+                .stop_on_failure(failures, LocalDatabaseOperation::Iterate)
                 .change_context(RuntimePersistenceError::ReadValue)?;
             for address in Self::forced_recovery_record_addresses(&raw)? {
                 copy_holds.add(address);
@@ -1720,7 +1728,20 @@ impl RuntimeStateStore {
             staging_signals,
             durability: Arc::new(DurabilityBarrier::new()),
             executor,
+            failures: failures.clone(),
         })
+    }
+
+    /// Commits `batch` to the node database. A failure is the runtime state's failed write, which
+    /// stops the node.
+    fn commit(
+        &self,
+        batch: fjall::OwnedWriteBatch,
+    ) -> error_stack::Result<(), RuntimePersistenceError> {
+        batch
+            .commit()
+            .stop_on_failure(&self.failures, LocalDatabaseOperation::Write)
+            .change_context(RuntimePersistenceError::WriteValue)
     }
 
     fn latest_snapshot_writer(&self) -> LatestSnapshotWriter {
@@ -1735,6 +1756,7 @@ impl RuntimeStateStore {
             copy_holds: self.copy_holds.clone(),
             replaced_chunk_bytes: self.replaced_chunk_bytes.clone(),
             staging_signals: self.staging_signals.clone(),
+            failures: self.failures.clone(),
         }
     }
 
@@ -1767,9 +1789,11 @@ impl RuntimeStateStore {
             let previous = self
                 .handoff_preparations
                 .get(&key)
+                .stop_on_failure(&self.failures, LocalDatabaseOperation::Read)
                 .change_context(RuntimePersistenceError::ReadValue)?;
             self.handoff_preparations
                 .insert(key.clone(), encoded)
+                .stop_on_failure(&self.failures, LocalDatabaseOperation::Write)
                 .change_context(RuntimePersistenceError::WriteValue)?;
             self.hold_record(addresses);
             if let Some(previous) = previous {
@@ -1777,9 +1801,7 @@ impl RuntimeStateStore {
             }
             Ok(())
         })?;
-        self.db.persist(PersistMode::SyncAll).map_err(|cause| {
-            Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
-        })?;
+        self.sync_now()?;
         Ok(())
     }
 
@@ -1811,12 +1833,14 @@ impl RuntimeStateStore {
             let previous = [
                 self.handoff_preparations
                     .get(&replaced_key)
+                    .stop_on_failure(&self.failures, LocalDatabaseOperation::Read)
                     .change_context(RuntimePersistenceError::ReadValue)?,
                 if replacement_key == replaced_key {
                     None
                 } else {
                     self.handoff_preparations
                         .get(&replacement_key)
+                        .stop_on_failure(&self.failures, LocalDatabaseOperation::Read)
                         .change_context(RuntimePersistenceError::ReadValue)?
                 },
             ];
@@ -1824,18 +1848,14 @@ impl RuntimeStateStore {
             batch.remove(&self.handoff_preparations, replaced_key.clone());
             batch.remove(&self.handoff_activations, replaced_key.clone());
             batch.insert(&self.handoff_preparations, replacement_key.clone(), encoded);
-            batch
-                .commit()
-                .change_context(RuntimePersistenceError::WriteValue)?;
+            self.commit(batch)?;
             self.hold_record(addresses);
             for previous in previous.into_iter().flatten() {
                 self.release_record(&Self::handoff_record_addresses(&previous)?);
             }
             Ok(())
         })?;
-        self.db.persist(PersistMode::SyncAll).map_err(|cause| {
-            Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
-        })?;
+        self.sync_now()?;
         Ok(())
     }
 
@@ -1853,6 +1873,7 @@ impl RuntimeStateStore {
         if let Some(raw) = self
             .forced_recovery_completions
             .get(&key)
+            .stop_on_failure(&self.failures, LocalDatabaseOperation::Read)
             .map_err(|cause| {
                 Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
             })?
@@ -1867,13 +1888,12 @@ impl RuntimeStateStore {
             let previous = self
                 .forced_recovery_preparations
                 .get(&key)
+                .stop_on_failure(&self.failures, LocalDatabaseOperation::Read)
                 .change_context(RuntimePersistenceError::ReadValue)?;
             let mut batch = self.db.batch();
             batch.remove(&self.forced_recovery_completions, key.clone());
             batch.insert(&self.forced_recovery_preparations, key.clone(), encoded);
-            batch
-                .commit()
-                .change_context(RuntimePersistenceError::WriteValue)?;
+            self.commit(batch)?;
             self.hold_record(addresses);
             if let Some(previous) = previous {
                 self.release_record(&Self::forced_recovery_record_addresses(&previous)?);
@@ -1885,9 +1905,7 @@ impl RuntimeStateStore {
     pub(in crate::runtime) fn synchronize_forced_recovery(
         &self,
     ) -> Result<(), Report<RuntimePersistenceError>> {
-        self.db
-            .persist(PersistMode::SyncAll)
-            .change_context(RuntimePersistenceError::WriteValue)
+        self.sync_now()
     }
 
     #[cfg(test)]
@@ -1919,6 +1937,7 @@ impl RuntimeStateStore {
         let raw = self
             .forced_recovery_preparations
             .get(&key)
+            .stop_on_failure(&self.failures, LocalDatabaseOperation::Read)
             .change_context(RuntimePersistenceError::ReadValue)?;
         if let Some(raw) = raw {
             let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(raw.len());
@@ -1946,6 +1965,7 @@ impl RuntimeStateStore {
             let addresses = Self::forced_recovery_record_addresses(&raw)?;
             self.forced_recovery_preparations
                 .remove(key)
+                .stop_on_failure(&self.failures, LocalDatabaseOperation::Write)
                 .change_context(RuntimePersistenceError::WriteValue)?;
             self.release_record(&addresses);
         }
@@ -1984,6 +2004,7 @@ impl RuntimeStateStore {
         if let Some(raw) = self
             .forced_recovery_completions
             .get(&key)
+            .stop_on_failure(&self.failures, LocalDatabaseOperation::Read)
             .map_err(|cause| {
                 Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
             })?
@@ -1997,6 +2018,7 @@ impl RuntimeStateStore {
         let prepared = self
             .forced_recovery_preparations
             .get(&key)
+            .stop_on_failure(&self.failures, LocalDatabaseOperation::Read)
             .map_err(|cause| {
                 Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
             })?;
@@ -2040,13 +2062,9 @@ impl RuntimeStateStore {
         let mut batch = self.db.batch();
         batch.remove(&self.forced_recovery_preparations, key.clone());
         batch.insert(&self.forced_recovery_completions, key, encoded);
-        batch.commit().map_err(|cause| {
-            Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
-        })?;
+        self.commit(batch)?;
         self.release_record(&addresses);
-        self.db.persist(PersistMode::SyncAll).map_err(|cause| {
-            Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
-        })?;
+        self.sync_now()?;
         Ok(Some(
             checkpoints
                 .into_iter()
@@ -2075,19 +2093,16 @@ impl RuntimeStateStore {
         let previous = self
             .handoff_preparations
             .get(&key)
+            .stop_on_failure(&self.failures, LocalDatabaseOperation::Read)
             .change_context(RuntimePersistenceError::ReadValue)?;
         let mut batch = self.db.batch();
         batch.remove(&self.handoff_preparations, key.clone());
         batch.remove(&self.handoff_activations, key);
-        batch.commit().map_err(|cause| {
-            Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
-        })?;
+        self.commit(batch)?;
         if let Some(previous) = previous {
             self.release_record(&Self::handoff_record_addresses(&previous)?);
         }
-        self.db.persist(PersistMode::SyncAll).map_err(|cause| {
-            Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
-        })?;
+        self.sync_now()?;
         Ok(())
     }
 
@@ -2098,9 +2113,10 @@ impl RuntimeStateStore {
             .handoff_preparations
             .iter()
             .map(|item| {
-                let value = item.value().map_err(|cause| {
-                    Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
-                })?;
+                let value = item
+                    .value()
+                    .stop_on_failure(&self.failures, LocalDatabaseOperation::Iterate)
+                    .change_context(RuntimePersistenceError::ReadValue)?;
                 Self::decode_handoff_preparation(value.as_ref())
             })
             .collect::<Result<Vec<_>, Report<RuntimePersistenceError>>>()?;
@@ -2125,9 +2141,11 @@ impl RuntimeStateStore {
             identifier,
             unit,
         );
-        let Some(raw) = self.handoff_activations.get(key).map_err(|cause| {
-            Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
-        })?
+        let Some(raw) = self
+            .handoff_activations
+            .get(key)
+            .stop_on_failure(&self.failures, LocalDatabaseOperation::Read)
+            .change_context(RuntimePersistenceError::ReadValue)?
         else {
             return Ok(None);
         };
@@ -2160,6 +2178,7 @@ impl RuntimeStateStore {
         let stored = self
             .handoff_preparations
             .get(&preparation_key)
+            .stop_on_failure(&self.failures, LocalDatabaseOperation::Read)
             .map_err(|cause| Report::new(cause).change_context(RuntimePersistenceError::ReadValue))?
             .ok_or(RuntimePersistenceError::MissingHandoffPreparation)?;
         if stored.as_ref() != expected {
@@ -2187,9 +2206,7 @@ impl RuntimeStateStore {
             );
         })?;
         self.release_record(&addresses);
-        self.db.persist(PersistMode::SyncAll).map_err(|cause| {
-            Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
-        })?;
+        self.sync_now()?;
         Ok(())
     }
 
@@ -2379,7 +2396,7 @@ impl RuntimeStateStore {
         let identifier = entity.identifier();
         let writer = self.latest_snapshot_writer();
         let view = self.db.snapshot();
-        let active = backup::active_namespace(&view, &self.restore_publications, domain)?;
+        let active = self.active_namespace(&view, domain)?;
         if active != namespace && !copies.is_empty() {
             return Err(Report::new(RuntimePersistenceError::StalePreparedCopies));
         }
@@ -2388,6 +2405,7 @@ impl RuntimeStateStore {
         for item in view.prefix(&self.latest, domain_prefix) {
             let key = item
                 .key()
+                .stop_on_failure(&self.failures, LocalDatabaseOperation::Iterate)
                 .change_context(RuntimePersistenceError::ReadValue)?
                 .as_ref()
                 .to_vec();
@@ -2402,7 +2420,14 @@ impl RuntimeStateStore {
             let from = namespace.key(prepared)?;
             let to = active.key(published)?;
             if from != to {
-                copies::copy_chunks(&view, &self.checkpoint_chunks, &from, &to, copy)?;
+                copies::copy_chunks(
+                    &self.failures,
+                    &view,
+                    &self.checkpoint_chunks,
+                    &from,
+                    &to,
+                    copy,
+                )?;
             }
             selected.insert(to, *copy);
         }
@@ -2429,9 +2454,7 @@ impl RuntimeStateStore {
             );
         }
         finish(&mut batch);
-        batch
-            .commit()
-            .change_context(RuntimePersistenceError::WriteValue)?;
+        self.commit(batch)?;
         // A header that already selected the very copy it is switched to keeps its chunks.
         for (key, previous) in replaced {
             let Some(chunks) = previous.chunks else {
@@ -2479,9 +2502,9 @@ impl RuntimeStateStore {
         placement: &RuntimeStatePlacement,
     ) -> error_stack::Result<Option<CheckpointRevision>, RuntimePersistenceError> {
         let view = self.db.snapshot();
-        let namespace =
-            backup::active_namespace(&view, &self.restore_publications, &placement.domain)?;
+        let namespace = self.active_namespace(&view, &placement.domain)?;
         generation::latest_indexed_revision(
+            &self.failures,
             &view,
             &self.latest,
             &self.lsm_index,
@@ -2494,16 +2517,16 @@ impl RuntimeStateStore {
         placement: &RuntimeStatePlacement,
     ) -> error_stack::Result<Option<PersistedRuntimeStateEntry>, RuntimePersistenceError> {
         let view = self.db.snapshot();
-        let namespace =
-            backup::active_namespace(&view, &self.restore_publications, &placement.domain)?;
+        let namespace = self.active_namespace(&view, &placement.domain)?;
         let key = namespace.key(placement)?;
-        let Some(raw) = view.get(&self.latest, &key).map_err(|cause| {
-            Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
-        })?
+        let Some(raw) = view
+            .get(&self.latest, &key)
+            .stop_on_failure(&self.failures, LocalDatabaseOperation::Read)
+            .change_context(RuntimePersistenceError::ReadValue)?
         else {
             return Ok(None);
         };
-        let decoded = read_checkpoint(&view, &self.checkpoint_chunks, &key, &raw)?;
+        let decoded = read_checkpoint(&self.failures, &view, &self.checkpoint_chunks, &key, &raw)?;
         Ok(Some(decoded))
     }
 
@@ -2534,16 +2557,21 @@ impl RuntimeStateStore {
         limit: u64,
     ) -> error_stack::Result<Option<PersistedRuntimeStateEntry>, RuntimePersistenceError> {
         let view = self.db.snapshot();
-        let namespace =
-            backup::active_namespace(&view, &self.restore_publications, &placement.domain)?;
+        let namespace = self.active_namespace(&view, &placement.domain)?;
         let key = namespace.key(placement)?;
-        let revision =
-            generation::latest_indexed_revision(&view, &self.latest, &self.lsm_index, &key)?;
+        let revision = generation::latest_indexed_revision(
+            &self.failures,
+            &view,
+            &self.latest,
+            &self.lsm_index,
+            &key,
+        )?;
         let Some(revision) = revision else {
             return Ok(None);
         };
         let size = view
             .size_of(&self.latest, &key)
+            .stop_on_failure(&self.failures, LocalDatabaseOperation::Read)
             .change_context(RuntimePersistenceError::ReadValue)?
             .ok_or(RuntimePersistenceError::InvalidStorageFormat)?;
         let encoded_limit = Self::bounded_snapshot_working_bytes(limit)? / 2;
@@ -2552,6 +2580,7 @@ impl RuntimeStateStore {
         }
         let raw = view
             .get(&self.latest, &key)
+            .stop_on_failure(&self.failures, LocalDatabaseOperation::Read)
             .change_context(RuntimePersistenceError::ReadValue)?
             .ok_or(RuntimePersistenceError::ReadValue)?;
         let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(raw.len());
@@ -2586,7 +2615,14 @@ impl RuntimeStateStore {
                 }
                 crate::inferencer_state_snapshot::check_bound(metadata.length.to_native(), limit)
                     .change_context(RuntimePersistenceError::InferencerSnapshot)?;
-                read_checkpoint(&view, &self.checkpoint_chunks, &key, &aligned).map(Some)
+                read_checkpoint(
+                    &self.failures,
+                    &view,
+                    &self.checkpoint_chunks,
+                    &key,
+                    &aligned,
+                )
+                .map(Some)
             }
         }
     }
@@ -2601,7 +2637,7 @@ impl RuntimeStateStore {
         identifier: &ModelName,
     ) -> error_stack::Result<Vec<Unit>, RuntimePersistenceError> {
         let view = self.db.snapshot();
-        let namespace = backup::active_namespace(&view, &self.restore_publications, domain)?;
+        let namespace = self.active_namespace(&view, domain)?;
         let mut prefix = namespace.prefix(domain);
         prefix.extend_from_slice(domain.as_str().as_bytes());
         prefix.extend_from_slice(&[0, u8::from(state), 0]);
@@ -2613,6 +2649,7 @@ impl RuntimeStateStore {
         for item in view.prefix(&self.latest, prefix) {
             let key = item
                 .key()
+                .stop_on_failure(&self.failures, LocalDatabaseOperation::Iterate)
                 .change_context(RuntimePersistenceError::ReadValue)?;
             let (_, placement) = physical_placement(&key)?;
             units.insert(placement.unit);
@@ -2635,8 +2672,7 @@ impl RuntimeStateStore {
         identifier: impl Into<ModelName>,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
         let _installation = self.replica_installs.lock();
-        let namespace =
-            backup::active_namespace(&self.db.snapshot(), &self.restore_publications, domain)?;
+        let namespace = self.active_namespace(&self.db.snapshot(), domain)?;
         let identifier = identifier.into();
         let mut prefix = namespace.prefix(domain);
         prefix.extend_from_slice(domain.as_str().as_bytes());
@@ -2653,6 +2689,7 @@ impl RuntimeStateStore {
             .map(|item| {
                 item.key()
                     .map(|key| key.as_ref().to_vec())
+                    .stop_on_failure(&self.failures, LocalDatabaseOperation::Iterate)
                     .change_context(RuntimePersistenceError::ReadValue)
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -2669,6 +2706,7 @@ impl RuntimeStateStore {
                     .map(|item| {
                         item.key()
                             .map(|key| key.as_ref().to_vec())
+                            .stop_on_failure(&self.failures, LocalDatabaseOperation::Iterate)
                             .change_context(RuntimePersistenceError::ReadValue)
                     })
                     .collect::<Result<Vec<_>, _>>()?,
@@ -2681,9 +2719,7 @@ impl RuntimeStateStore {
         for key in lsm_keys {
             batch.remove(&self.lsm_index, key);
         }
-        batch
-            .commit()
-            .change_context(RuntimePersistenceError::WriteValue)
+        self.commit(batch)
     }
 
     /// Remove every stored state of `domain` that `current` no longer names: state of a node the
@@ -2703,13 +2739,15 @@ impl RuntimeStateStore {
         current: &HashMap<NodeUnitRef, ScheduledStateIdentity>,
     ) -> Result<(), Report<RuntimePersistenceError>> {
         let _installation = self.replica_installs.lock();
-        let namespace =
-            backup::active_namespace(&self.db.snapshot(), &self.restore_publications, domain)?;
+        let namespace = self.active_namespace(&self.db.snapshot(), domain)?;
         let domain_prefix = namespace.prefix(domain);
         let mut stale_latest_keys = Vec::new();
         for item in self.latest.prefix(domain_prefix) {
             let key = {
-                let mapping_input = item.key().map(|key| key.as_ref().to_vec());
+                let mapping_input = item
+                    .key()
+                    .stop_on_failure(&self.failures, LocalDatabaseOperation::Iterate)
+                    .map(|key| key.as_ref().to_vec());
                 match mapping_input {
                     Ok(mapped_value) => Ok(mapped_value),
                     Err(cause) => {
@@ -2741,6 +2779,7 @@ impl RuntimeStateStore {
                     .map(|item| {
                         let key = item
                             .key()
+                            .stop_on_failure(&self.failures, LocalDatabaseOperation::Iterate)
                             .change_context(RuntimePersistenceError::ReadValue)?;
                         Ok::<_, Report<RuntimePersistenceError>>(key.as_ref().to_vec())
                     })
@@ -2755,9 +2794,7 @@ impl RuntimeStateStore {
         for key in stale_lsm_keys {
             batch.remove(&self.lsm_index, key);
         }
-        batch
-            .commit()
-            .map_err(|cause| Report::new(cause).change_context(RuntimePersistenceError::WriteValue))
+        self.commit(batch)
     }
 }
 
@@ -2780,10 +2817,10 @@ impl RuntimeStateStore {
         domain: &DomainName,
     ) -> error_stack::Result<StoredRevisionIndex, RuntimePersistenceError> {
         let view = self.db.snapshot();
-        let namespace = backup::active_namespace(&view, &self.restore_publications, domain)?;
+        let namespace = self.active_namespace(&view, domain)?;
         let prefix = namespace.prefix(domain);
-        let checkpoints = Self::count_keys(&view, &self.latest, &prefix)?;
-        let index_entries = Self::count_keys(&view, &self.lsm_index, &prefix)?;
+        let checkpoints = Self::count_keys(&self.failures, &view, &self.latest, &prefix)?;
+        let index_entries = Self::count_keys(&self.failures, &view, &self.lsm_index, &prefix)?;
         Ok(StoredRevisionIndex {
             checkpoints,
             index_entries,
@@ -2791,6 +2828,7 @@ impl RuntimeStateStore {
     }
 
     fn count_keys(
+        failures: &StoreFailures,
         view: &fjall::Snapshot,
         keyspace: &Keyspace,
         prefix: &[u8],
@@ -2798,6 +2836,7 @@ impl RuntimeStateStore {
         let mut count = 0_usize;
         for item in view.prefix(keyspace, prefix) {
             item.key()
+                .stop_on_failure(failures, LocalDatabaseOperation::Iterate)
                 .change_context(RuntimePersistenceError::ReadValue)?;
             count = count
                 .checked_add(1)

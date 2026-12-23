@@ -58,6 +58,8 @@ mod inferencer_state_summary;
 mod ingestor_input;
 mod json_path;
 mod listener_bounds;
+mod local_database;
+pub use local_database::*;
 mod message_error;
 mod model_index;
 mod name_spelling;

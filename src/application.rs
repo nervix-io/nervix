@@ -223,6 +223,12 @@ mod listener_capacity;
 mod listener_input;
 mod listener_io;
 mod listener_settings;
+#[cfg(all(
+    feature = "testing",
+    not(any(feature = "shuttle", feature = "turmoil"))
+))]
+mod local_database_testing;
+mod local_databases;
 mod partition_topology;
 pub use listener_settings::{ListenerOverrides, ListenerSettings, ListenerSettingsError};
 mod node_file_reload;
@@ -565,10 +571,13 @@ impl Application {
             "starting nervix server"
         );
 
+        // The first genuine failure of either local database stops this node at once.
+        let local_databases = local_databases::LocalDatabaseHandles::of(&shutdown_coordinator);
         let db = ApplicationStartup::open_node_database(
             db_path.clone(),
             &executor,
             capabilities.node_database,
+            local_databases.node.clone(),
         )
         .await?;
         // Every file the node owns runs its storage operations through this one handle, so a fault
@@ -581,6 +590,7 @@ impl Application {
                     outward_tls: outward_tls.clone(),
                     dns: Some(dns.clone()),
                     db: Some(db.clone()),
+                    database_failures: local_databases.node.clone(),
                     restore_staging_max_bytes,
                     fault_injection: fault_injection.clone(),
                     temp_dir: temp_dir.clone(),
@@ -683,6 +693,7 @@ impl Application {
             raft_retention,
             operations: settings.consensus_operations,
             database: capabilities.consensus_database,
+            database_failures: local_databases.consensus.clone(),
             largest_membership: cluster::largest_membership(&fault_injection),
         };
         let consensus_result = startup.open_consensus(consensus_settings).await;
@@ -1013,6 +1024,13 @@ impl Application {
                 }
             }));
         }
+        #[cfg(all(
+            feature = "testing",
+            not(any(feature = "shuttle", feature = "turmoil"))
+        ))]
+        background_tasks.extend(local_database_testing::spawn_background_failure_if_asked(
+            &shutdown, &db,
+        ));
         // Armed before this node can begin its first installation, so the hold takes that
         // installation's registry view build.
         #[cfg(all(
@@ -2920,7 +2938,7 @@ impl Application {
             drop(interconnect);
             #[cfg(feature = "testing")]
             stopping_fault_injection.flush_node_database_if_armed(&stopping_node, &db);
-            drop(db);
+            ApplicationStartup::close_node_database(db, &local_databases.node);
         })
         .await;
         if let Err(error) = &database_owner_outcome {

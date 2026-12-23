@@ -595,6 +595,13 @@
           "run": ["restore-volume"]
         },
         {
+          "id": "database-failure-node-volume",
+          "shard": 5,
+          "budget_minutes": 20,
+          "note": "the chaos reproduction of Fatal Stops 02 on the node database",
+          "run": ["database-failure", "--fault", "node-volume"]
+        },
+        {
           "id": "backup-under-leader-crash",
           "shard": 11,
           "budget_minutes": 14,
@@ -884,7 +891,7 @@
         },
         {
           "id": "reset-guest-copy",
-          "shard": 12,
+          "shard": 7,
           "budget_minutes": 10,
           "note": "the chaos reproduction of the guest reset Sync 01 repairs",
           "run": ["reset-guest-copy", "--nodes", "3"]
@@ -898,7 +905,7 @@
         },
         {
           "id": "replaced-replica",
-          "shard": 5,
+          "shard": 6,
           "budget_minutes": 10,
           "note": "the chaos reproduction of the copies Sync 01 has a restarted owner give a new replica",
           "run": ["replaced-replica", "--nodes", "3"]
@@ -909,6 +916,13 @@
           "budget_minutes": 24,
           "note": "the holding units lose their state without a replica; budget estimated before the first CI measurement",
           "run": ["repartition", "--fault", "holder-crash", "--state-replicas", "0"]
+        },
+        {
+          "id": "database-failure-consensus-volume",
+          "shard": 12,
+          "budget_minutes": 20,
+          "note": "the chaos reproduction of Fatal Stops 02 on the consensus database",
+          "run": ["database-failure", "--fault", "consensus-volume"]
         }
       ]
     }
