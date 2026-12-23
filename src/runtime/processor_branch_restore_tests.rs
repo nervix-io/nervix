@@ -2751,6 +2751,12 @@ mod claim_settlement;
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
+#[path = "processor_restored_list_tests.rs"]
+mod restored_list;
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
 #[path = "processor_unit_steps_loop_tests.rs"]
 mod unit_steps;
 
