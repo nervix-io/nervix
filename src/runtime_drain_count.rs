@@ -17,8 +17,9 @@ use nervix_primitives::sync::{
     blocking::Mutex,
 };
 
-/// The high bit indicates an observer. Each count totals in-memory objects, or, in a
-/// relay's handed-on sequence, admits a billion batches a second for over 290 years.
+/// The high bit indicates an observer. Each count totals in-memory objects, or, in a relay's
+/// handed-on sequence and a tracker's sequence of confirmed roots, admits a billion a second for
+/// over 290 years.
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
@@ -123,7 +124,8 @@ impl DrainCount {
         self.word.fetch_sub(1, Ordering::AcqRel);
     }
 
-    /// The relay's handed-on sequence increases as work leaves it.
+    /// A sequence of work that left its owner increases: the batches a relay handed on, or the
+    /// resolved roots whose owner confirmed the outcome.
     pub(crate) fn hand_on(&self, ordering: Ordering) {
         let previous = self.word.fetch_add(1, ordering);
         self.notify_if_observed(previous);
