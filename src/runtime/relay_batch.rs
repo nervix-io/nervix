@@ -749,8 +749,8 @@ impl RelayRecordBatch {
         self.acks.return_to_branch();
     }
 
-    /// Leaves the batch to the sessions that still read it, once every runtime consumer has it and
-    /// its source has been answered. From here on the batch does not keep its branch alive.
+    /// Leaves the batch to sessions, once every runtime consumer has it and its source has been
+    /// answered. From here on the batch does not keep its branch alive.
     pub(super) fn leave_to_sessions(&mut self) {
         self.acks.leave_to_readers();
     }

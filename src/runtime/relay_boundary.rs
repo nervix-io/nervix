@@ -36,6 +36,7 @@ use super::{
 mod channels;
 #[path = "relay_sizing_position.rs"]
 mod sizing_position;
+pub(super) use channels::SubscriptionChannels;
 use channels::{RelayBranchChannels, RelayChannels};
 pub(super) use sizing_position::UnusedRelayPosition;
 #[path = "relay_owner_routes.rs"]
@@ -49,6 +50,10 @@ mod routed;
 pub(super) use routed::{
     RemoteRuntimeConsumer, RoutedDelivery, RuntimeConsumerDispatch, payload_branch, routed_payload,
 };
+
+#[path = "relay_boundary_hand_on.rs"]
+mod hand_on;
+use hand_on::HandOn;
 
 #[path = "relay_boundary_owner_delivery.rs"]
 mod owner_delivery;
@@ -930,14 +935,10 @@ impl RelayConsumerFanout {
         }
     }
 
-    /// Hands an answered batch to the sessions that read the relay on this node. A session that
-    /// blocks keeps the batch here for as long as it likes, so once one reads it, the batch keeps
-    /// no branch alive.
-    pub(super) async fn fanout_subscriptions(&self, batch: &mut RelayRecordBatch) {
+    pub(super) async fn fanout_subscriptions(&self, batch: &RelayRecordBatch) {
         if self.subscriptions.receiver_count() == 0 {
             return;
         }
-        batch.leave_to_sessions();
         self.subscriptions.broadcast(batch.for_sessions()).await;
     }
 
@@ -1054,7 +1055,7 @@ impl BranchCollapseNode {
         self.fanout.runtime_consumer_receiver_for_mode(mode)
     }
 
-    pub(super) async fn fanout_subscriptions(&self, batch: &mut RelayRecordBatch) {
+    pub(super) async fn fanout_subscriptions(&self, batch: &RelayRecordBatch) {
         self.fanout.fanout_subscriptions(batch).await;
     }
 
@@ -1307,7 +1308,7 @@ impl RelayBoundaryFanout {
         }
     }
 
-    pub(super) async fn fanout_subscriptions(&self, batch: &mut RelayRecordBatch) {
+    pub(super) async fn fanout_subscriptions(&self, batch: &RelayRecordBatch) {
         match self {
             Self::Direct(fanout) => fanout.fanout_subscriptions(batch).await,
             Self::BranchCollapse(branch_collapse) => {
@@ -1712,7 +1713,7 @@ impl RelayBoundaryServices {
         snapshot: StdArc<crate::runtime::SubscriptionInterestIndex>,
         domain: &DomainName,
         relay: &RelayName,
-    ) -> StdArc<channels::SubscriptionChannels> {
+    ) -> StdArc<SubscriptionChannels> {
         self.channels
             .bind_relay(branch, unit)
             .subscriptions(snapshot, domain, relay)
@@ -1847,7 +1848,7 @@ impl RelayBoundaryServices {
         metrics.observe_buffer(len, capacity);
     }
 
-    pub(super) async fn fanout_local_subscriptions(&self, batch: &mut RelayRecordBatch) {
+    pub(super) async fn fanout_local_subscriptions(&self, batch: &RelayRecordBatch) {
         self.fanout.fanout_subscriptions(batch).await;
     }
 
@@ -1856,7 +1857,8 @@ impl RelayBoundaryServices {
         domain: &DomainName,
         relay: &RelayName,
         unit: Unit,
-        batch: &mut RelayRecordBatch,
+        channels: &SubscriptionChannels,
+        batch: &RelayRecordBatch,
     ) {
         let Some(dispatcher) = &self.remote_dispatcher else {
             return;
@@ -1868,7 +1870,7 @@ impl RelayBoundaryServices {
             .map(|consumer| consumer.node_id.clone())
             .collect::<BTreeSet<_>>();
         dispatcher
-            .dispatch_subscription_fanout(self, domain, relay, unit, batch, &excluded_nodes)
+            .dispatch_subscription_fanout(channels, domain, relay, unit, batch, &excluded_nodes)
             .await;
     }
 
@@ -2154,10 +2156,6 @@ impl RelayBoundaryServices {
     /// delivery. A stopping owner cannot wait for a swap that waits for the owner to stop, so it
     /// fails the batch's acknowledgements and its source delivers it again; carrying what a
     /// stopping owner holds is the work of a relay that saves its content through a stop.
-    ///
-    /// Sessions read the batch last. A session that blocks holds this owner back, and with it the
-    /// relay's producers, for as long as it likes, but it neither delays the batch's answer nor
-    /// keeps its branch alive.
     pub(super) async fn fanout_owner_batch(
         &self,
         domain: &DomainName,
@@ -2186,27 +2184,7 @@ impl RelayBoundaryServices {
         if batch.is_left_to_sessions() && !self.only_sessions_read(unit) {
             batch.return_to_branch();
         }
-        let dispatched = self
-            .dispatch_owner_batch(domain, unit, batch)
-            .await
-            .map_err(RelayRejection::uncounted);
-        batch.ack_success();
-        self.fanout_local_subscriptions(batch).await;
-        self.fanout_remote_subscriptions(domain, relay, unit, batch)
-            .await;
-        dispatched
-    }
-
-    /// Hands a batch the owner accepted to the relay's runtime consumers on every node.
-    async fn dispatch_owner_batch(
-        &self,
-        domain: &DomainName,
-        unit: Unit,
-        batch: &RelayRecordBatch,
-    ) -> RelayDispatchResult {
-        self.dispatch_local_runtime_consumers(RuntimeConsumerDispatch::Owner, unit, batch)
-            .await?;
-        self.dispatch_remote_runtime_consumers(domain, unit, batch)
+        self.hand_on(HandOn::ToCluster { domain, relay }, unit, batch)
             .await
     }
 
@@ -2231,12 +2209,10 @@ impl RelayBoundaryServices {
         RelayReceivedAdmission::new(self.transit_for_unit(unit))
     }
 
-    /// Hands a batch another node's relay owner routed here to the runtime consumers this node runs
-    /// for the relay, and answers the batch's own share. A batch that carries record
-    /// acknowledgements fails them when no attached consumer of the relay runs here any more, so
-    /// its source delivers it again along the owner's current routes rather than committing a
-    /// record no consumer processed. This node's sessions read the batch last, as they read what
-    /// the relay's owner hands on.
+    /// Hands a batch another node's relay owner routed here to this node's readers of the relay, and
+    /// answers the batch's own share. A batch that carries record acknowledgements fails them when
+    /// no attached consumer of the relay runs here any more, so its source delivers it again along
+    /// the owner's current routes rather than committing a record no consumer processed.
     pub(super) async fn dispatch_routed_message(
         &self,
         unit: Unit,
@@ -2262,13 +2238,7 @@ impl RelayBoundaryServices {
         } else {
             None
         };
-        let dispatched = self
-            .dispatch_local_runtime_consumers(RuntimeConsumerDispatch::Routed, unit, batch)
-            .await
-            .map_err(RelayRejection::uncounted);
-        batch.ack_success();
-        self.fanout_local_subscriptions(batch).await;
-        dispatched
+        self.hand_on(HandOn::ToThisNode, unit, batch).await
     }
 }
 

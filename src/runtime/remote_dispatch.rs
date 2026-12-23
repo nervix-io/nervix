@@ -27,7 +27,9 @@ use nervix_interconnect::{
 };
 
 use super::{
-    relay_boundary::{RelayDeliveryChannel, UnusedRelayPosition, payload_branch},
+    relay_boundary::{
+        RelayDeliveryChannel, SubscriptionChannels, UnusedRelayPosition, payload_branch,
+    },
     relay_held_messages::RelayHeldMessages,
     relay_send_attempts::{RelaySendAttempts, RelaySendEnd, RelaySendFailure, RelaySendStep},
     relay_slicing::OutboundRelayBody,
@@ -1173,6 +1175,13 @@ impl RemoteDispatcher {
         }
     }
 
+    /// Which nodes have a session that reads which relay, as the cluster last announced it.
+    pub(super) fn subscription_interests(&self) -> StdArc<SubscriptionInterestIndex> {
+        StdArc::clone(&self.cluster.subscription_interest_index())
+    }
+
+    /// Hands `batch`, which answers nothing and keeps no branch alive, to every node that
+    /// `channels` lead to for its sessions.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1185,34 +1194,20 @@ impl RemoteDispatcher {
     )]
     pub(super) async fn dispatch_subscription_fanout(
         &self,
-        services: &RelayBoundaryServices,
+        channels: &SubscriptionChannels,
         domain: &DomainName,
         relay: &RelayName,
         unit: Unit,
-        batch: &mut RelayRecordBatch,
+        batch: &RelayRecordBatch,
         excluded_nodes: &BTreeSet<ClusterNodeName>,
     ) {
         let local_node_id = self.local_node_id();
-        let interest_index = self.cluster.subscription_interest_index();
-        let channels = services.subscription_channels(
-            &batch.key,
-            unit,
-            StdArc::clone(&interest_index),
-            domain,
-            relay,
-        );
-        let Some(interested_nodes) = interest_index.nodes(domain.as_str(), relay.as_str()) else {
-            return;
-        };
-        // The wait for another node's sessions keeps no branch alive, as this node's sessions
-        // keep none.
-        batch.leave_to_sessions();
         // One encode for the whole fanout. Every interested node carries this same allocation,
         // and the first one serializes it inside its own outbound slot: the slot is what orders
         // the batches a node receives, so an encode performed ahead of it lets a later batch
         // overtake an earlier one.
         let mut outbound = OutboundRelayBody::new(&batch.batch);
-        for node_id in interested_nodes.keys() {
+        for node_id in channels.subscribers() {
             nervix_primitives::task::consume_budget().await;
             if node_id == local_node_id || excluded_nodes.contains(node_id) {
                 continue;
@@ -2240,7 +2235,7 @@ impl Runtime {
             ) => branch,
         };
         let rows = RowAcks::unanswered(remote.acks.len(), branch);
-        let mut batch = RelayRecordBatch::from_runtime_batch(
+        let batch = RelayRecordBatch::from_runtime_batch(
             schema,
             decoded.key,
             decoded.batch,
@@ -2255,7 +2250,7 @@ impl Runtime {
                     &remote.relay,
                 ))
         })?;
-        let dispatch = services.fanout_local_subscriptions(&mut batch);
+        let dispatch = services.fanout_local_subscriptions(&batch);
         if let Some(admission) = admission {
             if admission.transport.admit() == RelayAdmissionDecision::Cancelled {
                 return Ok(());

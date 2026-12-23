@@ -959,7 +959,7 @@ async fn inbound_subscription_wait_does_not_hold_domain_execution() {
     let mut subscription = services.subscription_receiver();
     let row = test_runtime_row([("user_id".to_string(), RuntimeValue::I64(42))]);
     let metadata = row.metadata().to_remote();
-    let mut batch = RelayRecordBatch::single(schema, None, row, AckSet::empty())
+    let batch = RelayRecordBatch::single(schema, None, row, AckSet::empty())
         .expect("subscription batch should build");
     let batch_ipc = batch
         .batch
@@ -970,8 +970,8 @@ async fn inbound_subscription_wait_does_not_hold_domain_execution() {
         .subscriptions
         .receivers()
         .set_capacity(nonzero!(2usize));
-    services.fanout_local_subscriptions(&mut batch).await;
-    services.fanout_local_subscriptions(&mut batch).await;
+    services.fanout_local_subscriptions(&batch).await;
+    services.fanout_local_subscriptions(&batch).await;
     subscription_fanout
         .subscriptions
         .receivers()
@@ -1700,7 +1700,7 @@ async fn a_routed_batch_is_counted_while_waiting_for_a_subscription() {
         .set_capacity(nonzero!(1usize));
     let subscription = services.subscription_receiver();
     let mut batch = quiesce_test_batch();
-    services.fanout_local_subscriptions(&mut batch).await;
+    services.fanout_local_subscriptions(&batch).await;
 
     let dispatch = services.inject_remote_message(Unit::SINGLE, &mut batch);
     assert_eq!(services.fanout.transit().held(), 1);
