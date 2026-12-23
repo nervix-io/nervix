@@ -40,7 +40,8 @@
 //! owner takes the whole charge an operation needs at once, and a synchronous job, which cannot
 //! wait at all, that outgrows its charge gives everything back and reports the charge it needs: its
 //! owner waits for that charge while holding nothing and runs the job again under it
-//! ([`Executor::run_growing`]).
+//! ([`Executor::run_growing`]). An owner that goes on with more bytes of the class once its job has
+//! ended takes them together with the job's charge ([`Executor::run_growing_beside`]).
 //!
 //! An owner that must keep serving others while its own work waits submits through a handle that
 //! tells it, with [`CapacityWaits`], while that work waits for a permit or for memory room.
@@ -120,7 +121,7 @@ pub use crate::{
         ADMISSION_TOKEN_BYTES, CpuForm, DeferredBlockingCleanup, ExecutionFailure, Executor,
         ExecutorSnapshot, INLINE_JOB_BYTES,
     },
-    growing::Attempt,
+    growing::{Attempt, GrownBeside},
     held::{HeldBytes, HeldClaim, HeldGrowth, HeldLine, HeldMemory},
     limits::{
         CpuPermitCounts, ExecutionConfig, ExecutionConfigError, MemoryBudgets, MemoryClass,

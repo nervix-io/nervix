@@ -914,6 +914,119 @@ async fn a_growing_job_that_outgrows_an_inline_job_runs_again_behind_its_semapho
     assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
 }
 
+/// What an owner keeps beside a growing job is charged together with the job and stays with the
+/// owner, and it makes no larger job of a small one.
+#[cfg(not(feature = "turmoil"))]
+#[nervix_primitives::test]
+async fn what_an_owner_keeps_beside_a_growing_job_is_no_work_of_the_job() {
+    let executor = small_executor();
+    let kept = crate::INLINE_JOB_BYTES * 2;
+    let small = executor
+        .run_growing_beside(
+            crate::CpuForm::BySize(CpuSemaphore::DataPath),
+            MemoryClass::Relay,
+            kept,
+            4096,
+            vec![7_u8; 1024],
+            |input, charge, _cancellation| write_growing(input, charge),
+        )
+        .await
+        .expect("a small output is written inline");
+    assert_eq!(small.outcome.len(), 1024);
+    assert_eq!(small.kept.bytes(), kept);
+    assert_eq!(
+        executor
+            .snapshot()
+            .semaphore(CpuSemaphore::DataPath)
+            .admitted,
+        0,
+        "the owner's bytes do not send the job behind the semaphore"
+    );
+    drop(small.outcome);
+    assert_eq!(executor.snapshot().relay_memory.reserved_bytes, kept);
+    drop(small.kept);
+
+    let output_bytes = usize::try_from(crate::INLINE_JOB_BYTES * 4).expect("the size fits usize");
+    let large = executor
+        .run_growing_beside(
+            crate::CpuForm::BySize(CpuSemaphore::DataPath),
+            MemoryClass::Relay,
+            kept,
+            4096,
+            vec![7_u8; output_bytes],
+            |input, charge, _cancellation| write_growing(input, charge),
+        )
+        .await
+        .expect("a large output is written behind the semaphore");
+    assert_eq!(large.outcome.len(), output_bytes);
+    assert_eq!(large.kept.bytes(), kept);
+    assert_eq!(
+        executor
+            .snapshot()
+            .semaphore(CpuSemaphore::DataPath)
+            .admitted,
+        1,
+        "the attempt that outgrew an inline job ran again behind the data-path semaphore"
+    );
+    drop(large);
+    assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
+}
+
+/// A job that runs short gives back what its owner keeps as well before it waits, so neither can
+/// stand in the way of the other.
+#[nervix_primitives::test]
+async fn a_growing_job_that_ran_short_waits_without_what_its_owner_keeps() {
+    use nervix_primitives::sync::{
+        StdArc,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    let executor = small_executor();
+    let capacity = executor.memory(MemoryClass::Relay).capacity_bytes;
+    let kept = capacity / 4;
+    let needed = capacity - kept;
+    let largest = StdArc::new(AtomicU64::new(0));
+    let seen = StdArc::clone(&largest);
+    let grown = executor
+        .run_growing_beside(
+            crate::CpuForm::Behind(CpuSemaphore::DataPath),
+            MemoryClass::Relay,
+            kept,
+            4096,
+            (),
+            move |(), charge, _cancellation| {
+                seen.fetch_max(charge.bytes(), Ordering::AcqRel);
+                if charge.bytes() < needed {
+                    return crate::Attempt::Short { input: (), needed };
+                }
+                crate::Attempt::Finished(charge.bytes())
+            },
+        )
+        .await
+        .expect("the whole class holds both once the first attempt gave its charge back");
+    assert_eq!(grown.outcome, needed);
+    assert_eq!(largest.load(Ordering::Acquire), needed);
+    assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, kept);
+    drop(grown);
+
+    let failure = executor
+        .run_growing_beside(
+            crate::CpuForm::Behind(CpuSemaphore::DataPath),
+            MemoryClass::Relay,
+            kept,
+            needed + 1,
+            (),
+            |(), _charge, _cancellation| crate::Attempt::<(), ()>::Finished(()),
+        )
+        .await
+        .expect_err("both together are larger than the class");
+    assert!(matches!(
+        failure.downcast_ref::<AdmissionError>(),
+        Some(AdmissionError::ExceedsBudget { .. })
+    ));
+    assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, 0);
+}
+
 /// A job whose need is larger than its whole class fails rather than waiting for room that could
 /// never exist.
 #[nervix_primitives::test]

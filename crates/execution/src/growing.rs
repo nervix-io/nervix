@@ -9,7 +9,7 @@
 //! while holding nothing, and runs the job again under it.
 
 use error_stack::{Report, ResultExt as _};
-use meticulous::OptionExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_recovery::Discarded as _;
 
 use crate::{
@@ -39,6 +39,15 @@ impl<T, C, I> Attempt<Result<T, Report<C>>, I> {
             None => Self::Finished(outcome),
         }
     }
+}
+
+/// What a job run through [`Executor::run_growing_beside`] left to its owner.
+#[derive(Debug)]
+pub struct GrownBeside<T> {
+    /// The job's outcome, which may itself be a failure of the job.
+    pub outcome: T,
+    /// The charge the owner goes on with.
+    pub kept: Reservation,
 }
 
 /// What an attempt hands back across the worker boundary: its outcome, and the job itself so the
@@ -142,29 +151,11 @@ impl Executor {
         let mut job = job;
         loop {
             nervix_primitives::task::consume_budget().await;
-            let mut reservation = self
+            let reservation = self
                 .reserve(memory, charge)
                 .await
                 .change_context(ExecutionFailure::Admission)?;
-            // An attempt that runs inline because its charge is small may not grow beyond an
-            // inline job while it runs: past that it is short, and runs again behind its
-            // semaphore under the larger charge.
-            let ceiling = form
-                .inline_by_size(reservation.bytes())
-                .then(|| GrowthCeiling::new(INLINE_JOB_BYTES));
-            if let Some(ceiling) = &ceiling {
-                reservation.bound_growth(ceiling);
-            }
-            let ran = self
-                .run(form, reservation, move |reservation, cancellation| {
-                    let attempt = job(input, reservation, cancellation);
-                    RanAttempt { attempt, job }
-                })
-                .await;
-            if let Some(ceiling) = &ceiling {
-                ceiling.end();
-            }
-            let ran = ran.change_context(ExecutionFailure::Execution)?;
+            let ran = self.attempt_growing(form, reservation, input, job).await?;
             match ran.attempt {
                 Attempt::Finished(outcome) => return Ok(outcome),
                 Attempt::Short {
@@ -177,6 +168,96 @@ impl Executor {
                 }
             }
         }
+    }
+
+    /// [`Self::run_growing`] for a job whose owner goes on with `kept` more bytes of `memory` once
+    /// the job has ended, such as the records that wait for the answer to an encoded message.
+    ///
+    /// Each attempt takes both in one charge, so the owner never waits for room for one of them
+    /// while it holds the other. The job runs under its own part of the charge alone: what its
+    /// owner keeps is no work of the job, so it decides neither where the job runs nor how far the
+    /// job may grow while it runs inline.
+    pub async fn run_growing_beside<I, T, J>(
+        &self,
+        form: CpuForm,
+        memory: MemoryClass,
+        kept: u64,
+        initial: u64,
+        input: I,
+        job: J,
+    ) -> Result<GrownBeside<T>, Report<ExecutionFailure>>
+    where
+        I: Send + 'static,
+        T: Send + 'static,
+        J: FnMut(I, Reservation, &Cancellation) -> Attempt<T, I> + Send + 'static,
+    {
+        let mut charge = initial;
+        let mut input = input;
+        let mut job = job;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            // A sum past what the integer holds is larger than any class, which refuses it.
+            let both = kept.saturating_add(charge);
+            let reservation = self
+                .reserve(memory, both)
+                .await
+                .change_context(ExecutionFailure::Admission)?;
+            let (kept, reservation) = reservation
+                .split(kept)
+                .assured("the charge was taken for what is kept and the job together");
+            let ran = self.attempt_growing(form, reservation, input, job).await?;
+            match ran.attempt {
+                Attempt::Finished(outcome) => return Ok(GrownBeside { outcome, kept }),
+                Attempt::Short {
+                    input: returned,
+                    needed,
+                } => {
+                    // Whatever the job may grow to shares the class with what its owner keeps.
+                    let capacity = self
+                        .budget_capacity(memory)
+                        .checked_sub(kept.bytes())
+                        .assured("the class granted what is kept within its capacity");
+                    charge = next_charge(charge, needed, capacity);
+                    input = returned;
+                    job = ran.job;
+                }
+            }
+        }
+    }
+
+    /// One attempt of a growing job under `reservation`.
+    ///
+    /// An attempt that runs inline because its charge is small may not grow beyond an inline job
+    /// while it runs: past that it is short, and runs again behind its semaphore under the larger
+    /// charge.
+    async fn attempt_growing<I, T, J>(
+        &self,
+        form: CpuForm,
+        mut reservation: Reservation,
+        input: I,
+        mut job: J,
+    ) -> Result<RanAttempt<T, I, J>, Report<ExecutionFailure>>
+    where
+        I: Send + 'static,
+        T: Send + 'static,
+        J: FnMut(I, Reservation, &Cancellation) -> Attempt<T, I> + Send + 'static,
+    {
+        let ceiling = form
+            .inline_by_size(reservation.bytes())
+            .then(|| GrowthCeiling::new(INLINE_JOB_BYTES));
+        if let Some(ceiling) = &ceiling {
+            reservation.bound_growth(ceiling);
+        }
+        let ran = self
+            .run(form, reservation, move |reservation, cancellation| {
+                let attempt = job(input, reservation, cancellation);
+                RanAttempt { attempt, job }
+            })
+            .await;
+        if let Some(ceiling) = &ceiling {
+            ceiling.end();
+        }
+        ran.change_context(ExecutionFailure::Execution)
     }
 }
 

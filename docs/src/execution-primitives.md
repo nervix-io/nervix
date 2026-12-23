@@ -576,8 +576,11 @@ wait forever. Three tools keep every wait to a moment when the operation holds n
   (`BudgetedBuffer`, `Reservation::grow_to`). When its class has no room, it gives everything back
   and reports the charge it needs (`BudgetedBuffer::shortfall`, or the `Shortfall` attached to the
   growth refusal), and its owner runs it again under that charge, at least twice the last one
-  (`Executor::run_growing`). Within an allowance the same refusal carries the share the
-  operation needs. An owner that counts an operation's own growth apart from its charge uses
+  (`Executor::run_growing`). An owner that goes on with more bytes of the class once its job has
+  ended takes them in one charge with the job's (`Executor::run_growing_beside`): a relay delivery
+  takes the room of its acknowledgement records together with that of the message it encodes. The
+  kept bytes decide neither where the job runs nor how far it may grow inline. Within an allowance
+  the same refusal carries the share the operation needs. An owner that counts an operation's own growth apart from its charge uses
   `GrowingCharge`, so a retry under a larger charge does not count the same bytes twice.
 
 A job whose only allocations are input that carries its own charge takes `Executor::charge_nothing`,
