@@ -3024,15 +3024,22 @@ batches of one sender one after another, each once the one before has entered th
 owner's gate is closed, an earlier batch can wait at it, and the producer's next batch behind it,
 with the permit its own node's fence waits for. The hold therefore engages every cluster node that
 hands batches to the owner of a relay it closes before that owner, while what the node still sends
-can enter the relay. The coordinator reads who hands batches to whom from the schedule the hold
-covers, unit by unit, so a partition that runs beside the partition it writes into orders nothing,
-and a graph node that runs on every cluster node hands batches from each of them. Every other
-cluster node keeps name order. Cluster nodes that hand batches to each other, directly or through
-others, cannot each go after the others: once every cluster node still to go waits for another, the
-first by name goes that only such cluster nodes hand batches to, so a cluster node outside them
-still goes before the one it hands batches to. Such a hold can still wait out its deadline until a
-sender waits for its turn before it takes a permit, which is the relay channel's work in
-[Relay Capacity 02](https://app.clickup.com/t/86bd1z226).
+can enter the relay.
+
+Only owners take batches in, so the cluster nodes that own none of the closed relays go first, in
+name order. That covers a sender the committed schedule does not name: a node that still answers a
+hostname for its previous owner runs an ingestor that the schedule dropped ([Hostnames That Pass
+Between Domains](./execution-plans.md#hostnames-that-pass-between-domains)). Among the owners the
+coordinator reads who hands batches to whom from the schedule the hold covers, unit by unit, so a
+partition that runs beside the partition it writes into orders nothing, and a graph node that runs
+on every cluster node hands batches from each of them. Every other owner keeps name order.
+
+Owners that hand batches to each other, directly or through others, cannot each go after the others.
+Once every owner still to go waits for another, the first by name goes that only such owners hand
+batches to, so an owner outside them still goes before the one it hands batches to. Such a hold can
+still wait out its deadline, and so can one where an owner sends batches that the committed schedule
+does not name. Both end once a sender waits for its turn before it takes a permit, which is the
+relay channel's work in [Relay Capacity 02](https://app.clickup.com/t/86bd1z226).
 
 A local schedule swap engages its holds upstream first, because every part it stops delivers what
 it holds before it ends, with no limit of its own. Before any engagement it stops the generator
