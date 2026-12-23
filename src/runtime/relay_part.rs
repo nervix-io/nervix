@@ -44,10 +44,10 @@ use nervix_relay_channel::{Place, Places, PlacesClosed, PlacesUsage, Reserved, T
 use super::{
     parametrizer_partition::BranchStanding,
     relay_boundary::RELAY_BUFFER_DIRECTION_CONCRETE,
-    relay_forwarding::ForwardedBody,
     relay_held_messages::RelayMessageHold,
     relay_readers::{SessionInbox, SessionShare, StoredBatch, UnreadBatch},
     relay_sending::{NotEntered, Sender},
+    relay_slicing::SharedRelayBody,
     relay_transit::RelayTransitStay,
     relay_unit::{OwnedUnitMetrics, OwnerRoute, RelayUnit, RemoteReaders, RemoteRoute},
     *,
@@ -166,7 +166,7 @@ struct ReadersChannel {
 pub(super) struct ForwardedBatch {
     pub(super) stored: Arc<StoredBatch>,
     pub(super) recipients: Recipients,
-    pub(super) body: Arc<ForwardedBody>,
+    pub(super) body: Arc<SharedRelayBody>,
     /// The place in this node's part, until the run takes the batch.
     place: Option<Place>,
 }
@@ -222,7 +222,7 @@ impl ForwardedBatch {
         Some(Self {
             stored,
             recipients: self.recipients,
-            body: Arc::new(ForwardedBody::default()),
+            body: Arc::new(SharedRelayBody::default()),
             place: None,
         })
     }
@@ -708,7 +708,7 @@ impl RelayPart {
                 RoutedSessions::Served => {}
             }
             if let (Audience::Everyone { subscribers }, Some(remote)) = (audience, &remote) {
-                let body = Arc::new(ForwardedBody::default());
+                let body = Arc::new(SharedRelayBody::default());
                 for route in remote.routes() {
                     contents.forward(
                         route.target(),

@@ -34,7 +34,10 @@
 
 use super::*;
 use crate::runtime::{
-    relay_payload::OutboundBatch, relay_sending::Sending, relay_unit::OwnerRoute,
+    relay_payload::OutboundBatch,
+    relay_sending::Sending,
+    relay_slicing::{OutboundRelayBody, SharedRelayBody},
+    relay_unit::OwnerRoute,
     remote_dispatch::RemoteDispatchError,
 };
 
@@ -178,9 +181,11 @@ impl RelayBoundaryServices {
                 return OwnerDelivery::Failed(RelayRejection::new(batch.clone(), cause));
             }
         };
-        let encoding = batch.batch.encode_arrow_ipc(dispatcher.executor());
-        let batch_ipc = match channel.while_producer_lives(encoding).await {
-            Some(Ok(bytes)) => bytes.held_as(&dispatcher.held_deliveries),
+        let body = SharedRelayBody::default();
+        let mut outbound = OutboundRelayBody::new(&batch.batch, &body);
+        let encoding = outbound.encoded(dispatcher);
+        let encoded = match channel.while_producer_lives(encoding).await {
+            Some(Ok(encoded)) => encoded,
             Some(Err(error)) => {
                 for registration in remote_acks.registrations().iter().flatten() {
                     dispatcher.clear_pending_ack(registration);
@@ -198,8 +203,8 @@ impl RelayBoundaryServices {
             relay,
             part,
             batch,
-            batch_ipc,
-            decoded_bytes: crate::runtime_schema::batch_payload_bytes(batch.batch.batch()),
+            batch_ipc: encoded.batch_ipc,
+            decoded_bytes: encoded.decoded_bytes,
             route: RelayPayloadRoute::Ingress,
             delivery: channel.slot.next_delivery_with_policy(remote_acks.timing()),
             ack_timing: remote_acks.timing(),
@@ -210,12 +215,15 @@ impl RelayBoundaryServices {
             .dispatch_sliced_relay_payload(
                 owner_node,
                 payload,
-                &batch.batch,
+                &mut outbound,
                 channel,
                 deadline,
                 Some(&mut remote_acks),
             )
             .await;
+        // The owner took the body or the delivery ended, and a wait for the route that replaces a
+        // departed owner needs none.
+        outbound.give_back();
         let Err(mut error) = admission_result else {
             return OwnerDelivery::Admitted;
         };

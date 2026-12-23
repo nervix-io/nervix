@@ -236,7 +236,7 @@
         },
         {
           "id": "relay-holds",
-          "shard": 9,
+          "shard": 6,
           "budget_minutes": 20,
           "note": "the chaos reproduction of batches refused in front of a relay a planned operation held",
           "run": ["relay-holds", "--nodes", "3"]
@@ -868,6 +868,13 @@
           "budget_minutes": 15,
           "note": "independent source acknowledgements across an oversized relay refusal",
           "run": ["acknowledgements", "--nodes", "3"]
+        },
+        {
+          "id": "crowded-relays",
+          "shard": 9,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Branch Ownership 15",
+          "run": ["crowded-relays"]
         },
         {
           "id": "inferencer-errors",

@@ -1,0 +1,209 @@
+//! How a partition owner's table reaches the nodes that follow it.
+//!
+//! Layer: data plane.
+//!
+//! - **Owns.** The owner's side, which brings its own node's view and its followers to its table,
+//!   and the follower's side, which takes that news into the one view its node keeps.
+//! - **Depends on.** The owner's record of its followers, the partition service and its view, the
+//!   stored registry and typed interconnect requests.
+//! - **Must not know.** Which branch to create or remove, Plexus text or message payloads.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
+)]
+
+use std::future::Future;
+
+use super::{followers::FollowerNews, *};
+
+impl ParametrizerPartitionService {
+    /// Whether this node's view shows the table of `owner`.
+    fn shows_table_of(&self, owner: &ParametrizerPartition) -> bool {
+        self.view.load().version == owner.table.version
+    }
+
+    /// Whether this node's view, and every follower `news` reaches, hold the table of `owner`, so
+    /// that an answer of the owner has nobody to wait for.
+    pub(super) fn table_is_current(
+        &self,
+        owner: &ParametrizerPartition,
+        news: &impl FollowerNews,
+    ) -> bool {
+        self.shows_table_of(owner) && owner.followers_are_current(news)
+    }
+
+    /// Bring this node's view, and every follower `news` reaches, to the table of `owner`. `change`
+    /// is the decision the caller just took, or nothing when it only repairs what somebody missed.
+    ///
+    /// The caller holds the owner's lock, and may end at any await with the request it serves. What
+    /// a follower did not confirm by then stays recorded with the owner, and the next caller
+    /// repairs it.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "one changed branch-table revision, or one somebody missed, reaches this \
+                      node's view and the partition's followers"
+        )
+    )]
+    pub(super) async fn publish_table(
+        &self,
+        owner: &mut ParametrizerPartition,
+        change: Option<&BranchTablePublication>,
+        news: &impl FollowerNews,
+    ) -> Result<(), RemoteOperationFailure> {
+        if let Some(change) = change {
+            self.publish(change);
+        }
+        if !self.shows_table_of(owner) {
+            // This view missed a decision whose registry could not be stored at the time. Followers
+            // read the complete table from this view, so it comes first.
+            news.store(owner)?;
+            self.replace_from_owner(owner);
+        }
+        owner.tell_followers(change, news).await
+    }
+
+    /// Take `news` of the partition's owner, which `peer` sent, into this node's view. `fetch`
+    /// reads the owner's complete table at the revision it is given.
+    ///
+    /// The answer names the table this node holds afterwards, whether or not the view could take
+    /// the news. An owner that reads another revision than its own knows that this node missed
+    /// something, and sends the complete table.
+    pub(super) async fn take_news<Fetched>(
+        &self,
+        peer: &ClusterNodeName,
+        news: BranchPublicationRequest,
+        fetch: impl Fn(u64) -> Fetched,
+    ) -> Result<HeldBranchTable, RemoteOperationFailure>
+    where
+        Fetched: Future<Output = error_stack::Result<BranchTableView, BranchOwnershipError>>,
+    {
+        if &self.scheduled_owner != peer {
+            return Err(RemoteOperationFailure::rejected(subject_failure(
+                &self.subject,
+            )));
+        }
+        match news {
+            BranchPublicationRequest::Publish(change) => {
+                self.publish(&change);
+                Ok(self.held_table())
+            }
+            BranchPublicationRequest::ReplaceTable { version, .. } => {
+                let installed = self.install_table(|| fetch(version)).await;
+                installed.map_err(|error| {
+                    RemoteOperationFailure::failed(
+                        subject_failure(&self.subject),
+                        format!("could not fetch the branch table: {error:#}"),
+                    )
+                })
+            }
+        }
+    }
+
+    /// The revision of the scheduled owner's table this node holds, if it holds one.
+    fn held_table(&self) -> HeldBranchTable {
+        let view = self.view.load();
+        HeldBranchTable {
+            version: (view.owner.as_ref() == Some(&self.scheduled_owner)).then_some(view.version),
+        }
+    }
+
+    /// Install the complete table the scheduled owner told this node to `fetch`, and return the
+    /// table it holds then.
+    ///
+    /// That table supersedes whatever this node holds, a higher revision included: a promoted
+    /// replica, or an owner that restarted, resumes from its stored registry, which can be behind
+    /// what a follower last saw.
+    ///
+    /// So the view takes the table only while it holds the decisions it held as the fetch began. An
+    /// owner whose round was cut short no longer waits for the table it asked for, while this node
+    /// may still be fetching it. By the time it arrives the owner may have brought this node
+    /// further, and counts on that. The fetch starts over then, and fails if the owner has moved
+    /// past the table it asked for. A part that joined or left a branch meanwhile changes nothing
+    /// about the decisions, and the table takes over the parts as they are when it arrives.
+    async fn install_table<Fetched>(
+        &self,
+        fetch: impl Fn() -> Fetched,
+    ) -> error_stack::Result<HeldBranchTable, BranchOwnershipError>
+    where
+        Fetched: Future<Output = error_stack::Result<BranchTableView, BranchOwnershipError>>,
+    {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let decisions = self.decisions_taken();
+            let table = fetch().await?;
+            if self.take_fetched_table(&table, decisions) {
+                self.announce_view();
+                return Ok(HeldBranchTable {
+                    version: Some(table.version),
+                });
+            }
+        }
+    }
+}
+
+/// A partition owner's news leaves its node over the interconnect.
+///
+/// The transport decides whether a request to a node can be answered at all, so it also decides
+/// which followers a round waits for.
+impl FollowerNews for Runtime {
+    fn reaches(&self, follower: &ClusterNodeName) -> bool {
+        match &*self.inner.remote_dispatcher.load() {
+            Some(dispatcher) => dispatcher.interconnect.target_is_live(follower),
+            // Nothing rules a follower out before this node joined its cluster, so the round tries
+            // to tell it, and fails.
+            None => true,
+        }
+    }
+
+    fn store(&self, owner: &mut ParametrizerPartition) -> Result<(), RemoteOperationFailure> {
+        self.persist_partition_registry(owner).map_err(|error| {
+            RemoteOperationFailure::failed(subject_failure(&owner.subject), format!("{error:#}"))
+        })
+    }
+
+    /// Placements and activity reports wait for the owner's lock, which this news is sent under,
+    /// while they hold shared command streams on every node. The news travels on streams of its
+    /// own, so it never waits for them.
+    async fn tell(
+        &self,
+        follower: &ClusterNodeName,
+        news: BranchPublicationRequest,
+    ) -> Result<HeldBranchTable, RemoteOperationFailure> {
+        let subject = subject_failure(news.subject());
+        let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
+            return Err(RemoteOperationFailure::not_ready(subject));
+        };
+        match dispatcher.request(follower, news).await {
+            Ok(response) => response.result,
+            Err(error) => Err(RemoteOperationFailure::failed(
+                subject,
+                format!("{error:#}"),
+            )),
+        }
+    }
+}
+
+impl Runtime {
+    /// Take the news of a partition's owner, which `peer` sent, into this node's view of its table,
+    /// as [`ParametrizerPartitionService::take_news`] does.
+    pub(crate) async fn answer_branch_publication(
+        &self,
+        peer: &ClusterNodeName,
+        request: BranchPublicationRequest,
+    ) -> Result<HeldBranchTable, RemoteOperationFailure> {
+        let subject = request.subject().clone();
+        let service = self
+            .branch_partition_service(&subject)
+            .map_err(|_| RemoteOperationFailure::unavailable(subject_failure(&subject)))?;
+        // The owner waits for this answer while it holds its placement lock. The pages of its table
+        // come from the view it published, without that lock.
+        service
+            .take_news(peer, request, |version| {
+                Box::pin(self.fetch_branch_partition_view(&subject, peer.clone(), Some(version)))
+            })
+            .await
+    }
+}

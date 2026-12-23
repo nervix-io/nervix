@@ -268,7 +268,7 @@ async fn a_replaced_service_hands_its_parts_to_the_next() {
         .assured("the replaced service wakes its follower at once");
     assert!(unit.parts(&acme).is_some_and(|parts| parts.same(&held)));
 
-    next.replace_view_after_handoff(test_table_view(named("node-2"), 1, [(acme.clone(), 3)]));
+    next.replace_view(test_table_view(named("node-2"), 1, [(acme.clone(), 3)]));
     assert!(
         unit.parts(&acme).is_some_and(|parts| parts.same(&held)),
         "the new owner's table keeps the part"

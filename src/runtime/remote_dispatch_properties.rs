@@ -176,14 +176,18 @@ impl OutboundCase {
         }
     }
 
-    /// The payload the sending runtime describes this batch in.
+    /// The payload the sending runtime describes this batch in, with its body charged as the
+    /// receiver that granted it holds it.
     async fn payload(&self, runtime: &Runtime) -> RelayPayload {
-        let batch_ipc = self
+        let encoded = self
             .batch
             .batch
             .encode_arrow_ipc(runtime.executor())
             .await
             .assured("a bounded batch encodes");
+        let batch_ipc =
+            crate::runtime_schema::granted_relay_body(runtime.executor(), encoded.to_vec());
+        drop(encoded);
         OutboundBatch {
             domain: &self.domain,
             relay: &self.relay,

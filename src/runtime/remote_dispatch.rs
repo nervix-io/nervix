@@ -22,14 +22,15 @@
 )]
 
 use error_stack::ResultExt as _;
-use nervix_interconnect::{RelayGrantRefusal, RelaySendProgress, RetryEnd, TransportError};
+use nervix_interconnect::{
+    RelayGrantRefusal, RelaySendProgress, RemoteAckWatchCharge, RetryEnd, TransportError,
+};
 
 use super::{
     relay_boundary::{RelayDeliveryChannel, UnusedRelayPosition},
     relay_send_attempts::{RelaySendAttempts, RelaySendEnd, RelaySendFailure, RelaySendStep},
     remote_ack_owner::RecordStorage,
     remote_ack_registrar::{RegistrarLook, RegistrarPresence},
-    remote_ack_watch_charge::{RemoteAckWatchCharge, RemoteAckWatchHold},
     *,
 };
 use crate::runtime_schema::batch_payload_bytes;
@@ -289,20 +290,6 @@ pub(super) enum RelayAdmissionUpdate {
     Alive,
     Admitted,
     Rejected(String),
-}
-
-/// What a receiver holds for the acknowledgement watches of a batch delivered to it.
-pub(super) enum RemoteAckWatchAdmission {
-    /// No row asks this node to report its acknowledgement, or this node has not joined a cluster
-    /// to report one to.
-    Unwatched,
-    /// The relay budget took the watches' charge, and `dispatcher` reports their outcomes.
-    Charged {
-        dispatcher: StdArc<RemoteDispatcher>,
-        charge: RemoteAckWatchCharge,
-    },
-    /// The delivery stopped being admissible while it was held for that charge.
-    Cancelled,
 }
 
 /// One row's receiver-side acknowledgement, owned by the batch that admitted it. The batch
@@ -1543,16 +1530,8 @@ impl Runtime {
                 .get(),
             None => self.executor().limits().relay_decoded_bytes.as_u64(),
         };
-        let held = dispatcher
-            .as_ref()
-            .map(|dispatcher| &dispatcher.held_deliveries);
         let batch = schema
-            .decode_held_arrow_body(
-                self.executor(),
-                remote.batch_ipc.clone(),
-                decoded_limit,
-                held,
-            )
+            .decode_arrow_body(self.executor(), &mut remote.batch_ipc, decoded_limit)
             .await
             .change_context(RemoteRelayDecodeError::Body)?;
         remote
@@ -1645,73 +1624,6 @@ impl Runtime {
                 "received remote acknowledgement for an unknown registration"
             );
         }
-    }
-
-    /// Charge the relay budget for the acknowledgement watches of `watches` delivered rows,
-    /// holding the delivery back while the budget has no room for them.
-    ///
-    /// The delivery is not admitted while it is held, so its sender keeps waiting for the
-    /// admission and the transport keeps reporting the delivery alive to it. The hold ends when
-    /// `cancelled` resolves.
-    pub(super) async fn hold_remote_ack_watches(
-        &self,
-        watches: usize,
-        cancelled: impl std::future::Future<Output = ()>,
-        total_timeout: Duration,
-    ) -> error_stack::Result<RemoteAckWatchAdmission, nervix_execution::AdmissionError> {
-        let Some(watches) = NonZeroUsize::new(watches) else {
-            return Ok(RemoteAckWatchAdmission::Unwatched);
-        };
-        let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
-            return Ok(RemoteAckWatchAdmission::Unwatched);
-        };
-        self.inner
-            .fault_injection
-            .fill_relay_memory_before_acknowledgement_watches_if_armed(
-                dispatcher.local_node_id(),
-                &dispatcher.executor,
-            );
-        match RemoteAckWatchCharge::hold(
-            &dispatcher.executor,
-            watches,
-            cancelled,
-            total_timeout,
-            self.inner.remote_dispatch.relay_memory_recheck(),
-        )
-        .await?
-        {
-            RemoteAckWatchHold::Charged(charge) => {
-                Ok(RemoteAckWatchAdmission::Charged { dispatcher, charge })
-            }
-            RemoteAckWatchHold::Cancelled => Ok(RemoteAckWatchAdmission::Cancelled),
-        }
-    }
-
-    #[cfg(test)]
-    pub(in crate::runtime) async fn spawn_remote_ack_watcher(
-        &self,
-        domain: DomainName,
-        completion: AckCompletion,
-        ack: Option<RemoteAckRegistration>,
-    ) -> error_stack::Result<(), nervix_execution::AdmissionError> {
-        let Some(ack) = ack else {
-            return Ok(());
-        };
-        let timing = self.inner.remote_dispatch.timing();
-        let RemoteAckWatchAdmission::Charged { dispatcher, charge } = self
-            .hold_remote_ack_watches(1, std::future::pending(), timing.remote_relay_total_timeout)
-            .await?
-        else {
-            return Ok(());
-        };
-        self.spawn_remote_ack_watchers(
-            domain,
-            dispatcher,
-            vec![RemoteAckWatch::new(completion, ack, timing)],
-            charge,
-            timing,
-        );
-        Ok(())
     }
 
     #[cfg_attr(

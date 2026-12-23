@@ -320,14 +320,14 @@ async fn remote_ack_watcher_memory_is_released_when_the_registrar_run_differs() 
     let (runtime, dispatcher) = joined_runtime().await;
     let (acks, completion) = AckSet::root();
     let registration = from_an_earlier_run(&dispatcher.registration(1));
-    runtime
-        .spawn_remote_ack_watcher(
-            named::<DomainName>("watcher"),
-            completion,
-            Some(registration),
-        )
-        .await
-        .assured("the fixture watcher fits");
+    let timing = nervix_models::RemoteAckTiming::default();
+    runtime.spawn_remote_ack_watchers(
+        named::<DomainName>("watcher"),
+        dispatcher.clone(),
+        vec![RemoteAckWatch::new(completion, registration, timing)],
+        runtime.charged_ack_watches(NonZeroUsize::MIN),
+        timing,
+    );
     timeout(ASYNC_EVENT_FAILSAFE, async {
         while runtime.inner.remote_ack_watcher_tasks.len() > 1 {
             nervix_primitives::task::yield_now().await;
@@ -358,21 +358,16 @@ async fn wide_remote_ack_batch_owns_one_charged_task_and_releases_it_on_shutdown
             nervix_models::RemoteAckTiming::default(),
         ));
     }
-    let RemoteAckWatchAdmission::Charged { dispatcher, charge } = runtime
-        .hold_remote_ack_watches(
-            count,
-            std::future::pending(),
-            nervix_models::RemoteRelayTotalTimeout::DEFAULT,
-        )
-        .await
-        .assured("the wide batch fits its relay budget")
-    else {
-        panic!("a joined runtime charges the watches of a wide batch at once");
-    };
+    let charge = runtime.charged_ack_watches(
+        NonZeroUsize::new(count).assured("the fixture watches more than one row"),
+    );
     let executor = dispatcher.executor.clone();
     let expected_bytes =
         u64::try_from(count * 1024 + 4096).assured("the fixture's watcher allocation fits in u64");
-    assert_eq!(charge.bytes_held(), expected_bytes);
+    assert_eq!(
+        executor.snapshot().relay_memory.reserved_bytes,
+        expected_bytes
+    );
     runtime.spawn_remote_ack_watchers(
         named::<DomainName>("watcher"),
         dispatcher,
@@ -388,45 +383,6 @@ async fn wide_remote_ack_batch_owns_one_charged_task_and_releases_it_on_shutdown
     runtime.shutdown().await;
     assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0,);
     drop(roots);
-}
-
-/// A watcher that finds the relay budget full waits for room instead of being refused, and
-/// starts with its charge once the memory that filled the budget returns.
-#[nervix_primitives::test]
-async fn a_watcher_held_by_a_full_relay_budget_starts_once_room_returns() {
-    let (runtime, dispatcher) = joined_runtime().await;
-    let capacity = dispatcher.executor.snapshot().relay_memory.capacity_bytes;
-    let occupied = dispatcher
-        .executor
-        .try_reserve(nervix_execution::MemoryClass::Relay, capacity)
-        .assured("the fixture reserves exactly its relay budget");
-    let (acks, completion) = AckSet::root();
-    let watcher = runtime.spawn_remote_ack_watcher(
-        named::<DomainName>("watcher"),
-        completion,
-        Some(dispatcher.registration(1)),
-    );
-    let mut watcher = std::pin::pin!(watcher);
-    assert!(watcher.as_mut().now_or_never().is_none());
-    assert_eq!(runtime.inner.remote_ack_watcher_tasks.len(), 1);
-    assert_eq!(dispatcher.executor.snapshot().relay_memory.refused, 0);
-
-    drop(occupied);
-    timeout(ASYNC_EVENT_FAILSAFE, watcher)
-        .await
-        .assured("the watcher takes its charge at its first recheck after room returns")
-        .assured("one watch fits the emptied relay budget");
-    assert_eq!(runtime.inner.remote_ack_watcher_tasks.len(), 2);
-    assert_eq!(
-        dispatcher.executor.snapshot().relay_memory.reserved_bytes,
-        1024 + 4096
-    );
-    acks.ack_success();
-    runtime.shutdown().await;
-    assert_eq!(
-        dispatcher.executor.snapshot().relay_memory.reserved_bytes,
-        0
-    );
 }
 
 /// A registration the fixture's registering node handed out in its run `incarnation`.

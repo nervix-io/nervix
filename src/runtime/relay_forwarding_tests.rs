@@ -2,8 +2,8 @@
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** Focused tests of the encoded body that all deliveries of one batch share.
-//! - **Depends on.** The forwarding run's body and the runtime test fixtures.
+//! - **Owns.** Focused tests of what the deliveries of one batch to several nodes carry.
+//! - **Depends on.** The encoded body those deliveries share and the runtime test fixtures.
 //! - **Must not know.** Which nodes read a batch, placement policy or external connectors.
 
 #![cfg_attr(
@@ -14,7 +14,7 @@
 use arrow_array::Array;
 use nervix_models::{CreateSchema, ParseAsType, SchemaField, SchemaName, Timestamp};
 
-use super::*;
+use super::{super::relay_slicing::SharedRelayBody, *};
 use crate::{
     runtime_ack::AckSet,
     runtime_schema::{RuntimeValue, compile_schema, test_runtime_row},
@@ -61,18 +61,18 @@ async fn every_delivery_of_a_batch_carries_one_encoded_body() {
     .expect("the test batch builds");
 
     let granted_before = executor.snapshot().relay_memory.granted;
-    let body = ForwardedBody::default();
-    let first = body
-        .of(&batch, &dispatcher)
+    let shared = SharedRelayBody::default();
+    let first = OutboundRelayBody::new(&batch.batch, &shared)
+        .encoded(&dispatcher)
         .await
         .expect("the batch encodes");
     for _ in 0..2 {
-        let again = body
-            .of(&batch, &dispatcher)
+        let again = OutboundRelayBody::new(&batch.batch, &shared)
+            .encoded(&dispatcher)
             .await
             .expect("the batch is encoded already");
         assert!(
-            again.ipc.shares_allocation_with(&first.ipc),
+            again.batch_ipc.shares_allocation_with(&first.batch_ipc),
             "every delivery carries the one allocation the batch was encoded into"
         );
     }
@@ -94,7 +94,7 @@ async fn every_delivery_of_a_batch_carries_one_encoded_body() {
     let decoded = schema
         .decode_arrow_body(
             executor,
-            first.ipc.clone(),
+            &mut crate::runtime_schema::granted_relay_body(executor, first.batch_ipc.to_vec()),
             executor.limits().relay_decoded_bytes.as_u64(),
         )
         .await

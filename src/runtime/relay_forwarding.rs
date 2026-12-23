@@ -2,11 +2,11 @@
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** The run that delivers one branch's batches to one other node, one after another; the
-//!   body that every delivery of a batch shares; and what becomes of the rows the other node did not
-//!   take.
+//! - **Owns.** The run that delivers one branch's batches to one other node, one after another, and
+//!   what becomes of the rows the other node did not take.
 //! - **Depends on.** The relay's part, which queues the batches and moves them on when their readers
-//!   move, and the remote dispatcher, which says whether a delivery reached its receiver.
+//!   move, the encoded body that a batch's deliveries share, and the remote dispatcher, which says
+//!   whether a delivery reached its receiver.
 //! - **Must not know.** How a batch got into the relay, who reads it on the other node, or placement
 //!   policy.
 //!
@@ -28,7 +28,6 @@
 
 use error_stack::ResultExt as _;
 use nervix_interconnect::{RelayPayloadRoute, RoutedReader, RoutedRelayBatch, SessionHandOver};
-use nervix_primitives::sync::OnceCell;
 
 use super::{
     relay_boundary::{DepartedReceiverWait, RelayDeliveryChannel},
@@ -36,43 +35,10 @@ use super::{
         Forward, ForwardedBatch, NextForward, PartUse, Recipients, RelayEnd, RelayPart, RunsToStart,
     },
     relay_payload::OutboundBatch,
+    relay_slicing::OutboundRelayBody,
     remote_dispatch::{RemoteAckStorage, RemoteDispatchError},
     *,
 };
-
-/// A batch in the form every other node gets it. The first delivery that needs it encodes it.
-#[derive(Debug, Default)]
-pub(super) struct ForwardedBody(OnceCell<EncodedBody>);
-
-#[derive(Debug)]
-struct EncodedBody {
-    ipc: ChargedBytes,
-    decoded_bytes: u64,
-}
-
-impl ForwardedBody {
-    async fn of(
-        &self,
-        records: &RelayRecordBatch,
-        dispatcher: &RemoteDispatcher,
-    ) -> error_stack::Result<&EncodedBody, RelayRefusal> {
-        self.0
-            .get_or_try_init(|| async {
-                let ipc = records
-                    .batch
-                    .encode_arrow_ipc(dispatcher.executor())
-                    .await
-                    .change_context(RelayRefusal::RemoteEncoding)?;
-                Ok(EncodedBody {
-                    ipc: ipc.held_as(&dispatcher.held_deliveries),
-                    decoded_bytes: crate::runtime_schema::batch_payload_bytes(
-                        records.batch.batch(),
-                    ),
-                })
-            })
-            .await
-    }
-}
 
 /// Delivers one branch's batches to one other node in the order the branch's part stored them. It
 /// ends when the queue is empty or its route was withdrawn.
@@ -255,15 +221,17 @@ impl ForwardRun {
                 return None;
             }
         };
-        let body = nervix_primitives::select! {
+        let mut outbound = OutboundRelayBody::new(&records.batch, &batch.body);
+        let encoded = nervix_primitives::select! {
             biased;
             () = channel.cancelled() => None,
-            body = batch.body.of(records, &self.dispatcher) => Some(body),
+            encoded = outbound.encoded(&self.dispatcher) => Some(encoded),
         };
-        let body = match body {
-            Some(Ok(body)) => body,
+        let encoded = match encoded {
+            Some(Ok(encoded)) => encoded,
             Some(Err(error)) => {
                 remote_acks.withdraw_unadmitted();
+                let error = error.change_context(RelayRefusal::RemoteEncoding);
                 self.fail(&batch, 0, &error);
                 return None;
             }
@@ -277,8 +245,8 @@ impl ForwardRun {
             relay: &self.relay,
             part: self.part.part(),
             batch: records,
-            batch_ipc: body.ipc.clone(),
-            decoded_bytes: body.decoded_bytes,
+            batch_ipc: encoded.batch_ipc,
+            decoded_bytes: encoded.decoded_bytes,
             route,
             delivery: slot.next_delivery_with_policy(remote_acks.timing()),
             ack_timing: remote_acks.timing(),
@@ -290,7 +258,7 @@ impl ForwardRun {
             .dispatch_sliced_relay_payload(
                 &self.target,
                 payload,
-                &records.batch,
+                &mut outbound,
                 channel,
                 deadline,
                 Some(&mut remote_acks),
@@ -299,6 +267,9 @@ impl ForwardRun {
         let Err(error) = sent else {
             return None;
         };
+        // What the other node did not take waits for its next delivery or for that node's return,
+        // and holds no encoded body meanwhile.
+        outbound.give_back();
         let admitted = remote_acks.admitted_rows();
         remote_acks.withdraw_unadmitted();
         match self
