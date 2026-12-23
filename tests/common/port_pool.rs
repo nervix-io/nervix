@@ -4,7 +4,7 @@
 //!
 //! - **Owns.** The set of ports scenarios in this process have claimed, drawing fresh ports from
 //!   the operating system into that set, the bound on how long one draw may keep landing on ports
-//!   already claimed, and giving ports back.
+//!   already claimed, claiming a port a library drew for itself, and giving ports back.
 //! - **Depends on.** The operating system's ephemeral port allocation.
 //! - **Must not know.** What a port is bound to, nodes, fixtures, or scenario state.
 //!
@@ -65,6 +65,33 @@ pub(crate) enum PortPoolError {
          already reserved, {reserved} in all"
     )]
     Exhausted { reserved: usize, misses: u32 },
+}
+
+/// A port a library drew for itself, held in the pool from its claim until the claim is dropped.
+///
+/// A library that opens its own listener asks the operating system past the pool, so the port may be
+/// one the pool has given to another scenario that has yet to bind it, and the pool would give it to
+/// another scenario whenever the library does not listen on it.
+pub(crate) struct PortClaim {
+    port: u16,
+}
+
+impl PortClaim {
+    /// Claims `port`, unless the pool already holds it.
+    pub(crate) fn of(port: u16) -> Option<Self> {
+        if !RESERVED_TEST_PORTS.lock().insert(port) {
+            return None;
+        }
+        // Only a port this call inserted may have a claim, because dropping the claim gives the port
+        // back whoever holds it.
+        Some(Self { port })
+    }
+}
+
+impl Drop for PortClaim {
+    fn drop(&mut self) {
+        release_test_ports(&[self.port]);
+    }
 }
 
 pub(crate) fn next_port() -> io::Result<u16> {
