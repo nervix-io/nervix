@@ -1302,10 +1302,7 @@ impl Runtime {
             self.announce_installed_revision(domain);
         }
         if routing_published && materialized_routing_changed {
-            // Readers must refresh only after the owner map is published. Waking them while the
-            // replacement is staged lets a waiter consume the signal against the previous owner.
             self.bump_relay_state_epoch(domain);
-            self.inner.materialized_state_changed.notify_waiters();
         }
         for hold in holds {
             hold.release();

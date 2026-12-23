@@ -149,11 +149,7 @@ async fn a_unit_that_could_not_store_the_list_it_restored_hands_it_out_with_its_
     let context = ProcessorRuntimeContext::new(runtime.clone(), domain.clone());
     let mut instances = ProcessorBranches::new();
     let mut last_persisted_lru_lsm = 0;
-    let mut restore = PendingProcessorBranchRestore::new(
-        Vec::new(),
-        nervix_models::DataPlaneSettings::default(),
-        nervix_connector::RetryBackoffSettings::default(),
-    );
+    let mut restore = PendingProcessorBranchRestore::new(Vec::new());
 
     failures.fail_next(
         LocalDatabase::Node,

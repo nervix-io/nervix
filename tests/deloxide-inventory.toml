@@ -7958,9 +7958,9 @@ coverage = "The cluster policy commit, committed node capability reads, and tear
 examples = 2
 feature = "tests/features/cluster/runtime_settings.feature"
 id = "scenario.runtime-settings-independent-cadences"
-invariant = "Changing the delivery deadline and replication poll leaves the independent relay and replica cadences at their defaults."
+invariant = "Changing the delivery deadline leaves the relay and replica cadences at their defaults."
 invocation = "scenarios"
-scenario = "Relay and replica rechecks have independent defaults on <cluster_size> nodes"
+scenario = "Relay and replica cadences keep their defaults beside a changed delivery deadline on <cluster_size> nodes"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -7968,9 +7968,9 @@ coverage = "Under scheduling stress: The policy commit, capability reads, and te
 examples = 2
 feature = "tests/features/cluster/runtime_settings.feature"
 id = "stress.runtime-settings-independent-cadences"
-invariant = "Changing the delivery deadline and replication poll leaves the independent relay and replica cadences at their defaults."
+invariant = "Changing the delivery deadline leaves the relay and replica cadences at their defaults."
 invocation = "stress-scenarios"
-scenario = "Relay and replica rechecks have independent defaults on <cluster_size> nodes"
+scenario = "Relay and replica cadences keep their defaults beside a changed delivery deadline on <cluster_size> nodes"
 selections = ["deloxide-stress"]
 
 [[workload]]

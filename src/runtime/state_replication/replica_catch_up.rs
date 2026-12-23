@@ -14,7 +14,8 @@
     nervix_lint,
     nervix::context(
         recurring,
-        reason = "a replica task's catch-up round runs on every announcement that wakes the task"
+        reason = "a replica task's catch-up round runs when the task starts, on every owner \
+                  announcement that wakes it and when a sync finds this node's copy behind"
     )
 )]
 

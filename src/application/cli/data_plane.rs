@@ -30,8 +30,6 @@ pub struct DataPlaneArgs {
     pub reconnect_max: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, id = nervix_models::RuntimeBranchExpirationScan::NAME, long = nervix_models::RuntimeBranchExpirationScan::NAME, env = "NERVIX_RUNTIME_BRANCH_EXPIRATION_SCAN", help = super::settings::capability_help::<nervix_models::RuntimeBranchExpirationScan>("Cadence of branch lifetime expiration scans", HumanDuration(<nervix_models::RuntimeBranchExpirationScan as nervix_models::SettingDefinition>::default_value(&()))))]
     pub branch_expiration_scan: Option<HumanDuration>,
-    #[arg(value_name = super::value_kind::DURATION, id = nervix_models::RuntimeReplicationPoll::NAME, long = nervix_models::RuntimeReplicationPoll::NAME, env = "NERVIX_RUNTIME_REPLICATION_POLL", help = super::settings::capability_help::<nervix_models::RuntimeReplicationPoll>("Cadence of the `REQUIRED WAIT` rechecks of held batches", HumanDuration(<nervix_models::RuntimeReplicationPoll as nervix_models::SettingDefinition>::default_value(&()))))]
-    pub replication_poll: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, id = nervix_models::RuntimeRelayMemoryRecheck::NAME, long = nervix_models::RuntimeRelayMemoryRecheck::NAME, env = "NERVIX_RUNTIME_RELAY_MEMORY_RECHECK", help = super::settings::capability_help::<nervix_models::RuntimeRelayMemoryRecheck>("Delay before a held relay delivery checks for room again", HumanDuration(<nervix_models::RuntimeRelayMemoryRecheck as nervix_models::SettingDefinition>::default_value(&()))))]
     pub relay_memory_recheck: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, id = nervix_models::RuntimeStatePublicationInterval::NAME, long = nervix_models::RuntimeStatePublicationInterval::NAME, env = "NERVIX_RUNTIME_STATE_PUBLICATION_INTERVAL", help = super::settings::capability_help::<nervix_models::RuntimeStatePublicationInterval>("How often a changed runtime state's newest version reaches its replicas: the most often a branch publishes its state, a processor or parametrizer partition offers the lifecycle that names its new branches and a node's metric totals are offered; a replica a `SYNC` waits for asks its owner again for a copy it lacks after the same time", HumanDuration(<nervix_models::RuntimeStatePublicationInterval as nervix_models::SettingDefinition>::default_value(&()))))]
@@ -76,7 +74,6 @@ impl DataPlaneArgs {
             reconnect_initial: self.reconnect_initial.map(|value| value.0),
             reconnect_max: self.reconnect_max.map(|value| value.0),
             branch_expiration_scan: self.branch_expiration_scan.map(|value| value.0),
-            replication_poll: self.replication_poll.map(|value| value.0),
             relay_memory_recheck: self.relay_memory_recheck.map(|value| value.0),
             state_publication_interval: self.state_publication_interval.map(|value| value.0),
             stop_report_after: self.stop_report_after.map(|value| value.0),
@@ -105,7 +102,6 @@ impl DataPlaneArgs {
             reconnect_initial: Some(HumanDuration(settings.reconnect_initial())),
             reconnect_max: Some(HumanDuration(settings.reconnect_max())),
             branch_expiration_scan: Some(HumanDuration(settings.branch_expiration_scan())),
-            replication_poll: Some(HumanDuration(settings.replication_poll())),
             relay_memory_recheck: Some(HumanDuration(settings.relay_memory_recheck())),
             state_publication_interval: Some(HumanDuration(settings.state_publication_interval())),
             stop_report_after: Some(HumanDuration(settings.stop_report_after())),
@@ -159,10 +155,6 @@ impl DataPlaneArgs {
         command_line.optional(
             nervix_models::RuntimeBranchExpirationScan::NAME,
             self.branch_expiration_scan,
-        );
-        command_line.optional(
-            nervix_models::RuntimeReplicationPoll::NAME,
-            self.replication_poll,
         );
         command_line.optional(
             nervix_models::RuntimeRelayMemoryRecheck::NAME,

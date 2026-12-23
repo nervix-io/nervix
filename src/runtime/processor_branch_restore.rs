@@ -7,11 +7,21 @@
 //!   key moved to another unit for good; releasing that lifecycle only once they are installed,
 //!   and publishing it to the unit's replicas then; building the branches on executor work that
 //!   waits for capacity instead of being refused, while telling the task when it waits so that the
-//!   task answers its commands meanwhile; and the backoff between attempts that fail.
+//!   task answers its commands meanwhile; and what a failed attempt waits for before the next one.
 //! - **Depends on.** Planned processor templates, processor branch startup, the runtime's
 //!   restorable branch lifecycle, the save of a unit's branch list, the bounded executor's capacity
-//!   waits and the runtime's retry backoff.
+//!   waits and the runtime's announcements of published state assignments and installed branch
+//!   lifecycles.
 //! - **Must not know.** Plexus text, control-plane transactions, consensus, or connector protocols.
+//!
+//! An attempt that fails because what it reads has not arrived on this node yet waits for it: a
+//! state identity for the next published state assignment, the lifecycle of handed-over branches
+//! for the next lifecycle this node installs. Each attempt subscribes to both before it reads
+//! anything, so one that arrives while the attempt runs starts the next one. Any other failure,
+//! such as a checkpoint that does not decode or a window larger than its whole memory class, fails
+//! the same way however often it is tried: the restore makes no further attempt on this node, and
+//! its branches stay pending for a successor to restore. A node database that cannot be read stops
+//! the node where the read fails, so no attempt sees that failure.
 
 #![cfg_attr(
     nervix_lint,
@@ -50,8 +60,27 @@ enum ProcessorBranchRestoreSource {
 /// runs so that a failed attempt loses none of them.
 pub(super) struct PendingProcessorBranchRestore {
     source: ProcessorBranchRestoreSource,
-    backoff: RuntimeReconnectBackoff,
-    retry_at: Instant,
+    next: NextAttempt,
+}
+
+/// When a pending restore makes its next attempt.
+enum NextAttempt {
+    /// At once: no attempt ran yet, or what the last one waited for arrived.
+    Due,
+    /// An attempt runs, subscribed before it read anything to what ends a cause it may fail on.
+    Running(RestoreAnnouncements),
+    /// Once this announcement, which ends the cause the last attempt failed on, changes.
+    Awaiting(watch::Receiver<u64>),
+    /// Never on this node: the last attempt failed on a cause nothing announces the end of.
+    Failed,
+}
+
+/// The announcements an attempt takes before it reads what it restores from.
+struct RestoreAnnouncements {
+    /// State assignments published on this node, which publish the identities of its states.
+    assignments: watch::Receiver<u64>,
+    /// Branch lifecycles that become readable on this node.
+    lifecycles: watch::Receiver<u64>,
 }
 
 /// One attempt of a pending restore. It builds every branch the restore names, opening their
@@ -97,11 +126,7 @@ struct InstalledBranches {
 impl PendingProcessorBranchRestore {
     /// The restore a new processor task performs first: the branches its previous task handed
     /// over, or the branches its lifecycle checkpoint names when there are none.
-    pub(super) fn new(
-        handoffs: Vec<ProcessorBranchHandoff>,
-        settings: nervix_models::DataPlaneSettings,
-        retry: nervix_connector::RetryBackoffSettings,
-    ) -> Self {
+    pub(super) fn new(handoffs: Vec<ProcessorBranchHandoff>) -> Self {
         let source = if handoffs.is_empty() {
             ProcessorBranchRestoreSource::Lifecycle
         } else {
@@ -109,14 +134,32 @@ impl PendingProcessorBranchRestore {
         };
         Self {
             source,
-            backoff: RuntimeReconnectBackoff::from_settings(settings, retry),
-            retry_at: Instant::now(),
+            next: NextAttempt::Due,
         }
     }
 
-    /// When the next attempt is due.
-    pub(super) fn retry_at(&self) -> Instant {
-        self.retry_at
+    /// Whether the next attempt may begin now.
+    pub(super) fn attempt_due(&self) -> bool {
+        matches!(self.next, NextAttempt::Due)
+    }
+
+    /// Whether the restore makes no further attempt on this node.
+    pub(super) fn has_failed(&self) -> bool {
+        matches!(self.next, NextAttempt::Failed)
+    }
+
+    /// Resolves once what the last failed attempt waits for arrived, so the next attempt is due.
+    /// Never resolves while an attempt is due or runs, or once the restore failed for good.
+    pub(super) async fn until_due(&mut self) {
+        let NextAttempt::Awaiting(announcement) = &mut self.next else {
+            std::future::pending::<()>().await;
+            return;
+        };
+        if announcement.changed().await.is_err() {
+            // The runtime that announces is gone with its node, which ends this task.
+            std::future::pending::<()>().await;
+        }
+        self.next = NextAttempt::Due;
     }
 
     /// The branches a processor whose restore is still pending hands to its successor, which
@@ -143,10 +186,11 @@ impl PendingProcessorBranchRestore {
         )
     )]
     pub(super) fn begin(
-        &self,
+        &mut self,
         context: &ProcessorRuntimeContext,
         template: &BranchTemplate,
     ) -> ProcessorBranchRestoreAttempt {
+        self.subscribe(&context.runtime_handle);
         match self.plan(context, template) {
             Err(error) => ProcessorBranchRestoreAttempt::ended(Err(error)),
             // The processor has never formed a branch lifecycle, so it has no branch to restore.
@@ -239,7 +283,7 @@ impl PendingProcessorBranchRestore {
     /// them continued from a copy whose rows the partition's list of branches decides about.
     ///
     /// A failed attempt leaves `instances`, the lifecycle and the handed-over input as they were,
-    /// and schedules the next attempt after the backoff.
+    /// and has the next one wait for what ends its cause.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -260,9 +304,12 @@ impl PendingProcessorBranchRestore {
             .into_outcome()
             .verified("the task finishes an attempt only once its build has ended");
         let built = match built {
-            Ok(built) => built,
+            Ok(built) => {
+                self.next = NextAttempt::Due;
+                built
+            }
             Err(error) => {
-                self.retry_at = Instant::now() + self.backoff.take_next_delay();
+                self.failed(&error);
                 return Err(error);
             }
         };
@@ -336,6 +383,45 @@ pub(super) fn report_lost_copies(
             &processor,
             branches,
         ),
+    }
+}
+
+impl PendingProcessorBranchRestore {
+    /// Subscribes, as an attempt begins and before it reads anything, to what ends a cause it may
+    /// fail on, so what arrives while it runs ends the wait of a failure it meets.
+    fn subscribe(&mut self, runtime: &Runtime) {
+        self.next = NextAttempt::Running(RestoreAnnouncements {
+            assignments: runtime.state_assignment_publications(),
+            lifecycles: runtime.branch_lifecycle_installs(),
+        });
+    }
+
+    /// Makes the next attempt wait for what ends the cause the running one failed on, or fails the
+    /// restore for good when nothing announces its end.
+    fn failed(&mut self, error: &Report<ProcessorBranchTaskError>) {
+        self.next = match std::mem::replace(&mut self.next, NextAttempt::Failed) {
+            NextAttempt::Running(announcements) => announcements.awaited_after(error),
+            NextAttempt::Due | NextAttempt::Awaiting(_) | NextAttempt::Failed => {
+                NextAttempt::Failed
+            }
+        };
+    }
+}
+
+impl RestoreAnnouncements {
+    /// What the next attempt waits for after one failed with `error`: the announcement that ends
+    /// its cause, or nothing when none does.
+    fn awaited_after(self, error: &Report<ProcessorBranchTaskError>) -> NextAttempt {
+        if error.contains::<StateIdentityError>() {
+            return NextAttempt::Awaiting(self.assignments);
+        }
+        match error.current_context() {
+            ProcessorBranchTaskError::HandedOffLifecycleUnavailable
+            | ProcessorBranchTaskError::HandedOffLifetimeAfterLifecycle { .. } => {
+                NextAttempt::Awaiting(self.lifecycles)
+            }
+            _ => NextAttempt::Failed,
+        }
     }
 }
 

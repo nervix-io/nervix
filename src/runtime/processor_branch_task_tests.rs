@@ -2018,8 +2018,8 @@ mod waiting_for_required_state {
         }
     }
 
-    /// A branch reads the state its parked messages wait for again as state changes, one message at
-    /// a time, and a read can wait for the node that holds the state. The message still waits while
+    /// A branch reads the state its parked messages wait for again as what it waits on changes, one
+    /// message at a time, and a read can wait for the node that holds the state. The message still waits while
     /// it is read for, so a drop that arrives then releases it as done and counts it, exactly as it
     /// does the message behind it.
     #[nervix_primitives::test]
@@ -2035,17 +2035,14 @@ mod waiting_for_required_state {
         .await
         .expect("both messages park on the absent setting");
         branch.slow_reads(NEVER);
-        branch
-            .runtime
-            .inner
-            .materialized_state_changed
-            .notify_waiters();
+        // A revision the domain installs can move the state the messages wait for.
+        branch.runtime.announce_installed_revision(&branch.domain);
         timeout(
             PROMPTLY,
             faults.wait_for_materialized_reads(&branch.node(), 1),
         )
         .await
-        .expect("a change of state makes the branch read for its first message again");
+        .expect("an installed revision makes the branch read for its first message again");
 
         let (response, answer) = oneshot::channel();
         timeout(
