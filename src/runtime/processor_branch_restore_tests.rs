@@ -260,7 +260,7 @@ impl OpenWindowFixture {
         branch: &Option<BranchKey>,
     ) -> RuntimeStatePlacement {
         runtime
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 domain,
                 RuntimeStateKind::WindowProcessor,
                 ModelKind::WindowProcessor,
@@ -2719,6 +2719,12 @@ mod claim_settlement;
 )]
 #[path = "processor_branch_handover_tests.rs"]
 mod handover;
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_owner_history_tests.rs"]
+mod owner_history;
 #[cfg_attr(
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")
