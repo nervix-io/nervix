@@ -38,6 +38,7 @@ use crate::runtime::{
     endpoint::{EndpointAdmission, EndpointDispatchOutcome, EndpointPayload},
     endpoint_pause::EndpointFramePause,
     entity_gate::EntityGateLease,
+    execution_build_error::ExecutionBuildError,
     relay_channel::RelayTryRecv,
 };
 
@@ -1003,7 +1004,7 @@ async fn a_frame_a_failed_rebuild_left_waiting_is_refused_once_its_domain_is_gon
             &[answering(&event_ingestor()), buffering(&created)],
             &fixture_node(),
         );
-        websocket
+        let failure = websocket
             .runtime
             .apply_cluster_state(
                 &fixture_node(),
@@ -1014,6 +1015,13 @@ async fn a_frame_a_failed_rebuild_left_waiting_is_refused_once_its_domain_is_gon
             )
             .await
             .expect_err("the rebuild fails once it stopped the domain's execution");
+        assert!(
+            matches!(
+                failure.downcast_ref::<ExecutionBuildError>(),
+                Some(ExecutionBuildError::BindDomainClock)
+            ),
+            "the missing clock fails the rebuild: {failure:#}"
+        );
         assert!(
             !websocket
                 .runtime
