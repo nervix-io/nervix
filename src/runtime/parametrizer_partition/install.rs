@@ -130,7 +130,12 @@ impl Runtime {
             self.release_restored_branch_lru_snapshot(restored);
         }
         if let Some(unit) = UnitPartitionTransition::of(node, subject.unit) {
-            owner.transition = Some(OwnerTransition::begin(self, subject, unit, &owner.registry));
+            owner.transition = Some(OwnerTransition::begin(
+                self,
+                &subject,
+                unit,
+                &owner.registry,
+            ));
         }
         self.enforce_installed_partition_limit(&mut owner, None)?;
         self.register_branch_lifecycle_metrics(&subject.domain, Some(&subject.parametrizer));

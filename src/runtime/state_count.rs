@@ -11,7 +11,7 @@
     nervix::layer(data_plane, reason = "owns the boundary declared above")
 )]
 
-use meticulous::OptionExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::StateInspectionCounts;
 
 use super::{BranchKey, state_memory::StateMemoryMeasure};

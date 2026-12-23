@@ -515,18 +515,6 @@ pub(crate) const ARROW_BUFFER_ALIGNMENT: u64 = 64;
 const GATHER_EXTEND_CAPTURE_BYTES: usize =
     2 * std::mem::size_of::<&[u8]>() + std::mem::size_of::<usize>();
 
-/// What a projection of rows takes at most, for rows a page counts by their bytes alone
-/// ([`RowsLayout::bound`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LayoutBound {
-    /// The projected arrays' buffers.
-    pub(crate) projected: u64,
-    /// The body Arrow's IPC writer writes for them.
-    pub(crate) body: u64,
-    /// What gathering the rows holds beside the buffers.
-    pub(crate) gather: u64,
-}
-
 /// What a projection of rows of one schema holds, array by array of the schema in depth-first
 /// order (a column's array, then the array of the item field it nests), counted from the rows
 /// themselves: the elements each array holds and the value bytes each text or bytes array holds.
@@ -858,58 +846,6 @@ impl RowsLayout {
             node.value_bytes = 0;
         }
         self.rows = 0;
-    }
-
-    /// What a projection of at most `rows` rows of `schema` takes at most when the rows hold
-    /// `bytes` bytes of their batches' columns, as a page counts each row in the one-row slice of
-    /// its batch: every value, offset and validity bit a row's projection holds also takes its place
-    /// in that slice, whose offsets carry one more than the row's and whose bits round up to a
-    /// byte, and every nested element takes at least one bit of it. So the projected buffers and
-    /// the body hold those bytes and, for every array, its buffers' rounding to 64 bytes, the one
-    /// offset more an array of offsets carries and the validity a nullable array allocates beside
-    /// them; and the gather holds what it holds for that many rows.
-    pub(crate) fn bound(
-        schema: &ArrowSchema,
-        rows: u64,
-        bytes: u64,
-    ) -> error_stack::Result<LayoutBound, RuntimeSchemaError> {
-        let mut layout = Self::new(schema)?;
-        layout.rows = rows;
-        let too_large = || Report::new(RuntimeSchemaError::LayoutUnaddressable);
-        let mut slack = 0_u64;
-        for (index, node) in layout.nodes.iter().enumerate() {
-            let column = layout.columns.binary_search(&index).is_ok();
-            let elements = if column {
-                rows
-            } else {
-                bytes.checked_mul(8).ok_or_else(too_large)?
-            };
-            let own = node
-                .buffers()
-                .checked_sub(u64::from(node.may_be_null))
-                .ok_or_else(too_large)?;
-            let mut node_slack = own
-                .checked_mul(ARROW_BUFFER_ALIGNMENT)
-                .ok_or_else(too_large)?;
-            if let NodeShape::Bytes | NodeShape::List = node.shape {
-                let offset: u64 = std::mem::size_of::<i32>().arch_into();
-                node_slack = node_slack.checked_add(offset).ok_or_else(too_large)?;
-            }
-            if node.may_be_null {
-                let validity = elements
-                    .div_ceil(8)
-                    .checked_add(ARROW_BUFFER_ALIGNMENT)
-                    .ok_or_else(too_large)?;
-                node_slack = node_slack.checked_add(validity).ok_or_else(too_large)?;
-            }
-            slack = slack.checked_add(node_slack).ok_or_else(too_large)?;
-        }
-        let held = bytes.checked_add(slack).ok_or_else(too_large)?;
-        Ok(LayoutBound {
-            projected: held,
-            body: held,
-            gather: layout.gather_working().ok_or_else(too_large)?,
-        })
     }
 
     /// The capacities that gather column `column` at exactly the counted sizes.

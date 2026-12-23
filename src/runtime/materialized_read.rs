@@ -584,7 +584,7 @@ impl Runtime {
         RestoredMaterializedSnapshot::open_relay(
             executor,
             &schema,
-            RelayContainerSource::Sealed(SealedSource::stored(executor.clone(), reader)),
+            SealedSource::stored(executor.clone(), reader),
         )
         .await
         .map(Some)

@@ -1,7 +1,7 @@
-//! Pure direct-lookup planning and column layout for `SHOW … STATE <table> [WHERE <condition>]`.
+//! Pure partition lookup and column layout for `SHOW … STATE <table> [WHERE <condition>]`.
 //!
 //! Layer: decisions.
-//! - **Owns.** Extracting direct partition and branch lookups from top-level `WHERE` conjuncts,
+//! - **Owns.** Extracting the partitions a read has to visit from top-level `WHERE` conjuncts,
 //!   mapping scheduled units to partition numbers, building flat state-table column declarations,
 //!   and formatting offered-table / offered-column refusal details.
 //! - **Depends on.** Vocabulary models (`Expression`, `SchemaField`, `ResolvedParametrization`,
@@ -20,8 +20,8 @@ use nervix_approx_into::ApproxInto as _;
 use nervix_models::{
     BinaryOperator, BranchKeyFingerprint, ConversionFunction, Expression, FieldName,
     FieldReference, FieldScope, Literal, ModelKind, ParseAsType, ResolvedParametrization,
-    ResolvedParametrizerPartitions, SchemaField, StateInspectionBranchSelection, StateTableColumn,
-    StateTableColumnScope, UnaryOperator, Unit, UnitKind, fixed_state_tables,
+    ResolvedParametrizerPartitions, SchemaField, StateTableColumn, StateTableColumnScope,
+    UnaryOperator, Unit, UnitKind, fixed_state_tables,
 };
 use serde_json::{Number as JsonNumber, Value as JsonValue};
 
@@ -32,7 +32,8 @@ pub(crate) enum PartitionLookup {
     All,
     /// Contact only the unit owning this partition number.
     Only(u32),
-    /// The condition's partition constraints are contradictory; zero units need to be contacted.
+    /// The condition contradicts itself on the partition or the branch, so no row can match and
+    /// no unit needs to be contacted.
     Empty,
 }
 
@@ -56,42 +57,6 @@ impl PartitionLookup {
     }
 }
 
-/// Which branch(es) inside each contacted unit a state-table read must inspect.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BranchLookup {
-    /// Walk every branch in the unit's table.
-    All,
-    /// Look up this single branch directly by fingerprint.
-    Only(BranchKeyFingerprint),
-    /// The condition's branch constraints are contradictory; zero rows can match.
-    Empty,
-}
-
-/// The direct partition and branch lookup plan extracted from a `WHERE` condition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DirectStateTableLookup {
-    pub(crate) partition: PartitionLookup,
-    pub(crate) branch: BranchLookup,
-}
-
-impl DirectStateTableLookup {
-    /// Whether the direct lookup already proves no row can match without contacting any owner.
-    pub(crate) fn is_empty(self) -> bool {
-        self.partition == PartitionLookup::Empty || self.branch == BranchLookup::Empty
-    }
-
-    /// The owner-side branch selection to send to each contacted unit.
-    pub(crate) fn owner_selection(self, parametrized: bool) -> StateInspectionBranchSelection {
-        if !parametrized {
-            return StateInspectionBranchSelection::Unparametrized;
-        }
-        match self.branch {
-            BranchLookup::Only(fingerprint) => StateInspectionBranchSelection::Branch(fingerprint),
-            BranchLookup::All | BranchLookup::Empty => StateInspectionBranchSelection::All,
-        }
-    }
-}
-
 /// The `partition` column value (`U32`) for a scheduled unit of a parametrized node.
 ///
 /// A single-partition parametrizer schedules `Unit::SINGLE`, whose partition number is `0`.
@@ -103,17 +68,17 @@ pub(crate) fn partition_number_of_unit(unit: Unit) -> u32 {
     }
 }
 
-/// Extracts direct partition and single-branch lookup hints from top-level `AND` conjuncts of
-/// `where_clause`.
+/// The partitions the top-level `AND` conjuncts of `where_clause` leave a read to visit.
 ///
 /// Any conjunct that is not a simple literal equality on `partition` or `branch.<field>` is left
 /// for the owner-side VM filter. On a non-transitioning direct-hash parametrizer, fixing every
-/// branch field also narrows the partition lookup to the branch's single owning partition.
-pub(crate) fn plan_direct_lookup(
+/// branch field also narrows the lookup to the branch's single owning partition. Two different
+/// values for one branch field leave none.
+pub(crate) fn plan_partition_lookup(
     where_clause: Option<&Expression>,
     parametrization: &ResolvedParametrization,
     moving_partitions: bool,
-) -> DirectStateTableLookup {
+) -> PartitionLookup {
     let (branch_fields, partitions) = match parametrization {
         ResolvedParametrization::Parametrized {
             schema, partitions, ..
@@ -121,18 +86,10 @@ pub(crate) fn plan_direct_lookup(
         ResolvedParametrization::AwaitingTopology { schema, .. } if !schema.fields.is_empty() => {
             (schema.fields.as_slice(), None)
         }
-        _ => {
-            return DirectStateTableLookup {
-                partition: PartitionLookup::All,
-                branch: BranchLookup::All,
-            };
-        }
+        _ => return PartitionLookup::All,
     };
     let Some(condition) = where_clause else {
-        return DirectStateTableLookup {
-            partition: PartitionLookup::All,
-            branch: BranchLookup::All,
-        };
+        return PartitionLookup::All;
     };
 
     let mut conjuncts = Vec::new();
@@ -140,7 +97,6 @@ pub(crate) fn plan_direct_lookup(
 
     let mut partition = PartitionLookup::All;
     let mut fixed_branch: BTreeMap<String, JsonValue> = BTreeMap::new();
-    let mut branch_contradiction = false;
 
     for conjunct in conjuncts {
         let Expression::Binary {
@@ -167,7 +123,7 @@ pub(crate) fn plan_direct_lookup(
                         let name = declared.name.as_str().to_string();
                         match fixed_branch.get(&name) {
                             Some(existing) if existing != &json => {
-                                branch_contradiction = true;
+                                return PartitionLookup::Empty;
                             }
                             _ => {
                                 fixed_branch.insert(name, json);
@@ -180,32 +136,18 @@ pub(crate) fn plan_direct_lookup(
         }
     }
 
-    if branch_contradiction {
-        return DirectStateTableLookup {
-            partition,
-            branch: BranchLookup::Empty,
-        };
-    }
-
-    let branch = if fixed_branch.len() == branch_fields.len() && !branch_fields.is_empty() {
+    if fixed_branch.len() == branch_fields.len()
+        && !moving_partitions
+        && let Some(partitions @ ResolvedParametrizerPartitions::Direct(_)) = partitions
+    {
         let canonical = serde_json::to_string(&fixed_branch)
             .ok()
             .assured("canonical branch-key JSON values serialize without error");
         let fingerprint = BranchKeyFingerprint::of_canonical_text(&canonical);
-        if !moving_partitions
-            && let Some(ResolvedParametrizerPartitions::Direct(count)) = partitions
-        {
-            let owner_unit =
-                ResolvedParametrizerPartitions::Direct(count).unit_of(fingerprint.partition_seed());
-            partition =
-                partition.intersect(PartitionLookup::Only(partition_number_of_unit(owner_unit)));
-        }
-        BranchLookup::Only(fingerprint)
-    } else {
-        BranchLookup::All
-    };
-
-    DirectStateTableLookup { partition, branch }
+        let owner = partitions.unit_of(fingerprint.partition_seed());
+        partition = partition.intersect(PartitionLookup::Only(partition_number_of_unit(owner)));
+    }
+    partition
 }
 
 pub(super) fn collect_conjuncts<'a>(expr: &'a Expression, out: &mut Vec<&'a Expression>) {
@@ -520,15 +462,14 @@ mod tests {
             eq(bare("partition"), Expression::Literal(Literal::I64(2))),
             eq(state_ref("txn_id"), Expression::Literal(Literal::I64(99))),
         );
-        let plan = plan_direct_lookup(Some(&cond), &param, false);
-        assert_eq!(plan.partition, PartitionLookup::Only(2));
-        assert_eq!(plan.branch, BranchLookup::All);
-        assert!(plan.partition.matches_unit(Unit::partition(2)));
-        assert!(!plan.partition.matches_unit(Unit::partition(1)));
+        let lookup = plan_partition_lookup(Some(&cond), &param, false);
+        assert_eq!(lookup, PartitionLookup::Only(2));
+        assert!(lookup.matches_unit(Unit::partition(2)));
+        assert!(!lookup.matches_unit(Unit::partition(1)));
 
         let reversed = eq(Expression::Literal(Literal::I64(3)), bare("partition"));
         assert_eq!(
-            plan_direct_lookup(Some(&reversed), &param, false).partition,
+            plan_partition_lookup(Some(&reversed), &param, false),
             PartitionLookup::Only(3)
         );
 
@@ -536,13 +477,29 @@ mod tests {
             eq(bare("partition"), Expression::Literal(Literal::I64(1))),
             eq(bare("partition"), Expression::Literal(Literal::I64(2))),
         );
-        let empty = plan_direct_lookup(Some(&contradiction), &param, false);
-        assert!(empty.is_empty());
-        assert_eq!(empty.partition, PartitionLookup::Empty);
+        assert_eq!(
+            plan_partition_lookup(Some(&contradiction), &param, false),
+            PartitionLookup::Empty
+        );
+
+        let two_tenants = and(
+            eq(
+                branch_ref("tenant"),
+                Expression::Literal(Literal::String("acme".to_string())),
+            ),
+            eq(
+                branch_ref("tenant"),
+                Expression::Literal(Literal::String("globex".to_string())),
+            ),
+        );
+        assert_eq!(
+            plan_partition_lookup(Some(&two_tenants), &param, false),
+            PartitionLookup::Empty
+        );
     }
 
     #[test]
-    fn full_branch_key_uses_direct_branch_lookup_and_prunes_direct_partition() {
+    fn full_branch_key_prunes_to_the_partition_a_direct_parametrizer_places_it_in() {
         let param = direct_parametrization(
             vec![
                 field("tenant", ParseAsType::String),
@@ -550,20 +507,17 @@ mod tests {
             ],
             4,
         );
-        // Partial key cannot use direct lookup.
+        // A part of the key names no partition.
         let partial = eq(
             branch_ref("tenant"),
             Expression::Literal(Literal::String("acme".to_string())),
         );
         assert_eq!(
-            plan_direct_lookup(Some(&partial), &param, false),
-            DirectStateTableLookup {
-                partition: PartitionLookup::All,
-                branch: BranchLookup::All,
-            }
+            plan_partition_lookup(Some(&partial), &param, false),
+            PartitionLookup::All
         );
 
-        // Full key resolves exact fingerprint and owning partition when direct & not moving.
+        // The whole key names its owning partition when that one is direct and not moving.
         let full = and(
             eq(
                 branch_ref("tenant"),
@@ -577,14 +531,16 @@ mod tests {
             .unit_of(expected_fp.partition_seed());
         let expected_part = partition_number_of_unit(expected_unit);
 
-        let plan = plan_direct_lookup(Some(&full), &param, false);
-        assert_eq!(plan.branch, BranchLookup::Only(expected_fp));
-        assert_eq!(plan.partition, PartitionLookup::Only(expected_part));
+        assert_eq!(
+            plan_partition_lookup(Some(&full), &param, false),
+            PartitionLookup::Only(expected_part)
+        );
 
         // During a partition transition or on inherited partitions, keep PartitionLookup::All.
-        let moving = plan_direct_lookup(Some(&full), &param, true);
-        assert_eq!(moving.branch, BranchLookup::Only(expected_fp));
-        assert_eq!(moving.partition, PartitionLookup::All);
+        assert_eq!(
+            plan_partition_lookup(Some(&full), &param, true),
+            PartitionLookup::All
+        );
 
         let inherited = inherited_parametrization(
             vec![
@@ -593,9 +549,10 @@ mod tests {
             ],
             4,
         );
-        let inherited_plan = plan_direct_lookup(Some(&full), &inherited, false);
-        assert_eq!(inherited_plan.branch, BranchLookup::Only(expected_fp));
-        assert_eq!(inherited_plan.partition, PartitionLookup::All);
+        assert_eq!(
+            plan_partition_lookup(Some(&full), &inherited, false),
+            PartitionLookup::All
+        );
 
         // Contradictory partition + full direct branch key yields Empty.
         let wrong_part = (expected_part + 1) % 4;
@@ -606,19 +563,23 @@ mod tests {
                 Expression::Literal(Literal::I64(i64::from(wrong_part))),
             ),
         );
-        assert!(plan_direct_lookup(Some(&conflicting), &param, false).is_empty());
+        assert_eq!(
+            plan_partition_lookup(Some(&conflicting), &param, false),
+            PartitionLookup::Empty
+        );
     }
 
     #[test]
-    fn float_zero_declines_direct_branch_lookup_for_ieee_safety() {
+    fn float_zero_names_no_partition_for_ieee_safety() {
         let param = direct_parametrization(vec![field("score", ParseAsType::F64)], 2);
         let zero = eq(
             branch_ref("score"),
             Expression::Literal(Literal::F64(Float64Literal::new(0.0))),
         );
-        let plan = plan_direct_lookup(Some(&zero), &param, false);
-        assert_eq!(plan.branch, BranchLookup::All);
-        assert_eq!(plan.partition, PartitionLookup::All);
+        assert_eq!(
+            plan_partition_lookup(Some(&zero), &param, false),
+            PartitionLookup::All
+        );
     }
 
     #[test]

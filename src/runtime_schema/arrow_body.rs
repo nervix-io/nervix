@@ -406,58 +406,6 @@ impl RuntimeRecordBatch {
             .map_err(ArrowBodyError::from_growing)?
     }
 
-    /// Projects and encodes one Arrow snapshot section as
-    /// [`Self::encode_arrow_snapshot_projection`] does, on memory its caller already holds:
-    /// `working` for the projected columns and the writer while they exist, which comes back with
-    /// the section, and `encoded` for the section's bytes, which the section keeps. The section
-    /// grows past `encoded` only while the bulk class can back it at once; otherwise the encoding
-    /// ends with [`ArrowBodyError::Admission`] rather than waiting for room while its caller holds
-    /// memory. An encoding whose two charges together are larger than an inline job waits for a
-    /// permit of `semaphore`, the semaphore of the work the section serves.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(reason = "the caller supplies the admitted bounded row projection")
-    )]
-    pub(crate) async fn encode_arrow_snapshot_projection_within<E: error_stack::Context>(
-        executor: &Executor,
-        semaphore: CpuSemaphore,
-        working: Reservation,
-        encoded: Reservation,
-        project: impl FnOnce() -> error_stack::Result<Self, E> + Send + 'static,
-    ) -> Result<(ChargedBytes, Reservation), Report<ArrowBodyError>> {
-        let limit = executor.limits().snapshot_section_bytes.as_u64();
-        let working_bytes = working.bytes();
-        let reservation = working
-            .merge(encoded)
-            .change_context(ArrowBodyError::Admission)?;
-        executor
-            .run(
-                CpuForm::BySize(semaphore),
-                reservation,
-                move |reservation, cancellation| {
-                    let (working, encoded) = reservation
-                        .split(working_bytes)
-                        .change_context(ArrowBodyError::Admission)?;
-                    cancellation
-                        .check()
-                        .change_context(ArrowBodyError::Cancelled)?;
-                    let batch = project().map_err(ArrowBodyError::encoding)?;
-                    cancellation
-                        .check()
-                        .change_context(ArrowBodyError::Cancelled)?;
-                    let written = write_admitted_body(&batch.batch, encoded, limit);
-                    // The projection's columns end before their charge goes back with the section.
-                    drop(batch);
-                    match written {
-                        BodyWrite::Written(body) => Ok((body?, working)),
-                        BodyWrite::Short { .. } => Err(Report::new(ArrowBodyError::Admission)),
-                    }
-                },
-            )
-            .await
-            .change_context(ArrowBodyError::Execution)?
-    }
-
     /// The length of the IPC stream an empty batch of `schema` encodes to: its schema message, its
     /// record batch message and its end, beside the one offset every empty list and text array
     /// still writes. Measured by Arrow's own writer into a writer that only counts, so nothing is

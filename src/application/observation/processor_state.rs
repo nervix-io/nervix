@@ -15,7 +15,7 @@
 )]
 
 use error_stack::ResultExt as _;
-use meticulous::{OptionExt as _, ResultExt as _};
+use meticulous::ResultExt as _;
 use nervix_execution::ADMISSION_TOKEN_BYTES;
 use nervix_interconnect::{CountProcessorState, StateCountsResponse};
 use nervix_models::{

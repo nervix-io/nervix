@@ -148,13 +148,20 @@ impl TablePartitions {
     /// has come to a lane the table does not have.
     ///
     /// A condition that selects one partition leaves out the others. That holds only while every
-    /// branch is where it belongs, since the partition a row names is the one it was read from.
+    /// branch is where it belongs, since the partition a row names is the one it was read from. A
+    /// condition no row can meet leaves out every lane at any time.
     pub(super) fn unread(
         self,
         units: &BTreeSet<Unit>,
         partition: PartitionLookup,
         position: Option<&StateTablePosition>,
     ) -> Option<UnreadLanes> {
+        if partition == PartitionLookup::Empty {
+            return Some(UnreadLanes {
+                lanes: Vec::new(),
+                after: None,
+            });
+        }
         let resumed = position.map(|position| position.lane);
         let mut lanes = self.lanes(units, resumed);
         let mut after = None;
@@ -309,8 +316,14 @@ impl LaneSource {
 mod tests {
     use std::num::NonZeroU16;
 
-    use meticulous::OptionExt as _;
-    use nervix_models::{BranchKeyPosition, StateTableBranchRows};
+    use meticulous::{OptionExt as _, ResultExt as _};
+    use nervix_models::{
+        BranchKeyPosition, CreateRelay, CreateSchema, DomainName, FieldName,
+        MaterializedRelayState, Model, NodeSchedule, ParametrizerName, ParametrizerPartitionEpoch,
+        ParseAsType, RelayName, RelayParametrization, ScheduledDomain, SchemaField,
+        SchemaFingerprint, SchemaName, StateTableBranchRows,
+    };
+    use nonzero_ext::nonzero;
 
     use super::*;
 
@@ -410,7 +423,101 @@ mod tests {
         );
         let single = BTreeSet::from([Unit::SINGLE]);
         assert!(selected(&single, PartitionLookup::Only(1)).is_empty());
-        assert!(selected(&partitions(4), PartitionLookup::Empty).is_empty());
+    }
+
+    #[test]
+    fn a_condition_no_row_can_meet_leaves_no_lane_even_while_keys_move() {
+        for table in [
+            settled(),
+            moving(direct(2), direct(4), true),
+            moving(inherited(2), inherited(4), true),
+        ] {
+            let unread = table
+                .unread(&partitions(4), PartitionLookup::Empty, None)
+                .assured("a read that begins has every lane left");
+            assert_eq!(
+                unread,
+                UnreadLanes {
+                    lanes: Vec::new(),
+                    after: None,
+                }
+            );
+        }
+    }
+
+    /// A relay of the branches of `by_tenant`, as a schedule lists it.
+    fn tenant_relay(
+        partitions: ResolvedParametrizerPartitions,
+        materialized_state: Option<MaterializedRelayState>,
+    ) -> NodeSchedule {
+        let tenant = SchemaField {
+            name: FieldName::parse("tenant").assured("the test's names are valid"),
+            ty: ParseAsType::String,
+            optional: false,
+            sensitive: false,
+        };
+        let key = CreateSchema {
+            labels: Default::default(),
+            name: SchemaName::parse("tenant_key").assured("the test's names are valid"),
+            fields: vec![tenant],
+        };
+        let relay = CreateRelay {
+            labels: Default::default(),
+            name: RelayName::parse("events").assured("the test's names are valid"),
+            schema: SchemaName::parse("event").assured("the test's names are valid"),
+            buffer: nonzero!(2usize),
+            parametrization: RelayParametrization::parametrized_by(by_tenant()),
+            materialized_state,
+        };
+        NodeSchedule::new(Model::Relay(relay), SchemaFingerprint::from_digest([1; 32]))
+            .with_resolved_parametrization(Some(ResolvedParametrization::parametrized(
+                by_tenant(),
+                key,
+                partitions,
+            )))
+    }
+
+    fn by_tenant() -> ParametrizerName {
+        ParametrizerName::parse("by_tenant").assured("the test's names are valid")
+    }
+
+    #[test]
+    fn keys_move_while_the_parametrizer_of_what_keeps_them_is_in_transition() {
+        let keeps_records = Some(MaterializedRelayState::LastByTimestamp);
+        let of = |relay: &NodeSchedule, epoch: Option<&ParametrizerPartitionEpoch>, running| {
+            let domain = DomainName::parse("default").assured("the test's names are valid");
+            let epochs = epoch.map(|epoch| (by_tenant(), epoch.clone()));
+            let scheduled = ScheduledDomain::new(domain, vec![relay.clone()], Vec::new())
+                .with_partition_epochs(epochs.into_iter().collect());
+            TablePartitions::of(&scheduled.schedule, &relay.node, running)
+        };
+        let records = tenant_relay(direct(4), keeps_records);
+        assert_eq!(of(&records, None, true), settled());
+
+        let changed = ParametrizerPartitionEpoch::changed(None, direct(2), direct(4));
+        for running in [true, false] {
+            assert_eq!(
+                of(&records, Some(&changed), running),
+                moving(direct(2), direct(4), running)
+            );
+        }
+        let arrived = TablePartitions {
+            epoch: changed.number,
+            keys: KeyMovement::Settled,
+        };
+        // Nothing of a relay without records moves, and nothing moves once the count has retired.
+        let passing = tenant_relay(direct(4), None);
+        assert_eq!(of(&passing, Some(&changed), true), arrived);
+        let retired = ParametrizerPartitionEpoch {
+            transition: None,
+            ..changed
+        };
+        assert_eq!(of(&records, Some(&retired), true), arrived);
+        // An entity no parametrizer divides is in no epoch of one.
+        let whole = records
+            .clone()
+            .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()));
+        assert_eq!(of(&whole, Some(&retired), true), settled());
     }
 
     #[test]

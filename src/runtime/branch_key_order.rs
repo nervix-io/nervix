@@ -155,6 +155,7 @@ impl OrderedBranchKey {
         &self.key
     }
 
+    #[cfg(test)]
     pub(super) fn sort_key(&self) -> &BranchSortKey {
         &self.sort_key
     }

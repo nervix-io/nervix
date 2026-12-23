@@ -15,7 +15,7 @@
 
 use arrow_array::RecordBatch;
 use error_stack::{Report, ResultExt as _};
-use meticulous::{OptionExt as _, ResultExt as _};
+use meticulous::OptionExt as _;
 use nervix_client_wire::{
     RowParametrization, RowSchema, SessionLimits, StateRowFrame, StateRowsEncoder,
 };

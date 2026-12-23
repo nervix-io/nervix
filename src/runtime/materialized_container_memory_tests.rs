@@ -26,8 +26,7 @@ use super::{
 };
 use crate::{
     runtime_schema::{
-        RuntimeRecordMetadata, RuntimeRow, RuntimeValue, batch_payload_bytes, test_runtime_row,
-        write_ipc_stream,
+        RuntimeRecordMetadata, RuntimeRow, RuntimeValue, test_runtime_row, write_ipc_stream,
     },
     test_allocator::peak_of,
 };
@@ -458,33 +457,38 @@ fn sealing_columns_holds_at_most_what_their_seal_charges() {
     }
 }
 
-/// A page's rows, counted by their one-row slices as a page counts them, take at most what the
-/// layout's bound for that many bytes names, which caps the share a page another node reads starts
-/// from.
+/// Sealing a group of one small record charges what that record takes. Its identity section is a few
+/// dozen bytes and its columns a few hundred, so both seals together stay far below the bound of one
+/// identity record rather than charging that bound for the job that seals the record's identity.
 #[test]
-fn a_page_bound_holds_every_layout_its_bytes_allow() {
-    for rows in row_groups() {
-        let schema = rows[0].arrow_schema();
-        let layout = layout_of(&rows);
-        let mut bytes = 0_u64;
-        for row in &rows {
-            bytes += batch_payload_bytes(&row.batch().batch().slice(row.row_index(), 1));
-        }
-        let count = u64::try_from(rows.len()).assured("a test group's rows fit u64");
-        let bound = RowsLayout::bound(&schema, count, bytes).assured("a test page is bounded");
-        let projected = layout
-            .projected_buffers()
-            .assured("a test layout is counted");
-        let body = layout.body_bytes().assured("a test layout is counted");
-        let gather = layout.gather_working().assured("a test layout is counted");
-        assert!(
-            projected <= bound.projected,
-            "{projected} > {}",
-            bound.projected
-        );
-        assert!(body <= bound.body, "{body} > {}", bound.body);
-        assert!(gather <= bound.gather, "{gather} > {}", bound.gather);
-    }
+fn a_one_record_group_is_sealed_within_less_than_one_identity_record_bound() {
+    let executor = Executor::new(ExecutionConfig::default()).assured("default bounds are valid");
+    let keys = vec![key(vec![(
+        "tenant",
+        RuntimeValue::String("north".to_string()),
+    )])];
+    let rows = vec![test_runtime_row([(
+        "index".to_string(),
+        RuntimeValue::I64(1),
+    )])];
+    let identities = tally_of(&keys)
+        .seal()
+        .assured("a one-record group's seal is counted");
+    let framing =
+        empty_section_length(&rows[0].arrow_schema()).assured("an empty test section encodes");
+    let columns =
+        column_encoding(&layout_of(&rows), framing).assured("a one-record group's charge fits");
+    let charged = identities.working
+        + identities.section
+        + columns.projection
+        + columns.writer
+        + columns.encoded;
+    let record_bound = executor.limits().snapshot_record_bytes.as_u64();
+    assert!(
+        charged < record_bound,
+        "sealing one small record charges {charged} bytes, past one identity record bound of \
+         {record_bound}"
+    );
 }
 
 /// A container header archives to exactly the bytes its charge names.

@@ -110,12 +110,6 @@ impl VecGrowth {
 )]
 const ARROW_BUFFER_QUANTUM: u64 = 64;
 
-pub(in crate::runtime) fn aligned(bytes: u64) -> ReadResult<u64> {
-    bytes
-        .checked_next_multiple_of(ARROW_BUFFER_QUANTUM)
-        .ok_or_else(overflow)
-}
-
 pub(in crate::runtime) fn bitmap(length: usize, first: bool) -> ReadResult<u64> {
     let bytes = slots::<u8>(length.div_ceil(8))?;
     add(bytes, if first { ARROW_BUFFER_QUANTUM - 1 } else { 0 })

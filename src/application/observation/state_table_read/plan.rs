@@ -36,7 +36,7 @@ use crate::{
                 domain_udf_signatures, inspection_owner, inspection_refusal,
                 materialized_record_fields, validate_state_table_where,
             },
-            state_table_plan::{plan_direct_lookup, state_table_columns, unknown_table_detail},
+            state_table_plan::{plan_partition_lookup, state_table_columns, unknown_table_detail},
         },
         session_service::SessionServiceImpl,
     },
@@ -272,7 +272,8 @@ impl SessionServiceImpl {
         if let Some(condition) = condition {
             validate_state_table_where(condition, query.scopes(), functions)?;
         }
-        let lookup = plan_direct_lookup(condition, parametrization, query.partitions.are_moving());
+        let lookup =
+            plan_partition_lookup(condition, parametrization, query.partitions.are_moving());
         let limits = self.inner.session_limits;
         let rows = self.reply_rows(page, &limits)?;
         let secret = self.inner.consensus.continuation_secret();
@@ -297,19 +298,12 @@ impl SessionServiceImpl {
             cursor = resumed;
         }
         let units: BTreeSet<Unit> = tables.scheduled.placement.units.keys().copied().collect();
-        let unread = if lookup.is_empty() {
-            UnreadLanes {
-                lanes: Vec::new(),
-                after: None,
-            }
-        } else {
-            // A lane this node does not find is one of a schedule it has not applied yet, or no
-            // longer has while the node that sealed the continuation still did.
-            query
-                .partitions
-                .unread(&units, lookup.partition, cursor.position.as_ref())
-                .ok_or(StateInspectionRejection::NotReady)?
-        };
+        // A lane this node does not find is one of a schedule it has not applied yet, or no longer
+        // has while the node that sealed the continuation still did.
+        let unread = query
+            .partitions
+            .unread(&units, lookup, cursor.position.as_ref())
+            .ok_or(StateInspectionRejection::NotReady)?;
         let local = self.inner.consensus.local_node_id();
         let mut owners = BTreeMap::new();
         for unit in units {

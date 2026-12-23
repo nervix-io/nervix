@@ -2572,10 +2572,7 @@ impl Runtime {
             return Ok(());
         };
         let lineage = selected.metadata.lineage;
-        let source = RelayContainerSource::Sealed(SealedSource::stored(
-            self.inner.executor.clone(),
-            selected.reader,
-        ));
+        let source = SealedSource::stored(self.inner.executor.clone(), selected.reader);
         self.install_materialized_stream_restore(placement, schema, lineage, source)
             .await
     }
@@ -2588,7 +2585,7 @@ impl Runtime {
         placement: &RuntimeStatePlacement,
         schema: &StdArc<arrow_schema::Schema>,
         lineage: nervix_models::CheckpointLineage,
-        source: RelayContainerSource<'_>,
+        source: SealedSource<'_>,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
         let opened =
             RestoredMaterializedSnapshot::open_relay(&self.inner.executor, schema, source).await;

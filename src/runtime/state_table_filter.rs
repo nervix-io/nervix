@@ -3,9 +3,8 @@
 //! Layer: data plane.
 //! - **Owns.** Lowering, validating and compiling state-table predicates over their scopes
 //!   (`partition`, `branch.`, `state.`, and a reorderer's `ordering_key.`), projecting only
-//!   referenced columns from existing Arrow batches,
-//!   charging projected filter batches against the node's bulk pool, and executing the VM
-//!   predicate behind the data-path semaphore.
+//!   referenced columns from existing Arrow batches, measuring what a projected batch takes, and
+//!   executing the VM predicate over it while its reader's charge holds it.
 //! - **Depends on.** Structured expressions, Arrow schemas/arrays, branch keys, UDF execution,
 //!   the expression VM and bounded execution admission.
 //! - **Must not know.** Plexus parsing, sessions, continuations, Row frames or presentation formats.
@@ -18,7 +17,7 @@
 use arrow_array::{Array, ArrayRef, UInt32Array};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
 use error_stack::{Report, ResultExt as _};
-use nervix_execution::{Executor, MemoryClass, Reservation};
+use nervix_execution::{Executor, Reservation};
 use nervix_models::{Expression, ORDERING_KEY_SCOPE, SchemaField, Timestamp};
 use nervix_primitives::sync::StdArc;
 use nervix_vm::{
@@ -85,8 +84,6 @@ pub(crate) enum StateTableFilterError {
     Compile,
     #[error("failed to project state-table columns into a VM filter batch")]
     Projection,
-    #[error("state-table filter batch memory admission failed")]
-    Admission,
     #[error("state-table filter VM execution failed")]
     Execution,
 }
@@ -248,32 +245,6 @@ impl CompiledStateTableFilter {
         self.branch_only_invariant
     }
 
-    /// Evaluates a branch-invariant predicate once for a single `(partition, branch)` pair.
-    pub(crate) async fn matches_branch(
-        &self,
-        executor: &Executor,
-        partition: u32,
-        branch: Option<&BranchKey>,
-        now: Timestamp,
-    ) -> error_stack::Result<bool, StateTableFilterError> {
-        debug_assert!(self.state_columns.is_empty() && self.key_columns.is_empty());
-        let branch_arrays = self.project_single_branch_columns(branch, 1)?;
-        let matched = self
-            .evaluate_chunk(
-                executor,
-                partition,
-                ChunkColumns {
-                    branch: branch_arrays,
-                    state: Vec::new(),
-                    ordering_key: Vec::new(),
-                },
-                1,
-                now,
-            )
-            .await?;
-        Ok(!matched.is_empty())
-    }
-
     /// Builds constant 1-value-repeated columns for each referenced `branch.<field>` of one branch.
     pub(crate) fn project_single_branch_columns(
         &self,
@@ -319,30 +290,6 @@ impl CompiledStateTableFilter {
             columns.push(column);
         }
         Ok(columns)
-    }
-
-    /// Evaluates this compiled predicate over one projected chunk of `row_count` rows, charging
-    /// the filter batch against `MemoryClass::Bulk` and running the VM behind
-    /// `CpuSemaphore::DataPath`, returning the indices in `0..row_count` of rows that matched.
-    pub(crate) async fn evaluate_chunk(
-        &self,
-        executor: &Executor,
-        partition: u32,
-        chunk: ChunkColumns,
-        row_count: usize,
-        now: Timestamp,
-    ) -> error_stack::Result<Vec<usize>, StateTableFilterError> {
-        if row_count == 0 {
-            return Ok(Vec::new());
-        }
-        let chunk = self.chunk(partition, chunk, row_count)?;
-        let charge = executor
-            .reserve(MemoryClass::Bulk, chunk.bytes())
-            .await
-            .change_context(StateTableFilterError::Admission)?;
-        let selected = chunk.evaluate(executor, charge, now).await?;
-        nervix_execution::yield_unit().await;
-        Ok(selected.iter().collect())
     }
 
     /// The projected columns of `row_count` rows of one unit, ready for the condition. Nothing is
@@ -775,7 +722,7 @@ fn map_compile_error(error: &CompileError) -> StateTableWhereError {
 mod tests {
     use arrow_array::{Int64Array, RecordBatch, StringArray};
     use meticulous::{OptionExt as _, ResultExt as _};
-    use nervix_execution::Executor;
+    use nervix_execution::{Executor, MemoryClass};
     use nervix_models::{
         BinaryOperator, FieldName, FieldReference, FieldScope, Literal, ParseAsType, SchemaField,
         Timestamp, UnaryOperator,
@@ -806,6 +753,29 @@ mod tests {
             state,
             ordering_key: &[],
         }
+    }
+
+    /// The rows of a chunk `filter` holds for, evaluated as a page evaluates them.
+    async fn matching_rows(
+        filter: &CompiledStateTableFilter,
+        partition: u32,
+        columns: ChunkColumns,
+        rows: usize,
+    ) -> Vec<usize> {
+        let executor = Executor::default();
+        let chunk = filter
+            .chunk(partition, columns, rows)
+            .assured("the columns are those the condition reads");
+        let charge = executor
+            .reserve(MemoryClass::Bulk, chunk.bytes())
+            .await
+            .assured("the fixture's bulk class has room for a few rows");
+        chunk
+            .evaluate(&executor, charge, Timestamp::from_unix_nanos(1))
+            .await
+            .assured("the condition evaluates")
+            .iter()
+            .collect()
     }
 
     fn bare(name: &str) -> Expression {
@@ -1093,26 +1063,23 @@ mod tests {
             .build()
             .assured("test runtime");
         rt.block_on(async {
-            let executor = Executor::default();
-            let now = Timestamp::from_unix_nanos(100);
-            assert!(
-                !branch_only
-                    .matches_branch(&executor, 2, Some(&alpha), now)
-                    .await
-                    .assured("branch eval alpha")
-            );
-            assert!(
-                branch_only
-                    .matches_branch(&executor, 2, Some(&beta), now)
-                    .await
-                    .assured("branch eval beta")
-            );
-            assert!(
-                !branch_only
-                    .matches_branch(&executor, 1, Some(&beta), now)
-                    .await
-                    .assured("branch eval wrong partition")
-            );
+            for (partition, key, holds) in [(2, &alpha, false), (2, &beta, true), (1, &beta, false)]
+            {
+                let branch = branch_only
+                    .project_single_branch_columns(Some(key), 1)
+                    .assured("one branch's columns");
+                let columns = ChunkColumns {
+                    branch,
+                    state: Vec::new(),
+                    ordering_key: Vec::new(),
+                };
+                let matched = matching_rows(&branch_only, partition, columns, 1).await;
+                assert_eq!(
+                    !matched.is_empty(),
+                    holds,
+                    "{key:?} in partition {partition}"
+                );
+            }
 
             let branch_cols = combined
                 .project_mixed_branch_columns(
@@ -1122,20 +1089,12 @@ mod tests {
                 .assured("mixed branch columns");
             let state_col = project_runtime_rows_column(&[&r0, &r1, &r2, &r3], 0)
                 .assured("interleaved state column");
-            let matched = combined
-                .evaluate_chunk(
-                    &executor,
-                    2,
-                    ChunkColumns {
-                        branch: branch_cols,
-                        state: vec![state_col],
-                        ordering_key: Vec::new(),
-                    },
-                    4,
-                    now,
-                )
-                .await
-                .assured("combined evaluation");
+            let columns = ChunkColumns {
+                branch: branch_cols,
+                state: vec![state_col],
+                ordering_key: Vec::new(),
+            };
+            let matched = matching_rows(&combined, 2, columns, 4).await;
             // r0: beta but value=10 (<20); r1: alpha; r2: beta & value=30; r3: beta & value=40.
             assert_eq!(matched, vec![2, 3]);
         });
@@ -1192,24 +1151,14 @@ mod tests {
             .build()
             .assured("test runtime");
         rt.block_on(async {
-            let executor = Executor::default();
             // Row 0 holds input 20 under key 1, row 1 input 5 under key 2, row 2 input 30 under
             // key 7: only row 0 reads below 3 in its key and above 10 in its own field.
-            let matched = filter
-                .evaluate_chunk(
-                    &executor,
-                    0,
-                    ChunkColumns {
-                        branch: Vec::new(),
-                        state: vec![TypedArray::Int64(Int64Array::from(vec![20, 5, 30]))],
-                        ordering_key: vec![TypedArray::Int64(Int64Array::from(vec![1, 2, 7]))],
-                    },
-                    3,
-                    Timestamp::from_unix_nanos(1),
-                )
-                .await
-                .assured("the ordering key condition evaluates");
-            assert_eq!(matched, vec![0]);
+            let columns = ChunkColumns {
+                branch: Vec::new(),
+                state: vec![TypedArray::Int64(Int64Array::from(vec![20, 5, 30]))],
+                ordering_key: vec![TypedArray::Int64(Int64Array::from(vec![1, 2, 7]))],
+            };
+            assert_eq!(matching_rows(&filter, 0, columns, 3).await, vec![0]);
         });
     }
 }

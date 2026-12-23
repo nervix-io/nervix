@@ -490,11 +490,7 @@ pub(crate) struct ProcessorStateTableFilter {
 pub(super) fn map_processor_filter_error(
     error: Report<StateTableFilterError>,
 ) -> Report<ProcessorStatePageError> {
-    let context = match error.current_context() {
-        StateTableFilterError::Admission => ProcessorStatePageError::Admission,
-        _ => ProcessorStatePageError::Filter,
-    };
-    error.change_context(context)
+    error.change_context(ProcessorStatePageError::Filter)
 }
 
 fn reorderer_key_fields(
