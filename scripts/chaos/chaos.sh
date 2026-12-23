@@ -29,6 +29,7 @@ Usage:
   just chaos run stateful --image IMAGE [--nodes 1|3] [--fault FAULT] [--outage-seconds N] [--inspect-state]
   just chaos run database-failure --image IMAGE [--fault node-volume|consensus-volume] [--outage-seconds N]
       [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run node-file-failure --image IMAGE [--records N]
   just chaos run endpoints --image IMAGE [--nodes 1|3] [--fault FAULT] [--outage-seconds N]
   just chaos run binding-endpoints --image IMAGE --binding-image IMAGE [--nodes 1|3] [--fault FAULT]
   just chaos run lifetimes --image IMAGE [--nodes 1|3] [--fault FAULT] [--outage-seconds N]
@@ -178,6 +179,10 @@ database-failure  While the stateful graph advances on node-3, node-3's node dat
                   its exit and fatal report, the processor verdicts and its recovery (three-node)
                   faults: node-volume (default), consensus-volume (the consensus database's
                   volume instead, under committed control-plane changes)
+node-file-failure  A full volume interrupts a resource upload, a replica fetch and a restore
+                   archive upload, one at a time. After each failed write, the node must exit
+                   with status 1, its peers must keep serving, and it must recover when the
+                   volume has room again (three-node).
 repartition  The stateful graph's partition count changes while every moving key still lies in its
              previous partition, then the node holding those keys or the node claiming them is
              killed and restarted before the change retires; judged by the processor verdicts, a
@@ -375,7 +380,7 @@ case "${command_name}" in
             backup)
                 exec "${script_dir}/run-backup.sh" "$@"
                 ;;
-            kept-connections)
+            kept-connections | node-file-failure)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             stale-follower | former-owner-restart | cluster-restart)
