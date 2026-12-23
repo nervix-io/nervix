@@ -148,20 +148,22 @@ impl Drop for RelayOwnerBatchCompletion {
     }
 }
 
-/// A batch another node routed to this relay's consumers here. The relay holds it until it is
-/// dropped, once the batch reached those consumers or was refused.
-pub(super) struct RelayRoutedAdmission<'a> {
+/// A batch another node handed to this relay here: routed to the relay's consumers here, or
+/// delivered to the relay's owner here. The relay holds it from before this node reports its
+/// admission, which ends the sender's count of it, until it is dropped: once the batch reached
+/// those consumers or the owner's buffer, moved on to the relay's owner elsewhere, or was refused.
+pub(super) struct RelayReceivedAdmission<'a> {
     transit: &'a RelayTransit,
 }
 
-impl<'a> RelayRoutedAdmission<'a> {
+impl<'a> RelayReceivedAdmission<'a> {
     pub(super) fn new(transit: &'a RelayTransit) -> Self {
         transit.admit();
         Self { transit }
     }
 }
 
-impl Drop for RelayRoutedAdmission<'_> {
+impl Drop for RelayReceivedAdmission<'_> {
     fn drop(&mut self) {
         self.transit.hand_on();
     }
