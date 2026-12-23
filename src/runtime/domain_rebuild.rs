@@ -402,7 +402,8 @@ impl Runtime {
                 self.purge_deduplicator_state(domain, deduplicator);
             }
         }
-        self.clear_parametrizer_partitions(domain).await;
+        self.clear_parametrizer_partitions(domain, &BTreeSet::new())
+            .await;
         self.retire_previous_parametrizer_partitions(Some(domain))
             .await;
 

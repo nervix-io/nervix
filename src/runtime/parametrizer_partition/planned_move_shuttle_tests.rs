@@ -13,7 +13,8 @@
 //! An asker needs few steps, so one that starts before the copy is nearly always answered before
 //! it. A second asker therefore starts after the copy, and the move ends only once an owner
 //! answered it. So in every schedule an asker meets the resting owner, and the end of the move
-//! races what that asker does next: it begins to watch the move, asks once more and waits.
+//! races what that asker does next: it begins to watch one thing after another that can end the
+//! move, asks again after each, and then waits.
 
 #![cfg_attr(
     nervix_lint,

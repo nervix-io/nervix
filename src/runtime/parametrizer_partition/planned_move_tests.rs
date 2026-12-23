@@ -7,8 +7,8 @@
 //!   while one of its batches waits for that end, also when the unit itself ends meanwhile, and what
 //!   a node knows of the next owner while the rest of the committed schedule waits or fails there,
 //!   in the partition's domain or in another one. Also the claim of a key from a partition that
-//!   moves, or that the claiming node does not know yet, and what goes on while the next owner
-//!   leaves such a claim unanswered.
+//!   moves, or that the claiming node does not know yet, what goes on while the next owner leaves
+//!   such a claim unanswered, and which nodes a waiting question can do without.
 //! - **Depends on.** The production hold, copy, installation and release of one node's runtime, a
 //!   state store, a loopback cluster of one node, a second node that asks the first one or is
 //!   asked by it, and the production loop of a processor unit on it.
@@ -20,6 +20,7 @@
 )]
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     num::{NonZeroU16, NonZeroU64},
     pin::{Pin, pin},
@@ -460,6 +461,43 @@ impl PlannedMove {
         );
     }
 
+    /// Installs the partitions that `revision` moves, as a node does before anything else of a
+    /// change.
+    async fn install_moved(&self, revision: &ExecutionRevision) {
+        self.runtime
+            .install_moved_partitions(revision, &named("node-1"))
+            .await
+            .expect("the node installs the partition's next owner");
+    }
+
+    /// Begins to change the domain to `revision` and cannot: the change also replaces a junction,
+    /// which the revision does not plan. The node then puts back what it changed by then.
+    async fn fail_to_change(&self, revision: Arc<ExecutionRevision>) {
+        let failing = EntitySwapExecution {
+            entities: vec![NodeRef::new(
+                ModelKind::Junction,
+                named::<ModelName>("unplanned"),
+            )],
+            reassignments: Vec::new(),
+            dynamic_updates: Vec::new(),
+            state_purges: BTreeMap::new(),
+            gate_relays: Vec::new(),
+            forced_recovery_relays: Vec::new(),
+            stop_order: SwapStopOrder::default(),
+        };
+        let failed = self
+            .runtime
+            .swap_scheduled_nodes(&domain("default"), revision, &failing)
+            .await
+            .expect_err("the change replaces a junction that it does not plan");
+        assert_eq!(
+            format!("{failed:#}"),
+            "failed to build domain execution for 'default': the desired execution revision has \
+             no plan for junction 'unplanned'",
+            "the change fails after the node installed its partitions"
+        );
+    }
+
     /// Takes the domain itself off this node, which keeps the domain's partitions: a node that
     /// builds a domain installs them first.
     fn take_the_domain_off(&self) -> DomainExecution {
@@ -751,6 +789,63 @@ fn was_claimed_from_the_next_owner(refused: &Report<BranchOwnershipError>) -> bo
     )
 }
 
+/// What an asker gets back while the partition that decides about its key rests on `node-3`. A
+/// partition on `claimant` has to claim the key from that one, where there is one.
+fn refused_by_the_owner_on_node_3(
+    claimant: Option<ClusterNodeName>,
+) -> Report<BranchOwnershipError> {
+    let subject = RemoteOperationSubject::MovingUnit {
+        domain: domain("default"),
+        unit: NodeUnitRef::new(
+            NodeRef::new(ModelKind::Parametrizer, named::<ModelName>("by_tenant")),
+            Unit::partition(0),
+        ),
+        node: named("node-3"),
+        claimant,
+    };
+    Report::new(BranchOwnershipError::Refused(
+        RemoteOperationFailure::not_ready(subject),
+    ))
+}
+
+/// Asks about a key on the node of `asking`, which hears `refusal` as long as the owner rests.
+/// `change` ends the rest while the question number `refused` is on its way, too late for that one.
+/// Whoever asks again after it is answered.
+async fn ask_beside_a_change(
+    asking: &Runtime,
+    refused: u64,
+    change: impl Fn(),
+    refusal: impl Fn() -> Report<BranchOwnershipError>,
+) {
+    let asked = Cell::new(0_u64);
+    let question = || async {
+        let number = asked
+            .get()
+            .checked_add(1)
+            .expect("a test asks a few questions");
+        asked.set(number);
+        if number > refused {
+            return Ok(number);
+        }
+        if number == refused {
+            change();
+        }
+        Err(refusal())
+    };
+    let answered = timeout(
+        WAIT,
+        asking.ask_partition_owner(question, std::future::pending()),
+    )
+    .await
+    .unwrap_or_else(|elapsed| panic!("the key waits on after question {refused}: {elapsed}"))
+    .expect("whoever asks once the rest ended is answered");
+    assert_eq!(
+        answered,
+        refused.checked_add(1).expect("a test asks a few questions"),
+        "the key asks once more after the change"
+    );
+}
+
 /// `node-3`, which takes no part in the move. Its entry points ask `node-1` about every key.
 struct AskingNode {
     runtime: Runtime,
@@ -871,11 +966,12 @@ impl AskingNode {
         .expect("node-1 answers no key of a partition that moves");
     }
 
-    /// Resolves once `node-1` refused a key of this node twice and holds the node's question about
-    /// its releases. The key follows them since before its second question, so from now on only the
+    /// Resolves once `node-1` refused a key of this node three times and holds the node's question
+    /// about its releases. The key watched the schedule of its own node when it asked for the second
+    /// time, and those releases as well when it asked for the third time. So from now on only the
     /// end of the move or another schedule can wake it.
     async fn until_waiting_for_a_release(&self) {
-        self.until_refused(2).await;
+        self.until_refused(3).await;
         let mut questions = self.questions.clone();
         questions
             .wait_for(|seen| seen.asked == 2 && seen.open == 1)
@@ -999,17 +1095,16 @@ impl KeyBetweenThreeNodes {
         let resting = FollowedRun::start(&authority, &claiming.transport, "node-3", run).await;
 
         let mut wait = timeout(WAIT, async {
-            let Ok(PartitionMove::Found(watched)) =
-                asking.partition_move(None, Self::refusal()).await
-            else {
-                panic!("a question that meets a move begins to watch it");
-            };
-            let Ok(PartitionMove::Underway(wait)) =
-                asking.partition_move(watched, Self::refusal()).await
-            else {
-                panic!("a question that watches the move waits for its end");
-            };
-            wait
+            let mut watched = None;
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                let refusal = refused_by_the_owner_on_node_3(Some(named("node-2")));
+                match asking.partition_move(watched, refusal).await {
+                    Ok(PartitionMove::Found(found)) => watched = found,
+                    Ok(PartitionMove::Underway(wait)) => return wait,
+                    Err(refusal) => panic!("node-1 can follow both nodes: {refusal:#}"),
+                }
+            }
         })
         .await
         .expect("node-1 follows both nodes though it reaches only node-2");
@@ -1027,21 +1122,73 @@ impl KeyBetweenThreeNodes {
             wait,
         }
     }
+}
 
-    /// What `node-2` answers about the key while the partition that holds it rests.
-    fn refusal() -> Report<BranchOwnershipError> {
-        let subject = RemoteOperationSubject::MovingUnit {
-            domain: domain("default"),
-            unit: NodeUnitRef::new(
-                NodeRef::new(ModelKind::Parametrizer, named::<ModelName>("by_tenant")),
-                Unit::partition(0),
-            ),
-            node: named("node-3"),
-            claimant: Some(named("node-2")),
+/// A key that a partition on `node-1` can only claim from `node-2`, which has yet to answer.
+/// `node-1` knows `node-2` as the next owner of the partition that held the key, and has made
+/// nothing else of the committed change.
+struct UnansweredClaim {
+    planned: PlannedMove,
+    moved: MovedKey,
+    /// The partition that takes the key over.
+    claimant: TestBranchPartition,
+    next_owner: NextOwner,
+    /// What `node-2` started from, the key's branch included.
+    copied: Registry,
+}
+
+impl UnansweredClaim {
+    async fn prepare() -> Self {
+        let authority = TestCertificateAuthority::generate();
+        let transport = authority.interconnect("test", &named("node-1")).await;
+        let moved = MovedKey::of_the_growth();
+        let planned =
+            PlannedMove::during_the_growth_over(transport.clone(), &moved, moved.holder).await;
+        let claimant = planned.partition(moved.claimant);
+        let next_owner = NextOwner::beside(&transport, &authority).await;
+        let copied = planned.copy().await;
+        let claim = Self {
+            planned,
+            moved,
+            claimant,
+            next_owner,
+            copied,
         };
-        Report::new(BranchOwnershipError::Refused(
-            RemoteOperationFailure::not_ready(subject),
-        ))
+        claim.planned.install_moved(&claim.committed()).await;
+        claim
+    }
+
+    /// What the move commits.
+    fn committed(&self) -> Arc<ExecutionRevision> {
+        let schedule = self.planned.declaration.schedule(Some(self.planned.moving));
+        ExecutionRevision::from_scheduled(&schedule)
+            .expect("the committed schedule forms a complete revision")
+    }
+
+    /// Lets `node-2` answer the claim of `placing` at last. The claim ends in the owner that began
+    /// it, and the key keeps its branch.
+    async fn ends_where_it_began(
+        &self,
+        placing: Pin<&mut impl Future<Output = error_stack::Result<u64, BranchOwnershipError>>>,
+    ) {
+        assert!(
+            !Registry::of(&self.claimant).await.names(&self.moved.key),
+            "node-2 has not released the key yet"
+        );
+        let held = self
+            .copied
+            .branch_of(&self.moved.key)
+            .expect("the partition moved with the key it holds");
+        self.next_owner.release(held);
+        let claimed = timeout(WAIT, placing)
+            .await
+            .expect("node-2 answers the claim")
+            .expect("the partition takes the key over");
+        assert_eq!(claimed, held.incarnation, "a claimed key keeps its branch");
+        assert!(
+            Registry::of(&self.claimant).await.names(&self.moved.key),
+            "the claim ends in the owner that began it"
+        );
     }
 }
 
@@ -1545,7 +1692,7 @@ async fn a_unit_ends_with_its_domain_though_its_node_never_learns_of_the_next_ow
     let waiting = WaitingUnit::start().await;
     waiting.planned.commit().await;
     let mut refused = waiting.asking.refused.clone();
-    timeout(WAIT, refused.wait_for(|refused| *refused > 2))
+    timeout(WAIT, refused.wait_for(|refused| *refused > 3))
         .await
         .expect("the end of the move wakes the batch, and the owner it replaced refuses it")
         .expect("node-1 answers its partitions' askers for as long as the test runs");
@@ -1720,23 +1867,7 @@ async fn a_change_that_fails_keeps_the_next_owner_and_what_it_decided() {
     // The next change brings the partition back, and names a junction that it does not plan.
     let back = ExecutionRevision::from_scheduled(&planned.declaration.schedule(None))
         .expect("the schedule forms a complete revision");
-    let failing = EntitySwapExecution {
-        entities: vec![NodeRef::new(
-            ModelKind::Junction,
-            named::<ModelName>("unplanned"),
-        )],
-        reassignments: Vec::new(),
-        dynamic_updates: Vec::new(),
-        state_purges: BTreeMap::new(),
-        gate_relays: Vec::new(),
-        forced_recovery_relays: Vec::new(),
-        stop_order: SwapStopOrder::default(),
-    };
-    planned
-        .runtime
-        .install_moved_partitions(&back, &named("node-1"))
-        .await
-        .expect("the node installs the partition's next owner");
+    planned.install_moved(&back).await;
     let here = planned.state_assignment();
     assert_ne!(here, elsewhere, "another node stores the partition now");
     let acme = tenant("acme");
@@ -1748,22 +1879,8 @@ async fn a_change_that_fails_keeps_the_next_owner_and_what_it_decided() {
 
     for attempt in 1..=2 {
         nervix_primitives::task::consume_budget().await;
-        planned
-            .runtime
-            .install_moved_partitions(&back, &named("node-1"))
-            .await
-            .expect("the node has the partition's next owner");
-        let failed = planned
-            .runtime
-            .swap_scheduled_nodes(&domain("default"), back.clone(), &failing)
-            .await
-            .expect_err("the change replaces a junction that it does not plan");
-        assert_eq!(
-            format!("{failed:#}"),
-            "failed to build domain execution for 'default': the desired execution revision has \
-             no plan for junction 'unplanned'",
-            "attempt {attempt} fails at the junction, and the node puts back what it changed"
-        );
+        planned.install_moved(&back).await;
+        planned.fail_to_change(back.clone()).await;
         assert_eq!(
             Registry::of(&planned.partition(planned.moving)).await,
             decided,
@@ -1960,24 +2077,23 @@ async fn a_key_on_another_node_asks_again_once_the_claiming_node_knows_the_next_
     let copied = planned.copy().await;
     let undecided = Registry::of(&claimant).await;
 
-    // The key asks twice before it waits, and twice again once its own node changed.
+    // Before the key waits it asks once more after each thing it begins to watch: the schedule of
+    // its own node, that of the claiming node, and the releases of the node whose owner rests. It
+    // does all of that again once its own node changed.
     let mut placing = pin!(asking.place(&moved.key, at(2)));
-    asking.keep_waiting(placing.as_mut(), 2).await;
+    asking.keep_waiting(placing.as_mut(), 4).await;
     let committed = planned.declaration.schedule(Some(planned.moving));
     asking.install(committed.clone()).await;
-    asking.keep_waiting(placing.as_mut(), 4).await;
+    asking.keep_waiting(placing.as_mut(), 8).await;
 
     // The claiming node learns of the next owner first of all. It ends its part of the move only
     // once it has made the whole change, which it does not get to here.
     planned
-        .runtime
-        .install_moved_partitions(
+        .install_moved(
             &ExecutionRevision::from_scheduled(&committed)
                 .expect("the committed schedule forms a complete revision"),
-            &named("node-1"),
         )
-        .await
-        .expect("the node installs the partition's next owner");
+        .await;
     let refused = timeout(WAIT, placing)
         .await
         .expect("the key asks again once the claiming node knows the next owner")
@@ -2021,55 +2137,92 @@ async fn a_key_on_a_third_node_asks_again_once_the_move_of_its_holder_is_given_u
         .expect("the owner that stays decides again");
 }
 
-/// A partition that takes a key over waits for the node that holds it, for as long as that node
-/// cannot answer. A change that leaves the partition with its owner waits for none of that. The
-/// claim then ends in the same owner, and the key keeps its branch.
+/// A node can learn of the next owner while a question is on its way to the one that rested, and
+/// then lose its link to that one's node. Its key asks the next owner all the same: it has nothing
+/// left to hear from the other node.
 #[nervix_primitives::test]
-async fn an_installation_waits_for_no_claim_of_a_partition_that_goes_on() {
+async fn a_key_asks_the_next_owner_though_the_one_that_rested_cannot_be_reached() {
     let authority = TestCertificateAuthority::generate();
     let transport = authority.interconnect("test", &named("node-1")).await;
-    let moved = MovedKey::of_the_growth();
-    let planned =
-        PlannedMove::during_the_growth_over(transport.clone(), &moved, moved.holder).await;
-    let claimant = planned.partition(moved.claimant);
-    let next_owner = NextOwner::beside(&transport, &authority).await;
-    let copied = planned.copy().await;
+    let asking = Runtime::default();
+    attach_loopback_cluster_over(&asking, &named("node-1"), transport).await;
 
-    // This node learns of the next owner first of all, so a key asks it while the node has yet to
-    // make the rest of the change.
-    let committed = planned.declaration.schedule(Some(planned.moving));
-    planned
-        .runtime
-        .install_moved_partitions(
-            &ExecutionRevision::from_scheduled(&committed)
-                .expect("the committed schedule forms a complete revision"),
-            &named("node-1"),
+    // `node-1` regards `node-3` as a member of its cluster and has no link to it.
+    ask_beside_a_change(
+        &asking,
+        1,
+        || {
+            asking
+                .inner
+                .handoff_releases
+                .announce(HandoffRelease::ServicesChanged);
+        },
+        || refused_by_the_owner_on_node_3(None),
+    )
+    .await;
+}
+
+/// The same holds for a key that has to be claimed from the owner that rested. The claiming node
+/// decides which node is asked for it, so the key has nothing left to hear from the one that rested
+/// once the claiming node knows the next owner, whichever of the key's questions that overtakes.
+#[nervix_primitives::test]
+async fn a_key_asks_a_claiming_node_again_though_the_one_that_rested_cannot_be_reached() {
+    let authority = TestCertificateAuthority::generate();
+    let transport = authority.interconnect("test", &named("node-1")).await;
+    let asking = Runtime::default();
+    attach_loopback_cluster_over(&asking, &named("node-1"), transport.clone()).await;
+    let run = ClusterNodeIncarnation::new(1);
+    let claiming = FollowedRun::start(&authority, &transport, "node-2", run).await;
+
+    // Neither node has a link to `node-3`.
+    for refused in 1..=3 {
+        nervix_primitives::task::consume_budget().await;
+        ask_beside_a_change(
+            &asking,
+            refused,
+            || {
+                claiming
+                    .runtime
+                    .inner
+                    .handoff_releases
+                    .announce(HandoffRelease::ServicesChanged);
+            },
+            || refused_by_the_owner_on_node_3(Some(named("node-2"))),
         )
-        .await
-        .expect("the node installs the partition's next owner");
-    let mut placing = pin!(planned.place(&moved.key, at(2)));
-    next_owner.until_asked(placing.as_mut()).await;
-    timeout(WAIT, planned.install(committed))
+        .await;
+    }
+}
+
+/// A partition that takes a key over waits for the node that holds it, for as long as that node
+/// cannot answer. A change that leaves the partition with its owner waits for none of that.
+#[nervix_primitives::test]
+async fn an_installation_waits_for_no_claim_of_a_partition_that_goes_on() {
+    let claim = UnansweredClaim::prepare().await;
+    let mut placing = pin!(claim.planned.place(&claim.moved.key, at(2)));
+    claim.next_owner.until_asked(placing.as_mut()).await;
+
+    let committed = claim
+        .planned
+        .declaration
+        .schedule(Some(claim.planned.moving));
+    timeout(WAIT, claim.planned.install(committed))
         .await
         .expect("the change waits for no answer of node-2");
-    assert!(
-        !Registry::of(&claimant).await.names(&moved.key),
-        "node-2 has not released the key yet"
-    );
+    claim.ends_where_it_began(placing).await;
+}
 
-    let held = copied
-        .branch_of(&moved.key)
-        .expect("the partition moved with the key it holds");
-    next_owner.release(held);
-    let claimed = timeout(WAIT, placing)
+/// Neither does a change that fails. The node puts back what it changed, and leaves a partition
+/// alone that the change never replaced.
+#[nervix_primitives::test]
+async fn a_change_that_fails_waits_for_no_claim_of_a_partition_it_left_alone() {
+    let claim = UnansweredClaim::prepare().await;
+    let mut placing = pin!(claim.planned.place(&claim.moved.key, at(2)));
+    claim.next_owner.until_asked(placing.as_mut()).await;
+
+    timeout(WAIT, claim.planned.fail_to_change(claim.committed()))
         .await
-        .expect("node-2 answers the claim")
-        .expect("the partition takes the key over");
-    assert_eq!(claimed, held.incarnation, "a claimed key keeps its branch");
-    assert!(
-        Registry::of(&claimant).await.names(&moved.key),
-        "the claim ends in the owner that began it"
-    );
+        .expect("the node puts back what it changed and waits for no answer of node-2");
+    claim.ends_where_it_began(placing).await;
 }
 
 /// A node that builds a domain installs its partitions before the domain itself, and answers other

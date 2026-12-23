@@ -86,8 +86,9 @@ impl Runtime {
         let table = match self.partition_owner_readiness(service).await {
             // The old holder keeps a moved key until the new owner has stored it and its complete
             // table is visible to every running follower. No key is taken over beside this turn, so
-            // what is visible now stays so for the whole pass, and no move copies the owner before
-            // the pass ends.
+            // that holds for each key of the table during the whole pass, and no move copies the
+            // owner before the pass ends. A schedule can add a follower meanwhile, which asks this
+            // owner about a key that its own view does not name yet.
             OwnerReadiness::Decides(owner) if service.claim_steps_are_settled(&owner, self) => {
                 owner.table.clone()
             }

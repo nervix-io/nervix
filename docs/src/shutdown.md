@@ -761,8 +761,10 @@ or a disk stops answering, holds the save until the platform that supervises the
 does a record that waits for the end of a planned move on a node cut off from the cluster's
 majority, because only the majority can say whether the move was committed. A record that needs an
 answer of another node waits while the connection to that node is broken, until it returns or the
-node leaves the cluster. Two more kinds of record hold the save today, and each has a task that ends
-the wait:
+node leaves the cluster. The same holds for a partition of this node that takes a key over from
+another node, whichever node the key's record waits on: the save stores the partition's branches
+only after that. Two more kinds of record hold the save today, and each has a task that ends the
+wait:
 
 - **A record of a branch whose partition's owner has left, while no other node takes the partition
   over.** This happens when every node stops at once: what is left of the cluster names no next

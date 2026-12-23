@@ -3384,8 +3384,13 @@ The node that counts need not be the one that is asked. When a partition cannot 
 the owner that holds the key rests, only the claiming partition's node had to reach the node of that
 owner. The waiting node may not reach it at all. So it asks the claiming partition's node about the
 holds released there as well. That node follows the other one in the same way, for as long as the
-question is open, and passes the count on unchanged. A wait therefore depends on no connection that
-its question can do without.
+question is open, and passes the count on unchanged.
+
+A first count takes as long as the node that counts cannot be reached. So whoever waits asks for one
+only when its own question has to reach that node as well, and stops waiting for it as soon as
+anything it already watches changes ([Moving a parametrizer
+partition](./data-plane-concurrency.md#moving-a-parametrizer-partition)). A wait therefore depends
+on no connection that its question can do without.
 
 Because the run and the number are those of the node that released the hold, no release is missed
 while the node between the two follows nobody, as between two questions or after it started again:

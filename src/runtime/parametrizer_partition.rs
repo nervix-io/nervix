@@ -1804,6 +1804,7 @@ impl Runtime {
             .await;
     }
 
+    /// Ends this node's partition services of `domain`, except `kept`, and stores nothing of them.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1811,12 +1812,18 @@ impl Runtime {
             reason = "a failed schedule application clears its temporary partition services"
         )
     )]
-    pub(super) async fn clear_parametrizer_partitions(&self, domain: &DomainName) {
+    pub(super) async fn clear_parametrizer_partitions(
+        &self,
+        domain: &DomainName,
+        kept: &BTreeSet<DomainNodeUnitRef>,
+    ) {
         let keys = self
             .inner
             .parametrizer_partitions
             .iter()
-            .filter(|service| &service.key().entity.domain == domain)
+            .filter(|service| {
+                &service.key().entity.domain == domain && !kept.contains(service.key())
+            })
             .map(|service| service.key().clone())
             .collect::<Vec<_>>();
         for key in keys {
@@ -1884,8 +1891,21 @@ impl Runtime {
         domain: &DomainName,
         previous: Vec<(DomainNodeUnitRef, Arc<ParametrizerPartitionService>)>,
     ) {
-        self.clear_parametrizer_partitions(domain).await;
+        // A service that the failed schedule left in its place goes on as it is. Its partition can
+        // be claiming a key, and ending the service would wait for the node that holds the key.
+        let mut kept = BTreeSet::new();
+        for (key, service) in &previous {
+            if let Some(installed) = self.inner.parametrizer_partitions.get(key)
+                && Arc::ptr_eq(installed.value(), service)
+            {
+                kept.insert(key.clone());
+            }
+        }
+        self.clear_parametrizer_partitions(domain, &kept).await;
         for (key, service) in previous {
+            if kept.contains(&key) {
+                continue;
+            }
             let staged = (key, service.subject.epoch);
             let was_staged = self
                 .inner

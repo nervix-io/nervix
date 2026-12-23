@@ -491,17 +491,15 @@ mod set_aside_input_shuttle {
                 )),
             ))
         };
-        let Ok(PartitionMove::Found(watched)) = runtime
-            .partition_move(None, refused_by_a_resting_owner())
-            .await
-        else {
-            panic!("the refusal of a resting owner names a move the unit can watch");
-        };
-        let Ok(PartitionMove::Underway(partition_move)) = runtime
-            .partition_move(watched, refused_by_a_resting_owner())
-            .await
-        else {
-            panic!("the second refusal is about the move the unit already watches");
+        let mut watched = None;
+        let partition_move = loop {
+            nervix_primitives::task::consume_budget().await;
+            let refusal = refused_by_a_resting_owner();
+            match runtime.partition_move(watched, refusal).await {
+                Ok(PartitionMove::Found(found)) => watched = found,
+                Ok(PartitionMove::Underway(partition_move)) => break partition_move,
+                Err(refusal) => panic!("the unit can watch the move that refused it: {refusal:#}"),
+            }
         };
 
         let told_to_end = CancellationToken::new();

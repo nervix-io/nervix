@@ -70,7 +70,8 @@ impl DerefMut for InstalledOwner<'_> {
 impl BranchOwnershipError {
     /// What another node does that makes the question worth asking again, when it was refused
     /// because the owner of a partition rested. Any one of these is enough, and so is a change of
-    /// the asker's own partition services.
+    /// the asker's own partition services. What can send the question past a node comes before
+    /// what that node does itself.
     fn awaited_releases(&self) -> Option<Vec<FollowedRelease>> {
         let Self::Refused(RemoteOperationFailure::NotReady {
             subject: RemoteOperationSubject::MovingUnit { node, claimant, .. },
@@ -111,27 +112,30 @@ impl BranchOwnershipError {
 
 /// How an asker stands to the move that kept the owner of a partition from deciding.
 pub(in crate::runtime) enum PartitionMove {
-    /// The asker did not watch the move when it asked. The move may have ended since, so the asker
-    /// asks once more. It watches the move from now on, unless something it waits for happened
-    /// while it began to: the next question may be decided by then.
+    /// The asker did not watch everything that can end the move when it asked, and just began to
+    /// watch one thing more. That may have happened before, so the asker asks once more. It goes
+    /// on with this watch, or with a new one when something it watched happened meanwhile.
     Found(Option<PartitionMoveWait>),
-    /// The asker watched the move already when it asked, so it waits before it asks again.
+    /// The asker watched everything that can end the move when it asked, so it waits before it
+    /// asks again.
     Underway(PartitionMoveWait),
 }
 
-/// One asker's watch of the move that kept the owner of a partition from deciding.
+/// One asker's watch of the move that kept the owner of a partition from deciding. Each part of it
+/// changes once the question is worth asking again.
 pub(in crate::runtime) struct PartitionMoveWait {
     /// What the asker waits for on other nodes, as the refusal named them.
     awaited: Vec<FollowedRelease>,
-    /// Each changes once the question is worth asking again. The first one counts the changes of
-    /// this node's own partition services. A node changes the service of a partition before it
-    /// changes anything else for a committed move, whatever then keeps the rest waiting, here or
-    /// on the node the partition leaves. The others follow `awaited`, as far as the asker got.
-    ends: Vec<ReleaseWatch>,
+    /// Counts the changes of this node's own partition services. A node changes the service of a
+    /// partition before it changes anything else for a committed move, whatever then keeps the
+    /// rest waiting, here or on the node the partition leaves.
+    own_services: ReleaseWatch,
+    /// Follow `awaited` in its order, as far as the asker got.
+    followed: Vec<ReleaseWatch>,
 }
 
 impl PartitionMoveWait {
-    /// Resolves once any of what the asker waits for happened, or can no longer be followed, as when
+    /// Resolves once any of what the asker watches happened, or can no longer be followed, as when
     /// its node left. The next question then finds out where it stands.
     #[cfg_attr(
         nervix_lint,
@@ -141,9 +145,9 @@ impl PartitionMoveWait {
         )
     )]
     pub(in crate::runtime) async fn ended(&mut self) {
-        let mut ends = Vec::with_capacity(self.ends.len());
-        for end in &mut self.ends {
-            ends.push(Box::pin(end.changed()));
+        let mut ends = vec![Box::pin(self.own_services.changed())];
+        for followed in &mut self.followed {
+            ends.push(Box::pin(followed.changed()));
         }
         futures_util::future::select_all(ends).await;
     }
@@ -289,8 +293,14 @@ impl Runtime {
     }
 
     /// Says how an asker stands to the move that kept the owner of a partition from deciding, or
-    /// hands back a refusal that has another reason or cannot be waited out. `watched` is the move
-    /// the asker watched when it asked, if any.
+    /// hands back a refusal that has another reason or cannot be waited out. `watched` is what the
+    /// asker watched of the move when it asked, if anything.
+    ///
+    /// The asker begins to watch one thing after another and asks again after each, because that
+    /// can have happened before. To watch another node it needs that node's first answer, which
+    /// takes as long as the node cannot be reached. It waits for that answer only after a question
+    /// that was refused although everything before was watched. So the next question needs the same
+    /// node, and whatever sends the question elsewhere ends the wait.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -306,37 +316,36 @@ impl Runtime {
         let Some(awaited) = refusal.current_context().awaited_releases() else {
             return Err(refusal);
         };
-        if let Some(watched) = watched
-            && watched.awaited == awaited
-        {
-            return Ok(PartitionMove::Underway(watched));
-        }
-        tracing::debug!(
-            error = %format_args!("{refusal:#}"),
-            "a question about a branch waits for a planned move"
-        );
-        let own_services = self
-            .inner
-            .handoff_releases
-            .subscribe(HandoffRelease::ServicesChanged);
-        let mut wait = PartitionMoveWait {
-            awaited: awaited.clone(),
-            ends: vec![own_services],
+        let mut wait = match watched {
+            Some(watched) if watched.awaited == awaited => watched,
+            Some(_) | None => {
+                tracing::debug!(
+                    error = %format_args!("{refusal:#}"),
+                    "a question about a branch waits for a planned move"
+                );
+                let own_services = self
+                    .inner
+                    .handoff_releases
+                    .subscribe(HandoffRelease::ServicesChanged);
+                return Ok(PartitionMove::Found(Some(PartitionMoveWait {
+                    awaited,
+                    own_services,
+                    followed: Vec::new(),
+                })));
+            }
         };
-        // The next question has to come after the first answer of every node the asker follows, so
-        // that whatever keeps that one from being decided as well changes a count when it ends.
-        for followed in &awaited {
-            nervix_primitives::task::consume_budget().await;
-            let end = nervix_primitives::select! {
-                biased;
-                () = wait.ended() => return Ok(PartitionMove::Found(None)),
-                end = self.follow_handoff_releases(followed.clone()) => end,
-            };
-            let Some(end) = end else {
-                return Err(refusal);
-            };
-            wait.ends.push(end);
-        }
+        let Some(next) = wait.awaited.get(wait.followed.len()).cloned() else {
+            return Ok(PartitionMove::Underway(wait));
+        };
+        let end = nervix_primitives::select! {
+            biased;
+            () = wait.ended() => return Ok(PartitionMove::Found(None)),
+            end = self.follow_handoff_releases(next) => end,
+        };
+        let Some(end) = end else {
+            return Err(refusal);
+        };
+        wait.followed.push(end);
         Ok(PartitionMove::Found(Some(wait)))
     }
 
@@ -385,8 +394,8 @@ impl Runtime {
     }
 
     /// Returns once a question that came back with `refusal` is worth asking again, or hands back a
-    /// refusal that has another reason than a move. `watched` is the move the asker watched when it
-    /// asked, and then the one it watches while it asks again.
+    /// refusal that has another reason than a move. `watched` is what the asker watched of the move
+    /// when it asked, and then what it watches while it asks again.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
