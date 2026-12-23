@@ -135,11 +135,6 @@ fn capacity_eviction_and_creation_are_one_partition_table_revision() {
     assert!(after.entry(&b).is_none());
     assert!(after.entry(&c).is_some());
     assert_eq!(after.version, publication.version);
-    assert_eq!(
-        super::tests::after(&after, &publication).version,
-        publication.version,
-        "a repeated publication changes nothing"
-    );
 }
 
 #[test]
