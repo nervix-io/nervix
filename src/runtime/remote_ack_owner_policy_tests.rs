@@ -15,7 +15,7 @@ async fn registrations_before_the_next_deadline_do_not_repeat_the_registry_scan(
         task::{Context, Waker},
     };
 
-    let owners = RemoteDispatchRegistry::with_capacity(2);
+    let owners = RemoteDispatchRegistry::new(2);
     let receiver = ClusterNodeName::parse("receiver").assured("valid fixture name");
     let (first, _first_completion) = AckSet::root();
     owners
@@ -82,7 +82,7 @@ async fn registrations_before_the_next_deadline_do_not_repeat_the_registry_scan(
 #[cfg(not(feature = "shuttle"))]
 #[test]
 fn deliveries_sharing_an_interval_keep_one_registry_scan_per_tick() {
-    let owners = RemoteDispatchRegistry::with_capacity(2);
+    let owners = RemoteDispatchRegistry::new(2);
     let receiver = ClusterNodeName::parse("receiver").assured("valid fixture name");
     let start = Instant::now();
     let interval = owners.timing().remote_ack_sweep_interval;
@@ -136,7 +136,7 @@ pub(in crate::runtime) fn assert_announced_deadline_covers_retained_records(
 }
 
 pub(in crate::runtime) fn policy_epochs() {
-    let owners = RemoteDispatchRegistry::with_capacity(2);
+    let owners = RemoteDispatchRegistry::new(2);
     let membership = TestMembership::default();
     let start = Instant::now();
     let receiver = ClusterNodeName::parse("receiver").assured("valid fixture name");
@@ -199,7 +199,7 @@ fn retained_deliveries_keep_their_policy_and_late_sweeps_skip_missed_ticks() {
 #[nervix_primitives::test(start_paused = true)]
 async fn an_idle_sweeper_wakes_for_a_new_cohort_and_releases_its_charge() {
     use futures_util::FutureExt as _;
-    let owners = Arc::new(RemoteDispatchRegistry::with_capacity(1));
+    let owners = Arc::new(RemoteDispatchRegistry::new(1));
     let sweeping = owners.clone();
     let task = nervix_primitives::task::spawn(async move {
         sweeping
@@ -244,7 +244,7 @@ async fn an_idle_sweeper_wakes_for_a_new_cohort_and_releases_its_charge() {
 #[cfg(not(feature = "shuttle"))]
 #[nervix_primitives::test(start_paused = true)]
 async fn departed_admission_waiters_are_reaped_without_any_record_deliveries() {
-    let owners = Arc::new(RemoteDispatchRegistry::with_capacity(1));
+    let owners = Arc::new(RemoteDispatchRegistry::new(1));
     let sweeping = owners.clone();
     let task = nervix_primitives::task::spawn(async move {
         sweeping

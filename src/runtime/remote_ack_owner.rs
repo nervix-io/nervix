@@ -1,8 +1,9 @@
 //! Delivery-scoped owners and bounded numeric routing for volatile remote correlations.
 //!
 //! Layer: data plane.
-//! - **Owns.** Correlation capacity, exact generation identity, ACK progress and retirement.
-//! - **Depends on.** The ACK tree, execution admission and execution-sensitive primitives.
+//! - **Owns.** Exact generation identity, what each position holds, ACK progress and retirement.
+//! - **Depends on.** The ACK tree, the lanes that hand positions out and execution-sensitive
+//!   primitives.
 //! - **Must not know.** Graph Models, placement, connectors or persistent storage.
 
 #![cfg_attr(
@@ -20,35 +21,20 @@
     )
 )]
 
+#[cfg(test)]
 use error_stack::ResultExt as _;
 #[cfg(test)]
 use nervix_execution::MemoryClass;
 use nervix_execution::Reservation;
-use nervix_models::{RemoteAckTiming, RuntimeRelayMemoryRecheck, Setting};
-use nervix_primitives::{
-    collections::{ConcurrentQueue, PopError, PushError},
-    sync::{
-        CancellationToken, Notify,
-        atomic::{AtomicUsize, Ordering},
-        blocking::Mutex,
-    },
-};
+use nervix_models::RemoteAckTiming;
+use nervix_primitives::sync::{CancellationToken, Notify, blocking::Mutex};
 
 use super::{
-    relay_memory_hold::{RelayMemoryHold, RelayMemoryHolding},
+    remote_ack_positions::PositionLane,
     remote_dispatch::{RelayAdmissionUpdate, RemoteDispatchError},
     *,
 };
 
-// The checked two-sided capacity leaves the top bit free to seal first claims at shutdown.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "the top claim bit seals first registrations at shutdown"
-    )
-)]
-const CLAIMS_CLOSED: usize = 1_usize << (usize::BITS - 1);
 // A row's metadata alone exceeds two bytes, so the existing 32-MiB relay wire budget is
 // stricter than this address space. Row positions never overlap delivery generations.
 #[cfg_attr(
@@ -64,18 +50,13 @@ const ADMISSION_SWEEPS: u64 =
     REMOTE_RELAY_TOTAL_TIMEOUT.as_secs() / REMOTE_ACK_SWEEP_INTERVAL.as_secs();
 
 /// The node supplies immutable routing positions. A position owns one delivery, with independent
-/// record outcomes. Each side claims unused positions on demand and recycles returned positions
-/// through its own free queue, so full record capacity cannot prevent admission. A returned
-/// position retains its generation.
+/// record outcomes. Records and admissions each take their positions from a lane of their own, so
+/// full record capacity cannot prevent admission. A delivery that finds no position free waits its
+/// turn for one. A returned position retains its generation.
 pub(super) struct RemoteDispatchRegistry {
     slots: Box<[Mutex<CorrelationSlot>]>,
-    deliveries: ConcurrentQueue<usize>,
-    admissions: ConcurrentQueue<usize>,
-    next_delivery: AtomicUsize,
-    next_admission: AtomicUsize,
-    delivery_capacity: usize,
-    executor: Executor,
-    relay_memory_recheck: Setting<RuntimeRelayMemoryRecheck>,
+    deliveries: PositionLane,
+    admissions: PositionLane,
     timing: SharedRemoteAckTiming,
     changed: Notify,
     sweep_epoch: Instant,
@@ -84,21 +65,29 @@ pub(super) struct RemoteDispatchRegistry {
     /// until it is delivered ends here too: while the runtime stops, membership no longer updates
     /// the live set that would otherwise end it.
     stopped: CancellationToken,
+    /// What a test charges the records to that it registers without a delivery.
+    #[cfg(test)]
+    executor: Executor,
 }
 
-/// How storing the acknowledgement records of one delivery ended.
-#[derive(Debug)]
-pub(super) enum RecordStorage {
-    /// The records are stored, under one registration for each row that carries an
-    /// acknowledgement.
-    Stored {
-        registrations: Vec<Option<u64>>,
-        timing: RemoteAckTiming,
-    },
-    /// The delivery stopped needing them while it waited for room to store them. Nothing was
-    /// stored, and the shares the delivery handed over come back unresolved, for whatever ends the
-    /// delivery to decide.
-    Cancelled { acks: Vec<AckSet> },
+/// A position that a delivery took and that holds nothing yet. The identities of what will be in it
+/// are known already, so they can travel in the request that asks for the answers.
+#[must_use = "a dropped reservation gives its position back"]
+pub(super) struct ReservedPosition<'a> {
+    registry: &'a RemoteDispatchRegistry,
+    route: u64,
+    /// Whether the position holds its correlation, which gives it back as it ends.
+    occupied: bool,
+}
+
+/// What a position that a lane handed out still stands for.
+enum PositionIdentity {
+    /// The route of the next correlation in it.
+    Route(u64),
+    /// Nothing, because every route it had was used.
+    UsedUp,
+    /// Nothing, because the registry ended.
+    Ended,
 }
 
 enum CorrelationSlot {
@@ -107,13 +96,6 @@ enum CorrelationSlot {
         correlation: Option<RemoteCorrelation>,
     },
     Closed,
-}
-
-/// How many positions each side has handed out for the first time. A side claims its positions in
-/// order, so the positions below its count are the only ones a correlation has ever occupied.
-struct FirstClaims {
-    deliveries: usize,
-    admissions: usize,
 }
 
 /// The positions a correlation has ever occupied, deliveries before admissions.
@@ -455,17 +437,12 @@ impl RemoteDispatchRegistry {
         &self.timing
     }
 
-    pub(super) fn new(
-        executor: Executor,
-        capacity: usize,
-        relay_memory_recheck: Setting<RuntimeRelayMemoryRecheck>,
-    ) -> Self {
+    /// A registry whose two lanes have `capacity` positions each.
+    pub(super) fn new(capacity: usize) -> Self {
         assert!(
             capacity > 0,
             "a correlation owner has at least one routing position"
         );
-        let deliveries = ConcurrentQueue::bounded(capacity);
-        let admissions = ConcurrentQueue::bounded(capacity);
         let total = capacity
             .checked_mul(2)
             .assured("the configured routing capacity fits in usize");
@@ -478,28 +455,16 @@ impl RemoteDispatchRegistry {
         }
         Self {
             slots: slots.into_boxed_slice(),
-            deliveries,
-            admissions,
-            next_delivery: AtomicUsize::new(0),
-            next_admission: AtomicUsize::new(0),
-            delivery_capacity: capacity,
+            deliveries: PositionLane::new(0..capacity),
+            admissions: PositionLane::new(capacity..total),
             timing: SharedRemoteAckTiming::default(),
             changed: Notify::new(),
             sweep_epoch: Instant::now(),
             next_sweep: Mutex::new(None),
             stopped: CancellationToken::new(),
-            executor,
-            relay_memory_recheck,
+            #[cfg(test)]
+            executor: Executor::default(),
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn with_capacity(capacity: usize) -> Self {
-        Self::new(
-            Executor::default(),
-            capacity,
-            nervix_models::DataPlaneSettings::default().relay_memory_recheck,
-        )
     }
 
     /// The token the runtime cancels when it shuts this registry down.
@@ -507,36 +472,74 @@ impl RemoteDispatchRegistry {
         &self.stopped
     }
 
-    fn register(
+    /// Takes a position for the records of one delivery, waiting in turn while none is free. The
+    /// caller ends a wait that lasts too long by dropping it.
+    pub(super) async fn reserve_records(
         &self,
-        state: RemoteCorrelationState,
-    ) -> error_stack::Result<u64, RemoteDispatchError> {
-        let (free, next, offset) = match &state {
-            RemoteCorrelationState::Records(_) => (&self.deliveries, &self.next_delivery, 0),
-            RemoteCorrelationState::Admission(_) => (
-                &self.admissions,
-                &self.next_admission,
-                self.delivery_capacity,
-            ),
-        };
-        let position = match free.pop() {
-            Ok(position) => position,
-            Err(PopError::Empty) => self.claim_fresh(next, offset)?,
-            Err(PopError::Closed) => {
-                return Err(Report::new(RemoteDispatchError::CorrelationCapacity {
-                    capacity: self.delivery_capacity,
-                }));
+    ) -> error_stack::Result<ReservedPosition<'_>, RemoteDispatchError> {
+        self.reserve(&self.deliveries).await
+    }
+
+    /// Takes a position for the admission of one delivery, as [`Self::reserve_records`] does for
+    /// its records.
+    pub(super) async fn reserve_admission(
+        &self,
+    ) -> error_stack::Result<ReservedPosition<'_>, RemoteDispatchError> {
+        self.reserve(&self.admissions).await
+    }
+
+    async fn reserve(
+        &self,
+        lane: &PositionLane,
+    ) -> error_stack::Result<ReservedPosition<'_>, RemoteDispatchError> {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let taken = lane.take().await;
+            if let Some(reserved) = self.identify(lane, taken)? {
+                return Ok(reserved);
             }
+        }
+    }
+
+    /// Gives the position a lane handed out its next identity. `None` when it has none left, and
+    /// the delivery takes another position.
+    fn identify(
+        &self,
+        lane: &PositionLane,
+        taken: Option<usize>,
+    ) -> error_stack::Result<Option<ReservedPosition<'_>>, RemoteDispatchError> {
+        let Some(position) = taken else {
+            return Err(Report::new(if self.stopped.is_cancelled() {
+                RemoteDispatchError::CorrelationOwnerEnded
+            } else {
+                RemoteDispatchError::CorrelationIdentityExhausted
+            }));
         };
+        match self.next_identity(position) {
+            PositionIdentity::Route(route) => Ok(Some(ReservedPosition {
+                registry: self,
+                route,
+                occupied: false,
+            })),
+            PositionIdentity::UsedUp => {
+                lane.retire();
+                Ok(None)
+            }
+            PositionIdentity::Ended => {
+                Err(Report::new(RemoteDispatchError::CorrelationOwnerEnded))
+            }
+        }
+    }
+
+    /// The identity of the next correlation in `position`, which the caller took from its lane.
+    fn next_identity(&self, position: usize) -> PositionIdentity {
         let mut slot = self.slots[position].lock();
         let CorrelationSlot::Open {
             generation,
             correlation,
         } = &mut *slot
         else {
-            return Err(Report::new(RemoteDispatchError::CorrelationCapacity {
-                capacity: self.delivery_capacity,
-            }));
+            return PositionIdentity::Ended;
         };
         assert!(
             correlation.is_none(),
@@ -554,39 +557,23 @@ impl RemoteDispatchRegistry {
         let Some(route) = route.filter(|route| *route <= u64::MAX / ROW_POSITIONS) else {
             // Exhaustion irreversibly seals this position; recycling would reuse an identity.
             *slot = CorrelationSlot::Closed;
-            return Err(Report::new(
-                RemoteDispatchError::CorrelationIdentityExhausted,
-            ));
+            return PositionIdentity::UsedUp;
         };
         *generation = generation
             .checked_add(1)
             .verified("the route computation checked its next generation");
-        *correlation = Some(RemoteCorrelation { route, state });
-        Ok(route * ROW_POSITIONS)
+        PositionIdentity::Route(route)
     }
 
-    fn claim_fresh(
+    /// Takes a position of `lane` at once, for a test that registers without a delivery.
+    #[cfg(test)]
+    fn reserve_now(
         &self,
-        next: &AtomicUsize,
-        offset: usize,
-    ) -> error_stack::Result<usize, RemoteDispatchError> {
-        // Atomic modification order arbitrates a first claim against shutdown; the slot guard
-        // publishes the correlation itself.
-        let mut position = next.load(Ordering::Relaxed);
+        lane: &PositionLane,
+    ) -> error_stack::Result<ReservedPosition<'_>, RemoteDispatchError> {
         loop {
-            if position >= self.delivery_capacity {
-                return Err(Report::new(RemoteDispatchError::CorrelationCapacity {
-                    capacity: self.delivery_capacity,
-                }));
-            }
-            match next.compare_exchange(
-                position,
-                position + 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return Ok(position + offset),
-                Err(observed) => position = observed,
+            if let Some(reserved) = self.identify(lane, lane.take_now())? {
+                return Ok(reserved);
             }
         }
     }
@@ -617,7 +604,7 @@ impl RemoteDispatchRegistry {
 
     /// The relay memory the records of `acks` take while they wait for `receiver`, or `None` when
     /// no row carries an acknowledgement to store.
-    fn record_storage_bytes(
+    pub(super) fn record_storage_bytes(
         receiver: &ClusterNodeName,
         acks: &[AckSet],
     ) -> error_stack::Result<Option<u64>, RemoteDispatchError> {
@@ -641,42 +628,6 @@ impl RemoteDispatchRegistry {
         Ok(Some(
             u64::try_from(bytes).assured("a record owner allocation fits in u64"),
         ))
-    }
-
-    /// Stores the records of `acks`, to be resolved by `receiver`, holding the delivery back while
-    /// the relay budget has no room for them.
-    ///
-    /// The wait reads the budget rather than queueing in it, and ends without storing anything as
-    /// soon as `cancelled` resolves, handing `acks` back. Records larger than the whole budget, or
-    /// still without room at `deadline`, are refused with the budget's refusal beneath
-    /// `CorrelationMemory`.
-    pub(super) async fn store_acks(
-        &self,
-        receiver: ClusterNodeName,
-        acks: Vec<AckSet>,
-        deadline: Instant,
-        timing: RemoteAckTiming,
-        cancelled: impl std::future::Future<Output = ()>,
-    ) -> error_stack::Result<RecordStorage, RemoteDispatchError> {
-        let Some(bytes) = Self::record_storage_bytes(&receiver, &acks)? else {
-            return Ok(RecordStorage::Stored {
-                registrations: vec![None; acks.len()],
-                timing,
-            });
-        };
-        let holding = RelayMemoryHold::new(bytes, deadline)
-            .charge(&self.executor, self.relay_memory_recheck, cancelled)
-            .await
-            .change_context(RemoteDispatchError::CorrelationMemory)?;
-        let RelayMemoryHolding::Charged(memory) = holding else {
-            return Ok(RecordStorage::Cancelled { acks });
-        };
-        let registrations =
-            self.register_charged_acks(receiver, acks, memory, timing, Instant::now)?;
-        Ok(RecordStorage::Stored {
-            registrations,
-            timing,
-        })
     }
 
     /// Stores the records of `acks` at once, or refuses them when the relay budget has no room.
@@ -703,60 +654,25 @@ impl RemoteDispatchRegistry {
             .executor
             .try_reserve(MemoryClass::Relay, bytes)
             .change_context(RemoteDispatchError::CorrelationMemory)?;
-        self.register_charged_acks(receiver, acks, memory, self.timing(), now)
-    }
-
-    /// Registers the records of `acks`, which `memory` was charged for, to be resolved by
-    /// `receiver`.
-    fn register_charged_acks(
-        &self,
-        receiver: ClusterNodeName,
-        acks: Vec<AckSet>,
-        memory: Reservation,
-        timing: RemoteAckTiming,
-        now: impl FnOnce() -> Instant,
-    ) -> error_stack::Result<Vec<Option<u64>>, RemoteDispatchError> {
-        let remaining = acks.iter().filter(|acks| !acks.is_empty()).count();
-        let mut rows = DeliveryRows::new(acks.len(), timing, self.sweep_epoch, now);
+        let position = self.reserve_now(&self.deliveries)?;
         let mut registrations = Vec::with_capacity(acks.len());
-        for (row, acks) in acks.into_iter().enumerate() {
-            if acks.is_empty() {
-                registrations.push(None);
-                rows.push(None);
-            } else {
-                // This is the row's relative position until registration supplies its generation.
-                registrations.push(Some(u64::try_from(row).assured("a wire row fits in u64")));
-                rows.push(Some(PendingRemoteAck::new(receiver.clone(), acks)));
-            }
+        for (row, acks) in acks.iter().enumerate() {
+            registrations.push((!acks.is_empty()).then(|| position.row_id(row)));
         }
-        let next_sweep = *rows.policy().1;
-        let base = self.register(RemoteCorrelationState::Records(DeliveryAcks {
-            rows,
-            remaining,
-            _memory: memory,
-        }))?;
-        PendingAckSweeps::watching(&self.changed, &self.next_sweep).announce(next_sweep);
-        for id in registrations.iter_mut().flatten() {
-            *id = base
-                .checked_add(*id)
-                .assured("the route reserves every row position without overflow");
-        }
+        position.store_records(&receiver, acks.into_iter(), memory, self.timing(), now)?;
         Ok(registrations)
     }
 
+    /// Registers one admission at once.
+    #[cfg(test)]
     pub(super) fn register_admission(
         &self,
     ) -> error_stack::Result<(u64, watch::Receiver<RelayAdmissionUpdate>), RemoteDispatchError>
     {
-        let (sender, receiver) = watch::channel(RelayAdmissionUpdate::Pending);
-        let next_sweep = sweep_tick_after(
-            self.sweep_epoch,
-            Instant::now(),
-            self.timing().remote_ack_sweep_interval,
-        );
-        let id = self.register(RemoteCorrelationState::Admission(sender))?;
-        PendingAckSweeps::watching(&self.changed, &self.next_sweep).announce(next_sweep);
-        Ok((id, receiver))
+        let position = self.reserve_now(&self.admissions)?;
+        let id = position.id();
+        let updates = position.store_admission()?;
+        Ok((id, updates))
     }
 
     fn position(&self, id: u64) -> usize {
@@ -766,18 +682,10 @@ impl RemoteDispatchRegistry {
     }
 
     fn recycle(&self, position: usize) {
-        let free = if position < self.delivery_capacity {
-            &self.deliveries
+        if self.deliveries.contains(position) {
+            self.deliveries.take_back(position);
         } else {
-            &self.admissions
-        };
-        match free.push(position) {
-            Ok(()) => {}
-            // Shutdown closes both queues before ending their retained positions.
-            Err(PushError::Closed(_)) => {}
-            Err(PushError::Full(_)) => {
-                panic!("each delivery returns its sole routing position exactly once")
-            }
+            self.admissions.take_back(position);
         }
     }
 
@@ -963,32 +871,17 @@ impl RemoteDispatchRegistry {
         }
     }
 
-    /// The positions a correlation has ever occupied: each side's first claims, deliveries before
-    /// admissions. Every other position is still as it was built, open and empty.
-    fn claimed_positions(&self, claims: &FirstClaims) -> ClaimedPositions {
-        let admission_end = self
-            .delivery_capacity
-            .checked_add(claims.admissions)
-            .assured(
-                "a side's first claims never exceed the capacity its positions were built for",
-            );
-        (0..claims.deliveries).chain(self.delivery_capacity..admission_end)
-    }
-
-    /// The positions one sweep of pending acknowledgements visits: those a side has claimed so far.
+    /// The positions one sweep of pending acknowledgements visits: those the lanes have handed out
+    /// so far.
     ///
-    /// A position no registrar has claimed has never held a correlation, so a sweep takes no guard
-    /// for it: a node that forwards nothing sweeps nothing, however many positions it was built
-    /// with. The counts bound the scan and order nothing: the slot guard publishes a correlation,
-    /// and no reader relies on a sweep having observed a claim. A first claim these loads do not
-    /// observe registers beside this sweep, and its sweeps are counted from the first sweep that
+    /// A position no delivery has had has never held a correlation, so a sweep takes no guard for
+    /// it: a node that forwards nothing sweeps nothing, however many positions it was built with.
+    /// The lanes' counts bound the scan and order nothing: the slot guard publishes a correlation,
+    /// and no reader relies on a sweep having observed a claim. A first claim these counts do not
+    /// show yet registers beside this sweep, and its sweeps are counted from the first sweep that
     /// finds it under its guard.
     fn swept_positions(&self) -> ClaimedPositions {
-        let claims = FirstClaims {
-            deliveries: self.next_delivery.load(Ordering::Relaxed) & !CLAIMS_CLOSED,
-            admissions: self.next_admission.load(Ordering::Relaxed) & !CLAIMS_CLOSED,
-        };
-        self.claimed_positions(&claims)
+        self.deliveries.claimed().chain(self.admissions.claimed())
     }
 
     /// Runs `during` while the guard of `position` is held, for a check of which guards a sweep
@@ -1140,22 +1033,12 @@ impl RemoteDispatchRegistry {
     )]
     pub(super) fn shutdown(&self) {
         self.stopped.cancel();
-        // Seal first claims before choosing the scan bounds. A claim won before either seal is
-        // included even when its registrar has not reached the slot yet: the slot guard then
-        // decides whether registration or shutdown owns its final state.
-        let deliveries =
-            self.next_delivery.fetch_or(CLAIMS_CLOSED, Ordering::AcqRel) & !CLAIMS_CLOSED;
-        let admissions = self
-            .next_admission
-            .fetch_or(CLAIMS_CLOSED, Ordering::AcqRel)
-            & !CLAIMS_CLOSED;
-        let claims = FirstClaims {
-            deliveries,
-            admissions,
-        };
-        self.deliveries.close();
-        self.admissions.close();
-        for position in self.claimed_positions(&claims) {
+        // Seal both lanes before the scan, which their seals bound. A position that a delivery took
+        // before the seal is included even when nothing is in it yet: the slot guard then decides
+        // whether the delivery or the shutdown owns its final state.
+        let deliveries = self.deliveries.seal();
+        let admissions = self.admissions.seal();
+        for position in deliveries.chain(admissions) {
             let slot = &self.slots[position];
             let state = std::mem::replace(&mut *slot.lock(), CorrelationSlot::Closed);
             if let CorrelationSlot::Open {
@@ -1183,6 +1066,113 @@ impl RemoteDispatchRegistry {
 impl Drop for RemoteDispatchRegistry {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+impl ReservedPosition<'_> {
+    /// The identity of the admission that will be in this position, and of the first row of the
+    /// records that will.
+    pub(super) fn id(&self) -> u64 {
+        self.route
+            .checked_mul(ROW_POSITIONS)
+            .assured("a lane hands out only routes that leave room for their rows")
+    }
+
+    /// The identity of row `row` of the records that will be in this position.
+    pub(super) fn row_id(&self, row: usize) -> u64 {
+        let row = u64::try_from(row).assured("a wire row fits in u64");
+        self.id()
+            .checked_add(row)
+            .assured("the route reserves every row position without overflow")
+    }
+
+    /// Stores what each row of a delivery waits for: `receiver` answers the row, and its answer
+    /// resolves the row's share. A row with an empty share waits for nothing. `memory` was charged
+    /// for the records and stays with them.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the delivery supplies one bounded iterator over the shares of \
+                                   its rows and one immediate monotonic clock read")
+    )]
+    pub(super) fn store_records(
+        self,
+        receiver: &ClusterNodeName,
+        shares: impl ExactSizeIterator<Item = AckSet>,
+        memory: Reservation,
+        timing: RemoteAckTiming,
+        now: impl FnOnce() -> Instant,
+    ) -> error_stack::Result<(), RemoteDispatchError> {
+        let registry = self.registry;
+        let mut rows = DeliveryRows::new(shares.len(), timing, registry.sweep_epoch, now);
+        let mut remaining = 0_usize;
+        for acks in shares {
+            if acks.is_empty() {
+                rows.push(None);
+                continue;
+            }
+            rows.push(Some(PendingRemoteAck::new(receiver.clone(), acks)));
+            remaining = remaining
+                .checked_add(1)
+                .assured("a delivery has no more records than rows");
+        }
+        assert!(
+            remaining > 0,
+            "a delivery takes a position for its records only when a row waits for an answer"
+        );
+        let next_sweep = *rows.policy().1;
+        self.occupy(RemoteCorrelationState::Records(DeliveryAcks {
+            rows,
+            remaining,
+            _memory: memory,
+        }))?;
+        PendingAckSweeps::watching(&registry.changed, &registry.next_sweep).announce(next_sweep);
+        Ok(())
+    }
+
+    /// Stores that a delivery waits for its admission, and returns what it hears about it.
+    pub(super) fn store_admission(
+        self,
+    ) -> error_stack::Result<watch::Receiver<RelayAdmissionUpdate>, RemoteDispatchError> {
+        let registry = self.registry;
+        let (sender, updates) = watch::channel(RelayAdmissionUpdate::Pending);
+        let next_sweep = sweep_tick_after(
+            registry.sweep_epoch,
+            Instant::now(),
+            registry.timing().remote_ack_sweep_interval,
+        );
+        self.occupy(RemoteCorrelationState::Admission(sender))?;
+        PendingAckSweeps::watching(&registry.changed, &registry.next_sweep).announce(next_sweep);
+        Ok(updates)
+    }
+
+    /// Puts `state` into the position, which gives the position back as it ends.
+    fn occupy(
+        mut self,
+        state: RemoteCorrelationState,
+    ) -> error_stack::Result<(), RemoteDispatchError> {
+        let registry = self.registry;
+        let mut slot = registry.slots[registry.position(self.id())].lock();
+        let CorrelationSlot::Open { correlation, .. } = &mut *slot else {
+            return Err(Report::new(RemoteDispatchError::CorrelationOwnerEnded));
+        };
+        let earlier = correlation.replace(RemoteCorrelation {
+            route: self.route,
+            state,
+        });
+        assert!(
+            earlier.is_none(),
+            "a position holds nothing until the delivery that took it stores something"
+        );
+        self.occupied = true;
+        Ok(())
+    }
+}
+
+impl Drop for ReservedPosition<'_> {
+    fn drop(&mut self) {
+        if !self.occupied {
+            self.registry.recycle(self.registry.position(self.id()));
+        }
     }
 }
 

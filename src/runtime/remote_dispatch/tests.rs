@@ -940,7 +940,7 @@ struct ForwardedAck {
 
 impl ForwardedAck {
     fn registered() -> Self {
-        let registry = RemoteDispatchRegistry::with_capacity(8);
+        let registry = RemoteDispatchRegistry::new(8);
         let (acks, completion) = AckSet::root();
         let ack_id = registry
             .register_ack(receiving_node(), acks)
@@ -1052,7 +1052,7 @@ async fn an_admitted_acknowledgement_fails_once_membership_removes_its_receiver(
 
 #[nervix_primitives::test]
 async fn one_sweep_counts_every_acknowledgement_it_fails_against_its_receiver() {
-    let registry = RemoteDispatchRegistry::with_capacity(8);
+    let registry = RemoteDispatchRegistry::new(8);
     let membership = TestMembership::default();
     let mut completions = Vec::new();
     for _ in 0..2 {
@@ -1126,7 +1126,7 @@ async fn a_terminal_outcome_leaves_the_sweep_nothing_to_fail() {
 
 #[nervix_primitives::test(start_paused = true)]
 async fn the_running_sweep_keeps_an_acknowledgement_whose_receiver_run_lives() {
-    let registry = Arc::new(RemoteDispatchRegistry::with_capacity(8));
+    let registry = Arc::new(RemoteDispatchRegistry::new(8));
     let (acks, completion) = AckSet::root();
     let ack_id = registry
         .register_ack(receiving_node(), acks)
@@ -1149,7 +1149,7 @@ async fn the_running_sweep_keeps_an_acknowledgement_whose_receiver_run_lives() {
 
 #[nervix_primitives::test(start_paused = true)]
 async fn the_running_sweep_fails_an_acknowledgement_once_its_receiver_run_ends() {
-    let registry = Arc::new(RemoteDispatchRegistry::with_capacity(8));
+    let registry = Arc::new(RemoteDispatchRegistry::new(8));
     let membership = Arc::new(TestMembership::default());
     let (acks, completion) = AckSet::root();
     let ack_id = registry

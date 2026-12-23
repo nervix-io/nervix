@@ -18,10 +18,10 @@ use nervix_execution::MemoryClass;
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, RemoteAckRegistration,
 };
-use nervix_primitives::sync::{Arc, atomic::Ordering, watch};
+use nervix_primitives::sync::{Arc, watch};
 
 use super::{
-    ADMISSION_SWEEPS, CLAIMS_CLOSED, DeliveryRow, RelayAdmissionUpdate, RemoteDispatchError,
+    ADMISSION_SWEEPS, DeliveryRow, RelayAdmissionUpdate, RemoteDispatchError,
     RemoteDispatchRegistry, TestMembership,
     model::{AdmissionUpdate, CorrelationModel, RecordExpectation},
 };
@@ -86,7 +86,7 @@ impl CorrelationCase {
             Some(byte) => 1 + usize::from(byte % 4),
             None => 1,
         };
-        let owners = RemoteDispatchRegistry::with_capacity(capacity);
+        let owners = RemoteDispatchRegistry::new(capacity);
         let snapshot = owners.executor.snapshot().relay_memory;
         assert_eq!(snapshot.reserved_bytes, 0);
         let mut case = Self {
@@ -150,6 +150,11 @@ impl CorrelationCase {
     fn register_rows(&mut self, receiver: ClusterNodeName, count: usize, mask: u8, single: bool) {
         let mut rows = self.rows(count, mask);
         let expected = self.model.register_rows(receiver.clone(), &rows.records);
+        if expected.is_none() && !self.model.closed {
+            // A delivery waits while every position is taken. This one stops waiting at once.
+            assert_eq!(self.owners.deliveries.standing().free, 0);
+            return;
+        }
         let actual = if single {
             let root = rows
                 .acks
@@ -168,9 +173,7 @@ impl CorrelationCase {
             }
             (None, Err(error)) => assert_eq!(
                 *error.current_context(),
-                RemoteDispatchError::CorrelationCapacity {
-                    capacity: self.model.capacity
-                },
+                RemoteDispatchError::CorrelationOwnerEnded
             ),
             (expected, actual) => {
                 panic!("registration differs: expected={expected:?}, actual={actual:?}")
@@ -180,6 +183,10 @@ impl CorrelationCase {
 
     fn register_admission(&mut self) {
         let expected = self.model.register_admission();
+        if expected.is_none() && !self.model.closed {
+            assert_eq!(self.owners.admissions.standing().free, 0);
+            return;
+        }
         match (expected, self.owners.register_admission()) {
             (Some(expected), Ok((actual, updates))) => {
                 assert_eq!(actual, expected);
@@ -188,9 +195,7 @@ impl CorrelationCase {
             }
             (None, Err(error)) => assert_eq!(
                 *error.current_context(),
-                RemoteDispatchError::CorrelationCapacity {
-                    capacity: self.model.capacity
-                },
+                RemoteDispatchError::CorrelationOwnerEnded
             ),
             (expected, actual) => {
                 panic!("admission differs: expected={expected:?}, actual={actual:?}")
@@ -360,19 +365,23 @@ impl CorrelationCase {
             self.owners.swept_positions().collect::<Vec<_>>(),
             expected_positions
         );
-        let sealed = if self.model.closed { CLAIMS_CLOSED } else { 0 };
-        assert_eq!(
-            self.owners.next_delivery.load(Ordering::Relaxed),
-            self.model.claimed[0] | sealed
-        );
-        assert_eq!(
-            self.owners.next_admission.load(Ordering::Relaxed),
-            self.model.claimed[1] | sealed
-        );
-        assert_eq!(self.owners.deliveries.len(), self.model.free[0].len());
-        assert_eq!(self.owners.admissions.len(), self.model.free[1].len());
-        assert_eq!(self.owners.deliveries.is_closed(), self.model.closed);
-        assert_eq!(self.owners.admissions.is_closed(), self.model.closed);
+        for (side, lane) in [&self.owners.deliveries, &self.owners.admissions]
+            .into_iter()
+            .enumerate()
+        {
+            let standing = lane.standing();
+            let returned = self.model.free[side].len();
+            assert_eq!(standing.claimed, self.model.claimed[side]);
+            assert_eq!(standing.returned, returned);
+            assert_eq!(standing.sealed, self.model.closed);
+            if !self.model.closed {
+                assert_eq!(
+                    standing.free,
+                    self.model.capacity - self.model.claimed[side] + returned,
+                    "a delivery waits only while no position is free"
+                );
+            }
+        }
         let memory = self.owners.executor.snapshot().relay_memory;
         assert_eq!(
             memory.reserved_bytes,
