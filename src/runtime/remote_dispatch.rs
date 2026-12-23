@@ -295,6 +295,8 @@ async fn until_delivery_cancelled(admission: Option<&RemoteRelayAdmissionContext
 /// One row's receiver-side acknowledgement, owned by the batch that admitted it. The batch
 /// multiplexes progress and keepalive polls so a wide relay frame does not create a task per row.
 struct RemoteAckWatch {
+    /// Keeps the row's answer counted in the row's branch once there is one, so the watch ends only
+    /// when the registrar has the answer or can take it no more.
     completion: AckCompletion,
     registration: RemoteAckRegistration,
     registrar: RegistrarPresence,
@@ -591,6 +593,10 @@ impl RemoteDispatcher {
             admitted_rows: 0,
             timing,
         }))
+    }
+
+    pub(super) fn forwarded_ack(acks: &AckSet) -> AckSet {
+        acks.attached()
     }
 
     pub(super) fn clear_pending_ack(&self, registration: &RemoteAckRegistration) {
@@ -2038,8 +2044,9 @@ impl Runtime {
             }
             RelayPayloadRoute::Ingress | RelayPayloadRoute::SubscriptionFanout => None,
         };
-        // The sender may count the rows in their branch only until this node has admitted them, so
-        // this node counts them before it does.
+        // The sender counts the rows in their branch until this node has admitted them, so this
+        // node counts them before it does. From then on it counts them, and each row's answer until
+        // the sender has it.
         let branch = nervix_primitives::select! {
             biased;
             () = until_delivery_cancelled(admission.as_ref()) => return Ok(()),
@@ -2063,7 +2070,7 @@ impl Runtime {
                 continue;
             };
             let (record_acks, completion) =
-                AckSet::tracked_root(services.domain_ack_tracker.clone());
+                AckSet::answered_root(services.domain_ack_tracker.clone(), work.as_ref());
             watches.push(RemoteAckWatch::new(
                 completion,
                 registration,

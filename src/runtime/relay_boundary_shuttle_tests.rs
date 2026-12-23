@@ -637,16 +637,18 @@ fn shuttle_a_routed_batch_racing_a_joining_consumer_reserves_a_share_for_every_d
                 batch.acks = vec![root].into();
                 let routing_services = services.clone();
                 let routing = nervix_primitives::task::spawn(async move {
-                    let routed = routing_services
+                    routing_services
                         .inject_remote_message(Unit::SINGLE, &mut batch)
-                        .await;
-                    assert!(routed.is_ok(), "the sibling takes the routed batch");
+                        .await
+                        .is_ok()
                 });
                 let joining_services = services.clone();
                 let joining = nervix_primitives::task::spawn(async move {
                     joining_services.add_local_runtime_consumer(AckMode::Attached)
                 });
-                routing
+                // The joining consumer is counted before it can take a batch, and a batch routed in
+                // between is refused.
+                let taken = routing
                     .await
                     .assured("the routing side only routes one batch");
                 let mut joined = joining
@@ -666,12 +668,12 @@ fn shuttle_a_routed_batch_racing_a_joining_consumer_reserves_a_share_for_every_d
                     RelayTryRecv::Empty | RelayTryRecv::Closed => false,
                 };
                 let outcome = completion.wait().await;
-                if joined_received {
+                if joined_received || !taken {
                     assert_ne!(
                         outcome,
                         AckOutcome::Ack,
-                        "the source was acknowledged although a consumer that received the batch \
-                         failed it"
+                        "the source was acknowledged although the batch was refused, or a \
+                         consumer that received it failed it"
                     );
                 }
             });

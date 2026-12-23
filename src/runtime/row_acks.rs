@@ -385,14 +385,6 @@ impl RowAcks {
         }
     }
 
-    /// These rows' sets for what this node records of their delivery to another node. Every share
-    /// keeps the rows' branch counted here until its answer has come back, however soon the other
-    /// node was through with the rows. A row without an acknowledgement gets no answer.
-    pub(crate) fn awaiting_answers(mut self) -> Vec<AckSet> {
-        self.pass_on();
-        self.rows
-    }
-
     /// The rows as their branch passed them on to another one. Every acknowledgement share keeps
     /// the branch counted until its answer has come back, and the rows count in no branch until
     /// the next one accepts them. A row without an acknowledgement gets no answer.

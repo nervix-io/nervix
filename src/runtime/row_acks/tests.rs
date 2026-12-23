@@ -183,6 +183,49 @@ fn a_row_left_to_sessions_keeps_its_source_waiting_and_no_branch() {
     assert_eq!(tracker.outstanding(), 0);
 }
 
+/// A row that came from another node is answered to that node. The branch counts the answer like the
+/// row it is about, from the moment there is one until the completion drops, which is when the other
+/// node has it.
+#[test]
+fn an_answer_for_another_node_is_counted_until_its_completion_drops() {
+    for origin in [WorkOrigin::Accepted, WorkOrigin::Generated] {
+        for refused in [false, true] {
+            let acme = counted_branch("acme");
+            let received = start(&acme, origin);
+            let (row, answer) = AckSet::answered_root(Arc::default(), Some(&received));
+            drop(received);
+            assert!(
+                !is_busy(&acme),
+                "whoever has the row counts it, and there is no answer yet"
+            );
+
+            if refused {
+                row.no_ack("the consumer failed the row");
+            } else {
+                row.ack_success();
+            }
+            let read = acme.read();
+            assert_eq!(read.accepted, origin == WorkOrigin::Accepted);
+            assert_eq!(read.generated, origin == WorkOrigin::Generated);
+            drop(row);
+            assert!(is_busy(&acme), "the answer is still to be sent");
+            drop(answer);
+            assert!(!is_busy(&acme));
+        }
+    }
+}
+
+#[test]
+fn an_answer_that_nobody_sends_is_counted_in_no_branch() {
+    let acme = counted_branch("acme");
+    let received = start(&acme, WorkOrigin::Accepted);
+    let (row, answer) = AckSet::answered_root(Arc::default(), Some(&received));
+    drop(received);
+    drop(answer);
+    row.ack_success();
+    assert!(!is_busy(&acme));
+}
+
 #[test]
 fn a_branch_that_passed_messages_on_is_counted_until_the_last_answer() {
     let (acme, beta) = (counted_branch("acme"), counted_branch("beta"));
@@ -205,34 +248,6 @@ fn a_branch_that_passed_messages_on_is_counted_until_the_last_answer() {
         "a message without an acknowledgement gets no answer to wait for"
     );
     assert!(is_busy(&beta));
-}
-
-/// What this node records of rows it delivered to another node keeps their branch counted, until
-/// the last of them has its answer.
-#[test]
-fn rows_delivered_to_another_node_are_counted_until_each_has_its_answer() {
-    let acme = counted_branch("acme");
-    let (first, _first_answer) = AckSet::root();
-    let (second, _second_answer) = AckSet::root();
-    let rows = RowAcks::new(
-        vec![first, second, AckSet::empty()],
-        Some(start(&acme, WorkOrigin::Generated)),
-    );
-    let mut records = rows.attached().awaiting_answers();
-    drop(rows);
-    let read = acme.read();
-    assert!(
-        read.generated && !read.accepted,
-        "what the branch made by itself stays that while it is answered for elsewhere"
-    );
-
-    records[0] = AckSet::empty();
-    assert!(is_busy(&acme), "the second row has no answer yet");
-    records[1] = AckSet::empty();
-    assert!(
-        !is_busy(&acme),
-        "a row without an acknowledgement gets no answer to wait for"
-    );
 }
 
 #[test]

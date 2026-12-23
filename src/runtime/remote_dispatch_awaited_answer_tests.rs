@@ -1,13 +1,13 @@
-//! What a node still counts of rows that another node admitted.
+//! Which of two nodes counts a row that one of them sent to the other.
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** Focused tests that a sending node counts the row of a delivery in its branch until the
-//!   receiver's answer has come back, from a producer to the relay's owner and from that owner to a
-//!   consumer, and that it counts nothing for a consumer that gives no answer.
-//! - **Depends on.** The relay boundary's deliveries over authenticated loopback transports, and the
-//!   receiving node of the receiver restart tests.
-//! - **Must not know.** How the receiving node counts its part, or how a partition ends a branch.
+//! - **Owns.** Focused tests that a sending node counts a row in its branch no longer once another
+//!   node admitted it, and that the node which took the row in counts it until the sending node has
+//!   the row's answer.
+//! - **Depends on.** The relay boundary's deliveries and the path that takes them in, over
+//!   authenticated loopback transports, and the two nodes of the receiver restart tests.
+//! - **Must not know.** How a partition ends a branch.
 
 #![cfg_attr(
     nervix_lint,
@@ -21,9 +21,17 @@ use super::{
     *,
 };
 use crate::{
-    runtime::test_fixtures::{counted_branch, domain, named, quiesce_test_batch},
+    runtime::test_fixtures::{
+        counted_branch, domain, install_test_domain_execution, named, quiesce_test_batch,
+        string_branch_key, tenant_parametrizer_schedule, test_parametrization,
+        test_relay_boundary_services, test_schema,
+    },
     runtime_ack::{AckCompletion, AckOutcome, AckRootTracker, AckSet},
+    runtime_schema::{RuntimeValue, test_runtime_row},
 };
+
+/// The lifetime of the branch whose rows [`AnsweringNode`] takes in.
+const INCARNATION: u64 = 7;
 
 /// The sending node's boundary of relay `orders`, whose consumers `consumers` names.
 fn orders(
@@ -49,34 +57,45 @@ fn accepted_row(branch: &BranchWork) -> (RelayRecordBatch, AckCompletion) {
     (batch, source)
 }
 
-/// Answers the one row of `delivered`, which `run` admitted, and waits until the sending node has
-/// told the row's source and counts nothing of `branch` any more.
-async fn answer(
+/// Asserts that the sending node counts nothing of `branch` for the row of `delivered`, which `run`
+/// admitted, although the row's source hears of it only once `run` answers it.
+async fn answer_an_uncounted_row(
     run: &ReceiverRun,
     delivered: &RelayPayload,
     source: AckCompletion,
     branch: &BranchWork,
 ) {
+    assert!(
+        !branch.read().accepted,
+        "the node that admitted the row counts it"
+    );
+    assert_eq!(
+        delivered.branch,
+        Some(RelayPayloadBranch {
+            incarnation: branch.incarnation(),
+            origin: RelayRowsOrigin::Accepted,
+        })
+    );
+    let mut heard = std::pin::pin!(source.wait());
+    assert!(
+        futures_util::poll!(heard.as_mut()).is_pending(),
+        "the row has no answer yet"
+    );
     let row = delivered.acks[0]
         .as_ref()
         .assured("the row was delivered with its acknowledgement");
     run.answer(row, RemoteAckOutcome::Ack).await;
-    let heard = timeout(HANG_GUARD, source.wait())
+    let heard = timeout(HANG_GUARD, heard)
         .await
         .assured("the answer reaches the row's source");
     assert_eq!(heard, AckOutcome::Ack);
-    timeout(HANG_GUARD, async {
-        while branch.read().accepted {
-            sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .assured("the answered row is counted no longer");
 }
 
-/// A delivery ends for its producer once the relay's owner on another node admitted it.
+/// A delivery ends for its producer once the relay's owner on another node admitted it. That owner
+/// can keep the row unanswered for as long as a blocking session reads nothing, which keeps no
+/// branch alive, so the producer's node must not count the row for want of an answer.
 #[nervix_primitives::test]
-async fn a_row_the_relays_owner_admitted_is_counted_until_its_answer_is_back() {
+async fn a_row_the_relays_owner_admitted_is_counted_by_the_owner_alone() {
     let (receiver, mut run) = RestartingReceiver::start(8).await;
     let services = orders(&receiver, Vec::new());
     services.replace_owner_routes(RelayOwnerRoutes::single(named("node-2")));
@@ -92,66 +111,28 @@ async fn a_row_the_relays_owner_admitted_is_counted_until_its_answer_is_back() {
     assert!(matches!(delivery, OwnerDelivery::Admitted), "{delivery:?}");
     batch.ack_success();
     drop(batch);
-    assert!(
-        acme.read().accepted,
-        "the producer let the row go, and its answer is still to come"
-    );
 
-    answer(&run, &delivered, source, &acme).await;
+    answer_an_uncounted_row(&run, &delivered, source, &acme).await;
     run.stop().await;
 }
 
 /// The relay's owner is through with a batch once it handed the batch on to every consumer.
 #[nervix_primitives::test]
-async fn a_row_a_consumer_elsewhere_admitted_is_counted_until_its_answer_is_back() {
+async fn a_row_a_consumer_elsewhere_admitted_is_counted_by_the_consumer_alone() {
     let (receiver, mut run) = RestartingReceiver::start(8).await;
-    let acme = counted_branch("acme");
-    let (batch, source) = accepted_row(&acme);
-
-    let delivered = hand_on(&receiver, &mut run, AckMode::Attached, batch).await;
-    assert!(
-        acme.read().accepted,
-        "the owner let the row go, and its answer is still to come"
-    );
-
-    answer(&run, &delivered, source, &acme).await;
-    run.stop().await;
-}
-
-#[nervix_primitives::test]
-async fn a_row_a_detached_consumer_elsewhere_admitted_is_counted_no_longer() {
-    let (receiver, mut run) = RestartingReceiver::start(8).await;
-    let acme = counted_branch("acme");
-    let (batch, source) = accepted_row(&acme);
-
-    let delivered = hand_on(&receiver, &mut run, AckMode::Detached, batch).await;
-    assert!(delivered.acks[0].is_none(), "the consumer answers nothing");
-    assert!(!acme.read().accepted);
-    let heard = timeout(HANG_GUARD, source.wait())
-        .await
-        .assured("the row's source waits for no detached consumer");
-    assert_eq!(heard, AckOutcome::Ack);
-    run.stop().await;
-}
-
-/// Hands `batch` on, as the owner of `orders` does on the sending node, to one consumer on the
-/// receiving node that takes it in `mode`, and returns what `run` admitted.
-async fn hand_on(
-    receiver: &RestartingReceiver,
-    run: &mut ReceiverRun,
-    mode: AckMode,
-    mut batch: RelayRecordBatch,
-) -> RelayPayload {
     let relay = named::<RelayName>("orders");
     let services = orders(
-        receiver,
+        &receiver,
         vec![RemoteRuntimeConsumer {
             node_id: named("node-2"),
             relay: relay.clone(),
-            mode: Some(mode),
+            mode: Some(AckMode::Attached),
             unit_modes: BTreeMap::new(),
         }],
     );
+    let acme = counted_branch("acme");
+    let (mut batch, source) = accepted_row(&acme);
+
     let faults = receiver.dispatcher().fault_injection.clone();
     let (_owner, owner_stop) = watch::channel(false);
     let domain = domain("default");
@@ -167,5 +148,184 @@ async fn hand_on(
         run.admit_next_payload(),
     );
     handed_on.assured("the consumer's node admits the batch");
-    delivered
+    drop(batch);
+
+    answer_an_uncounted_row(&run, &delivered, source, &acme).await;
+    run.stop().await;
+}
+
+/// A node that takes rows of `orders` in for the relay's one consumer. The node `node-2` sent them
+/// and waits for their answers, but its application queue is full, so what is sent to it waits
+/// until it takes something out.
+struct AnsweringNode {
+    nodes: RestartingReceiver,
+    waiting: ReceiverRun,
+    schema: Arc<CompiledSchema>,
+    consumer: RelayRuntimeFanIn,
+    /// The branch of the rows, as this node counts it.
+    acme: BranchWork,
+}
+
+impl AnsweringNode {
+    async fn start() -> Self {
+        let (nodes, waiting) = RestartingReceiver::start(1).await;
+        let runtime = nodes.runtime();
+        let domain = domain("default");
+        let relay = named::<RelayName>("orders");
+        let parametrizer = named::<ParametrizerName>("test_branch");
+        let key = Self::key();
+        runtime.install_test_branch_partition(
+            &domain,
+            &parametrizer,
+            Unit::SINGLE,
+            named("node-1"),
+            [(key.clone(), INCARNATION)],
+        );
+        let schema = test_schema(&[("value", ParseAsType::I64)]);
+        let services = test_relay_boundary_services();
+        let consumer = services.add_local_runtime_consumer(AckMode::Attached);
+        install_test_domain_execution(
+            runtime,
+            &domain,
+            tenant_parametrizer_schedule(),
+            DomainRoutingSnapshot {
+                relay_schemas: HashMap::from_iter([(relay.clone(), schema.clone())]),
+                relay_services: HashMap::from_iter([(relay.clone(), services)]),
+                relay_parametrizations: HashMap::from_iter([(
+                    relay,
+                    test_parametrization(&[("tenant", ParseAsType::String)]),
+                )]),
+                ..DomainRoutingSnapshot::default()
+            },
+        );
+        let acme = runtime
+            .received_branch_work(&domain, &parametrizer, Unit::SINGLE, &key, INCARNATION)
+            .await
+            .assured("the partition's table holds the branch");
+        nodes.fill_queue_of(&waiting).await;
+        Self {
+            nodes,
+            waiting,
+            schema,
+            consumer,
+            acme,
+        }
+    }
+
+    fn key() -> BranchKey {
+        string_branch_key("tenant", "acme").assured("one string field forms a concrete key")
+    }
+
+    /// Takes in one row whose answer the other node waits for, and returns what the consumer got.
+    async fn take_in_a_row(&mut self) -> RelayRecordBatch {
+        let runtime = self.nodes.runtime();
+        let row = || [("value".to_string(), RuntimeValue::I64(1))];
+        let batch_ipc = self
+            .schema
+            .batch_from_test_rows([row()])
+            .assured("the row fits its schema")
+            .encode_arrow_ipc(runtime.executor())
+            .await
+            .assured("one row encodes");
+        let payload = RelayPayload {
+            ack_timing: nervix_models::RemoteAckTiming::default(),
+            decoded_bytes: 0,
+            delivery: RelayDelivery {
+                channel_incarnation: [5; 16],
+                sequence: 0,
+            },
+            route: RelayPayloadRoute::Routed(RelayMessagePosition::new([1; 16], 0)),
+            domain: domain("default"),
+            relay: named("orders"),
+            unit: Unit::SINGLE,
+            branch: Some(RelayPayloadBranch {
+                incarnation: INCARNATION,
+                origin: RelayRowsOrigin::Accepted,
+            }),
+            key: BranchKey::to_remote_key(&Some(Self::key())),
+            batch_ipc,
+            metadata: vec![test_runtime_row(row()).metadata().to_remote()],
+            acks: vec![Some(RemoteAckRegistration {
+                ack_id: 1,
+                registrar: ClusterNodeIdentity::new(
+                    named("node-2"),
+                    ClusterNodeIncarnation::new(1),
+                ),
+            })],
+            admission: None,
+        };
+        runtime
+            .handle_remote_stream_payload_with_owner_ingress(payload, false)
+            .await
+            .assured("the relay's consumer runs on this node");
+        timeout(HANG_GUARD, self.consumer.recv())
+            .await
+            .assured("the consumer gets the row")
+            .assured("the relay keeps its consumer's channel open")
+    }
+
+    async fn wait_until_idle(&self) {
+        timeout(HANG_GUARD, async {
+            while self.acme.read().accepted {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .assured("the answered row is counted no longer");
+    }
+}
+
+/// The consumer answers the row after it worked on it for `worked`. The branch then waits with the
+/// answer until the node that waits for it takes it.
+async fn assert_an_answer_keeps_its_branch(worked: Duration) {
+    let mut node = AnsweringNode::start().await;
+    let row = node.take_in_a_row().await;
+    assert!(node.acme.read().accepted, "the consumer has the row");
+    sleep(worked).await;
+    row.ack_success();
+    drop(row);
+    assert!(
+        node.acme.read().accepted,
+        "nobody has the row any more, and its answer is still to be sent"
+    );
+    sleep(Duration::from_millis(200)).await;
+    assert!(node.acme.read().accepted, "the answer is on its way");
+
+    assert_eq!(node.waiting.next_answer().await, RemoteAckOutcome::Ack);
+    node.wait_until_idle().await;
+    node.waiting.stop().await;
+}
+
+#[nervix_primitives::test]
+async fn an_answer_keeps_its_branch_until_the_node_that_waits_for_it_has_it() {
+    assert_an_answer_keeps_its_branch(Duration::ZERO).await;
+}
+
+/// A node reports on the rows of a batch one report after the other. A report that a row is still
+/// worked on can wait at the other node when the row is finished, and its answer waits behind it.
+#[nervix_primitives::test]
+async fn an_answer_behind_an_earlier_report_keeps_its_branch_too() {
+    let reports_every = nervix_models::RemoteAckTiming::default().remote_ack_alive_interval;
+    assert_an_answer_keeps_its_branch(reports_every * 3).await;
+}
+
+/// Nobody waits for the answer once membership does not list the other node any more.
+#[nervix_primitives::test]
+async fn an_answer_for_a_node_that_left_the_cluster_keeps_no_branch() {
+    let mut node = AnsweringNode::start().await;
+    let row = node.take_in_a_row().await;
+    row.ack_success();
+    drop(row);
+    assert!(
+        node.acme.read().accepted,
+        "the row's answer is still to be sent"
+    );
+
+    let staying = named::<ClusterNodeName>("node-1");
+    node.nodes
+        .dispatcher()
+        .interconnect
+        .replace_live_nodes(&BTreeSet::from([staying]));
+    node.wait_until_idle().await;
+    node.waiting.stop().await;
 }

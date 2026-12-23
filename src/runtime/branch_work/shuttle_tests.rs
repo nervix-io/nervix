@@ -3,10 +3,16 @@
 use meticulous::ResultExt as _;
 use nervix_model_harness::shuttle::{check_pct, check_random};
 use nervix_models::DomainName;
-use nervix_primitives::task::spawn;
+use nervix_primitives::{
+    sync::atomic::{AtomicBool, Ordering},
+    task::spawn,
+};
 
 use super::*;
-use crate::runtime::test_fixtures::string_branch_key;
+use crate::{
+    runtime::test_fixtures::string_branch_key,
+    runtime_ack::{AckOutcome, AckProgress, AckSet},
+};
 
 const VIEW: DecidingView = DecidingView(1);
 const JOINS: &str = "Shuttle fails the execution when a model task panics, so every join succeeds";
@@ -68,6 +74,43 @@ fn shuttle_a_draining_branch_is_found_finished_once_its_last_message_ends() {
             );
             handing_on.await.assured(JOINS);
             delivering.await.assured(JOINS);
+        });
+    });
+}
+
+/// Invariant: a row that came from another node leaves its branch idle only once that node has the
+/// row's answer. The consumer answers the row and lets it go, and the task that reports to the
+/// other node takes the answer over, so whoever reads the count in between finds one of the two.
+#[test]
+fn shuttle_a_row_from_another_node_is_counted_until_that_node_has_its_answer() {
+    explore(|| {
+        shuttle::future::block_on(async {
+            let branch = branch();
+            let received = branch.carry_on(WorkOrigin::Accepted);
+            let (row, mut answer) = AckSet::answered_root(Arc::default(), Some(&received));
+            let consuming = spawn(async move {
+                row.ack_success();
+                drop(received);
+            });
+            let arrived = Arc::new(AtomicBool::new(false));
+            let arriving = arrived.clone();
+            let reporting = spawn(async move {
+                assert_eq!(
+                    answer.wait_for_progress().await,
+                    AckProgress::Complete(AckOutcome::Ack)
+                );
+                arriving.store(true, Ordering::Release);
+                drop(answer);
+            });
+            if !branch.read().accepted {
+                assert!(
+                    arrived.load(Ordering::Acquire),
+                    "the branch was idle before the other node had the answer"
+                );
+            }
+            consuming.await.assured(JOINS);
+            reporting.await.assured(JOINS);
+            assert!(!branch.read().accepted);
         });
     });
 }

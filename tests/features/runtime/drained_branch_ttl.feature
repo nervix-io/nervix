@@ -697,8 +697,9 @@ Feature: A branch's TTL counts from the moment the branch is drained
       | 3            | node-2         |
 
   # The filler keeps the session's queue full while the scenario reads nothing from the session, so
-  # the rows of the blocking subscription find no room there.
-  Scenario Outline: A branch whose blocking subscription stopped reading expires, and the session is told what it missed on <cluster_size> nodes
+  # the rows of the blocking subscription find no room there. The first record waits at the session,
+  # and the others wait behind it in the relay, which answers for a record once it hands it on.
+  Scenario Outline: A branch whose blocking subscription on <session_place> stopped reading expires, and the session is told what it missed on <cluster_size> nodes
     Given branch expiration scan interval is configured as "100ms"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -725,15 +726,16 @@ Feature: A branch's TTL counts from the moment the branch is drained
       CREATE HTTP ENDPOINT INGESTOR seed_ingestor FROM seed_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING seed_codec TIMESTAMP NOW
         TO seeds INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      CREATE HTTP ENDPOINT INGESTOR parcel_ingestor FROM parcel_ingress MODE NO ACK
-        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING parcel_codec
+      CREATE HTTP ENDPOINT INGESTOR parcel_ingestor FROM parcel_ingress MODE ACK MAX 8 ACK TIMEOUT 2m
+        ON QUIESCE REJECT RETRY AFTER 1s DECODE USING parcel_codec
         TO parcels INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
       CREATE GENERATOR filler USING MATERIALIZED STATE seeds EACH 10ms UNPARAMETRIZED
         TO fillers SET text = repeat(relay_state.seeds.text, 4096) FLUSH IMMEDIATE;
+      CREATE PLACEMENT holder FOR parcels REQUIRE NODES WHERE node.name = '<relay_node>';
       START;
       """
-    And these Plexus commands are executed on node "node-1"
+    And these Plexus commands are executed on node "<session_node>"
       """
       CREATE SUBSCRIPTION parcels_seen TO parcels BLOCKING;
       """
@@ -745,14 +747,18 @@ Feature: A branch's TTL counts from the moment the branch is drained
       """
       {"text":"x"}
       """
-    Then within "60s" node "node-1" observability metric "nervix_session_subscription_dropped_rows_total" with labels eventually reaches at least 1
+    Then within "60s" node "<session_node>" observability metric "nervix_session_subscription_dropped_rows_total" with labels eventually reaches at least 1
       """
       domain="{{domain}}"
       relay="fillers"
       """
-    When http payload is posted to node "node-1" with host "unread-{{test_id}}.example.com" path "/parcels"
+    When http payload is acknowledged within "10s" by node "node-1" with host "unread-{{test_id}}.example.com" path "/parcels"
       """
-      [{"tenant":"acme","seq":1},{"tenant":"beta","seq":1},{"tenant":"acme","seq":2},{"tenant":"beta","seq":2}]
+      [{"tenant":"acme","seq":1}]
+      """
+    And one http payload begins posting in the background with a completed graph acknowledgement to node "node-1" host "unread-{{test_id}}.example.com" path "/parcels"
+      """
+      [{"tenant":"acme","seq":2},{"tenant":"beta","seq":1},{"tenant":"beta","seq":2}]
       """
     Then cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 2
       """
@@ -760,7 +766,8 @@ Feature: A branch's TTL counts from the moment the branch is drained
       parametrizer="by_tenant"
       reason="ttl"
       """
-    And node "node-1" observability metric "nervix_session_subscription_dropped_rows_total" with labels eventually equals 4
+    And the background http publish succeeds
+    And node "<session_node>" observability metric "nervix_session_subscription_dropped_rows_total" with labels eventually equals 4
       """
       domain="{{domain}}"
       relay="parcels"
@@ -768,9 +775,10 @@ Feature: A branch's TTL counts from the moment the branch is drained
     And within "60s" the active session is told that subscription "parcels_seen" dropped 4 rows
 
     Examples:
-      | cluster_size |
-      | 1            |
-      | 3            |
+      | cluster_size | relay_node | session_node | session_place    |
+      | 1            | node-1     | node-1       | the relay's node |
+      | 3            | node-2     | node-2       | the relay's node |
+      | 3            | node-2     | node-1       | another node     |
 
   # While its branch lives, a blocking subscription holds the producers back for as long as its
   # session does not read. The relay keeps two batches, so the later records cannot reach the emitter.

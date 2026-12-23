@@ -7,7 +7,7 @@
 //!   root's ownership-handoff tracking, and the outcome each root resolves to.
 //! - **Depends on.** The standard library, `triomphe`, the primitives' timer that bounds how long a
 //!   waiter lets a root stay silent, and the holds that keep a message counted in its branch, which
-//!   a set carries and never reads.
+//!   a set carries and never reads, and which a root takes for an answer that goes to another node.
 //! - **Must not know.** What is being acknowledged. It counts outstanding work, and ack state is
 //!   hot-path memory that is never persisted.
 
@@ -29,7 +29,7 @@ use nervix_recovery::NoReceiver as _;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    runtime::branch_work::{AwaitingBranches, BranchHold, BranchHolds, WorkOrigin},
+    runtime::branch_work::{AwaitingBranches, BranchHold, BranchHolds, BranchWork, WorkOrigin},
     runtime_drain_count::DrainCount,
 };
 
@@ -67,6 +67,8 @@ pub struct AckCompletion {
     alive_rx: watch::Receiver<AckProgressStatus>,
     /// What a confirmed root left counted when it resolved, held until this completion drops.
     confirmation: Option<AckConfirmation>,
+    /// Keeps an answer for another node counted in its branch, until this completion drops.
+    answer: Option<BranchHold>,
 }
 
 /// What a root delivers to its completion once it resolves.
@@ -76,6 +78,17 @@ struct AckResolution {
     /// The tracker counts a confirmed root hands to its owner. A root released as it resolves
     /// hands none.
     confirmation: Option<AckConfirmation>,
+    /// The answer, counted in the branch of the message it answers. A root whose answer stays on
+    /// this node counts none.
+    answer: Option<BranchHold>,
+}
+
+/// The branch of a message that came from another node, which waits for its answer there. The
+/// branch counts the answer from the moment there is one.
+#[derive(Debug)]
+struct AnsweredBranch {
+    branch: BranchWork,
+    origin: WorkOrigin,
 }
 
 /// When the trackers of a resolved root stop counting it.
@@ -231,6 +244,8 @@ struct AckState {
     sender: Mutex<Option<oneshot::Sender<AckResolution>>>,
     root_trackers: Vec<Arc<AckRootTracker>>,
     release: TrackerRelease,
+    /// The branch that counts this root's answer. `None` when the answer stays on this node.
+    answered: Option<AnsweredBranch>,
 }
 
 struct OwnershipHandoffTrackerReservation<'a> {
@@ -454,12 +469,13 @@ impl AckCompletion {
         }
     }
 
-    /// The outcome a root's resolution delivered. What a confirmed root left counted stays with
-    /// this completion until it drops.
+    /// The outcome a root's resolution delivered. What a confirmed root left counted, and an answer
+    /// for another node, stay with this completion until it drops.
     fn resolved(&mut self, result: Result<AckResolution, oneshot::error::RecvError>) -> AckOutcome {
         match result {
             Ok(resolution) => {
                 self.confirmation = resolution.confirmation;
+                self.answer = resolution.answer;
                 resolution.outcome
             }
             Err(_) => AckOutcome::NoAck("ack completion sender dropped".to_string()),
@@ -499,27 +515,29 @@ impl AckCompletion {
 
 impl AckHandle {
     pub fn root() -> (Self, AckCompletion) {
-        Self::new_root(Vec::new(), TrackerRelease::AtResolution)
+        Self::new_root(Vec::new(), TrackerRelease::AtResolution, None)
     }
 
     fn tracked_root(tracker: Arc<AckRootTracker>) -> (Self, AckCompletion) {
-        Self::tracked_roots(vec![tracker], TrackerRelease::AtResolution)
+        Self::tracked_roots(vec![tracker], TrackerRelease::AtResolution, None)
     }
 
     fn tracked_roots(
         trackers: Vec<Arc<AckRootTracker>>,
         release: TrackerRelease,
+        answered: Option<AnsweredBranch>,
     ) -> (Self, AckCompletion) {
         for tracker in &trackers {
             tracker.outstanding.add(1);
             tracker.ownership_handoff_outstanding.add(1);
         }
-        Self::new_root(trackers, release)
+        Self::new_root(trackers, release, answered)
     }
 
     fn new_root(
         root_trackers: Vec<Arc<AckRootTracker>>,
         release: TrackerRelease,
+        answered: Option<AnsweredBranch>,
     ) -> (Self, AckCompletion) {
         let (sender, receiver) = oneshot::channel();
         let (alive_tx, alive_rx) = watch::channel(AckProgressStatus {
@@ -539,6 +557,7 @@ impl AckHandle {
                     sender: Mutex::new(Some(sender)),
                     root_trackers,
                     release,
+                    answered,
                 }),
                 awaited_by: None,
             },
@@ -546,6 +565,7 @@ impl AckHandle {
                 receiver,
                 alive_rx,
                 confirmation: None,
+                answer: None,
             },
         )
     }
@@ -681,10 +701,7 @@ impl AckHandle {
                 })
             }
         };
-        self.finish_completion(AckResolution {
-            outcome,
-            confirmation,
-        });
+        self.finish_completion(outcome, confirmation);
     }
 
     fn park_share(&self) -> bool {
@@ -707,13 +724,19 @@ impl AckHandle {
         self.publish_handoff_shares(1, reservation);
     }
 
-    /// Delivers `resolution` to the completion. A completion that already dropped receives
-    /// nothing, and what a confirmed root handed it is released here instead.
-    fn finish_completion(&self, resolution: AckResolution) {
+    /// Delivers `outcome` to the completion, with what a confirmed root hands it and, for an answer
+    /// that goes to another node, the count of it in its branch. A completion that already dropped
+    /// receives nothing, and both are released here instead.
+    fn finish_completion(&self, outcome: AckOutcome, confirmation: Option<AckConfirmation>) {
         let sender = self.root.sender.lock().take();
         if let Some(sender) = sender {
+            let answer = self.root.answered.as_ref().map(AnsweredBranch::count);
             sender
-                .send(resolution)
+                .send(AckResolution {
+                    outcome,
+                    confirmation,
+                    answer,
+                })
                 .means_peer_left("ack completion waiter");
         }
     }
@@ -795,10 +818,7 @@ impl AckHandle {
             return;
         }
         if self.resolve_pending_share() == AckShareResolution::Complete {
-            self.finish_completion(AckResolution {
-                outcome: AckOutcome::Ack,
-                confirmation: None,
-            });
+            self.finish_completion(AckOutcome::Ack, None);
         }
     }
 
@@ -819,10 +839,14 @@ impl AckHandle {
         if !self.claim_completion() {
             return;
         }
-        self.finish_completion(AckResolution {
-            outcome: result,
-            confirmation: None,
-        });
+        self.finish_completion(result, None);
+    }
+}
+
+impl AnsweredBranch {
+    /// Counts the answer in the branch, until what this returns is dropped.
+    fn count(&self) -> BranchHold {
+        self.branch.carry_on(self.origin)
     }
 }
 
@@ -971,7 +995,27 @@ impl AckSet {
     }
 
     pub fn tracked_roots(trackers: Vec<Arc<AckRootTracker>>) -> (Self, AckCompletion) {
-        let (handle, completion) = AckHandle::tracked_roots(trackers, TrackerRelease::AtResolution);
+        let (handle, completion) =
+            AckHandle::tracked_roots(trackers, TrackerRelease::AtResolution, None);
+        (Self::of_handle(handle), completion)
+    }
+
+    /// A root counted against `tracker` for a message another node delivered here, which waits for
+    /// the message's answer. `hold` counts the message in its branch on this node.
+    ///
+    /// Once the root resolves, its branch counts the answer until the completion drops, however
+    /// long the answer is on its way. The owner drops the completion once the other node has the
+    /// answer.
+    pub(crate) fn answered_root(
+        tracker: Arc<AckRootTracker>,
+        hold: Option<&BranchHold>,
+    ) -> (Self, AckCompletion) {
+        let answered = hold.map(|hold| AnsweredBranch {
+            branch: hold.branch().clone(),
+            origin: hold.origin(),
+        });
+        let (handle, completion) =
+            AckHandle::tracked_roots(vec![tracker], TrackerRelease::AtResolution, answered);
         (Self::of_handle(handle), completion)
     }
 
@@ -983,7 +1027,7 @@ impl AckSet {
     /// the root resolves releases the counts as the root resolves.
     pub fn confirmed_roots(trackers: Vec<Arc<AckRootTracker>>) -> (Self, AckCompletion) {
         let (handle, completion) =
-            AckHandle::tracked_roots(trackers, TrackerRelease::AfterConfirmation);
+            AckHandle::tracked_roots(trackers, TrackerRelease::AfterConfirmation, None);
         (Self::of_handle(handle), completion)
     }
 

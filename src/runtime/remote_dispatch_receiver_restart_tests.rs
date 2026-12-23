@@ -9,7 +9,7 @@
 //!   lists it: it waits for no answer once this node cannot reach that owner, and takes the owner's
 //!   answer while this node can. It also owns the Deloxide lane's entry points for the
 //!   interrupted-body and cancelled-grant tests, which start the deadlock detector before the
-//!   fixture binds its transports, and the receiving node that other delivery tests share.
+//!   fixture binds its transports, and the two nodes that other delivery tests share.
 //! - **Depends on.** Production remote dispatch over authenticated loopback transports, the
 //!   runtime test fixtures and, in a `deloxide` build, the diagnostic run of `nervix-deadlock`.
 //! - **Must not know.** Relay graphs, placement or connector behavior.
@@ -120,6 +120,22 @@ impl ReceiverRun {
             .expect("the outcome reaches the sender");
     }
 
+    /// Takes what this run was sent, up to the first outcome that decides a row, which it returns.
+    pub(super) async fn next_answer(&mut self) -> RemoteAckOutcome {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let received = timeout(HANG_GUARD, self.received.recv())
+                .await
+                .expect("the run receives the answer")
+                .expect("the transport keeps its application queue");
+            if let Envelope::Ack(resolution) = received.envelope
+                && !resolution.outcome.is_progress()
+            {
+                return resolution.outcome;
+            }
+        }
+    }
+
     /// Asserts that the run admits the next batch it receives as the first of a channel opened for
     /// it, rather than on `earlier`, the channel of an earlier run, and receives nothing more.
     async fn assert_admits_once_on_a_fresh_channel(&mut self, earlier: RelayDelivery) {
@@ -228,7 +244,7 @@ impl RelaySender {
 /// A sending node, and the node it delivers to, which runs again after its run ended.
 pub(super) struct RestartingReceiver {
     authority: TestCertificateAuthority,
-    _runtime: Runtime,
+    runtime: Runtime,
     sender: RelaySender,
     /// Hands the sender's runtime the outcomes its transport receives, as its application does.
     _outcomes: JoinHandle<()>,
@@ -267,7 +283,7 @@ impl RestartingReceiver {
         });
         let fixture = Self {
             authority,
-            _runtime: runtime,
+            runtime,
             sender: RelaySender {
                 dispatcher,
                 receiver: named("node-2"),
@@ -283,9 +299,20 @@ impl RestartingReceiver {
         (fixture, run)
     }
 
+    /// The sending node.
+    pub(super) fn runtime(&self) -> &Runtime {
+        &self.runtime
+    }
+
     /// What the sending node dispatches with.
     pub(super) fn dispatcher(&self) -> StdArc<RemoteDispatcher> {
         self.sender.dispatcher.clone()
+    }
+
+    /// Fills the application queue of `run`, which holds one item, so that whatever the sending
+    /// node sends to it after this waits until the run takes something out.
+    pub(super) async fn fill_queue_of(&self, run: &ReceiverRun) {
+        self.sender.fill_queue_of(run).await;
     }
 
     /// The receiving node's next run.
