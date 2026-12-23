@@ -72,8 +72,10 @@ cat "${artifact_dir}/fixtures/crowded-relays-acked.ndjson" "${artifact_dir}/fixt
 graph="${chaos_dir}/fixtures/crowded-relays.plexus"
 [[ "$(grep -c '^CREATE RELAY crowded_relay_' "${graph}")" == "${crowded_relays_relays}" ]] \
     || fail 'the graph does not hold the relays the scenario places'
+# One space between any two words, so the routes read the same however the graph is laid out.
+graph_words="$(tr -s '[:space:]' ' ' <"${graph}")"
 for ((relay = 1; relay <= crowded_relays_relays; relay++)); do
-    [[ "$(grep -c "^  TO crowded_relay_${relay} INHERIT ALL WHERE lane = ${relay} " "${graph}")" == 2 ]] \
+    [[ "$(grep -o " TO crowded_relay_${relay} INHERIT ALL WHERE lane = ${relay} UNPARAMETRIZED " <<<"${graph_words}" | wc -l)" == 2 ]] \
         || fail "the two sources do not both write to relay ${relay}"
     grep -Eq "crowded_relay_${relay}(,|\$)" <(sed -n '/^CREATE KAFKA TOPIC EMITTER/,/ATTACHED/p' "${graph}") \
         || fail "the emitter does not read relay ${relay}"

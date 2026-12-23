@@ -301,11 +301,18 @@
           "run": ["stopped-requests", "--nodes", "3"]
         },
         {
-          "id": "crowded-relays",
+          "id": "iceberg-commit-drop-1",
           "shard": 15,
-          "budget_minutes": 12,
-          "note": "the chaos reproduction of Branch Ownership 15",
-          "run": ["crowded-relays"]
+          "budget_minutes": 8,
+          "note": "drops an Iceberg emitter while the commit its catalog applied waits to remove its staging file",
+          "run": ["iceberg-commit-drop", "--nodes", "1"]
+        },
+        {
+          "id": "iceberg-commit-drop-3",
+          "shard": 11,
+          "budget_minutes": 8,
+          "note": "drops an Iceberg emitter while the commit its catalog applied waits to remove its staging file",
+          "run": ["iceberg-commit-drop", "--nodes", "3"]
         },
         {
           "id": "mixed-seed-136",
@@ -847,6 +854,13 @@
           "budget_minutes": 15,
           "note": "independent source acknowledgements across an oversized relay refusal",
           "run": ["acknowledgements", "--nodes", "3"]
+        },
+        {
+          "id": "crowded-relays",
+          "shard": 12,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Branch Ownership 15",
+          "run": ["crowded-relays"]
         },
         {
           "id": "inferencer-errors",
