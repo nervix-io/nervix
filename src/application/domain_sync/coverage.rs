@@ -10,10 +10,10 @@
 //!
 //! What a server saves for a `SYNC` holds everything that changed before the request, as long as the
 //! server got the partition's state from the one asked before it. The schedule says so for a planned
-//! move, which it records as a complete hand-over. Everything else that puts a partition on another
-//! server, or on another run of the same one, may have started from an older copy. The partition
-//! counts as lost then, even where nothing is missing: the statement may fail without need, but it
-//! never reports a safety that was not reached.
+//! move, which it records as a complete hand-over, as long as the run that was asked still goes on.
+//! Everything else that puts a partition on another server, or on another run of the same one, may
+//! have started from an older copy. The partition counts as lost then, even where nothing is
+//! missing: the statement may fail without need, but it never reports a safety that was not reached.
 
 #![cfg_attr(
     nervix_lint,
@@ -203,17 +203,18 @@ impl PartitionPlace {
                 Some(handover) if asked.handover.as_ref() != Some(&handover.id) => Some(handover),
                 Some(_) | None => None,
             };
-            let goes_on = match recorded_since {
+            let stayed_or_was_handed_over = match recorded_since {
                 // The unit moved, and its former server is no longer needed.
                 Some(handover) => {
                     handover.source == asked.server
                         && handover.state_recovery == OwnershipStateRecoveryOutcome::Complete
                 }
-                None => {
-                    asked.still_runs(runs) && (server.is_none() || server == Some(&asked.server))
-                }
+                None => server.is_none() || server == Some(&asked.server),
             };
-            if !goes_on {
+            // What the asked run held in memory ends with it. Where that run ended since the last
+            // look, nothing says whether the unit had left it by then: the server may have started
+            // again from an older copy and handed that one over.
+            if !asked.still_runs(runs) || !stayed_or_was_handed_over {
                 return Self::Lost {
                     last: asked.server.clone(),
                 };

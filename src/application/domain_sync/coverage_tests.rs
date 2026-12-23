@@ -193,6 +193,29 @@ fn a_planned_move_goes_on_with_the_new_owner_and_no_longer_needs_the_former_one(
 }
 
 #[test]
+fn a_planned_move_from_a_server_that_started_again_meanwhile_does_not_go_on() {
+    let ledger = deduplicator("ledger");
+    let mut committed = revision(vec![scheduled_node_on(
+        "ledger",
+        ModelKind::Deduplicator,
+        "node-1",
+    )]);
+    let mut coverage = SyncCoverage::of_request(ONE_REPLICA, &committed);
+
+    // The server starts again without the changes it had not saved, and hands over what it has.
+    restart(&mut committed, "node-1");
+    hand_over(
+        &mut committed,
+        &ledger,
+        "node-1",
+        "node-2",
+        OwnershipStateRecoveryOutcome::Complete,
+    );
+    coverage.look(&committed);
+    assert_eq!(need_of(&coverage, &ledger), lost("node-1"));
+}
+
+#[test]
 fn a_move_recorded_before_the_request_says_nothing_about_a_later_owner() {
     let ledger = deduplicator("ledger");
     let mut committed = revision(vec![scheduled_node_on(

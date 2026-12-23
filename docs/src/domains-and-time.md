@@ -551,12 +551,15 @@ The leader runs every `SYNC`, so another node answers `known to the leader` ther
 | What it waits for | When |
 | --- | --- |
 | `a server to run it` | No server runs the partition |
-| `its owner to begin` | The owner takes the partition over, starts it, or cannot be reached |
+| `its owner to begin` | The owner takes the partition over or starts it, has not answered yet, or is no longer among the servers the cluster sees as live |
 | `its owner to save <states>` | The owner saves these states. A processor that could not bring its branches back on that server has nothing to save there: the server's log says why, and the statement waits until the processor moves |
 | `capacity on its owner to save <states>` | The owner has no free worker or no memory for the save until other work returns some |
 | `more servers to keep copies (<n> assigned)` | The cluster has too few servers for the replicas the level asks for. A cluster of one server waits for a second one, for example |
 | `replicas on <servers>` | These servers have not confirmed their copies |
 | `a majority of the cluster to confirm its leader` | Every partition reached the level, and the leader makes sure that it still leads before it answers |
+
+What a partition waits for is what its owner said last. The leader keeps showing it while it cannot
+reach that server, until the server answers again or the cluster no longer sees it as live.
 
 While the keys of a repartitioned parametrizer move to their new partitions, the partitions they
 leave are covered as well. A key could move from a partition that has not saved it yet to one that
@@ -583,7 +586,8 @@ A partition fails for one of two reasons:
   nothing is missing: it may fail without need, but it never reports a safety that was not reached.
   No other server has a copy of the part a graph node keeps on every server, so that part fails with
   its server: once the server restarted, or once the cluster counts it as lost. A planned move hands
-  the whole state over and fails nothing. A server that cannot write to its disk stops itself
+  the whole state over and fails nothing, unless the server that the partition left restarts at the
+  same moment. A server that cannot write to its disk stops itself
   ([Local Database Failures](shutdown.md#local-database-failures)), so a failed disk shows as a lost
   owner as well.
 - `its owner could not save it`: the save failed on a server that goes on. The log of that server
