@@ -226,7 +226,7 @@ impl Runtime {
         unit: &NodeUnitRef,
         state: RuntimeStateKind,
     ) -> OwnershipHandoffResult<RuntimeStatePlacement> {
-        self.state_placement_for_unit(
+        self.run_state_placement_for_unit(
             domain,
             state,
             unit.node.kind,
