@@ -144,7 +144,8 @@ impl ActiveGraph {
     /// The parametrizers at least one of whose entities keeps durable state per key: a
     /// deduplicator, window or WASM processor or an inferencer that declares state under it, or a
     /// materialized relay it parametrizes. Only such a parametrizer has keys to move between units
-    /// when its partition count changes.
+    /// when its partition count changes. A correlator is none of them: a count change waits until
+    /// it holds no record.
     pub(in crate::registry) fn parametrizers_with_keyed_state(
         &self,
     ) -> std::collections::BTreeSet<ParametrizerName> {

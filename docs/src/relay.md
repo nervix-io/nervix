@@ -204,7 +204,8 @@ A key whose partition changes keeps its state. The partition the new count place
 it the first time it receives one of the key's records: that record and the key's later records
 wait while the partition that held the key drains the key's pending work, checkpoints its state and
 hands it over, and then the key continues with its deduplicator keys, its window, its WASM guest
-state, its inferencer's declared state and its materialized row. A direct materialized relay's partition does not wait for a record: it
+state, its inferencer's declared state and its materialized row. The change itself waits until every
+record a correlator holds has paired or timed out, so none of those has to move. A direct materialized relay's partition does not wait for a record: it
 claims every row the partitions of the previous count hold for it as soon as it starts, since a row
 is read far more often than it is written. A record that a `REQUIRED WAIT` dependency held in the old partition
 when the key moved is refused, and its source sends it again to the key's new partition. A key that

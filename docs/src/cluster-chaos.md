@@ -451,7 +451,7 @@ take.
 | Option | Applies to | Range and default |
 | --- | --- | --- |
 | `--image IMAGE` | Every scenario | Required |
-| `--nodes 1\|3` | Every scenario. Only `baseline`, `backup`, `backup-cycles`, `rolling-restart`, `leader-crash`, `cluster-restart`, `stateful`, `endpoints`, `binding-endpoints`, `lifetimes`, `domain-time`, `stopped-intake`, `alteration-handover`, `correlator-comparison`, `returning-branch` and `paused-endpoint` accept `--nodes 1` | Default 3 |
+| `--nodes 1\|3` | Every scenario. Only `baseline`, `backup`, `backup-cycles`, `rolling-restart`, `leader-crash`, `cluster-restart`, `stateful`, `endpoints`, `binding-endpoints`, `lifetimes`, `domain-time`, `stopped-intake`, `alteration-handover`, `correlator-comparison`, `correlator-takeover`, `returning-branch` and `paused-endpoint` accept `--nodes 1` | Default 3 |
 | `--binding-image IMAGE` | Required by `binding-endpoints`. On a suite, applies to its binding entries only | Already prepared image of the product source revision |
 | `--records N` | Every scenario | 1 to 1,000; mixed instability 1 to 20,000. Defaults are in the [catalog](#scenario-catalog) |
 | `--timeout SECONDS` | Every scenario | 120 to 3,600; mixed instability from its duration plus 600 through 21,600. Defaults are in the catalog |

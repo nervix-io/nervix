@@ -3836,6 +3836,36 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/runtime/correlator_state/__fuzz__/runtime__correlator_state__properties__bolero_saved_copies_restore_every_waiting_record/corpus"
+domain_version = 1
+features = []
+id = "runtime-correlator-snapshots"
+invariant = "A branch of a generated correlator that continued at any revision, admitted up to six batches of up to twelve records and formed pairs saves one form of its copy, whole or in pieces, under generated section and identity limits. The copy brings back every waiting record on its side and in its place, with its row, both watermarks, key, arrival time and observed values bit for bit, records that shared their observed values share them again, each record holds one root, the restored branch saves the same bytes, and nothing stays reserved or counted afterwards."
+manifest = "Cargo.toml"
+max_input_bytes = 2048
+package = "nervix-server"
+random_iterations = 96
+source = "src/runtime/correlator_state/properties.rs"
+test = "runtime::correlator_state::properties::bolero_saved_copies_restore_every_waiting_record"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/correlator_state/__fuzz__/runtime__correlator_state__properties__bolero_malformed_saved_copies_are_refused_whole/corpus"
+domain_version = 1
+features = []
+id = "runtime-correlator-snapshots-malformed"
+invariant = "A saved copy damaged once, and arbitrary bytes behind the copy's magic, are refused for a reason of the stored bytes and leave no record, root or reservation, or open as a branch whose own copy opens as that branch and saves back to the same bytes."
+manifest = "Cargo.toml"
+max_input_bytes = 4096
+package = "nervix-server"
+random_iterations = 192
+source = "src/runtime/correlator_state/properties.rs"
+test = "runtime::correlator_state::properties::bolero_malformed_saved_copies_are_refused_whole"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/runtime/__fuzz__/runtime__remote_ack_owner__tests__bolero_remote_correlations_preserve_capacity_and_exact_generation_outcomes/corpus"
 domain_version = 3
 features = []

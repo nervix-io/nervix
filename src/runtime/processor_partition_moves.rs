@@ -794,7 +794,6 @@ fn processor_state_kind(kind: ModelKind) -> RuntimeStateKind {
         ModelKind::WindowProcessor => RuntimeStateKind::WindowProcessor,
         ModelKind::WasmProcessor => RuntimeStateKind::WasmProcessor,
         ModelKind::Inferencer => RuntimeStateKind::Inferencer,
-        ModelKind::Correlator => RuntimeStateKind::Correlator,
         _ => RuntimeStateKind::Deduplicator,
     }
 }

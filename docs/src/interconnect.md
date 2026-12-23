@@ -697,6 +697,11 @@ the revision, branch incarnation, tensor shapes and float bits. The interconnect
 bounded frame through the existing snapshot bulk quota; the inferencer codec validates its shape.
 A deduplicator checkpoint records the incarnation of the branch its keys belong to, which the
 deduplicator codec reads, so nodes that exchange one also agree on that shape.
+A correlator checkpoint uses branch-local runtime-state kind tag `1`. Its `NVXCORRL` frame records
+the revision, the branch incarnation, the waiting rows of both sides as sealed Arrow containers, and
+their keys, arrival times and observed materialized values as Arrow sections. A frame without a
+branch says that no record waits. The correlator codec validates the whole frame before any record
+of it waits again.
 Checkpoint descriptions, branch catalogs and announcements, fetch requests, replication
 acknowledgements, and Kafka offset stream headers carry the committed owner history with the local
 revision. Receivers compare the pair in that order and reject a fetch or acknowledgement from a
@@ -2654,8 +2659,8 @@ schedule's current generation. This read does not request synchronization, take 
 change a checkpoint's completion state. A stored checkpoint whose previous replica boundary is
 unknown is reported as such rather than treated as newly confirmed.
 
-A replica acknowledges a branch-state checkpoint — WASM guest state, deduplicator and window state,
-and the branch lifecycle that names the branches — only after it has written the checkpoint to its
+A replica acknowledges a branch-state checkpoint — WASM guest state, deduplicator, window and
+correlator state, and the branch lifecycle that names the branches — only after it has written the checkpoint to its
 own stable storage and synchronized it, never on receipt. A replica that already holds the announced
 revision, or a newer one, synchronizes and acknowledges what it holds again, so an acknowledgement
 lost in transit is replaced by the next announcement instead of stranding the owner. A node without

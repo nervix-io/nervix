@@ -1,7 +1,7 @@
 //! Layer: test harness outside the product layer order.
-//! Owns: typed materialized, collected-window and inferencer branch state transfer across a
-//!   partition, repair and transport-owner replacement. Native frame properties qualify their
-//!   representation; the window fixture additionally compares complete nested Arrow lists.
+//! Owns: typed materialized, collected-window, inferencer and correlator branch state transfer
+//!   across a partition, repair and transport-owner replacement. Native frame properties qualify
+//!   their representation; the window fixture additionally compares complete nested Arrow lists.
 //! May depend on: the production interconnect, shared simulation driver and Arrow fixtures.
 //! Must not know: server graphs, materialized snapshot decoding or disk durability.
 
@@ -59,31 +59,44 @@ enum CheckpointFixture {
     Materialized,
     MaterializedPage,
     Inferencer,
+    Correlator,
     Window,
 }
 impl CheckpointFixture {
     fn placement(self, tenant: &str) -> StatePlacementEnvelope {
         let mut placement = placement(tenant);
-        if let Self::Inferencer = self {
-            placement.state = RuntimeState::Inferencer {
-                schema: SchemaFingerprint::from_digest([7; 32]),
-                model: nervix_models::InferencerModelFingerprint::from_digest([9; 32]),
-            };
-            placement.kind = ModelKind::Inferencer;
-            placement.identifier = ModelName::parse("running").assured("valid inferencer name");
-        } else if let Self::Window = self {
-            placement.state = RuntimeState::WindowProcessor {
-                schema: SchemaFingerprint::from_digest([7; 32]),
-            };
-            placement.kind = ModelKind::WindowProcessor;
-            placement.identifier = ModelName::parse("collected").assured("valid window name");
+        match self {
+            Self::Materialized | Self::MaterializedPage => {}
+            Self::Inferencer => {
+                placement.state = RuntimeState::Inferencer {
+                    schema: SchemaFingerprint::from_digest([7; 32]),
+                    model: nervix_models::InferencerModelFingerprint::from_digest([9; 32]),
+                };
+                placement.kind = ModelKind::Inferencer;
+                placement.identifier = ModelName::parse("running").assured("valid inferencer name");
+            }
+            Self::Correlator => {
+                placement.state = RuntimeState::Correlator {
+                    schema: SchemaFingerprint::from_digest([7; 32]),
+                };
+                placement.kind = ModelKind::Correlator;
+                placement.identifier =
+                    ModelName::parse("settle_orders").assured("valid correlator name");
+            }
+            Self::Window => {
+                placement.state = RuntimeState::WindowProcessor {
+                    schema: SchemaFingerprint::from_digest([7; 32]),
+                };
+                placement.kind = ModelKind::WindowProcessor;
+                placement.identifier = ModelName::parse("collected").assured("valid window name");
+            }
         }
         placement
     }
     fn payload(self, tenant: &str, revision: u64) -> Vec<u8> {
         match self {
             Self::Materialized | Self::MaterializedPage => large_arrow_batch(),
-            Self::Inferencer => {
+            Self::Inferencer | Self::Correlator => {
                 let branch = if tenant == "acme" { 11_u8 } else { 110_u8 };
                 let mut payload = vec![branch; 3 * 1024 * 1024];
                 payload[..size_of::<u64>()].copy_from_slice(&revision.to_le_bytes());
@@ -605,6 +618,20 @@ fn inferencer_branch_state_transfers_reconnect_to_the_replacement_owner() {
     }
     .check(checkpoint_config, |run| {
         exchange_fixture(run, CheckpointFixture::Inferencer)
+    });
+}
+
+#[test]
+fn correlator_branch_state_transfers_reconnect_to_the_replacement_owner() {
+    Scenario {
+        name: "correlator state owner replacement",
+        fault_plan: "lose a multi-chunk copy of a branch's waiting records under partition, \
+                     repair, replace the transport owner, and verify complete distinct branch and \
+                     revision bytes",
+        seeds: &[71, 73],
+    }
+    .check(checkpoint_config, |run| {
+        exchange_fixture(run, CheckpointFixture::Correlator)
     });
 }
 

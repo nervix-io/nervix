@@ -39,7 +39,10 @@ impl OneProcessorBranch {
             .get_mut(&node)
             .assured("the fixture declares its one processor");
         shape(processor);
-        if processor.kind == ModelKind::Deduplicator {
+        if matches!(
+            processor.kind,
+            ModelKind::Deduplicator | ModelKind::Correlator
+        ) {
             publish_state_identity(
                 &runtime,
                 &domain,

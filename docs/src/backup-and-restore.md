@@ -102,6 +102,12 @@ node's bulk memory budget is archived within it. [The Quiesced
 Cut](./backup-and-restore-architecture.md#the-quiesced-cut) and [Capture On The
 Owners](./backup-and-restore-architecture.md#capture-on-the-owners) describe each step.
 
+The archive leaves out the records a correlator holds. A backup that pauses the domain waits until
+each of them has paired or timed out, so none is left to capture, and a `WITHOUT PAUSE` capture skips
+the copies their branches saved. A captured record would come back beside the one its source sends
+again after a restore. [Graceful Lifecycle 06](https://app.clickup.com/t/86bd1jt22) adds these
+records to the archive.
+
 An unavailable emitter keeps its publish and ACK counts outstanding until `TIMEOUT` expires; the
 failed backup reports those counts and resumes the domain. A leader change during a cut refuses
 that cut. The next leader resumes the domain and runs the backup again under the same execution

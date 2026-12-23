@@ -1174,7 +1174,9 @@ apply throughout the transition.
   branch task publishes immutable generations there, and the shared writer persists, announces and
   replicates them. The change that adds the kind also ships its fingerprinted placement identity,
   its archive section, its typed inspection, its external chaos coverage and its qualification
-  ledger. [Data-Plane
+  ledger. One exception is recorded: a backup leaves out the records a correlator holds until
+  [Graceful Lifecycle 06](https://app.clickup.com/t/86bd1jt22), because a captured row would come
+  back beside the row its source sends again after a restore. [Data-Plane
   Concurrency](docs/src/data-plane-concurrency.md#periodically-snapshotted-branch-state) owns the
   carrier; WASM guest state keeps the per-callback checkpoint [WASM State And
   Recovery](docs/src/wasm-state.md) owns.

@@ -76,3 +76,71 @@ impl ListedBranch {
         self.0 = None;
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod tests {
+    use futures_util::FutureExt as _;
+
+    use super::*;
+
+    #[test]
+    fn a_branch_whose_key_just_appeared_waits_for_nothing() {
+        let mut listed = ListedBranch::known();
+        assert!(listed.is_known());
+        assert!(listed.confirmed().now_or_never().is_some());
+    }
+
+    #[test]
+    fn a_restored_branch_waits_until_its_unit_found_it_in_the_list() {
+        let (confirmation, mut listed) = BranchConfirmation::awaited();
+        assert!(confirmation.is_awaited());
+        assert!(!listed.is_known());
+        assert!(listed.confirmed().now_or_never().is_none());
+        assert!(
+            !listed.is_known(),
+            "a wait the branch put down for other work confirms nothing"
+        );
+
+        confirmation.confirm();
+        assert!(!confirmation.is_awaited());
+        assert!(listed.confirmed().now_or_never().is_some());
+        assert!(listed.is_known());
+        confirmation.confirm();
+        assert!(!confirmation.is_awaited());
+    }
+
+    #[test]
+    fn a_confirmation_before_the_first_wait_is_kept() {
+        let (confirmation, mut listed) = BranchConfirmation::awaited();
+        confirmation.confirm();
+        drop(confirmation);
+        assert!(listed.confirmed().now_or_never().is_some());
+        assert!(listed.is_known());
+    }
+
+    #[test]
+    fn input_confirms_the_branch_it_reaches() {
+        let (confirmation, mut listed) = BranchConfirmation::awaited();
+        listed.input_arrived();
+        assert!(listed.is_known());
+        assert!(listed.confirmed().now_or_never().is_some());
+        // The unit still finds the branch in the list later, and nobody waits for that any more.
+        confirmation.confirm();
+        assert!(!confirmation.is_awaited());
+    }
+
+    #[test]
+    fn a_unit_that_lets_go_of_the_branch_never_confirms_it() {
+        let (confirmation, mut listed) = BranchConfirmation::awaited();
+        drop(confirmation);
+        assert!(listed.confirmed().now_or_never().is_none());
+        assert!(!listed.is_known());
+    }
+}
+
+#[cfg(all(test, feature = "shuttle"))]
+mod shuttle_tests;

@@ -241,9 +241,10 @@ its exclusion rules.
 
 A stopped domain keeps its placement but runs no unit. A materialized relay read of a stopped domain
 reads the stored state without starting the domain, and its origin reports the `stored` stage. The
-rows a reorderer or correlator holds live only in their running branch tasks, so a read of a
+rows a reorderer or correlator holds are read from their running branch tasks alone, so a read of a
 stopped one is refused as `owner_unavailable`, and its `DESCRIBE` reports every count of every unit
-as unavailable for the same reason.
+as unavailable for the same reason. A correlator's branches also [save copies of the records they
+hold](processors.md#held-records-and-recovery), for a recovery to continue from. No read opens one.
 
 ## The Envelope
 

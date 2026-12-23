@@ -510,8 +510,10 @@ Keys then move one at a time, when they are needed:
   topology changes, and a claim takes the newest copy of the key.
 
 The state that moves with a key is its deduplicator keys, its window, its WASM guest state, the
-declared state of its inferencer and its materialized row. A parametrizer none of whose graph
-nodes keeps such state has nothing to move: its new count applies at once, with no transition.
+declared state of its inferencer and its materialized row. The records a correlator holds never
+move: the change first waits until each of them has paired or timed out, so a key starts in its new
+partition with none waiting. A parametrizer none of whose graph
+nodes keeps state that moves has nothing to move: its new count applies at once, with no transition.
 
 Once no unit holds or claims a key outside its partition, the leader retires the transition: the
 holding units end and `previous partitions` disappears from `DESCRIBE PARAMETRIZER`. Until then a

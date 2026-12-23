@@ -1138,12 +1138,13 @@ waits, as the unit's loop does beside an attempt; the event runs alone while it 
 - An inspection of a reorderer or a correlator is answered at once, from the ready copy of what the
   branch held as the event began ([State Inspection](./state-inspection.md#concurrency)). It never
   waits for the event's wait for a worker or for memory, and never sees part of the event.
-- A checkpoint that publishes nothing from the live state is answered at once: a reorderer's, a
-  correlator's and a junction's, and the backup cut of an inferencer, whose carried state the branch
-  published at the end of the last batch that advanced it, and of a WASM guest, whose last
-  callback's checkpoint already holds its state. A deduplicator's and a window's checkpoint, and a
-  handoff's checkpoint of an inferencer or a WASM guest, publish the live state, which holds part of
-  an event while one runs, so they wait for the event's end. A backup cut and a handoff send them
+- A checkpoint that publishes nothing from the live state is answered at once: a reorderer's and a
+  junction's, and the backup cut of a correlator, whose held records a backup leaves out, and of a
+  WASM guest, whose last callback's checkpoint already holds its state. A deduplicator's, a window's
+  and an inferencer's checkpoint, and a handoff's checkpoint of a WASM guest, publish the live state,
+  and a handoff's checkpoint of a correlator empties the copy of what the live state holds. That
+  state is part of an event while one runs, so they wait for the event's end. A backup cut and a
+  handoff send them
   only after their drain has waited for the batch in hand, so they wait at most for a tick, a flush
   or a retry the branch began before. A checkpoint's own work, a WASM guest's save and its wait for
   the replicas included, then runs as an event of its own, beside further commands.
@@ -1668,6 +1669,9 @@ new branch. The empty checkpoint keeps the place's revision: replicas order chec
 so the next lifetime publishes after every copy its predecessor left. A key whose claimant had it
 released has no task left at its former unit, so when the partition removes that branch, the unit
 writes the empty checkpoint itself. The same holds for an inferencer's tensors and a window's rows.
+It holds for the records a correlator waits with too, except that none of its keys is ever claimed:
+a partition count change waits until no correlator holds a record, so a key simply starts anew in
+its next partition.
 
 The keys follow [the lifetimes of their branch key](#the-lifetimes-of-a-branch-key). An earlier
 lifetime's keys are withdrawn by publishing a generation without keys before the branch takes input.
@@ -1678,7 +1682,8 @@ from whichever one it finds.
 
 A parametrizer partition numbers the lifetimes of its branches in the order they begin, so a key
 that returns after its branch ended belongs to a new lifetime with a higher incarnation. A
-deduplicator's keys, a window's rows and an inferencer's carried tensors are each published under
+deduplicator's keys, a window's rows, an inferencer's carried tensors and a correlator's waiting
+records are each published under
 their branch key, named with the incarnation that published them. One rule, `BranchLifetime` in
 `nervix-branches`, decides what a branch does with the state it finds under its key:
 
@@ -1702,20 +1707,21 @@ their branch key, named with the incarnation that published them. One rule, `Bra
   included, because a partition that lost its branches numbers them anew. It keeps its own.
 
 Each kind applies the rule where it opens, builds and removes its state: the deduplicator's keyspace,
-the window's restore, and the inferencer's carried state. A window reads the incarnation of a sealed
-copy it cannot open as its own from the copy's header alone, without opening its sections. The rule
+the window's restore, the inferencer's carried state, and the publisher of a correlator's records. A
+window and a correlator read the incarnation of a sealed copy they cannot open as their own from the
+copy's header alone, without opening its sections. The rule
 is a synchronous decision over two full-width incarnations, and the Kani proofs
 `branch-lifetime-own`, `branch-lifetime-order` and `branch-lifetime-creation` prove it.
 
 ### Periodically snapshotted branch state
 
 `ReplicatedBranchState<C>` is the shared data-plane owner for the published state of a
-deduplicator, window or stateful inferencer branch. Its snapshot codec selects the immutable published value and
+deduplicator, window, correlator or stateful inferencer branch. Its snapshot codec selects the immutable published value and
 implements persistence; the owner retains the placement, `PublishedGenerations`,
 `CheckpointReplication` and branch checkpoint-catalog registration together. Publishing replaces
 the generation before recording its revision in the catalog, and persistence advances only after
 the codec's write succeeds. Dropping the state drops its exact catalog registration. The concrete
-deduplicator, window and inferencer state types are specializations of this carrier, with no additional
+deduplicator, window, correlator and inferencer state types are specializations of this carrier, with no additional
 allocation or shared handle. Their live state, snapshot codecs, branch-incarnation checks and
 restore/rebuild logic remain with their processor owners.
 
@@ -1728,9 +1734,40 @@ the wake's own synchronization orders the mark before the writer reads it. The w
 dirty branch's publication no sooner than `--runtime-state-publication-interval` (1 second by
 default) after the previous request, persists a publication it has not saved at the snapshot
 cadence, and persists its last publication when the branch stops, even when its task is already
-gone. A clean branch whose publication is saved holds no timer. A window codec keeps
-its resident or quota-owned segmented write; the deduplicator keeps its resident key checkpoint.
-Neither a snapshot nor a replica takes the live branch state from its task.
+gone. A clean branch whose publication is saved holds no timer. A window codec and a correlator
+codec keep their resident or quota-owned segmented write; the deduplicator keeps its resident key
+checkpoint. Neither a snapshot nor a replica takes the live branch state from its task.
+
+A correlator publishes the records its branch holds. The journal each side keeps for an
+[inspection](./state-inspection.md#concurrency) already gives an immutable view of them in constant
+time, so a publication costs the branch task two such views and one pointer, however many records
+wait, and a batch costs it the dirty mark alone. The snapshot task encodes the views on the bulk
+executor. One frame holds a sealed container of rows for each side, the records' keys and arrival
+times in the order they arrived, and the materialized values they observed, written once for the
+records that share them. A copy above one snapshot section is sealed in pieces and published as a
+segmented checkpoint, as a window's is. A replica's request first saves the newest generation and is
+then answered from the store, so a copy of any size reaches a replica and no side holds it in memory
+whole. A branch that holds no record publishes that once, so a recovery can tell it from a branch
+whose copy is missing.
+
+A correlator's branch that ends in order publishes that no record is left. A stop, a handoff, a
+replacement and a removal end the records the branch still holds, so its last copy must not bring
+them back. The branch task answers the publication requests still queued without publishing,
+publishes the empty generation, and only then tells the snapshot task to save it. A handoff's
+checkpoint empties the copy as well, and until the handoff ends the branch answers a publication
+request without publishing, so the copy the handoff captured stays the newest one. An enforced stop
+publishes nothing, so the last saved copy is there for the next `START`.
+
+The copies and the partition's list of branches are saved and replicated apart, so a copy can
+outlive its branch. A parametrized correlator branch that restored records therefore starts with its
+timers held, and `BranchConfirmation`, a one-way signal between the unit and the branch, releases
+them. The unit compares the restored branches with the list right after the restore and with every
+newer list: it confirms a branch the list names, ends one the list no longer names, which delivers
+nothing, and compares one the list cannot answer for yet again later. Input confirms the branch it
+reaches, because the unit resolves the key's lifetime in that list before it delivers a batch. The
+branch keeps answering its commands while it waits. Shuttle checks explore the signal against input,
+interruptions and a unit that ends the branch, and the publications against the snapshot task, an
+answer to a replica and an orderly end.
 
 A stateful inferencer publishes the native tensor generation after each admitted batch that
 advanced its state. The publication retains the immutable native tensors; encoding extracts their shapes and exact float
@@ -2329,7 +2366,7 @@ correlator holds keeps its share active.
 | Junction | Pass-through | A row that `FROM … WHERE`, `FILTER WHERE` or every route's `WHERE` leaves out is answered at the node, any other row once every route that keeps it has handed its output to the route's relay | The input row's shares, or descendants of them when several routes keep the row |
 | Deduplicator | Pass-through | A duplicate is answered at the node as it is admitted, a first occurrence as a junction's row | As from a junction |
 | Reorderer | Pass-through | A held row keeps its share, active, until `MAX TIME` or its route's flush releases it, and is then answered as a junction's row | As from a junction |
-| Correlator | Pass-through | A waiting record keeps its share, active, until it pairs or its `MAX TIME` passes. A waiting record that matched an arriving record but was not chosen, and a record a `DROP` timeout ends, are answered at the node | A pair carries the merged shares of exactly the left and right records it joins, and a timed-out record that `SEND TO` sends on carries its own |
+| Correlator | Pass-through | A waiting record keeps its share, active, until it pairs or its `MAX TIME` passes. A waiting record that matched an arriving record but was not chosen, and a record a `DROP` timeout ends, are answered at the node. The share of a record that a branch restored from its saved copy ended with the server that held it, so the restored record starts its own root on the domain's root tracker, and a drain and a backup wait for it as they waited for the share | A pair carries the merged shares of exactly the left and right records it joins, and a timed-out record that `SEND TO` sends on carries its own |
 | Reingestor | Pass-through | Once its route has handed a descendant of the row's share to the entry point of the row's new branch | A descendant of the incoming row's share, in its new branch |
 | Inferencer | Pass-through | As a junction's row. In every mode, `STATE` included, each output row comes from exactly one admitted input row | As from a junction |
 | WASM processor | Pass-through, as its guest declares | An input the guest decides itself, as `acked`, `nacked` or a message error, is answered at the node, and an input it carries into output rows once those rows are in their relays. The success of either waits, besides, for the checkpoint of the callback that decided it. An input the guest still holds when its branch ends is answered as not processed, with the reason, as the branch ends | The merged shares of the inputs the guest carried into the row, so a guest may hand shares on through an aggregation of its own. A row that carries no input is a new row: it starts its own root on the domain's root tracker, as a window's result does |
@@ -5312,15 +5349,16 @@ copied rows are measured one by one, and the read's row bound limits them.
 A journal is the base of entries it held when the base was built and the groups of changes made
 since, newest first. A route records a change for each batch it takes and empties its journal when
 it releases what it holds; a side records one for each record that starts or stops waiting and
-empties its journal when the drop releases it. The copy taken as the next event begins commits every
+empties its journal when its last record leaves. The copy taken as the next event begins commits every
 change recorded since the last copy as one group, which keeps a single change inline and otherwise
 takes the list the changes were recorded in, and later groups share the earlier ones; a copy of a
 journal that holds nothing commits nothing and starts the journal again empty. Once what a route or
 a side released since its base outnumbers what it holds, that copy rebuilds the base from what is
 held, so a reader walks at most three entries or changes for each one held, and a rebuild costs a
 constant amortized over the releases that start it. An entry is a row view and its arrival time,
-never an acknowledgement, so what a copy keeps alive changes no outcome; a copy keeps only the views
-a reader still copies from alive. `just bench-processor-branches` measures what a branch task spends
+with a waiting record's key and the values it observed, never an acknowledgement, so what a copy
+keeps alive changes no outcome; a copy keeps only the views a reader still copies from alive, and
+the records a correlator's branch published last. `just bench-processor-branches` measures what a branch task spends
 on each batch, a reorderer's and a correlator's included, and what the ready copy adds to a batch
 alone.
 

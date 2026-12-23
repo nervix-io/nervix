@@ -1147,7 +1147,7 @@ what it keeps. A graph node keeps some states only under the configuration the t
 | WASM processor | branch-aggregated metrics, branch lifecycle, its guest's saves | messages a `REQUIRED WAIT` retains |
 | Inferencer | branch-aggregated metrics, branch lifecycle, its tensors with `STATE` | messages a `REQUIRED WAIT` retains |
 | Reorderer | branch-aggregated metrics, branch lifecycle | the rows it holds, messages a `REQUIRED WAIT` retains |
-| Correlator | branch-aggregated metrics, branch lifecycle | the records it holds, messages a `REQUIRED WAIT` retains |
+| Correlator | branch-aggregated metrics, branch lifecycle, the records it holds | messages a `REQUIRED WAIT` retains |
 | Emitter | branch-aggregated metrics | records it has not completed, rows staged for an Iceberg commit, messages a `REQUIRED WAIT` retains |
 
 Nothing saves a state only its owner holds, and no replica copies it, so a forced recovery cannot
@@ -1233,7 +1233,8 @@ holds for a retry, and the rows a reorderer or correlator holds. The save cuts t
 whose kind has no saved form yet, reports each cut by domain, entity and kind, and then stops every
 domain's execution, which writes its final checkpoints. What it cut is negatively acknowledged: an
 ingestor with external acknowledgements redelivers it after restart, and a `MODE NO ACK` ingestor
-loses it.
+loses it. The records a correlator holds are cut as well, and the final checkpoint of their branch
+is empty: its replicas keep those records for the loss of the owner, not for an ending in order.
 
 Then the node's units move. When another live, schedulable Raft voter exists, the node asks the
 leader to move them through the planned handoff above, with what remains of its shutdown timeout,

@@ -1560,6 +1560,9 @@ impl Model {
     /// Whether this model keeps durable state per branch key: a deduplicator, window or WASM
     /// processor, an inferencer that declares state, or a materialized relay. A change of its
     /// parametrizer's partition count moves that state between the model's units.
+    ///
+    /// The records a correlator holds are not such state, although each branch saves a copy of
+    /// them: a count change waits until no correlator holds a record, so none is left to move.
     pub fn keeps_state_per_key(&self) -> bool {
         match self {
             Self::Deduplicator(_)

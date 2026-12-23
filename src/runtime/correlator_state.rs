@@ -17,9 +17,19 @@
     nervix::input(plans, reason = "consumes validated state plans and placements")
 )]
 
+#[cfg(test)]
+pub(in crate::runtime) mod cases;
 mod frame;
 mod layout;
+#[cfg(test)]
+mod properties;
+#[cfg(all(test, feature = "shuttle"))]
+mod shuttle_tests;
 mod tables;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod unit_tests;
 
 use ahash::{HashMap, HashSet};
 use arch_into::ArchInto as _;
@@ -622,8 +632,9 @@ impl WaitingRecordsPublisher {
         self.publication.generations.mark_live_dirty();
     }
 
-    /// Publishes the records that wait now. A branch that holds none withdraws its last copy, so
-    /// one whose records all left since writes that once, and an idle one writes nothing.
+    /// Publishes the records that wait now. A branch that holds none publishes that once, also when
+    /// it never published before: a server that takes over then finds a copy that names no record,
+    /// and reports only a branch whose copy is missing. An idle branch writes nothing.
     pub(in crate::runtime) fn publish(&self, state: &mut CorrelatorBranchState) {
         let published = self.publication.generations.load();
         if let Some(copy) = &published.value
@@ -634,7 +645,11 @@ impl WaitingRecordsPublisher {
         }
         let (left, right) = state.held_snapshots();
         if left.is_empty() && right.is_empty() {
-            self.withdraw();
+            if published.revision == 0 {
+                self.publication.publish(None);
+            } else {
+                self.withdraw();
+            }
             return;
         }
         let records = WaitingRecords {

@@ -559,9 +559,26 @@ fn whole_nodes_keep_a_branch_on_another_node_until_its_delayed_removal_arrives()
 }
 
 #[test]
+fn whole_nodes_keep_the_records_a_correlator_holds_across_a_partition_and_failover() {
+    Scenario {
+        name: "a correlator's replica takes over with every record the owner held",
+        fault_plan: "save a request of two branches, partition the correlator's replica, save a \
+                     second request of each, repair the link within the node unavailability \
+                     timeout, wait past the ping bound, crash the owner, then answer one request \
+                     of each branch on the promoted replica",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::WaitingRecords)
+    });
+}
+
+#[test]
 fn whole_nodes_name_the_state_no_replica_keeps_when_its_owner_is_lost() {
     Scenario {
-        name: "a failover names the rows and records no replica keeps",
+        name: "a failover names the rows no replica keeps, and only them",
         fault_plan: "crash the node that owns a reorderer and a correlator holding rows of two \
                      branches, and a junction beside them, while the leader and the third node \
                      stay live",
@@ -700,6 +717,7 @@ enum Check {
     FilteredStateTable,
     Retirement(RetirementFault),
     UnreplicatedState,
+    WaitingRecords,
     Listener(ListenerFault),
     ClockAttachment(AttachmentFault),
     Registry(RegistryFault),
@@ -1002,6 +1020,7 @@ impl Fixture {
             | Check::FilteredStateTable
             | Check::Retirement(_)
             | Check::UnreplicatedState
+            | Check::WaitingRecords
             | Check::Listener(_)
             | Check::ClockAttachment(_)
             | Check::Registry(_) => run.simulate_with_control(setup, move |simulation| {
@@ -1082,7 +1101,10 @@ impl Fixture {
         }
         if matches!(
             check,
-            Check::ReplicaFreshness | Check::RestartedOwnerHistory | Check::FormerOwnerHistory
+            Check::ReplicaFreshness
+                | Check::RestartedOwnerHistory
+                | Check::FormerOwnerHistory
+                | Check::WaitingRecords
         ) {
             // Checkpoints are saved every second until the scenario stops them, and no replica
             // asks its owner within the scenario, so a replica holds only what its owner offers.
@@ -1272,6 +1294,9 @@ async fn exercise(
         Check::UnreplicatedState => {
             return unreplicated_state_plan(trace, [&first, &second, &third], &faults, &leader)
                 .await;
+        }
+        Check::WaitingRecords => {
+            return waiting_records_plan(trace, [&first, &second, &third], &faults, &leader).await;
         }
         Check::Admission(_) => unreachable!("admission starts the newcomer after the fault"),
         Check::Barrier(fault) => {
@@ -3292,9 +3317,9 @@ const HOLDING_NODES: [(&str, &str, &str); 3] = [
 ];
 
 /// Loses the node that owns a reorderer, a correlator and a junction while the first two hold rows
-/// of two branches. The leader's status names the reorderer's rows and the correlator's records
-/// among the states the failover reset, because no replica keeps them, and names no such state for
-/// the junction, which keeps none.
+/// of two branches. The leader's status names the reorderer's rows among the states the failover
+/// reset because no replica keeps them. It names no such state for the correlator, whose records a
+/// replica does keep, or for the junction, which has none.
 async fn unreplicated_state_plan(
     trace: SemanticTrace,
     sessions: [&Client; 3],
@@ -3346,45 +3371,187 @@ async fn unreplicated_state_plan(
     request(faults, Fault::Crash(owner)).await?;
     trace.record("observer", format!("crashed {owner}"));
     let transition = format!("transition_from={owner}");
-    for (kind, name, reset) in [
-        ("reorderer", "held", "reorderer_rows:no_replica"),
-        ("correlator", "pairs", "correlator_records:no_replica"),
-    ] {
-        wait_for_status_line(
+    let unreplicated = "reorderer_rows:no_replica";
+    wait_for_status_line(
+        leader_session,
+        "reorderer",
+        "held",
+        &format!("taken over from {owner} resetting {unreplicated}"),
+        |fields| {
+            fields.contains(&transition.as_str())
+                && fields.contains(&"state_recovery=reset")
+                && status_resets(fields).contains(&unreplicated)
+        },
+    )
+    .await?;
+    for (kind, name) in [("correlator", "pairs"), ("junction", "route")] {
+        let line = wait_for_status_line(
             leader_session,
             kind,
             name,
-            &format!("taken over from {owner} resetting {reset}"),
-            |fields| {
-                fields.contains(&transition.as_str())
-                    && fields.contains(&"state_recovery=reset")
-                    && status_resets(fields).contains(&reset)
-            },
+            &format!("taken over from {owner}"),
+            |fields| fields.contains(&transition.as_str()),
         )
         .await?;
-    }
-    let junction = wait_for_status_line(
-        leader_session,
-        "junction",
-        "route",
-        &format!("taken over from {owner}"),
-        |fields| fields.contains(&transition.as_str()),
-    )
-    .await?;
-    let fields = junction.split_whitespace().collect::<Vec<_>>();
-    let unreplicated = status_resets(&fields)
-        .into_iter()
-        .filter(|reset| reset.ends_with(":no_replica"))
-        .collect::<Vec<_>>();
-    if !unreplicated.is_empty() {
-        return Err(io::Error::other(format!(
-            "the junction's failover names state no replica keeps: {unreplicated:?}"
-        )));
+        let fields = line.split_whitespace().collect::<Vec<_>>();
+        let unreplicated = status_resets(&fields)
+            .into_iter()
+            .filter(|reset| reset.ends_with(":no_replica"))
+            .collect::<Vec<_>>();
+        if !unreplicated.is_empty() {
+            return Err(io::Error::other(format!(
+                "the {kind}'s failover names state no replica keeps: {unreplicated:?}"
+            )));
+        }
     }
     trace.record(
         "observer",
-        "the failover named the rows and records no replica kept, and nothing for the junction",
+        "the failover named the reorderer's rows as state no replica keeps, and nothing else",
     );
+    Ok(())
+}
+
+/// A correlator that holds each request until its answer arrives. It is detached, so a producer's
+/// batch ends once the correlator holds its rows, and nothing sends a held request again. The rule
+/// places every graph node on `{owner}`, so the correlator's input and output need no other node.
+const WAITING_GRAPH: &str = "
+    CREATE SCHEMA tenant_event ( tenant STRING, value I64 );
+    CREATE SCHEMA tenant_branch ( tenant STRING );
+    CREATE SCHEMA value_key ( value I64 );
+    CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 1h MAX BRANCHES 16 EVICT LRU;
+    CREATE RELAY requests SCHEMA tenant_event PARAMETRIZED BY by_tenant;
+    CREATE RELAY answers SCHEMA tenant_event PARAMETRIZED BY by_tenant;
+    CREATE RELAY paired SCHEMA tenant_event PARAMETRIZED BY by_tenant;
+    CREATE CLIENT PRODUCER INGESTOR tenant_in FROM SCHEMA tenant_event
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO requests INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+    CREATE CLIENT PRODUCER INGESTOR answer_in FROM SCHEMA tenant_event
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO answers INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+    CREATE CORRELATOR pairs LEFT FROM requests RIGHT FROM answers DETACHED
+        CORRELATE BY SCHEMA value_key LEFT INHERIT value RIGHT INHERIT value
+        MATCH EARLIEST MAX TIME 1h
+        ON CORRELATION TIMEOUT DROP, DROP PARAMETRIZED BY by_tenant
+        TO paired SET tenant = left.tenant, value = left.value FLUSH IMMEDIATE;
+    CREATE PLACEMENT beside_the_correlator DOMAIN WIDE
+        PREFER NODES WHERE node.name = '{owner}';
+";
+
+/// Cuts a correlator's replica off while the owner saves two more of the requests it holds for two
+/// branches, repairs the link and then loses the owner. The replica takes over with every request
+/// the owner held, and an answer that arrives only then still pairs, in its own branch.
+async fn waiting_records_plan(
+    trace: SemanticTrace,
+    sessions: [&Client; 3],
+    faults: &mpsc::Sender<FaultRequest>,
+    leader: &ClusterNodeName,
+) -> io::Result<()> {
+    let mut others = NODES.into_iter().filter(|name| *name != leader.as_str());
+    let (Some(owner), Some(replica), None) = (others.next(), others.next(), others.next()) else {
+        return Err(io::Error::other(format!(
+            "the leader {leader} is not one of the three simulated nodes"
+        )));
+    };
+    let leader_session = sessions[NODES
+        .into_iter()
+        .position(|name| name == leader.as_str())
+        .assured("the leader is one of the simulated nodes")];
+    // The leader takes no unit, so every unit's replica runs on the one node that is left, and the
+    // node that decides the failover is neither the owner nor the replica.
+    command(leader_session, &format!("CORDON NODE {leader};")).await?;
+    command(leader_session, "CREATE UNPACED DOMAIN replay_domain;").await?;
+    leader_session.set_domain(Some(domain())).await;
+    command(leader_session, "BEGIN;").await?;
+    command(leader_session, &WAITING_GRAPH.replace("{owner}", owner)).await?;
+    command(leader_session, "COMMIT;").await?;
+    command(leader_session, "START;").await?;
+    let owned = format!("owner={owner}");
+    let copied = format!("replicas={replica}");
+    let kept_apart = format!("on {owner} with its replica on {replica}");
+    wait_for_status_line(
+        leader_session,
+        "correlator",
+        "pairs",
+        &kept_apart,
+        |fields| fields.contains(&owned.as_str()) && fields.contains(&copied.as_str()),
+    )
+    .await?;
+    for tenant in ["acme", "beta"] {
+        publish_tenant(leader_session, tenant, 1).await?;
+    }
+    wait_for_held_rows(leader_session, "CORRELATOR pairs", "left", 2).await?;
+    trace.record(
+        "observer",
+        format!("the correlator {kept_apart} holds a request of acme and one of beta"),
+    );
+    // A one-second save takes the first requests and names both branches to the replica.
+    sleep(Duration::from_secs(3)).await;
+    request(faults, Fault::Partition(replica)).await?;
+    for tenant in ["acme", "beta"] {
+        publish_tenant(leader_session, tenant, 2).await?;
+    }
+    wait_for_held_rows(leader_session, "CORRELATOR pairs", "left", 4).await?;
+    // A save makes a revision only when the records changed, so no later save offers these again.
+    // The link is repaired well within the node unavailability timeout, so membership keeps the
+    // replica.
+    sleep(Duration::from_secs(3)).await;
+    trace.record(
+        "observer",
+        format!("saved a second request of each branch while {replica} was cut off"),
+    );
+    request(faults, Fault::Repair(replica)).await?;
+    // Pings find the connection the partition broke within one ping interval and timeout, 5 s and
+    // 2.5 s at the 10 s node unavailability timeout. The owner then offers its copies again over a
+    // new connection, well under the rest.
+    sleep(Duration::from_secs(15)).await;
+    wait_for_status_line(
+        leader_session,
+        "correlator",
+        "pairs",
+        &kept_apart,
+        |fields| fields.contains(&owned.as_str()) && fields.contains(&copied.as_str()),
+    )
+    .await?;
+    request(faults, Fault::Crash(owner)).await?;
+    trace.record("observer", format!("crashed {owner}"));
+    let promoted = format!("owner={replica}");
+    let transition = format!("transition_from={owner}");
+    let line = wait_for_status_line(
+        leader_session,
+        "correlator",
+        "pairs",
+        &format!("taken over from {owner} by {replica}"),
+        |fields| fields.contains(&promoted.as_str()) && fields.contains(&transition.as_str()),
+    )
+    .await?;
+    let fields = line.split_whitespace().collect::<Vec<_>>();
+    let lost = status_resets(&fields)
+        .into_iter()
+        .filter(|reset| {
+            reset.starts_with("correlator_records:") || reset.starts_with("branch_lifecycle:")
+        })
+        .collect::<Vec<_>>();
+    if !lost.is_empty() {
+        return Err(io::Error::other(format!(
+            "the failover lost what the correlator's replica keeps: {lost:?}"
+        )));
+    }
+    wait_for_held_rows(leader_session, "CORRELATOR pairs", "left", 4).await?;
+    trace.record(
+        "observer",
+        format!("{replica} took over with every request of both branches"),
+    );
+    // One answer meets a request saved before the partition, the other one saved during it.
+    for (tenant, value) in [("acme", 1), ("beta", 2)] {
+        publish_tenant_to(leader_session, "answer_in", tenant, value).await?;
+    }
+    wait_for_held_rows(leader_session, "CORRELATOR pairs", "left", 2).await?;
+    wait_for_held_rows(leader_session, "CORRELATOR pairs", "right", 0).await?;
+    trace.record("observer", "an answer of each branch met its request");
     Ok(())
 }
 
@@ -3458,6 +3625,17 @@ async fn wait_for_held_rows(client: &Client, node: &str, table: &str, rows: u64)
 }
 
 async fn publish_tenant(client: &Client, tenant: &str, value: i64) -> io::Result<()> {
+    publish_tenant_to(client, "tenant_in", tenant, value).await
+}
+
+/// Sends one row of `tenant` through the client producer ingestor `ingestor` and waits until its
+/// batch completes.
+async fn publish_tenant_to(
+    client: &Client,
+    ingestor: &str,
+    tenant: &str,
+    value: i64,
+) -> io::Result<()> {
     let limits = ClientProducerLimits {
         batches: NonZeroU32::MIN,
         bytes: NonZeroU64::new(65_536).assured("the test permits one small Arrow batch"),
@@ -3472,7 +3650,7 @@ async fn publish_tenant(client: &Client, tenant: &str, value: i64) -> io::Result
         field("tenant", ParseAsType::String),
         field("value", ParseAsType::I64),
     ];
-    let name = "tenant_in"
+    let name = ingestor
         .parse()
         .assured("the fixture ingestor name is valid");
     let producer = client

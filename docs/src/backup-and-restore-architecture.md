@@ -393,7 +393,9 @@ Capture then runs as one storage job:
 5. A running or paused domain contributes the deduplicator keyspaces, windows and inference tensors its branch tasks
    published, each superseding its stored checkpoint, and the fresh materialized relay generations
    it captures under each relay's assignment barrier. A stopped domain contributes stored
-   checkpoints only, materialized relays included.
+   checkpoints only, materialized relays included. The copies a correlator's branches saved are
+   among the stored checkpoints, and no capture selects them: the declaration of that state leaves it
+   out of the archive until [Graceful Lifecycle 06](https://app.clickup.com/t/86bd1jt22).
 6. Each selected state becomes archive sections in node staging, one checkpoint at a time.
 
 The cut keeps what it captured while it stages it, and staging takes more of the same memory
