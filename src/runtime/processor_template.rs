@@ -525,7 +525,7 @@ impl RelayProcessorTemplate {
             branch: BranchScope::from(key),
         };
         let placement = runtime
-            .state_placement_for_unit(
+            .run_state_placement_for_unit(
                 domain,
                 RuntimeStateKind::Reorderer,
                 self.kind,
@@ -631,7 +631,7 @@ impl RelayProcessorTemplate {
                     compiled_key_program,
                 } => {
                     let placement = runtime
-                        .state_placement_for_unit(
+                        .run_state_placement_for_unit(
                             domain,
                             RuntimeStateKind::Deduplicator,
                             self.kind,
@@ -684,7 +684,7 @@ impl RelayProcessorTemplate {
                     compiled_aggregates,
                 } => {
                     let placement = runtime
-                        .state_placement_for_unit(
+                        .run_state_placement_for_unit(
                             domain,
                             RuntimeStateKind::WindowProcessor,
                             self.kind,
@@ -822,7 +822,7 @@ impl RelayProcessorTemplate {
                                 branch: BranchScope::from(key),
                             };
                             let placement = runtime
-                                .state_placement_for_unit(
+                                .run_state_placement_for_unit(
                                     domain,
                                     RuntimeStateKind::Inferencer,
                                     self.kind,
@@ -871,7 +871,7 @@ impl RelayProcessorTemplate {
                     compiled,
                 } => {
                     let placement = runtime
-                        .state_placement_for_unit(
+                        .run_state_placement_for_unit(
                             domain,
                             RuntimeStateKind::WasmProcessor,
                             self.kind,

@@ -658,7 +658,7 @@ impl DeduplicatorNode {
     fn published(&self, key: &Option<BranchKey>) -> Published {
         let placement = self
             .runtime
-            .state_placement_for_unit(
+            .run_state_placement_for_unit(
                 &self.domain,
                 crate::runtime::RuntimeStateKind::Deduplicator,
                 ModelKind::Deduplicator,

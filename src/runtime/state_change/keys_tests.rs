@@ -112,7 +112,7 @@ impl PlayedSupervisor {
     fn publish_a_key(&self, key: &BranchKey, incarnation: u64) {
         let placement = self
             .runtime
-            .state_placement_for_unit(
+            .run_state_placement_for_unit(
                 &self.domain,
                 RuntimeStateKind::Deduplicator,
                 ModelKind::Deduplicator,

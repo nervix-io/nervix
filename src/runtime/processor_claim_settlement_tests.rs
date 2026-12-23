@@ -1811,6 +1811,48 @@ async fn a_unit_that_cannot_store_its_last_lifecycle_refuses_the_input_of_its_in
     assert!(stored.is_none(), "the unit stored no lifecycle");
 }
 
+/// The store keeps the lifecycle of the unit's later owner instead of the last one the unit stores.
+/// That later owner never learned of the claim, so no stored lifecycle names the key: its input
+/// goes back to its source, and the key stays with its holder.
+#[nervix_primitives::test]
+async fn a_unit_refuses_its_claims_input_when_the_store_keeps_another_owners_lifecycle() {
+    let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let beta = tenant("beta");
+    let partition = unit.follow_partition();
+    partition.replace(1, [(beta.clone(), 4)]);
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = unit.start(&input).await;
+    let completion = unit.send(&input, &beta, 20).await;
+    report_catalog(&processor, &[&beta]).await;
+    let held = unit.install_while_its_save_waits(&processor, &beta).await;
+
+    let later_owners = PersistedRuntimeStateEntry {
+        lineage: nervix_models::CheckpointLineage::new(9),
+        lsm: 1,
+        payload: encode_branch_lru_snapshot(&[]).expect("an empty lifecycle encodes"),
+    };
+    unit.runtime
+        .inner
+        .state_store
+        .as_ref()
+        .expect("the unit's node keeps its state")
+        .persist_captured_snapshot(&unit.lifecycle_placement(), &later_owners)
+        .expect("the later owner's lifecycle is stored");
+    // The claim's own save writes after the later owner's and is refused, so the last save of the
+    // unit decides about the input.
+    held.release();
+    processor.stop().await;
+    assert!(
+        matches!(ack_outcome(completion).await, AckOutcome::NoAck(_)),
+        "input whose branch no stored lifecycle names goes back to its source"
+    );
+    assert_eq!(
+        unit.stored(),
+        named_branches(&[]),
+        "the store still holds the later owner's lifecycle"
+    );
+}
+
 /// A unit handed to another node while an installed claim waits for its lifecycle runs the key's
 /// input before it hands the branch over, so its successor goes on with that input's effect.
 #[nervix_primitives::test]

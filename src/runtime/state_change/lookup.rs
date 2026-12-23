@@ -214,7 +214,7 @@ impl UnitBranches<'_> {
     )]
     fn left_keys_behind(&self, key: &Option<BranchKey>) -> bool {
         let owner = &self.template.owner;
-        let placement = self.runtime.state_placement_for_unit(
+        let placement = self.runtime.run_state_placement_for_unit(
             self.domain,
             RuntimeStateKind::Deduplicator,
             owner.node.kind,
