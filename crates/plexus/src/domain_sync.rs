@@ -17,7 +17,7 @@ use nervix_models::{SyncDomain, SyncLevel, SyncReplicas, SyncTarget};
 
 use crate::{
     lexer::{Identifier, Token},
-    parser_support::{ParseError, kw, kw_phrase2, nonzero_u32_value, tok},
+    parser_support::{ParseError, kw, kw_phrase2, nonzero_u32_number, tok},
     wait_limit::{CANCEL_AFTER_CLAUSE, cancel_after_clause},
 };
 
@@ -25,7 +25,7 @@ use crate::{
 fn replicas<'src>()
 -> impl Parser<'src, &'src [Token], SyncReplicas, extra::Err<ParseError<'src>>> + Clone {
     let all = kw_phrase2(Identifier::All, Identifier::Replicas).to(SyncReplicas::All);
-    let count = nonzero_u32_value(
+    let count = nonzero_u32_number(
         "replica_count",
         "SYNC counts at least 1 replica; write TO OWNER for a save without a copy",
     )
@@ -166,6 +166,26 @@ mod tests {
             parse_statement(source).is_err(),
             "'{source}' must be refused"
         );
+    }
+
+    #[rstest]
+    #[case::owner_memory(
+        "SYNC IN MEMORY TO OWNER;",
+        "expected ALL REPLICAS | replica_count, found OWNER"
+    )]
+    #[case::unknown_word(
+        "SYNC DURABLE TO node_1;",
+        "expected OWNER | ALL REPLICAS | replica_count, found node_1"
+    )]
+    #[case::fraction("SYNC DURABLE TO 1.5 REPLICAS;", "invalid integer '1.5'")]
+    fn a_target_that_does_not_exist_is_refused_beside_the_ones_that_do(
+        #[case] source: &str,
+        #[case] diagnostic: &str,
+    ) {
+        let refused = parse_statement(source)
+            .expect_err("the text names no target of the level")
+            .to_string();
+        assert!(refused.contains(diagnostic), "{refused}");
     }
 
     #[test]
