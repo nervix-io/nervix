@@ -148,6 +148,7 @@ impl Runtime {
             outward_tls,
             dns,
             db,
+            database_failures,
             restore_staging_max_bytes,
             fault_injection,
             temp_dir,
@@ -160,7 +161,12 @@ impl Runtime {
         let (domain_status_changed, _) = watch::channel(0);
         let state_store = db
             .map(|db| {
-                RuntimeStateStore::from_database(db, executor.clone(), restore_staging_max_bytes)
+                RuntimeStateStore::from_database(
+                    db,
+                    executor.clone(),
+                    restore_staging_max_bytes,
+                    database_failures,
+                )
             })
             .transpose()?
             .map(Arc::new);

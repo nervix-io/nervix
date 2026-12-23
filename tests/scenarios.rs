@@ -303,6 +303,7 @@ mod postgres_fixtures;
 mod postgres_rules;
 mod process_cluster;
 mod process_fatal_shutdown;
+mod process_local_database;
 mod process_node_files;
 mod processor_state_inspection;
 mod pulsar_delivery;
