@@ -18,6 +18,100 @@ use error_stack::ResultExt as _;
 use super::*;
 use crate::registry::ExecutionNode;
 
+/// One partition of a parametrizer as a revision schedules it.
+struct ScheduledPartition<'revision> {
+    node: &'revision ExecutionNode,
+    subject: BranchPartitionSubject,
+    /// The node that decides about the partition's branches.
+    owner: ClusterNodeName,
+    partitioning: RelayPartitioning,
+    /// The partition's share of the branches the declaration allows.
+    limit: NonZeroUsize,
+    ttl: Duration,
+}
+
+impl<'revision> ScheduledPartition<'revision> {
+    /// Every partition of every parametrizer in `revision`.
+    fn all_of(
+        revision: &'revision ExecutionRevision,
+    ) -> error_stack::Result<Vec<Self>, BranchOwnershipError> {
+        let mut partitions = Vec::new();
+        for node in revision.nodes.values() {
+            let Some(declaration) = &node.parametrizer else {
+                continue;
+            };
+            let ttl = parse_duration_text(&declaration.ttl)
+                .change_context(BranchOwnershipError::InvalidTtl)?;
+            let epoch = match revision.partition_epochs.get(&declaration.name) {
+                Some(epoch) => epoch.number,
+                None => PartitionEpochNumber::FIRST,
+            };
+            let partitioning = match revision.partition_epochs.get(&declaration.name) {
+                Some(epoch) => RelayPartitioning::of_partitions(epoch.partitions),
+                None => RelayPartitioning::of(node.resolved_parametrization.as_ref()),
+            };
+            let previous_partitioning = node
+                .partition_transition
+                .as_ref()
+                .map(|transition| RelayPartitioning::of_partitions(transition.previous));
+            for unit in node.units.keys().copied() {
+                // The declaration is one total. Each scheduled owner enforces only its share,
+                // including a retiring unit that still holds keys from the previous layout.
+                let limit = partitioning
+                    .unit_branch_share(previous_partitioning, declaration.max_branches, unit)
+                    .ok_or_else(|| Report::new(BranchOwnershipError::InvalidLimit))?;
+                let owner = node
+                    .unit_execution_node(unit)
+                    .cloned()
+                    .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))?;
+                partitions.push(Self {
+                    node,
+                    subject: BranchPartitionSubject {
+                        domain: revision.domain.clone(),
+                        parametrizer: declaration.name.clone(),
+                        unit,
+                        epoch,
+                    },
+                    owner,
+                    partitioning,
+                    limit,
+                    ttl,
+                });
+            }
+        }
+        Ok(partitions)
+    }
+
+    /// Whether `node` decides about the partition's branches.
+    fn runs_on(&self, node: &ClusterNodeName) -> bool {
+        self.node.unit_executes_on(self.subject.unit, node)
+    }
+}
+
+/// The nodes other than `local_node_id` that run a part of `revision`'s graph.
+///
+/// Scheduled graph peers receive every publication. An entry point on another node joins this set
+/// on its first place request and receives the complete table before the answer. A stopped or
+/// drained replica joins after promotion, when it can admit input again.
+fn scheduled_peers(
+    revision: &ExecutionRevision,
+    local_node_id: &ClusterNodeName,
+) -> Vec<ClusterNodeName> {
+    let peers = revision
+        .nodes
+        .values()
+        .flat_map(|node| {
+            node.units
+                .keys()
+                .filter_map(|unit| node.unit_execution_node(*unit).cloned())
+        })
+        .collect::<BTreeSet<_>>();
+    peers
+        .into_iter()
+        .filter(|peer| peer != local_node_id)
+        .collect()
+}
+
 fn retain_scheduled_peers(owner: &mut ParametrizerPartition, peers: &[ClusterNodeName]) {
     for peer in peers {
         if !owner.peers.contains(peer) {
@@ -236,11 +330,124 @@ impl Runtime {
         Ok(owner)
     }
 
+    /// Installs this node's service of `partition` in place of the one it has: the scheduled owner
+    /// itself where the partition runs, and a view of its table elsewhere. A service that goes on
+    /// under the same owner stays.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
             lifecycle,
             reason = "a committed schedule installs each partition unit once"
+        )
+    )]
+    async fn install_scheduled_partition(
+        &self,
+        partition: &ScheduledPartition<'_>,
+        peers: &[ClusterNodeName],
+        local_node_id: &ClusterNodeName,
+    ) -> error_stack::Result<(), BranchOwnershipError> {
+        let service_key = partition_key(&partition.subject);
+        let runs_here = partition.runs_on(local_node_id);
+        let existing = self
+            .inner
+            .parametrizer_partitions
+            .get(&service_key)
+            .map(|service| service.value().clone());
+        let mut retained = None;
+        if let Some(existing) = &existing {
+            let goes_on = existing.subject == partition.subject
+                && existing.scheduled_owner == partition.owner;
+            let mut current = existing.owner.lock().await;
+            if goes_on
+                && runs_here
+                && let Some(current) = current.as_mut()
+            {
+                current.limit = partition.limit;
+                current.ttl = partition.ttl;
+                current.needs_resync = true;
+                current.limit_needs_trim = true;
+                // An ingress node can keep using an existing branch without another place request.
+                // Keep its publication subscription across a revision that leaves this owner in
+                // place.
+                retain_scheduled_peers(current, peers);
+                return self.enforce_installed_partition_limit(current, Some(existing));
+            }
+            if goes_on && !runs_here && current.is_none() {
+                return Ok(());
+            }
+            if existing.subject != partition.subject {
+                if let Some(current) = current.as_ref()
+                    && existing.scheduled_owner == partition.owner
+                {
+                    // A new epoch can be prepared before the old owner's next checkpoint. Carry
+                    // its current lifetime and origin metadata into the new owner on this node,
+                    // including the LRU order.
+                    retained = Some((
+                        current.registry.snapshot_entries(),
+                        current.registry.version(),
+                    ));
+                }
+                // Another node may still run the previous schedule while this one prepares the
+                // next. Its old entry points need this exact epoch's owner and table until cluster
+                // activation.
+                drop(current);
+                self.inner.previous_parametrizer_partitions.insert(
+                    (service_key.clone(), existing.subject.epoch),
+                    existing.clone(),
+                );
+            } else {
+                if let Some(current) = current.as_ref() {
+                    for entry in current.registry.snapshot_entries() {
+                        self.observe_owned_branch_removed(
+                            &current.subject.domain,
+                            &current.subject.parametrizer,
+                            &entry.key,
+                            None,
+                        );
+                    }
+                }
+                drop(current);
+                let maintenance = existing.maintenance.lock().take();
+                if let Some(maintenance) = maintenance {
+                    maintenance.abort();
+                    if let Err(error) = maintenance.await {
+                        tracing::debug!(?error, "replaced branch maintenance task ended");
+                    }
+                }
+            }
+        }
+        let owner = if runs_here {
+            Some(self.build_partition_owner(
+                partition.node,
+                &partition.subject,
+                partition.limit,
+                partition.ttl,
+                peers,
+                retained,
+            )?)
+        } else {
+            None
+        };
+        let service = ParametrizerPartitionService::new(
+            partition.subject.clone(),
+            owner,
+            partition.owner.clone(),
+            partition.partitioning,
+            self.next_branch_place_request(),
+            OwnershipHandoffFreezeState::of_unit(self, service_key),
+        );
+        self.install_partition_service(&service);
+        if runs_here {
+            self.start_parametrizer_partition_maintenance(&service);
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a committed schedule installs its partition services once"
         )
     )]
     pub(in crate::runtime) async fn install_parametrizer_partitions(
@@ -249,149 +456,13 @@ impl Runtime {
         revision: &ExecutionRevision,
         local_node_id: &ClusterNodeName,
     ) -> error_stack::Result<(), BranchOwnershipError> {
-        // Scheduled graph peers receive every publication. An entry point on another node joins
-        // this set on its first place request and receives the complete table before the answer.
-        // A stopped or drained replica joins after promotion, when it can admit input again.
-        let peer_set = revision
-            .nodes
-            .values()
-            .flat_map(|node| {
-                node.units
-                    .keys()
-                    .filter_map(|unit| node.unit_execution_node(*unit).cloned())
-            })
-            .collect::<BTreeSet<_>>();
-        let peers = peer_set
-            .into_iter()
-            .filter(|peer| peer != local_node_id)
-            .collect::<Vec<_>>();
+        let peers = scheduled_peers(revision, local_node_id);
         let mut expected = Vec::new();
-        for node in revision.nodes.values() {
-            let Some(declaration) = &node.parametrizer else {
-                continue;
-            };
-            let ttl = parse_duration_text(&declaration.ttl)
-                .change_context(BranchOwnershipError::InvalidTtl)?;
-            let epoch = match revision.partition_epochs.get(&declaration.name) {
-                Some(epoch) => epoch.number,
-                None => PartitionEpochNumber::FIRST,
-            };
-            let partitioning = match revision.partition_epochs.get(&declaration.name) {
-                Some(epoch) => RelayPartitioning::of_partitions(epoch.partitions),
-                None => RelayPartitioning::of(node.resolved_parametrization.as_ref()),
-            };
-            let previous_partitioning = node
-                .partition_transition
-                .as_ref()
-                .map(|transition| RelayPartitioning::of_partitions(transition.previous));
-            for unit in node.units.keys().copied() {
-                // The declaration is one total. Each scheduled owner enforces only its share,
-                // including a retiring unit that still holds keys from the previous layout.
-                let limit = partitioning
-                    .unit_branch_share(previous_partitioning, declaration.max_branches, unit)
-                    .ok_or_else(|| Report::new(BranchOwnershipError::InvalidLimit))?;
-                let scheduled_owner = node
-                    .unit_execution_node(unit)
-                    .cloned()
-                    .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))?;
-                let subject = BranchPartitionSubject {
-                    domain: domain.clone(),
-                    parametrizer: declaration.name.clone(),
-                    unit,
-                    epoch,
-                };
-                let service_key = partition_key(&subject);
-                expected.push(service_key.clone());
-                let existing = self
-                    .inner
-                    .parametrizer_partitions
-                    .get(&service_key)
-                    .map(|service| service.value().clone());
-                let mut retained = None;
-                if let Some(existing) = &existing {
-                    let mut current = existing.owner.lock().await;
-                    if let Some(current) = current.as_mut()
-                        && current.subject == subject
-                        && existing.scheduled_owner == scheduled_owner
-                        && node.unit_executes_on(unit, local_node_id)
-                    {
-                        current.limit = limit;
-                        current.ttl = ttl;
-                        current.needs_resync = true;
-                        current.limit_needs_trim = true;
-                        // An ingress node can keep using an existing branch without another
-                        // place request. Keep its publication subscription across a revision
-                        // that leaves this owner in place.
-                        retain_scheduled_peers(current, &peers);
-                        self.enforce_installed_partition_limit(current, Some(existing))?;
-                        continue;
-                    }
-                    if current.is_none()
-                        && existing.subject == subject
-                        && existing.scheduled_owner == scheduled_owner
-                        && !node.unit_executes_on(unit, local_node_id)
-                    {
-                        continue;
-                    }
-                    if existing.subject != subject {
-                        if let Some(current) = current.as_ref()
-                            && existing.scheduled_owner == scheduled_owner
-                        {
-                            // A new epoch can be prepared before the old owner's next
-                            // checkpoint. Carry its current lifetime and origin metadata into
-                            // the new owner on this node, including the LRU order.
-                            retained = Some((
-                                current.registry.snapshot_entries(),
-                                current.registry.version(),
-                            ));
-                        }
-                        // Another node may still run the previous schedule while this one
-                        // prepares the next. Its old entry points need this exact epoch's
-                        // owner and table until cluster activation.
-                        drop(current);
-                        self.inner.previous_parametrizer_partitions.insert(
-                            (service_key.clone(), existing.subject.epoch),
-                            existing.clone(),
-                        );
-                    } else {
-                        if let Some(current) = current.as_ref() {
-                            for entry in current.registry.snapshot_entries() {
-                                self.observe_owned_branch_removed(
-                                    domain,
-                                    &current.subject.parametrizer,
-                                    &entry.key,
-                                    None,
-                                );
-                            }
-                        }
-                        drop(current);
-                        let maintenance = existing.maintenance.lock().take();
-                        if let Some(maintenance) = maintenance {
-                            maintenance.abort();
-                            if let Err(error) = maintenance.await {
-                                tracing::debug!(?error, "replaced branch maintenance task ended");
-                            }
-                        }
-                    }
-                }
-                let owner = if node.unit_executes_on(unit, local_node_id) {
-                    Some(self.build_partition_owner(node, &subject, limit, ttl, &peers, retained)?)
-                } else {
-                    None
-                };
-                let service = ParametrizerPartitionService::new(
-                    subject,
-                    owner,
-                    scheduled_owner,
-                    partitioning,
-                    self.next_branch_place_request(),
-                    OwnershipHandoffFreezeState::of_unit(self, service_key),
-                );
-                self.install_partition_service(&service);
-                if node.unit_executes_on(unit, local_node_id) {
-                    self.start_parametrizer_partition_maintenance(&service);
-                }
-            }
+        for partition in ScheduledPartition::all_of(revision)? {
+            nervix_primitives::task::consume_budget().await;
+            expected.push(partition_key(&partition.subject));
+            self.install_scheduled_partition(&partition, &peers, local_node_id)
+                .await?;
         }
         self.move_stale_partition_services(domain, &expected);
         Ok(())
