@@ -62,7 +62,10 @@ fn a_release_after_one_waiter_left_and_another_joined() {
         };
         let leaving = node.clone();
         let leaving = spawn(async move {
+            // Shuttle picks the order of the tasks. An order of the branches drawn at random would
+            // end its exhaustive search.
             nervix_primitives::select! {
+                biased;
                 _ = leaving.follow() => {}
                 () = yield_now() => {}
             }
