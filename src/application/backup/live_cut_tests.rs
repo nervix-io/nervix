@@ -56,7 +56,12 @@ impl RunningDomain {
         let runtime = Runtime::with_environment(environment, RuntimeSettings::default())
             .assured("the fixture's runtime opens its state store");
         let (fixture, _consensus) = build_test_service_inner(true, None, runtime).await;
-        let owner = fixture.service.inner.consensus.local_node_id().clone();
+        let node = &fixture.service.inner;
+        // An owner archives only state that is assigned to it, and a node knows itself among the
+        // assigned ones only once it has joined its cluster.
+        node.runtime
+            .attach_remote_dispatcher(node.cluster.clone(), node.interconnect.clone());
+        let owner = node.consensus.local_node_id().clone();
         let running = Self {
             fixture,
             faults,
@@ -119,14 +124,19 @@ impl RunningDomain {
         self.faults.release_backup_copy(&self.domain, &self.owner);
     }
 
-    /// Takes the node's whole staging quota, so the owner can stage nothing while this is held.
-    async fn take_staging_room(&self) -> StagedSnapshotWriter {
-        self.service()
-            .inner
-            .runtime
-            .try_stage_artifact(DataPlaneSettings::default().snapshot_staging_bytes())
-            .await
-            .assured("the fixture stages nothing before its first capture")
+    /// Takes all that is free of the node's staging quota, so the owner can stage nothing while
+    /// this is held. The rows a relay last wrote can keep a part of the quota.
+    async fn take_staging_room(&self) -> Vec<StagedSnapshotWriter> {
+        let runtime = &self.service().inner.runtime;
+        let mut room = Vec::new();
+        let mut length = DataPlaneSettings::default().snapshot_staging_bytes();
+        while length > 0 {
+            while let Ok(writer) = runtime.try_stage_artifact(length).await {
+                room.push(writer);
+            }
+            length /= 2;
+        }
+        room
     }
 
     /// The coordination every staged section belongs to, and the section's path.
