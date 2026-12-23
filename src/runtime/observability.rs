@@ -635,6 +635,45 @@ impl Runtime {
             .describe_global_units(domain, "INGESTOR", &identifier, &units)
     }
 
+    /// What the live guests of each unit of `processor` this node executes hold now.
+    pub(crate) fn wasm_unit_guests_for(
+        &self,
+        domain: &DomainName,
+        processor: impl Into<ModelName>,
+    ) -> Vec<nervix_models::WasmUnitGuests> {
+        let processor = processor.into();
+        let Some(execution) = self.inner.executions.get(domain) else {
+            return Vec::new();
+        };
+        let entity = NodeRef::new(ModelKind::WasmProcessor, processor.clone());
+        let Some(scheduled) = execution.revision.nodes.get(&entity) else {
+            return Vec::new();
+        };
+        let dispatcher = self.inner.remote_dispatcher.load_full();
+        let local = dispatcher.as_deref().map(RemoteDispatcher::local_node_id);
+        let mut figures = Vec::new();
+        for unit in scheduled.units.keys().copied() {
+            if !Self::scheduled_unit_executes_locally(scheduled, unit, local) {
+                continue;
+            }
+            let key = super::wasm_processor::WasmGuestUnit {
+                domain: domain.clone(),
+                processor: processor.clone(),
+                unit,
+            };
+            let (guests, bytes) = match self.inner.wasm_guests.loaded(&key) {
+                Some(tally) => (tally.value().guests(), tally.value().bytes()),
+                None => (0, 0),
+            };
+            figures.push(nervix_models::WasmUnitGuests {
+                unit,
+                guests,
+                bytes,
+            });
+        }
+        figures
+    }
+
     /// Read the current generation's checkpoints without taking ownership or advancing their
     /// durability boundary. A prior generation still held during reset or handoff is excluded.
     pub(crate) fn inspect_wasm_processor_state_for(

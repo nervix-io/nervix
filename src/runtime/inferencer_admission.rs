@@ -302,12 +302,21 @@ impl<'a> InferencerAdmission<'a> {
                 version: self.resource_version,
                 file: self.file.to_owned(),
             })?;
+        let model = inferencer::ModelIdentity {
+            resource: id,
+            file: self.file.to_owned(),
+        };
         self.branch
             .remote_ack_timing
             .keep_alive_while_pending(
                 &*batch.acks,
-                self.session
-                    .load(self.branch.runtime.executor(), &path, self.prepared),
+                self.session.load(
+                    self.branch.runtime.executor(),
+                    &self.branch.runtime.inner.loaded_models,
+                    &model,
+                    &path,
+                    self.prepared,
+                ),
             )
             .await
             .change_context_lazy(|| InferencerAdmissionError::LoadModel {
