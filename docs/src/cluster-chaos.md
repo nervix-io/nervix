@@ -5352,7 +5352,7 @@ A few soak entries need explanation:
   Keep a WebSocket endpoint's connections through a statement that pauses and rebuilds its
   domain](https://app.clickup.com/t/1k5v1m7943w), on one node and on three, so a statement that cuts
   a WebSocket connection, fails a delivered message or loses one it had accepted cannot return
-  unnoticed. They join soak shards 12 and 5, the lightest, with 12 and 15 minutes. On a developer
+  unnoticed. They join soak shards 7 and 6, the lightest, with 12 and 15 minutes. On a developer
   worker, runs against the image of the base revision took 2 minutes 37 seconds on one node and
   3 minutes 45 seconds on three, without the verifier self-check. The first runs on the CI worker
   against the image of the fix measure them again.
