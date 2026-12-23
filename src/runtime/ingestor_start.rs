@@ -237,6 +237,57 @@ impl Runtime {
         retiring
     }
 
+    /// Ends the quiesce and the seats of each of `domain`'s ingestors whose copy here has stopped
+    /// and that gets no next one from the installed revision.
+    ///
+    /// The revision can lack the ingestor: a statement dropped it while a failed rebuild had left
+    /// the domain no execution to drop it from, so what it kept ends here as it does with a drop.
+    /// It can hold an ingestor that a statement dropped and that ran on only for a hostname, until
+    /// the rebuild ended its copy. The revision can also run an endpoint ingestor on other nodes
+    /// only. A request would then wait here for nothing, so its sender is refused and turns to a
+    /// node that runs the ingestor.
+    pub(super) fn retire_unassigned_ingestors(
+        &self,
+        domain: &DomainName,
+        local_node_id: &ClusterNodeName,
+    ) {
+        let revision = match self.inner.executions.get(domain) {
+            Some(execution) => execution.revision.clone(),
+            None => return,
+        };
+        for unit in self.quiescent_ingestor_units(domain) {
+            if self.inner.ingestors.contains_key(&unit) {
+                continue;
+            }
+            let ingestor = IngestorName::from(unit.entity.identifier());
+            let end = match revision.nodes.get(&unit.entity.node) {
+                None => IngestorQuiesceEnd::InputRetired,
+                Some(_) if revision.released_ingestors.contains(&unit.entity) => {
+                    IngestorQuiesceEnd::InputRetired
+                }
+                Some(node)
+                    if Self::scheduled_unit_executes_locally(
+                        node,
+                        unit.unit,
+                        Some(local_node_id),
+                    ) =>
+                {
+                    continue;
+                }
+                Some(_) => {
+                    let outlives_its_copies = self
+                        .ingestor_quiesce_control(domain, &ingestor, unit.unit)
+                        .is_some_and(|control| control.outlives_its_copies());
+                    if !outlives_its_copies {
+                        continue;
+                    }
+                    IngestorQuiesceEnd::Stopped
+                }
+            };
+            self.remove_ingestor_quiescence(domain, &ingestor, unit.unit, end);
+        }
+    }
+
     pub(super) async fn start_missing_domain_ingestors(
         &self,
         domain: &DomainName,
@@ -439,6 +490,12 @@ impl Runtime {
         if enforced {
             cut.cancel();
         }
+        // A route that waits for the owner of a branch's partition takes no input, and a source
+        // with input for it does not end. So each route learns how it ends before the sources are
+        // waited for.
+        for route in &parametrized {
+            route.begin_stop(route_stop);
+        }
         // Every source's tasks end by closing it, so an endpoint source has unbound its routes by
         // the time they have been awaited. They are waited for with no limit of their own, also
         // when an enforced stop cut what the source had in hand and ends the unit's routes at once:
@@ -449,8 +506,10 @@ impl Runtime {
             nervix_primitives::task::consume_budget().await;
             Self::await_shutdown_task(task, source_wait, domain, Some(ingestor), "ingestor").await;
         }
-        if route_stop == RouteStop::Finish
-            && let Some(intake) = endpoint_intake
+        // The intake holds the routes' senders, so either end of it releases them here, before the
+        // routes stop.
+        if let Some(intake) = endpoint_intake
+            && route_stop != RouteStop::Now
         {
             // A request can still be using the intake the source just unpublished. Keep
             // its routes alive until that handoff ends, under the operation's existing limit.
@@ -499,11 +558,13 @@ impl Runtime {
         if unit == Unit::SINGLE {
             self.uninstall_client_execution(domain, ingestor);
         }
+        // What a pause kept is the next copy's to deliver, and so is all an endpoint's ingestor
+        // keeps, whose requests go on reaching its quiesce while no copy runs.
         if self
             .ingestor_quiesce_control(domain, ingestor, unit)
-            .is_some_and(|control| !control.is_quiesced())
+            .is_some_and(|control| !control.is_quiesced() && !control.outlives_its_copies())
         {
-            self.remove_ingestor_quiescence(domain, ingestor, unit);
+            self.remove_ingestor_quiescence(domain, ingestor, unit, IngestorQuiesceEnd::Stopped);
         }
         if self
             .inner

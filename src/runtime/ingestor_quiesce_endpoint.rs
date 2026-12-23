@@ -3,9 +3,9 @@
 //! Layer: data plane.
 //! - **Owns.** Whether a request goes in live, waits or is kept in the pause buffer, or is
 //!   refused with the delay the mode declares, for a running copy of the ingestor and for the
-//!   stand-in a copy leaves when it stops inside the quiesce; that a request let in live counts
-//!   among its ingestor's work from before that decision; and the availability a route checks
-//!   before it reads a body.
+//!   stand-in that has its seat while none runs; that a request let in live counts among its
+//!   ingestor's work from before that decision; and the availability a route checks before it
+//!   reads a body.
 //! - **Depends on.** The ingestor's quiesce control, its pause buffer, its work counts and the
 //!   endpoint's pause replies.
 //! - **Must not know.** Transports, routes, decoding, or how a kept request is delivered.
@@ -39,11 +39,32 @@ pub(in crate::runtime) enum EndpointPauseIntake<'a> {
     },
 }
 
+impl IngestorQuiesceHandling {
+    /// Whether this handling keeps a new endpoint request, or the retry delay its refusal names.
+    fn endpoint_availability(self) -> Result<(), Option<Duration>> {
+        if let Self::EndpointBuffer { .. } = self {
+            return Ok(());
+        }
+        Err(self.retry_after())
+    }
+}
+
+impl IngestorQuiesceEnd {
+    /// Why a request the ended quiesce did not deliver is refused.
+    fn refusal(self) -> EndpointAdmissionRefusal {
+        match self {
+            Self::Stopped => EndpointAdmissionRefusal::IntakeEnded,
+            Self::InputRetired => EndpointAdmissionRefusal::InputRetired,
+        }
+    }
+}
+
 impl IngestorQuiesceControl {
     /// Decides admission for a complete request, which counts among its ingestor's `work` when it
     /// goes in live. The live path only reads the pause publication and the retained count, and
     /// counts the request. Retention rechecks its decision under the queue lock so a request
-    /// arriving during replay cannot jump over the queue.
+    /// arriving during replay cannot jump over the queue. A `frame` whose connection reads ahead
+    /// is delivered only while the connection has not called it off.
     pub(in crate::runtime) fn pause_endpoint(
         &self,
         work: &Arc<NodeQuiesceCounters>,
@@ -51,6 +72,7 @@ impl IngestorQuiesceControl {
         metadata: IngestMetadataRow<'_>,
         observed_at: Timestamp,
         deadline: Option<nervix_primitives::time::Instant>,
+        frame: Option<&EndpointFramePause>,
     ) -> EndpointPauseIntake<'_> {
         let mut decision = self.decision();
         if self.buffered_records.load(Ordering::SeqCst) == 0
@@ -72,7 +94,12 @@ impl IngestorQuiesceControl {
             BufferedIngestMetadata::retain(&metadata),
             observed_at,
         );
-        self.retain_endpoint(payload, deadline, EndpointRetention::LiveWhenOpen { work })
+        self.retain_endpoint(
+            payload,
+            deadline,
+            frame,
+            EndpointRetention::LiveWhenOpen { work },
+        )
     }
 
     /// Counts a request that nothing waits ahead of among its ingestor's `work` when `decision`
@@ -103,20 +130,18 @@ impl IngestorQuiesceControl {
         }
     }
 
-    /// Decides a complete request that reached this ingestor through the stand-in a copy of it left
-    /// when the copy stopped while this quiesce was engaged. Nothing is let in live, since no copy
-    /// runs behind a stand-in. While the quiesce holds, the mode decides as it does for any request.
-    /// Once it has ended, a request that `carries_over` to the ingestor's next copy, as an HTTP
-    /// request does, waits in the pause buffer until that copy delivers it, under the declared
-    /// `BUFFER` bound or the declared refusal; anything else is refused as an ended intake refuses
-    /// it, so a WebSocket connection reaches the next copy anew.
+    /// Decides a complete request that reached this ingestor through the stand-in that has its seat
+    /// while no copy of it runs. Nothing is let in live. While the quiesce holds, the mode decides
+    /// as it does for any request. While it is open, a request waits in the pause buffer until the
+    /// ingestor's next copy delivers it, under the declared `BUFFER` bound, or is refused as the
+    /// mode declares.
     pub(in crate::runtime) fn hold_endpoint(
         &self,
         payload: &[u8],
         metadata: IngestMetadataRow<'_>,
         observed_at: Timestamp,
         deadline: Option<nervix_primitives::time::Instant>,
-        carries_over: bool,
+        frame: Option<&EndpointFramePause>,
     ) -> EndpointPauseIntake<'_> {
         match self.decision() {
             IngestorQuiesceDecision::Quiesced { handling, .. }
@@ -128,13 +153,6 @@ impl IngestorQuiesceControl {
                     retry_after: handling.retry_after(),
                 };
             }
-            IngestorQuiesceDecision::Open if !carries_over => {
-                self.record_rejected(1);
-                return EndpointPauseIntake::Refused {
-                    cause: EndpointAdmissionRefusal::IntakeEnded,
-                    retry_after: None,
-                };
-            }
             _ => {}
         }
         let payload = BufferedIngestPayload::new(
@@ -142,7 +160,7 @@ impl IngestorQuiesceControl {
             BufferedIngestMetadata::retain(&metadata),
             observed_at,
         );
-        self.retain_endpoint(payload, deadline, EndpointRetention::ForNextCopy)
+        self.retain_endpoint(payload, deadline, frame, EndpointRetention::ForNextCopy)
     }
 
     /// The `MAX SIZE` of the `BUFFER` this ingestor declares, or `None` when it declares another
@@ -160,12 +178,13 @@ impl IngestorQuiesceControl {
         &self,
         payload: BufferedIngestPayload,
         deadline: Option<nervix_primitives::time::Instant>,
+        frame: Option<&EndpointFramePause>,
         retention: EndpointRetention<'_>,
     ) -> EndpointPauseIntake<'_> {
         let mut buffer = self.buffer.lock();
-        if buffer.endpoint().ended {
+        if let Some(end) = buffer.endpoint().ended {
             return EndpointPauseIntake::Refused {
-                cause: EndpointAdmissionRefusal::IntakeEnded,
+                cause: end.refusal(),
                 retry_after: None,
             };
         }
@@ -206,7 +225,16 @@ impl IngestorQuiesceControl {
             IngestorQuiesceDecision::Quiesced {
                 handling: IngestorQuiesceHandling::EndpointBuffer { max_size, response },
                 ..
-            } => (max_size, response),
+            } => {
+                // Only a request that is owed its delivery's outcome has a deadline. The intake that
+                // let it in answers, so it waits even when the ingestor has declared since that
+                // its buffer answers at once.
+                let response = match deadline {
+                    Some(_) => EndpointPauseResponse::AfterResume,
+                    None => response,
+                };
+                (max_size, response)
+            }
             IngestorQuiesceDecision::Quiesced { handling, .. } => {
                 self.record_rejected(1);
                 return EndpointPauseIntake::Refused {
@@ -236,7 +264,7 @@ impl IngestorQuiesceControl {
                 buffer.account(bytes);
                 let queue = buffer.endpoint();
                 let id = queue.begin_waiting();
-                let (reply, wait) = EndpointPauseReply::channel(self, id, bytes, deadline);
+                let (reply, wait) = EndpointPauseReply::channel(self, id, bytes, deadline, frame);
                 queue.push_awaited(id, payload, Some(reply));
                 EndpointPauseIntake::Waiting(wait)
             }
@@ -258,16 +286,38 @@ impl IngestorQuiesceControl {
         self.changed.notify_waiters();
     }
 
+    /// Why a request that waited here is refused when nothing delivers it any more. A quiesce that
+    /// has not ended for good lost it to the end of the ingestor's intake on this node.
+    pub(in crate::runtime) fn undelivered_refusal(&self) -> EndpointAdmissionRefusal {
+        let ended = self.buffer.lock().endpoint().ended;
+        match ended {
+            Some(end) => end.refusal(),
+            None => EndpointAdmissionRefusal::IntakeEnded,
+        }
+    }
+
     /// Whether this ingestor's quiesce lets a new endpoint request in now, or the retry delay its
     /// refusal names. Nothing is counted, so a request answered elsewhere is not counted twice.
     pub(in crate::runtime) fn endpoint_availability(&self) -> Result<(), Option<Duration>> {
-        let IngestorQuiesceDecision::Quiesced { handling, .. } = self.decision() else {
-            return Ok(());
-        };
-        if let IngestorQuiesceHandling::EndpointBuffer { .. } = handling {
-            return Ok(());
+        match self.decision() {
+            IngestorQuiesceDecision::Open => Ok(()),
+            IngestorQuiesceDecision::Quiesced { handling, .. } => handling.endpoint_availability(),
         }
-        Err(handling.retry_after())
+    }
+
+    /// Whether the stand-in of this ingestor can keep a new endpoint request for the next copy now,
+    /// or the retry delay its refusal names. The declared mode answers for as long as no copy runs,
+    /// so also while the quiesce is open. Nothing is counted, as [`Self::endpoint_availability`]
+    /// counts nothing.
+    pub(in crate::runtime) fn stand_in_availability(&self) -> Result<(), Option<Duration>> {
+        let published = self.published.load();
+        let handling = match published.decision {
+            IngestorQuiesceDecision::Open => {
+                IngestorQuiesceHandling::declared_by(&published.modes.active)
+            }
+            IngestorQuiesceDecision::Quiesced { handling, .. } => handling,
+        };
+        handling.endpoint_availability()
     }
 
     /// Admits a new endpoint request as [`Self::endpoint_availability`] decides, counting a

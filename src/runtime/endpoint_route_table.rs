@@ -1,19 +1,20 @@
-//! Published server endpoint definitions and ingestor intake lifetimes.
+//! Published server endpoint definitions, ingestors' seats on them, and intake lifetimes.
 //!
 //! Layer: data plane.
-//! - **Owns.** Whole-table endpoint publication, the exact lifetime of each bound intake, the
-//!   hostnames whose previous owners go on answering until the next ones do, and the routes that
-//!   stay as they are while a domain does not run the revision.
+//! - **Owns.** Whole-table endpoint publication, the seat each ingestor has on a route, which its
+//!   sources take in turn, the exact lifetime of each bound intake, the hostnames whose previous
+//!   owners go on answering until the next ones do, and the routes that stay as they are while a
+//!   domain does not run the revision.
 //! - **Depends on.** Typed domain identities, prepared endpoint metadata, the hostnames a plan holds,
 //!   what a pass that failed left as it was, and publication primitives.
 //! - **Must not know.** Decoding, request transport, graph planning, or ingestor task scheduling.
 //!
-//! What a route publishes and which intakes it reaches are two facts. A domain's execution declares
-//! the routes, and a revision publishes the declarations of every domain at once. An ingestor binds
-//! its intake whenever it starts and ends it whenever it stops. The table keeps every lifetime that
-//! can still admit a request, on a published route or not, and derives from both what a request
-//! reaches. No route therefore keeps an intake its declaration no longer names, and no teardown,
-//! retry or called-off stop brings a declaration back that the installed revision does not make.
+//! What a route publishes and which ingestors it reaches are two facts. A domain's execution declares
+//! the routes, and a revision publishes the declarations of every domain at once. An ingestor takes
+//! its seats when its first source binds, and gives them up when it ends. The table keeps every seat
+//! an ingestor goes on with, on a published route or not, and derives from both what a request
+//! reaches. No route therefore keeps a seat its declaration no longer names, and no teardown, retry
+//! or called-off stop brings a declaration back that the installed revision does not make.
 
 #![cfg_attr(
     nervix_lint,
@@ -26,24 +27,23 @@ use std::{
 };
 
 use ahash::{HashMap, HashMapExt as _};
+use meticulous::OptionExt as _;
 use nervix_connector_websockets::CompiledSignalingProtocol;
 use nervix_primitives::{
-    publication::{ArcSwap, ArcSwapOption, Guard},
-    sync::{
-        Arc, CancellationToken, StdArc,
-        atomic::{AtomicU64, Ordering},
-    },
+    publication::{ArcSwap, Guard},
+    sync::{Arc, CancellationToken, StdArc, blocking::Mutex},
     task::{TaskTracker, TaskTrackerToken},
 };
 use sorted_vec::SortedVec;
 
 use super::{
     DomainName, DomainNodeRef, EndpointType, HttpRouteKey, RoutedEndpoint,
-    endpoint::normalize_http_host,
+    endpoint::normalize_http_host, endpoint_acknowledgement::EndpointReplies,
 };
 use crate::registry::{HeldHostname, UnfinishedPass};
 
-/// A source's identity and optional intake stay shared across every published route it binds.
+/// The intake of one source of an ingestor, or of the stand-in such a source leaves, shared by
+/// every seat it takes.
 pub(super) struct EndpointBinding<T> {
     inner: Arc<EndpointBindingLifetime<T>>,
 }
@@ -54,22 +54,13 @@ struct EndpointBindingLifetime<T> {
         nervix::identity(node, reason = "endpoint intake belongs to this domain node")
     )]
     identity: DomainNodeRef,
-    /// When the route table created this lifetime, relative to every other it created. A route
-    /// keeps its bindings in this order, so a binding that a later publication puts on a route
-    /// again takes its place there, and the first failure of a request stays the one of the
-    /// earliest binding.
-    sequence: u64,
-    intake: ArcSwapOption<T>,
+    intake: T,
+    /// Whether this lifetime stands in for an ingestor between two of its sources. It admits
+    /// requests only into the ingestor's quiesce, and the next source takes its seats when it
+    /// binds.
+    stands_in: bool,
     handoffs: TaskTracker,
     interrupted: CancellationToken,
-    /// Whether this lifetime stands in for an ingestor whose source stopped while the ingestor's
-    /// quiesce was engaged. It admits requests only into that quiesce, and the ingestor's next
-    /// source replaces it on every route when it binds.
-    stands_in: bool,
-    /// The stand-in this lifetime handed over to when its source stopped while its ingestor's
-    /// quiesce was engaged. Set before this lifetime ends, and never cleared, so a request that
-    /// still holds it reaches the stand-in.
-    successor: ArcSwapOption<EndpointBinding<T>>,
 }
 
 impl<T> Clone for EndpointBinding<T> {
@@ -80,72 +71,53 @@ impl<T> Clone for EndpointBinding<T> {
     }
 }
 
-/// Bindings compare by their creation sequence, which the one route table that creates them makes
-/// unique, so equal bindings are the same lifetime.
-impl<T> PartialEq for EndpointBinding<T> {
-    fn eq(&self, other: &Self) -> bool {
-        self.inner.sequence == other.inner.sequence
-    }
-}
-
-impl<T> Eq for EndpointBinding<T> {}
-
-impl<T> PartialOrd for EndpointBinding<T> {
-    fn partial_cmp(&self, other: &Self) -> Option<Comparison> {
-        Some(self.cmp(other))
-    }
-}
-
-impl<T> Ord for EndpointBinding<T> {
-    fn cmp(&self, other: &Self) -> Comparison {
-        self.inner.sequence.cmp(&other.inner.sequence)
-    }
-}
-
 impl<T> EndpointBinding<T> {
+    /// The intake of a source of `identity`.
+    fn source(identity: DomainNodeRef, intake: T) -> Self {
+        Self {
+            inner: Arc::new(EndpointBindingLifetime {
+                identity,
+                intake,
+                stands_in: false,
+                handoffs: TaskTracker::new(),
+                interrupted: CancellationToken::new(),
+            }),
+        }
+    }
+
+    /// The stand-in of `source`, which admits through `intake`.
+    fn stand_in_for(source: &Self, intake: T) -> Self {
+        Self {
+            inner: Arc::new(EndpointBindingLifetime {
+                identity: source.identity().clone(),
+                intake,
+                stands_in: true,
+                handoffs: TaskTracker::new(),
+                interrupted: CancellationToken::new(),
+            }),
+        }
+    }
+
     pub(super) fn identity(&self) -> &DomainNodeRef {
         &self.inner.identity
     }
 
-    /// Looks at the published intake for readiness and request metadata: this lifetime's own while
-    /// its source runs, the stand-in's once the source stopped inside its ingestor's quiesce, and
-    /// none once it ended any other way.
-    pub(super) fn intake(&self) -> Guard<Option<StdArc<T>>> {
-        let intake = self.inner.intake.load();
-        if intake.is_some() {
-            return intake;
-        }
-        match &*self.inner.successor.load() {
-            Some(stand_in) => stand_in.intake(),
-            None => intake,
-        }
+    /// The intake, which whoever holds this lifetime keeps past the end of its admission.
+    pub(super) fn intake(&self) -> &T {
+        &self.inner.intake
     }
 
-    /// Borrows the intake until this request finishes its handoff. The tracker counts the token
-    /// before checking its closed bit, so a close either counts this handoff or refuses it. A
-    /// lifetime that handed over to a stand-in names it before it closes, so a request this
-    /// lifetime refuses then borrows from the stand-in, which never hands over in its turn.
-    pub(super) fn borrow_for_handoff(
-        &self,
-    ) -> Option<(Guard<Option<StdArc<T>>>, TaskTrackerToken)> {
-        let intake = self.inner.intake.load();
-        if intake.is_some() {
-            let handoff = self.inner.handoffs.token();
-            if !self.inner.handoffs.is_closed() {
-                return Some((intake, handoff));
-            }
-        }
-        self.inner.successor.load().as_ref()?.borrow_for_handoff()
+    /// Whether this lifetime still admits requests.
+    pub(super) fn admits(&self) -> bool {
+        !self.inner.handoffs.is_closed()
     }
 
-    /// Whether this lifetime stands in for an ingestor whose source stopped inside its quiesce.
-    fn stands_in(&self) -> bool {
-        self.inner.stands_in
+    fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     fn close_admission(&self) {
         self.inner.handoffs.close();
-        self.inner.intake.store(None);
     }
 
     /// The source closed admission. Wait for the requests that already borrowed its intake.
@@ -158,25 +130,268 @@ impl<T> EndpointBinding<T> {
         self.close_admission();
         self.inner.interrupted.cancel();
     }
+}
 
-    /// Whether this source lifetime ended, after which no route publishes it again.
-    fn has_ended(&self) -> bool {
-        self.inner.intake.load().is_none()
+/// Who has a seat, and so what becomes of a request or a frame that reaches it.
+enum SeatOccupancy<T> {
+    /// A source of the ingestor, or its stand-in, takes requests and frames.
+    Taken(EndpointBinding<T>),
+    /// The ingestor goes on at another seat of the same route, on terms this seat's connections did
+    /// not open with: its next source replies to frames otherwise, or the route signals otherwise.
+    /// Such a connection closes, so its client opens one that reaches the ingestor there. A request
+    /// already on its way here still reaches the ingestor `through` the intake that had the seat.
+    Reseated { through: EndpointBinding<T> },
+    /// The ingestor's next source reads other routes. A request already on its way here still
+    /// reaches the ingestor's quiesce `through` its stand-in, and nothing takes a frame here.
+    Departed { through: EndpointBinding<T> },
+    /// The ingestor ended here, so nothing takes what reaches the seat.
+    Vacated,
+}
+
+/// What a client finds at a seat: what lets it through, or why nothing takes what it sends.
+pub(super) enum SeatAdmission<A> {
+    Through(A),
+    /// The ingestor goes on at another seat of the route, which only a connection opened since
+    /// reaches.
+    Reseated,
+    Ended,
+}
+
+impl<T> SeatOccupancy<T> {
+    /// What a `client` finds here, whether or not the intake it names has closed since. A request
+    /// asks once, so any intake of the ingestor may take it. A connection stays, so it goes on only
+    /// where it opened.
+    fn admission(&self, client: EndpointType) -> SeatAdmission<&EndpointBinding<T>> {
+        match (self, client) {
+            (Self::Taken(binding), EndpointType::Http | EndpointType::Websockets)
+            | (
+                Self::Reseated { through: binding } | Self::Departed { through: binding },
+                EndpointType::Http,
+            ) => SeatAdmission::Through(binding),
+            (Self::Reseated { .. }, EndpointType::Websockets) => SeatAdmission::Reseated,
+            (Self::Departed { .. }, EndpointType::Websockets)
+            | (Self::Vacated, EndpointType::Http | EndpointType::Websockets) => {
+                SeatAdmission::Ended
+            }
+        }
+    }
+}
+
+/// Keeps the intake that had a seat for whoever found it there, also after the seat changed hands.
+pub(super) struct EndpointIntakeLease<T> {
+    occupancy: Guard<StdArc<SeatOccupancy<T>>>,
+}
+
+impl<T> EndpointIntakeLease<T> {
+    fn binding(&self) -> &EndpointBinding<T> {
+        match &**self.occupancy {
+            SeatOccupancy::Taken(binding)
+            | SeatOccupancy::Reseated { through: binding }
+            | SeatOccupancy::Departed { through: binding } => binding,
+            SeatOccupancy::Vacated => unreachable!("a lease is taken from a seat with an intake"),
+        }
     }
 
-    /// Whether this is a stand-in of `identity`.
-    fn stands_in_for(&self, identity: &DomainNodeRef) -> bool {
-        self.stands_in() && self.identity() == identity
+    pub(super) fn intake(&self) -> &T {
+        self.binding().intake()
     }
 
-    /// Whether this is a source of the same identity as `binding`, other than `binding` itself.
-    fn is_other_source_of(&self, binding: &Self) -> bool {
-        !self.stands_in() && self.identity() == binding.identity() && self != binding
-    }
-
-    /// Resolves if an enforced end interrupts this exact lifetime.
+    /// Resolves if an enforced end interrupts the exact lifetime of this intake.
     pub(super) async fn interrupted(&self) {
-        self.inner.interrupted.cancelled().await;
+        self.binding().inner.interrupted.cancelled().await;
+    }
+}
+
+/// The intake one request or frame borrowed from a seat.
+pub(super) struct EndpointHandoff<T> {
+    pub(super) lease: EndpointIntakeLease<T>,
+    /// Keeps the intake's graceful end waiting until the borrower handed its records over.
+    pub(super) token: TaskTrackerToken,
+}
+
+/// The seat one ingestor has on one route. Its sources take the seat in turn, with a stand-in
+/// between two of them, so a request or a connection that holds the seat keeps reaching the
+/// ingestor while a statement replaces its source.
+pub(super) struct EndpointSeat<T> {
+    inner: Arc<EndpointSeatState<T>>,
+}
+
+struct EndpointSeatState<T> {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::identity(node, reason = "a seat belongs to the ingestor of this domain node")
+    )]
+    identity: DomainNodeRef,
+    /// When the route table created this seat, relative to every other it created. A route keeps
+    /// its seats in this order, so an ingestor keeps its place through its next sources, and a seat
+    /// that a later publication puts on a route again takes its place there. The first failure of a
+    /// request therefore stays the one of the earliest seat.
+    sequence: u64,
+    /// How the ingestor replies to the frames it takes here. A source that replies otherwise takes
+    /// another seat, so this holds for as long as a connection has the seat.
+    replies: EndpointReplies,
+    /// Written only by the change of the route table whose turn it is.
+    occupancy: ArcSwap<SeatOccupancy<T>>,
+}
+
+impl<T> Clone for EndpointSeat<T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+/// Seats compare by their creation sequence, which the one route table that creates them makes
+/// unique, so equal seats are the same seat.
+impl<T> PartialEq for EndpointSeat<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.inner.sequence == other.inner.sequence
+    }
+}
+
+impl<T> Eq for EndpointSeat<T> {}
+
+impl<T> PartialOrd for EndpointSeat<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<Comparison> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<T> Ord for EndpointSeat<T> {
+    fn cmp(&self, other: &Self) -> Comparison {
+        self.inner.sequence.cmp(&other.inner.sequence)
+    }
+}
+
+impl<T> EndpointSeat<T> {
+    pub(super) fn identity(&self) -> &DomainNodeRef {
+        &self.inner.identity
+    }
+
+    /// Looks at the intake a `client` goes through here now, without counting as one of its
+    /// handoffs. A source gives its seats up before it closes, so one found closed is read again
+    /// until the seat names who followed it.
+    pub(super) fn lease(&self, client: EndpointType) -> SeatAdmission<EndpointIntakeLease<T>> {
+        let mut occupancy = self.inner.occupancy.load();
+        loop {
+            match occupancy.admission(client) {
+                SeatAdmission::Through(binding) if binding.admits() => {
+                    return SeatAdmission::Through(EndpointIntakeLease { occupancy });
+                }
+                SeatAdmission::Through(_) => {}
+                SeatAdmission::Reseated => return SeatAdmission::Reseated,
+                SeatAdmission::Ended => return SeatAdmission::Ended,
+            }
+            let next = self.inner.occupancy.load();
+            if StdArc::ptr_eq(&occupancy, &next) {
+                // An enforced stop interrupted the source, which gives its seats up as it closes.
+                return SeatAdmission::Ended;
+            }
+            occupancy = next;
+        }
+    }
+
+    /// Borrows the intake a `client` goes through here until its request or frame finishes its
+    /// handoff. The tracker counts the token before its closed bit is checked, so a close either
+    /// counts this handoff or refuses it, and what it refuses reaches whoever has the seat next.
+    fn borrow_for_handoff(&self, client: EndpointType) -> SeatAdmission<EndpointHandoff<T>> {
+        loop {
+            let lease = match self.lease(client) {
+                SeatAdmission::Through(lease) => lease,
+                SeatAdmission::Reseated => return SeatAdmission::Reseated,
+                SeatAdmission::Ended => return SeatAdmission::Ended,
+            };
+            let token = lease.binding().inner.handoffs.token();
+            if lease.binding().admits() {
+                return SeatAdmission::Through(EndpointHandoff { lease, token });
+            }
+        }
+    }
+
+    fn occupy(&self, occupancy: SeatOccupancy<T>) {
+        self.inner.occupancy.store(StdArc::new(occupancy));
+    }
+
+    /// The intake that has this seat, if one does.
+    fn occupant(&self) -> Option<EndpointBinding<T>> {
+        match &**self.inner.occupancy.load() {
+            SeatOccupancy::Taken(binding) => Some(binding.clone()),
+            SeatOccupancy::Reseated { .. }
+            | SeatOccupancy::Departed { .. }
+            | SeatOccupancy::Vacated => None,
+        }
+    }
+
+    /// The stand-in that has this seat, if one does.
+    fn stand_in(&self) -> Option<EndpointBinding<T>> {
+        match self.occupant() {
+            Some(binding) if binding.inner.stands_in => Some(binding),
+            Some(_) | None => None,
+        }
+    }
+
+    /// The source that has this seat, if one does.
+    fn source(&self) -> Option<EndpointBinding<T>> {
+        match self.occupant() {
+            Some(binding) if !binding.inner.stands_in => Some(binding),
+            Some(_) | None => None,
+        }
+    }
+
+    /// Whether a source that still admits requests has this seat.
+    pub(super) fn answers(&self) -> bool {
+        match self.source() {
+            Some(source) => source.admits(),
+            None => false,
+        }
+    }
+
+    fn is_taken_by(&self, source: &EndpointBinding<T>) -> bool {
+        self.source().is_some_and(|current| current.is(source))
+    }
+
+    /// Whether another source of the same ingestor as `source` has this seat.
+    fn is_taken_by_other_than(&self, source: &EndpointBinding<T>) -> bool {
+        self.identity() == source.identity()
+            && self.source().is_some_and(|current| !current.is(source))
+    }
+
+    /// Ends this seat, and interrupts the source that has it with every request that still depends
+    /// on it. A stand-in only loses this seat, since it may keep its ingestor's others.
+    fn end(&self) {
+        if let Some(source) = self.vacate() {
+            source.interrupt();
+        }
+    }
+
+    /// Ends this seat, and returns the source that had it, if one did.
+    fn vacate(&self) -> Option<EndpointBinding<T>> {
+        let source = self.source();
+        self.occupy(SeatOccupancy::Vacated);
+        source
+    }
+}
+
+/// A seat its ingestor gives up for another one. Whoever holds it learns so once the table that
+/// lists the other is published.
+struct LeftSeat<T> {
+    seat: EndpointSeat<T>,
+    /// What a request already on its way to the seat still goes through.
+    through: EndpointBinding<T>,
+}
+
+impl<T> LeftSeat<T> {
+    /// The ingestor goes on at another seat of this route.
+    fn reseat(self) {
+        let Self { seat, through } = self;
+        seat.occupy(SeatOccupancy::Reseated { through });
+    }
+
+    /// The ingestor goes on at other routes.
+    fn depart(self) {
+        let Self { seat, through } = self;
+        seat.occupy(SeatOccupancy::Departed { through });
     }
 }
 
@@ -185,7 +400,7 @@ pub(crate) struct EndpointIntakeRoute<T> {
     definitions: BTreeMap<DomainName, RoutedEndpoint>,
     selected: RoutedEndpoint,
     /// In the order the route table created them.
-    bindings: SortedVec<EndpointBinding<T>>,
+    seats: SortedVec<EndpointSeat<T>>,
 }
 
 impl<T> Clone for EndpointIntakeRoute<T> {
@@ -193,7 +408,7 @@ impl<T> Clone for EndpointIntakeRoute<T> {
         Self {
             definitions: self.definitions.clone(),
             selected: self.selected.clone(),
-            bindings: self.bindings.clone(),
+            seats: self.seats.clone(),
         }
     }
 }
@@ -204,14 +419,44 @@ impl<T> EndpointIntakeRoute<T> {
     }
 
     pub(crate) fn signaling_protocol(&self) -> Option<&Arc<CompiledSignalingProtocol>> {
-        self.selected.kind.signaling_protocol()
+        let installed = self.selected.kind.signaling_protocol()?;
+        Some(installed.compiled())
     }
 
-    pub(super) fn bindings(&self) -> &[EndpointBinding<T>] {
-        &self.bindings
+    pub(super) fn seats(&self) -> &[EndpointSeat<T>] {
+        &self.seats
     }
 
-    /// The route `definitions` declare, which reaches no intake yet. None when nothing declares it.
+    /// Borrows, for one request or frame of a client that holds this route, the intake of every
+    /// ingestor that still takes it. An ingestor that ended here takes no part, so the others decide
+    /// what the client is told. Nothing is borrowed for a connection that no longer has what it
+    /// opened with: one of its ingestors goes on where the connection does not reach it, or the last
+    /// one that answered its frames ended. It closes, and its client sends the frame again on a
+    /// connection that reaches every ingestor.
+    pub(super) fn borrow_for_handoff(&self) -> Vec<EndpointHandoff<T>> {
+        let client = self.endpoint_type();
+        let mut handoffs = Vec::with_capacity(self.seats.len());
+        let mut answers_remain = false;
+        let mut answers_ended = false;
+        for seat in &self.seats {
+            let answers = seat.inner.replies == EndpointReplies::Acknowledged;
+            match seat.borrow_for_handoff(client) {
+                SeatAdmission::Through(handoff) => {
+                    answers_remain |= answers;
+                    handoffs.push(handoff);
+                }
+                SeatAdmission::Ended => answers_ended |= answers,
+                SeatAdmission::Reseated => return Vec::new(),
+            }
+        }
+        match client {
+            EndpointType::Websockets if answers_ended && !answers_remain => Vec::new(),
+            EndpointType::Websockets | EndpointType::Http => handoffs,
+        }
+    }
+
+    /// The route `definitions` declare, which reaches no ingestor yet. None when nothing declares
+    /// it.
     fn declared(definitions: BTreeMap<DomainName, RoutedEndpoint>) -> Option<Self> {
         // WebSocket routing takes precedence when domains publish both transport kinds. Among
         // definitions of that kind, domain order makes signaling selection deterministic.
@@ -226,7 +471,7 @@ impl<T> EndpointIntakeRoute<T> {
         Some(Self {
             definitions,
             selected,
-            bindings: SortedVec::new(),
+            seats: SortedVec::new(),
         })
     }
 }
@@ -297,7 +542,7 @@ impl HostDefinitions {
     }
 }
 
-/// Every published route by host and path, with the intakes each reaches.
+/// Every published route by host and path, with the seats of the ingestors each reaches.
 struct PublishedHosts<T> {
     hosts: HashMap<String, HashMap<String, Arc<EndpointIntakeRoute<T>>>>,
 }
@@ -323,15 +568,16 @@ impl<T> PublishedHosts<T> {
         self.hosts.get(host)?.get(path)
     }
 
-    /// Whether the route of `key` publishes a definition of `domain`.
-    fn declares(&self, key: &HttpRouteKey, domain: &DomainName) -> bool {
-        match self.route(&key.host, &key.path) {
-            Some(route) => route.definitions.contains_key(domain),
-            None => false,
-        }
+    fn route_mut(&mut self, key: &HttpRouteKey) -> Option<&mut Arc<EndpointIntakeRoute<T>>> {
+        self.hosts.get_mut(&key.host)?.get_mut(&key.path)
     }
 
-    /// Publishes `definitions` as the whole route set of `host`, which reaches no intake yet. A
+    /// What `domain` declares on the published route of `key`.
+    fn definition(&self, key: &HttpRouteKey, domain: &DomainName) -> Option<&RoutedEndpoint> {
+        self.route(&key.host, &key.path)?.definitions.get(domain)
+    }
+
+    /// Publishes `definitions` as the whole route set of `host`, which reaches no ingestor yet. A
     /// host without a definition is not published.
     fn declare(&mut self, host: &str, definitions: HostDefinitions) {
         let mut paths = HashMap::with_capacity(definitions.paths.len());
@@ -347,35 +593,23 @@ impl<T> PublishedHosts<T> {
         }
     }
 
-    /// Puts `lifetime` on the route of `key` if the route publishes a definition of its domain.
-    fn attach(&mut self, key: &HttpRouteKey, lifetime: &BoundLifetime<T>) {
-        if !self.declares(key, &lifetime.binding.identity().domain) {
-            return;
+    /// Puts `seat` on the published route of `key`, in its place among the route's seats.
+    fn attach(&mut self, key: &HttpRouteKey, seat: &EndpointSeat<T>) {
+        if let Some(route) = self.route_mut(key) {
+            Arc::make_mut(route).seats.insert(seat.clone());
         }
-        if let Some(paths) = self.hosts.get_mut(&key.host)
-            && let Some(route) = paths.get_mut(&key.path)
+    }
+
+    /// Takes `seat` off the route of `key`, if it is on it.
+    fn detach(&mut self, key: &HttpRouteKey, seat: &EndpointSeat<T>) {
+        if let Some(route) = self.route_mut(key)
+            && route.seats.binary_search(seat).is_ok()
         {
-            Arc::make_mut(route)
-                .bindings
-                .insert(lifetime.binding.clone());
+            Arc::make_mut(route).seats.remove_item(seat);
         }
     }
 
-    /// Takes `lifetime` off every route it is on.
-    fn detach(&mut self, lifetime: &BoundLifetime<T>) {
-        for key in lifetime.keys.iter() {
-            if let Some(paths) = self.hosts.get_mut(&key.host)
-                && let Some(route) = paths.get_mut(&key.path)
-                && route.bindings().contains(&lifetime.binding)
-            {
-                Arc::make_mut(route)
-                    .bindings
-                    .retain(|binding| binding != &lifetime.binding);
-            }
-        }
-    }
-
-    /// Takes every definition and binding of `domain` off the routes.
+    /// Takes every definition of `domain` off the routes. The seats of its ingestors ended already.
     fn withdraw(&mut self, domain: &DomainName) {
         self.hosts.retain(|_, paths| {
             paths.retain(|_, route| {
@@ -387,11 +621,7 @@ impl<T> PublishedHosts<T> {
                 let Some(mut remaining) = EndpointIntakeRoute::declared(definitions) else {
                     return false;
                 };
-                for binding in route.bindings() {
-                    if &binding.identity().domain != domain {
-                        remaining.bindings.insert(binding.clone());
-                    }
-                }
+                remaining.seats = route.seats.clone();
                 *route = Arc::new(remaining);
                 true
             });
@@ -400,27 +630,36 @@ impl<T> PublishedHosts<T> {
     }
 }
 
-/// A lifetime that can still admit a request, with every route its ingestor reads from.
-struct BoundLifetime<T> {
-    binding: EndpointBinding<T>,
-    keys: Arc<[HttpRouteKey]>,
+/// A seat its ingestor goes on with. An intake of the ingestor has it.
+struct ListedSeat<T> {
+    seat: EndpointSeat<T>,
+    key: Arc<HttpRouteKey>,
+    /// What the ingestor's domain declared for the route when a publication last put the seat on
+    /// it, which the connections that hold the seat opened with. None before the first one does.
+    opened_with: Option<RoutedEndpoint>,
 }
 
-impl<T> Clone for BoundLifetime<T> {
+impl<T> Clone for ListedSeat<T> {
     fn clone(&self) -> Self {
         Self {
-            binding: self.binding.clone(),
-            keys: self.keys.clone(),
+            seat: self.seat.clone(),
+            key: self.key.clone(),
+            opened_with: self.opened_with.clone(),
         }
     }
 }
 
-impl<T> BoundLifetime<T> {
-    /// Whether a source that still admits requests for `host` runs under this lifetime.
-    fn answers(&self, host: &str) -> bool {
-        !self.binding.stands_in()
-            && !self.binding.has_ended()
-            && self.keys.iter().any(|key| key.host == host)
+impl<T> ListedSeat<T> {
+    fn new(seat: EndpointSeat<T>, key: &HttpRouteKey) -> Self {
+        Self {
+            seat,
+            key: Arc::new(key.clone()),
+            opened_with: None,
+        }
+    }
+
+    fn domain(&self) -> &DomainName {
+        &self.seat.identity().domain
     }
 }
 
@@ -479,8 +718,8 @@ impl HeldHosts {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum RouteVisibility {
     Published,
-    /// The domain is stopping. Its intakes keep their lifetimes for the requests they admitted,
-    /// and the routes keep the stand-ins an ingestor's quiesce left on them.
+    /// The domain is stopping. Its ingestors keep their seats for the requests they admitted, and
+    /// for the revision that calls the stop off.
     Withheld,
 }
 
@@ -554,8 +793,8 @@ impl RevisionRoutes {
 
 struct EndpointRouteTable<T> {
     published: PublishedHosts<T>,
-    /// Every lifetime that can still admit a request, by its sequence.
-    lifetimes: BTreeMap<u64, BoundLifetime<T>>,
+    /// Every seat an ingestor goes on with, by its sequence.
+    seats: BTreeMap<u64, ListedSeat<T>>,
     held: HeldHosts,
     installation: RouteTableInstallation,
 }
@@ -564,7 +803,7 @@ impl<T> Default for EndpointRouteTable<T> {
     fn default() -> Self {
         Self {
             published: PublishedHosts::default(),
-            lifetimes: BTreeMap::new(),
+            seats: BTreeMap::new(),
             held: HeldHosts::default(),
             installation: RouteTableInstallation::default(),
         }
@@ -575,22 +814,35 @@ impl<T> Clone for EndpointRouteTable<T> {
     fn clone(&self) -> Self {
         Self {
             published: self.published.clone(),
-            lifetimes: self.lifetimes.clone(),
+            seats: self.seats.clone(),
             held: self.held.clone(),
             installation: self.installation,
         }
     }
 }
 
+/// The table a revision leads to, and what becomes of the seats it does not list.
+struct InstallingTable<T> {
+    table: EndpointRouteTable<T>,
+    /// The seats whose ingestor goes on at another seat of the route.
+    reseated: Vec<LeftSeat<T>>,
+    /// The seats on routes that their domain no longer declares.
+    ended: Vec<EndpointSeat<T>>,
+}
+
 impl<T> EndpointRouteTable<T> {
     /// The table once this node installed `revision`. Every hostname publishes what the revision
     /// declares, except where [`Self::keep_routes`] leaves the routes of a domain as they are. Every
-    /// lifetime goes on, but a stand-in ends when its domain runs the revision and declares no route
-    /// it was left on any more.
-    fn installing(&self, revision: &RevisionRoutes) -> Self {
+    /// ingestor goes on, but a stand-in loses its seat on a route once its domain runs the revision
+    /// and no longer declares the route.
+    fn installing(
+        &self,
+        revision: &RevisionRoutes,
+        turn: &mut EndpointRouteTurn,
+    ) -> InstallingTable<T> {
         let mut next = Self {
             published: PublishedHosts::default(),
-            lifetimes: BTreeMap::new(),
+            seats: BTreeMap::new(),
             held: HeldHosts {
                 released: revision.released.clone(),
                 ..HeldHosts::default()
@@ -628,20 +880,25 @@ impl<T> EndpointRouteTable<T> {
             }
             next.published.declare(host, definitions);
         }
-        for (sequence, lifetime) in &self.lifetimes {
-            let domain = &lifetime.binding.identity().domain;
-            if lifetime.binding.stands_in()
+        let mut reseated = Vec::new();
+        let mut ended = Vec::new();
+        for listed in self.seats.values() {
+            let domain = listed.domain();
+            if listed.seat.stand_in().is_some()
                 && !revision.is_behind(domain)
-                && !lifetime.keys.iter().any(|key| {
-                    next.published.declares(key, domain) || revision.declares(key, domain)
-                })
+                && next.published.definition(&listed.key, domain).is_none()
+                && !revision.declares(&listed.key, domain)
             {
-                lifetime.binding.interrupt();
+                ended.push(listed.seat.clone());
                 continue;
             }
-            next.register(*sequence, lifetime.clone());
+            reseated.extend(next.list(listed.clone(), turn));
         }
-        next
+        InstallingTable {
+            table: next,
+            reseated,
+            ended,
+        }
     }
 
     /// Leaves the routes that stay on `host` as they are: puts them into `definitions`, which hold
@@ -678,8 +935,8 @@ impl<T> EndpointRouteTable<T> {
                     staying.declare(path, domain, definition);
                     kept.domains.insert(domain.clone());
                 }
-                for binding in route.bindings() {
-                    answering.insert(binding.identity());
+                for seat in route.seats() {
+                    answering.insert(seat.identity());
                 }
             }
         }
@@ -704,42 +961,65 @@ impl<T> EndpointRouteTable<T> {
         kept
     }
 
-    /// Keeps `lifetime` and puts it on every published route that may reach it.
-    fn register(&mut self, sequence: u64, lifetime: BoundLifetime<T>) {
-        for key in lifetime.keys.iter() {
-            if self.held.admits(&key.host, lifetime.binding.identity()) {
-                self.published.attach(key, &lifetime);
-            }
-        }
-        self.lifetimes.insert(sequence, lifetime);
-    }
-
-    /// Takes the lifetime of `binding` out of the table and off its routes, and returns it if the
-    /// table still held it.
-    fn deregister(&mut self, binding: &EndpointBinding<T>) -> Option<BoundLifetime<T>> {
-        let lifetime = self.lifetimes.remove(&binding.inner.sequence)?;
-        self.published.detach(&lifetime);
-        Some(lifetime)
-    }
-
-    /// Takes every lifetime `ending` selects out of the table and off its routes, and returns them
-    /// without ending them.
-    fn deregister_each(
+    /// Lists `listed`, and puts its seat on its route where the ingestor's domain publishes one that
+    /// may reach the ingestor.
+    ///
+    /// The connections that hold the seat opened with what the domain declared there before. Where
+    /// it declares something else now, the ingestor goes on at a new seat of `turn`, and the one it
+    /// leaves is returned, for its connections to learn so once the table that lists the new one is
+    /// published.
+    fn list(
         &mut self,
-        ending: impl Fn(&EndpointBinding<T>) -> bool,
-    ) -> Vec<BoundLifetime<T>> {
-        let mut taken = Vec::new();
-        self.lifetimes.retain(|_, lifetime| {
-            if !ending(&lifetime.binding) {
-                return true;
+        mut listed: ListedSeat<T>,
+        turn: &mut EndpointRouteTurn,
+    ) -> Option<LeftSeat<T>> {
+        let mut left = None;
+        if self.held.admits(&listed.key.host, listed.seat.identity())
+            && let Some(definition) = self.published.definition(&listed.key, listed.domain())
+        {
+            let definition = definition.clone();
+            if let Some(opened_with) = &listed.opened_with
+                && *opened_with != definition
+                && let Some(through) = listed.seat.occupant()
+            {
+                let seat = turn.seat(&through, listed.seat.inner.replies);
+                let seat = std::mem::replace(&mut listed.seat, seat);
+                left = Some(LeftSeat { seat, through });
             }
-            taken.push(lifetime.clone());
-            false
-        });
-        for lifetime in &taken {
-            self.published.detach(lifetime);
+            listed.opened_with = Some(definition);
+            self.published.attach(&listed.key, &listed.seat);
         }
-        taken
+        self.seats.insert(listed.seat.inner.sequence, listed);
+        left
+    }
+
+    /// Takes `listed` out of the table and off its route.
+    fn unlist(&mut self, listed: &ListedSeat<T>) {
+        self.seats.remove(&listed.seat.inner.sequence);
+        self.published.detach(&listed.key, &listed.seat);
+    }
+
+    /// Every seat that `chosen` selects. The scan visits each seat once, as the cold writers that
+    /// derive a replacement table do.
+    fn chosen(&self, chosen: impl Fn(&ListedSeat<T>) -> bool) -> Vec<ListedSeat<T>> {
+        let mut seats = Vec::new();
+        for listed in self.seats.values() {
+            if chosen(listed) {
+                seats.push(listed.clone());
+            }
+        }
+        seats
+    }
+
+    /// Takes every seat that `leaving` selects out of the table and off its route, and returns them
+    /// as they are.
+    fn unlist_each(&mut self, leaving: impl Fn(&ListedSeat<T>) -> bool) -> Vec<EndpointSeat<T>> {
+        let mut unlisted = Vec::new();
+        for listed in self.chosen(leaving) {
+            self.unlist(&listed);
+            unlisted.push(listed.seat);
+        }
+        unlisted
     }
 
     /// The held hostnames whose next owners all answer on this node.
@@ -750,9 +1030,9 @@ impl<T> EndpointRouteTable<T> {
                 continue;
             };
             let mut answering = BTreeSet::new();
-            for lifetime in self.lifetimes.values() {
-                if lifetime.answers(host) {
-                    answering.insert(lifetime.binding.identity());
+            for listed in self.seats.values() {
+                if &listed.key.host == host && listed.seat.answers() {
+                    answering.insert(listed.seat.identity());
                 }
             }
             if switch
@@ -767,36 +1047,69 @@ impl<T> EndpointRouteTable<T> {
     }
 
     /// Publishes what the revision declares for `host`, which [`Self::ready_hosts`] named, with the
-    /// intakes that answer it.
-    fn switch(&mut self, host: &str) {
+    /// ingestors that answer it. Returns the seats that an ingestor leaves for another one there.
+    fn switch(&mut self, host: &str, turn: &mut EndpointRouteTurn) -> Vec<LeftSeat<T>> {
+        let mut left = Vec::new();
         let Some(HeldHost::Prepared(switch)) = self.held.hosts.remove(host) else {
-            return;
+            return left;
         };
         self.held.kept.remove(host);
         self.published.declare(host, switch.next);
-        for lifetime in self.lifetimes.values() {
-            for key in lifetime.keys.iter() {
-                if key.host == host && self.held.admits(host, lifetime.binding.identity()) {
-                    self.published.attach(key, lifetime);
-                }
-            }
+        for listed in self.chosen(|listed| listed.key.host == host) {
+            self.seats.remove(&listed.seat.inner.sequence);
+            left.extend(self.list(listed, turn));
+        }
+        left
+    }
+}
+
+/// What a lifecycle change of the table uses while it has its turn.
+#[derive(Default)]
+struct EndpointRouteTurn {
+    /// The creation sequence of the next seat.
+    next_seat: u64,
+}
+
+impl EndpointRouteTurn {
+    /// A new seat of the ingestor of `binding`, which has it and replies to frames as `replies`
+    /// says.
+    fn seat<T>(
+        &mut self,
+        binding: &EndpointBinding<T>,
+        replies: EndpointReplies,
+    ) -> EndpointSeat<T> {
+        let sequence = self.next_seat;
+        self.next_seat = sequence
+            .checked_add(1)
+            .assured("a node creates fewer seats than u64 counts");
+        EndpointSeat {
+            inner: Arc::new(EndpointSeatState {
+                identity: binding.identity().clone(),
+                sequence,
+                replies,
+                occupancy: ArcSwap::from_pointee(SeatOccupancy::Taken(binding.clone())),
+            }),
         }
     }
 }
 
 /// Cold lifecycle writers derive a whole replacement; readers perform borrowed map lookups.
+///
+/// One lifecycle change spans the table and the seats it lists, so changes take turns, and each
+/// finds what the previous one left: every listed seat has an intake, and a seat that leaves the
+/// table never changes hands again. Requests and connections wait for no turn. A change that moves
+/// an ingestor to another seat publishes that seat before it closes the connections of the first,
+/// so a client that connects again at once finds the ingestor there.
 pub(super) struct EndpointIntakeRoutes<T> {
     current: ArcSwap<EndpointRouteTable<T>>,
-    /// The creation sequence of the next binding. It only names an order, so a relaxed increment
-    /// that is unique suffices.
-    next_binding: AtomicU64,
+    turn: Mutex<EndpointRouteTurn>,
 }
 
 impl<T> Default for EndpointIntakeRoutes<T> {
     fn default() -> Self {
         Self {
             current: ArcSwap::from_pointee(EndpointRouteTable::default()),
-            next_binding: AtomicU64::new(0),
+            turn: Mutex::new(EndpointRouteTurn::default()),
         }
     }
 }
@@ -818,14 +1131,51 @@ impl<T> EndpointIntakeRoutes<T> {
             RouteTableInstallation::Awaiting => EndpointResolution::Uninstalled,
         }
     }
+}
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        lifecycle,
+        reason = "a schedule application, the start and end of an ingestor's source, a domain's \
+                  stop and the node's shutdown each change the table once; requests and \
+                  connections only read what they publish"
+    )
+)]
+impl<T> EndpointIntakeRoutes<T> {
+    /// The current table, for the change whose turn it is to derive the next one from.
+    fn derive(&self) -> EndpointRouteTable<T> {
+        EndpointRouteTable::clone(&self.current.load())
+    }
+
+    fn publish(&self, next: EndpointRouteTable<T>) {
+        self.current.store(StdArc::new(next));
+    }
 
     /// Publishes every route of an installed `revision` in one step, after which a missing route is
     /// one that no domain publishes. A held hostname keeps the routes it had until
     /// [`Self::switch`]. After a pass that failed, what the revision's
     /// [`UnfinishedPass`] names stays as it is, and only an earlier revision that every domain ran
     /// makes a missing route final.
+    ///
+    /// A stand-in stays on a route its domain still declares, so requests and connections keep
+    /// following that ingestor's quiesce until its next source binds. Where the declaration
+    /// changed, it has another seat of the route from here on, because the connections of the first
+    /// opened with other signaling.
     pub(super) fn install_revision(&self, revision: &RevisionRoutes) {
-        self.current.rcu(|current| current.installing(revision));
+        let mut turn = self.turn.lock();
+        let InstallingTable {
+            table,
+            reseated,
+            ended,
+        } = self.current.load().installing(revision, &mut turn);
+        self.publish(table);
+        for left in reseated {
+            left.reseat();
+        }
+        for seat in ended {
+            seat.end();
+        }
     }
 
     /// The ingestors with a source on a route of each published hostname.
@@ -835,9 +1185,9 @@ impl<T> EndpointIntakeRoutes<T> {
         for (host, paths) in &current.published.hosts {
             let mut ingestors = BTreeSet::new();
             for route in paths.values() {
-                for binding in route.bindings() {
-                    if !binding.stands_in() && !binding.has_ended() {
-                        ingestors.insert(binding.identity().clone());
+                for seat in route.seats() {
+                    if seat.answers() {
+                        ingestors.insert(seat.identity().clone());
                     }
                 }
             }
@@ -888,182 +1238,214 @@ impl<T> EndpointIntakeRoutes<T> {
     }
 
     /// Hands every held hostname whose next owners all answer over to them, in one publication, and
-    /// returns those hostnames. A request that resolved a route before keeps the intakes it found
-    /// there.
+    /// returns those hostnames. A request that resolved a route before, and a connection that opened
+    /// on one, keep the ingestors they found there.
     pub(super) fn switch(&self) -> BTreeSet<String> {
-        let mut switched = self.current.load().ready_hosts();
+        let mut turn = self.turn.lock();
+        let mut next = self.derive();
+        let switched = next.ready_hosts();
         if switched.is_empty() {
             return switched;
         }
-        self.current.rcu(|current| {
-            switched = current.ready_hosts();
-            let mut next = current.as_ref().clone();
-            for host in &switched {
-                next.switch(host);
-            }
-            next
-        });
+        let mut reseated = Vec::new();
+        for host in &switched {
+            reseated.extend(next.switch(host, &mut turn));
+        }
+        self.publish(next);
+        for left in reseated {
+            left.reseat();
+        }
         switched
     }
 
-    /// Ends every lifetime of `domain`, whose execution stops for good, and leaves its routes to
-    /// the revision that drops them with everything else it changes.
+    /// Ends every seat of `domain`, whose execution stops for good, and leaves its routes to the
+    /// revision that drops them with everything else it changes.
     pub(super) fn end_domain(&self, domain: &DomainName) {
-        self.end_each(|binding| &binding.identity().domain == domain);
+        self.end_each(|listed| listed.domain() == domain);
     }
 
     /// Ends every source of `domain` that outlived the execution it belongs to, which another
     /// execution replaces. A stand-in goes on until its ingestor's next source binds.
     pub(super) fn end_sources(&self, domain: &DomainName) {
-        self.end_each(|binding| !binding.stands_in() && &binding.identity().domain == domain);
+        self.end_each(|listed| listed.domain() == domain && listed.seat.source().is_some());
     }
 
-    /// Ends every stand-in of `identity` and withdraws it, once the ingestor's quiesce they admit
-    /// into is gone.
-    pub(super) fn end_stand_ins(&self, identity: &DomainNodeRef) {
-        self.end_each(|binding| binding.stands_in_for(identity));
-    }
-
-    fn end_each(&self, ending: impl Fn(&EndpointBinding<T>) -> bool) {
-        let current = self.current.load();
-        if !current
-            .lifetimes
-            .values()
-            .any(|lifetime| ending(&lifetime.binding))
-        {
+    /// Ends every seat that `ending` selects, and interrupts the sources that have them.
+    fn end_each(&self, ending: impl Fn(&ListedSeat<T>) -> bool) {
+        let _turn = self.turn.lock();
+        let mut next = self.derive();
+        let ended = next.unlist_each(ending);
+        if ended.is_empty() {
             return;
         }
-        self.current.rcu(|current| {
-            let mut next = current.as_ref().clone();
-            for lifetime in next.deregister_each(&ending) {
-                lifetime.binding.interrupt();
-            }
-            next
-        });
-    }
-
-    /// Withdraws every route of `domain` and ends every lifetime bound to them.
-    pub(super) fn withdraw_domain(&self, domain: &DomainName) {
-        self.current.rcu(|current| {
-            let mut next = current.as_ref().clone();
-            for lifetime in next.deregister_each(|binding| &binding.identity().domain == domain) {
-                lifetime.binding.interrupt();
-            }
-            next.published.withdraw(domain);
-            for held in next.held.hosts.values_mut() {
-                if let HeldHost::Prepared(switch) = held {
-                    switch.next.withdraw(|leaving| leaving == domain);
-                }
-            }
-            next
-        });
-    }
-
-    /// A new lifetime of `identity` that admits through `intake`.
-    fn lifetime(&self, identity: DomainNodeRef, intake: T, stands_in: bool) -> EndpointBinding<T> {
-        EndpointBinding {
-            inner: Arc::new(EndpointBindingLifetime {
-                identity,
-                sequence: self.next_binding.fetch_add(1, Ordering::Relaxed),
-                intake: ArcSwapOption::from(Some(StdArc::new(intake))),
-                handoffs: TaskTracker::new(),
-                interrupted: CancellationToken::new(),
-                stands_in,
-                successor: ArcSwapOption::empty(),
-            }),
+        self.publish(next);
+        for seat in ended {
+            seat.end();
         }
     }
 
-    /// Binds `intake` of `identity`, which reads from every route of `keys`: from each its domain
-    /// publishes now, and from each a later publication brings. A hostname that is held for its next
-    /// owners reaches a source of one of them only once it switches. A source replaces every
-    /// stand-in of its identity, without ending them: a request that still holds one keeps reaching
-    /// the quiesce, whose payloads this source's replay delivers.
+    /// Withdraws every route of `domain` and ends every seat its ingestors have.
+    pub(super) fn withdraw_domain(&self, domain: &DomainName) {
+        let _turn = self.turn.lock();
+        let mut next = self.derive();
+        let ended = next.unlist_each(|listed| listed.domain() == domain);
+        next.published.withdraw(domain);
+        for held in next.held.hosts.values_mut() {
+            if let HeldHost::Prepared(switch) = held {
+                switch.next.withdraw(|leaving| leaving == domain);
+            }
+        }
+        self.publish(next);
+        for seat in ended {
+            seat.end();
+        }
+    }
+
+    /// Binds `intake`, a new source of `identity` that replies to frames as `replies` says, and
+    /// that reads from every route of `keys`: from each its domain publishes now, and from each a
+    /// later publication brings. A hostname that is held for its next owners reaches a source of
+    /// one of them only once it switches.
+    ///
+    /// The source takes the seat of its ingestor's stand-in, with the requests and connections that
+    /// hold it, unless it replies to frames otherwise than the source before it: then it takes a
+    /// seat of its own. A stand-in on any other route leaves it, since its ingestor no longer reads
+    /// there. No stand-in ends: a request that still goes through one reaches the quiesce, whose
+    /// payloads this source's replay delivers.
     pub(super) fn bind(
         &self,
         identity: DomainNodeRef,
         intake: T,
+        replies: EndpointReplies,
         keys: &[HttpRouteKey],
     ) -> EndpointBinding<T> {
-        let binding = self.lifetime(identity, intake, false);
-        let lifetime = BoundLifetime {
-            binding: binding.clone(),
-            keys: Arc::from(keys.to_vec()),
-        };
-        self.current.rcu(|current| {
-            let mut next = current.as_ref().clone();
-            next.deregister_each(|candidate| candidate.stands_in_for(binding.identity()));
-            next.register(binding.inner.sequence, lifetime.clone());
-            next
-        });
-        binding
-    }
-
-    /// Ends `binding`, whose source stops while its ingestor's quiesce is engaged, and puts a
-    /// stand-in that admits through `stand_in` in its place on every route it reads from, in one
-    /// publication, and returns the stand-in. The stand-in is named as `binding`'s successor before
-    /// `binding` closes, so a request that still holds `binding` reaches it.
-    pub(super) fn hand_over(
-        &self,
-        binding: &EndpointBinding<T>,
-        stand_in: T,
-    ) -> EndpointBinding<T> {
-        let stand_in = self.lifetime(binding.identity().clone(), stand_in, true);
-        binding
-            .inner
-            .successor
-            .store(Some(StdArc::new(stand_in.clone())));
-        binding.close_admission();
-        self.current.rcu(|current| {
-            let mut next = current.as_ref().clone();
-            // A lifetime its domain's teardown already took out of the table leaves nothing behind.
-            let Some(ended) = next.deregister(binding) else {
-                return next;
-            };
-            // A newer source of the same ingestor that bound first keeps its routes to itself, so
-            // no request reaches both; a request that still holds `binding` reaches the stand-in,
-            // whose quiesce that source replays.
-            let mut keys = Vec::new();
-            for key in ended.keys.iter() {
-                let newer = next.lifetimes.values().any(|candidate| {
-                    candidate.binding.is_other_source_of(binding) && candidate.keys.contains(key)
-                });
-                if !newer {
-                    keys.push(key.clone());
-                }
-            }
-            if !keys.is_empty() {
-                next.register(
-                    stand_in.inner.sequence,
-                    BoundLifetime {
-                        binding: stand_in.clone(),
-                        keys: Arc::from(keys),
-                    },
+        let source = EndpointBinding::source(identity, intake);
+        let mut turn = self.turn.lock();
+        let mut next = self.derive();
+        // A route has at most one seat a stand-in of the ingestor has, because the next source to
+        // bind takes it before that source can leave another.
+        let mut standing = HashMap::new();
+        for listed in next.chosen(|listed| listed.seat.identity() == source.identity()) {
+            if let Some(through) = listed.seat.stand_in() {
+                standing.insert(
+                    HttpRouteKey::clone(&listed.key),
+                    StandInSeat { listed, through },
                 );
             }
-            next
-        });
-        stand_in
+        }
+        let mut reseated = Vec::new();
+        for key in keys {
+            if let Some(StandInSeat { listed, through }) = standing.remove(key) {
+                if listed.seat.inner.replies == replies {
+                    listed.seat.occupy(SeatOccupancy::Taken(source.clone()));
+                    continue;
+                }
+                next.unlist(&listed);
+                reseated.push(LeftSeat {
+                    seat: listed.seat,
+                    through,
+                });
+            }
+            next.list(ListedSeat::new(turn.seat(&source, replies), key), &mut turn);
+        }
+        let mut departed = Vec::new();
+        for StandInSeat { listed, through } in standing.into_values() {
+            next.unlist(&listed);
+            departed.push(LeftSeat {
+                seat: listed.seat,
+                through,
+            });
+        }
+        self.publish(next);
+        for left in reseated {
+            left.reseat();
+        }
+        for left in departed {
+            left.depart();
+        }
+        source
     }
 
-    pub(super) fn unbind(&self, binding: &EndpointBinding<T>) {
+    /// Ends `source`, whose ingestor goes on, and leaves a stand-in that admits through `stand_in`
+    /// in every seat it has. The stand-in has the seats before `source` closes, so whoever `source`
+    /// refuses finds it there.
+    pub(super) fn hand_over(&self, source: &EndpointBinding<T>, stand_in: T) {
+        let stand_in = EndpointBinding::stand_in_for(source, stand_in);
+        let _turn = self.turn.lock();
+        let mut next = self.derive();
+        let mut reseated = Vec::new();
+        for listed in next.chosen(|listed| listed.seat.is_taken_by(source)) {
+            // A newer source of the same ingestor that bound first keeps the route to itself, so no
+            // request reaches both. A request on its way to `source` reaches the stand-in, whose
+            // quiesce that source replays.
+            let newer = next
+                .seats
+                .values()
+                .any(|other| other.key == listed.key && other.seat.is_taken_by_other_than(source));
+            if newer {
+                next.unlist(&listed);
+                reseated.push(LeftSeat {
+                    seat: listed.seat,
+                    through: stand_in.clone(),
+                });
+            } else {
+                listed.seat.occupy(SeatOccupancy::Taken(stand_in.clone()));
+            }
+        }
+        self.publish(next);
+        for left in reseated {
+            left.reseat();
+        }
+        source.close_admission();
+    }
+
+    /// Ends every seat of `identity`, on a published route or not: its ingestor takes no more input
+    /// on this node. A source that still has one admits nothing further, and finishes what it
+    /// admitted.
+    pub(super) fn retire(&self, identity: &DomainNodeRef) {
+        let _turn = self.turn.lock();
+        let mut next = self.derive();
+        let ended = next.unlist_each(|listed| listed.seat.identity() == identity);
+        if ended.is_empty() {
+            return;
+        }
+        self.publish(next);
+        // A source gives up every seat before it closes, so whoever finds it closed finds the seat
+        // empty.
+        let mut sources = Vec::new();
+        for seat in ended {
+            sources.extend(seat.vacate());
+        }
+        for source in sources {
+            source.close_admission();
+        }
+    }
+
+    /// Ends `source` and every seat it has, on a published route or not.
+    pub(super) fn unbind(&self, source: &EndpointBinding<T>) {
+        let _turn = self.turn.lock();
+        let mut next = self.derive();
         // End admission first, including through route allocations retained by connections.
-        binding.close_admission();
-        self.current.rcu(|current| {
-            let mut next = current.as_ref().clone();
-            next.deregister(binding);
-            next
-        });
+        for seat in next.unlist_each(|listed| listed.seat.is_taken_by(source)) {
+            seat.occupy(SeatOccupancy::Vacated);
+        }
+        source.close_admission();
+        self.publish(next);
     }
 
     pub(super) fn clear(&self) {
-        self.current.rcu(|current| {
-            for lifetime in current.lifetimes.values() {
-                lifetime.binding.interrupt();
-            }
-            EndpointRouteTable::default()
-        });
+        let _turn = self.turn.lock();
+        let cleared = self.current.load_full();
+        self.publish(EndpointRouteTable::default());
+        for listed in cleared.seats.values() {
+            listed.seat.end();
+        }
     }
+}
+
+/// A listed seat that a stand-in has.
+struct StandInSeat<T> {
+    listed: ListedSeat<T>,
+    through: EndpointBinding<T>,
 }
 
 #[cfg(test)]

@@ -22,7 +22,7 @@ fn bolero_endpoint_bodies_preserve_the_complete_client_outcome_object() {
         .with_max_len(64)
         .for_each(|bytes: &[u8]| {
             for byte in bytes {
-                let (outcome, class, cause) = match byte % 12 {
+                let (outcome, class, cause) = match byte % 13 {
                     0 => (EndpointRequestOutcome::Completed, "completed", "none"),
                     1 => (
                         EndpointRequestOutcome::Refused(EndpointInputRefusal::Codec),
@@ -77,6 +77,11 @@ fn bolero_endpoint_bodies_preserve_the_complete_client_outcome_object() {
                     ),
                     10 => (
                         EndpointRequestOutcome::NotAdmitted(EndpointAdmissionRefusal::IntakeEnded),
+                        "not_admitted",
+                        "suspended",
+                    ),
+                    11 => (
+                        EndpointRequestOutcome::NotAdmitted(EndpointAdmissionRefusal::InputRetired),
                         "not_admitted",
                         "suspended",
                     ),
