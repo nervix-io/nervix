@@ -25,7 +25,7 @@
 use std::ops::{Deref, DerefMut};
 
 use meticulous::ResultExt as _;
-use nervix_interconnect::RequestError;
+use nervix_interconnect::RetryEnd;
 use nervix_models::{CoordinationIdentity, NodeUnitRef};
 use nervix_primitives::sync::MutexGuard;
 
@@ -86,8 +86,8 @@ impl BranchOwnershipError {
             return false;
         };
         !matches!(
-            failure.downcast_ref::<RequestError>(),
-            Some(RequestError::TargetLeft { .. } | RequestError::ShuttingDown { .. })
+            RetryEnd::after(failure),
+            Some(RetryEnd::MemberLeft | RetryEnd::TransportStopped)
         )
     }
 }
@@ -321,61 +321,28 @@ impl Runtime {
         })))
     }
 
-    /// Asks for the branch of `key` at the entry point that holds the key's first record and its
-    /// acknowledgement. The record waits here while a planned move keeps the key's partition from
-    /// deciding.
-    pub(in crate::runtime) async fn place_entrypoint_branch(
-        &self,
-        domain: &DomainName,
-        parametrizer: &ParametrizerName,
-        key: &BranchKey,
-        accepted_at: Timestamp,
-        request: u64,
-    ) -> error_stack::Result<u64, BranchOwnershipError> {
-        self.ask_partition_owner(|| {
-            self.request_branch_place(domain, parametrizer, key, accepted_at, request)
-        })
-        .await
-    }
-
-    /// Reports input of a branch that the entry point knows, while it holds the records. They wait
-    /// here while a planned move keeps the key's partition from recording them.
-    pub(in crate::runtime) async fn report_entrypoint_branch_activity(
-        &self,
-        domain: &DomainName,
-        parametrizer: &ParametrizerName,
-        key: &BranchKey,
-        incarnation: u64,
-        accepted_at: Timestamp,
-    ) -> error_stack::Result<(), BranchOwnershipError> {
-        self.ask_partition_owner(|| {
-            self.report_branch_activity(
-                domain,
-                parametrizer,
-                key,
-                incarnation,
-                BranchActivitySource::EntrypointInput,
-                accepted_at,
-            )
-        })
-        .await
-    }
-
     /// Puts one question to the owner of a partition through `ask`, and again after each move that
     /// kept the owner from deciding. The asker holds what it asks for until then, and gets back a
     /// refusal that has another reason than a move.
+    ///
+    /// Once `leaving` resolves the asker waits for no move any more, because the operation that
+    /// ends it can be what keeps the move from ending on this node. The move may just have ended
+    /// all the same, so it asks once more, and then takes whatever refusal it gets.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(reason = "the caller passes its own place or activity report, which \
                                    goes to the partition's owner again after each move")
     )]
-    pub(super) async fn ask_partition_owner<Answer, Asking>(
+    pub(in crate::runtime) async fn ask_partition_owner<Answer, Asking>(
         &self,
         ask: impl Fn() -> Asking,
+        leaving: impl Future<Output = ()>,
     ) -> error_stack::Result<Answer, BranchOwnershipError>
     where
         Asking: Future<Output = error_stack::Result<Answer, BranchOwnershipError>>,
     {
+        let mut leaving = std::pin::pin!(leaving);
+        let mut leaves = false;
         let mut watched = None;
         loop {
             nervix_primitives::task::consume_budget().await;
@@ -383,24 +350,41 @@ impl Runtime {
                 Ok(answer) => return Ok(answer),
                 Err(refusal) => refusal,
             };
-            let partition_move = nervix_primitives::expect_lint!(
-                nervix::lifecycle_call,
-                "a question asks about a move only when it meets a partition that is moving",
-                self.partition_move(watched.take(), refusal)
-            )
-            .await?;
-            match partition_move {
-                PartitionMove::Found(found) => watched = found,
-                PartitionMove::Underway(mut underway) => {
-                    nervix_primitives::expect_lint!(
-                        nervix::lifecycle_call,
-                        "a question waits only when it meets a partition that is moving",
-                        underway.ended()
-                    )
-                    .await;
-                }
+            if leaves {
+                return Err(refusal);
+            }
+            nervix_primitives::select! {
+                biased;
+                asks_again = nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "a question waits only when it meets a partition that is moving",
+                    self.until_worth_asking_again(&mut watched, refusal)
+                ) => asks_again?,
+                () = &mut leaving => leaves = true,
             }
         }
+    }
+
+    /// Returns once a question that came back with `refusal` is worth asking again, or hands back a
+    /// refusal that has another reason than a move. `watched` is the move the asker watched when it
+    /// asked, and then the one it watches while it asks again.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a question comes here only when it meets a partition that is moving"
+        )
+    )]
+    async fn until_worth_asking_again(
+        &self,
+        watched: &mut Option<PartitionMoveWait>,
+        refusal: Report<BranchOwnershipError>,
+    ) -> error_stack::Result<(), BranchOwnershipError> {
+        match self.partition_move(watched.take(), refusal).await? {
+            PartitionMove::Found(found) => *watched = found,
+            PartitionMove::Underway(mut underway) => underway.ended().await,
+        }
+        Ok(())
     }
 }
 

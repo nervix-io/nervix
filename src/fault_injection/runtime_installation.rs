@@ -155,10 +155,10 @@ impl FaultInjection {
         self.inner.background_reconciliation_holds.remove(node_id);
     }
 
-    /// Holds the next rebuild of `domain` a node begins once it has taken the domain's execution
-    /// out of the node, before it ends that execution's tasks, as a teardown slow to end them
-    /// would. The installation that runs the rebuild keeps waiting there until the test releases
-    /// it, unless its caller drops it first.
+    /// Holds the next teardown of `domain` a node begins, a rebuild's or the one of its own stop,
+    /// once it has taken the domain's execution out of the node, before it ends that execution's
+    /// tasks, as a teardown slow to end them would. The installation or the stop that runs the
+    /// teardown keeps waiting there until the test releases it, unless its caller drops it first.
     pub fn pause_domain_teardown(&self, domain: DomainName) {
         self.arm_command_pause(CommandPausePoint::DomainTeardown(domain));
     }
@@ -172,7 +172,7 @@ impl FaultInjection {
         self.release_command_pause(&CommandPausePoint::DomainTeardown(domain.clone()));
     }
 
-    /// Holds the next rebuild of `domain` that `node_id` begins, at the point
+    /// Holds the next teardown of `domain` that `node_id` begins, at the point
     /// [`Self::pause_domain_teardown`] holds any node's, so a test can act on the node it holds.
     pub fn pause_domain_teardown_on(&self, node_id: ClusterNodeName, domain: DomainName) {
         self.arm_command_pause(CommandPausePoint::NodeDomainTeardown {

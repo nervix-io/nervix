@@ -153,11 +153,14 @@ impl MovingPartition {
             nervix_primitives::task::consume_budget().await;
             let placed = self
                 .source
-                .ask_partition_owner(|| async {
-                    let answer = self.ask_for_place(&key).await;
-                    answered.send_replace(true);
-                    answer
-                })
+                .ask_partition_owner(
+                    || async {
+                        let answer = self.ask_for_place(&key).await;
+                        answered.send_replace(true);
+                        answer
+                    },
+                    std::future::pending(),
+                )
                 .await;
             match placed {
                 Ok(incarnation) => return NamedBranch { key, incarnation },

@@ -41,8 +41,9 @@
 //! every ingestor finish confirming on its transport the positions its graph acknowledged, and
 //! stops it. That can take a while, and other nodes send records into this one meanwhile, so the
 //! save looks a second time. From that look until every task of every domain is told to stop it
-//! waits for nothing. No record can arrive in between and be left waiting for an installation, and
-//! no domain runs on, taking in what other nodes send it, while another one ends.
+//! waits for nothing, so no domain runs on, taking in what other nodes send it, while another one
+//! ends. A record that still arrives in between waits for no partition's next owner: a task that
+//! was told to stop waits for no answer about a branch and goes by this node's own table.
 //!
 //! What the second look shows is held work alone. The part whose kind has no saved form yet is cut,
 //! as a completed stop's teardown cuts it, and reported. Every execution then ends: each emitter
@@ -211,11 +212,10 @@ impl LocalSave {
             }
             debug!("work moved or a revision was installed since the node rested; draining on");
         };
-        // Nothing waits between the look that gave `views` and the last signal below, so no work
-        // arrives in between and is left waiting for an installation.
+        // Nothing waits between the look that gave `views` and the last signal below.
         let ending = self
             .runtime
-            .tell_executions_to_stop(self.runtime.emitter_finish_deadline());
+            .tell_executions_to_stop(self.runtime.emitter_finish_deadline(), ExecutionsStop::Save);
         info!(
             elapsed = ?self.started.elapsed(),
             "the work in motion on this node rests"

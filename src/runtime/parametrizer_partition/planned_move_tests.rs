@@ -26,8 +26,8 @@ use std::{
 use futures_util::{future::join, poll};
 use nervix_execution::Executor;
 use nervix_interconnect::{
-    BranchPublicationResponse, EntityGatePurpose, OwnershipHandoffSelection, RequestError,
-    Transport,
+    BranchActivitySource, BranchPublicationResponse, EntityGatePurpose, OwnershipHandoffSelection,
+    RequestError, Transport,
 };
 use nervix_models::{
     AckMode, ClusterNodeIncarnation, ClusterSchedule, CoordinationIdentity, CreateParametrizer,
@@ -393,15 +393,7 @@ impl PlannedMove {
         key: &BranchKey,
         accepted_at: Timestamp,
     ) -> error_stack::Result<u64, BranchOwnershipError> {
-        self.runtime
-            .place_entrypoint_branch(
-                &domain("default"),
-                &named("by_tenant"),
-                key,
-                accepted_at,
-                self.runtime.next_branch_place_request(),
-            )
-            .await
+        place_from(&self.runtime, key, accepted_at).await
     }
 
     /// Reports a record of the branch `incarnation` of `key`, as an entry point does before it lets
@@ -412,13 +404,21 @@ impl PlannedMove {
         incarnation: u64,
         accepted_at: Timestamp,
     ) -> error_stack::Result<(), BranchOwnershipError> {
+        let domain = domain("default");
+        let parametrizer = named("by_tenant");
         self.runtime
-            .report_entrypoint_branch_activity(
-                &domain("default"),
-                &named("by_tenant"),
-                key,
-                incarnation,
-                accepted_at,
+            .ask_partition_owner(
+                || {
+                    self.runtime.report_branch_activity(
+                        &domain,
+                        &parametrizer,
+                        key,
+                        incarnation,
+                        BranchActivitySource::EntrypointInput,
+                        accepted_at,
+                    )
+                },
+                std::future::pending(),
             )
             .await
     }
@@ -564,6 +564,24 @@ impl PlannedMove {
     }
 }
 
+/// Asks for a branch of `key` on the node of `runtime`, as an entry point that keeps running does
+/// with the first record of the key in hand.
+async fn place_from(
+    runtime: &Runtime,
+    key: &BranchKey,
+    accepted_at: Timestamp,
+) -> error_stack::Result<u64, BranchOwnershipError> {
+    let domain = domain("default");
+    let parametrizer = named("by_tenant");
+    let request = runtime.next_branch_place_request();
+    runtime
+        .ask_partition_owner(
+            || runtime.place_entrypoint_branch(&domain, &parametrizer, key, accepted_at, request),
+            std::future::pending(),
+        )
+        .await
+}
+
 /// Whether `refused` came back because the question went to `node-2`. No test runs that node, and
 /// the membership of the others does not list it, so what it is asked fails at once.
 fn went_to_the_next_owner(refused: &Report<BranchOwnershipError>) -> bool {
@@ -664,15 +682,7 @@ impl AskingNode {
         key: &BranchKey,
         accepted_at: Timestamp,
     ) -> error_stack::Result<u64, BranchOwnershipError> {
-        self.runtime
-            .place_entrypoint_branch(
-                &domain("default"),
-                &named("by_tenant"),
-                key,
-                accepted_at,
-                self.runtime.next_branch_place_request(),
-            )
-            .await
+        place_from(&self.runtime, key, accepted_at).await
     }
 
     /// Resolves once `node-1` refused a key of this node twice and holds the node's question about
@@ -1219,42 +1229,6 @@ async fn a_unit_hands_over_while_its_batch_waits_for_a_moving_partition() {
     waiting.assert_both_batches_passed().await;
 }
 
-/// A node takes a domain's execution away first and then waits for its parts to end. A part that
-/// still holds a record asks about the record's key until then.
-#[nervix_primitives::test]
-async fn a_key_is_decided_about_until_the_parts_of_its_domain_have_ended() {
-    for (partitions, unit) in [
-        (Partitions::One, Unit::SINGLE),
-        (Partitions::FourGrownFromTwo, Unit::partition(0)),
-    ] {
-        nervix_primitives::task::consume_budget().await;
-        let planned = PlannedMove::of(Declaration::of(partitions), unit).await;
-        planned
-            .runtime
-            .inner
-            .executions
-            .remove(&domain("default"))
-            .expect("the node runs the domain until then");
-
-        let acme = tenant("acme");
-        let incarnation = planned
-            .place(&acme, at(1))
-            .await
-            .expect("the owner places the key");
-        planned
-            .report(&acme, incarnation, at(2))
-            .await
-            .expect("the owner records the key's activity");
-        assert_eq!(
-            planned
-                .runtime
-                .entrypoint_branch_incarnation(&domain("default"), &named("by_tenant"), &acme)
-                .expect("this node follows the partition's table"),
-            Some(incarnation)
-        );
-    }
-}
-
 /// One change can move a partition and replace a processor. What the replacement waits for on a
 /// node, here a batch on its way into the processor's relay, can itself wait for the partition. So
 /// the node learns of the next owner before anything else.
@@ -1348,11 +1322,17 @@ async fn a_change_that_fails_keeps_the_next_owner_and_what_it_decided() {
             .install_moved_partitions(&back, &named("node-1"))
             .await
             .expect("the node has the partition's next owner");
-        planned
+        let failed = planned
             .runtime
             .swap_scheduled_nodes(&domain("default"), back.clone(), &failing)
             .await
             .expect_err("the change replaces a junction that it does not plan");
+        assert_eq!(
+            format!("{failed:#}"),
+            "failed to build domain execution for 'default': the desired execution revision has \
+             no plan for junction 'unplanned'",
+            "attempt {attempt} fails at the junction, and the node puts back what it changed"
+        );
         assert_eq!(
             Registry::of(&planned.partition(planned.moving)).await,
             decided,

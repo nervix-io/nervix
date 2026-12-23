@@ -178,6 +178,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
         // interaction therefore delivers each dequeued batch unchanged.
         .map(|(relay, receiver)| RelayInteractionInput::immediate(relay, receiver))
         .collect();
+    // The dispatch of a batch waits for the partition's owner outside the interaction, and the stop
+    // ends that wait too.
+    let stop = shutdown_rx.clone();
     let mut interaction = RelayInteraction::with_commands(
         interaction_inputs,
         shutdown_rx,
@@ -709,7 +712,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     built = until_built(&mut pending_build), if pending_build.is_some() => {
                         UnitEvent::Built(built.map(Box::new))
                     }
-                    () = until_input_asks_again(&mut resting, &told_to_end),
+                    () = until_input_asks_again(&mut resting, &told_to_end, &stop),
                         if resting.is_some() => UnitEvent::AskAgain,
                     next = interaction.next_with_command_drain(wake.clone(), receive_input, command_drain),
                         if takes_events => UnitEvent::Relay(next),
@@ -840,6 +843,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     domain_clock: &domain_clock,
                     held_rows: &restore_context.held_rows,
                     told_to_end: &told_to_end,
+                    stop: &stop,
                 };
                 let branches = instances.len();
                 nervix_primitives::expect_lint!(
@@ -980,6 +984,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         domain_clock: &domain_clock,
                         held_rows: &restore_context.held_rows,
                         told_to_end: &told_to_end,
+                        stop: &stop,
                     },
                     &mut instances,
                     input.relay,
@@ -1374,6 +1379,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     domain_clock: &domain_clock,
                     held_rows: &restore_context.held_rows,
                     told_to_end: &told_to_end,
+                    stop: &stop,
                 },
                 &mut instances,
                 input.relay,
@@ -1461,6 +1467,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
             domain_clock: &domain_clock,
             held_rows: &restore_context.held_rows,
             told_to_end: &told_to_end,
+            stop: &stop,
         };
         nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
@@ -1501,6 +1508,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                                 domain_clock: &domain_clock,
                                 held_rows: &restore_context.held_rows,
                                 told_to_end: &told_to_end,
+                                stop: &stop,
                             },
                             &mut instances,
                             input,

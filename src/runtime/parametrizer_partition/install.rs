@@ -191,7 +191,7 @@ impl Runtime {
     }
 
     /// This node's installed service of exactly the partition and epoch that `subject` names.
-    pub(super) fn installed_partition_service(
+    pub(super) fn partition_service_in_place(
         &self,
         subject: &BranchPartitionSubject,
     ) -> Option<Arc<ParametrizerPartitionService>> {
@@ -529,7 +529,7 @@ impl Runtime {
                     unit,
                     epoch,
                 };
-                if let Some(installed) = self.installed_partition_service(&subject)
+                if let Some(installed) = self.partition_service_in_place(&subject)
                     && let Some(owner) = node.unit_execution_node(unit)
                     && installed.scheduled_owner != *owner
                 {

@@ -585,6 +585,127 @@ pub(super) fn serve_handoff_releases(
     asked
 }
 
+/// The owner of a partition on another node, which takes every question about its branches and
+/// answers none, as an owner does that is itself held up while its connection stays alive.
+pub(super) struct SilentOwner {
+    pub(super) node: ClusterNodeName,
+    /// The transport of the node beside the owner, which hears of the owner's departure.
+    local: Transport,
+    /// Kept so that the owner's listener stays up for as long as the test runs.
+    _transport: Transport,
+    asked: watch::Receiver<bool>,
+}
+
+impl SilentOwner {
+    /// Attaches `runtime` to a cluster as `node-1`, whose peer `node-2` is a silent owner.
+    pub(super) async fn beside(runtime: &Runtime) -> Self {
+        let authority = crate::application::test_fixtures::TestCertificateAuthority::generate();
+        let local_node = named::<ClusterNodeName>("node-1");
+        let node = named::<ClusterNodeName>("node-2");
+        let transport = authority.interconnect("test", &node).await;
+        let (asking, asked) = watch::channel(false);
+        transport
+            .register_handler::<nervix_interconnect::BranchOwnershipRequest, _, _>(
+                move |_context, _request| {
+                    asking.send_replace(true);
+                    std::future::pending()
+                },
+            )
+            .expect("the owner registers its handler once");
+        let local = authority.interconnect("test", &local_node).await;
+        local.register_outbound_target(node.clone(), transport.local_addr().into());
+        attach_loopback_cluster_over(runtime, &local_node, local.clone()).await;
+        Self {
+            node,
+            local,
+            _transport: transport,
+            asked,
+        }
+    }
+
+    /// Waits until this owner was asked about a branch.
+    pub(super) async fn until_asked(&mut self) {
+        timeout(Duration::from_secs(30), self.asked.wait_for(|asked| *asked))
+            .await
+            .expect("the partition's owner is asked about a branch")
+            .expect("the owner keeps its handler");
+    }
+
+    /// Takes the owner's node out of the membership of the node beside it, as a node that died or
+    /// left is taken out, so that no question to the owner is answered any more.
+    pub(super) fn leave(&self) {
+        self.local
+            .replace_live_nodes(&std::collections::BTreeSet::from([self
+                .local
+                .node_id()
+                .clone()]));
+    }
+}
+
+/// A planned move of a partition whose owner is on this node, from the copy of the owner's registry
+/// on. The owner rests until the move ends.
+pub(super) struct RestingOwner {
+    runtime: Runtime,
+    domain: DomainName,
+    /// What the move holds: the partition's unit alone.
+    targets: EntityGateTargets,
+    coordination: CoordinationIdentity,
+}
+
+impl RestingOwner {
+    /// Holds the only partition of `parametrizer` and copies its owner's registry, as the leader of
+    /// the move asks this node to.
+    pub(super) async fn copied_from(
+        runtime: &Runtime,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+    ) -> Self {
+        let partition = NodeRef::new(ModelKind::Parametrizer, ModelName::from(parametrizer));
+        let targets =
+            EntityGateTargets::Units(vec![NodeUnitRef::new(partition.clone(), Unit::SINGLE)]);
+        let coordination = CoordinationIdentity::new(named("node-1"), 1, 1);
+        let held = runtime.freeze_drained_ownership_handoff(&coordination, domain, &[], &targets);
+        assert!(
+            held.is_drained(),
+            "no relay feeds a parametrizer, so its hold has nothing to wait for"
+        );
+        runtime
+            .copy_parametrizer_partition_for_move(&coordination, domain, &partition, Unit::SINGLE)
+            .await
+            .expect("the move holds the partition it copies");
+        Self {
+            runtime: runtime.clone(),
+            domain: domain.clone(),
+            targets,
+            coordination,
+        }
+    }
+
+    /// Waits until a question on this node watches for the end of the move.
+    pub(super) async fn until_waited_for(&self) {
+        let watching = &self.runtime.inner.parametrizer_partition_installs;
+        timeout(Duration::from_secs(30), async {
+            while watching.receiver_count() == 0 {
+                nervix_primitives::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a question meets the owner that rests");
+    }
+
+    /// Ends the move without another owner, as this node does once the move is given up.
+    pub(super) fn give_up(self) {
+        let node = &self.runtime.inner;
+        Runtime::lift_ownership_freeze(
+            &node.frozen_ownership_handoff_entities,
+            &node.handoff_releases,
+            &self.domain,
+            &self.targets,
+            &self.coordination,
+        );
+    }
+}
+
 pub(super) fn test_ingestor_quiesce_control(
     runtime: &super::Runtime,
     domain: &DomainName,
@@ -1638,6 +1759,7 @@ pub(crate) struct RecordInMotion {
 impl RecordInMotion {
     /// Ends the application of `revision`, which installs `domain` on `runtime` with one record in
     /// motion.
+    #[cfg(feature = "shuttle")]
     pub(crate) fn installed_by(runtime: &Runtime, domain: &DomainName, revision: u64) -> Self {
         let record = Self::run(runtime, domain);
         runtime.record_applied_runtime_revision(revision);
@@ -1712,6 +1834,35 @@ pub(super) fn install_test_domain_revision(
             relay_owner_tasks: BTreeMap::default(),
             tasks: Vec::new(),
         },
+    );
+}
+
+/// Schedules the parametrizer `by_tenant` in `domain`, through which a node finds the partition
+/// that decides about a key's branch.
+pub(super) fn schedule_parametrizer(runtime: &Runtime, domain: &DomainName) {
+    let key_schema = nervix_models::Model::Schema(nervix_models::CreateSchema {
+        labels: Default::default(),
+        name: named("tenant_key"),
+        fields: vec![nervix_models::SchemaField {
+            name: named("tenant"),
+            ty: ParseAsType::String,
+            optional: false,
+            sensitive: false,
+        }],
+    });
+    let parametrizer = nervix_models::Model::Parametrizer(nervix_models::CreateParametrizer {
+        labels: Default::default(),
+        name: named("by_tenant"),
+        schema: named("tenant_key"),
+        ttl: "5m".to_string(),
+        partitions: nervix_models::ParametrizerPartitions::ONE,
+        max_branches: nonzero_ext::nonzero!(1024u64),
+    });
+    install_test_domain_execution(
+        runtime,
+        domain,
+        vec![scheduled_model(key_schema), scheduled_model(parametrizer)],
+        DomainRoutingSnapshot::default(),
     );
 }
 

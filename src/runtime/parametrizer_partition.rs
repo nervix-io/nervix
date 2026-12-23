@@ -21,6 +21,8 @@ mod followers;
 mod install;
 mod lifecycle_offers;
 mod maintenance;
+#[cfg(test)]
+mod named_branch_tests;
 mod planned_move;
 mod publication;
 mod requests;
@@ -923,13 +925,8 @@ pub(super) enum BranchOwnershipError {
     UnexpectedAnswer,
     #[error("the move that asked for the partition's registry has ended")]
     MoveEnded,
-}
-
-/// How a parametrizer divides its keys among its partitions, and the epoch that division began in.
-#[derive(Clone, Copy)]
-struct PartitionLayout {
-    partitioning: RelayPartitioning,
-    epoch: PartitionEpochNumber,
+    #[error("this node's table of the partition does not name the branch")]
+    Unnamed,
 }
 
 fn partition_key(subject: &BranchPartitionSubject) -> DomainNodeUnitRef {
@@ -1168,6 +1165,40 @@ impl Runtime {
         self.viewed_branch_incarnation(&subject, key)
     }
 
+    /// The lifetime of `key`'s branch as this node's own table names it, for a task that is ending
+    /// and waits for no owner any more.
+    ///
+    /// A teardown removes the domain's plan, which tells what partition holds a key, before it ends
+    /// the domain's tasks. The partitions stay installed until those tasks have ended, so without
+    /// the plan the layout they were installed with tells it.
+    pub(super) fn named_branch_incarnation(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        key: &BranchKey,
+    ) -> error_stack::Result<u64, BranchOwnershipError> {
+        let subject = match self.branch_partition_subject(domain, parametrizer, key) {
+            Ok(subject) => subject,
+            Err(_) => self.installed_partition_subject(domain, parametrizer, key)?,
+        };
+        match self.viewed_branch_incarnation(&subject, key)? {
+            Some(incarnation) => Ok(incarnation),
+            None => Err(Report::new(BranchOwnershipError::Unnamed)),
+        }
+    }
+
+    /// Whether this node can still ask an owner about `key`'s branch. Only the domain's plan tells
+    /// whom to ask, and a teardown removes it before it ends the domain's tasks.
+    pub(super) fn can_ask_partition_owner(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        key: &BranchKey,
+    ) -> bool {
+        self.branch_partition_subject(domain, parametrizer, key)
+            .is_ok()
+    }
+
     /// The incarnation this node's view of the partition `subject` holds for `key`, unless the
     /// branch drains there. A view that is not the scheduled owner's is unknown.
     fn viewed_branch_incarnation(
@@ -1242,6 +1273,22 @@ impl Runtime {
         parametrizer: &ParametrizerName,
         unit: Unit,
     ) -> error_stack::Result<StdArc<BranchTableView>, BranchOwnershipError> {
+        let service = self.installed_partition_service(domain, parametrizer, unit)?;
+        let view = service.view.load_full();
+        if view.owner.as_ref() != Some(&service.scheduled_owner) {
+            return Err(Report::new(BranchOwnershipError::Unavailable));
+        }
+        Ok(view)
+    }
+
+    /// The service this node installed for one unit of `parametrizer`, whether or not the domain's
+    /// plan is still on the node.
+    fn installed_partition_service(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        unit: Unit,
+    ) -> error_stack::Result<Arc<ParametrizerPartitionService>, BranchOwnershipError> {
         let key = DomainNodeUnitRef::new(
             DomainNodeRef::node_in(
                 domain.clone(),
@@ -1250,21 +1297,37 @@ impl Runtime {
             ),
             unit,
         );
-        let service = {
-            let Some(service) = nervix_primitives::expect_lint!(
-                nervix::sync_acquisition,
-                "one short lookup finds the partition's published view and releases the map guard",
-                self.inner.parametrizer_partitions.get(&key),
-            ) else {
-                return Err(Report::new(BranchOwnershipError::Unavailable));
-            };
-            service.value().clone()
-        };
-        let view = service.view.load_full();
-        if view.owner.as_ref() != Some(&service.scheduled_owner) {
+        let Some(service) = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "one short lookup finds the partition's installed service and releases the map guard",
+            self.inner.parametrizer_partitions.get(&key),
+        ) else {
             return Err(Report::new(BranchOwnershipError::Unavailable));
-        }
-        Ok(view)
+        };
+        Ok(service.value().clone())
+    }
+
+    /// The partition that holds `key` by the layout this node's installed partitions divide keys
+    /// by.
+    fn installed_partition_subject(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        key: &BranchKey,
+    ) -> error_stack::Result<BranchPartitionSubject, BranchOwnershipError> {
+        // Every partition of an installed epoch has its service here, whichever node owns it, so
+        // the only partition or the first of several is always one of them.
+        let installed = match self.installed_partition_service(domain, parametrizer, Unit::SINGLE) {
+            Ok(service) => service,
+            Err(_) => self.installed_partition_service(domain, parametrizer, Unit::partition(0))?,
+        };
+        let unit = installed
+            .partitioning
+            .unit_of(&Some(key.clone()))
+            .change_context(BranchOwnershipError::WrongPartition)?;
+        let mut subject = installed.subject.clone();
+        subject.unit = unit;
+        Ok(subject)
     }
 
     /// The schedule's exact owner and partition epoch for a computed branch key. Entry points
@@ -1275,33 +1338,13 @@ impl Runtime {
         parametrizer: &ParametrizerName,
         key: &BranchKey,
     ) -> error_stack::Result<BranchPartitionSubject, BranchOwnershipError> {
-        let layout = self.partition_layout(domain, parametrizer)?;
-        let unit = layout
-            .partitioning
-            .unit_of(&Some(key.clone()))
-            .change_context(BranchOwnershipError::WrongPartition)?;
-        Ok(BranchPartitionSubject {
-            domain: domain.clone(),
-            parametrizer: parametrizer.clone(),
-            unit,
-            epoch: layout.epoch,
-        })
-    }
-
-    /// The layout of `parametrizer`'s partitions that the parts of `domain` on this node run with.
-    fn partition_layout(
-        &self,
-        domain: &DomainName,
-        parametrizer: &ParametrizerName,
-    ) -> error_stack::Result<PartitionLayout, BranchOwnershipError> {
-        let Some(execution) = nervix_primitives::expect_lint!(
+        let execution = nervix_primitives::expect_lint!(
             nervix::sync_acquisition,
             "one short schedule lookup resolves the computed key's current partition and releases \
              its guard before requesting a place",
             self.inner.executions.get(domain),
-        ) else {
-            return self.partition_layout_of_ending_parts(domain, parametrizer);
-        };
+        )
+        .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))?;
         let node = execution
             .revision
             .nodes
@@ -1317,53 +1360,26 @@ impl Runtime {
             Some(epoch) => RelayPartitioning::of_partitions(epoch.partitions),
             None => RelayPartitioning::of(node.resolved_parametrization.as_ref()),
         };
+        let unit = partitioning
+            .unit_of(&Some(key.clone()))
+            .change_context(BranchOwnershipError::WrongPartition)?;
         let epoch = match execution.revision.partition_epochs.get(parametrizer) {
             Some(epoch) => epoch.number,
             None => PartitionEpochNumber::FIRST,
         };
-        Ok(PartitionLayout {
-            partitioning,
+        Ok(BranchPartitionSubject {
+            domain: domain.clone(),
+            parametrizer: parametrizer.clone(),
+            unit,
             epoch,
         })
-    }
-
-    /// The layout that the last parts of `domain` run with after a stop or a rebuild took the
-    /// domain's execution out of this node. The input they still hold asks for its branches, and
-    /// this node's partition services stay until every part has ended. A parametrizer always has
-    /// its single unit or its first partition.
-    fn partition_layout_of_ending_parts(
-        &self,
-        domain: &DomainName,
-        parametrizer: &ParametrizerName,
-    ) -> error_stack::Result<PartitionLayout, BranchOwnershipError> {
-        let entity = DomainNodeRef::node_in(
-            domain.clone(),
-            ModelKind::Parametrizer,
-            ModelName::from(parametrizer),
-        );
-        for unit in [Unit::SINGLE, Unit::partition(0)] {
-            if let Some(service) = nervix_primitives::expect_lint!(
-                nervix::sync_acquisition,
-                "one short lookup reads the layout the ending parts of a domain run with and \
-                 releases its guard before any owner request",
-                self.inner
-                    .parametrizer_partitions
-                    .get(&DomainNodeUnitRef::new(entity.clone(), unit)),
-            ) {
-                return Ok(PartitionLayout {
-                    partitioning: service.partitioning,
-                    epoch: service.subject.epoch,
-                });
-            }
-        }
-        Err(Report::new(BranchOwnershipError::Unavailable))
     }
 
     fn branch_partition_service(
         &self,
         subject: &BranchPartitionSubject,
     ) -> error_stack::Result<Arc<ParametrizerPartitionService>, BranchOwnershipError> {
-        if let Some(service) = self.installed_partition_service(subject) {
+        if let Some(service) = self.partition_service_in_place(subject) {
             return Ok(service);
         }
         // During cluster preparation, the previous epoch remains live on peers whose old
@@ -1381,7 +1397,7 @@ impl Runtime {
         }
         // A schedule that fails puts the previous epoch's service back in its place, which may
         // have happened since the first look.
-        self.installed_partition_service(subject)
+        self.partition_service_in_place(subject)
             .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))
     }
 
@@ -1526,7 +1542,7 @@ impl Runtime {
     }
 
     /// Asks the current owner of the key's partition for the key's branch once.
-    async fn request_branch_place(
+    pub(super) async fn place_entrypoint_branch(
         &self,
         domain: &DomainName,
         parametrizer: &ParametrizerName,
@@ -1574,38 +1590,6 @@ impl Runtime {
             return Err(Report::new(BranchOwnershipError::Unavailable));
         }
         Ok(incarnation)
-    }
-
-    pub(super) async fn withdraw_entrypoint_branch(
-        &self,
-        domain: &DomainName,
-        parametrizer: &ParametrizerName,
-        key: &BranchKey,
-        request: u64,
-    ) -> error_stack::Result<(), BranchOwnershipError> {
-        let subject = self.branch_partition_subject(domain, parametrizer, key)?;
-        let source = self
-            .inner
-            .remote_dispatcher
-            .load_full()
-            .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))?
-            .local_node_id()
-            .clone();
-        let answer = self
-            .send_branch_ownership_request(
-                &subject,
-                BranchOwnershipRequest::Withdraw {
-                    subject: subject.clone(),
-                    source,
-                    request,
-                },
-            )
-            .await?;
-        if matches!(answer, BranchOwnershipAnswer::Withdrawn) {
-            Ok(())
-        } else {
-            Err(Report::new(BranchOwnershipError::UnexpectedAnswer))
-        }
     }
 
     /// Tells the current owner of the key's partition once that the branch took input.
