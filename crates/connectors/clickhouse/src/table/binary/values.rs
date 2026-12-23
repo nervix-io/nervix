@@ -138,9 +138,7 @@ pub(super) fn native_field_type(field: &Field) -> Option<TypeDesc> {
 
 #[cfg_attr(
     nervix_lint,
-    nervix::dispatch(
-        reason = "the immutable Arrow array supplies the row's null flag and its concrete type"
-    )
+    nervix::dispatch(reason = "reads the Arrow null flag to encode the destination wrapper")
 )]
 pub(super) fn mapped_value(
     array: &dyn Array,
@@ -163,7 +161,19 @@ pub(super) fn mapped_value(
             target: target.clone(),
         }));
     }
+    mapped_non_null_value(array, row, target)
+}
 
+#[inline(always)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(reason = "reads the Arrow type and the value of the non-null row")
+)]
+fn mapped_non_null_value(
+    array: &dyn Array,
+    row: usize,
+    target: &TypeDesc,
+) -> error_stack::Result<Value, RefusedValue> {
     let source = array.data_type();
     match source {
         DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => decimal(array, row, target),
