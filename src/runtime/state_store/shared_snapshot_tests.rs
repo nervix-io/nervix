@@ -249,7 +249,7 @@ async fn writing_the_stored_checkpoint_again_never_damages_it() {
         );
     }
     let mut checks = 0;
-    store
+    let cut = store
         .latest_snapshot_writer()
         .write_shared_snapshot(&placement(), revision(4), &bytes, &mut || {
             checks += 1;
@@ -259,6 +259,10 @@ async fn writing_the_stored_checkpoint_again_never_damages_it() {
             Ok(())
         })
         .expect_err("the write is cut short");
+    assert!(matches!(
+        cut.current_context(),
+        RuntimePersistenceError::Cancelled
+    ));
 
     let released = store.staging_signals().take().released;
     store

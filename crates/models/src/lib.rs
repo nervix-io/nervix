@@ -582,8 +582,8 @@ pub use wasm_state_inspection::{
     WasmGuestStateDescription, WasmGuestStateField, WasmGuestStateRender,
     WasmGuestStateRenderStage, WasmGuestStateSection, WasmRecoveryCounts, WasmRecoveryInspection,
     WasmReplicaProgress, WasmStateBinding, WasmStateEntryKey, WasmStateInspectionError,
-    WasmStateProgress, WasmStateResetInspection, WasmStateResetReadiness, WasmUnitStateInspection,
-    WasmUnitStatePage, WasmUnitStateSelection,
+    WasmStateProgress, WasmStateResetInspection, WasmStateResetReadiness, WasmUnitGuests,
+    WasmUnitStateInspection, WasmUnitStatePage, WasmUnitStateSelection,
 };
 pub use window_model_digest::WindowModelDigest;
 pub use wire_schema_definition::{WireSchemaDefinition, WireSchemaRef};

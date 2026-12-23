@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     BranchKeyFingerprint, ClusterNodeName, CommandExecutionReference, FieldName, ParseAsType,
-    ResourceName, ScheduledNode, ScheduledUnit, StateInspectionBranchSelection,
+    ResourceName, ScheduledNode, ScheduledUnit, StateInspectionBranchSelection, Unit,
     WasmSavedStateRejection, WasmStateGeneration, WasmStateRecoveryOutcome, WasmStateReset,
     WasmStateResetPhase, WasmStateResetScope,
 };
@@ -408,6 +408,17 @@ impl WasmBranchStateInspection {
     pub const fn describes_its_checkpoint(&self) -> bool {
         self.description.is_none() || self.checkpoint.is_some()
     }
+}
+
+/// What the live guests of one execution unit's branches hold on the unit's owner: how many guests,
+/// and the bytes their linear memory and tables are charged together.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub struct WasmUnitGuests {
+    pub unit: Unit,
+    pub guests: u64,
+    pub bytes: u64,
 }
 
 /// One execution unit's guest-state lifetimes, complete counts over a branch selection and at most

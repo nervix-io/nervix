@@ -36,6 +36,7 @@ impl SessionServiceImpl {
         let mut described = DescribeMetricsEnvelope {
             metrics: Vec::new(),
             checkpoints: Vec::new(),
+            guests: Vec::new(),
         };
         for owner in node.placed().execution_nodes() {
             let owned = if &owner == local_node_id {
@@ -46,6 +47,7 @@ impl SessionServiceImpl {
             };
             described.metrics.extend(owned.metrics);
             described.checkpoints.extend(owned.checkpoints);
+            described.guests.extend(owned.guests);
         }
         Ok(described)
     }

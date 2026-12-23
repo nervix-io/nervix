@@ -1776,7 +1776,7 @@ func describeRecordLines(id uint64, record *session.DescribeRecord) ([]string, e
 			if err := union(unit.Result, facts); err != nil {
 				return nil, err
 			}
-			lines = append(lines, fmt.Sprintf("DESCRIBE_INFERENCER branches=%d state_bytes=%d sessions=%d session_bytes=%d published_revision=%s persisted_revision=%s", facts.Branches(), facts.StateBytes(), facts.Sessions(), facts.SessionBytes(), optionalNumber(facts.PublishedRevision()), optionalNumber(facts.PersistedRevision())))
+			lines = append(lines, fmt.Sprintf("DESCRIBE_INFERENCER branches=%d state_bytes=%d sessions=%d session_bytes=%d run_bytes=%d published_revision=%s persisted_revision=%s", facts.Branches(), facts.StateBytes(), facts.Sessions(), facts.SessionBytes(), facts.RunBytes(), optionalNumber(facts.PublishedRevision()), optionalNumber(facts.PersistedRevision())))
 			replica := new(session.InferencerReplicaFacts)
 			for r := 0; r < facts.ReplicasLength(); r++ {
 				if !facts.Replicas(replica, r) {

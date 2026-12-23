@@ -759,6 +759,20 @@
           "run": ["graceful-stop"]
         },
         {
+          "id": "stopped-intake-1",
+          "shard": 1,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of records lost by a STOP while their ingestor held them",
+          "run": ["stopped-intake", "--nodes", "1"]
+        },
+        {
+          "id": "stopped-intake-3",
+          "shard": 8,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of records lost by a STOP while their ingestor held them",
+          "run": ["stopped-intake", "--nodes", "3"]
+        },
+        {
           "id": "correlator-comparison",
           "shard": 17,
           "budget_minutes": 12,
@@ -827,8 +841,15 @@
           "run": ["returning-branch", "--nodes", "3"]
         },
         {
-          "id": "wasm-replica-loss",
+          "id": "moved-branch",
           "shard": 1,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of the claims that asked a holder to forget a branch before the new partition's saved list named it",
+          "run": ["moved-branch", "--nodes", "3"]
+        },
+        {
+          "id": "wasm-replica-loss",
+          "shard": 10,
           "budget_minutes": 15,
           "note": "the chaos reproduction of State Replication 05",
           "run": ["wasm-replica-loss"]
