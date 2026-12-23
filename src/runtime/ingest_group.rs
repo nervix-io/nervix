@@ -289,6 +289,10 @@ pub(super) struct RequestIntake {
     pub(super) parametrized_senders: HashMap<RelayName, mpsc::Sender<EntrypointInput>>,
     pub(super) metrics: MessageMetricsHandle,
     pub(super) quiesce: Arc<IngestorQuiesceControl>,
+    /// The work the ingestor's execution unit holds. A request its quiesce lets in counts among it
+    /// from before that decision until its rows are in the graph, so a drain, an ownership handoff
+    /// and a graceful stop wait for it.
+    pub(super) work: Arc<NodeQuiesceCounters>,
 }
 
 impl RequestIntake {
@@ -2480,7 +2484,8 @@ impl Runtime {
 
 impl RequestIntake {
     /// Runs one validated client batch through its ingestor as one ingest group, then forwards
-    /// the routed rows to their branch entrypoints.
+    /// the routed rows to their branch entrypoints. The caller counts the batch among the
+    /// ingestor's work while this runs.
     ///
     /// Like [`Runtime::flush_ingest_collector`], every failure after the rows entered the group is
     /// reported as the ingestor's batch failure or handled by its error arms before it is
@@ -2503,6 +2508,12 @@ impl RequestIntake {
             acks.ack_success();
             return Ok(());
         }
+        #[cfg(feature = "testing")]
+        runtime
+            .inner
+            .fault_injection
+            .pause_ingestor_dispatch_if_armed(&self.context.domain, &self.context.ingestor)
+            .await;
         let fields = ClientBatchMetadata {
             user,
             payload_bytes,
