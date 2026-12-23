@@ -935,16 +935,9 @@ async fn second_route_failure_answers_the_rows_already_handed_to_the_first_relay
     let first_relay = named::<RelayName>("first");
     let second_relay = named::<RelayName>("second");
     let first_services = test_relay_boundary_services();
-    let first_metrics = runtime.inner.metrics.resolve_relay_metrics(
-        &domain,
-        &first_relay,
-        Unit::SINGLE,
-        None,
-        crate::runtime::relay_boundary::RELAY_BUFFER_DIRECTION_CONCRETE,
-        None,
-    );
-    let (mut first_receiver, _first_buffer) =
-        first_services.activate_owner_buffer(Unit::SINGLE, first_metrics);
+    let mut first_receiver = first_services
+        .fanout
+        .register_reader(&test_reader("first_receiver"), AckMode::Attached);
     let routing = runtime
         .inner
         .domain_routings
@@ -1052,7 +1045,7 @@ async fn second_route_failure_answers_the_rows_already_handed_to_the_first_relay
     first_receiver
         .recv()
         .await
-        .assured("the first relay owner receives its selected row")
+        .assured("the first relay's reader receives its selected row")
         .ack_success();
 
     assert_eq!(

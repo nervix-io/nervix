@@ -299,9 +299,7 @@ async fn settle_batch(
     latency: i64,
 ) -> AckOutcome {
     let (acks, completion) = AckSet::root();
-    input
-        .publish(fixture.input_batch(key, latency, acks))
-        .await;
+    input.publish(fixture.input_batch(key, latency, acks)).await;
     ack_outcome(completion).await
 }
 

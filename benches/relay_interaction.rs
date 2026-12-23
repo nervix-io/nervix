@@ -1,21 +1,19 @@
 use std::time::Duration;
 
 use arch_into::ArchInto as _;
-use criterion::{
-    BatchSize, BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main,
-};
+use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
 use nervix_primitives::time::Instant;
 use nervix_server::runtime::relay_interaction_benchmark::{
-    DeliveryObservationBenchmark, RelayInteractionBenchmark, RelayInteractionBenchmarkEvent,
-    RelayOwnerBranchStep, RelayOwnerBranchStepKey,
+    DeliveryObservationBenchmark, RelayBranchPathBenchmark, RelayInteractionBenchmark,
+    RelayInteractionBenchmarkEvent,
 };
 
 const READY_CHUNK: u64 = 1_024;
 const COLLECTED_BATCHES: u64 = 64;
 const FAN_IN_SOURCES: usize = 8;
 const DELIVERY_OBSERVATION_ROWS: [usize; 3] = [1, 64, 1_024];
-/// Branch counts a relay owner holds while batches of each of its branches reach it in turn.
-const OWNER_HELD_BRANCHES: [usize; 3] = [1, 64, 4_096];
+/// Branch counts a relay holds while batches of each of its branches pass through it in turn.
+const LIVE_BRANCHES: [usize; 3] = [1, 100, 10_000];
 
 fn consume_ready_batches(source_count: usize, iterations: u64) -> Duration {
     let runtime = nervix_primitives::runtime::Builder::new_current_thread()
@@ -195,26 +193,33 @@ fn relay_interaction_benches(criterion: &mut Criterion) {
     });
     delivery.finish();
 
-    // A batch of each held branch in turn, least recently used first, as interleaved branches
-    // arrive. Building a batch's key is setup; the measured step is the owner finding the part.
-    let mut owner = criterion.benchmark_group("relay_interaction/owner_branch_step");
-    owner.throughput(Throughput::Elements(1));
-    for held in OWNER_HELD_BRANCHES {
-        let mut step = RelayOwnerBranchStep::new(held);
+    // A batch of each live branch in turn, as the batches of interleaved branches arrive. Binding
+    // the producers is setup; the measured step is the way of one batch from its producer through
+    // the relay to the relay's reader.
+    let mut branches = criterion.benchmark_group("relay_interaction/branch_batch");
+    branches.throughput(Throughput::Elements(1));
+    for live in LIVE_BRANCHES {
+        let runtime = nervix_primitives::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("benchmark runtime must build");
+        let mut relay = runtime.block_on(async { RelayBranchPathBenchmark::new(live) });
         let mut next = 0_usize;
-        owner.bench_with_input(BenchmarkId::new("held", held), &held, |bencher, &held| {
-            bencher.iter_batched_ref(
-                || {
-                    let key = RelayOwnerBranchStepKey::tenant(next);
-                    next = (next + 1) % held;
-                    key
-                },
-                |key| black_box(step.step(key)),
-                BatchSize::SmallInput,
-            );
+        branches.bench_with_input(BenchmarkId::new("live", live), &live, |bencher, &live| {
+            bencher.iter_custom(|iterations| {
+                runtime.block_on(async {
+                    let started = Instant::now();
+                    for _ in 0..iterations {
+                        nervix_primitives::task::consume_budget().await;
+                        assert_eq!(black_box(relay.step(next).await), 1);
+                        next = (next + 1) % live;
+                    }
+                    started.elapsed()
+                })
+            });
         });
     }
-    owner.finish();
+    branches.finish();
 }
 
 criterion_group!(benches, relay_interaction_benches);

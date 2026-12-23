@@ -920,8 +920,7 @@ async fn detached_branch_publishes_buffered_route_output_before_it_stops() {
     let processor = named::<ModelName>("route_orders");
     let output = named::<RelayName>("routed_orders");
     let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(2));
-    let mut downstream =
-        fanout.register_reader(&test_reader("downstream"), AckMode::Attached);
+    let mut downstream = fanout.register_reader(&test_reader("downstream"), AckMode::Attached);
     let services = test_services_of(fanout);
     let mut template = junction_branch_template(processor.as_str(), "orders");
     template
@@ -1112,8 +1111,7 @@ async fn a_frozen_branch_answers_a_force_flush_at_once_only_once_it_holds_nothin
     let domain = domain("default");
     install_unpaced_test_domain(&runtime, &domain);
     let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(2));
-    let mut downstream =
-        fanout.register_reader(&test_reader("downstream"), AckMode::Attached);
+    let mut downstream = fanout.register_reader(&test_reader("downstream"), AckMode::Attached);
     let branch = junction_branch_into(&runtime, &domain, fanout, 1).await;
     let processor = named::<ModelName>("route_orders");
     let junction = NodeRef::new(ModelKind::Junction, &processor);
@@ -1329,12 +1327,8 @@ async fn processor_handoff_drains_ready_batches_from_every_input() {
         )
         .expect("processor input batch should build")
     };
-    orders_broadcast
-        .publish(batch(acme.clone(), 1))
-        .await;
-    returns_broadcast
-        .publish(batch(beta.clone(), 2))
-        .await;
+    orders_broadcast.publish(batch(acme.clone(), 1)).await;
+    returns_broadcast.publish(batch(beta.clone(), 2)).await;
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (commands, command_rx) = mpsc::channel(1);

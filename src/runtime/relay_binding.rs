@@ -24,7 +24,7 @@
     )
 )]
 
-use nervix_primitives::sync::{atomic::fence, blocking};
+use nervix_primitives::sync::blocking;
 
 use super::{
     parametrizer_partition::{ParametrizerPartitionService, Superseded},
@@ -187,7 +187,6 @@ impl UnitBranches {
             if made.get() {
                 // A capacity change and a drop say so first and then go over the parts. One that
                 // did not find this part yet is read here.
-                fence(Ordering::SeqCst);
                 used.part().adopt_capacity();
                 if unit.relay().is_dropped() {
                     partition.release_relay_part(key, relay, used.part());
@@ -256,14 +255,40 @@ impl UnitBranches {
         if let Some(part) = after_branches {
             visit(&part);
         }
-        let Some(partition) = self.partition() else {
-            return;
-        };
-        partition.visit_relay_parts(&self.owner.0.relay, |part| {
-            if Arc::ptr_eq(part.unit(), unit) {
-                visit(part);
+        self.visit_branch_parts(unit, |_, part| visit(part));
+    }
+
+    /// Goes over the parts of `unit` that belong to a branch, with the partition's service that holds
+    /// them.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a graph change goes over the parts of one relay unit once"
+        )
+    )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "a graph change goes over the parts of one relay unit")
+    )]
+    fn visit_branch_parts(
+        &self,
+        unit: &Arc<RelayUnit>,
+        visit: impl Fn(&ParametrizerPartitionService, &RelayPart),
+    ) {
+        while let Some(partition) = self.partition() {
+            let visited = partition.visit_relay_parts(&self.owner.0.relay, |part| {
+                if Arc::ptr_eq(part.unit(), unit) {
+                    visit(&partition, part);
+                }
+            });
+            match visited {
+                Ok(()) => return,
+                // The service was replaced after it was read here. The one that replaced it is
+                // installed before the replaced one says so, and holds the parts by then.
+                Err(Superseded) => {}
             }
-        });
+        }
     }
 
     /// Ends the parts of `unit` on this node as `end` says, and takes them out of their branches. A
@@ -277,18 +302,12 @@ impl UnitBranches {
         if let Some(part) = after_branches {
             part.end(end);
         }
-        if let Some(partition) = self.partition() {
-            let relay = &self.owner.0.relay;
-            partition.visit_relay_parts(relay, |part| {
-                if !Arc::ptr_eq(part.unit(), unit) {
-                    return;
-                }
-                part.end(end);
-                if let Some(key) = part.key() {
-                    partition.release_relay_part(key, relay, part);
-                }
-            });
-        }
+        self.visit_branch_parts(unit, |partition, part| {
+            part.end(end);
+            if let Some(key) = part.key() {
+                partition.release_relay_part(key, &self.owner.0.relay, part);
+            }
+        });
         // The service holds the branches, their containers the parts, and the parts this unit, so
         // the unit must not keep the service beyond its execution.
         self.followed.store(None);
@@ -342,3 +361,7 @@ impl UnitBranches {
         self.followed.store(Some(StdArc::new(partition.clone())));
     }
 }
+
+#[cfg(all(test, feature = "shuttle"))]
+#[path = "relay_binding_shuttle_tests.rs"]
+mod shuttle_tests;

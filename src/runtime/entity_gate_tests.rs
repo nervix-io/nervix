@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use nervix_interconnect::{EntityDrainRequest, EntityDrainStep, EntityGatePurpose};
+use nervix_interconnect::{EntityDrainRequest, EntityDrainStep, EntityGatePurpose, RoutedReader};
 use nervix_models::{
     AckMode, ClusterNodeName, CoordinationIdentity, CreateEmitter, CreateRelay, EmitterEntity,
     EmitterName, IngestQuiesceMode, IngestorName, ModelKind, ModelName, NodeRef,
@@ -26,7 +26,10 @@ use nervix_primitives::{
 use nonzero_ext::nonzero;
 
 use super::*;
-use crate::emitter_execution_plan::EmitterExecutionPlans;
+use crate::{
+    emitter_execution_plan::EmitterExecutionPlans,
+    runtime::{relay_sending::Reached, relay_transit::RelayTransitStay},
+};
 
 fn coordination(coordinator: &str, process_epoch: u64, sequence: u64) -> CoordinationIdentity {
     CoordinationIdentity::new(named(coordinator), process_epoch, sequence)
@@ -1351,16 +1354,19 @@ fn emitter_entity_pause_gates_every_input_relay() {
         &revision,
         &ClusterNodeName::parse("node-1").expect("valid name"),
     );
+    let mut the_emitter = RemoteRuntimeConsumers::default();
+    the_emitter.add(
+        Some(&ClusterNodeName::parse("node-2").expect("valid name")),
+        &NodeRef::new(ModelKind::Emitter, ModelName::from(&emitter.name)),
+        planned.mode,
+        ReadUnits::Every,
+    );
     assert_eq!(remote_consumers.len(), 2);
-    for relay in [named("source_a"), named("source_b")] {
-        let consumers = remote_consumers
-            .get(&relay)
-            .expect("every emitter input needs a remote consumer");
-        assert_eq!(consumers.len(), 1);
-        assert_eq!(consumers[0].relay, relay);
+    for relay in [named::<RelayName>("source_a"), named("source_b")] {
         assert_eq!(
-            consumers[0].node_id,
-            ClusterNodeName::parse("node-2").expect("valid name")
+            remote_consumers.get(&relay),
+            Some(&the_emitter),
+            "every emitter input has the emitter's node as its remote reader"
         );
     }
 }
@@ -1490,9 +1496,9 @@ impl MovedPair {
     /// The queue `junction` reads `relay` through, registered with its work counters as its task
     /// registers it.
     fn reader(&self, junction: &str, relay: &str) -> (NodeQuiesceInputs, RelayRuntimeFanIn) {
-        let fanout = self.relay(relay);
-        let input =
-            fanout.register_reader(&test_reader("input"), AckMode::Attached);
+        let input = self
+            .relay(relay)
+            .register_reader(&Self::junction(junction), AckMode::Attached);
         let queue = (named(relay), input.backlog());
         (
             NodeQuiesceInputs::register(self.counters(junction), [queue]),
@@ -1500,22 +1506,32 @@ impl MovedPair {
         )
     }
 
-    /// `relay` admits a batch, which its sender no longer counts.
-    fn admit(&self, relay: &str) {
-        RelayOwnerAdmission::new(self.relay(relay).transit().clone()).accept();
+    /// `relay` admits a batch, which its sender no longer counts. The batch stays on its way through
+    /// the relay until [`Self::hand_on`] takes it on.
+    fn admit(&self, relay: &str) -> RelayTransitStay {
+        RelayTransitStay::begin(self.relay(relay).transit().clone())
     }
 
     /// `relay` hands the batch it admitted on to every junction that reads it.
-    async fn hand_on(&self, relay: &str) {
+    async fn hand_on(&self, relay: &str, admitted: RelayTransitStay) {
         let fanout = self.relay(relay);
-        let completion = RelayOwnerBatchCompletion::new(fanout.transit().clone());
-        fanout
-            .consumers()
-            .runtime_consumer_broadcast_for_mode(AckMode::Attached)
-            .broadcast(quiesce_test_batch())
-            .await
-            .assured("the readers of the relay have room for one batch");
-        drop(completion);
+        let readers = fanout
+            .registered_readers(Unit::SINGLE)
+            .into_iter()
+            .map(|(node, mode)| RoutedReader { node, mode })
+            .collect::<Vec<_>>();
+        let reached = RoutedTestBatch {
+            runtime: &self.runtime,
+            domain: &self.domain,
+            relay: &named(relay),
+            services: &test_services_of(fanout.clone()),
+            batch: &quiesce_test_batch(),
+            readers: &readers,
+        }
+        .enter()
+        .await;
+        assert_eq!(reached, Ok(Reached::All));
+        drop(admitted);
     }
 
     /// What the hold holds, as the last step of its drain reads it.
@@ -1565,7 +1581,7 @@ async fn a_planned_moves_hold_follows_a_batch_through_a_relay_it_leaves_open() {
     let pair = MovedPair::held().await;
     let (_registered, mut input) = pair.reader("second", "between");
 
-    pair.admit("between");
+    let admitted = pair.admit("between");
     let in_transit = pair.read();
     assert_eq!(
         [
@@ -1576,7 +1592,7 @@ async fn a_planned_moves_hold_follows_a_batch_through_a_relay_it_leaves_open() {
         "the relay holds the batch, and neither junction counts it"
     );
 
-    pair.hand_on("between").await;
+    pair.hand_on("between", admitted).await;
     let queued = pair.read();
     assert_eq!(
         [queued.buffered_relay_batches, queued.node_work_items],
@@ -1608,8 +1624,7 @@ async fn a_planned_moves_hold_leaves_the_backlog_of_a_reader_that_stays_out() {
         let (_registered, mut input) = pair.reader(moved, relay);
         let (_beside, waiting) = pair.reader("beside", relay);
 
-        pair.admit(relay);
-        pair.hand_on(relay).await;
+        pair.hand_on(relay, pair.admit(relay)).await;
         assert_eq!(
             pair.read().buffered_relay_batches,
             1,
@@ -1630,14 +1645,14 @@ async fn a_closed_relay_is_empty_once_it_handed_everything_on() {
     let pair = MovedPair::held().await;
     let (_registered, _input) = pair.reader("first", "incoming");
     let _in_hand = NodeQuiesceWorkGuard::begin(pair.counters("first"));
-    pair.admit("incoming");
+    let admitted = pair.admit("incoming");
     {
         let mut emptying = std::pin::pin!(pair.drain(EntityDrainStep::EmptyRelays));
         assert!(
             futures_util::poll!(emptying.as_mut()).is_pending(),
             "`incoming` still has a batch to hand on"
         );
-        pair.hand_on("incoming").await;
+        pair.hand_on("incoming", admitted).await;
         let emptied = nervix_primitives::time::timeout(Duration::from_secs(60), emptying)
             .await
             .assured("the drain sees the batch leave `incoming`");

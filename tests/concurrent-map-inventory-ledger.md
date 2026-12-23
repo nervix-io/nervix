@@ -171,10 +171,12 @@ Dispositions:
 
 ## Relay branch parts
 
-The relay owner task keeps the part of each branch it delivers and follows its unit's parametrizer
-partition; it publishes no membership of its own. Presence is the partition's branch table: the
-one view each node keeps of it is the only branch-keyed collection observers read, and they load
-its immutable publication. An established branch's batch takes no lock and reads no table. See
+A relay keeps no collection of its branches. A branch's part of a relay is in the branch's own
+container, and the one view each node keeps of the parametrizer partition's branch table is the
+only way to it. A producer resolves its part once, when it binds to the branch, and keeps a counted
+use of it. A delivery from another node names the branch and its lifetime and resolves the part once
+for the whole delivery. From there a batch takes only the short lock of its own branch's part and
+reads no table. Observers load the view's immutable publication. See
 [Relay branch parts](../docs/src/data-plane-concurrency.md#relay-branch-parts).
 [Typed Ratchet 01](https://app.clickup.com/t/86bc9eqfu) retains the source audit and validation
 record of the membership publication that Branch Ownership 03 removed.
@@ -326,8 +328,8 @@ the task in its next round. See
 | `RuntimeInner::loaded_models` (`SharedLoads` slots) | a branch's first batch takes the node's session of its model, or loads it while later first uses of the model wait on the load's watch without a guard; a failed or withdrawn load removes only its own slot; the last branch of a session removes the slot of that exact session | lifecycle (one acquisition per branch's first batch) | each branch keeps the shared session; the map holds it weakly; slot identity fences a release racing a new load | no await under a guard; one slot per distinct model file and working memory in use on the node | retain: lifecycle registry |
 | `RuntimeInner::wasm_guests` (`SharedLoads` slots) | a branch guest's instantiation takes its unit's tally; `DESCRIBE WASM PROCESSOR` reads one unit's tally; the unit's last live guest removes the slot of that exact tally; growth charges update the retained tally's atomics | lifecycle, observer | each live branch guest keeps its unit's tally; the map holds it weakly | no await under a guard; one slot per WASM processor unit with a live guest on the node | retain: lifecycle registry |
 | `IngestorQuiesceControl::buffer` (`Mutex<IngestorQuiesceBuffer>`) | locked only after the published decision selects buffering; a drain locks it to take the oldest payload out for delivery and again to end that delivery | per record, only while quiesced or draining what a quiesce retained | one exact unit host and its endpoints; a delivery borrows that unit control until it ends | `MAX SIZE` per instance, counting a payload out for delivery; no guard crosses an await | retain: bounded protocol (retained-payload buffer) |
-| `RelayConsumerQueue::batches` (`ConcurrentQueue`) | one push per batch per consumer; one receiver pops | per batch | receiver owns its queue | lock-free, bounded by admitted count | retain: bounded protocol (relay fan-out queue) |
-| `RelayConsumerFanout::unit_audiences` (`Mutex<BTreeMap>`) | first audience registration per declared relay unit; reused during execution rebuild and consumer installation; selected-unit drain observation reads transit and dedicated queue counts | lifecycle and drain observation | the relay fan-out caches fixed audience handles; services retain them directly for delivery; fan-out teardown disposes of the registry | no await under the guard; bounded by declared unit identities; no record, batch or state-poll lookup | retain: lifecycle registration and drain observation |
+| `nervix_relay_channel::Inbox` (`Mutex<VecDeque>`) | a branch's part puts in one share of a batch for each reader; that reader takes them out | per batch per reader | the reader's registration is its inbox, so a replaced task's successor finds what the one before it left | one short guard, no await; each share holds its batch's place, so a branch has at most its relay's `CAPACITY` batches unread | retain: bounded protocol (a relay's reader) |
+| `nervix_relay_channel::Places` (`Mutex<Line>`) | a branch's senders wait in line for a place; the last reader of a batch gives its place to the longest waiter | per batch | one line per branch and relay unit | one short guard, no await; one position per waiting sender | retain: bounded protocol (a relay's turns) |
 | `DeduplicatorKeyspace::recent_keys` (`ExpiryMap`), `BranchRegistry`, `WasmAckMap` | their one task mutates them through `&mut self` | per record, single owner | branch or task owner | no locks | retain: single owner |
 
 Endpoint `MODE ACK` creates one acknowledgement root per admitted request through the binding's
@@ -336,14 +338,16 @@ Remote ACK-bearing deliveries use the existing charged delivery-owner rows and t
 declared `MAX` bounds held response waits, not downstream work that outlives an HTTP timeout; that
 work retains its existing acknowledgement ownership and registry bounds.
 
-### Relay channel publications
+### Relay publications
 
-| Publication | Readers and writers | Frequency | Handle, owner and generation | Guard and bound | Disposition |
+| Publication or map | Readers and writers | Frequency | Handle, owner and generation | Guard and bound | Disposition |
 | --- | --- | --- | --- | --- | --- |
-| `RelayChannels::branches` (`ArcSwap` persistent table) | producer binding, exact branch withdrawal | first use and explicit branch invalidation; fresh fanout selection | retained branch allocation; receiver and producer endings are distinct | CAS gives first-use races one winner; withdrawal cancels before removing the exact allocation; persistent changed-key path | retain: immutable publication |
-| `RelayBranchChannels::routes` and `BranchRoutes::destinations` | producers select route generation and destination slot | per batch; insertion only on first use or route replacement | owner/consumer publication cancellation parent, branch lifetime and exact slot token | one ordering gate per channel; cancellation bounds gate and transport waits; no per-batch table rebuild | retain: immutable publication and bounded ordering |
-| `RoutingGeneration::consumer_withdrawals` (`ArcSwap` persistent table) | a new branch slot binds the destination signal; the forced installer withdraws removed destinations | first destination use in a branch or forced route retirement | one signal shared across branches, owned by a relay unit's routing generation | one entry per configured destination; CAS preserves the winner when binding races withdrawal; each subsequent delivery uses its retained slot | retain: immutable publication and bounded withdrawal |
-| `BranchRoutes::subscriptions` | observed gossip snapshot replaces the live advertisement selection | first observed snapshot; stable fanout reads | node incarnation and advertisement version; exact subscription generation | equal advertisements retain slots; changed live set cancels the preceding generation; table bounded to advertised peers | retain: immutable publication |
+| `UnitBranches::followed` (`ArcSwapOption` of the partition's service) | a producer's binding and a delivery from another node read it; the first binding, and the first after a schedule replaced the service, store it | per binding; per delivery from another node | the relay unit retains the service of its own partition; a replaced service says so, and the next binding takes its successor from the node's registry | one pointer per relay unit | retain: immutable publication |
+| `PartContents::forwarding` (`Mutex` with a `BTreeMap` by cluster node) | a sender puts in a batch for each node that reads the branch; that node's run takes it out; a change of placement reassigns what waits | per batch | the branch's own part of the relay; a node's queue holds its delivery channel and leaves once the node reads the branch no longer and nothing is on its way there | one short guard, no await; one queue per node that reads the branch, each with at most the part's places and one returned batch | retain: bounded protocol (order of a branch's batches towards one node) |
+| `RelayUnits::Parametrized::units` (`Mutex<BTreeMap<Unit, _>>`) | graph installation makes a unit's shared state; a capacity change, a drop, a stop and an observer go over the units | lifecycle, observer | the relay's services, producers and parts retain their unit | bounded by the partitions the parametrizer declares; no await | retain: lifecycle registry |
+| `LocalReaders` (`ArcSwap<ReaderList>`) | installing, replacing, moving or dropping a reader publishes the next list; a sender loads one list for each batch it stores | per batch (load), lifecycle (publication) | the relay or one of its units; the readers of a node are named by their graph nodes, so a replaced task attaches to the inbox its predecessor left | one entry per graph node that reads the relay unit here; a reader that joins sees later batches only | retain: immutable publication |
+| `RelayUnit::remote` (`ArcSwap<RemoteReaders>`) and `RelayUnit::owner` (`ArcSwap<OwnerRoute>`) | a change of placement publishes the next readers or owner under the closed gates; a sender loads them for each batch | per batch (load), lifecycle (publication) | one relay unit; every delivery channel belongs to the route it was made for and ends with it | one route per node that reads the unit, one owner | retain: immutable publication |
+| `AttachedSessions::list` (`ArcSwap<SessionList>`) | a session subscription publishes the next list when it attaches or leaves; a sender loads one list for each batch it stores | per batch (load), lifecycle (publication) | the relay; a session that leaves takes out only its own inbox, compared by identity | one entry per subscription of a session on this node | retain: immutable publication |
 
 ### Interconnect
 

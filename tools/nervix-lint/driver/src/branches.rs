@@ -96,7 +96,8 @@ impl Definition {
             | "nervix_server::runtime::processor_partition_moves::ProcessorBranchSlot"
             | "nervix_server::runtime::reingestor::ReingestorBranchOutputBuffer"
             | "nervix_server::runtime::relay_boundary::ConcreteRelayRuntime"
-            | "nervix_server::runtime::relay_channels::RelayBranchChannels"
+            | "nervix_server::runtime::relay_part::PartUse"
+            | "nervix_server::runtime::relay_part::RelayPart"
             | "nervix_lint_fixtures::BranchTask"
             | "nervix_lint_fixtures::branch_ownership::NodePart" => Some(BranchRole::Part),
             _ => None,

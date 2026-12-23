@@ -1169,8 +1169,7 @@ impl LatestSnapshotWriter {
     ) -> error_stack::Result<(), RuntimePersistenceError> {
         self.with_installation(|| {
             let view = self.db.snapshot();
-            let namespace =
-                backup::active_namespace(&view, &self.restore_publications, &placement.domain)?;
+            let namespace = self.active_namespace(&view, &placement.domain)?;
             let placement_key = namespace.key(placement)?;
             let current = self.selected(&view, &placement_key)?;
             let Some(revision) = current.revision else {
@@ -1184,6 +1183,7 @@ impl LatestSnapshotWriter {
             );
             batch
                 .commit()
+                .stop_on_failure(&self.failures, LocalDatabaseOperation::Write)
                 .change_context(RuntimePersistenceError::WriteValue)?;
             if let Some(chunks) = current.chunks {
                 self.release_chunks(&placement_key, &chunks)?;

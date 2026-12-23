@@ -16,20 +16,17 @@ use nervix_models::{
     AckMode, ModelKind, RelayName, ResolvedParametrization, SchemaFingerprint,
     StateInspectionBranchSelection, Timestamp, Unit,
 };
-use nervix_primitives::{
-    sync::{StdArc, watch},
-    time::timeout,
-};
+use nervix_primitives::{sync::StdArc, time::timeout};
 
 use super::{
     MaterializedPageBounds, MaterializedPageQuery, MaterializedPageReply, ResidentEncodingPlan,
 };
 use crate::{
     runtime::{
-        BranchKey, DomainRoutingSnapshot, PageReply, RelayBoundaryFanout, RelayBoundaryServices,
-        RelayPartitioning, RelayRecordBatch, RelayRuntimeFanIn, RelayStateTaskSpec, Runtime,
-        RuntimeMaterializedRelaySpec, RuntimeState, RuntimeStatePlacement, VmSchemaSensitivity,
-        domain, install_unpaced_test_domain, named, publish_state_identity, test_schema,
+        BranchKey, DomainRoutingSnapshot, PageReply, RelayBoundaryFanout, RelayPartitioning,
+        RelayRecordBatch, RelayStateTaskSpec, Runtime, RuntimeMaterializedRelaySpec, RuntimeState,
+        RuntimeStatePlacement, VmSchemaSensitivity, domain, install_unpaced_test_domain, named,
+        publish_state_identity, test_reader, test_schema, test_services_of,
     },
     runtime_ack::AckSet,
     runtime_schema::{RuntimeValue, test_runtime_row},
@@ -124,7 +121,9 @@ async fn subscription_delivery_can_precede_the_materialized_inspection_generatio
             .assured("the owner supplies the initial page")
             .page;
         let mut subscription = services.subscription_receiver();
-        let materializer = services.fanout.register_reader(&test_reader("materializer"), AckMode::Attached);
+        let materializer = services
+            .fanout
+            .register_reader(&test_reader("materializer"), AckMode::Attached);
         let batch = RelayRecordBatch::single(schema, None, record(5), AckSet::empty())
             .assured("one valid row forms a relay batch");
         runtime

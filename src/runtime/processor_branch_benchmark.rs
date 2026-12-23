@@ -29,7 +29,7 @@ use nervix_models::{
     CreateCorrelator, CreateJunction, CreateReorderer, CreateSchema, DomainConfig, DomainName,
     DomainNodeRef, DomainPace, DomainStartPoint, DomainState, DomainStatus, ErrorArms, FlushPolicy,
     Model, ModelKind, ModelName, NodeParametrization, NodeRef, ParseAsType, ProcessorInputs,
-    ProcessorOutput, ProcessorOutputs, RelayName, SchemaField, SchemaFingerprint, Unit,
+    ProcessorOutput, ProcessorOutputs, RelayName, SchemaField, SchemaFingerprint,
 };
 use nervix_primitives::sync::{
     Arc, StdArc,

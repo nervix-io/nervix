@@ -158,8 +158,8 @@ impl OutboundCase {
 
     /// The sender's part of the relay that this batch belongs to.
     fn part(&self) -> RelayPart {
-        let unit = RelayBoundaryFanout::unparametrized_with_capacity(NonZeroUsize::MIN)
-            .unit(self.unit);
+        let unit =
+            RelayBoundaryFanout::unparametrized_with_capacity(NonZeroUsize::MIN).unit(self.unit);
         match (&self.batch.key, self.incarnation) {
             (None, _) => RelayPart::of_relay(unit),
             (Some(_), None) => RelayPart::after_branches(unit),
@@ -244,9 +244,7 @@ fn unknown_branch(fields: Vec<RemoteRuntimeField>) -> Option<RelayPayloadBranch>
 }
 
 /// A branch key's remote form compared exactly: field names, and floats by their bits.
-fn exact_key(
-    key: &RemoteBranchKey,
-) -> nervix_models::BranchKeyFields<(String, String)> {
+fn exact_key(key: &RemoteBranchKey) -> nervix_models::BranchKeyFields<(String, String)> {
     key.clone()
         .map_fields(|field| (field.name, exact_value(&field.value)))
 }
@@ -314,7 +312,10 @@ fn bolero_routed_batches_arrive_with_their_rows_branch_and_watermarks() {
                     "the payload names the unit that owns its key"
                 );
                 assert_eq!(
-                    payload.branch.as_ref().and_then(RelayPayloadBranch::incarnation),
+                    payload
+                        .branch
+                        .as_ref()
+                        .and_then(RelayPayloadBranch::incarnation),
                     case.incarnation,
                     "the payload names the lifetime of the branch that its sender knows"
                 );

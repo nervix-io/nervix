@@ -19,11 +19,11 @@ use std::{num::NonZeroUsize, time::Duration};
 
 use ahash::RandomState;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_interconnect::{EntityDrainRequest, EntityDrainStep, EntityGatePurpose};
+use nervix_interconnect::{EntityDrainRequest, EntityDrainStep, EntityGatePurpose, RoutedReader};
 use nervix_model_harness::shuttle::{check_pct, check_random};
 use nervix_models::{
     AckMode, ClusterNodeName, CoordinationIdentity, DomainName, DomainNodeRef, DomainNodeUnitRef,
-    EntityGateTargets, ModelKind, ModelName, NodeRef, NodeUnitRef, ParseAsType, RelayName, Unit,
+    EntityGateTargets, ModelKind, ModelName, NodeRef, NodeUnitRef, RelayName, Unit,
 };
 use nervix_primitives::{
     collections::DashMap,
@@ -34,18 +34,20 @@ use nervix_primitives::{
 use nonzero_ext::nonzero;
 
 use super::{
-    super::relay_boundary::RelayConsumerFanout, AckRootTracker, AckSet, BranchQuiesceDepths,
-    BranchQuiesceGauges, DomainAlterations, EntityAlterHold, EntityGateHold, EntityGateOperation,
-    EntityGateOperationError, EntityGateScope, NodeQuiesceCounters, NodeQuiesceInputs,
-    NodeQuiesceWorkGuard, OutputBufferQuiesceGauge, OwnershipHandoffFreezeState,
-    OwnershipHandoffFreezeWatch, RelayBoundaryFanout, RelayDispatchGate, RelayDispatchGateLease,
-    RelayOwnerAdmission, RelayOwnerBatchCompletion, RelayRecordBatch, RelayRuntimeFanIn, Runtime,
-    RuntimeValue, test_runtime_row, test_schema,
+    AckRootTracker, AckSet, BranchQuiesceDepths, BranchQuiesceGauges, DomainAlterations,
+    EntityAlterHold, EntityGateHold, EntityGateOperation, EntityGateOperationError,
+    EntityGateScope, NodeQuiesceCounters, NodeQuiesceInputs, NodeQuiesceWorkGuard,
+    OutputBufferQuiesceGauge, OwnershipHandoffFreezeState, OwnershipHandoffFreezeWatch,
+    ReadersOnlyRelay, RelayBoundaryFanout, RelayBoundaryServices, RelayDispatchGate,
+    RelayDispatchGateLease, RelayRuntimeFanIn, RelayTransit, Runtime,
 };
 use crate::runtime::{
     DomainRoutingSnapshot,
+    relay_sending::Reached,
+    relay_transit::RelayTransitStay,
     test_fixtures::{
-        install_test_domain_execution, quiesce_test_batch, test_event_relays, test_junction,
+        RoutedTestBatch, install_test_domain_execution, quiesce_test_batch, test_event_relays,
+        test_junction, test_reader, test_services_of, valued_batch,
     },
 };
 
@@ -1111,7 +1113,7 @@ struct MovedPair {
     taking: Arc<NodeQuiesceCounters>,
     sender_freeze: OwnershipHandoffFreezeWatch,
     reader_freeze: OwnershipHandoffFreezeWatch,
-    between: RelayBoundaryFanout,
+    between: OpenRelay,
     registered: NodeQuiesceInputs,
     input: RelayRuntimeFanIn,
     targets: EntityGateTargets,
@@ -1137,12 +1139,14 @@ impl MovedPair {
             DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, relay.clone()),
             between.clone(),
         );
-        let input =
-            between.register_reader(&test_reader("input"), AckMode::Attached);
+        let input = between.register_reader(&test_reader("input"), AckMode::Attached);
         let taking = runtime.node_quiesce_counters(&domain, second.clone());
         Self {
             sending: runtime.node_quiesce_counters(&domain, first.clone()),
-            registered: NodeQuiesceInputs::register(taking.clone(), vec![(relay, input.backlog())]),
+            registered: NodeQuiesceInputs::register(
+                taking.clone(),
+                vec![(relay.clone(), input.backlog())],
+            ),
             taking,
             sender_freeze: OwnershipHandoffFreezeWatch::new(
                 &runtime,
@@ -1157,24 +1161,51 @@ impl MovedPair {
                     .map(|node| NodeUnitRef::new(node, Unit::SINGLE))
                     .to_vec(),
             ),
+            between: OpenRelay {
+                runtime: runtime.clone(),
+                domain: domain.clone(),
+                name: relay,
+                services: test_services_of(between),
+            },
             runtime,
             domain,
-            between,
             input,
         }
     }
 }
 
-/// Hands the batch `between` admitted on to the junction that reads it, as the relay's owner does.
-async fn hand_on_between(between: RelayBoundaryFanout) {
-    let completion = RelayOwnerBatchCompletion::new(between.transit().clone());
-    between
-        .consumers()
-        .runtime_consumer_broadcast_for_mode(AckMode::Attached)
-        .broadcast(quiesce_test_batch())
-        .await
-        .assured("the one reader of the relay has room for one batch");
-    drop(completion);
+/// The relay that the hold of a move leaves open, as its owner hands batches on through it.
+struct OpenRelay {
+    runtime: Runtime,
+    domain: DomainName,
+    name: RelayName,
+    services: Arc<RelayBoundaryServices>,
+}
+
+impl OpenRelay {
+    /// What counts a batch from the moment the relay has it until its readers do.
+    fn transit(&self) -> Arc<RelayTransit> {
+        self.services.fanout.transit().clone()
+    }
+
+    /// Hands the batch it admitted on to the junction that reads it.
+    async fn hand_on(&self, admitted: RelayTransitStay) {
+        let reached = RoutedTestBatch {
+            runtime: &self.runtime,
+            domain: &self.domain,
+            relay: &self.name,
+            services: &self.services,
+            batch: &quiesce_test_batch(),
+            readers: &[RoutedReader {
+                node: test_reader("input"),
+                mode: AckMode::Attached,
+            }],
+        }
+        .enter()
+        .await;
+        assert_eq!(reached, Ok(Reached::All));
+        drop(admitted);
+    }
 }
 
 /// A batch passes from one moved junction through the relay the move leaves open to the next moved
@@ -1208,15 +1239,16 @@ fn a_batch_passing_between_moved_junctions_is_taken_in_before_the_freeze(deadlin
             .assured("the question names the held gate");
 
         let (to_relay, in_relay) = oneshot::channel();
-        let transit = between.transit().clone();
+        let transit = between.transit();
         let sender = nervix_primitives::task::spawn(async move {
-            RelayOwnerAdmission::new(transit).accept();
-            to_relay.send(()).assured("the relay's owner waits for it");
+            to_relay
+                .send(RelayTransitStay::begin(transit))
+                .assured("the relay's owner waits for it");
             sending.withdraw_admitted(1);
         });
         let owner = nervix_primitives::task::spawn(async move {
-            in_relay.await.assured("the first junction sends one batch");
-            hand_on_between(between).await;
+            let admitted = in_relay.await.assured("the first junction sends one batch");
+            between.hand_on(admitted).await;
         });
         let taken = StdArc::new(AtomicBool::new(false));
         let took = taken.clone();
@@ -1286,21 +1318,22 @@ fn a_timer_racing_the_freeze_leaves_no_batch_at_a_frozen_junction(deadline: Inst
             .assured("the question names the held gate");
 
         let (to_relay, in_relay) = oneshot::channel();
-        let transit = between.transit().clone();
+        let transit = between.transit();
         let timer = nervix_primitives::task::spawn(async move {
             let Some(work) = sender_freeze.begin_own_work(&sending) else {
                 return;
             };
-            RelayOwnerAdmission::new(transit).accept();
-            to_relay.send(()).assured("the relay's owner waits for it");
+            to_relay
+                .send(RelayTransitStay::begin(transit))
+                .assured("the relay's owner waits for it");
             drop(work);
         });
         let released = StdArc::new(AtomicBool::new(false));
         let releasing = released.clone();
         let owner = nervix_primitives::task::spawn(async move {
-            if in_relay.await.is_ok() {
+            if let Ok(admitted) = in_relay.await {
                 releasing.store(true, Ordering::SeqCst);
-                hand_on_between(between).await;
+                between.hand_on(admitted).await;
             }
         });
         let taken = StdArc::new(AtomicBool::new(false));
@@ -1460,20 +1493,14 @@ fn a_drain_flushes_every_record_a_graph_node_takes_in(
         );
         let counters = runtime.node_quiesce_counters(&domain, guest);
         let mut flushes = runtime.force_flush_participant(&domain, counters.clone());
-        let relay = RelayConsumerFanout::with_capacity(NonZeroUsize::MIN);
-        let mut input =
-            relay.register_reader(&test_reader("input"), AckMode::Attached);
+        let relay = ReadersOnlyRelay::with_capacity(NonZeroUsize::MIN);
+        let mut input = relay.new_reader();
         let mut records = Vec::with_capacity(TAKEN_IN_RECORDS);
         let mut completions = Vec::with_capacity(TAKEN_IN_RECORDS);
         for value in 0..TAKEN_IN_RECORDS {
             let (acks, completion) = AckSet::tracked_root(roots.clone());
-            let row = [(
-                "id".to_string(),
-                RuntimeValue::I64(value.try_into().assured("the check hands over two records")),
-            )];
-            let schema = test_schema(&[("id", ParseAsType::I64)]);
-            let record = RelayRecordBatch::single(schema, None, test_runtime_row(row), acks);
-            records.push(record.assured("a one-field row matches its one-field schema"));
+            let value: i64 = value.try_into().assured("the check hands over two records");
+            records.push(valued_batch(None, value, acks));
             completions.push(completion);
         }
         let request = held_drain(&runtime, &domain, targets, purpose, deadline);
@@ -1484,11 +1511,7 @@ fn a_drain_flushes_every_record_a_graph_node_takes_in(
         let handing_over = nervix_primitives::task::spawn(async move {
             for record in records {
                 nervix_primitives::task::consume_budget().await;
-                relay
-                    .attached_runtime_consumers
-                    .broadcast(record)
-                    .await
-                    .assured("the node keeps reading the relay while the check runs");
+                relay.publish(record).await;
             }
             relay
         });

@@ -13,9 +13,10 @@
 )]
 
 use nervix_models::NodeRef;
-use nervix_primitives::sync::atomic::{Ordering, fence};
 
-use super::{BranchKey, BranchParts, BranchStanding, ParametrizerPartitionService, ViewKey};
+use super::{
+    BranchKey, BranchParts, BranchStanding, BranchTableView, ParametrizerPartitionService, ViewKey,
+};
 use crate::runtime::relay_part::{PartUse, RelayEnd, RelayPart};
 
 /// A newer service of the same partition unit took this one's place, so a binding resolves that
@@ -142,7 +143,9 @@ impl ParametrizerPartitionService {
     ///
     /// Whoever changes something all of them follow changes it first and then goes over them. A part
     /// that enters its branch meanwhile may be missed, so whoever made it reads the change once the
-    /// part is there. The fence here and the one after a part entered keep both from missing.
+    /// part is there. Both take the structure's lock in between: a part that entered before is found
+    /// here, and one that enters afterwards reads the change. A service that another one replaced
+    /// refuses, because parts enter through its successor by then.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -158,13 +161,20 @@ impl ParametrizerPartitionService {
         &self,
         relay: &NodeRef,
         visit: impl Fn(&RelayPart),
-    ) {
-        fence(Ordering::SeqCst);
-        self.visit_lifetimes(|parts| {
+    ) -> Result<(), Superseded> {
+        let view = {
+            let _structure = self.structure.lock();
+            if self.is_superseded() {
+                return Err(Superseded);
+            }
+            self.view.load_full()
+        };
+        Self::visit_lifetimes(&view, |parts| {
             if let Some(part) = parts.relay_part(relay) {
                 visit(&part);
             }
         });
+        Ok(())
     }
 
     /// End every relay part of the partition's branches here, because the domain's execution stops.
@@ -177,11 +187,12 @@ impl ParametrizerPartitionService {
         )
     )]
     pub(super) fn stop_relay_parts(&self) {
-        {
+        let view = {
             let _structure = self.structure.lock();
             self.supersede();
-        }
-        self.visit_lifetimes(|parts| parts.end_relay_parts(RelayEnd::Stopped));
+            self.view.load_full()
+        };
+        Self::visit_lifetimes(&view, |parts| parts.end_relay_parts(RelayEnd::Stopped));
     }
 
     /// Go over the containers of every branch in the view, each lifetime's of a branch in turn.
@@ -189,8 +200,7 @@ impl ParametrizerPartitionService {
         nervix_lint,
         nervix::dispatch(reason = "a graph change goes over the branches of one partition unit")
     )]
-    fn visit_lifetimes(&self, visit: impl Fn(&BranchParts)) {
-        let view = self.view.load_full();
+    fn visit_lifetimes(view: &BranchTableView, visit: impl Fn(&BranchParts)) {
         for entry in view.branches.values() {
             let mut current = Some(entry.parts.clone());
             while let Some(parts) = current {

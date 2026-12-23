@@ -87,8 +87,8 @@ mod tests {
     };
     use crate::{
         runtime::{
-            DomainClockLifecycle, ReadersOnlyRelay, RelayRecordBatch,
-            RuntimeInputCollectPolicy, domain, test_domain_clock_authority, unpaced_domain_state,
+            DomainClockLifecycle, ReadersOnlyRelay, RelayRecordBatch, RuntimeInputCollectPolicy,
+            domain, test_domain_clock_authority, unpaced_domain_state,
         },
         runtime_ack::AckSet,
         runtime_schema::{RuntimeValue, compile_schema, test_runtime_row},
@@ -135,13 +135,8 @@ mod tests {
     async fn a_holding_wait_leaves_ready_input_queued_until_its_wake() {
         let relay = RelayName::parse("events").assured("the fixture relay name is valid");
         let broadcast = ReadersOnlyRelay::with_capacity(NonZeroUsize::MIN);
-        let input = RelayInteractionInput::immediate(
-            relay,
-            broadcast.new_reader(),
-        );
-        broadcast
-            .publish(batch())
-            .await;
+        let input = RelayInteractionInput::immediate(relay, broadcast.new_reader());
+        broadcast.publish(batch()).await;
         let (_shutdown_tx, shutdown_rx) = nervix_primitives::sync::watch::channel(false);
         let mut interaction = RelayInteraction::<NoRelayInteractionCommand>::new(
             vec![input],

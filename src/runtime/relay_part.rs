@@ -397,6 +397,28 @@ impl PartContents {
         self.forwarding.entry(target.clone()).or_default()
     }
 
+    /// Forgets the queues of nodes that neither read the branch nor subscribe to the relay any more,
+    /// once nothing is on its way there. The nodes that still do keep theirs between two batches,
+    /// and with it the channel their deliveries go on.
+    fn forget_idle_queues(&mut self, remote: &RemoteReaders, subscribers: &[ClusterNodeName]) {
+        // A subscriber and a node with a reader have at most one queue each, so with more queues than
+        // that some belong to nodes that left.
+        let wanted = remote
+            .routes()
+            .count()
+            .checked_add(subscribers.len())
+            .assured("each node of the cluster is a value in memory");
+        if self.forwarding.len() <= wanted {
+            return;
+        }
+        self.forwarding.retain(|target, queue| {
+            queue.running
+                || !queue.items.is_empty()
+                || remote.reaches(target)
+                || subscribers.contains(target)
+        });
+    }
+
     fn forward(&mut self, target: &ClusterNodeName, batch: ForwardedBatch, runs: &mut RunsToStart) {
         let queue = match self.forwarding.get_mut(target) {
             Some(queue) => queue,
@@ -570,7 +592,11 @@ impl RelayPart {
 
     /// Gives the part as many places as the relay's `CAPACITY` says now. Whoever puts a new part
     /// where a capacity change finds it does this afterwards.
+    ///
+    /// The one who made the part and a capacity change can do this at once. Each reads the capacity
+    /// and applies it in one step, so the one that read the former capacity never has the last word.
     pub(super) fn adopt_capacity(&self) {
+        let _contents = self.0.contents.lock();
         self.0.places.resize(self.0.unit.relay().capacity());
     }
 
@@ -717,6 +743,7 @@ impl RelayPart {
                         &mut runs,
                     );
                 }
+                contents.forget_idle_queues(remote, subscribers);
             }
         }
         Ok(runs)
@@ -768,10 +795,15 @@ impl RelayPart {
             return ingress.slot.clone();
         }
         let slot = route.slot();
-        contents.ingress = Some(IngressChannel {
-            route: route.clone(),
-            slot: slot.clone(),
-        });
+        // A sender that read the route before another one replaced it may come after a sender that
+        // follows the new one. The channel it gets ends with its route, and must not take the place
+        // of the one the others share.
+        if self.0.unit.is_current_route(route) {
+            contents.ingress = Some(IngressChannel {
+                route: route.clone(),
+                slot: slot.clone(),
+            });
+        }
         slot
     }
 
@@ -1160,3 +1192,11 @@ impl ReassignedReaders<'_> {
         self.readers.values().any(|mode| *mode == AckMode::Attached)
     }
 }
+
+#[cfg(test)]
+#[path = "relay_part_tests.rs"]
+mod tests;
+
+#[cfg(all(test, feature = "shuttle"))]
+#[path = "relay_part_shuttle_tests.rs"]
+mod shuttle_tests;

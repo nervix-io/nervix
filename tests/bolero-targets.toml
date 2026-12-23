@@ -776,17 +776,17 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
-corpus = "src/runtime/__fuzz__/runtime__relay_boundary__channels__tests__bolero_relay_sequences_preserve_exact_lifetimes_and_order/corpus"
-domain_version = 2
+corpus = "src/runtime/__fuzz__/runtime__relay_part__tests__bolero_a_branchs_batches_reach_a_reader_elsewhere_once_and_in_order/corpus"
+domain_version = 1
 features = []
-id = "relay-channel-lifetimes"
-invariant = "Bounded bind, send, per-partition owner replacement, route replacement, eviction and teardown sequences over two partitions preserve channel identity and order, cancel exactly the replaced partition's or retired handles and bound retained live tables to active branches and destinations."
+id = "relay-part-forwards"
+invariant = "Bounded sequences of sends, deliveries another node takes or gives back, ends and returns of the branch, and moves of its reader give the reader every batch of one sender once and in the order it was sent, number each channel's deliveries without a gap, answer every source, and leave no place taken and no part of an ended branch behind."
 manifest = "Cargo.toml"
-max_input_bytes = 64
+max_input_bytes = 96
 package = "nervix-server"
 random_iterations = 256
-source = "src/runtime/relay_channels_tests.rs"
-test = "runtime::relay_boundary::channels::tests::bolero_relay_sequences_preserve_exact_lifetimes_and_order"
+source = "src/runtime/relay_part_tests.rs"
+test = "runtime::relay_part::tests::bolero_a_branchs_batches_reach_a_reader_elsewhere_once_and_in_order"
 test_target = "lib"
 
 [[target]]

@@ -8,22 +8,22 @@ use std::{num::NonZeroUsize, time::Duration};
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    BranchKeyFingerprint, ClusterNodeName, DomainClockAuthority, DomainConfig, DomainName,
+    AckMode, BranchKeyFingerprint, ClusterNodeName, DomainClockAuthority, DomainConfig, DomainName,
     DomainPace, DomainStartPoint, DomainState, DomainStatus, FieldName, ModelKind, ModelName,
-    ParseAsType, RelayName, SchemaDefinition, SchemaName, Timestamp,
+    NodeRef, ParametrizerName, ParseAsType, RelayName, SchemaDefinition, SchemaName, Timestamp,
+    Unit,
 };
 use nervix_primitives::{
-    sync::{mpsc, watch},
+    sync::{Arc, CancellationToken, mpsc, watch},
     unmodeled::sync::OnceLock,
 };
 
 use super::{
-    BranchKey, DomainClockLifecycle, NodeQuiesceCounters, ReadersOnlyRelay, RelayMessage,
-    RelayRecordBatch, Runtime, RuntimeInputCollectPolicy, RuntimeWake,
+    BranchKey, BranchesOwner, ConcreteRelayRuntime, ConcreteRelayRuntimeBuild,
+    DomainClockLifecycle, NodeQuiesceCounters, ReadersOnlyRelay, RelayBoundaryFanout,
+    RelayBoundaryServices, RelayMessage, RelayPartitioning, RelayRecordBatch, RelayRuntimeFanIn,
+    RemoteRuntimeConsumers, Runtime, RuntimeInputCollectPolicy, RuntimeWake,
     force_flush::DomainForceFlush,
-    relay_boundary::{
-        RELAY_BUFFER_DIRECTION_CONCRETE, RelayOwnerBatchBranch, RelayOwnerBranchState,
-    },
     relay_interaction::{
         RELAY_INTERACTION_COMMAND_CAPACITY, RelayInteraction, RelayInteractionCommand,
         RelayInteractionEvent, RelayInteractionInput,
@@ -31,7 +31,7 @@ use super::{
 };
 use crate::{
     metrics::{NodeInputMetricsHandle, RuntimeMetrics},
-    runtime_ack::AckSet,
+    runtime_ack::{AckRootTracker, AckSet},
     runtime_schema::{
         CompiledSchema, RuntimeRecordMetadata, RuntimeRow, RuntimeValue, compile_schema,
     },
@@ -67,8 +67,8 @@ pub struct RelayInteractionBenchmark {
     sources: Vec<ReadersOnlyRelay>,
     shutdown_tx: watch::Sender<bool>,
     commands: mpsc::Sender<BenchmarkCommand>,
-    force_flush: nervix_primitives::sync::Arc<DomainForceFlush>,
-    quiesce_counters: nervix_primitives::sync::Arc<NodeQuiesceCounters>,
+    force_flush: Arc<DomainForceFlush>,
+    quiesce_counters: Arc<NodeQuiesceCounters>,
     batch: RelayRecordBatch,
 }
 
@@ -149,7 +149,7 @@ impl RelayInteractionBenchmark {
         // Sized as the owner tasks size theirs, so the measured interaction queues as they do.
         let (commands, command_rx) = mpsc::channel(RELAY_INTERACTION_COMMAND_CAPACITY);
         let force_flush = DomainForceFlush::new();
-        let quiesce_counters = nervix_primitives::sync::Arc::new(NodeQuiesceCounters::default());
+        let quiesce_counters = Arc::new(NodeQuiesceCounters::default());
         let participant = DomainForceFlush::subscribe(&force_flush, Some(quiesce_counters.clone()));
         let interaction = RelayInteraction::with_commands(
             inputs,
@@ -172,9 +172,7 @@ impl RelayInteractionBenchmark {
 
     /// Queues one batch on a source before the interaction is advanced.
     pub async fn enqueue(&self, source: usize) {
-        self.sources[source]
-            .publish(self.batch.clone())
-            .await;
+        self.sources[source].publish(self.batch.clone()).await;
     }
 
     /// Latches a force-flush request. The following steps first drain already-ready input.
@@ -244,11 +242,11 @@ impl RelayInteractionBenchmark {
     }
 }
 
-fn benchmark_schema() -> nervix_primitives::sync::Arc<CompiledSchema> {
-    static SCHEMA: OnceLock<nervix_primitives::sync::Arc<CompiledSchema>> = OnceLock::new();
+fn benchmark_schema() -> Arc<CompiledSchema> {
+    static SCHEMA: OnceLock<Arc<CompiledSchema>> = OnceLock::new();
     SCHEMA
         .get_or_init(|| {
-            nervix_primitives::sync::Arc::new(compile_schema(
+            Arc::new(compile_schema(
                 SchemaDefinition {
                     name: SchemaName::parse("relay_interaction_benchmark").assured(
                         "the name is built here from fixed text that satisfies the identifier \
@@ -351,7 +349,7 @@ fn delivery_batch(rows: usize, spacing: Duration, delivered_at: Timestamp) -> Re
             .finish_row()
             .assured("the I64 value is built here against the schema declared beside it");
     }
-    let batch = nervix_primitives::sync::Arc::new(
+    let batch = Arc::new(
         builder
             .finish()
             .assured("the I64 values are built here against the schema declared beside them"),
@@ -382,84 +380,106 @@ fn delivery_batch(rows: usize, spacing: Duration, delivered_at: Timestamp) -> Re
         .assured("every message shares the unparametrized key and the schema declared above")
 }
 
-/// The key of one tenant's branch for [`RelayOwnerBranchStep`], built outside the measured step.
-pub struct RelayOwnerBranchStepKey(BranchKey);
-
-impl RelayOwnerBranchStepKey {
-    /// The branch of tenant `index`.
-    pub fn tenant(index: usize) -> Self {
-        let field = FieldName::parse("tenant").assured("the benchmark's branch field is valid");
-        let key =
-            BranchKey::from_fields([(field, RuntimeValue::String(format!("tenant-{index}")))])
-                .assured("one string field is a valid branch key");
-        Self(key)
-    }
+/// A relay with the parts of established branches on the node that owns it, the producer of each
+/// branch, and the relay's one reader, which takes the batches of every branch as an emitter does.
+/// A step measures the whole way of one batch through the relay, however many branches it holds.
+pub struct RelayBranchPathBenchmark {
+    producers: Vec<BranchProducer>,
+    reader: RelayRuntimeFanIn,
 }
 
-/// A relay owner that holds the parts of established branches. Each step is the branch step of
-/// one batch in the owner's fan-out: finding the part of the branch the batch belongs to. The
-/// parametrizer partition alone decides which branches exist, so a batch of an established branch
-/// reads no clock, touches no order of use and publishes nothing.
-pub struct RelayOwnerBranchStep {
-    runtime: Runtime,
-    domain: DomainName,
-    relay: RelayName,
-    branches: RelayOwnerBranchState,
-    _stop: watch::Sender<bool>,
+/// What one branch sends: its producer's handle on the relay, and the batch it sends every time.
+struct BranchProducer {
+    relay: ConcreteRelayRuntime,
+    batch: RelayRecordBatch,
 }
 
-impl RelayOwnerBranchStep {
-    /// An owner holding the parts of tenants `0..held`, made by one batch of each.
-    pub fn new(held: usize) -> Self {
+impl RelayBranchPathBenchmark {
+    /// A relay that holds the parts of `live` branches, each bound by its producer.
+    pub fn new(live: usize) -> Self {
         let runtime = Runtime::new();
-        let domain = DomainName::parse("relay_owner").assured("the fixture domain is valid");
-        let relay = RelayName::parse("orders").assured("the fixture relay is valid");
-        let (stop, owner_stop) = watch::channel(false);
-        let global_metrics = runtime.inner.metrics.resolve_relay_metrics(
-            &domain,
-            &relay,
-            nervix_models::Unit::SINGLE,
-            None,
-            RELAY_BUFFER_DIRECTION_CONCRETE,
-            None,
-        );
-        let branches = RelayOwnerBranchState {
-            instances: Default::default(),
-            global_metrics,
-            physical_node_id: None,
-            parametrizer: Some(
-                nervix_models::ParametrizerName::parse("by_tenant")
-                    .assured("the fixture parametrizer is valid"),
-            ),
-            owner_stop,
-        };
-        let mut step = Self {
-            runtime,
-            domain,
-            relay,
-            branches,
-            _stop: stop,
-        };
-        for index in 0..held {
-            assert!(
-                step.step(&RelayOwnerBranchStepKey::tenant(index)),
-                "a branch's first batch makes its part"
-            );
+        let domain = DomainName::parse("relay_branches")
+            .assured("the fixed benchmark domain satisfies the identifier grammar");
+        let relay = RelayName::parse("orders")
+            .assured("the fixed benchmark relay satisfies the identifier grammar");
+        let parametrizer = ParametrizerName::parse("by_tenant")
+            .assured("the fixed benchmark parametrizer satisfies the identifier grammar");
+        let owner = ClusterNodeName::parse("node-1")
+            .assured("the fixed benchmark node satisfies the identifier grammar");
+        let mut branches = Vec::with_capacity(live);
+        let mut incarnation = 0_u64;
+        for index in 0..live {
+            incarnation = incarnation
+                .checked_add(1)
+                .assured("a benchmark holds far fewer than 2^64 branches");
+            branches.push((tenant_key(index), incarnation));
         }
-        step
+        runtime.install_test_branch_partition(
+            &domain,
+            &parametrizer,
+            Unit::SINGLE,
+            owner,
+            branches.clone(),
+        );
+        let fanout = RelayBoundaryFanout::parametrized(
+            NonZeroUsize::MIN,
+            runtime.executor().held_memory(),
+            BranchesOwner::new(&runtime, &domain, &parametrizer, &relay),
+        );
+        let reader = fanout.register_reader(
+            &NodeRef::new(
+                ModelKind::Emitter,
+                ModelName::parse("orders_out")
+                    .assured("the fixed benchmark emitter satisfies the identifier grammar"),
+            ),
+            AckMode::Attached,
+        );
+        let services = Arc::new(RelayBoundaryServices::new(
+            fanout,
+            &RemoteRuntimeConsumers::default(),
+            None,
+            RelayPartitioning::Whole,
+            Arc::new(AckRootTracker::default()),
+        ));
+        let mut producers = Vec::with_capacity(live);
+        for (key, incarnation) in branches {
+            let mut batch = benchmark_batch();
+            batch.key = Some(key.clone());
+            producers.push(BranchProducer {
+                relay: ConcreteRelayRuntime::new(ConcreteRelayRuntimeBuild {
+                    key: Some(key),
+                    incarnation: Some(incarnation),
+                    runtime: runtime.clone(),
+                    domain: domain.clone(),
+                    relay: relay.clone(),
+                    services: services.clone(),
+                    delivery_lifetime: CancellationToken::new(),
+                }),
+                batch,
+            });
+        }
+        Self { producers, reader }
     }
 
-    /// One batch of `key`'s branch reaches the owner; whether the owner delivers it through a part.
-    pub fn step(&mut self, key: &RelayOwnerBranchStepKey) -> bool {
-        matches!(
-            self.runtime.follow_relay_owner_branch(
-                &self.domain,
-                &self.relay,
-                nervix_models::Unit::SINGLE,
-                &mut self.branches,
-                &key.0,
-            ),
-            RelayOwnerBatchBranch::Held(_)
-        )
+    /// Branch `index` sends one batch into the relay, and the relay's reader takes it. Returns the
+    /// number of rows the reader got.
+    pub async fn step(&mut self, index: usize) -> u64 {
+        let producer = &mut self.producers[index];
+        producer
+            .relay
+            .dispatch_boundary(&producer.batch)
+            .await
+            .assured("the relay's reader took every batch before this one");
+        self.reader
+            .recv()
+            .await
+            .verified("the batch above went to the relay's one reader")
+            .message_count()
     }
+}
+
+fn tenant_key(index: usize) -> BranchKey {
+    let field = FieldName::parse("tenant").assured("the benchmark's branch field is valid");
+    BranchKey::from_fields([(field, RuntimeValue::String(format!("tenant-{index}")))])
+        .assured("one string field is a valid branch key")
 }

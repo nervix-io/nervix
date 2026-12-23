@@ -397,8 +397,8 @@ mod tests {
 
     fn services() -> Arc<RelayBoundaryServices> {
         test_services_of(RelayBoundaryFanout::unparametrized_with_capacity(
-                NonZeroUsize::new(1).expect("nonzero test capacity"),
-            ))
+            NonZeroUsize::new(1).expect("nonzero test capacity"),
+        ))
     }
 
     fn bind(

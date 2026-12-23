@@ -24,6 +24,7 @@ use ahash::HashMap;
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::Schema as ArrowSchema;
+use nervix_interconnect::{RelayMessagePosition, RoutedReader, RoutedSessions};
 use nervix_models::{
     Assignment, AssignmentTarget, AssignmentTargetScope, ClusterNodeIncarnation, ClusterNodeName,
     CreateParametrizer, CreateSchema, DomainConfig, DomainName, DomainPace, DomainState,
@@ -43,13 +44,14 @@ use nervix_wasm::{
 };
 
 use super::{
+    relay_sending::{Entering, Entrance, NotEntered, Reached, Sender},
     wasm_output::{WasmMaterializedOutput, WasmOutputError, WasmOutputValidator},
     wasm_processor::wasm_envelope_from_relay_batch,
     *,
 };
 use crate::{
     registry::EntrypointPlans,
-    runtime_ack::AckSet,
+    runtime_ack::{AckCompletion, AckOutcome, AckSet},
     runtime_schema::{
         RuntimeRecordBatch, RuntimeRow, RuntimeValue, compile_schema, test_runtime_row,
     },
@@ -486,6 +488,44 @@ pub(super) fn test_partitioned_services_of(
 /// The graph node a test's reader of a relay stands for.
 pub(super) fn test_reader(name: &str) -> NodeRef {
     NodeRef::new(ModelKind::Junction, named::<ModelName>(name))
+}
+
+/// A batch that the owner of a relay on another node routed to readers of the relay on this one.
+pub(super) struct RoutedTestBatch<'a> {
+    pub(super) runtime: &'a super::Runtime,
+    pub(super) domain: &'a DomainName,
+    pub(super) relay: &'a RelayName,
+    pub(super) services: &'a super::RelayBoundaryServices,
+    pub(super) batch: &'a super::RelayRecordBatch,
+    pub(super) readers: &'a [RoutedReader],
+}
+
+impl RoutedTestBatch<'_> {
+    /// Brings the batch to its readers here, as the delivery that carried it does.
+    pub(super) async fn enter(self) -> Result<Reached, NotEntered> {
+        let part = self
+            .services
+            .bind_part(&self.batch.key, None)
+            .expect("the relay has a part for the batch");
+        let span = RelayMessagePosition::new([1; 16], 0)
+            .span(self.batch.message_count())
+            .expect("a test batch's rows fit behind the first position");
+        Entrance {
+            runtime: self.runtime,
+            domain: self.domain,
+            relay: self.relay,
+            part: part.part(),
+            batch: self.batch,
+            entering: Entering::Readers {
+                span,
+                readers: self.readers,
+                sessions: RoutedSessions::Served,
+            },
+            sender: Sender::Producer(None),
+        }
+        .pass(self.services)
+        .await
+    }
 }
 
 /// Attaches `runtime` to a cluster of one node on loopback, named `node_id`, the way a starting
@@ -1672,13 +1712,41 @@ pub(super) fn junction_branch_template(
 }
 
 pub(super) fn quiesce_test_batch() -> super::RelayRecordBatch {
+    valued_batch(None, 1, AckSet::empty())
+}
+
+/// A batch of one row that carries `value`, belongs to the branch `key` and is acknowledged through
+/// `acks`.
+pub(super) fn valued_batch(
+    key: Option<BranchKey>,
+    value: i64,
+    acks: AckSet,
+) -> super::RelayRecordBatch {
     super::RelayRecordBatch::single(
         test_schema(&[("value", ParseAsType::I64)]),
-        None,
-        test_runtime_row([("value".to_string(), RuntimeValue::I64(1))]),
-        AckSet::empty(),
+        key,
+        test_runtime_row([("value".to_string(), RuntimeValue::I64(value))]),
+        acks,
     )
-    .expect("quiesce test batch should build")
+    .expect("a one-row relay batch builds")
+}
+
+/// The value of the row that [`valued_batch`] put into `batch`.
+pub(super) fn value_of(batch: &super::RelayRecordBatch) -> i64 {
+    let row = batch
+        .runtime_row(0)
+        .expect("the batch carries the row its test built it with");
+    match row_value(&row, "value") {
+        Some(RuntimeValue::I64(value)) => value,
+        other => panic!("the batch carries an I64 value, not {other:?}"),
+    }
+}
+
+/// What the source of a batch learns within five seconds.
+pub(super) async fn source_answer(completion: AckCompletion) -> AckOutcome {
+    timeout(Duration::from_secs(5), completion.wait())
+        .await
+        .expect("every share of the batch is answered")
 }
 
 pub(super) async fn wait_for_persisted_runtime_state_lsm(

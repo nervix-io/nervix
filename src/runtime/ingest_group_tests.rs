@@ -1788,10 +1788,9 @@ async fn branch_entrypoint_dispatches_an_ingestor_prepared_batch_immediately() {
     let runtime = Runtime::default();
     let domain = domain("default");
     install_unpaced_test_domain(&runtime, &domain);
-    let root_relay = named("notifications");
+    let root_relay = named::<RelayName>("notifications");
     let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(1));
-    let mut fan_in =
-        fanout.register_reader(&test_reader("fan_in"), AckMode::Attached);
+    let mut fan_in = fanout.register_reader(&test_reader("fan_in"), AckMode::Attached);
     let services = test_services_of(fanout);
     let schema = test_schema(&[("user_id", ParseAsType::U32)]);
     let parametrized_runtime = BranchExecutionRuntime::new(
@@ -1866,10 +1865,9 @@ impl UnreadRelay {
         let runtime = Runtime::default();
         let domain = domain("default");
         install_unpaced_test_domain(&runtime, &domain);
-        let root_relay = named("notifications");
+        let root_relay = named::<RelayName>("notifications");
         let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(1));
-        let fan_in =
-            fanout.register_reader(&test_reader("fan_in"), AckMode::Attached);
+        let fan_in = fanout.register_reader(&test_reader("fan_in"), AckMode::Attached);
         let services = test_services_of(fanout);
         let template = BranchTemplate {
             revision: ProcessorPlanRevision::new(),
@@ -2311,10 +2309,9 @@ async fn ingestor_and_reingestor_routes_apply_size_boundaries_independently_per_
         let runtime = Runtime::default();
         let domain = domain("default");
         install_unpaced_test_domain(&runtime, &domain);
-        let root_relay = named("notifications");
+        let root_relay = named::<RelayName>("notifications");
         let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(4));
-        let mut fan_in =
-            fanout.register_reader(&test_reader("fan_in"), AckMode::Attached);
+        let mut fan_in = fanout.register_reader(&test_reader("fan_in"), AckMode::Attached);
         let services = test_services_of(fanout);
         let schema = test_schema(&[
             ("tenant", ParseAsType::String),

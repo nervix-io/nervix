@@ -1073,8 +1073,8 @@ mod tests {
         };
         let target = MessageErrorRouteTarget {
             services: test_services_of(RelayBoundaryFanout::unparametrized_with_capacity(
-                    NonZeroUsize::new(1).expect("non-zero test capacity"),
-                )),
+                NonZeroUsize::new(1).expect("non-zero test capacity"),
+            )),
         };
         let plan = test_plan(
             route,
@@ -1169,8 +1169,8 @@ mod tests {
         };
         let target = MessageErrorRouteTarget {
             services: test_services_of(RelayBoundaryFanout::unparametrized_with_capacity(
-                    NonZeroUsize::new(2).expect("non-zero test capacity"),
-                )),
+                NonZeroUsize::new(2).expect("non-zero test capacity"),
+            )),
         };
         let previous = test_plan(
             route.clone(),
@@ -1296,8 +1296,8 @@ mod tests {
         };
         let target = MessageErrorRouteTarget {
             services: test_services_of(RelayBoundaryFanout::unparametrized_with_capacity(
-                    NonZeroUsize::new(1).expect("non-zero test capacity"),
-                )),
+                NonZeroUsize::new(1).expect("non-zero test capacity"),
+            )),
         };
         let mut published = target.services.subscription_receiver();
         let plan = test_plan(

@@ -60,7 +60,8 @@ async fn a_graceful_stop_waits_past_its_report_threshold_for_the_state_task_to_f
             task_finished.store(true, Ordering::Release);
         })
     });
-    let stopping = nervix_primitives::task::spawn(state.stop(TaskStopWait::Finish { report_after }));
+    let stopping =
+        nervix_primitives::task::spawn(state.stop(TaskStopWait::Finish { report_after }));
     // Well past the report threshold the stop still waits, and the task is still finishing.
     sleep(report_after * 100).await;
     assert!(!stopping.is_finished());
@@ -76,8 +77,7 @@ async fn a_graceful_stop_waits_past_its_report_threshold_for_the_state_task_to_f
 
 #[nervix_primitives::test]
 async fn an_enforced_stop_ends_a_state_task_that_would_never_end_at_once() {
-    let (state, _commands) =
-        state_task(|_| nervix_primitives::task::spawn(std::future::pending()));
+    let (state, _commands) = state_task(|_| nervix_primitives::task::spawn(std::future::pending()));
     state
         .stop(TaskStopWait::Now)
         .await
@@ -90,8 +90,7 @@ async fn an_enforced_stop_ends_a_state_task_that_would_never_end_at_once() {
 #[nervix_primitives::test(start_paused = true)]
 async fn a_state_task_still_finishing_when_its_stop_limit_passes_is_ended_and_reported() {
     let limit_after = Duration::from_secs(60);
-    let (state, _commands) =
-        state_task(|_| nervix_primitives::task::spawn(std::future::pending()));
+    let (state, _commands) = state_task(|_| nervix_primitives::task::spawn(std::future::pending()));
     let started = Instant::now();
     let error = state
         .stop(TaskStopWait::FinishWithin {

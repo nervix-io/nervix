@@ -16,7 +16,7 @@ use nervix_models::{
     IngestorInstances, KafkaIngestor, Model, NodeUnitRef, ScheduledDomain, Statement,
 };
 
-use super::{entity_swap_restore::EntitySwapJournal, *};
+use super::{entity_swap::EntitySwapContext, entity_swap_restore::EntitySwapJournal, *};
 use crate::runtime::state_replication::{
     OwnershipHandoffActivation, OwnershipHandoffActivationAuthorization,
 };
@@ -334,10 +334,13 @@ async fn regroup_reinstalls_prepared_offsets(
 
     runtime
         .rebind_reassigned_nodes(
-            &fixture.domain,
-            &installed_revision,
+            EntitySwapContext {
+                domain: &fixture.domain,
+                revision: &installed_revision,
+                installed: None,
+                local_node_id: Some(node),
+            },
             std::slice::from_ref(&unit_ref.entity.node),
-            Some(node),
             &BTreeSet::new(),
             &mut EntitySwapJournal::new(None),
         )
@@ -448,15 +451,18 @@ async fn a_failed_swap_refuses_no_commit_of_a_unit_it_kept_running() {
         .assured("the fixture installed the domain")
         .revision
         .clone();
-    let mut journal = EntitySwapJournal::new(Some(previous));
+    let mut journal = EntitySwapJournal::new(Some(previous.clone()));
 
     let started = kept.current();
     let swapped = runtime
         .rebind_reassigned_nodes(
-            &fixture.domain,
-            &revision,
+            EntitySwapContext {
+                domain: &fixture.domain,
+                revision: &revision,
+                installed: Some(&previous),
+                local_node_id: Some(node),
+            },
             std::slice::from_ref(&unit_ref.entity.node),
-            Some(node),
             &BTreeSet::new(),
             &mut journal,
         )

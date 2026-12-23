@@ -68,11 +68,18 @@ path = "crates/interconnect/src/capability_publication.rs"
 reason = "Shuttle contenders exercise the actual publication and cursor owners; they are bounded model participants, not node work for the executor."
 
 [[permission]]
-bound = "At most two model threads coexist: each binds or selects one channel, replaces routing, or retires one lifetime. Each pair is joined before the bounded Shuttle execution advances or ends."
+bound = "At most two model threads coexist beside the check's own: each binds one sender to a branch's part or lets its last user leave. All are joined before the bounded Shuttle execution ends."
 items = ["thread::spawn"]
-owner = "The relay channel binding and retirement models."
-path = "src/runtime/relay_channels_shuttle_tests.rs"
-reason = "The model contenders drive the production channel owners under Shuttle's scheduler rather than executing a node job through the bounded executor."
+owner = "The models of how a sender finds its branch's part of a relay."
+path = "src/runtime/relay_binding_shuttle_tests.rs"
+reason = "The model contenders drive the production relay and partition owners under Shuttle's scheduler rather than executing a node job through the bounded executor."
+
+[[permission]]
+bound = "At most three model threads coexist beside the check's own: each takes the way to a relay's owner, replaces that owner, delivers along one way, or uses or ends one part. All are joined before the bounded Shuttle execution ends."
+items = ["thread::spawn"]
+owner = "The models of a branch's part of a relay and of the routes its batches follow."
+path = "src/runtime/relay_part_shuttle_tests.rs"
+reason = "The model contenders drive the production part and routes under Shuttle's scheduler rather than executing a node job through the bounded executor."
 
 [[permission]]
 bound = "Two model threads per execution: one publishes three readiness transitions and one retires the exact instance. Both are joined before the bounded Shuttle execution ends."

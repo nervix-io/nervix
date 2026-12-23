@@ -201,9 +201,7 @@ fn gamma_batch(schema: &Arc<CompiledSchema>) -> RelayRecordBatch {
 
 impl HolderFixture {
     async fn submit_gamma(&self) {
-        self.input
-            .publish(gamma_batch(&self.schema))
-            .await;
+        self.input.publish(gamma_batch(&self.schema)).await;
     }
 }
 

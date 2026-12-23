@@ -31,15 +31,19 @@ use nervix_primitives::{
 };
 use nonzero_ext::nonzero;
 
-use super::{remote_dispatch::RemoteRelayDecodeError, *};
+use super::{
+    relay_sending::{NotEntered, Reached},
+    remote_dispatch::RemoteRelayDecodeError,
+    *,
+};
 use crate::{
-    runtime_ack::{AckCompletion, AckOutcome, AckSet},
+    runtime_ack::{AckOutcome, AckSet},
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
 
 #[path = "relay_boundary_tests/fixtures.rs"]
-mod fixtures;
-use fixtures::{RelayUnderTest, answer, routed_to, valued_batch, value_of};
+pub(super) mod fixtures;
+use fixtures::{RelayUnderTest, routed_to};
 
 /// A batch for a detached reader on a node this one cannot reach is reported with the whole chain
 /// of causes, and refuses nothing to its producer.
@@ -81,7 +85,7 @@ async fn runtime_report_chain_detached_relay_delivery_log() {
             &domain("default"),
             &named("orders"),
             &services,
-            &valued_batch(1, AckSet::empty()),
+            &valued_batch(None, 1, AckSet::empty()),
         )
         .await
         .assured("a detached delivery reports its failure without refusing the producer's batch");
@@ -131,10 +135,7 @@ async fn a_batch_a_reader_has_not_taken_remains_visible_in_entity_drain_status()
 fn a_relay_that_gets_another_owner_ends_its_batches_way_to_the_former_one() {
     let services = test_relay_boundary_services();
     let owned_by = |node: &str| {
-        services.replace_owner_routes(
-            &RelayOwnerRoutes::single(named(node)),
-            RouteChange::Planned,
-        );
+        services.replace_owner_routes(&RelayOwnerRoutes::single(named(node)), RouteChange::Planned);
     };
     let unit = services
         .unit(Unit::SINGLE)
@@ -171,7 +172,7 @@ async fn a_relay_that_ends_answers_every_batch_alike(#[case] dropped: bool) {
     let _reader = relay.reader("reader", AckMode::Attached);
     let batches = [1, 2, 3].map(|value| {
         let (acks, completion) = AckSet::root();
-        (valued_batch(value, acks.clone()), acks, completion)
+        (valued_batch(None, value, acks.clone()), acks, completion)
     });
     let [inside, waiting, late] = batches;
     relay
@@ -215,7 +216,7 @@ async fn a_relay_that_ends_answers_every_batch_alike(#[case] dropped: bool) {
         }
     }
     for completion in [inside.2, waiting.2, late.2] {
-        let outcome = answer(completion).await;
+        let outcome = source_answer(completion).await;
         if dropped {
             assert_eq!(outcome, AckOutcome::Ack);
         } else {
@@ -235,7 +236,7 @@ async fn a_source_hears_of_its_batch_once_the_attached_reader_completed_it() {
     let mut reader = relay.reader("reader", AckMode::Attached);
     let (acks, completion) = AckSet::root();
     relay
-        .send(&valued_batch(1, acks.clone()))
+        .send(&valued_batch(None, 1, acks.clone()))
         .await
         .expect("the relay has room for the batch");
     acks.ack_success();
@@ -272,7 +273,7 @@ async fn a_swap_fence_completes_while_producers_wait_for_their_turn() {
     for value in 1..=3 {
         let (acks, completion) = AckSet::root();
         completions.push(completion);
-        let batch = valued_batch(value, acks.clone());
+        let batch = valued_batch(None, value, acks.clone());
         let producing = relay.clone();
         producers.push(nervix_primitives::task::spawn(async move {
             let sent = producing.send(&batch).await;
@@ -332,8 +333,121 @@ async fn a_swap_fence_completes_while_producers_wait_for_their_turn() {
         );
     }
     for completion in completions {
-        assert_eq!(answer(completion).await, AckOutcome::Ack);
+        assert_eq!(source_answer(completion).await, AckOutcome::Ack);
     }
+}
+
+/// A swap that replaces a relay's reader keeps every batch out of the relay. A producer's batch
+/// waits for it, then reaches the reader the swap installed; it is never refused because the relay
+/// was being changed.
+#[nervix_primitives::test]
+async fn a_batch_waits_for_a_swap_and_reaches_the_reader_it_installed() {
+    let relay = RelayUnderTest::with_places(NonZeroUsize::MIN);
+    let previous = relay.reader("previous", AckMode::Attached);
+    let swap = relay.held(RelayHold::EntriesAndArrivals).await;
+    let (acks, completion) = AckSet::root();
+    let batch = valued_batch(None, 1, acks.clone());
+    let mut sending = std::pin::pin!(relay.send(&batch));
+    assert!(
+        futures_util::poll!(sending.as_mut()).is_pending(),
+        "a producer's batch waits while the swap holds the relay"
+    );
+
+    drop(previous);
+    relay
+        .services
+        .fanout
+        .withdraw_reader(&test_reader("previous"));
+    let mut installed = relay.reader("installed", AckMode::Attached);
+    drop(swap);
+
+    timeout(Duration::from_secs(5), sending)
+        .await
+        .expect("the end of the swap lets the batch in")
+        .expect("the relay takes the batch");
+    acks.ack_success();
+    installed
+        .recv()
+        .await
+        .expect("the installed reader gets the batch")
+        .ack_success();
+    assert_eq!(source_answer(completion).await, AckOutcome::Ack);
+}
+
+/// A batch the relay took stays where it is while a swap replaces the task that reads it. That
+/// task's successor reads it, and its source never learns of the swap.
+#[nervix_primitives::test]
+async fn a_batch_inside_the_relay_is_read_after_the_swap_that_replaced_its_readers_task() {
+    let relay = RelayUnderTest::with_places(NonZeroUsize::MIN);
+    let previous = relay.reader("consumer", AckMode::Attached);
+    let (acks, completion) = AckSet::root();
+    relay
+        .send(&valued_batch(None, 1, acks.clone()))
+        .await
+        .expect("the relay takes the batch");
+    acks.ack_success();
+
+    let swap = relay.held(RelayHold::EntriesAndArrivals).await;
+    drop(previous);
+    let mut successor = relay.reader("consumer", AckMode::Attached);
+    assert_eq!(
+        relay.places().taken,
+        1,
+        "the batch keeps its place through the swap"
+    );
+    drop(swap);
+
+    let batch = successor
+        .recv()
+        .await
+        .expect("the successor reads what the task before it left");
+    assert_eq!(value_of(&batch), 1);
+    batch.ack_success();
+    assert_eq!(source_answer(completion).await, AckOutcome::Ack);
+}
+
+/// A hold that waits for the relay to empty keeps out only what enters the relay. A batch that its
+/// owner on another node counts goes on to its reader here, or the hold would wait for a batch that
+/// waits for the hold. A swap that replaces the reader keeps that batch out as well.
+#[nervix_primitives::test]
+async fn a_routed_batch_passes_a_hold_that_empties_the_relay_and_waits_for_a_swap() {
+    let relay = RelayUnderTest::with_places(NonZeroUsize::MIN);
+    let mut reader = relay.reader("consumer", AckMode::Detached);
+    let named = [routed_to("consumer", AckMode::Detached)];
+
+    let emptying = relay.held(RelayHold::Entries).await;
+    let first = valued_batch(None, 1, AckSet::empty());
+    assert_eq!(
+        timeout(Duration::from_secs(5), relay.route(&first, &named))
+            .await
+            .expect("a routed batch does not wait for a hold that empties the relay"),
+        Ok(Reached::All)
+    );
+    let taken = reader.recv().await.expect("the relay keeps its reader");
+    assert_eq!(value_of(&taken), 1);
+    drop(emptying);
+
+    let swap = relay.held(RelayHold::EntriesAndArrivals).await;
+    let second = valued_batch(None, 2, AckSet::empty());
+    let mut routing = std::pin::pin!(relay.route(&second, &named));
+    assert!(
+        futures_util::poll!(routing.as_mut()).is_pending(),
+        "a routed batch waits while a swap replaces the relay's readers"
+    );
+    assert_eq!(
+        relay.services.fanout.outstanding_work_len(),
+        0,
+        "the node that routed the batch counts it while it waits"
+    );
+    drop(swap);
+    assert_eq!(
+        timeout(Duration::from_secs(5), routing)
+            .await
+            .expect("the end of the swap lets the batch in"),
+        Ok(Reached::All)
+    );
+    let taken = reader.recv().await.expect("the relay keeps its reader");
+    assert_eq!(value_of(&taken), 2);
 }
 
 #[nervix_primitives::test]
@@ -342,7 +456,7 @@ async fn relay_dispatch_detaches_subscription_delivery_from_ack_chain() {
     let mut subscription = relay.services.subscription_receiver();
     let mut reader = relay.reader("reader", AckMode::Attached);
     let (acks, completion) = AckSet::root();
-    let sent = valued_batch(42, acks.clone());
+    let sent = valued_batch(None, 42, acks.clone());
 
     relay.send(&sent).await.expect("the relay has room");
 
@@ -358,7 +472,7 @@ async fn relay_dispatch_detaches_subscription_delivery_from_ack_chain() {
         .expect("the attached reader gets the batch")
         .ack_success();
 
-    assert_eq!(answer(completion).await, AckOutcome::Ack);
+    assert_eq!(source_answer(completion).await, AckOutcome::Ack);
     drop(shown);
 }
 
@@ -367,7 +481,7 @@ async fn relay_dispatch_detaches_detached_runtime_consumers_from_ack_chain() {
     let relay = RelayUnderTest::with_places(NonZeroUsize::MIN);
     let mut reader = relay.reader("reader", AckMode::Detached);
     let (acks, completion) = AckSet::root();
-    let sent = valued_batch(52, acks.clone());
+    let sent = valued_batch(None, 52, acks.clone());
 
     relay.send(&sent).await.expect("the relay has room");
     acks.ack_success();
@@ -377,7 +491,7 @@ async fn relay_dispatch_detaches_detached_runtime_consumers_from_ack_chain() {
         .await
         .expect("the detached reader gets the batch");
     assert!(taken.acks.iter().all(AckSet::is_empty));
-    assert_eq!(answer(completion).await, AckOutcome::Ack);
+    assert_eq!(source_answer(completion).await, AckOutcome::Ack);
 }
 
 #[nervix_primitives::test]
@@ -386,7 +500,7 @@ async fn a_batch_completes_once_every_attached_reader_completed_its_own() {
     let mut first = relay.reader("first", AckMode::Attached);
     let mut second = relay.reader("second", AckMode::Attached);
     let (acks, completion) = AckSet::root();
-    let sent = valued_batch(52, acks.clone());
+    let sent = valued_batch(None, 52, acks.clone());
 
     relay.send(&sent).await.expect("the relay has room");
     acks.ack_success();
@@ -475,7 +589,7 @@ async fn a_producer_of_one_branch_reaches_every_reader_of_the_relay() {
         assert_eq!(taken.key, key);
         taken.ack_success();
     }
-    assert_eq!(answer(completion).await, AckOutcome::Ack);
+    assert_eq!(source_answer(completion).await, AckOutcome::Ack);
 }
 
 /// An unparametrized relay has one part, which belongs to no parametrizer's partition, whether the
@@ -1012,7 +1126,7 @@ impl ReachedRelay {
                 ..DomainRoutingSnapshot::default()
             },
         );
-        let batch_ipc = valued_batch(7, AckSet::empty())
+        let batch_ipc = valued_batch(None, 7, AckSet::empty())
             .batch
             .encode_arrow_ipc(runtime.executor())
             .await
@@ -1157,8 +1271,11 @@ async fn a_remote_payload_that_does_not_decode_names_its_defect() {
 #[nervix_primitives::test]
 async fn a_subscription_fanout_that_does_not_decode_is_refused() {
     let reached = ReachedRelay::with(test_relay_boundary_services()).await;
-    let for_sessions =
-        || reached.payload(RelayPayloadRoute::SubscriptionFanout(SessionHandOver::Awaited));
+    let for_sessions = || {
+        reached.payload(RelayPayloadRoute::SubscriptionFanout(
+            SessionHandOver::Awaited,
+        ))
+    };
     let mut registered = for_sessions();
     registered.acks = vec![Some(registration_of_node_1(7))];
     let mut without_metadata = for_sessions();
@@ -1230,7 +1347,7 @@ async fn a_routed_attached_batch_completes_when_its_attached_consumer_does() {
     let relay = RelayUnderTest::with_places(NonZeroUsize::MIN);
     let mut consumer = relay.reader("consumer", AckMode::Attached);
     let (acks, completion) = AckSet::root();
-    let batch = valued_batch(7, acks.clone());
+    let batch = valued_batch(None, 7, acks.clone());
 
     assert_eq!(
         relay
@@ -1272,12 +1389,12 @@ async fn a_routed_batch_for_a_dropped_consumer_counts_its_share_as_done() {
         .withdraw_dropped_reader(&test_reader("consumer"));
     drop(consumer);
     let (acks, completion) = AckSet::root();
-    let batch = valued_batch(7, acks.clone());
+    let batch = valued_batch(None, 7, acks.clone());
 
     assert_eq!(relay.route(&batch, &named).await, Ok(Reached::All));
     // The routed share is the one the delivery's handler resolves once the batch is taken.
     acks.ack_success();
-    assert_eq!(answer(completion).await, AckOutcome::Ack);
+    assert_eq!(source_answer(completion).await, AckOutcome::Ack);
 
     let consumer = relay.reader("consumer", AckMode::Attached);
     relay
@@ -1298,7 +1415,7 @@ async fn a_dropped_consumer_releases_the_share_of_a_batch_it_had_not_taken() {
     let _dropped = relay.reader("dropped", AckMode::Attached);
     let mut staying = relay.reader("staying", AckMode::Attached);
     let (acks, completion) = AckSet::root();
-    let batch = valued_batch(7, acks.clone());
+    let batch = valued_batch(None, 7, acks.clone());
     relay
         .send(&batch)
         .await
@@ -1455,7 +1572,10 @@ async fn an_ended_producer_sends_nothing_into_its_relay() {
     });
     producer.retire();
     let (acks, completion) = AckSet::root();
-    let Err(rejection) = producer.dispatch_boundary(&valued_batch(1, acks)).await else {
+    let Err(rejection) = producer
+        .dispatch_boundary(&valued_batch(None, 1, acks))
+        .await
+    else {
         panic!("an ended producer must refuse the batch");
     };
     assert!(
@@ -1468,7 +1588,7 @@ async fn an_ended_producer_sends_nothing_into_its_relay() {
     );
     assert_eq!(rejection.rows.acks.len(), 1);
     assert_eq!(
-        answer(completion).await,
+        source_answer(completion).await,
         AckOutcome::NoAck("relay producer lifetime ended".to_string())
     );
     assert!(matches!(reader.try_recv(), RelayTryRecv::Empty));
@@ -1560,11 +1680,11 @@ async fn a_relay_holds_as_many_batches_as_its_capacity() {
     let mut reader = relay.reader("reader", AckMode::Attached);
     for value in 1..=2 {
         relay
-            .send(&valued_batch(value, AckSet::empty()))
+            .send(&valued_batch(None, value, AckSet::empty()))
             .await
             .expect("the relay has room for two batches");
     }
-    let third = valued_batch(3, AckSet::empty());
+    let third = valued_batch(None, 3, AckSet::empty());
     let mut sending = std::pin::pin!(relay.send(&third));
     assert!(
         futures_util::poll!(sending.as_mut()).is_pending(),
@@ -1598,7 +1718,7 @@ async fn a_relays_new_capacity_keeps_its_readers_and_what_they_have_not_taken() 
         .await;
     let mut reader = fanout.register_reader(&test_reader("reader"), AckMode::Attached);
     let services = test_services_of(fanout.clone());
-    let batches = [1, 2, 3].map(|value| valued_batch(value, AckSet::empty()));
+    let batches = [1, 2, 3].map(|value| valued_batch(None, value, AckSet::empty()));
     let send = |batch| runtime.ingest_stream_boundary_message(&domain, &relay, &services, batch);
     send(&batches[0]).await.expect("the relay has one place");
     let mut waiting = std::pin::pin!(send(&batches[1]));
@@ -1755,4 +1875,4 @@ mod subscription_tests;
 mod channel_tests;
 
 #[path = "relay_boundary_following_tests.rs"]
-mod following_tests;
+pub(super) mod following_tests;

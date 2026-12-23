@@ -499,10 +499,7 @@ impl OpenWindowFixture {
                 template: self.template.clone(),
                 parts,
             },
-            vec![(
-                self.input_relay.clone(),
-                input.new_reader(),
-            )],
+            vec![(self.input_relay.clone(), input.new_reader())],
             shutdown_rx,
             ProcessorNodeChannels {
                 commands: command_rx,
@@ -2023,9 +2020,7 @@ async fn a_failed_restore_holds_the_processor_until_a_later_attempt_installs_eve
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
     // The pending restore leaves this input in the relay while lifecycle commands answer.
     let (acks, completion) = AckSet::root();
-    input
-        .publish(fixture.input_batch(&alpha, 20, acks))
-        .await;
+    input.publish(fixture.input_batch(&alpha, 20, acks)).await;
 
     let refused = processor.checkpoint().await.expect_err(
         "a processor that has not restored its branches has no lifecycle to checkpoint",
@@ -2438,9 +2433,7 @@ async fn a_handoff_during_restore_processes_queued_input_in_the_restored_branche
     ));
 
     let (ack, completion) = AckSet::root();
-    input
-        .publish(fixture.input_batch(&alpha, 20, ack))
-        .await;
+    input.publish(fixture.input_batch(&alpha, 20, ack)).await;
     input
         .publish(fixture.input_batch(&beta, 200, AckSet::empty()))
         .await;
@@ -2934,9 +2927,7 @@ async fn a_processor_offers_its_branches_once_an_assignment_gives_it_a_replica()
     let acme = string_branch_key("tenant", "acme");
     place(&partition, &acme, 1).await;
     let (acks, completion) = AckSet::root();
-    input
-        .publish(fixture.input_batch(&acme, 10, acks))
-        .await;
+    input.publish(fixture.input_batch(&acme, 10, acks)).await;
     // A window confirms a row as it admits it, so the branch exists once the row is confirmed.
     assert_eq!(ack_outcome(completion).await, AckOutcome::Ack);
     assert_eq!(

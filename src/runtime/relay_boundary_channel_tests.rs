@@ -67,8 +67,7 @@ fn a_forced_recovery_ends_only_the_way_to_a_lost_owner(#[case] lost: bool) {
         .bind_part(&None, None)
         .expect("an unparametrized relay has its part");
     let former = bound.part().ingress(&unit.owner_route());
-    let recovered =
-        RelayOwnerRoutes::single(named(if lost { "node-3" } else { "node-2" }));
+    let recovered = RelayOwnerRoutes::single(named(if lost { "node-3" } else { "node-2" }));
 
     services.end_lost_owner_routes(&recovered);
     assert_eq!(former.cancellation().is_cancelled(), lost);
@@ -183,12 +182,8 @@ async fn a_drop_withdraws_readers_without_ending_what_is_on_its_way() {
         ("node-4", "billing", AckMode::Detached),
     ])
     .await;
-    let ways = ["node-2", "node-3", "node-4"].map(|node| {
-        events
-            .route_to(node)
-            .expect("a reader runs there")
-            .slot()
-    });
+    let ways = ["node-2", "node-3", "node-4"]
+        .map(|node| events.route_to(node).expect("a reader runs there").slot());
     let mut dropped = HashSet::default();
     dropped.insert(test_reader("audit"));
 

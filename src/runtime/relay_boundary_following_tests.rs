@@ -18,36 +18,32 @@
 use super::*;
 use crate::runtime::{parametrizer_partition::TestBranchPartition, relay_part::PartUse};
 
-fn concrete(name: &str) -> BranchKey {
+pub(in crate::runtime::relay_boundary) fn concrete(name: &str) -> BranchKey {
     tenant(name).expect("one string field forms a concrete key")
 }
 
-fn tenant(name: &str) -> Option<BranchKey> {
+pub(in crate::runtime::relay_boundary) fn tenant(name: &str) -> Option<BranchKey> {
     string_branch_key("tenant", name)
 }
 
 fn batch_of(name: &str, value: i64) -> RelayRecordBatch {
-    RelayRecordBatch::single(
-        test_schema(&[("value", ParseAsType::I64)]),
-        tenant(name),
-        test_runtime_row([("value".to_string(), RuntimeValue::I64(value))]),
-        AckSet::empty(),
-    )
-    .expect("a one-row relay batch builds")
+    valued_batch(tenant(name), value, AckSet::empty())
 }
 
 /// Two relays of one domain, whose branches `by_tenant`'s partition decides.
-struct TenantRelays {
+pub(in crate::runtime::relay_boundary) struct TenantRelays {
     runtime: Runtime,
     domain: DomainName,
-    orders: Arc<RelayBoundaryServices>,
+    pub(in crate::runtime::relay_boundary) orders: Arc<RelayBoundaryServices>,
     invoices: Arc<RelayBoundaryServices>,
-    partition: TestBranchPartition,
+    pub(in crate::runtime::relay_boundary) partition: TestBranchPartition,
 }
 
 impl TenantRelays {
     /// Follows a table that holds `branches`, each with the number of its lifetime.
-    fn following(branches: impl IntoIterator<Item = (&'static str, u64)>) -> Self {
+    pub(in crate::runtime::relay_boundary) fn following(
+        branches: impl IntoIterator<Item = (&'static str, u64)>,
+    ) -> Self {
         let relays = Self::without_table();
         relays.partition.replace(
             1,
@@ -90,14 +86,17 @@ impl TenantRelays {
     }
 
     /// Sends `batch` into `orders`, from a sender that knows no lifetime of its branch.
-    async fn send(&self, batch: &RelayRecordBatch) -> RelayDispatchResult {
+    pub(in crate::runtime::relay_boundary) async fn send(
+        &self,
+        batch: &RelayRecordBatch,
+    ) -> RelayDispatchResult {
         self.runtime
             .ingest_stream_boundary_message(&self.domain, &named("orders"), &self.orders, batch)
             .await
     }
 
     /// Whether this node has anything of the branch `name`.
-    fn has_branch(&self, name: &str) -> bool {
+    pub(in crate::runtime::relay_boundary) fn has_branch(&self, name: &str) -> bool {
         self.partition
             .service
             .view
@@ -109,7 +108,11 @@ impl TenantRelays {
 
 /// Binds to the part of `relay` that belongs to the branch `name`, in the lifetime a sender names or
 /// in the one this node knows.
-fn bound(relay: &RelayBoundaryServices, name: &str, incarnation: Option<u64>) -> PartUse {
+pub(in crate::runtime::relay_boundary) fn bound(
+    relay: &RelayBoundaryServices,
+    name: &str,
+    incarnation: Option<u64>,
+) -> PartUse {
     relay
         .bind_part(&tenant(name), incarnation)
         .expect("the partition is installed here")
@@ -323,10 +326,7 @@ async fn a_relay_binds_no_batch_without_its_partition_or_a_key() {
         [(concrete("acme"), 1)],
     );
     assert!(refused(&None));
-    assert_eq!(
-        bound(&services, "acme", None).part().incarnation(),
-        Some(1)
-    );
+    assert_eq!(bound(&services, "acme", None).part().incarnation(), Some(1));
 }
 
 /// A schedule change can replace the partition's service while a task that follows the partition

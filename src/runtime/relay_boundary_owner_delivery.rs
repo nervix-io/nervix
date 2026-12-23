@@ -126,22 +126,12 @@ impl RelayBoundaryServices {
         else {
             return end_unsent_owner_delivery(batch, channel);
         };
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            // A closed gate starts no delivery. No permit is kept on the way: whoever closed a
-            // gate would wait for a delivery that itself waits for the owner.
-            let closed = match part.unit().try_pass_gates(part.fingerprint_of(batch)) {
-                Ok(_) => break,
-                Err(closed) => closed,
-            };
-            nervix_primitives::select! {
-                biased;
-                () = channel.cancelled() => return end_unsent_owner_delivery(batch, channel),
-                () = closed.wait_open() => {}
-            }
-        }
-        if channel.is_cancelled() {
-            return end_unsent_owner_delivery(batch, channel);
+        // A closed gate starts no delivery.
+        let gates_open = part.unit().wait_for_open_gates(part.fingerprint_of(batch));
+        nervix_primitives::select! {
+            biased;
+            () = channel.cancelled() => return end_unsent_owner_delivery(batch, channel),
+            () = gates_open => {}
         }
         // A graph change that closed the gates installs the unit's owner before it opens them, so a
         // unit without one now has none.

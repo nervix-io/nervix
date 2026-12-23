@@ -431,12 +431,7 @@ impl RepartitionedUnit {
     }
 
     /// Hands the unit's task one row of `key` and returns how its acknowledgement will end.
-    async fn send(
-        &self,
-        input: &ReadersOnlyRelay,
-        key: &BranchKey,
-        latency: i64,
-    ) -> AckCompletion {
+    async fn send(&self, input: &ReadersOnlyRelay, key: &BranchKey, latency: i64) -> AckCompletion {
         let (acks, completion) = AckSet::root();
         input
             .publish(self.fixture.input_batch(&Some(key.clone()), latency, acks))

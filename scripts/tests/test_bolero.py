@@ -203,7 +203,7 @@ class InventoryTests(unittest.TestCase):
             "correlator-arrivals",
             "endpoint-route-table",
             "endpoint-acknowledgement-body",
-            "relay-channel-lifetimes",
+            "relay-part-forwards",
             "interconnect-slot-lifetimes",
             "runtime-checkpoint-description-wire",
             "runtime-state-replication-wire",
@@ -938,7 +938,7 @@ class InventoryTests(unittest.TestCase):
             ('"registry-model-run-order"', "must list registered target ids"),
             ('["registry-model-run-order", 58]', "must list registered target ids"),
             ('["absent"]', "unregistered targets"),
-            ('["registry-model-run-order", "relay-channel-lifetimes"]', "one harness more than once"),
+            ('["registry-model-run-order", "relay-part-forwards"]', "one harness more than once"),
         ):
             with self.subTest(value=value):
                 self.assert_invalid_inventory(

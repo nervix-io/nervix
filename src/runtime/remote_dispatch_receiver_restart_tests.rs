@@ -29,8 +29,8 @@ use nervix_interconnect::{
     RoutedSessions, Transport, TransportOptions, TransportSnapshot,
 };
 use nervix_models::{
-    AckMode, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, NodeEndpoint, RemoteAckOutcome,
-    RemoteAckTiming, Unit,
+    AckMode, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, NodeEndpoint,
+    RemoteAckOutcome, RemoteAckTiming, Unit,
 };
 use nervix_primitives::{
     sync::{Arc, CancellationToken, StdArc, mpsc},

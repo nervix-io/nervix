@@ -744,6 +744,7 @@ mod tests {
     #[test]
     fn a_save_of_another_lifetime_is_not_restored() {
         let initial = PersistedRuntimeStateEntry {
+            lineage: nervix_models::CheckpointLineage::new(0),
             lsm: 7,
             payload: GuestSave::new(BranchLifetime::new(Some(2)), vec![9, 8, 7]).encode(),
         };
@@ -766,6 +767,7 @@ mod tests {
     #[test]
     fn stored_bytes_that_are_not_a_save_are_refused_as_the_branch_opens() {
         let initial = PersistedRuntimeStateEntry {
+            lineage: nervix_models::CheckpointLineage::new(0),
             lsm: 7,
             payload: vec![9, 8, 7],
         };

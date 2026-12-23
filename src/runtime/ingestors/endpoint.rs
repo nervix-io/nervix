@@ -408,7 +408,7 @@ pub(super) mod tests {
     async fn subscribe_to_fixture_events(
         runtime: &Runtime,
         domain: &DomainName,
-    ) -> RelaySubscriptionReceiver<RelayRecordBatch> {
+    ) -> RelaySubscriptionReceiver {
         let subscriber = RelaySubscriptionDefinition::new(
             Arc::new(compile_schema(&CreateSchema {
                 labels: Default::default(),
@@ -431,7 +431,7 @@ pub(super) mod tests {
     /// The `user_id`s of the next `count` rows `delivered` receives, in the order it receives
     /// them, each batch within ten seconds. A batch can carry several of them.
     async fn next_user_ids(
-        delivered: &mut RelaySubscriptionReceiver<RelayRecordBatch>,
+        delivered: &mut RelaySubscriptionReceiver,
         count: usize,
         what: &str,
     ) -> Vec<i64> {

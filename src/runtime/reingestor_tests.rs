@@ -40,11 +40,11 @@ async fn reingestor_parametrized_entrypoint_splits_precomputed_keys_with_arrow_f
     let runtime = Runtime::default();
     let domain = domain("default");
     install_unpaced_test_domain(&runtime, &domain);
-    let root_relay = named("tenant_orders");
-    let fanout =
-        RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(TWO_ITEM_TEST_CHANNEL_CAPACITY));
-    let mut fan_in =
-        fanout.register_reader(&test_reader("fan_in"), AckMode::Attached);
+    let root_relay = named::<RelayName>("tenant_orders");
+    let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(
+        TWO_ITEM_TEST_CHANNEL_CAPACITY,
+    ));
+    let mut fan_in = fanout.register_reader(&test_reader("fan_in"), AckMode::Attached);
     let services = test_services_of(fanout);
     let schema = test_schema(&[("tenant", ParseAsType::String), ("value", ParseAsType::U32)]);
     let template = BranchTemplate {
@@ -371,8 +371,10 @@ async fn reingestor_parametrized_entrypoint_reuses_existing_branches() {
     let runtime = Runtime::default();
     let domain = domain("default");
     install_unpaced_test_domain(&runtime, &domain);
-    let root_relay = named("tenant_orders");
-    let services = test_services_of(RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(1)));
+    let root_relay = named::<RelayName>("tenant_orders");
+    let services = test_services_of(RelayBoundaryFanout::unparametrized_with_capacity(
+        nonzero_capacity(1),
+    ));
     let schema = test_schema(&[("tenant", ParseAsType::String), ("value", ParseAsType::U32)]);
     let template = BranchTemplate {
         revision: ProcessorPlanRevision::new(),
@@ -493,7 +495,7 @@ async fn reingestor_propagates_attached_ack_into_parametrized_entrypoint() {
     let domain_clock = clock_lifecycle
         .bind()
         .expect("the fixture installs its controlled domain clock");
-    let relay = named("tenant_orders");
+    let relay: RelayName = named("tenant_orders");
     let output_services = test_relay_boundary_services();
     let mut output_subscription = output_services.subscription_receiver();
     let schema = test_schema(&[
@@ -1249,9 +1251,7 @@ impl BufferingReingestor {
         }
         let batch = RelayRecordBatch::from_messages(self.schema.clone(), messages)
             .expect("the input rows match the fixture schema");
-        self.broadcast
-            .publish(batch)
-            .await;
+        self.broadcast.publish(batch).await;
         acks.ack_success();
         completion
     }
@@ -2349,9 +2349,7 @@ async fn reingestor_output_without_an_entrypoint_fails_its_input_as_an_internal_
         acks.attached(),
     )
     .expect("input batch should build");
-    broadcast
-        .publish(batch)
-        .await;
+    broadcast.publish(batch).await;
     acks.ack_success();
 
     let RuntimeEvent::Error(message) = timeout(Duration::from_secs(10), events.recv())

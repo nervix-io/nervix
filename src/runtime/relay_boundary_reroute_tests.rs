@@ -292,12 +292,7 @@ fn spawn_forward(
     let services = services.clone();
     nervix_primitives::task::spawn(async move {
         runtime
-            .ingest_stream_boundary_message(
-                &domain("default"),
-                &named("orders"),
-                &services,
-                &batch,
-            )
+            .ingest_stream_boundary_message(&domain("default"), &named("orders"), &services, &batch)
             .await
     })
 }

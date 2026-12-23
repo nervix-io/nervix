@@ -24,10 +24,7 @@
 )]
 
 use error_stack::ResultExt as _;
-use nervix_primitives::{
-    sync::{atomic::fence, blocking},
-    time::uuid_v7,
-};
+use nervix_primitives::{sync::blocking, time::uuid_v7};
 
 use super::{
     relay_binding::BranchesOwner,
@@ -597,10 +594,7 @@ impl RelayBoundaryFanout {
     )]
     fn visit_parts(&self, unit: &Arc<RelayUnit>, visit: impl Fn(&RelayPart)) {
         match &self.0.units {
-            RelayUnits::Unparametrized { part, .. } => {
-                fence(Ordering::SeqCst);
-                visit(part.load().as_ref());
-            }
+            RelayUnits::Unparametrized { part, .. } => visit(part.load().as_ref()),
             RelayUnits::Parametrized { .. } => {
                 if let Some(branches) = unit.branches() {
                     branches.visit_parts(unit, visit);
@@ -870,8 +864,10 @@ impl RelayBoundaryFanout {
         match &self.0.units {
             RelayUnits::Unparametrized { unit, part } => match end {
                 RelayEnd::Stopped => {
+                    // A capacity change says so first and then goes to the part. The pointer to the
+                    // part and the capacity share one order of all their accesses, so either the
+                    // change finds the new part or the new part reads the change.
                     let ended = part.swap(StdArc::new(RelayPart::of_relay(unit.clone())));
-                    fence(Ordering::SeqCst);
                     part.load().adopt_capacity();
                     ended.end(end);
                 }

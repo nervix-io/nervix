@@ -2620,7 +2620,7 @@ impl Runtime {
 
 /// A partition table a test controls: the service this node keeps for one partition, either a
 /// follower's with the scheduled owner's complete table already in its view, or the owner's own.
-#[cfg(test)]
+#[cfg(any(test, feature = "benchmarks"))]
 pub(super) struct TestBranchPartition {
     pub(super) service: Arc<ParametrizerPartitionService>,
 }
@@ -2652,20 +2652,6 @@ impl TestBranchPartition {
         );
     }
 
-    /// Replaces this node's view with the owner's complete table holding `branches` at
-    /// `version`, the way a follower installs the owner's table after it joins.
-    pub(super) fn replace(
-        &self,
-        version: u64,
-        branches: impl IntoIterator<Item = (BranchKey, u64)>,
-    ) {
-        self.service.replace_view(test_table_view(
-            self.service.scheduled_owner.clone(),
-            version,
-            branches,
-        ));
-    }
-
     /// Places `key` in the partition this node owns, as its owner does for a first record of the
     /// key accepted at `at`, and publishes the decision to this node's view. Returns the branch's
     /// incarnation.
@@ -2683,9 +2669,48 @@ impl TestBranchPartition {
         }
         placed.incarnation
     }
+
+    /// Puts the partition's next service in this one's place, as a schedule that this node applies
+    /// does, and lets the owner's complete table holding `branches` at `version` reach it.
+    pub(super) fn succeed(
+        &self,
+        runtime: &Runtime,
+        version: u64,
+        branches: impl IntoIterator<Item = (BranchKey, u64)>,
+    ) -> Self {
+        let service = ParametrizerPartitionService::new(
+            self.service.subject.clone(),
+            None,
+            self.service.scheduled_owner.clone(),
+            RelayPartitioning::Whole,
+            1,
+            Some(&*self.service),
+        );
+        runtime.install_partition_service(&service, Some(&*self.service));
+        let next = Self { service };
+        next.replace(version, branches);
+        next
+    }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "benchmarks"))]
+impl TestBranchPartition {
+    /// Replaces this node's view with the owner's complete table holding `branches` at
+    /// `version`, the way a follower installs the owner's table after it joins.
+    pub(super) fn replace(
+        &self,
+        version: u64,
+        branches: impl IntoIterator<Item = (BranchKey, u64)>,
+    ) {
+        self.service.replace_view(test_table_view(
+            self.service.scheduled_owner.clone(),
+            version,
+            branches,
+        ));
+    }
+}
+
+#[cfg(any(test, feature = "benchmarks"))]
 fn test_table_view(
     owner: ClusterNodeName,
     version: u64,
@@ -2703,10 +2728,10 @@ fn test_table_view(
             })
             .collect(),
     )
-    .expect("the test table holds valid keys")
+    .assured("the test table holds valid keys")
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "benchmarks"))]
 impl Runtime {
     /// Installs the service of `parametrizer`'s partition `unit` in `domain` on this node, with
     /// the complete table of `owner` holding `branches` at version 1, for a follower test.
@@ -2722,43 +2747,6 @@ impl Runtime {
             self.install_test_branch_partition_without_table(domain, parametrizer, unit, owner);
         partition.replace(1, branches);
         partition
-    }
-
-    /// Installs the service of `parametrizer`'s partition `unit` in `domain` as this node, `owner`,
-    /// owns it, with an empty registry of up to 64 branches, for a test whose units follow a
-    /// partition this node decides.
-    pub(super) fn install_test_owned_branch_partition(
-        &self,
-        domain: &DomainName,
-        parametrizer: &ParametrizerName,
-        unit: Unit,
-        owner: ClusterNodeName,
-    ) -> TestBranchPartition {
-        let subject = BranchPartitionSubject {
-            domain: domain.clone(),
-            parametrizer: parametrizer.clone(),
-            unit,
-            epoch: PartitionEpochNumber::FIRST,
-        };
-        let registry = ParametrizerPartition::new(
-            subject.clone(),
-            NonZeroUsize::new(64).expect("64 is positive"),
-            std::time::Duration::from_secs(3600),
-            Vec::new(),
-            BranchRegistry::new(),
-        );
-        let service = ParametrizerPartitionService::new(
-            subject.clone(),
-            Some(registry),
-            owner,
-            RelayPartitioning::Whole,
-            1,
-            None,
-        );
-        self.inner
-            .parametrizer_partitions
-            .insert(partition_key(&subject), service.clone());
-        TestBranchPartition { service }
     }
 
     /// Installs the service of `parametrizer`'s partition `unit` in `domain` on this node before
@@ -2799,6 +2787,46 @@ impl Runtime {
         let service = ParametrizerPartitionService::new(
             subject.clone(),
             None,
+            owner,
+            RelayPartitioning::Whole,
+            1,
+            None,
+        );
+        self.inner
+            .parametrizer_partitions
+            .insert(partition_key(&subject), service.clone());
+        TestBranchPartition { service }
+    }
+}
+
+#[cfg(test)]
+impl Runtime {
+    /// Installs the service of `parametrizer`'s partition `unit` in `domain` as this node, `owner`,
+    /// owns it, with an empty registry of up to 64 branches, for a test whose units follow a
+    /// partition this node decides.
+    pub(super) fn install_test_owned_branch_partition(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        unit: Unit,
+        owner: ClusterNodeName,
+    ) -> TestBranchPartition {
+        let subject = BranchPartitionSubject {
+            domain: domain.clone(),
+            parametrizer: parametrizer.clone(),
+            unit,
+            epoch: PartitionEpochNumber::FIRST,
+        };
+        let registry = ParametrizerPartition::new(
+            subject.clone(),
+            NonZeroUsize::new(64).expect("64 is positive"),
+            std::time::Duration::from_secs(3600),
+            Vec::new(),
+            BranchRegistry::new(),
+        );
+        let service = ParametrizerPartitionService::new(
+            subject.clone(),
+            Some(registry),
             owner,
             RelayPartitioning::Whole,
             1,

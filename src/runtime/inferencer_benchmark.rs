@@ -30,9 +30,9 @@ use nervix_models::{
     InferencerStateInitialization, InferencerStateSave, InferencerTensorDeclaration,
     InferencerTensorDimension, InferencerTensorElementType, InferencerTensorMapping,
     InferencerTensorRepresentation, InferencerTensorSchema, InferencerWorkingMemory, Model,
-    ModelKind, ModelName, NodeParametrization, ParseAsType, ProcessorInputs, ProcessorOutput,
-    ProcessorOutputs, RelayName, ResourceId, ResourceName, RouteConstruction, SchemaField,
-    SchemaFingerprint, Timestamp, Unit,
+    ModelKind, ModelName, NodeParametrization, NodeRef, ParseAsType, ProcessorInputs,
+    ProcessorOutput, ProcessorOutputs, RelayName, ResourceId, ResourceName, RouteConstruction,
+    SchemaField, SchemaFingerprint, Timestamp, Unit,
 };
 use nervix_primitives::sync::{Arc, StdArc};
 use tempfile::TempDir;

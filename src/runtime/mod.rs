@@ -757,7 +757,7 @@ pub(in crate::runtime) use state_store::{
 pub(in crate::runtime) use test_fixtures::STUPID_CHANNEL_CAPACITY_REMOVE_ME;
 #[cfg(test)]
 use test_fixtures::{
-    EntrypointTestDomain, OptionalTestField, TOO_LONG_DURATION_TEXT,
+    EntrypointTestDomain, OptionalTestField, RoutedTestBatch, TOO_LONG_DURATION_TEXT,
     TWO_ITEM_TEST_CHANNEL_CAPACITY, TestIngestHeaders, TestWindow, accepted_large_value_batch,
     accepted_work_after_cpu_room, accepted_zero_charge_work_after_cpu_room,
     assert_no_runtime_events, attach_loopback_cluster, batch_value, bind_ingestor_route_for_test,
@@ -768,19 +768,19 @@ use test_fixtures::{
     offloaded_vm_settings, paced_domain_state, parametrized_by, parametrizer_model,
     planned_entrypoints_for_test, processor_parametrized_by, publish_state_identity,
     publish_test_relay_routing, quiesce_test_batch, row_value, runtime_with_dns, scheduled_model,
-    scheduled_unit_without_reads, single_unit_base, single_unit_target, string_branch_key,
-    tenant_parametrizer_schedule, test_domain_clock, test_domain_clock_authority,
-    test_event_relays, test_execution_revision, test_ingestor_quiesce_control,
-    test_inherited_key_plan, test_junction, test_key_declaration, test_key_plan,
-    test_named_parametrization, test_optional_schema, test_parametrization,
+    scheduled_unit_without_reads, single_unit_base, single_unit_target, source_answer,
+    string_branch_key, tenant_parametrizer_schedule, test_domain_clock,
+    test_domain_clock_authority, test_event_relays, test_execution_revision,
+    test_ingestor_quiesce_control, test_inherited_key_plan, test_junction, test_key_declaration,
+    test_key_plan, test_named_parametrization, test_optional_schema, test_parametrization,
     test_partitioned_services_of, test_reader, test_relay_boundary_services, test_schema,
     test_services_of, test_topology_revision, u32_branch_key, unpaced_domain_state,
     unparametrized_subscription_definition, validate_wasm_test_output_groups,
-    validate_wasm_test_outputs, vm_input_from_schema_rows, vm_input_from_test_rows,
-    wait_for_persisted_runtime_state_lsm, wasm_generated_pool, wasm_guest_column,
-    wasm_guest_stream, wasm_input_acks, wasm_input_for_records, wasm_input_for_values,
-    wasm_test_generated_output, wasm_test_output, window_aggregate, window_outputs, window_plan,
-    with_inherit_all,
+    validate_wasm_test_outputs, value_of, valued_batch, vm_input_from_schema_rows,
+    vm_input_from_test_rows, wait_for_persisted_runtime_state_lsm, wasm_generated_pool,
+    wasm_guest_column, wasm_guest_stream, wasm_input_acks, wasm_input_for_records,
+    wasm_input_for_values, wasm_test_generated_output, wasm_test_output, window_aggregate,
+    window_outputs, window_plan, with_inherit_all,
 };
 #[cfg(test)]
 pub(crate) use test_fixtures::{FilledCpuPlace, single_worker_executor};

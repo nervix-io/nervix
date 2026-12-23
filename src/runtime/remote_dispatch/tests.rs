@@ -107,12 +107,18 @@ fn a_reingestor_on_another_node_consumes_the_relays_this_node_owns() {
         .assured("the fixture schedule resolves its complete execution plans");
 
     let owned = Runtime::remote_runtime_consumers_for_revision(&revision, &owner);
-    let consumers = owned
-        .get(&named::<RelayName>("incoming"))
-        .assured("the remote reingestor reads the relay this node owns");
-    assert_eq!(consumers.len(), 1);
-    assert_eq!(consumers[0].node_id, executor);
-    assert_eq!(consumers[0].mode, Some(AckMode::Detached));
+    let mut elsewhere = RemoteRuntimeConsumers::default();
+    elsewhere.add(
+        Some(&executor),
+        &NodeRef::new(ModelKind::Reingestor, named::<ModelName>("repartition")),
+        AckMode::Detached,
+        ReadUnits::Every,
+    );
+    assert_eq!(
+        owned.get(&named::<RelayName>("incoming")),
+        Some(&elsewhere),
+        "the remote reingestor reads the relay this node owns"
+    );
     assert!(!owned.contains_key(&named::<RelayName>("outgoing")));
 
     let executing = Runtime::remote_runtime_consumers_for_revision(&revision, &executor);
@@ -951,51 +957,9 @@ async fn forwarding_to_a_remote_relay_owner_extends_the_ack_chain() {
     );
 }
 
-#[nervix_primitives::test]
-async fn relay_gate_holds_nonowner_dispatch_before_the_remote_slot() {
-    let services = test_relay_boundary_services();
-    services.replace_owner_routes(RelayOwnerRoutes::single(
-        ClusterNodeName::parse("node-2").expect("valid name"),
-    ));
-    let gate = services.fanout.dispatch_gate();
-    let lease = RelayDispatchGateLease::engage(
-        gate,
-        Instant::now() + Duration::from_secs(1),
-        "relay owner is moving",
-    );
-    let task_services = services.clone();
-    let dispatch = nervix_primitives::task::spawn(async move {
-        task_services
-            .dispatch_to_owner(
-                &domain("default"),
-                &named("orders"),
-                &quiesce_test_batch(),
-                Unit::SINGLE,
-            )
-            .await
-    });
-
-    nervix_primitives::task::yield_now().await;
-    assert!(
-        !dispatch.is_finished(),
-        "a gated nonowner must not enter its remote dispatch slot"
-    );
-
-    drop(lease);
-    let delivery = timeout(Duration::from_secs(1), dispatch)
-        .await
-        .expect("releasing the gate should wake the nonowner dispatch")
-        .expect("dispatch task should join");
-    assert!(
-        matches!(delivery, OwnerDelivery::Failed(_)),
-        "the isolated test has no remote dispatcher"
-    );
-}
-
 #[test]
 fn an_interrupted_producer_leaves_a_fresh_sequence_for_the_next_producer() {
-    let services = test_relay_boundary_services();
-    let slot = services.ingress_slot(&None, Unit::SINGLE);
+    let slot = RelayOutboundSlot::new();
     let previous = slot.next_delivery();
 
     drop(InterruptedRelayDelivery(Some(&slot)));
@@ -1004,141 +968,6 @@ fn an_interrupted_producer_leaves_a_fresh_sequence_for_the_next_producer() {
     let successor = slot.next_delivery();
     assert!(successor.channel_incarnation > previous.channel_incarnation);
     assert_eq!(successor.sequence, 0);
-}
-
-/// A swap that moves the relay's attached consumer holds an owner's buffered batch back. The
-/// batch waits for the swap, then reaches the consumer the swap installed and is acknowledged;
-/// it is never refused because the relay was being changed.
-#[nervix_primitives::test]
-async fn an_owner_batch_waits_for_a_swap_and_reaches_the_consumer_it_installed() {
-    let services = test_relay_boundary_services();
-    let previous = services.fanout.register_reader(&test_reader("previous"), AckMode::Attached);
-    let (acks, completion) = AckSet::root();
-    let mut batch = quiesce_test_batch();
-    batch.acks = vec![acks];
-    let gate = services.fanout.dispatch_gate();
-    let mut lease = RelayDispatchGateLease::engage(
-        gate,
-        Instant::now() + Duration::from_secs(1),
-        "attached consumer is moving",
-    );
-    assert!(lease.wait_quiescent().await);
-    let (_owner_runs, owner_stop) = watch::channel(false);
-    let owner_services = services.clone();
-    let owner = nervix_primitives::task::spawn(async move {
-        owner_services
-            .fanout_owner_batch(
-                &domain("default"),
-                &named("orders"),
-                Unit::SINGLE,
-                &batch,
-                &ConfiguredFaultInjection::default(),
-                &owner_stop,
-            )
-            .await
-    });
-    nervix_primitives::task::yield_now().await;
-    assert!(
-        !owner.is_finished(),
-        "a buffered owner batch waits while the swap holds hand-on back"
-    );
-    drop(previous);
-    services.remove_local_runtime_consumer(AckMode::Attached);
-    let mut installed = services.fanout.register_reader(&test_reader("installed"), AckMode::Attached);
-    drop(lease);
-
-    timeout(Duration::from_secs(1), owner)
-        .await
-        .expect("releasing the swap's hold wakes the owner")
-        .expect("the owner task joins")
-        .expect("the batch reaches the consumer the swap installed");
-    installed
-        .recv()
-        .await
-        .expect("the installed consumer receives the batch")
-        .ack_success();
-    assert_eq!(
-        timeout(Duration::from_secs(1), completion.wait())
-            .await
-            .expect("the delivered batch resolves its root ACK"),
-        AckOutcome::Ack
-    );
-}
-
-/// A hold that waits for the relay to empty holds producers only: an owner's buffered batch goes
-/// on to its consumer at once.
-#[nervix_primitives::test]
-async fn a_producers_hold_lets_an_owner_batch_reach_its_consumer() {
-    let services = test_relay_boundary_services();
-    let mut consumer = services.fanout.register_reader(&test_reader("consumer"), AckMode::Attached);
-    let (acks, completion) = AckSet::root();
-    let mut batch = quiesce_test_batch();
-    batch.acks = vec![acks];
-    let mut lease = RelayDispatchGateLease::engage_producers(
-        services.fanout.dispatch_gate(),
-        Instant::now() + Duration::from_secs(1),
-        "coordinated alteration drains the relay",
-    );
-    assert!(lease.wait_quiescent().await);
-    timeout(
-        Duration::from_secs(1),
-        services.fanout_owner_batch(
-            &domain("default"),
-            &named("orders"),
-            Unit::SINGLE,
-            &batch,
-            &ConfiguredFaultInjection::default(),
-            &watch::channel(false).1,
-        ),
-    )
-    .await
-    .expect("a producers hold never makes the owner wait")
-    .expect("the batch reaches its consumer");
-    consumer
-        .recv()
-        .await
-        .expect("the consumer receives the batch")
-        .ack_success();
-    assert_eq!(completion.wait().await, AckOutcome::Ack);
-    drop(lease);
-}
-
-/// An owner told to stop cannot wait for a swap that waits for it to stop: the batch a swap holds
-/// back fails its acknowledgement so its source delivers it again.
-#[nervix_primitives::test]
-async fn a_stopping_owner_fails_a_batch_a_swap_holds_back() {
-    let services = test_relay_boundary_services();
-    let _consumer = services.fanout.register_reader(&test_reader("consumer"), AckMode::Attached);
-    let (acks, completion) = AckSet::root();
-    let mut batch = quiesce_test_batch();
-    batch.acks = vec![acks];
-    let mut lease = RelayDispatchGateLease::engage(
-        services.fanout.dispatch_gate(),
-        Instant::now() + Duration::from_secs(1),
-        "the relay owner is replaced",
-    );
-    assert!(lease.wait_quiescent().await);
-    let (stop, owner_stop) = watch::channel(false);
-    stop.send_replace(true);
-    let result = timeout(
-        Duration::from_secs(1),
-        services.fanout_owner_batch(
-            &domain("default"),
-            &named("orders"),
-            Unit::SINGLE,
-            &batch,
-            &ConfiguredFaultInjection::default(),
-            &owner_stop,
-        ),
-    )
-    .await
-    .expect("a stopping owner does not wait for the swap");
-    assert!(result.is_err());
-    let AckOutcome::NoAck(reason) = completion.wait().await else {
-        panic!("a stopping owner fails the batch it could not hand on");
-    };
-    assert_eq!(reason, "relay routing changed before owner fan-out");
-    drop(lease);
 }
 
 /// The process epoch of the receiver run that admits the forwarded fixtures.

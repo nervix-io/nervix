@@ -2,10 +2,10 @@
 //! while the writer's batches are on their way, explored under Shuttle.
 //!
 //! Layer: test harness.
-//! - **Owns.** The invariant that a hold engages on both cluster nodes, in the order its gate
-//!   decides, while the owner admits the writer's batches one after another.
-//! - **Depends on.** The production relay boundary, owner buffer and dispatch gates, the order in
-//!   which a gate engages its cluster nodes, and the Shuttle runner.
+//! - **Owns.** The invariant that a hold engages on both cluster nodes, whichever of them it reaches
+//!   first, while the writer's batches wait for the relay's place and for its gates.
+//! - **Depends on.** The production relay boundary and dispatch gates, the order in which a gate
+//!   engages its cluster nodes, and the Shuttle runner.
 //! - **Must not know.** Plexus, transactions, the interconnect or connector internals.
 
 #![cfg_attr(
@@ -13,45 +13,63 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::{collections::BTreeSet, time::Duration};
+use std::collections::BTreeSet;
 
 use nervix_model_harness::shuttle::check_random;
 use nervix_models::ClusterNodeName;
-use nervix_primitives::{
-    sync::{mpsc, oneshot, watch},
-    time::Instant,
-};
 
-use super::*;
+use super::{tests::fixtures::RelayUnderTest, *};
 use crate::{registry::EntityGateEngagementOrder, runtime_ack::AckOutcome};
 
-/// The batches the writer sends while the hold engages.
-const BATCHES: usize = 3;
+const JOINS: &str = "Shuttle fails an execution when a model task panics";
 
-/// A hold engages on the cluster node of a relay's writer and on the relay's owner, one after the
-/// other, while the writer's batches are on their way to that owner. The writer keeps its own
-/// gate's permit for each batch until the owner admits it, as a delivery to an owner on another
-/// cluster node does, and the owner admits the writer's next batch only once the one before has
-/// entered the relay, as its receiving lane does. The relay's buffer holds one batch. Whatever the
-/// interleaving, and whichever of the two cluster nodes comes first by name, the fence of each one
-/// completes in the order the gate decides. Once the hold is released, every batch reaches the
-/// relay's consumer exactly once and is acknowledged.
+/// The batches the writer sends while the hold engages.
+const BATCHES: i64 = 3;
+
+/// The cluster nodes that a hold of the relay closes its gates on.
+#[derive(Clone, Copy)]
+enum Side {
+    Writer,
+    Owner,
+}
+
+/// When the relay's one reader, on the owner's cluster node, takes what the relay holds.
+#[derive(Clone, Copy)]
+enum Reading {
+    Throughout,
+    OnceHeld,
+}
+
+/// A hold engages on the cluster node of a relay's writer and on the relay's owner while the
+/// writer's batches are on their way to that owner. The writer's node starts no delivery behind its
+/// closed gate, and a delivery on its way keeps no permit of that gate. The owner takes each batch
+/// in through the relay's entrance, and the next one leaves the writer once the owner has it. The
+/// relay holds one batch.
+///
+/// Both fences complete whatever the interleaving. That includes a hold that reaches the owner
+/// first, since two cluster nodes that own each other's relays leave no order that suits both, and
+/// a reader that takes nothing before both fences did: a batch that waits for the place holds up
+/// neither. Once the hold is released, every batch reaches the reader exactly once, in the order it
+/// was sent, and is acknowledged.
 #[test]
 fn shuttle_a_hold_engages_while_a_writer_on_another_cluster_node_sends_into_a_relay_it_closes() {
+    for (writer, owner) in [("node-3", "node-1"), ("node-1", "node-2")] {
+        let writer = named(writer);
+        let owner = named(owner);
+        assert_eq!(
+            engagement_order(&writer, &owner),
+            [writer, owner],
+            "a gate engages the writer's cluster node before the owner's"
+        );
+    }
     check_random(
         || {
             shuttle::future::block_on(async {
-                for (writer, owner) in [("node-3", "node-1"), ("node-1", "node-2")] {
-                    nervix_primitives::task::consume_budget().await;
-                    let writer = named(writer);
-                    let owner = named(owner);
-                    let order = engagement_order(&writer, &owner);
-                    assert_eq!(
-                        order,
-                        [writer.clone(), owner.clone()],
-                        "the writer's cluster node engages before the owner's"
-                    );
-                    hold_while_batches_are_on_their_way(&writer, &owner, &order).await;
+                for order in [[Side::Writer, Side::Owner], [Side::Owner, Side::Writer]] {
+                    for reading in [Reading::Throughout, Reading::OnceHeld] {
+                        nervix_primitives::task::consume_budget().await;
+                        hold_while_batches_are_on_their_way(order, reading).await;
+                    }
                 }
             });
         },
@@ -69,143 +87,85 @@ fn engagement_order(writer: &ClusterNodeName, owner: &ClusterNodeName) -> Vec<Cl
     )
 }
 
-/// The hold engages on the cluster nodes in `order`, while `writer` sends its batches to `owner`.
-async fn hold_while_batches_are_on_their_way(
-    writer: &ClusterNodeName,
-    owner: &ClusterNodeName,
-    order: &[ClusterNodeName],
-) {
-    let relay = named::<RelayName>("shared");
-    // The gate of the relay on the writer's cluster node, which each of its deliveries takes.
-    let writer_gate = Arc::new(RelayDispatchGate::default());
-    // The relay on its owner's cluster node. A relay declared without CAPACITY keeps the default
-    // relay buffer of one batch.
-    let services = test_services_of(RelayBoundaryFanout::unparametrized_with_capacity(nervix_models::default_relay_buffer()));
-    let mut consumer = services.fanout.register_reader(&test_reader("consumer"), AckMode::Attached);
-    let metrics = crate::metrics::RuntimeMetrics::default().resolve_relay_metrics(
-        &domain("default"),
-        &relay,
-        Unit::SINGLE,
-        None,
-        RELAY_BUFFER_DIRECTION_CONCRETE,
-        None,
-    );
-    let (mut owner_receiver, _owner_buffer) = services.activate_owner_buffer(Unit::SINGLE, metrics);
+/// The hold engages on the two cluster nodes in `order`, while the writer sends its batches.
+async fn hold_while_batches_are_on_their_way(order: [Side; 2], reading: Reading) {
+    // The relay as each of the two cluster nodes has it. One declared without CAPACITY has the
+    // default relay buffer of one batch.
+    let of_node = || {
+        Arc::new(RelayUnderTest::with_places(
+            nervix_models::default_relay_buffer(),
+        ))
+    };
+    let writing = of_node();
+    let owning = of_node();
+    let mut reader = owning.reader("reader", AckMode::Attached);
 
-    // The owner takes one batch at a time from its buffer and hands it on, as its task does.
-    let handing_on = services.clone();
-    let (_owner_runs, owner_stop) = watch::channel(false);
-    let owner_task = nervix_primitives::task::spawn(async move {
-        for _ in 0..BATCHES {
-            let batch = owner_receiver
-                .recv()
-                .await
-                .assured("the owner buffer outlives the owner's loop");
-            handing_on
-                .fanout_owner_batch(
-                    &domain("default"),
-                    &named("shared"),
-                    Unit::SINGLE,
-                    &batch,
-                    &ConfiguredFaultInjection::default(),
-                    &owner_stop,
-                )
-                .await
-                .assured("the relay keeps its one attached consumer");
-        }
-    });
-    let consuming = nervix_primitives::task::spawn(async move {
-        for _ in 0..BATCHES {
-            consumer
-                .recv()
-                .await
-                .assured("each batch reaches the relay's consumer")
-                .ack_success();
-        }
-        consumer
-    });
-
-    // The owner's receiving lane: it counts a batch as the relay's, answers its admission, puts the
-    // batch into the relay as what the relay accepted, and only then takes the writer's next batch.
-    let (lane, mut arrivals) = mpsc::unbounded_channel::<(RelayRecordBatch, oneshot::Sender<()>)>();
-    let admitting = services.clone();
-    let lane_task = nervix_primitives::task::spawn(async move {
-        for _ in 0..BATCHES {
-            let (batch, admitted) = arrivals
-                .recv()
-                .await
-                .assured("the writer sends every batch");
-            let entering = admitting.inject_owner_delivery(Unit::SINGLE, &batch);
-            admitted
-                .send(())
-                .assured("the writer waits for its batch's admission");
-            let entered = entering.await;
-            // The writer's own share, as the route resolves it after its dispatch.
-            batch.ack_success();
-            assert!(
-                entered.is_ok(),
-                "the relay takes every batch its owner admitted"
-            );
-        }
-    });
-
-    // The writer takes its own gate for each batch and keeps the permit until the owner admits the
-    // batch.
-    let mut completions = Vec::with_capacity(BATCHES);
-    let mut sent = Vec::with_capacity(BATCHES);
-    for _ in 0..BATCHES {
-        let (root, completion) = AckSet::root();
+    let mut completions = Vec::new();
+    let mut batches = Vec::new();
+    for value in 0..BATCHES {
+        let (source, completion) = AckSet::root();
         completions.push(completion);
-        let mut batch = quiesce_test_batch();
-        batch.acks = vec![root];
-        sent.push(batch);
+        batches.push(valued_batch(None, value, source));
     }
-    let sending = writer_gate.clone();
-    let writer_task = nervix_primitives::task::spawn(async move {
-        for batch in sent {
-            let _permit = sending.acquire_dispatch().await;
-            let (admitted, admission) = oneshot::channel();
-            lane.send((batch, admitted))
-                .assured("the owner's lane takes every batch");
-            admission
-                .await
-                .assured("the owner admits every batch the writer sends");
+    let writer = nervix_primitives::task::spawn({
+        let writing = writing.clone();
+        let owning = owning.clone();
+        async move {
+            let unit = writing
+                .services
+                .unit(Unit::SINGLE)
+                .assured("an unparametrized relay has one unit");
+            for batch in batches {
+                unit.wait_for_open_gates(None).await;
+                owning
+                    .send(&batch)
+                    .await
+                    .assured("the owner takes in every batch the writer sends");
+                // The writer's own share, as its route resolves it after the dispatch.
+                batch.ack_success();
+            }
+        }
+    });
+    let may_read = CancellationToken::new();
+    if let Reading::Throughout = reading {
+        may_read.cancel();
+    }
+    let reads = nervix_primitives::task::spawn({
+        let may_read = may_read.clone();
+        async move {
+            may_read.cancelled().await;
+            let mut taken = Vec::new();
+            for _ in 0..BATCHES {
+                let batch = reader
+                    .recv()
+                    .await
+                    .assured("each batch reaches the relay's reader");
+                taken.push(value_of(&batch));
+                batch.ack_success();
+            }
+            (taken, reader)
         }
     });
 
     // The hold engages on one cluster node after the other, as its coordinator asks them. Each
-    // closes the relay's gate to producers and waits until no batch keeps a permit of it.
-    let mut leases = Vec::with_capacity(order.len());
-    for node in order {
-        let gate = if node == owner {
-            services.fanout.dispatch_gate()
-        } else {
-            assert_eq!(
-                node, writer,
-                "the hold engages the writer's and the owner's cluster nodes alone"
-            );
-            writer_gate.clone()
+    // closes the relay's gate to senders and waits until none of them keeps a permit of it.
+    let mut held = Vec::new();
+    for side in order {
+        let relay = match side {
+            Side::Writer => &writing,
+            Side::Owner => &owning,
         };
-        let mut lease = RelayDispatchGateLease::engage_producers(
-            gate,
-            Instant::now() + Duration::from_secs(86_400),
-            "coordinated hold",
-        );
-        assert!(
-            lease.wait_quiescent().await,
-            "the hold engages on '{node}' while the writer's batches are on their way"
-        );
-        leases.push(lease);
+        held.push(relay.held(RelayHold::Entries).await);
     }
-    drop(leases);
+    may_read.cancel();
+    drop(held);
 
-    writer_task.await.assured("the writer sends every batch");
-    lane_task.await.assured("the lane admits every batch");
-    owner_task.await.assured("the owner hands every batch on");
-    let mut consumer = consuming.await.assured("the consumer takes every batch");
+    writer.await.assured(JOINS);
+    let (taken, mut reader) = reads.await.assured(JOINS);
+    assert_eq!(taken, (0..BATCHES).collect::<Vec<_>>());
     assert!(
-        matches!(consumer.try_recv(), RelayTryRecv::Empty),
-        "every batch reaches the relay's consumer exactly once"
+        matches!(reader.try_recv(), RelayTryRecv::Empty),
+        "every batch reaches the relay's reader exactly once"
     );
     for completion in completions {
         assert_eq!(completion.wait().await, AckOutcome::Ack);

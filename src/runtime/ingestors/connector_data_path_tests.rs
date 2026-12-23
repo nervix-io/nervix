@@ -75,7 +75,7 @@ pub(super) struct UnfoldingDomain {
     executor: Executor,
     pub(super) domain: DomainName,
     pub(super) ingestor: IngestorName,
-    delivered: RelaySubscriptionReceiver<RelayRecordBatch>,
+    delivered: RelaySubscriptionReceiver,
     /// The parametrized entrypoints the hosts this fixture made feed.
     entrypoints: Vec<Arc<IngestorRouteRuntime>>,
     /// Ends what the hosts this fixture made have in hand, as an enforced stop of the unit does.

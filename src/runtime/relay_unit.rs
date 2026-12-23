@@ -25,7 +25,7 @@
     )
 )]
 
-use nervix_primitives::{sync::atomic::fence, task::TaskTrackerToken};
+use nervix_primitives::task::TaskTrackerToken;
 
 use super::{
     relay_binding::UnitBranches,
@@ -205,6 +205,19 @@ impl RelayUnit {
             }
         }
         Ok(permits)
+    }
+
+    /// Waits for as long as a gate holds back a batch of the branch `branch` names on its way into
+    /// the relay, and keeps no permit. A batch that goes on to the relay's owner on another node
+    /// waits there next, and whoever closed a gate here would wait for it with a permit.
+    pub(super) async fn wait_for_open_gates(&self, branch: Option<BranchKeyFingerprint>) {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            match self.try_pass_gates(branch) {
+                Ok(_) => return,
+                Err(closed) => closed.wait_open().await,
+            }
+        }
     }
 
     /// Takes a permit of every gate that holds back a batch which entered the relay at its owner on
@@ -760,13 +773,12 @@ impl RemoteRoute {
     }
 
     /// Counts one delivery along this route until the returned token is dropped, or gives nothing
-    /// once the route was withdrawn. The delivery counts before the end of the route is read here,
-    /// and [`Self::withdraw`] ends the route before [`Self::settled`] reads the count, so a delivery
-    /// is either waited for there or never begun.
+    /// once the route was withdrawn. The tracker keeps its count and whether it is closed in one
+    /// word, and the delivery counts before it looks. So [`Self::settled`] waits for a delivery, or
+    /// the delivery finds the tracker closed and never begins.
     pub(super) fn begin_delivery(&self) -> Option<TaskTrackerToken> {
         let delivery = self.way.deliveries.token();
-        fence(Ordering::SeqCst);
-        if self.withdrawn().is_cancelled() {
+        if self.way.deliveries.is_closed() {
             return None;
         }
         Some(delivery)
@@ -775,7 +787,6 @@ impl RemoteRoute {
     /// Withdraws what is on its way along this route.
     pub(super) fn withdraw(&self, change: RouteChange) {
         self.way.end.end(change);
-        fence(Ordering::SeqCst);
         self.way.deliveries.close();
     }
 
