@@ -9,8 +9,7 @@ CREATE SCHEMA chaos_poll_record (
 
 CREATE JAQ JSON CODEC chaos_poll_unfold
   TO SCHEMA chaos_poll_record
-  WITH JAQ TRANSFORMATIONS ON INGESTION
-    '.metric | {event_id, branch_name, sequence: (.sequence | tonumber), content}';
+  WITH JAQ TRANSFORMATIONS ON INGESTION '.metric | {event_id, branch_name, sequence: (.sequence | tonumber), content}';
 
 CREATE WIRE JSON SCHEMA chaos_poll_wire MODE STRICT (
   event_id STRING,
@@ -34,7 +33,7 @@ CREATE RELAY chaos_poll_records SCHEMA chaos_poll_record PARAMETRIZED BY chaos_p
 CREATE PROMETHEUS CLIENT chaos_poll_origin
   CONFIG {
     'addr' = 'http://prometheus:9090',
-    'timeout_ms' = 60000
+    'timeout_ms' = '60000'
   };
 
 CREATE KAFKA CLIENT chaos_poll_destination
