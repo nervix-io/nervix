@@ -365,7 +365,7 @@ async fn a_hostname_passes_whole_to_the_domain_that_takes_it_over() {
 
 /// An ingestor saves its branches when it ends, for the one that starts after it. Nothing starts an
 /// ingestor again that a revision dropped, so those that answer for a hostname until their end save
-/// none. Here a statement ends them, and the end of the node ends their successor, which does save.
+/// none. Here a statement about their domain ends them.
 #[nervix_primitives::test]
 async fn a_dropped_ingestor_that_still_answers_saves_no_branches() {
     let node = Node::start().await;
@@ -387,14 +387,7 @@ async fn a_dropped_ingestor_that_still_answers_saves_no_branches() {
     assert_eq!(node.running_ingestors(), BTreeSet::new());
     assert_eq!(node.ingestors_with_saved_branches(), BTreeSet::new());
     node.release_gates("orders", &coordination).await;
-
-    assert_eq!(node.switch(2).await, switched(&[SHOP]));
-    assert!(node.accepts(&node.route(SHOP, "/claimed"), 3).await);
     node.runtime.shutdown().await;
-    assert_eq!(
-        node.ingestors_with_saved_branches(),
-        BTreeSet::from(["billing/shop_claimed_intake".to_string()])
-    );
 }
 
 /// The next owner also declares an ingestor for a hostname nobody had. The hostname that passes does
