@@ -377,11 +377,15 @@ the owner returns. A busy replica costs latency, never a lost checkpoint. The su
 and the owner's whole checkpoint waits for the replica's confirmation for as long as the replica
 lives.
 The replica installs a revision newer than the one it holds, synchronizes its storage, and only then
-acknowledges; a replica that already holds the announced revision or a newer one synchronizes and
-acknowledges what it holds, so a lost acknowledgement is replaced by the next announcement. Each
-round synchronizes the owner's branch lifecycle before it installs a branch checkpoint, and the
+acknowledges; a replica that already holds the announced revision or a newer one of the same
+generation synchronizes and acknowledges what it holds, so a lost acknowledgement is replaced by the
+next announcement. A reset's generation numbers its checkpoints from one again, so a checkpoint of an
+earlier generation answers for none of them, however high its revision. Each round
+synchronizes the owner's branch lifecycle before it installs a branch checkpoint, and the
 replica refuses a checkpoint only when that lifecycle does not name the branch, as for an evicted
-branch. A node without stable storage acknowledges nothing.
+branch. A unit that brings its branches back publishes their lifecycle before their first callback,
+so a replica assigned since then takes that callback's checkpoint without waiting for the unit's
+next lifecycle snapshot. A node without stable storage acknowledges nothing.
 
 While the checkpoint waits, it wakes on each replica report and on each change of a state assignment
 this node publishes, and rereads the unit assignment publication the branch retains. The

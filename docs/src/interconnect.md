@@ -2662,9 +2662,10 @@ unknown is reported as such rather than treated as newly confirmed.
 A replica acknowledges a branch-state checkpoint — WASM guest state, deduplicator and window state,
 and the branch lifecycle that names the branches — only after it has written the checkpoint to its
 own stable storage and synchronized it, never on receipt. A replica that already holds the announced
-revision, or a newer one, synchronizes and acknowledges what it holds again, so an acknowledgement
-lost in transit is replaced by the next announcement instead of stranding the owner. A node without
-stable storage acknowledges nothing. The owner of a WASM processor branch releases the ingestor
+revision of the branch's present state, or a newer one of it, synchronizes and acknowledges what it
+holds again, so an acknowledgement lost in transit is replaced by the next announcement instead of
+stranding the owner. A node without stable storage acknowledges nothing. The owner of a WASM
+processor branch releases the ingestor
 acknowledgements a guest checkpoint covers only once every replica the committed schedule assigns
 has acknowledged that checkpoint's revision; a replica that is unreachable, lagging, or failing to
 install stops those acknowledgements from being released rather than letting them through, until it
@@ -2672,7 +2673,8 @@ acknowledges or the committed schedule replaces it. The checkpoint has no deadli
 owner announces a new branch of a WASM or unparametrized processor to its replicas as soon as the
 branch appears, and, at most once every `--runtime-state-publication-interval`, the new branches of
 every other processor whose branches publish state and the branches a parametrizer partition
-creates, storing each lifecycle before it offers it
+creates, storing each lifecycle before it offers it. A processor unit that restores its branches
+announces the lifecycle it restored the same way, at once
 ([Naming a new branch to its replicas](./data-plane-concurrency.md#naming-a-new-branch-to-its-replicas)).
 Every catch-up round of a replica synchronizes the
 owner's branch lifecycle before it installs any branch checkpoint, and the replica refuses a

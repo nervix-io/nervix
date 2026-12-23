@@ -1881,6 +1881,14 @@ acknowledgement from the old history cannot confirm a new one. The state key sti
 placement. This lets an owner restore from its local save and publish a lower numbered checkpoint
 without waiting for its old local counter to pass a replica's copy from the previous run.
 
+A copy keeps the history its owner wrote it in, on every node that holds it. A replica that saves
+Kafka domain offsets or materialized rows on its own cadence saves them under the history of the
+copy it installed, not under the present history of the placement: the owner may have begun a later
+run while the replica still held the earlier copy, and a failover compares the stored copies of
+several nodes by history first. Only a state its node originates takes the placement's present
+history, and an owner that becomes a replica saves what it still holds under the history it
+originated it in.
+
 Branch-aggregate byte capture keeps the narrow `lifecycle_call` expectation for scanning the
 metrics inventory at an explicit snapshot boundary. Each placement retains one encoded snapshot
 under its own blocking mutex. Capture reads the dirty revision first and chooses that revision's
@@ -2049,6 +2057,17 @@ every publication interval. Each owner still saves its lifecycle on its own cade
 offer that finds its newest lifecycle already saved does not write it again. A branch whose state a
 claim brought from another partition appears in its new unit the same way.
 
+A processor unit that brings its branches back, after its node restarted, after it moved there or
+after a failover promoted its node, stores and publishes the lifecycle it restored as soon as the
+branches are installed, before it takes input. Branches that take no input leave the lifecycle
+unchanged, so nothing else would publish it, and a replica assigned meanwhile would be told of no
+branch, hold none of their states and continue empty once promoted. The publication costs the unit
+one write and one offer, however many branches it has. A unit that takes over from its predecessor
+on the same node finds the lifecycle published and does neither, and one that cannot store it runs
+its branches and publishes the lifecycle with its next snapshot. An entry point and a partition need
+no such step: their node holds no lifecycle in memory until they publish one, and answers a replica
+from its store until then.
+
 An owner that owes no offer holds no timer, so an established branch's input arms none. An owner
 without a replica forms no lifecycle for its new branches and offers them once a state assignment
 gives it its first replica. One task for the owner waits for that assignment and reports it through
@@ -2065,9 +2084,10 @@ instead, as described above, and their units make no offers of their own.
 A replica keeps each branch-keyed entity it replicates current through one replica task: the
 entity's branch lifecycle and, for a deduplicator, window or WASM processor, the state of every
 branch. The task retains the entity's lifecycle handle and alone owns what it learned: the owner's
-catalog as far as it read it, the revision this node holds of each branch it looked at, and the
-branches it still has to fetch or acknowledge. Nothing else reads or changes that record, so it
-takes no lock.
+catalog as far as it read it, the revision this node holds of the present state of each branch it
+looked at, and the branches it still has to fetch or acknowledge. A guest reset gives a branch a new
+state whose revisions start over, so what the task held of the state before counts for nothing
+afterwards. Nothing else reads or changes that record, so it takes no lock.
 
 The owner keeps, with each entity's lifecycle, a catalog of the newest replicable revision of every
 branch state it owns. A branch state registers when it is created, records every revision it offers

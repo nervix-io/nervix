@@ -1,4 +1,4 @@
-//! The saves of a unit's branch list that a sync asks for.
+//! The saves of a unit's branch list that a sync or a finished restore asks for.
 //!
 //! Layer: data plane.
 //!
@@ -74,7 +74,8 @@ impl BranchExecutionRuntime {
     }
 }
 
-/// Saves the branch list `instances` form for a sync. A unit that never held a branch has none.
+/// Saves the branch list `instances` form, for a sync or for the unit that just restored it. A unit
+/// that never held a branch has none.
 ///
 /// A list that changed since its last save is saved as the periodic snapshot saves it. So is one
 /// the unit restored and has not published since, because a replica is only sent the list its owner

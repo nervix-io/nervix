@@ -4,13 +4,13 @@
 //!
 //! - **Owns.** Installing every branch a processor's branch lifecycle checkpoint or its previous
 //!   task's handoff names, all of them or none, except a branch the checkpoint names although its
-//!   key moved to another unit for good; releasing that lifecycle only once they are installed;
-//!   building them on executor work that waits for capacity instead of being refused, while telling
-//!   the task when it waits so that the task answers its commands meanwhile; and the backoff
-//!   between attempts that fail.
+//!   key moved to another unit for good; releasing that lifecycle only once they are installed,
+//!   and publishing it to the unit's replicas then; building the branches on executor work that
+//!   waits for capacity instead of being refused, while telling the task when it waits so that the
+//!   task answers its commands meanwhile; and the backoff between attempts that fail.
 //! - **Depends on.** Planned processor templates, processor branch startup, the runtime's
-//!   restorable branch lifecycle, the bounded executor's capacity waits and the runtime's retry
-//!   backoff.
+//!   restorable branch lifecycle, the save of a unit's branch list, the bounded executor's capacity
+//!   waits and the runtime's retry backoff.
 //! - **Must not know.** Plexus text, control-plane transactions, consensus, or connector protocols.
 
 #![cfg_attr(
@@ -29,7 +29,7 @@
 use error_stack::ResultExt as _;
 use nervix_execution::CapacityWaits;
 
-use super::{capacity_attempt::CapacityAttempt, *};
+use super::{branch_runtime::save_branch_list, capacity_attempt::CapacityAttempt, *};
 
 /// Where the branches a processor task restores come from.
 enum ProcessorBranchRestoreSource {
@@ -228,9 +228,9 @@ impl PendingProcessorBranchRestore {
         }
     }
 
-    /// Install every branch `attempt` built into `instances` and release the lifecycle that names
-    /// them, all of them or none. Returns the window branches among them that continued from running
-    /// copies.
+    /// Install every branch `attempt` built into `instances`, all of them or none, release the
+    /// lifecycle that names them and publish it to the unit's replicas. Returns the window branches
+    /// among them that continued from running copies.
     ///
     /// A failed attempt leaves `instances`, the lifecycle and the handed-over input as they were,
     /// and schedules the next attempt after the backoff.
@@ -263,12 +263,46 @@ impl PendingProcessorBranchRestore {
         let Some(built) = built else {
             return Ok(WindowRecoveries::default());
         };
-        let InstalledBranches { lsm, recoveries } =
-            built.start(context, template, instances, &mut self.source);
-        // The restored lifecycle is the revision this node last persisted or had transferred to
-        // it, so the task writes it again only once it changes.
-        *last_persisted_lru_lsm = lsm;
-        Ok(recoveries)
+        let installed = built.start(context, template, instances, &mut self.source);
+        installed.publish_lifecycle(context, template, instances, last_persisted_lru_lsm);
+        Ok(installed.recoveries)
+    }
+}
+
+impl InstalledBranches {
+    /// Publish the lifecycle these branches resumed to the unit's replicas, and leave the revision
+    /// of it this node stored last in `last_persisted_lru_lsm`.
+    ///
+    /// A replica takes a branch's state only once it holds a lifecycle that names the branch, and it
+    /// is sent only what its owner published. Branches that take no input do not change their
+    /// lifecycle, so a replica assigned meanwhile would keep nothing of them until their next input.
+    /// The lifecycle a previous task of the unit on this node published is neither stored nor
+    /// published again.
+    fn publish_lifecycle(
+        &self,
+        context: &ProcessorRuntimeContext,
+        template: &BranchTemplate,
+        instances: &ProcessorBranches,
+        last_persisted_lru_lsm: &mut u64,
+    ) {
+        // The restored lifecycle is the revision this node last persisted or had transferred to it.
+        *last_persisted_lru_lsm = self.lsm;
+        if let Err(error) = save_branch_list(
+            &context.runtime_handle,
+            &context.domain,
+            template,
+            instances,
+            last_persisted_lru_lsm,
+        ) {
+            // The unit's next lifecycle snapshot stores and publishes it instead.
+            *last_persisted_lru_lsm = 0;
+            warn!(
+                domain = context.domain.as_str(),
+                processor = template.owner.node.identifier.as_str(),
+                error = %format_args!("{error:#}"),
+                "failed to publish the restored branches of a processor to its replicas"
+            );
+        }
     }
 }
 
@@ -378,7 +412,7 @@ impl BuiltBranches {
         instances.set_version(lsm);
         runtime.release_restored_branch_lru_snapshot(lifecycle);
         if moved_away > 0 {
-            // The unit's next snapshot stores a lifecycle that names them no longer.
+            // The lifecycle the unit publishes now names them no longer.
             instances.set_version(instances.next_incarnation());
             info!(
                 domain = context.domain.as_str(),

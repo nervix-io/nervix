@@ -163,8 +163,8 @@ impl Runtime {
     }
 
     /// Whether this node publishes the branch lifecycle `placement` places at `lsm` of its present
-    /// owner run, or a newer one. It publishes nothing for a lifecycle it restored from its storage
-    /// until the lifecycle changes or a sync asks for it.
+    /// owner run, or a newer one. A processor unit publishes the lifecycle it restored at once, an
+    /// entry point only once the lifecycle changes or a sync asks for it.
     pub(super) fn publishes_branch_list(
         &self,
         placement: &RuntimeStatePlacement,

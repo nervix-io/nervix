@@ -2610,8 +2610,8 @@ async fn handed_over_branches_resume_only_under_the_lifecycle_they_belong_to() {
 }
 
 /// A processor whose lifecycle checkpoint names no branch, because every branch it had was removed,
-/// restores at once: the attempt has nothing to build or wait for, installs nothing, and takes the
-/// lifecycle's revision so that the task does not write the same lifecycle again.
+/// restores at once: the attempt has nothing to build or wait for and installs nothing. It stores
+/// and publishes the lifecycle under the revision it has, so the task does not write it again.
 #[nervix_primitives::test]
 async fn a_lifecycle_that_names_no_branch_restores_at_once_and_installs_nothing() {
     let fixture = OpenWindowFixture::new();
@@ -2647,7 +2647,7 @@ async fn a_lifecycle_that_names_no_branch_restores_at_once_and_installs_nothing(
     assert_eq!(instances.version(), 4);
     assert_eq!(
         last_persisted_lru_lsm, 4,
-        "the task does not write the lifecycle it restored again"
+        "the task does not write the lifecycle its restore published again"
     );
 }
 
