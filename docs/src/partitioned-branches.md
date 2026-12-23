@@ -557,11 +557,11 @@ gives the protocol and its bounds.
   keep their offsets and lifecycles until the counts agree.
 - **Failed publications.** A topology publication that cannot finish its offset transfer within the
   entity gate deadline fails, and the readers continue on the previous layout.
-- **Backup and restore.** A quiesced backup holds every branch and its state, also while the count
-  changes. A restore places each direct key in the partition its fingerprint selects under the
-  restored count and begins the first partition epoch with no keys pending. An inherited
+- **Backup and restore.** A restore places each direct key in the partition its fingerprint selects
+  under the restored count and begins the first partition epoch with no keys pending. An inherited
   parametrizer restores its captured topology and epochs, and each key's origin places its state.
-  See [Backup And Restore](backup-and-restore.md).
+  A quiesced backup holds every branch and its state, also while the count changes. See [Backup And
+  Restore](backup-and-restore.md).
 
 ## Limits
 
