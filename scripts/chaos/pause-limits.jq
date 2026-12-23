@@ -1,4 +1,4 @@
-# One alteration of a kept-connections run, read from what every node logged about it (the raw input, one
+# One alteration that pause-limits.sh made, read from what every node logged about it (the raw input, one
 # file node-HOST-NUMBER.log for each of $hosts): on each node, when the pause of $ingestor began and
 # ended, and when its copy stopped and the next one started, in milliseconds of the epoch. An
 # alteration engages its pause in stages that overlap, so the pause begins with the first of them and
