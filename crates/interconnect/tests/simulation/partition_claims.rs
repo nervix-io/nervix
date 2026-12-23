@@ -229,6 +229,15 @@ fn claim_through_hold_and_partition(run: ScenarioRun) -> Result<(), SimulationEr
                                             )
                                         }
                                         PartitionTransitionRequest::Claim {
+                                            step: PartitionClaimStep::ReleaseAtRest,
+                                            ..
+                                        } => {
+                                            panic!(
+                                                "this scenario claims a row, which no holder \
+                                                 offers"
+                                            )
+                                        }
+                                        PartitionTransitionRequest::Claim {
                                             step: PartitionClaimStep::Release,
                                             ..
                                         } => {
