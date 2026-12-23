@@ -1756,6 +1756,25 @@ pub(crate) fn single_worker_executor() -> Executor {
     .expect("the default budgets hold the default operation limits")
 }
 
+/// An executor whose whole bulk class is half a mebibyte, for tests of work too large for it.
+pub(crate) fn small_bulk_executor() -> Executor {
+    Executor::new(nervix_execution::ExecutionConfig {
+        budgets: nervix_execution::MemoryBudgets {
+            bulk: ubyte::ByteUnit::Kibibyte(512),
+            ..nervix_execution::MemoryBudgets::default()
+        },
+        limits: nervix_execution::OperationLimits {
+            snapshot_section_bytes: ubyte::ByteUnit::Kibibyte(64),
+            snapshot_record_bytes: ubyte::ByteUnit::Kibibyte(16),
+            snapshot_header_bytes: ubyte::ByteUnit::Kibibyte(16),
+            bulk_chunk_bytes: ubyte::ByteUnit::Kibibyte(16),
+            ..nervix_execution::OperationLimits::default()
+        },
+        ..nervix_execution::ExecutionConfig::default()
+    })
+    .expect("a small bulk budget above two sections is valid")
+}
+
 /// The CPU semaphore a job a test holds runs behind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CpuPlace(nervix_execution::CpuSemaphore);

@@ -220,6 +220,7 @@ mod branch_lru_state;
 mod branch_runtime;
 pub(crate) mod branch_work;
 mod capacity_attempt;
+mod claimed_lifecycle;
 mod client_emitter;
 mod client_ingestor;
 mod correlator;
