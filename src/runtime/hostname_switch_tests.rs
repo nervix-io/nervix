@@ -24,9 +24,12 @@ use nervix_models::{
 };
 
 use super::*;
-use crate::runtime::hostname_fixtures::{
-    DEPOT, Node, PATHS, Reader, SHOP, claimed, claimed_answers, given, given_answers,
-    given_unavailable, graph, hostnames, running_domains, shared,
+use crate::{
+    captured_logs::CapturedLogs,
+    runtime::hostname_fixtures::{
+        DEPOT, Node, PATHS, Reader, SHOP, claimed, claimed_answers, given, given_answers,
+        given_unavailable, graph, hostnames, running_domains, shared,
+    },
 };
 
 /// The steps the control plane takes on one node: it installs revisions, switches the hostnames they
@@ -345,6 +348,39 @@ async fn a_hostname_passes_whole_to_the_domain_that_takes_it_over() {
         assert_eq!(node.switch(2).await, HostnameSwitch::Settled);
         node.runtime.shutdown().await;
     }
+}
+
+/// The previous owner's ingestors answer for a while although the revision dropped them. Nothing
+/// starts them again, so no start needs their branches, and the node reports no failure to save any.
+#[nervix_primitives::test]
+async fn a_dropped_ingestor_that_still_answers_reports_no_failed_save() {
+    let node = Node::start().await;
+    node.install(1, &[graph("orders", &given(SHOP)), graph("billing", &[])])
+        .await;
+    node.start_ingestors().await;
+    let revision = [
+        graph("orders", &[]),
+        graph("billing", &claimed(SHOP, Reader::Here)),
+    ];
+    node.install(2, &revision).await;
+
+    let logs = CapturedLogs::default();
+    // `#[nervix_primitives::test]` runs every task of the node on this thread, so the thread-local
+    // default the guard installs also captures what the ingestors log.
+    let guard = tracing::subscriber::set_default(logs.subscriber());
+    // The request opens a branch, which an ingestor saves with its last activity when it ends.
+    assert!(node.accepts(&node.route(SHOP, "/given"), 1).await);
+    assert_eq!(node.switch(2).await, switched(&[SHOP]));
+    node.install(2, &revision).await;
+    drop(guard);
+    let logs = logs.contents();
+    assert_eq!(
+        logs.matches("stopped ingestor instance").count(),
+        2,
+        "both ingestors of the previous owner end in this pass:\n{logs}"
+    );
+    assert!(!logs.contains("failed to persist"), "{logs}");
+    node.runtime.shutdown().await;
 }
 
 /// The next owner also declares an ingestor for a hostname nobody had. The hostname that passes does

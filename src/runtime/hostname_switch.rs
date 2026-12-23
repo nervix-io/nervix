@@ -237,6 +237,18 @@ impl Runtime {
             None => BTreeSet::new(),
         }
     }
+
+    /// Whether `node` is one of the ingestors that the execution of `domain` runs although the
+    /// committed revision dropped them.
+    pub(super) fn is_released_ingestor(&self, domain: &DomainName, node: &NodeRef) -> bool {
+        match self.inner.executions.get(domain) {
+            Some(execution) => execution
+                .revision
+                .released_ingestors
+                .contains(&node.in_domain(domain)),
+            None => false,
+        }
+    }
 }
 
 #[cfg(test)]

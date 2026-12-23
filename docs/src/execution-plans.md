@@ -480,7 +480,8 @@ never none. So the node hands the hostname over in four steps.
    ([Resource Versions And Bindings](./resource-versions.md#the-dynamic-tls-refresh)).
 4. **Second pass.** The node plans the same revision once more and applies what the held schedule
    kept back. The ingestors of `orders` stop as in any other change: a request they admitted finishes
-   in `orders`, and a WebSocket connection opened there closes with the retry code 1013.
+   in `orders`, and a WebSocket connection opened there closes with the retry code 1013. Nothing
+   starts them again, so they write no branch snapshot.
 
 The node counts the revision as applied after the second pass. Until then a domain with a held
 schedule has not applied what it kept back, so a `DROP` that waits for its report keeps waiting for
