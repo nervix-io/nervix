@@ -743,9 +743,9 @@ selector error on an individual node leaves its diagnostic on the outcome. See
 ## Read The Cluster Status
 
 `CommandOutcome::cluster_status` says, after `SHOW CLUSTER STATUS`, which committed graphs the node
-that answered has loaded. `graphs.loaded_revision` is `None` while it has loaded none since it started
-and runs no graph. `graphs.refused` names a newer revision whose graphs it could not load, with the
-domain that does not build and the reason. The rest of the status is in the message.
+that answered has loaded. `graphs.loaded_revision` is `None` while it has loaded none since it
+started and runs no graph. `graphs.refused` names a newer revision whose graphs it could not load,
+with the domain that does not build and the reason. The rest of the status is in the message.
 
 ## Read Drop And Stop Reports
 

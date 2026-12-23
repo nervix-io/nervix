@@ -1650,10 +1650,11 @@ ordered names and a JSON projection of the full verified envelope.
 
 Clients MUST preserve the typed `CommandOutcome.cluster_status` independently of the command's
 display message, and MUST NOT parse the message to learn whether the node runs its graphs. An absent
-`loaded_revision` says the node has loaded no graph since it started; it differs from a present zero.
-Keep the refusal's full-width revision, domain and reason, and treat the reason as display text. The
-status describes the node that answered, so a client that asks about one node opens a session to that
-node; a session that reaches the cluster through a load balancer reads whichever node it reached.
+`loaded_revision` says the node has loaded no graph since it started; it differs from a present
+zero. Keep the refusal's full-width revision, domain and reason, and treat the reason as display
+text. The status describes the node that answered, so a client that asks about one node opens a
+session to that node; a session that reaches the cluster through a load balancer reads whichever
+node it reached.
 
 ## Reading Drop And Stop Reports
 

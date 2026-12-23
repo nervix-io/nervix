@@ -170,8 +170,9 @@ loaded, and the domain that kept it from loading a newer one. `[warnings]` gives
 - node 'node-3' has loaded no graph: domain 'orders' does not build: <reason>
 ```
 
-The section describes the answering node alone, so ask the node in question. The same facts travel in
-the typed result of the command, described in [Cluster Status](client-session-protocol.md#cluster-status).
+The section describes the answering node alone, so ask the node in question. The same facts travel
+in the typed result of the command, described in [Cluster
+Status](client-session-protocol.md#cluster-status).
 
 #### A Node That Runs No Graph
 
@@ -179,17 +180,24 @@ A node that started with committed Models it cannot build answers, votes and app
 runs nothing. To everything that runs graphs, the cluster treats it like a node that is down, so the
 others keep running and changing their graphs without it:
 
-- **Changes.** The node tells the leader which revision it refused, in its
-  [progress record](command-completion.md#application-progress). A change waits for every live node to
-  apply it, and this node has nothing to apply for a revision it refused, so the change does not wait
-  for it any longer.
-- **Placement.** The scheduler gives it no work and no replicas, and moves the work it owned to nodes
-  that run graphs, as it does for a [lost run](#planned-ownership-handoffs-and-failover). A unit with a live
-  replica continues from it. A unit without one starts again on another node without the state the
-  node holds.
+- **Changes.** The node tells the leader which revision it refused, in its [progress
+  record](command-completion.md#application-progress). A change waits for every live node to apply
+  it, and this node has nothing to apply for a revision it refused, so the change does not wait for
+  it any longer.
+- **Placement.** The scheduler gives it no work and no replicas, and moves the work it owned to
+  nodes that run graphs, as it does for a [lost run](#planned-ownership-handoffs-and-failover). A
+  unit with a live replica continues from it. A unit without one starts again on another node
+  without the state the node holds.
 - **Clocks.** It produces no domain clock.
 
-This lasts until the node prepares a revision that builds. It then takes work like any other node.
+This lasts until the node prepares a revision that builds, and then it takes work like any other
+node. Two things bring that about:
+
+- A change of the refused domain that leaves Models this node can build, made while a node that
+  accepts the domain as it is leads the cluster. The refusing node then loads every graph without a
+  restart.
+- Starting the node on a version that accepts every committed graph.
+
 While no voter runs graphs, nothing could take the work, and everything stays where it is.
 
 ### The Leader's Maintenance

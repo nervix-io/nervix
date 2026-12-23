@@ -138,10 +138,10 @@ handle with a typed deleter.
 
 `nx_outcome_cluster_status` retains an `nx_cluster_status` after `SHOW CLUSTER STATUS`; every other
 outcome fails with `NX_ERROR_INVALID_ARGUMENT`. It describes the node that answered.
-`nx_cluster_status_loaded_revision` returns false while that node has loaded no committed graph since
-it started and runs none. `nx_cluster_status_refused_graphs` returns true while a newer revision does
-not build on it, and gives that revision, the domain and the reason. Names and JSON borrow the status,
-which outlives the outcome and is released with `nx_cluster_status_free`.
+`nx_cluster_status_loaded_revision` returns false while that node has loaded no committed graph
+since it started and runs none. `nx_cluster_status_refused_graphs` returns true while a newer
+revision does not build on it, and gives that revision, the domain and the reason. Names and JSON
+borrow the status, which outlives the outcome and is released with `nx_cluster_status_free`.
 
 ```c
 {{#include ../../tests/client_conformance/c/suite/contract.h:cluster_status}}

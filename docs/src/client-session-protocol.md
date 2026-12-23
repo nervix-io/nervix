@@ -3093,14 +3093,14 @@ says of the node that answered: its required `node` name and its required `graph
 says of the cluster is in the message text only.
 
 `NodeGraphs.loaded_revision` is the runtime revision whose committed graphs the node loaded last. It
-is absent while the node has loaded none since it started, and then the node runs no graph; a present
-zero is a revision. `NodeGraphs.refused` is present while the newest revision the node tried does not
-build on it: `RefusedGraphs` names that `revision`, the first `domain` in name order that does not
-build, and the `reason` as the node describes it, display text only. A node loads the graphs of every
-domain of one revision together, so a refusal keeps it from loading the healthy domains of that
-revision too. A node with a loaded revision and a refusal still runs the graphs of the loaded one.
-Both revisions are unsigned 64-bit integers. [The Registry View](control-plane.md#the-registry-view)
-owns when a node loads its graphs.
+is absent while the node has loaded none since it started, and then the node runs no graph; a
+present zero is a revision. `NodeGraphs.refused` is present while the newest revision the node tried
+does not build on it: `RefusedGraphs` names that `revision`, the first `domain` in name order that
+does not build, and the `reason` as the node describes it, display text only. A node loads the
+graphs of every domain of one revision together, so a refusal keeps it from loading the healthy
+domains of that revision too. A node with a loaded revision and a refusal still runs the graphs of
+the loaded one. Both revisions are unsigned 64-bit integers. [The Registry
+View](control-plane.md#the-registry-view) owns when a node loads its graphs.
 
 The JSON projection is `{"node":…,"graphs":{"loaded_revision":…,"refused":…}}`, with `null` for an
 absent revision or refusal, and `{"revision":…,"domain":…,"reason":…}` for a refusal.

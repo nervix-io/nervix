@@ -352,10 +352,10 @@ and [Reading DESCRIBE CLUSTER During A Roll](sizing.md#reading-describe-cluster-
   kubectl --namespace nervix exec -it <pod> -c nervix -- nervix-cli --command "SHOW CLUSTER STATUS;"
   ```
 
-  Its `[warnings]` name the domain and the reason
-  ([The Registry View](control-plane.md#the-registry-view)). Revert `spec.image` and delete that pod,
-  as above; the reverted pod loads every graph again. Change the graph on the running version so that
-  the new one accepts it too, then start the roll again.
+  Its `[warnings]` name the domain and the reason ([The Registry
+  View](control-plane.md#the-registry-view)). Revert `spec.image` and delete that pod, as above; the
+  reverted pod loads every graph again. Change the graph on the running version so that the new one
+  accepts it too, then start the roll again.
 
 ## Production Considerations
 

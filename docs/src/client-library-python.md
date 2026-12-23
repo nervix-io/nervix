@@ -167,11 +167,11 @@ each live node's held memory and committed records.
 
 ### Read The Cluster Status
 
-`outcome.cluster_status` holds a `ClusterStatus` after `SHOW CLUSTER STATUS`, and is `None` otherwise.
-It describes the `node` that answered. `loaded_revision` is `None` while that node has loaded no
-committed graph since it started and runs none. `refused` holds a `RefusedGraphs` while a newer
-revision does not build on the node, with its `revision`, the `domain` and the `reason`. `json` is one
-lossless document of the same facts. The status outlives the outcome.
+`outcome.cluster_status` holds a `ClusterStatus` after `SHOW CLUSTER STATUS`, and is `None`
+otherwise. It describes the `node` that answered. `loaded_revision` is `None` while that node has
+loaded no committed graph since it started and runs none. `refused` holds a `RefusedGraphs` while a
+newer revision does not build on the node, with its `revision`, the `domain` and the `reason`.
+`json` is one lossless document of the same facts. The status outlives the outcome.
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_inspection.py:cluster_status}}

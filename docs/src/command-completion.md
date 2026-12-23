@@ -240,9 +240,9 @@ revision prepared, or as the failure to prepare it, and one report carries both.
 a later revision replaces the one held, and a new incarnation starts with none.
 
 Until the incarnation prepares its first revision, the record also keeps the newest runtime revision
-whose graphs it could not build. Such an incarnation
-[runs no graph](./control-plane.md#a-node-that-runs-no-graph). The runtime applicator records it when
-the build is refused. An incarnation that has prepared a revision keeps running its graphs when it
+whose graphs it could not build. Such an incarnation [runs no
+graph](./control-plane.md#a-node-that-runs-no-graph). The runtime applicator records it when the
+build is refused. An incarnation that has prepared a revision keeps running its graphs when it
 refuses a later one, so its record never says this again.
 
 The local owner publishes advances through a watch. A node pushes its newest record to its

@@ -37,6 +37,7 @@ mod cluster_status;
 pub use cluster_status::cluster_status_json;
 mod codec;
 mod command;
+mod command_reads;
 mod command_reports;
 mod common;
 mod consumer;
