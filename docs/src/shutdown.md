@@ -759,8 +759,10 @@ rests at the same time.
 The save puts no time limit on this wait. A domain that never rests, because a step never returns
 or a disk stops answering, holds the save until the platform that supervises the node ends it. So
 does a record that waits for the end of a planned move on a node cut off from the cluster's
-majority, because only the majority can say whether the move was committed. Two more kinds of record
-hold the save today, and each has a task that ends the wait:
+majority, because only the majority can say whether the move was committed. A record that needs an
+answer of another node waits while the connection to that node is broken, until it returns or the
+node leaves the cluster. Two more kinds of record hold the save today, and each has a task that ends
+the wait:
 
 - **A record of a branch whose partition's owner has left, while no other node takes the partition
   over.** This happens when every node stops at once: what is left of the cluster names no next

@@ -9,7 +9,9 @@
 //! - **Must not know.** What a hold keeps from working, how a node releases one, or what the asker
 //!   does with an answer.
 
-use nervix_interconnect::{HandoffRelease, HandoffReleaseCount, HandoffReleasesRequest};
+use nervix_interconnect::{
+    HandoffRelease, HandoffReleaseCount, HandoffReleasesAnswer, HandoffReleasesRequest,
+};
 use nervix_primitives::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
@@ -51,7 +53,7 @@ fn serve_releases(
                     .await
                     .map(|count| *count);
                 match differing {
-                    Ok(count) => count,
+                    Ok(count) => HandoffReleasesAnswer::Counted(count),
                     Err(_) => std::future::pending().await,
                 }
             }
@@ -66,14 +68,19 @@ async fn ask(
     held: Option<HandoffReleaseCount>,
 ) -> HandoffReleaseCount {
     let request = HandoffReleasesRequest {
+        node: server.clone(),
         release: HandoffRelease::HoldEnded,
         held,
     };
-    client
+    let answer = client
         .retry::<HandoffReleasesRequest>(server)
-        .until_answered(|| client.request(server, request))
+        .until_answered(|| client.request(server, request.clone()))
         .await
-        .assured("the server stays a member, so its answer arrives")
+        .assured("the server stays a member, so its answer arrives");
+    match answer {
+        HandoffReleasesAnswer::Counted(count) => count,
+        HandoffReleasesAnswer::CannotFollow => panic!("a node counts what it does itself"),
+    }
 }
 
 async fn wait_for_link(client: &Transport, peer: &ClusterNodeName, usable: bool) {

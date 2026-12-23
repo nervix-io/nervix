@@ -3,8 +3,9 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** What a node does that can end such a wait, the request that asks a node how often it
-//!   did one of these, and the answer that counts it for the run that answers.
+//! - **Owns.** What a node does that can end such a wait, the request that asks a node how often it,
+//!   or another node it reaches, did one of these, and the answer that counts it for one run of the
+//!   node that did it.
 //! - **Depends on.** The typed request contract and the vocabulary's name for one run of a node.
 //! - **Must not know.** What a hold keeps from working, how a node releases one or installs a
 //!   partition's service, or why the asker waits.
@@ -16,10 +17,17 @@
 //! run. A count therefore names its run, and a node that started again answers at once, whatever its
 //! number is.
 //!
+//! What an asker waits for can also happen on a node that only the addressed one has to reach. The
+//! request then names that node, and the addressed one follows it in the same way and passes its
+//! count on unchanged. Because the count names the run and the number of the node that counts, a
+//! release that happens while neither of the two asks is found by the next question. When the
+//! addressed node cannot follow the named one, as when that one left the cluster, it says so.
+//!
 //! The request has no deadline of its own: like every typed request it ends with its answer, with
 //! the requester that withdraws it, or when liveness or membership end the peer. A node keeps at
-//! most one such request of each kind outstanding to each other node, so the waits hold at most two
-//! shared management slots per pair of nodes however many of them there are.
+//! most one such request outstanding to each other node for each count it follows there. So however
+//! many waits there are, they hold two shared management slots of a pair of nodes at most, and one
+//! more for each further node whose count is passed on.
 
 #![cfg_attr(
     nervix_lint,
@@ -29,7 +37,7 @@
     )
 )]
 
-use nervix_models::ClusterNodeIncarnation;
+use nervix_models::{ClusterNodeIncarnation, ClusterNodeName};
 use rkyv::{Archive, Deserialize, Serialize};
 
 use crate::{InterconnectRequest, PoolClass, RequestAnswer, RequestSubquota};
@@ -52,18 +60,27 @@ pub struct HandoffReleaseCount {
     pub released: u64,
 }
 
-/// Asks for the addressed node's count of one kind of release, once that differs from the one the
-/// asker holds.
-#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+/// Asks for a node's count of one kind of release, once that differs from the one the asker holds.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HandoffReleasesRequest {
+    /// The node whose count is asked for: the addressed one, or one that it follows for the asker.
+    pub node: ClusterNodeName,
     pub release: HandoffRelease,
-    /// The count of this kind that the asker holds for the addressed node, absent when it holds
-    /// none.
+    /// The count of this kind that the asker holds for `node`, absent when it holds none.
     pub held: Option<HandoffReleaseCount>,
 }
 
+/// What the addressed node answers about the count it was asked for.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum HandoffReleasesAnswer {
+    /// The count of the named node, which differs from the one the asker holds.
+    Counted(HandoffReleaseCount),
+    /// The addressed node cannot follow the named one, so no count of it comes this way.
+    CannotFollow,
+}
+
 impl InterconnectRequest for HandoffReleasesRequest {
-    type Response = HandoffReleaseCount;
+    type Response = HandoffReleasesAnswer;
 
     const NAME: &'static str = "handoff_releases";
     const CLASS: PoolClass = PoolClass::Management;
@@ -81,24 +98,35 @@ mod tests {
     use super::*;
     use crate::RkyvMessage;
 
-    /// One generated question and the count that answers it.
+    /// One generated question and its answer.
     #[derive(Debug, Clone, Copy, bolero::TypeGenerator)]
     struct ExchangeCase {
+        node: u16,
         services_changed: bool,
         held: Option<CountCase>,
-        counted: CountCase,
+        counted: Option<CountCase>,
     }
 
     impl ExchangeCase {
         fn request(self) -> HandoffReleasesRequest {
+            let node = ClusterNodeName::parse(&format!("node-{}", self.node))
+                .assured("a number behind a fixed prefix names a valid node");
             let release = if self.services_changed {
                 HandoffRelease::ServicesChanged
             } else {
                 HandoffRelease::HoldEnded
             };
             HandoffReleasesRequest {
+                node,
                 release,
                 held: self.held.map(CountCase::count),
+            }
+        }
+
+        fn answer(self) -> HandoffReleasesAnswer {
+            match self.counted {
+                Some(counted) => HandoffReleasesAnswer::Counted(counted.count()),
+                None => HandoffReleasesAnswer::CannotFollow,
             }
         }
     }
@@ -148,10 +176,10 @@ mod tests {
             .with_type::<ExchangeCase>()
             .for_each(|case| {
                 let request = case.request();
-                let answer = case.counted.count();
+                let answer = case.answer();
                 runtime.block_on(async {
                     let executor = Executor::default();
-                    assert_eq!(round_trip(&executor, request).await, request);
+                    assert_eq!(round_trip(&executor, request.clone()).await, request);
                     assert_eq!(round_trip(&executor, answer).await, answer);
                 });
             });

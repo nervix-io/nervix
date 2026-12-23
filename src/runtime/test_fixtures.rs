@@ -584,11 +584,11 @@ pub(super) fn serve_handoff_releases(
     asked
 }
 
-/// One run of a node that other nodes follow, which answers what it did that can end a wait for a
-/// planned move and nothing else.
+/// One run of a node that other nodes follow. It answers what it did that can end a wait for a
+/// planned move, or what a node that it reaches did, and nothing else.
 pub(super) struct FollowedRun {
     pub(super) runtime: Runtime,
-    transport: Transport,
+    pub(super) transport: Transport,
     /// What this run was asked so far.
     pub(super) questions: watch::Receiver<ReleaseQuestions>,
 }
@@ -602,7 +602,9 @@ impl FollowedRun {
         run: ClusterNodeIncarnation,
     ) -> Self {
         let runtime = Runtime::default();
-        let transport = authority.interconnect("test", &named(node)).await;
+        let node = named::<ClusterNodeName>(node);
+        let transport = authority.interconnect("test", &node).await;
+        attach_loopback_cluster_over(&runtime, &node, transport.clone()).await;
         let questions = serve_handoff_releases(&runtime, &transport, run);
         connect_transports(asker, &transport);
         Self {
@@ -610,20 +612,6 @@ impl FollowedRun {
             transport,
             questions,
         }
-    }
-
-    /// Starts the run `run` of `node` behind this one: this run's node reaches it, and the node that
-    /// follows this run does not.
-    pub(super) async fn start_beyond(
-        &self,
-        authority: &crate::application::test_fixtures::TestCertificateAuthority,
-        node: &str,
-        run: ClusterNodeIncarnation,
-    ) -> Self {
-        let transport = self.transport.clone();
-        let local = transport.node_id().clone();
-        attach_loopback_cluster_over(&self.runtime, &local, transport).await;
-        Self::start(authority, &self.transport, node, run).await
     }
 
     /// Ends this run as a crash does: nothing it holds is answered.
@@ -634,15 +622,17 @@ impl FollowedRun {
         self.transport.shutdown(Some(at_once)).await;
     }
 
-    /// Waits until this run has a question to answer.
-    pub(super) async fn until_followed(&self) {
+    /// Waits until this run has yet to answer `open` questions, however many it was asked. A node
+    /// that follows this one for another may leave and begin anew between two questions of that
+    /// one, so how often it asks depends on their timing.
+    pub(super) async fn until_open(&self, open: u64) {
         let mut questions = self.questions.clone();
         timeout(
             Duration::from_secs(30),
-            questions.wait_for(|seen| seen.open > 0),
+            questions.wait_for(|seen| seen.open == open),
         )
         .await
-        .expect("another node follows this run")
+        .expect("the nodes that follow this run come and go as the test expects")
         .expect("the run keeps its handler");
     }
 

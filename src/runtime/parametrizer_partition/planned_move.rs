@@ -27,9 +27,11 @@ use std::ops::{Deref, DerefMut};
 use nervix_interconnect::{HandoffRelease, RetryEnd};
 use nervix_models::{CoordinationIdentity, NodeUnitRef};
 use nervix_primitives::sync::MutexGuard;
-use nervix_recovery::Discarded as _;
 
-use super::{super::handoff_releases::FollowedRelease, *};
+use super::{
+    super::handoff_releases::{FollowedRelease, ReleaseWatch},
+    *,
+};
 
 /// What a question about a partition meets at this node.
 pub(super) enum OwnerReadiness<'service> {
@@ -76,20 +78,19 @@ impl BranchOwnershipError {
         else {
             return None;
         };
-        let mut awaited = Vec::new();
-        if let Some(claimant) = claimant {
+        // A move that is given up changes nothing but this, and only on the node that rests.
+        let hold_ended = FollowedRelease::of(node, HandoffRelease::HoldEnded);
+        let awaited = match claimant {
             // The question goes to the claimant again, which asks the resting owner's partition.
             // It asks the next owner once it knows that one, which the asker can know long before.
-            awaited.push(FollowedRelease {
-                node: claimant.clone(),
-                release: HandoffRelease::ServicesChanged,
-            });
-        }
-        // A move that is given up changes nothing but this, and only on the node that rests.
-        awaited.push(FollowedRelease {
-            node: node.clone(),
-            release: HandoffRelease::HoldEnded,
-        });
+            // The claimant has to reach the node that rests as well, so it is asked about that one
+            // too. The asker itself need not reach it.
+            Some(claimant) => vec![
+                FollowedRelease::of(claimant, HandoffRelease::ServicesChanged),
+                hold_ended.through(claimant),
+            ],
+            None => vec![hold_ended],
+        };
         Some(awaited)
     }
 
@@ -126,11 +127,11 @@ pub(in crate::runtime) struct PartitionMoveWait {
     /// this node's own partition services. A node changes the service of a partition before it
     /// changes anything else for a committed move, whatever then keeps the rest waiting, here or
     /// on the node the partition leaves. The others follow `awaited`, as far as the asker got.
-    ends: Vec<watch::Receiver<u64>>,
+    ends: Vec<ReleaseWatch>,
 }
 
 impl PartitionMoveWait {
-    /// Resolves once any of what the asker waits for happened, or can no longer be followed because
+    /// Resolves once any of what the asker waits for happened, or can no longer be followed, as when
     /// its node left. The next question then finds out where it stands.
     #[cfg_attr(
         nervix_lint,
@@ -144,11 +145,7 @@ impl PartitionMoveWait {
         for end in &mut self.ends {
             ends.push(Box::pin(end.changed()));
         }
-        let (ended, _, _) = futures_util::future::select_all(ends).await;
-        ended.discarded(
-            "a count that closed belongs to a node that can no longer be followed, which ends the \
-             wait as a change of it does",
-        );
+        futures_util::future::select_all(ends).await;
     }
 }
 
@@ -333,7 +330,7 @@ impl Runtime {
             let end = nervix_primitives::select! {
                 biased;
                 () = wait.ended() => return Ok(PartitionMove::Found(None)),
-                end = self.follow_handoff_releases(followed) => end,
+                end = self.follow_handoff_releases(followed.clone()) => end,
             };
             let Some(end) = end else {
                 return Err(refusal);

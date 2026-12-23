@@ -325,7 +325,7 @@ impl Runtime {
 
     /// Installs this node's service of `partition` in place of the one it has: the scheduled owner
     /// itself where the partition runs, and a view of its table elsewhere. A service that goes on
-    /// under the same owner stays.
+    /// under the same owner stays, and a claim under way there delays nothing.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -351,26 +351,29 @@ impl Runtime {
         // longer decides.
         let mut _claiming = None;
         if let Some(existing) = &existing {
-            _claiming = Some(existing.claims.lock().await);
             let goes_on = existing.subject == partition.subject
                 && existing.scheduled_owner == partition.owner;
-            let mut current = existing.owner.lock().await;
-            if goes_on
-                && runs_here
-                && let Some(current) = current.as_mut()
-            {
-                current.limit = partition.limit;
-                current.ttl = partition.ttl;
-                current.limit_needs_trim = true;
-                // An ingress node can keep using an existing branch without another place request.
-                // Keep its publication subscription across a revision that leaves this owner in
-                // place.
-                current.followers.reschedule(peers);
-                return self.enforce_installed_partition_limit(current, Some(existing));
+            if goes_on {
+                // A claim under way ends in this same owner, which it reads anew at each step. The
+                // turn to claim lasts for as long as the partition that holds the key cannot be
+                // reached, and the rest of the schedule must not wait for that.
+                let mut current = existing.owner.lock().await;
+                if runs_here && let Some(current) = current.as_mut() {
+                    current.limit = partition.limit;
+                    current.ttl = partition.ttl;
+                    current.limit_needs_trim = true;
+                    // An ingress node can keep using an existing branch without another place
+                    // request. Keep its publication subscription across a revision that leaves this
+                    // owner in place.
+                    current.followers.reschedule(peers);
+                    return self.enforce_installed_partition_limit(current, Some(existing));
+                }
+                if !runs_here && current.is_none() {
+                    return Ok(());
+                }
             }
-            if goes_on && !runs_here && current.is_none() {
-                return Ok(());
-            }
+            _claiming = Some(existing.claims.lock().await);
+            let current = existing.owner.lock().await;
             if existing.subject != partition.subject {
                 if let Some(current) = current.as_ref()
                     && existing.scheduled_owner == partition.owner

@@ -685,11 +685,11 @@ node learned of each unit's branches and the answer that names the units that ch
 ([Awaited Materialized Units](#awaited-materialized-units)), and the `partition_holdings_awaited`
 request with the holding units it names, what the asking node learned of each unit's holdings and
 its answer ([Awaited Partition Holdings](#awaited-partition-holdings)).
-It also covers the `handoff_releases` request with the release it asks about and the count its asker
-holds, and the count that answers it, each count with the run of the node that counted ([Following
-Handoff Releases](#following-handoff-releases)). It covers the refusal whose subject is a unit that
-is moving away from the node that runs it, with the node that has to claim a key from that unit when
-the question went to another one.
+It also covers the `handoff_releases` request with the node and the release it asks about and the
+count its asker holds, and the answer, a count or that the named node cannot be followed, each count
+with the run of the node that counted ([Following Handoff Releases](#following-handoff-releases)).
+It covers the refusal whose subject is a unit that is moving away from the node that runs it, with
+the node that has to claim a key from that unit when the question went to another one.
 
 The fingerprint also fences typed PBKDF2-HMAC-SHA-512 credentials in consensus commands and the persisted uniform verification-work count in snapshot metadata. Cost validation occurs during decoding before any authentication work is admitted.
 
@@ -3348,11 +3348,24 @@ changes the answer. Two things a node does can, and each is a handoff release:
 Each run of a node counts each of the two, from zero on. A count advances once whoever asks again
 finds the change: the released units are free, or the new service is in its place. A waiting node
 asks for a count with one typed `handoff_releases` request, in the management class and its shared
-subquota, which names the release and carries the count the waiting node holds, or none. The asked
-node answers with its count as soon as that differs, so the first question is answered at once and
-the next one is held until the node does it again. Whatever a run held ended with that run, so a
-count names its run by the node's incarnation. The counts of two runs always differ, and a node that
-runs again answers at once, whether or not either run did anything.
+subquota, which names the node that counts and the release, and carries the count the waiting node
+holds, or none. The asked node answers with the count as soon as that differs, so the first question
+is answered at once and the next one is held until the node does it again. Whatever a run held ended
+with that run, so a count names its run by the node's incarnation. The counts of two runs always
+differ, and a node that runs again answers at once, whether or not either run did anything.
+
+The node that counts need not be the one that is asked. When a partition cannot claim a key because
+the owner that holds the key rests, only the claiming partition's node had to reach the node of that
+owner. The waiting node may not reach it at all. So it asks the claiming partition's node about the
+holds released there as well. That node follows the other one in the same way, for as long as the
+question is open, and passes the count on unchanged. A wait therefore depends on no connection that
+its question can do without.
+
+Because the run and the number are those of the node that released the hold, no release is missed
+while the node between the two follows nobody, as between two questions or after it started again:
+its next question finds a count that the waiting node does not hold. The node between always asks
+the one that counts, so a count passes through one node at most. When that one left the cluster, the
+node between cannot follow it and answers so, and the waits for it end.
 
 The two have counts of their own because the node a partition leaves does both for one committed
 move, first the change and then the release. Most waiters wait for the release alone, since their
@@ -3366,10 +3379,12 @@ such question.
 The request has no deadline of its own and ends as every typed request does ([Liveness And
 Deadlines](#liveness-and-deadlines)). The waiting node sends it with `Transport::retry`, so a link
 that breaks under it, or a peer that does not serve it yet, has it sent again ([Sending A Request
-Again](#sending-a-request-again)). A node keeps at most one such request outstanding for each of the
-two counts of a node it follows, whatever the number of its waiters, and withdraws it with the last
-of them. When the followed node leaves the membership, every wait for it ends, and each waiter finds
-out from its next question who decides now. A node reads its own counts without a request.
+Again](#sending-a-request-again)). A node keeps at most one such request outstanding to another node
+for each count it asks that node for, whatever the number of its waiters, and withdraws it with the
+last of them. So the waits of a node take two shared management slots of its connection to another
+one, and one more for each further node whose count that one passes on. When the followed node
+leaves the membership, every wait for it ends, and each waiter finds out from its next question who
+decides now. A node reads its own counts without a request.
 
 Two Turmoil scenarios carry the question over the member link.
 `transport::handoff_releases::a_release_behind_a_broken_link_is_answered_once_the_link_returns`

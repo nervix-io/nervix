@@ -2376,10 +2376,14 @@ hold ended. The asker therefore also follows the node whose owner rests, which c
 releases ([Following Handoff Releases](./interconnect.md#following-handoff-releases)). When the
 resting partition was asked for a key that another one claims, the asker follows the node of the
 claiming partition as well, which counts the changes of its partition services. Only that node asks
-for the key, and it can install the next owner later than the asker's node does. The asker asks once
-more after it began to watch all of them, because the move can have ended before that, and from then
-on only after one of them changed. An asker that cannot follow one of these nodes takes the refusal
-like any other: it reports it and asks again at its retry cadence.
+for the key, and it can install the next owner later than the asker's node does. It has to reach the
+node whose owner rests in any case, so it is the one that tells the asker of the holds released
+there. The asker itself needs a connection to the node it asked and to no other.
+
+The asker asks once more after it began to watch all of this, because the move can have ended before
+that, and from then on only after something changed. While a connection it needs is broken, it waits
+until the connection returns, as the question itself does. When a node it follows has left the
+cluster, it takes the refusal like any other: it reports it and asks again at its retry cadence.
 
 A node that stops goes on installing the committed schedule and ending the holds of planned moves
 until everything it runs rests, so what waits for a move on it goes on as it does on any node
@@ -2398,9 +2402,10 @@ hold the registry to the copy for each decision named above. They also end a uni
 its batch waits, and install a partition's next owner while the change of its own domain, or of
 another one, still waits or fails. A key that has to be claimed from the moving partition goes to
 that owner in these tests too, also when its record waits on another node than the claiming
-partition's. `tests/features/cluster/parametrizer_partition_move.feature`
-drains a node while new and known keys arrive, stops the drained node, and stops the leader that
-drains it.
+partition's, one that cannot reach the node the partition leaves. While the next owner gives no
+answer to such a claim, the claiming node finishes the change all the same.
+`tests/features/cluster/parametrizer_partition_move.feature` drains a node while new and known keys
+arrive, stops the drained node, and stops the leader that drains it.
 
 ### Replica catch-up
 
@@ -3340,18 +3345,23 @@ waits for the other partition without holding its own partition's owner. It take
 read the registry, to admit the released lifetime, to tell its followers and to note that the other
 partition forgot the key. So an owner goes on answering claims, places and reports while its own
 claim waits, and two partitions that claim from each other both finish, as when a count grows from
-four to six and keys move both ways. An installation, a copy of the registry for a planned move or a
-backup, and the end of a partition's service take the turn before the owner, so none of them meets a
-half-done claim of that partition.
+four to six and keys move both ways. Whatever replaces a partition's service or ends it, and a copy
+of the registry for a planned move or a backup, takes the turn before the owner, so none of them
+meets a half-done claim of that partition. An installation that leaves the partition with its owner
+takes the owner alone and waits for no claim. A claim under way ends in that same owner, which it
+reads anew at each step, and it can take as long as the other partition's node cannot be reached.
+The rest of the schedule, other domains included, would wait for that node too.
 
 The claiming partition asks the owner that its node's service of the other partition names, as every
 question about that partition does. A node installs these services before the domain's execution and
 before the rest of a planned move ([Moving a parametrizer
 partition](#moving-a-parametrizer-partition)). So the claim finds the owner while the node still
-builds the domain, and the next owner while the node still installs the move. The partition that may
-hold a key stays scheduled for as long as the transition lasts, and only that partition can say that
-it holds nothing. So a node that cannot name its owner yet refuses the place, and the entry point
-asks again.
+builds the domain, and the next owner while the node still installs the move. Only a key of
+inherited partitions has to be looked up first, in every partition that the domain's execution
+names, so its claim begins once the node has built the domain. The partition that may hold a key
+stays scheduled for as long as the transition lasts, and only that partition can say that it holds
+nothing. So a node that cannot name its owner yet, or cannot look the key up yet, refuses the place,
+and the entry point asks again.
 
 A place request holds a shared stream slot while its partition claims the key, and a processor's
 holder may need such a slot to report activity before it can answer a claim. So the claims between
@@ -5613,7 +5623,7 @@ A family of names means each member runs independently through the recipe.
 | Partition transitions of a parametrizer (`src/runtime/parametrizer_partition/transition_shuttle_tests.rs`) | `shuttle_a_partition_leaving_its_transition_never_refuses_a_late_claimant` races a partition owner that the retired count keeps, as it leaves the transition, against a claimant that locates a key, reads the catalog, releases and forgets. `shuttle_a_partition_set_aside_by_a_retirement_never_refuses_a_late_claimant` races the same claimant against a partition the retired count drops, whose service moves from the installed ones to those set aside. Every step finds the partition and hears that it holds nothing, wherever the end lands, and no step drains or removes a branch the partition keeps. `shuttle_a_claim_never_takes_the_branch_an_older_record_got` races an older record of an inherited key against a claimant that takes the key over from the record's partition and repeats its forget: the record is refused while the key waits to be forgotten, and the branch it gets otherwise is neither given away nor forgotten. |
 | Relay branch following (`src/runtime/relay_branch_following_shuttle_tests.rs`, `src/runtime/relay_state_task_tests.rs`) | `shuttle_an_observer_reads_every_table_publication_whole_and_never_an_older_one` races a parametrizer partition's publications, which create a branch, remove one and create it again, against an observer that reads the node's table throughout: every read is a table the owner published whole and never older than one the observer read before. `shuttle_a_relay_owner_keeps_no_part_or_channel_of_a_branch_its_partition_removed` races the publication of a branch's removal against the relay owner's fan-out of a batch of that branch: once the owner has followed the removal it holds no part of the branch, and the branch's channels on the node have ended, whether the batch made a part the removal ended or came after the removal and ended its own channels. `shuttle_a_materialized_relay_keeps_no_row_of_a_branch_its_partition_removed` races the same removal against a materialized relay unit's write of the branch's row: once the unit has followed the removal it holds no row of the branch. |
 | Moving parametrizer partition (`src/runtime/parametrizer_partition/planned_move.rs`, `planned_move_shuttle_tests.rs`) | `shuttle_a_branch_placed_during_a_committed_move_is_known_to_the_next_owner` races the places of two entry points, each for a new key, against the production copy and installation of a planned move, on a source and a destination node. The first races the copy. The second starts after it, and the schedule is installed once an owner answered it, while it begins to watch the move, asks again or waits: whichever owner answers, the partition's next owner knows both branches, and a place that met the resting owner is woken by the installed schedule alone, before the hold ends. `shuttle_a_branch_placed_while_a_move_is_given_up_is_known_to_the_owner_that_stays` races the same two places against the copy and the release of the hold: the owner changes nothing while the move holds the copy, the owner that stays knows both branches, and a waiter no release wakes is a deadlock. Neither sends anything between nodes; the owner tests connect a second node. |
-| Handoff releases of a followed node (`src/runtime/handoff_releases.rs`, `handoff_releases_shuttle_tests.rs`) | `shuttle_a_release_reaches_a_waiter_that_joined_while_another_left` lets one waiter leave the node it follows, before the node's first answer or after it, while another joins, and then releases a hold: the later waiter learns of exactly that release, whether it joined the follower that was about to leave or started one of its own. The follower asks the other node's count directly; the owner tests carry its question between two nodes and restart the asked one. |
+| Handoff releases of a followed node (`src/runtime/handoff_releases.rs`, `handoff_releases_shuttle_tests.rs`) | `shuttle_a_release_reaches_a_waiter_that_joined_while_another_left` lets one waiter leave the node it follows, before the node's first answer or after it, while another joins, and then releases a hold: the later waiter learns of exactly that release, whether it joined the follower that was about to leave or started one of its own. `shuttle_a_release_reaches_a_waiter_through_a_node_that_follows_for_it` puts a node between the two, which follows the other one for the waiter and stops once it has answered, unless the next question is there by then: the waiter also learns of a release that happened while nobody followed that node. Each follower asks the next node directly; the owner tests carry the questions between two and three nodes and restart the asked one. |
 | Partition services of a failed schedule (`src/runtime/parametrizer_partition/install.rs`, `install_shuttle_tests.rs`) | `shuttle_a_service_put_back_by_a_failed_schedule_is_found_all_along` races a look for the service of a partition epoch against the rollback of a schedule that had begun the next epoch and set that service aside. The service is back in its place before it leaves the one it was set aside in, and a look that finds it in neither looks at the first place once more, so neither a question nor the partition's maintenance ever takes the partition for gone. |
 | Kafka canonical starts (`src/runtime/kafka_start.rs`, `src/runtime/kafka_offset_state.rs`) | `shuttle_a_start_racing_ownership_capture_finishes_before_the_cut_or_is_refused` exercises startup admission and capture under the same cold mutex and published ownership freeze. `shuttle_pending_start_seeds_survive_commits_acknowledgements_and_late_candidates` retains another unit's exact seed while the coordinator commits, an adopter releases its slice and a delayed initializer offers a different cut. These checks cover owner interleavings; the mutex and offer publication are outside ordinary record commits. |
 | Checkpoint replication (`src/runtime/kafka_offset_state.rs`, `src/runtime/state_replication/checkpoint_announcement_shuttle_tests.rs`) | `shuttle_a_replica_acknowledgement_racing_the_quorum_wait_is_never_missed` races a Kafka offset commit's replica quorum wait against its replica's acknowledgement: the wait registers before it reads, so the acknowledgement always wakes it, and the wait has no deadline that could end it instead. `shuttle_an_offer_racing_the_end_of_an_announcement_is_always_announced` races a second offer against the announcer of the first finding its replica caught up: the second revision is always announced and acknowledged. `shuttle_a_replica_ready_again_is_offered_the_newest_revision` races a replica that declined the owner's offers saying it is ready again against the announcer of one revision and the offer of a newer one: whichever comes first, an announcer offers the replica the newest revision after its switch, and the replica ends up holding it. `shuttle_a_retired_replication_ends_its_announcer` ends an announcer whose replicated state goes away while its replica never acknowledges. `shuttle_an_announcement_racing_the_replica_wait_is_never_missed` races an owner's announcement against the replica task's synchronization and wait: an announcement that lands before the wait is kept as its permit. `shuttle_checkpoint_announcement_close_cancels_pending_dispatch` exercises the production task owner with close racing the first poll and close after dispatch starts: both cancel a dispatch that never becomes ready and release its retained announcer. |

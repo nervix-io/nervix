@@ -996,7 +996,7 @@ impl KeyBetweenThreeNodes {
         attach_loopback_cluster_over(&asking, &named("node-1"), transport.clone()).await;
         let run = ClusterNodeIncarnation::new(1);
         let claiming = FollowedRun::start(&authority, &transport, "node-2", run).await;
-        let resting = claiming.start_beyond(&authority, "node-3", run).await;
+        let resting = FollowedRun::start(&authority, &claiming.transport, "node-3", run).await;
 
         let mut wait = timeout(WAIT, async {
             let Ok(PartitionMove::Found(watched)) =
@@ -1016,7 +1016,7 @@ impl KeyBetweenThreeNodes {
         // Each count was answered once at once and is asked for again. `node-2` holds both of those
         // questions, and one of its own to `node-3`, so nothing else that a node does ends the wait.
         claiming.until_asked(4, 2).await;
-        resting.until_followed().await;
+        resting.until_open(1).await;
         assert!(
             poll!(pin!(wait.ended())).is_pending(),
             "neither node did anything yet"

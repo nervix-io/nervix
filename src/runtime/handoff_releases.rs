@@ -3,8 +3,9 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** This run's count of the holds of planned moves the node released and of the changes
-//!   of its partition services, and the one question the node keeps open for each of these to each
-//!   other node that something here waits for.
+//!   of its partition services, the one question the node keeps open for each such count of another
+//!   node that something waits for, and what it tells a node that asks it for its own count or for
+//!   that of a node it follows.
 //! - **Depends on.** The interconnect's typed requests and retries.
 //! - **Must not know.** What a hold keeps from working, how one is released, what a partition's
 //!   service decides, or why anyone waits.
@@ -17,6 +18,12 @@
 //! does. A node that runs again holds nothing any more and counts from zero, so a count names its
 //! run, and the counts of two runs always differ. However many waiters follow the same count of a
 //! node, one request for it is outstanding. What this node does itself needs no request.
+//!
+//! A waiter's question can go to a node that has to ask another one before it can decide. The waiter
+//! then follows that other node through the one it asks, so it depends on no connection that its
+//! question does not need. What travels is the count of the node that did it, never one of the node
+//! between them. So the waiter also hears of a release that the node between them missed, because it
+//! was not following just then or runs again.
 
 #![cfg_attr(
     nervix_lint,
@@ -24,30 +31,102 @@
 )]
 
 use nervix_interconnect::{
-    HandoffRelease, HandoffReleaseCount, HandoffReleasesRequest, RequestError,
+    HandoffRelease, HandoffReleaseCount, HandoffReleasesAnswer, HandoffReleasesRequest,
+    RequestError,
 };
 use nervix_primitives::collections::dash_map::Entry;
 
 use super::*;
 
-/// What one node does that something here waits for.
+/// What one node does that something here waits for, and the node that is asked about it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(in crate::runtime) struct FollowedRelease {
-    pub(in crate::runtime) node: ClusterNodeName,
-    pub(in crate::runtime) release: HandoffRelease,
+    node: ClusterNodeName,
+    release: HandoffRelease,
+    /// `node` itself, or a node that reaches it and follows it for this one.
+    asked: ClusterNodeName,
 }
 
-/// What this node did that can end a wait for a planned move, and what something here waits for on
-/// other nodes.
+impl FollowedRelease {
+    /// Each `release` of `node`, which is asked about it itself.
+    pub(in crate::runtime) fn of(node: &ClusterNodeName, release: HandoffRelease) -> Self {
+        Self {
+            node: node.clone(),
+            release,
+            asked: node.clone(),
+        }
+    }
+
+    /// The same release, but `asked` follows its node and is asked about it.
+    pub(in crate::runtime) fn through(self, asked: &ClusterNodeName) -> Self {
+        Self {
+            asked: asked.clone(),
+            ..self
+        }
+    }
+}
+
+/// One waiter's view of a release it follows.
+pub(in crate::runtime) enum ReleaseWatch {
+    /// What this node does itself: how often this run of it did.
+    Own(watch::Receiver<u64>),
+    /// What another node does: the count of it that was answered last, none before the first
+    /// answer. It closes once the node can no longer be followed.
+    Followed(watch::Receiver<Option<HandoffReleaseCount>>),
+}
+
+impl ReleaseWatch {
+    /// Resolves to true with the next such release of the node, or once the node runs again, and to
+    /// false once the node can no longer be followed.
+    pub(in crate::runtime) async fn changed(&mut self) -> bool {
+        let changed = match self {
+            Self::Own(releases) => releases.changed().await,
+            Self::Followed(counts) => counts.changed().await,
+        };
+        changed.is_ok()
+    }
+
+    /// Answers a node that holds the count `held` once the followed node's count differs from it.
+    /// `run` is the run this node is in, for which it counts what it does itself.
+    async fn answer(
+        &mut self,
+        run: ClusterNodeIncarnation,
+        held: Option<HandoffReleaseCount>,
+    ) -> HandoffReleasesAnswer {
+        match self {
+            Self::Own(releases) => {
+                let count = |released: u64| HandoffReleaseCount { run, released };
+                if let Ok(released) = releases
+                    .wait_for(|released| Some(count(*released)) != held)
+                    .await
+                {
+                    return HandoffReleasesAnswer::Counted(count(*released));
+                }
+            }
+            Self::Followed(counts) => {
+                if let Ok(counted) = counts
+                    .wait_for(|counted| counted.is_some() && *counted != held)
+                    .await
+                    && let Some(count) = *counted
+                {
+                    return HandoffReleasesAnswer::Counted(count);
+                }
+            }
+        }
+        HandoffReleasesAnswer::CannotFollow
+    }
+}
+
+/// What this node did that can end a wait for a planned move, and what something waits for that
+/// other nodes do.
 pub(in crate::runtime) struct HandoffReleases {
     /// How many holds of planned moves this run of the node has released.
     holds_ended: watch::Sender<u64>,
     /// How often this run of the node has changed its partition services.
     services_changed: watch::Sender<u64>,
-    /// How often the followed node answered about each release that something here waits for, zero
-    /// until its first answer. An entry lives as long as its follower, which leaves once nobody
-    /// waits.
-    followed: DashMap<FollowedRelease, watch::Sender<u64>, RandomState>,
+    /// The count that was answered last for each release that something waits for, none until the
+    /// first answer. An entry lives as long as its follower, which leaves once nobody waits.
+    followed: DashMap<FollowedRelease, watch::Sender<Option<HandoffReleaseCount>>, RandomState>,
 }
 
 impl Default for HandoffReleases {
@@ -81,8 +160,8 @@ impl HandoffReleases {
     }
 
     /// Changes from now on with every `release` of this node.
-    pub(in crate::runtime) fn subscribe(&self, release: HandoffRelease) -> watch::Receiver<u64> {
-        self.count_of(release).subscribe()
+    pub(in crate::runtime) fn subscribe(&self, release: HandoffRelease) -> ReleaseWatch {
+        ReleaseWatch::Own(self.count_of(release).subscribe())
     }
 
     /// Whether anything waits for the next `release` of this node.
@@ -91,31 +170,10 @@ impl HandoffReleases {
         self.count_of(release).receiver_count() > 0
     }
 
-    /// The count of `release` in this node's run `run`, once it differs from `held`.
-    async fn count_differing_from(
-        &self,
-        release: HandoffRelease,
-        run: ClusterNodeIncarnation,
-        held: Option<HandoffReleaseCount>,
-    ) -> HandoffReleaseCount {
-        let mut releases = self.subscribe(release);
-        let released = *releases
-            .wait_for(|released| {
-                let counted = HandoffReleaseCount {
-                    run,
-                    released: *released,
-                };
-                Some(counted) != held
-            })
-            .await
-            .assured("the count lives as long as this borrow of it");
-        HandoffReleaseCount { run, released }
-    }
-
-    /// Follows what `followed` names. `ask` asks its node for that count, once it differs from the
-    /// one named. The receiver comes with the node's first answer, and changes from then on with
-    /// every such release of the node and whenever it runs again. Without an answer there is none,
-    /// and it closes once the node can no longer be asked.
+    /// Follows what `followed` names. `ask` asks for that count, once it differs from the one named.
+    /// The watch comes with the first answer, and changes from then on with every such release of
+    /// the node and whenever the node runs again. Without an answer there is none, and it closes once
+    /// the node can no longer be followed.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -125,42 +183,42 @@ impl HandoffReleases {
     )]
     async fn follow<Asking>(
         releases: &Arc<Self>,
-        followed: &FollowedRelease,
+        followed: FollowedRelease,
         ask: impl Fn(Option<HandoffReleaseCount>) -> Asking + Send + 'static,
-    ) -> Option<watch::Receiver<u64>>
+    ) -> Option<ReleaseWatch>
     where
-        Asking: Future<Output = error_stack::Result<HandoffReleaseCount, RequestError>>
+        Asking: Future<Output = error_stack::Result<HandoffReleasesAnswer, RequestError>>
             + Send
             + 'static,
     {
-        let mut answers = match releases.followed.entry(followed.clone()) {
+        let mut counts = match releases.followed.entry(followed) {
             Entry::Occupied(followed) => followed.get().subscribe(),
             Entry::Vacant(unfollowed) => {
-                let (answers, waiter) = watch::channel(0);
-                unfollowed.insert(answers.clone());
+                let (counts, waiter) = watch::channel(None);
                 let follower = ReleasesFollower {
                     releases: releases.clone(),
-                    followed: followed.clone(),
-                    answers,
+                    followed: unfollowed.key().clone(),
+                    counts: counts.clone(),
                 };
+                unfollowed.insert(counts);
                 nervix_primitives::task::spawn(follower.run(ask));
                 waiter
             }
         };
-        if answers.wait_for(|answers| *answers > 0).await.is_err() {
+        if counts.wait_for(Option::is_some).await.is_err() {
             return None;
         }
-        Some(answers)
+        Some(ReleaseWatch::Followed(counts))
     }
 }
 
-/// Keeps one question about a node's releases of one kind open for as long as something here waits
-/// for them.
+/// Keeps one question about a node's releases of one kind open for as long as something waits for
+/// them.
 struct ReleasesFollower {
     releases: Arc<HandoffReleases>,
     followed: FollowedRelease,
-    /// How often the node answered, shared with whoever waits.
-    answers: watch::Sender<u64>,
+    /// The count that was answered last, shared with whoever waits.
+    counts: watch::Sender<Option<HandoffReleaseCount>>,
 }
 
 impl ReleasesFollower {
@@ -174,36 +232,38 @@ impl ReleasesFollower {
     )]
     async fn run<Asking>(self, ask: impl Fn(Option<HandoffReleaseCount>) -> Asking)
     where
-        Asking: Future<Output = error_stack::Result<HandoffReleaseCount, RequestError>>,
+        Asking: Future<Output = error_stack::Result<HandoffReleasesAnswer, RequestError>>,
     {
-        let mut held = None;
         loop {
             nervix_primitives::task::consume_budget().await;
+            let held = *self.counts.borrow();
             let answer = nervix_primitives::select! {
                 biased;
-                () = self.answers.closed() => None,
+                () = self.counts.closed() => None,
                 answer = ask(held) => Some(answer),
             };
             match answer {
-                Some(Ok(count)) => {
-                    held = Some(count);
-                    self.answers.send_modify(|answers| {
-                        *answers = answers
-                            .checked_add(1)
-                            .assured("a node answers fewer than 2^64 questions");
-                    });
+                Some(Ok(HandoffReleasesAnswer::Counted(count))) => {
+                    self.counts.send_replace(Some(count));
+                }
+                Some(Ok(HandoffReleasesAnswer::CannotFollow)) => {
+                    tracing::debug!(
+                        node = %self.followed.node,
+                        asked = %self.followed.asked,
+                        release = ?self.followed.release,
+                        "a node cannot follow another one that can end a wait for a planned move"
+                    );
+                    return self.give_up();
                 }
                 Some(Err(error)) => {
                     tracing::debug!(
                         node = %self.followed.node,
+                        asked = %self.followed.asked,
                         release = ?self.followed.release,
                         error = %format_args!("{error:#}"),
-                        "a node cannot be asked what it did that can end a wait for a planned move"
+                        "a node cannot be asked what can end a wait for a planned move"
                     );
-                    // The answers end with their follower, which ends every wait for them. Whoever
-                    // waits then looks again instead of waiting for nothing.
-                    self.releases.followed.remove(&self.followed);
-                    return;
+                    return self.give_up();
                 }
                 None => {
                     // A waiter joins under the entry, so the follower either leaves before one does
@@ -211,7 +271,7 @@ impl ReleasesFollower {
                     let left = self
                         .releases
                         .followed
-                        .remove_if(&self.followed, |_, answers| answers.receiver_count() == 0);
+                        .remove_if(&self.followed, |_, counts| counts.receiver_count() == 0);
                     if left.is_some() {
                         return;
                     }
@@ -219,25 +279,44 @@ impl ReleasesFollower {
             }
         }
     }
+
+    /// Ends every wait for a node that can no longer be followed. The counts close with their
+    /// follower, and whoever waits then looks again instead of waiting for nothing.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(lifecycle, reason = "a follower leaves the shared map once")
+    )]
+    fn give_up(self) {
+        self.releases.followed.remove(&self.followed);
+    }
 }
 
 impl Runtime {
-    /// Answers `request` in this node's run `run`, the one it is in, once its count differs from the
-    /// one the asker holds.
+    /// Answers `request` in this node's run `run`, the one it is in, once the count of the node it
+    /// names differs from the one the asker holds. This node follows any other node for the asker,
+    /// for as long as that one waits for the answer.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a node asks this only while something there waits for a planned move"
+        )
+    )]
     pub(crate) async fn answer_handoff_releases(
         &self,
         run: ClusterNodeIncarnation,
         request: HandoffReleasesRequest,
-    ) -> HandoffReleaseCount {
-        self.inner
-            .handoff_releases
-            .count_differing_from(request.release, run, request.held)
-            .await
+    ) -> HandoffReleasesAnswer {
+        let followed = FollowedRelease::of(&request.node, request.release);
+        let Some(mut releases) = self.follow_handoff_releases(followed).await else {
+            return HandoffReleasesAnswer::CannotFollow;
+        };
+        releases.answer(run, request.held).await
     }
 
-    /// Follows what `followed` names. Once this resolves, the receiver changes with every such
-    /// release of the node and whenever the node runs again. It resolves to none when the node
-    /// cannot be asked, and the receiver closes once it no longer can.
+    /// Follows what `followed` names. Once this resolves, the watch changes with every such release
+    /// of the node and whenever the node runs again. It resolves to none when the node cannot be
+    /// followed, and the watch closes once it no longer can.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -247,23 +326,37 @@ impl Runtime {
     )]
     pub(in crate::runtime) async fn follow_handoff_releases(
         &self,
-        followed: &FollowedRelease,
-    ) -> Option<watch::Receiver<u64>> {
+        followed: FollowedRelease,
+    ) -> Option<ReleaseWatch> {
         let releases = &self.inner.handoff_releases;
         let dispatcher = match self.inner.remote_dispatcher.load_full() {
             Some(dispatcher) if *dispatcher.local_node_id() != followed.node => dispatcher,
             // The node itself, or one that joined no cluster and so knows no other.
             Some(_) | None => return Some(releases.subscribe(followed.release)),
         };
-        let FollowedRelease { node, release } = followed.clone();
+        // A node that would ask itself about another one asks that one.
+        let followed = if followed.asked == *dispatcher.local_node_id() {
+            FollowedRelease::of(&followed.node, followed.release)
+        } else {
+            followed
+        };
+        let asking = followed.clone();
         HandoffReleases::follow(releases, followed, move |held| {
             let dispatcher = dispatcher.clone();
-            let node = node.clone();
+            let FollowedRelease {
+                node,
+                release,
+                asked,
+            } = asking.clone();
             async move {
-                let request = HandoffReleasesRequest { release, held };
+                let request = HandoffReleasesRequest {
+                    node,
+                    release,
+                    held,
+                };
                 dispatcher
-                    .retry::<HandoffReleasesRequest>(&node)
-                    .until_answered(|| dispatcher.request(&node, request))
+                    .retry::<HandoffReleasesRequest>(&asked)
+                    .until_answered(|| dispatcher.request(&asked, request.clone()))
                     .await
             }
         })
