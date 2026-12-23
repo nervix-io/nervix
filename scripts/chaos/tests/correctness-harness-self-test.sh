@@ -247,6 +247,15 @@ expect_symptom 'a lost record fails' missing-records '.sources == [{source: "una
     "${tmp_dir}/output-lost.ndjson"
 sed 's/"payload-2"/"payload-changed"/' "${tmp_dir}/output-exact.ndjson" >"${tmp_dir}/output-changed.ndjson"
 expect_symptom 'a changed record fails' changed-records '.sources | length == 2' "${tmp_dir}/output-changed.ndjson"
+# So many changed records that their report is longer than the 128 KiB one command argument may hold.
+jq -nc 'range(0; 600) | {event_id: "run-many-\(.)", source: "many", lane: "deliver", branch_name: "alpha",
+                         sequence: ., content: "payload-\(.)"}' >"${tmp_dir}/accepted-many.ndjson"
+jq -c '.content = "forgotten"' "${tmp_dir}/accepted-many.ndjson" >"${tmp_dir}/output-many.ndjson"
+expect_status 'many changed records are judged' 1 "${strict}" --output "${tmp_dir}/output-many.ndjson" \
+    --result "${tmp_dir}/strict.json" --source "many=${tmp_dir}/accepted-many.ndjson"
+[[ "$(wc -c <"${tmp_dir}/strict-many.json")" -gt 131072 ]] || fail 'the report of many changed records is a short one'
+jq -e '.symptoms == [{name: "changed-records", sources: [{source: "many", count: 600}]}]' \
+    "${tmp_dir}/strict.json" >/dev/null || fail "many changed records were not named: $(jq -c '.symptoms' "${tmp_dir}/strict.json")"
 { cat "${tmp_dir}/output-exact.ndjson"; record other 9; } >"${tmp_dir}/output-unexpected.ndjson"
 expect_symptom 'a record no source accepted fails' unexpected-records '.count == 1' "${tmp_dir}/output-unexpected.ndjson"
 expect_symptom 'negative acknowledgements fail' negative-acknowledgements '.count == 4' \

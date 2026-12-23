@@ -616,6 +616,13 @@
           "run": ["database-failure", "--fault", "node-volume"]
         },
         {
+          "id": "backup-moving-keys",
+          "shard": 3,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Branch Ownership 20; budget estimated before the first CI measurement",
+          "run": ["backup-moving-keys"]
+        },
+        {
           "id": "backup-under-leader-crash",
           "shard": 11,
           "budget_minutes": 14,

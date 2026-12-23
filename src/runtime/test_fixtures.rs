@@ -604,6 +604,18 @@ pub(super) fn end_test_domain_stop(
     runtime.sync_domains(&BTreeMap::from([(domain.clone(), state)]));
 }
 
+/// Installs that the unpaced `domain` is now `status`, as this node does when a backup pauses the
+/// domain and when the pause ends.
+pub(super) fn install_test_domain_status(
+    runtime: &super::Runtime,
+    domain: &DomainName,
+    status: DomainStatus,
+) {
+    let mut state = unpaced_domain_state(domain.as_str());
+    state.status = status;
+    runtime.sync_domains(&BTreeMap::from([(domain.clone(), state)]));
+}
+
 /// Publish the routing of `domain` with the boundary services of `relays`, as a schedule that runs
 /// those relays on this node does.
 pub(super) fn publish_test_relay_routing(
@@ -1607,6 +1619,81 @@ pub(super) fn test_execution_revision(
 ) -> Arc<ExecutionRevision> {
     ExecutionRevision::from_scheduled(&ScheduledDomain::new(domain.clone(), nodes, Vec::new()))
         .assured("the test fixture schedules a complete domain revision")
+}
+
+/// The revision of `domain` in which the partition count of its parametrizer `by_tenant` changes as
+/// `epoch` says. Every partition of the parametrizer runs on node-1, and so does every unit of
+/// `followers`, whose branches `by_tenant` divides.
+pub(super) fn test_repartitioning_revision(
+    domain: &DomainName,
+    epoch: &nervix_models::ParametrizerPartitionEpoch,
+    followers: impl IntoIterator<Item = nervix_models::Model>,
+) -> Arc<ExecutionRevision> {
+    let parametrizer = named::<ParametrizerName>("by_tenant");
+    let key = CreateSchema {
+        labels: Default::default(),
+        name: named("tenant_key"),
+        fields: vec![SchemaField {
+            name: named("tenant"),
+            ty: ParseAsType::String,
+            optional: false,
+            sensitive: false,
+        }],
+    };
+    let declared = match epoch.partitions {
+        nervix_models::ResolvedParametrizerPartitions::Direct(count) => {
+            nervix_models::ParametrizerPartitions::Direct(count)
+        }
+        nervix_models::ResolvedParametrizerPartitions::Inherited(_) => {
+            nervix_models::ParametrizerPartitions::Inherited
+        }
+    };
+    let mut units = epoch.partitions.units();
+    units.extend(epoch.holding_units());
+    let divided = |model: nervix_models::Model| {
+        NodeSchedule::new(model, SchemaFingerprint::from_digest([1; 32]))
+            .with_resolved_parametrization(Some(ResolvedParametrization::parametrized(
+                parametrizer.clone(),
+                key.clone(),
+                epoch.partitions,
+            )))
+            .with_units(&units)
+            .placed_on(Some(named("node-1")), vec![named("node-1")])
+    };
+    let mut nodes = test_event_relays(&[]);
+    nodes.push(scheduled_model(nervix_models::Model::Schema(key.clone())));
+    nodes.push(divided(nervix_models::Model::Parametrizer(
+        CreateParametrizer {
+            labels: Default::default(),
+            name: parametrizer.clone(),
+            schema: key.name.clone(),
+            ttl: "5m".to_string(),
+            partitions: declared,
+            max_branches: nonzero_ext::nonzero!(1024u64),
+        },
+    )));
+    for follower in followers {
+        nodes.push(divided(follower));
+    }
+    let scheduled = ScheduledDomain::new(domain.clone(), nodes, Vec::new())
+        .with_partition_epochs(BTreeMap::from([(parametrizer.clone(), epoch.clone())]));
+    ExecutionRevision::from_scheduled(&scheduled)
+        .assured("the test fixture schedules a complete domain revision")
+}
+
+/// The relay `name` of the schema `event`, whose branches the parametrizer `by_tenant` divides.
+pub(super) fn test_tenant_relay(
+    name: &str,
+    materialized_state: Option<nervix_models::MaterializedRelayState>,
+) -> nervix_models::Model {
+    nervix_models::Model::Relay(nervix_models::CreateRelay {
+        labels: Default::default(),
+        name: named(name),
+        schema: named("event"),
+        buffer: NonZeroUsize::new(2).assured("two is not zero"),
+        parametrization: nervix_models::RelayParametrization::parametrized_by(named("by_tenant")),
+        materialized_state,
+    })
 }
 
 pub(super) fn junction_branch_template(

@@ -32,8 +32,9 @@ backup_graph_fixture() {
 }
 
 # Backs DOMAIN up through the packaged CLI on cli_host into ARCHIVE, a file directly under
-# ARCHIVE_DIR, and writes the CLI's JSON report to REPORT. Further CLI options follow. Returns the
-# CLI's exit status; judging the report is the caller's.
+# ARCHIVE_DIR, and writes the CLI's JSON report to REPORT. Further CLI options follow. The operator
+# gives the backup backup_cut_timeout, 30 seconds unless the caller sets it. Returns the CLI's exit
+# status; judging the report is the caller's.
 backup_archive_domain() {
     local archive_dir="$1"
     local domain="$2"
@@ -45,7 +46,7 @@ backup_archive_domain() {
         nervix-cli --server "http://${cli_host}:47391" \
         --domain "${domain}" --password "${CHAOS_PASSWORD}" \
         backup domain "${domain}" --output "/chaos-backup/${archive##*/}" \
-        --timeout 30s --format json "$@" >"${report}"
+        --timeout "${backup_cut_timeout:-30s}" --format json "$@" >"${report}"
 }
 
 # Requires the backup REPORT to name one domain with a completed quiesced cut.

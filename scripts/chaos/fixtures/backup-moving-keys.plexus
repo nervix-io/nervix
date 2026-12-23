@@ -1,0 +1,111 @@
+BEGIN;
+
+// The graph of the backup-moving-keys scenario: what Nervix remembers about each customer under a
+// parametrizer whose keys move between its partitions while the domain is backed up. One Kafka source
+// feeds every customer's orders, and Nervix keeps two memories of them. The first order of a customer
+// is that customer's row in the materialized relay moving_first_orders. The deduplicator remembers the
+// orders of the watched customers, so an order they repeat does not pass again. Only some customers are
+// watched, because a backup keeps two sections for each branch of a deduplicator, and what a node may
+// list for one backup is bounded.
+
+CREATE SCHEMA moving_order (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  content STRING,
+  watched BOOL
+);
+CREATE SCHEMA moving_key (
+  branch_name STRING
+);
+CREATE SCHEMA moving_order_name (
+  content STRING
+);
+
+CREATE WIRE JSON SCHEMA moving_order_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  content STRING,
+  watched BOOLEAN
+);
+CREATE WIRE JSON CODEC moving_order_json
+  FROM WIRE SCHEMA moving_order_wire
+  TO SCHEMA moving_order;
+
+CREATE PARAMETRIZER by_moving_key SCHEMA moving_key TTL 1h PARTITIONS 4 MAX BRANCHES 8192 EVICT LRU;
+// A partition of this relay takes as many rows over at once as the capacity says, so over a slow link the
+// rows keep moving for about twenty seconds.
+CREATE RELAY moving_first_orders SCHEMA moving_order PARAMETRIZED BY by_moving_key CAPACITY 2
+  WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+CREATE RELAY moving_orders SCHEMA moving_order PARAMETRIZED BY by_moving_key CAPACITY 16;
+CREATE RELAY moving_accepted SCHEMA moving_order PARAMETRIZED BY by_moving_key CAPACITY 16;
+CREATE RELAY moving_recalled SCHEMA moving_order PARAMETRIZED BY by_moving_key CAPACITY 16;
+
+CREATE KAFKA CLIENT moving_source
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092'
+  };
+CREATE KAFKA CLIENT moving_destination
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092',
+    'enable.idempotence' = 'true'
+  };
+
+// The domain owns the offsets, so a copy restored from the backup reads on where the pause cut.
+CREATE KAFKA TOPIC INGESTOR moving_in
+  FROM moving_source TOPIC 'chaos_moving_input' OFFSET BY DOMAIN MODE ACK PARALLEL MAX 16 BATCH TIMEOUT 100ms ACK TIMEOUT 10m RETRY POLICY BACKOFF 200ms MAX 1s ON QUIESCE SUSPEND
+  DECODE USING moving_order_json
+  TO moving_first_orders
+    INHERIT ALL
+    WHERE message.sequence = 0
+    PARAMETRIZED BY by_moving_key SET branch_name = message.branch_name
+    FLUSH IMMEDIATE
+  TO moving_orders
+    INHERIT ALL
+    PARAMETRIZED BY by_moving_key SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE DEDUPLICATOR moving_dedup
+  FROM moving_orders
+  ATTACHED
+  FILTER WHERE input.watched
+  DEDUPLICATE ON SCHEMA moving_order_name
+  INHERIT content
+  MAX TIME 1h
+  PARAMETRIZED BY by_moving_key
+  TO moving_accepted
+    INHERIT ALL
+    FLUSH IMMEDIATE;
+
+// Every customer's last order leaves with the name of the first one, read from the customer's row.
+CREATE JUNCTION moving_recall
+  FROM moving_orders
+  ATTACHED
+  FILTER WHERE input.sequence = 2
+  PARAMETRIZED BY by_moving_key
+  USING MATERIALIZED STATE moving_first_orders DEFAULT { event_id = 'forgotten', branch_name = 'forgotten', sequence = 0, content = 'forgotten', watched = FALSE }
+  TO moving_recalled
+    INHERIT event_id, branch_name, sequence, watched
+    SET content = relay_state.moving_first_orders.event_id
+    FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC EMITTER moving_accepted_out
+  FROM moving_accepted
+  ATTACHED
+  TO moving_destination TOPIC 'chaos_moving_accepted'
+    MODE ACK SEQUENTIAL ACK TIMEOUT 1m RETRY POLICY BACKOFF 200ms MAX 1s
+    ENCODE USING moving_order_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC EMITTER moving_recalled_out
+  FROM moving_recalled
+  ATTACHED
+  TO moving_destination TOPIC 'chaos_moving_recalled'
+    MODE ACK SEQUENTIAL ACK TIMEOUT 1m RETRY POLICY BACKOFF 200ms MAX 1s
+    ENCODE USING moving_order_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+COMMIT;

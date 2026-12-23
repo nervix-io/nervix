@@ -109,6 +109,7 @@ mod ownership_handoff_commit;
 mod ownership_handoff_reads;
 mod ownership_handoff_release;
 mod partition_observation;
+mod partition_takeovers;
 mod pause;
 mod payload_decoding_hold;
 mod planned_move_hold_request;
@@ -158,6 +159,7 @@ mod wasm_state_page_reply;
 
 pub(crate) use application_progress::ApplicationProgressQuery;
 pub use application_progress::ApplicationProgressQueryError;
+pub(crate) use backup_cut::BackupCopyBoundary;
 pub use backup_cut::BackupCutBoundary;
 use backup_cut::{BackupCutGate, BackupCutGateKey};
 use cluster_identity::BootstrapProposals;

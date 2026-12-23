@@ -202,11 +202,12 @@ pub(super) struct ProcessorPartitionMoves {
     /// to forget it. Such a unit reads its catalog whether or not input waits for it, and this
     /// stays set until [`Self::settle_owed_forgets`] has decided about every such key.
     may_owe_forgets: bool,
-    /// The parent of every install build that waits for capacity beside the unit's commands, so
-    /// that the unit's stop, its handoff or its retired transition ends their waits.
-    builds: CancellationToken,
-    /// Cancels `builds` once these moves end.
-    _builds_end: DropGuard,
+    /// Ends with these moves, so with the unit's stop, its handoff or its retired transition. It
+    /// is the parent of every install build that waits for capacity beside the unit's commands,
+    /// and it ends the wait of every forget that a backup's copy of this node holds back.
+    ended: CancellationToken,
+    /// Cancels `ended` once these moves end.
+    _end: DropGuard,
 }
 
 impl ProcessorPartitionMoves {
@@ -253,8 +254,8 @@ impl ProcessorPartitionMoves {
                 !transition.misplaces(&entry.key) && transition.may_lie_elsewhere(&entry.key)
             });
         let claimant = PartitionClaimant::for_transition(capacity, &transition);
-        let builds = CancellationToken::new();
-        let builds_end = builds.clone().drop_guard();
+        let ended = CancellationToken::new();
+        let end = ended.clone().drop_guard();
         let mut moves = Self {
             transition,
             entity,
@@ -264,8 +265,8 @@ impl ProcessorPartitionMoves {
             retries: ClaimRetries::new(),
             lifecycle: ClaimedLifecycle::new(),
             may_owe_forgets,
-            builds,
-            _builds_end: builds_end,
+            ended,
+            _end: end,
         };
         if moves.may_owe_forgets && moves.claimant.start_catalog_read() {
             moves.spawn_catalog_read(runtime, domain);
@@ -529,9 +530,10 @@ impl ProcessorPartitionMoves {
     }
 
     /// Tells each holder in `owed`, the keys this unit claimed before it restarted, to forget its
-    /// key, one after another, after the wait `stored` for a stored lifecycle that names them. When
-    /// these moves end first, no holder is told and the unit's successor settles the keys. Only a
-    /// failed forget is reported, so that it is tried again.
+    /// key, one after another, after the wait `stored` for a stored lifecycle that names them, and
+    /// after a backup's copy of this node. When these moves end first, no holder is told and the
+    /// unit's successor settles the keys. Only a failed forget is reported, so that it is tried
+    /// again.
     fn spawn_owed_forgets(
         &self,
         runtime: &Runtime,
@@ -545,6 +547,7 @@ impl ProcessorPartitionMoves {
         let epoch = self.transition.epoch;
         let claimant = self.transition.unit;
         let commands = self.commands.clone();
+        let ended = self.ended.clone();
         nervix_primitives::task::spawn(async move {
             if !stored.reached().await {
                 return;
@@ -562,10 +565,13 @@ impl ProcessorPartitionMoves {
                     nervix::lifecycle_call,
                     "a restored claimant tells each holder that still names one of its keys to \
                      forget it, once",
-                    runtime.request_partition_step(&subject, &key, PartitionClaimStep::Forget)
+                    runtime.forget_claimed_key(&subject, &key, &ended)
                 )
                 .await;
-                if let Err(error) = forgotten {
+                let Some(result) = forgotten else {
+                    return;
+                };
+                if let Err(error) = result {
                     commands
                         .send(ProcessorNodeCommand::PartitionClaim(
                             ClaimProgress::Forgotten {
@@ -591,19 +597,22 @@ impl ProcessorPartitionMoves {
             claimant: self.transition.unit,
         };
         let commands = self.commands.clone();
+        let ended = self.ended.clone();
         nervix_primitives::task::spawn(async move {
             runtime
                 .inner
                 .fault_injection
                 .pause_processor_partition_forget_if_armed(&subject.domain, &subject.entity)
                 .await;
-            let result = nervix_primitives::expect_lint!(
+            let forgotten = nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "a holder forgets one claimed key once a stored lifecycle of its claimant names it",
-                runtime.request_partition_step(&subject, &key, PartitionClaimStep::Forget)
+                runtime.forget_claimed_key(&subject, &key, &ended)
             )
-            .await
-            .map(|_| ());
+            .await;
+            let Some(result) = forgotten else {
+                return;
+            };
             commands
                 .send(ProcessorNodeCommand::PartitionClaim(
                     ClaimProgress::Forgotten {
@@ -1105,7 +1114,7 @@ impl ProcessorPartitionMoves {
     ) {
         let commands = self.commands.clone();
         let build = self
-            .builds
+            .ended
             .child_token()
             .run_until_cancelled_owned(async move {
                 let built = attempt.outcome().await;

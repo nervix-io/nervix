@@ -180,9 +180,9 @@ if ((${#expected_failures[@]} > 0)); then
                          delivered: ([$delivered[].event_id] | unique | length),
                          delivered_ids: ([$delivered[].event_id] | unique)}' <<<"${failure_sources}")"
     done
-    failures_json="$(jq -c --argjson sources "${failure_sources}" --slurpfile counters "${work}-message-errors.json" \
-        '{sources: $sources, expected: ([$sources[].expected] | add), reported: $counters[0].total_increase,
-          message_errors: $counters[0]}' <<<'null')"
+    failures_json="$(jq -c --slurpfile counters "${work}-message-errors.json" \
+        '{sources: ., expected: ([.[].expected] | add), reported: $counters[0].total_increase,
+          message_errors: $counters[0]}' <<<"${failure_sources}")"
 fi
 
 # The negative-outcome counters, which may not increase.
@@ -236,7 +236,8 @@ if [[ -n "${events_window}" ]]; then
          complete: all(.[]; .attached_before_window and (.gaps | length) == 0 and .unstamped_lines == 0)}
         ' <<<"${observers}")"
     if [[ "$(jq -r '.count' <<<"${events_json}")" -eq 0 && "$(jq -r '.complete' <<<"${events_json}")" != true ]]; then
-        jq -n --argjson events "${events_json}" '{verdict: "invalid", message: "an error-event observer did not follow the whole window", error_events: $events}' >"${result}"
+        jq '{verdict: "invalid", message: "an error-event observer did not follow the whole window", error_events: .}' \
+            <<<"${events_json}" >"${result}"
         printf 'strict delivery evidence cannot be judged: an error-event observer did not follow the whole window\n' >&2
         exit 2
     fi
@@ -248,9 +249,11 @@ for name in "${names[@]}"; do
         '.[$name] = $ledger[0]' <<<"${ledgers}")"
 done
 
-jq -n --argjson ledgers "${ledgers}" --slurpfile unattributed "${work}-unattributed.ndjson" \
-    --argjson outcomes "${outcomes_json}" --argjson events "${events_json}" --argjson failures "${failures_json}" '
-    def per_source(f): [$ledgers | to_entries[] | {source: .key, count: (.value | f)} | select(.count > 0)];
+# The four parts are read from a pipe: a large loss makes a ledger longer than one argument may be.
+printf '%s\n' "${ledgers}" "${outcomes_json}" "${events_json}" "${failures_json}" \
+    | jq -n --slurpfile unattributed "${work}-unattributed.ndjson" '
+    [inputs] as [$ledgers, $outcomes, $events, $failures]
+    | def per_source(f): [$ledgers | to_entries[] | {source: .key, count: (.value | f)} | select(.count > 0)];
     (per_source(.duplicate_records)) as $duplicates
     | (per_source(.missing_ids | length)) as $missing
     | (per_source(.incorrect_content | length)) as $changed

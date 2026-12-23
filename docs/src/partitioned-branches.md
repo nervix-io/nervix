@@ -503,6 +503,12 @@ Keys then move one at a time, when they are needed:
   key. Until that save the holder's copy is the one a crash goes back to, and after it the
   claimant's is, so a server of either side that crashes and starts again loses nothing. Release and
   forget can be repeated.
+- A backup that pauses the domain can be made at any moment of the change and does not wait for it.
+  From the moment a node copies its state for the backup until the domain runs again, the node begins
+  to take over only keys that a record needs, and leaves every key it takes over in its former unit
+  as well. So [each key is in at least one
+  copy](backup-and-restore-architecture.md#keys-that-move-during-the-cut). The change goes on at once
+  when the domain runs again.
 - A materialized relay's unit claims every row its catalog names as soon as it starts, since a row
   is read far more often than it is written.
 - A record that `REQUIRED WAIT` held in the old partition when its key moved is refused, and its
@@ -551,8 +557,9 @@ gives the protocol and its bounds.
   keep their offsets and lifecycles until the counts agree.
 - **Failed publications.** A topology publication that cannot finish its offset transfer within the
   entity gate deadline fails, and the readers continue on the previous layout.
-- **Backup and restore.** A restore places each direct key in the partition its fingerprint selects
-  under the restored count and begins the first partition epoch with no keys pending. An inherited
+- **Backup and restore.** A quiesced backup holds every branch and its state, also while the count
+  changes. A restore places each direct key in the partition its fingerprint selects under the
+  restored count and begins the first partition epoch with no keys pending. An inherited
   parametrizer restores its captured topology and epochs, and each key's origin places its state.
   See [Backup And Restore](backup-and-restore.md).
 

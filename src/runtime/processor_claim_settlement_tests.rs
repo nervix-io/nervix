@@ -20,7 +20,7 @@ use std::{collections::BTreeMap, num::NonZeroU16};
 use error_stack::Report;
 use futures_util::FutureExt as _;
 use nervix_models::{
-    ParametrizerPartitionEpoch, ParametrizerPartitions, PartitionEpochNumber,
+    DomainStatus, ParametrizerPartitionEpoch, ParametrizerPartitions, PartitionEpochNumber,
     ResolvedParametrization, ResolvedParametrizerPartitions, ScheduledDomain,
     StateInspectionBranchSelection, UnitPartitionCounts,
 };
@@ -35,7 +35,9 @@ use crate::runtime::{
     partition_claims::{CatalogedKey, ReadCatalog, UnitPartitionTransition},
     processor_branch_task::ProcessorBranchInput,
     processor_partition_moves::{ClaimProgressOutcome, ProcessorBranchSlot},
-    test_fixtures::{install_test_domain_revision, small_bulk_executor},
+    test_fixtures::{
+        install_test_domain_revision, install_test_domain_status, small_bulk_executor,
+    },
 };
 
 /// The unit whose claims the tests follow.
@@ -204,6 +206,19 @@ impl RepartitionedUnit {
         for relay in self.fixture.template.relays.values_mut() {
             relay.services = Arc::new(relay.services.repartitioned(partitioning));
         }
+    }
+
+    /// Begins the copy of the unit's node for the backup that paused the domain.
+    fn begin_capture(&self) {
+        install_test_domain_status(&self.runtime, &self.domain, DomainStatus::Paused);
+        self.runtime
+            .hold_domain_for_capture(&self.domain)
+            .assured("the unit's node has the domain");
+    }
+
+    /// Ends the pause, as the backup does once every node ended its copy.
+    fn resume(&self) {
+        install_test_domain_status(&self.runtime, &self.domain, DomainStatus::Running);
     }
 
     /// The transition counts the unit publishes, once it published any.
@@ -694,8 +709,7 @@ impl<'unit> DrivenClaims<'unit> {
                         ClaimProgress::Recorded { .. } | ClaimProgress::Forgotten { .. }
                     )
                 ),
-                "a claim settles, and its holder is asked, only once a stored lifecycle names its \
-                 key"
+                "no claim may settle and no holder may be asked yet"
             );
         }
     }
@@ -1019,6 +1033,76 @@ async fn a_restored_unit_leaves_a_claim_in_flight_to_settle_with_its_holder_itse
     let settled = settled.expect("the installed claim learns that its lifecycle is stored");
     assert_eq!(claims.progress(settled).released.len(), 1);
     claims.asked_to_forget(&in_flight).await;
+}
+
+/// A backup pauses the domain and has every node copy its state, each in its own time. A key whose
+/// claim settled after the claimant's node began its copy can be missing there, so the holder keeps
+/// the key for the copy of its own node. The claimant asks it to forget the key once the domain runs
+/// again. The key's input doesn't wait for that.
+#[nervix_primitives::test]
+async fn a_claim_that_settles_during_a_copy_of_its_node_leaves_the_key_with_its_holder() {
+    let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let beta = tenant("beta");
+    assert!(claims.admit(&beta, 20).is_none());
+    claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))));
+    unit.begin_capture();
+    claims.install(&beta, 4).await;
+    claims.store_owed();
+    claims.saved().await;
+    assert_eq!(claims.settle(&beta).await, vec![20]);
+    claims.assert_unsettled().await;
+
+    unit.resume();
+
+    claims.asked_to_forget(&beta).await;
+}
+
+/// A unit that ended during a copy of its node no longer speaks for the key it claimed: whoever
+/// runs the unit next may have come back without the key, and then the holder has the only state of
+/// it. So the holder is never asked on behalf of the ended unit.
+#[nervix_primitives::test]
+async fn a_unit_that_ended_during_a_copy_of_its_node_asks_no_holder_afterwards() {
+    let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let beta = tenant("beta");
+    assert!(claims.admit(&beta, 20).is_none());
+    claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))));
+    unit.begin_capture();
+    claims.install(&beta, 4).await;
+    claims.store_owed();
+    claims.saved().await;
+    assert_eq!(claims.settle(&beta).await, vec![20]);
+    claims.assert_unsettled().await;
+
+    // The unit's next moves know nothing of the claims of the ended ones.
+    let next = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    drop(std::mem::replace(&mut claims.moves, next.moves));
+    unit.resume();
+
+    claims.assert_unsettled().await;
+}
+
+/// The forgets that a restored unit still owes wait for the end of its node's copy as well.
+#[nervix_primitives::test]
+async fn a_restored_unit_tells_no_holder_to_forget_a_key_during_a_copy_of_its_node() {
+    let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let beta = tenant("beta");
+    let partition = unit.follow_partition();
+    partition.replace(1, [(beta.clone(), 4)]);
+    let instances = unit.restored_branches(&[(&beta, 4)]).await;
+    let mut claims = DrivenClaims::begin(&unit, instances);
+    claims.failed_catalog_read().await;
+    unit.begin_capture();
+    claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))));
+    claims.store_owed();
+    claims.saved().await;
+    assert_eq!(unit.stored(), named_branches(&[&beta]));
+    claims.assert_unsettled().await;
+
+    unit.resume();
+
+    claims.asked_to_forget(&beta).await;
 }
 
 /// While a step stops a stale copy, its key's partition can take the key's lifetime over from the
