@@ -40,7 +40,7 @@ use nervix_primitives::task::{AbortOnDropHandle, JoinHandle};
 
 use crate::task_shutdown::JoinShutdown as _;
 
-/// How a report names the task of a rehearsal that ended by a panic.
+/// How the trace record of a rehearsal's end names its task.
 const REHEARSAL_TASK: &str = "partition topology rehearsal";
 
 /// What a try reads beside the topics.
