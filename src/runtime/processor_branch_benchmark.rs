@@ -44,7 +44,7 @@ use super::{
     RelayBoundaryFanout, RelayBoundaryServices, RelayOwnerTask, RelayPartitioning,
     RelayRecordBatch, RelayRuntimeFanIn, RetainedStateOpening, Runtime, RuntimeEnvironment,
     RuntimeSettings, ScheduledStateAssignment, ScheduledStateIdentity, TaskStopWait,
-    branch_work::{BranchWork, DecidingView, WorkOrigin},
+    branch_work::{BranchWork, ViewGeneration, WorkOrigin},
     planning,
     processor_branch_task::{
         ProcessorBranchInput, ProcessorBranchStopMode, stop_processor_branch_task,
@@ -583,7 +583,7 @@ impl ProcessorBranchBenchmark {
                 .runtime
                 .domain_clock_lifecycle(&fixture.domain)
                 .assured("the fixture's domain was synchronized");
-            BranchWork::new(key, 1, DecidingView(1), clock)
+            BranchWork::new(key, 1, ViewGeneration(1), clock)
         });
         Self {
             fixture,

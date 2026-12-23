@@ -43,7 +43,7 @@ use nervix_wasm::{
 };
 
 use super::{
-    branch_work::DecidingView,
+    branch_work::ViewGeneration,
     wasm_output::{WasmMaterializedOutput, WasmOutputError, WasmOutputValidator},
     wasm_processor::wasm_envelope_from_relay_batch,
     *,
@@ -351,7 +351,7 @@ pub(super) fn counted_branch(tenant: &str) -> BranchWork {
     let clock = DomainClockLifecycle::new(named("default"));
     clock.install_held(Timestamp::from_unix_nanos(1));
     let key = string_branch_key("tenant", tenant).expect("one string field forms a branch key");
-    BranchWork::new(key, 7, DecidingView(1), clock)
+    BranchWork::new(key, 7, ViewGeneration(1), clock)
 }
 
 pub(super) fn u32_branch_key(field: &str, value: u32) -> Option<BranchKey> {

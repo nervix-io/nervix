@@ -4,8 +4,8 @@ use nervix_models::DomainName;
 use super::*;
 use crate::runtime::test_fixtures::string_branch_key;
 
-const VIEW: DecidingView = DecidingView(1);
-const LATER_VIEW: DecidingView = DecidingView(2);
+const VIEW: ViewGeneration = ViewGeneration(1);
+const LATER_VIEW: ViewGeneration = ViewGeneration(2);
 
 fn second(second: i64) -> Timestamp {
     Timestamp::from_unix_nanos(second * 1_000_000_000)
@@ -93,15 +93,15 @@ fn a_draining_branch_finishes_what_it_has_and_starts_nothing() {
     let result = branch.carry_on(held.origin());
     drop(held);
     assert!(
-        !branch.take_finished() && !was_woken(&looking),
+        !branch.take_finished(VIEW) && !was_woken(&looking),
         "the branch still has the message it made of the first one"
     );
 
     drop(result);
     assert!(was_woken(&looking));
-    assert!(branch.take_finished());
+    assert!(branch.take_finished(VIEW));
     assert!(
-        !branch.take_finished(),
+        !branch.take_finished(VIEW),
         "a finished branch is looked at once"
     );
     assert!(branch.read().draining);
@@ -117,11 +117,11 @@ fn a_branch_that_lives_again_is_not_a_finished_one() {
     assert!(was_woken(&looking));
 
     branch.decide(VIEW, BranchStanding::Living);
-    assert!(!branch.take_finished());
+    assert!(!branch.take_finished(VIEW));
     drop(start(&branch, WorkOrigin::Accepted));
-    branch.note_finished();
-    branch.repeat_finish();
-    assert!(!branch.take_finished() && !was_woken(&looking));
+    branch.note_finished(VIEW);
+    branch.repeat_finish(VIEW);
+    assert!(!branch.take_finished(VIEW) && !was_woken(&looking));
 }
 
 #[test]
@@ -129,46 +129,157 @@ fn a_draining_branch_is_marked_again_only_while_nothing_of_it_is_in_motion_here(
     let branch = branch("acme", &clock_at(second(10)));
     let held = start(&branch, WorkOrigin::Generated);
     branch.decide(VIEW, BranchStanding::Draining(Arc::default()));
-    branch.repeat_finish();
-    assert!(!branch.take_finished());
+    branch.repeat_finish(VIEW);
+    assert!(!branch.take_finished(VIEW));
 
     drop(held);
-    assert!(branch.take_finished());
-    branch.repeat_finish();
+    assert!(branch.take_finished(VIEW));
+    branch.repeat_finish(VIEW);
     assert!(
-        branch.take_finished(),
+        branch.take_finished(VIEW),
         "whoever heard of it before can have been replaced"
     );
 
     let passing_through = branch.carry_on(WorkOrigin::Generated);
-    branch.note_finished();
+    branch.note_finished(VIEW);
     assert!(
-        branch.take_finished(),
+        branch.take_finished(VIEW),
         "another node's word has the partition look, whatever this node has in motion"
     );
     drop(passing_through);
 }
 
 #[test]
-fn only_the_view_that_took_the_branch_over_last_decides_about_it() {
+fn a_branch_is_over_once_no_table_holds_it() {
     let branch = branch("acme", &clock_at(second(10)));
-    branch.take_over(LATER_VIEW);
-    branch.decide(VIEW, BranchStanding::Removed);
+    branch.decide(LATER_VIEW, BranchStanding::Living);
+    branch.let_go(VIEW);
     assert!(
         branch.is_living(),
         "the partition the key left forgets it after the claim"
     );
+    branch.let_go(LATER_VIEW);
+    assert!(branch.is_removed() && !branch.is_held());
 
-    branch.succeed(VIEW, DecidingView(3));
-    branch.decide(DecidingView(3), BranchStanding::Removed);
+    branch.decide(LATER_VIEW, BranchStanding::Living);
     assert!(
         branch.is_living(),
-        "a view that had lost the branch hands nothing to its successor"
+        "the partition that takes the key over names it after the other one forgot it here"
+    );
+}
+
+#[test]
+fn a_branch_drains_once_no_table_says_that_it_lives() {
+    let looking = Arc::new(Notify::new());
+    let branch = branch("acme", &clock_at(second(10)));
+    branch.decide(LATER_VIEW, BranchStanding::Draining(looking.clone()));
+    drop(start(&branch, WorkOrigin::Generated));
+    assert!(
+        !branch.read().draining && !was_woken(&looking),
+        "the table that still says that it lives lets it go on"
+    );
+    branch.repeat_finish(LATER_VIEW);
+    assert!(!branch.take_finished(LATER_VIEW));
+
+    let last = start(&branch, WorkOrigin::Accepted);
+    branch.let_go(VIEW);
+    assert!(branch.read().draining);
+    assert!(branch.start(WorkOrigin::Accepted).is_none());
+    drop(last);
+    assert!(was_woken(&looking) && branch.take_finished(LATER_VIEW));
+}
+
+#[test]
+fn every_partition_that_drains_a_branch_hears_that_it_is_finished() {
+    let (looking, looking_later) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let branch = branch("acme", &clock_at(second(10)));
+    let held = start(&branch, WorkOrigin::Accepted);
+    branch.decide(VIEW, BranchStanding::Draining(looking.clone()));
+    branch.decide(LATER_VIEW, BranchStanding::Draining(looking_later.clone()));
+
+    drop(held);
+    assert!(was_woken(&looking) && was_woken(&looking_later));
+    assert!(branch.take_finished(VIEW));
+    assert!(
+        branch.take_finished(LATER_VIEW),
+        "the first one that looks takes nothing from the other"
+    );
+}
+
+#[test]
+fn a_table_that_gave_the_branch_away_does_not_decide_about_it() {
+    let branch = branch("acme", &clock_at(second(10)));
+    branch.decide(VIEW, BranchStanding::Released);
+    assert!(
+        branch.is_living() && branch.is_held(),
+        "the branch goes on until the partition that takes it over names it"
     );
 
-    branch.succeed(LATER_VIEW, DecidingView(4));
-    branch.decide(DecidingView(4), BranchStanding::Removed);
-    assert!(branch.is_removed());
+    branch.decide(LATER_VIEW, BranchStanding::Draining(Arc::default()));
+    assert!(!branch.is_living());
+    branch.let_go(LATER_VIEW);
+    assert!(
+        branch.is_removed(),
+        "the partition that has the branch now ended it"
+    );
+}
+
+#[test]
+fn a_view_that_is_given_up_ends_only_what_no_other_table_holds() {
+    let clock = clock_at(second(10));
+    let given_away = branch("acme", &clock);
+    given_away.decide(LATER_VIEW, BranchStanding::Released);
+    given_away.withdraw(VIEW);
+    assert!(
+        given_away.is_living(),
+        "the partition that takes the branch over is about to name it"
+    );
+
+    let known_here_alone = branch("beta", &clock);
+    known_here_alone.withdraw(LATER_VIEW);
+    assert!(known_here_alone.is_living());
+    known_here_alone.withdraw(VIEW);
+    assert!(known_here_alone.is_removed());
+}
+
+#[test]
+fn a_view_begins_with_what_the_one_before_it_said() {
+    let clock = clock_at(second(10));
+    let replaced = branch("acme", &clock);
+    replaced.succeed(VIEW, LATER_VIEW);
+    assert!(replaced.follows(LATER_VIEW) && !replaced.follows(VIEW));
+    replaced.let_go(LATER_VIEW);
+    assert!(replaced.is_removed());
+
+    let shared = branch("beta", &clock);
+    shared.share(VIEW, LATER_VIEW);
+    shared.let_go(LATER_VIEW);
+    assert!(shared.is_living(), "the earlier epoch still holds it");
+    shared.share(LATER_VIEW, ViewGeneration(3));
+    assert!(
+        !shared.follows(ViewGeneration(3)),
+        "a view that had lost the branch says nothing about it"
+    );
+}
+
+#[test]
+fn a_branch_no_table_has_named_yet_lives_until_a_table_says_otherwise() {
+    let clock = clock_at(second(10));
+    let ahead =
+        |tenant| BranchWork::unnamed(branch(tenant, &clock).0.key.clone(), 7, clock.clone());
+    let named = ahead("acme");
+    drop(start(&named, WorkOrigin::Accepted));
+    named.withdraw(VIEW);
+    assert!(
+        named.is_living() && !named.is_held(),
+        "only the partition's owner knows whether the branch exists"
+    );
+    named.decide(VIEW, BranchStanding::Living);
+    assert!(named.is_held());
+
+    let missing = ahead("beta");
+    missing.let_go(VIEW);
+    assert!(missing.is_removed());
 }
 
 #[test]
@@ -271,7 +382,25 @@ async fn a_wait_for_a_branch_ends_with_the_decision_it_waits_for() {
         assert!(futures_util::poll!(&mut lives).is_ready());
         assert!(futures_util::poll!(&mut ends).is_pending());
     }
-    branch.decide(VIEW, BranchStanding::Removed);
+    branch.let_go(VIEW);
     branch.ends().await;
     branch.drains().await;
+}
+
+#[nervix_primitives::test]
+async fn a_wait_for_a_name_ends_with_the_first_word_of_a_table() {
+    let clock = clock_at(second(10));
+    let key = string_branch_key("tenant", "acme").assured("one string field forms a concrete key");
+    for exists in [true, false] {
+        let branch = BranchWork::unnamed(key.clone(), 7, clock.clone());
+        let mut named = std::pin::pin!(branch.named());
+        assert!(futures_util::poll!(&mut named).is_pending());
+        if exists {
+            branch.decide(VIEW, BranchStanding::Living);
+        } else {
+            branch.let_go(VIEW);
+        }
+        assert!(futures_util::poll!(&mut named).is_ready());
+        assert_eq!(branch.is_held(), exists);
+    }
 }

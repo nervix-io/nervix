@@ -422,10 +422,12 @@ impl ParametrizerPartitionService {
         let view = self.view.load();
         let mut finished = Vec::new();
         for (key, entry) in &view.branches {
-            let BranchViewEntry::Decided { decision, work } = entry else {
+            let Some(DecidedBranch { decision, work }) = &entry.decided else {
                 continue;
             };
-            if decision.standing == BranchTableStanding::Draining && work.take_finished() {
+            if decision.standing == BranchTableStanding::Draining
+                && work.take_finished(self.view_generation())
+            {
                 finished.push(NamedBranch {
                     key: key.clone(),
                     incarnation: decision.incarnation,
@@ -443,7 +445,7 @@ impl ParametrizerPartitionService {
         let view = self.view.load();
         for branch in branches {
             if let Some(work) = view.work(&branch.key, branch.incarnation) {
-                work.note_finished();
+                work.note_finished(self.view_generation());
             }
         }
         self.finished.notify_one();
@@ -454,8 +456,8 @@ impl ParametrizerPartitionService {
     /// with the service it installed this one in place of.
     pub(super) fn repeat_finished_branches(&self) {
         for entry in self.view.load().branches.values() {
-            for work in entry.works() {
-                work.repeat_finish();
+            if let Some(DecidedBranch { work, .. }) = &entry.decided {
+                work.repeat_finish(self.view_generation());
             }
         }
         self.finished.notify_one();

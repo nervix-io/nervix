@@ -14,7 +14,7 @@ use crate::{
     runtime_ack::{AckOutcome, AckProgress, AckSet},
 };
 
-const VIEW: DecidingView = DecidingView(1);
+const VIEW: ViewGeneration = ViewGeneration(1);
 const JOINS: &str = "Shuttle fails the execution when a model task panics, so every join succeeds";
 
 fn explore(check: impl Fn() + Send + Sync + Clone + 'static) {
@@ -65,7 +65,7 @@ fn shuttle_a_draining_branch_is_found_finished_once_its_last_message_ends() {
             assert!(read.draining);
             if read.accepted || read.generated {
                 looking.notified().await;
-                assert!(branch.take_finished());
+                assert!(branch.take_finished(VIEW));
             }
             let read = branch.read();
             assert!(
@@ -138,7 +138,7 @@ fn shuttle_a_part_that_waits_for_its_branch_hears_the_next_decision() {
             });
             resuming.await.assured(JOINS);
             partition.await.assured(JOINS);
-            branch.decide(VIEW, BranchStanding::Removed);
+            branch.let_go(VIEW);
             ending.await.assured(JOINS);
         });
     });

@@ -108,9 +108,10 @@ impl BranchTableView {
             DomainName::parse("default").expect("the test domain has a valid name"),
         );
         let counts = ViewCounts {
-            deciding: DecidingView(1),
+            view: ViewGeneration(1),
             clock: &clock,
             former: &former,
+            unnamed: counted_view::UnnamedLifetimes::OverOncePassed,
         };
         Self::default()
             .following(&OwnersTable { owner, table }, &counts)

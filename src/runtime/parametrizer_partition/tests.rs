@@ -37,9 +37,10 @@ fn after(view: &BranchTableView, publication: &BranchTablePublication) -> Branch
     let former = FormerViews::default();
     let clock = clock_at(at(0));
     let counts = ViewCounts {
-        deciding: DecidingView(1),
+        view: ViewGeneration(1),
         clock: &clock,
         former: &former,
+        unnamed: counted_view::UnnamedLifetimes::OverOncePassed,
     };
     view.apply(publication, &counts)
         .expect("the owner's next publication applies")

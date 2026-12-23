@@ -334,8 +334,9 @@ impl Runtime {
             return Err(RemoteOperationFailure::not_ready(subject_failure(subject)));
         }
         service.note_reader(peer);
-        // The owner's own view holds its complete table, and so only branches it decided about.
-        let branches = view.branches.len();
+        // The owner's own view holds its complete table. Beside it, the view can count a branch the
+        // table does not name, which is no answer.
+        let branches = view.held;
         let start = usize::try_from(offset)
             .map_err(|_| RemoteOperationFailure::rejected(subject_failure(subject)))?;
         if start > branches {

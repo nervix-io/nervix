@@ -140,7 +140,8 @@ impl ParametrizerPartitionService {
     /// cut short no longer waits for the table it asked for, while this node may still be fetching
     /// it. By the time it arrives the owner may have brought this node further, and counts on that.
     /// The fetch starts over then, and fails if the owner has moved past the table it asked for.
-    /// What this node counts in the view by itself meanwhile is carried over.
+    /// What this node counts in the view by itself meanwhile is carried over. A view that this node
+    /// gave up meanwhile keeps the table it has.
     pub(super) async fn install_table<Fetched>(
         &self,
         former: impl Fn() -> FormerViews,
@@ -153,33 +154,35 @@ impl ParametrizerPartitionService {
             nervix_primitives::task::consume_budget().await;
             let heard = self.view.load().heard;
             let followed = fetch().await?;
-            if self.follow_unless_heard(heard, &followed, &former()) {
-                return Ok(HeldBranchTable {
-                    version: Some(followed.table.version),
-                });
+            if let Some(held) = self.follow_unless_heard(heard, &followed, &former()) {
+                return Ok(held);
             }
         }
     }
 
-    /// Replace this node's view by the owner's whole table `followed`, unless the owner's news
-    /// changed the view since it had `heard` that much. Returns whether the view follows the table.
+    /// Replace this node's view by the owner's whole table `followed`, and return the table the node
+    /// holds then. `None` if the owner's news changed the view since it had `heard` that much.
     fn follow_unless_heard(
         &self,
         heard: u64,
         followed: &OwnersTable,
         former: &FormerViews,
-    ) -> bool {
+    ) -> Option<HeldBranchTable> {
         {
-            let _updating = self.view_updates.begin();
+            let Some(_updating) = self.view_updates.begin() else {
+                return Some(self.held_table());
+            };
             let current = self.view.load_full();
             if current.heard != heard {
-                return false;
+                return None;
             }
             self.store_view(current.following(followed, &self.counts(former)));
         }
         self.repeat_finished_branches();
         self.announce_view();
-        true
+        Some(HeldBranchTable {
+            version: Some(followed.table.version),
+        })
     }
 }
 
