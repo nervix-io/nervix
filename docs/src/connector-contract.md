@@ -4148,10 +4148,11 @@ task drains successfully.
 Forced ownership recovery treats the unavailable former owner separately: after closing local
 dispatch gates, the host retires changing relay routes' preceding delivery generation before
 waiting for quiescence. An unresolved admission to the former owner uses the existing bounded
-cancellation path and fails unconfirmed record ACKs, allowing an acknowledged ingestor to retry on
-the replacement route. Already admitted work keeps its ACK obligations and can replay after an
-uncertain outcome. The connector receives the same ingestor and emitter plans and retains its external
-commit boundary; a successful planned handoff still completes its drain before replacement.
+cancellation path. Rows that owner confirms it never admitted go to the replacement route without
+the connector's help, and unconfirmed record ACKs fail, allowing an acknowledged ingestor to retry
+there. Already admitted work keeps its ACK obligations and can replay after an uncertain outcome.
+The connector receives the same ingestor and emitter plans and retains its external commit boundary;
+a successful planned handoff still completes its drain before replacement.
 
 ### Error arms over emitter records
 

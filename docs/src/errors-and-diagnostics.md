@@ -570,13 +570,16 @@ prints the complete report in its continuation notice and reads again. A termina
 keeps the client's report beneath `ClockEventRead`.
 
 Forced ownership installation retires changing relay channels before its dispatch fence waits.
-The remote delivery owner maps a cancelled or unconfirmed admission through its existing typed
-delivery failure and fails the record ACKs it retained, rather than reporting successful processing
-or a codec/message error. The acknowledged ingestor can then retry through the newly published route.
-An already admitted result keeps its record-ACK obligations; uncertainty can produce replay
-duplicates. Cancellation reconciliation asks the former owner again until it answers, membership
-removes it, or the delivery's admission bound passes, independently of the entity gate deadline. [Cluster Interconnect](./interconnect.md#cancellation-and-branch-changes)
-owns the admission verdict and [Execution Plans](./execution-plans.md#incremental-changes-and-rebuilds) owns
+The remote delivery owner maps an unconfirmed admission through its existing typed delivery failure
+and fails the record ACKs it retained, rather than reporting successful processing or a
+codec/message error. The acknowledged ingestor can then retry through the newly published route. An
+admission the former owner confirms as cancelled is the typed outcome that no owner admitted the
+rows and none can any more: it fails nothing, and the producer delivers the rows through the newly
+published route itself. An already admitted result keeps its record-ACK obligations; uncertainty can
+produce replay duplicates. Cancellation reconciliation asks the former owner again until it answers,
+membership removes it, or the delivery's admission bound passes, independently of the entity gate
+deadline. [Cluster Interconnect](./interconnect.md#cancellation-and-branch-changes) owns the
+admission verdict and [Execution Plans](./execution-plans.md#incremental-changes-and-rebuilds) owns
 installation and publication.
 
 ### Cluster Availability Reports

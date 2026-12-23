@@ -120,3 +120,30 @@ impl RelayOwnerRoutes {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A table installed by revision `installed_by` on a node whose newest applied revision is
+    /// `applied` is behind a route from revision `followed` only while neither reaches it. A route
+    /// no committed revision installed is never ahead of a table.
+    #[rstest::rstest]
+    #[case::no_revision_installed_the_route(None, Some(1), Some(1), false)]
+    #[case::nothing_installed_yet(Some(2), None, None, true)]
+    #[case::both_older(Some(2), Some(1), Some(1), true)]
+    #[case::the_table_is_there_before_the_node(Some(2), Some(2), Some(1), false)]
+    #[case::the_node_is_there_without_a_new_table(Some(2), Some(1), Some(2), false)]
+    #[case::the_node_is_there_and_never_had_a_table(Some(2), None, Some(2), false)]
+    #[case::the_node_is_past_it(Some(2), Some(3), Some(3), false)]
+    fn a_table_is_behind_a_route_neither_it_nor_its_node_reaches(
+        #[case] followed: Option<u64>,
+        #[case] installed_by: Option<u64>,
+        #[case] applied: Option<u64>,
+        #[case] behind: bool,
+    ) {
+        let table = RelayOwnerRoutes::default().at_revision(installed_by);
+
+        assert_eq!(table.is_behind(followed, applied), behind);
+    }
+}

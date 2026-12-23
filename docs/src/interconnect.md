@@ -1432,14 +1432,16 @@ Every relay payload names the unit of the relay its batch belongs to: the single
 with one owner, or the partition of a partitioned relay that owns the batch's key, as
 [Relay Partitions](relay.md#relay-partitions) describes. A producer resolves the partition once,
 when it binds the channel for a branch, and the owner routes of that relay are a table of
-one owner per unit that a schedule replaces whole. A schedule that moves one partition's owner
-retires only the channels of that partition's branches; the producers of every other partition keep
-delivering on the channels they hold, and each partition has its own routing generation that a
-forced recovery fences on its own. A node admits a routed payload only for a unit it owns: the
-receiver refuses one addressed to a unit it does not own as owned elsewhere, and once it has decoded
-the key it refuses, as `RemoteRelayDecodeError::Unit`, a payload whose key lands in a partition other
-than the one the payload names. A subscription or consumer payload carries the unit of the
-partition owner that fanned it out.
+one owner per unit that a schedule replaces whole. The table keeps the committed runtime revision
+that installed it, and every payload sent to a unit's owner along it names that revision; see
+[Cancellation And Branch Changes](#cancellation-and-branch-changes). A schedule that moves one
+partition's owner retires only the channels of that partition's branches; the producers of every
+other partition keep delivering on the channels they hold, and each partition has its own routing
+generation that a forced recovery fences on its own. A node admits a routed payload only for a unit
+it owns: the receiver refuses one addressed to a unit it does not own as owned elsewhere, and once
+it has decoded the key it refuses, as `RemoteRelayDecodeError::Unit`, a payload whose key lands in a
+partition other than the one the payload names. A subscription or consumer payload carries the unit
+of the partition owner that fanned it out.
 
 For fan-out, the source encodes an Arrow batch once and shares those immutable encoded bytes across
 destinations and transport retries. Delivery metadata, admission state, and attached record
@@ -1708,9 +1710,9 @@ ingestor `ACK TIMEOUT` multiple chances to observe progress. Record storage wait
 delivery's body is encoded, as [Held Deliveries](#held-deliveries) describes; refusing it is typed
 and occurs before the delivery is sent. Cancellation before admission resolves every held share
 negatively and returns its position, except that a delivery a route change carries on to the
-unit's new owner before it reached its former one releases its held shares and leaves its rows'
-acknowledgements to that next delivery. Completion of the last record returns the delivery storage
-and its charge.
+unit's new owner, because its former one never admitted it, releases its held shares and leaves its
+rows' acknowledgements to that next delivery. Completion of the last record returns the delivery
+storage and its charge.
 
 The receiver charges a batch's watches before it decodes the batch and before runtime admission.
 While the relay budget has no room for them, typically because the watches of earlier batches are
@@ -2052,11 +2054,7 @@ waits until the installation retires its channel, until membership lists the for
 again, as a voter that returns within the failover grace keeps its work, or until its admission
 bound passes. Its producer then delivers the rows to the unit's owner on the current route, which is
 the returned owner when the route never changed, and only the admission bound or this node's own stop
-fails them. Each node installs the replacement route independently. When an ingress batch reaches
-the replacement before its installation and the local route still names a member the transport has
-removed, the receiver holds the batch under its existing grant while the replacement installs. It
-admits the batch once it owns the unit, within the delivery's admission bound and while the sender
-keeps the delivery open. A route that names a different live owner is refused.
+fails them.
 
 A node that stops awaits no such route: when every node stops, failover publishes none,
 and the node's save holds its installation turn, so none would reach it while it saves. Once the
@@ -2075,10 +2073,33 @@ placement acts on for a run recorded lost. It gives its channel position and dis
 so the installer never waits for an owner the cluster replaced and this node cannot reach, and its
 cancellation guard goes on cancelling it on the former owner in the background. A former owner this
 node still reaches answers as before. An admitted result keeps the receiver's record-ACK
-obligation; an unconfirmed or cancelled delivery fails its held record ACKs for ingestor retry, with
-possible replay duplicates. No transport message or automatic replay contract changes. The installer
-publishes successor routes only after completing the local swap, so another dispatch cannot open a
-fresh channel toward a preceding consumer while that fence is held.
+obligation. A confirmed cancellation says that the former owner admitted none of the rows and no
+longer can, so it is not a failure of the rows: their producer delivers them again to the unit's
+owner on the published route, exactly as it does the rows of a delivery that never reached the
+former owner. A live owner that [runs no graph](./control-plane.md#a-node-that-runs-no-graph) gives
+back everything it was sent this way. Only an unconfirmed delivery fails its held record ACKs for
+ingestor retry, with possible replay duplicates. The automatic replay contract does not change. The
+installer publishes successor routes only after completing the local swap, so another dispatch
+cannot open a fresh channel toward a preceding consumer while that fence is held.
+
+Each node installs a route change independently, so an ingress batch can reach a unit's new owner
+before that node has installed the change. The batch's ingress route therefore names the committed
+runtime revision that installed the route its sender followed, and the receiver looks at the
+revision that installed its own owner table and at the newest one it has applied in full:
+
+- While neither reaches the sender's, the receiver is the node behind. It holds the batch under its
+  existing grant while the change installs, and admits it once it owns the unit, within the
+  delivery's admission bound and while the sender keeps the delivery open.
+- While its own route names a member the transport has removed, it holds the batch in the same way,
+  because the failover that replaces that member is still to come.
+- Otherwise a route that names a different live owner refuses the batch at once. The sender is the
+  node behind, and a batch held for it would keep it from installing the change that ends the
+  delivery.
+
+The first hold always waits for a node that has yet to install the revision the batch names, and
+whatever delivery can keep that node from installing it names an earlier one, so such holds never
+wait for each other. A route no committed revision installed names none, and its receiver has
+nothing to wait for.
 
 ### Consumers That Leave The Receiver
 

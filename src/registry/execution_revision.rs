@@ -1468,6 +1468,35 @@ mod tests {
         ));
     }
 
+    /// Every domain a committed revision plans names that revision, a domain the revision leaves as
+    /// it is included, and that name is no part of what identifies the domain's execution.
+    #[test]
+    fn a_planned_domain_names_its_committed_revision_and_keeps_its_identity() {
+        let schedule = ClusterSchedule::from_iter([schedule(nonzero!(2usize))]);
+        let mut installed = InstalledSchedule::default();
+        let first = installed
+            .plan(&schedule, Some(7))
+            .assured("the first revision has complete plans");
+        let built = change_of(&first, "testing");
+        assert_eq!(built.revision.runtime_revision, Some(7));
+        installed.record_attempt(&first, &schedule, &every_revision_of(&first));
+
+        let later = installed
+            .plan(&schedule, Some(8))
+            .assured("the later revision has complete plans");
+        let unchanged = change_of(&later, "testing");
+        assert!(matches!(unchanged.delta, ExecutionDelta::Unchanged));
+        assert_eq!(unchanged.revision.runtime_revision, Some(8));
+        assert_eq!(
+            unchanged.revision.source_digest,
+            built.revision.source_digest
+        );
+        assert_eq!(
+            unchanged.predecessor_digest,
+            Some(built.revision.source_digest)
+        );
+    }
+
     /// The source digest of every domain execution of `plan`, as the runtime reports them once it
     /// applied the whole plan.
     fn every_revision_of(plan: &PlannedClusterRevision) -> BTreeMap<DomainName, [u8; 32]> {

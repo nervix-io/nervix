@@ -3,8 +3,8 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Focused tests of schedule application: placement-derived state, paused and stale
-//!   schedules, applied revisions, standalone processor nodes, entity swaps and the announcement
-//!   of a revision a dynamic update installs.
+//!   schedules, applied revisions and the owner routes that name them, standalone processor nodes,
+//!   entity swaps and the announcement of a revision a dynamic update installs.
 //! - **Depends on.** The production schedule application path and the runtime's test fixtures.
 //! - **Must not know.** Production control-plane orchestration or external connector behavior.
 
@@ -24,6 +24,7 @@ use nervix_models::{
 use nonzero_ext::nonzero;
 
 use super::*;
+use crate::runtime::relay_boundary::RelayUnitOwner;
 
 #[nervix_primitives::test]
 async fn scheduled_relay_placement_does_not_create_metric_replication_state() {
@@ -448,6 +449,88 @@ async fn a_failed_application_leaves_its_revision_ready_to_apply_again() {
         .get(&domain)
         .expect("the reapplied execution should exist");
     assert!(execution.relay_services.contains_key(&relay));
+}
+
+/// The route to a relay's owner names the committed revision that installed it on this node, both
+/// when the revision built the domain here and when it moved the owner within the running domain.
+#[nervix_primitives::test]
+async fn an_installed_owner_route_names_the_committed_revision_it_came_from() {
+    let runtime = Runtime::default();
+    let local = named::<ClusterNodeName>("node-1");
+    attach_loopback_cluster(&runtime, &local).await;
+    let domain = domain("default");
+    let domains = BTreeMap::from([(domain.clone(), unpaced_domain_state(domain.as_str()))]);
+    let relay = named::<RelayName>("events");
+    let schema = named::<SchemaName>("event");
+    let owned_by = |owner: &ClusterNodeName| {
+        let mut scheduled = ScheduledDomain::new(
+            domain.clone(),
+            vec![
+                scheduled_model(nervix_models::Model::Schema(CreateSchema {
+                    labels: Default::default(),
+                    name: schema.clone(),
+                    fields: vec![SchemaField {
+                        name: named("user_id"),
+                        ty: ParseAsType::I64,
+                        optional: false,
+                        sensitive: false,
+                    }],
+                })),
+                scheduled_model(nervix_models::Model::Relay(CreateRelay {
+                    labels: Default::default(),
+                    name: relay.clone(),
+                    schema: schema.clone(),
+                    buffer: nonzero!(2usize),
+                    parametrization: RelayParametrization::unparametrized(),
+                    materialized_state: None,
+                })),
+            ],
+            Vec::new(),
+        );
+        for (_, placement) in scheduled.placement.nodes_mut() {
+            placement.place_every_unit(Some(owner.clone()), vec![owner.clone()]);
+        }
+        ClusterSchedule::from_iter([scheduled])
+    };
+
+    let mut built = None;
+    for (revision, owner) in [
+        (4, named::<ClusterNodeName>("node-2")),
+        (6, named::<ClusterNodeName>("node-3")),
+    ] {
+        runtime
+            .apply_cluster_state(
+                &local,
+                revision,
+                &domains,
+                &BTreeMap::new(),
+                &owned_by(&owner),
+            )
+            .await
+            .expect("the domain reaches the committed revision");
+        let execution = runtime
+            .inner
+            .executions
+            .get(&domain)
+            .expect("the domain runs on this node");
+        built.get_or_insert_with(|| execution.shutdown.subscribe());
+        let services = execution
+            .relay_services
+            .get(&relay)
+            .expect("the domain's execution has the relay");
+        assert_eq!(
+            services.owner_of(Unit::SINGLE),
+            Some(RelayUnitOwner {
+                node: owner,
+                installed_by: Some(revision),
+            })
+        );
+    }
+    let built = built.assured("the loop above applied two revisions");
+    assert!(
+        matches!(built.has_changed(), Ok(false)),
+        "the later revision moved the owner within the execution the earlier one built"
+    );
 }
 
 #[nervix_primitives::test]

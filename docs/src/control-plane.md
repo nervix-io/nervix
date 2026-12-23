@@ -187,7 +187,8 @@ others keep running and changing their graphs without it:
 - **Placement.** The scheduler gives it no work and no replicas, and moves the work it owned to
   nodes that run graphs, as it does for a [lost run](#planned-ownership-handoffs-and-failover). A
   unit with a live replica continues from it. A unit without one starts again on another node
-  without the state the node holds.
+  without the state the node holds. The records other nodes send to a relay it still owns wait there
+  until the move, and then go to the relay's new owner exactly once.
 - **Clocks.** It produces no domain clock.
 - **Leadership.** It still votes, so an election can make it the leader. A leader without graphs
   moves no work and answers a committed change of a graph as failed, so it asks the voters to elect
@@ -1352,8 +1353,14 @@ unit's new owner exactly once, without a negative acknowledgement. This holds as
 survivor learns from membership that the lost owner left before it installs the route: the batch
 waits for that route, holding back nothing the installation needs. A lost owner that returns before
 its work moved keeps it and receives the batch itself. A batch the lost owner may have
-received before it stopped is still failed for redelivery; see
-[Cancellation And Branch Changes](./interconnect.md#cancellation-and-branch-changes).
+received before it stopped is still failed for redelivery.
+
+A batch forwarded to a voter that [runs no graph](#a-node-that-runs-no-graph) does reach that voter,
+which holds it and never takes it in. Once its work has moved, the voter confirms that it took none
+of the batch, and the batch goes to the unit's new owner exactly once as well. In either case the
+new owner can be the survivor that has not installed the revision yet. It then holds the batch until
+it has, rather than refusing it; see [Cancellation And Branch
+Changes](./interconnect.md#cancellation-and-branch-changes).
 
 Failover acts on a voter whose run is recorded lost, on one that said it
 [runs no graph](#a-node-that-runs-no-graph), and on nothing else. The leader records the first

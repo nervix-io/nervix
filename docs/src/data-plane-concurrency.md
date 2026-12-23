@@ -3099,7 +3099,11 @@ holds the unit's gate; with no change in progress the delivery fails as before. 
 retired route. Remote admission that may have reached the former owner reconciles by cancellation.
 The receiver's answer or the end of its run can resolve the attempt. After a forced swap withdraws
 the exact route, failed local health probes also let the delivery give back its permits while
-cancellation continues. Unconfirmed deliveries fail their record ACKs for ingestor retry. Work
+cancellation continues. An answer that the delivery was cancelled before its admission leaves its
+rows with no owner, so the producer carries them on to the published route in the same way, which is
+how a live owner that runs no graph gives back what it holds. The receiver starts the watches of a
+batch's records only once it has admitted the batch, so a cancelled delivery leaves nothing behind
+that could fail them. Unconfirmed deliveries fail their record ACKs for ingestor retry. Work
 confirmed as admitted keeps its acknowledgement obligation. The owner tests
 `a_batch_forwarded_to_a_departed_owner_follows_the_route_that_replaces_it`,
 `a_batch_waiting_to_store_its_records_follows_the_route_that_replaces_its_departed_owner`,
@@ -3110,6 +3114,25 @@ confirmed as admitted keeps its acknowledgement obligation. The owner tests
 loopback cluster whose former owner nothing routes to, and the three-node `failover_forwarding`
 Cucumber scenario forwards an acknowledged post to a stopped owner while the forwarding node's
 failover installation is held.
+`a_batch_a_live_owner_never_admitted_follows_the_route_that_replaces_it`,
+`a_batch_a_live_owner_admitted_does_not_follow_the_route_that_replaces_it`,
+`a_producer_that_ends_fails_the_rows_a_live_owner_never_admitted` and
+`an_owner_watches_no_record_of_a_batch_it_never_admitted` drive it over authenticated transports to
+a former owner that is live, and the three-node `unloadable_graph` Cucumber scenario posts an
+unacknowledged record to a relay whose owner runs no graph while that relay's work moves.
+
+The new owner learns of the change on its own, and the gates of the forwarding node say nothing
+about how far the new owner has come. A relay's owner table therefore keeps the committed revision
+that installed it, a delivery to the unit's owner names that revision, and the receiver compares it
+with its own table and with the newest revision it has applied, as [Cancellation And Branch
+Changes](interconnect.md#cancellation-and-branch-changes) describes. The receiver reads its applied
+revision before the table it judges with it, so a delivery that arrives as this node becomes the
+owner is never refused by a table older than the revision it was compared with. It asks again at the
+delivery's retry cadence, so the comparison adds no state another task waits on. The owner tests
+`a_remote_ingress_waits_for_the_change_its_route_came_from`,
+`a_remote_ingress_that_followed_a_replaced_route_is_refused_at_once` and
+`a_remote_ingress_that_followed_a_change_since_undone_is_refused` cover a receiver that is behind,
+one that is ahead, and one that reached two revisions in one step.
 
 The production channel-owner Shuttle check
 `shuttle_forced_routing_fence_cancels_racing_bindings_until_successor_publication` races first-use

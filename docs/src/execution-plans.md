@@ -39,8 +39,8 @@ new cluster schedule with the last schedule successfully applied on this node. F
 in the desired schedule, it builds a complete `ExecutionRevision` before asking the runtime to
 apply anything. The revision holds:
 
-- the domain and one source digest derived from the scheduled domain's execution configuration,
-  placement and state contracts;
+- the domain, the committed runtime revision that carries the schedule, and one source digest
+  derived from the scheduled domain's execution configuration, placement and state contracts;
 - typed nodes with identity, schema fingerprint, resolved parametrization, gate relays, and
   unit-keyed placement, ownership transitions, and applicable state generations;
 - activation, resource, entrypoint, emitter, processor, and message-error plans from that same
@@ -84,6 +84,11 @@ are dealt for the target count in the same committed schedule. Offset joins reta
 canonical start, prefer the actual preceding owner's progress over a pending seed, and retain
 seeds for an instance that had not initialized. Metric series retain their complete origin labels
 and values, with one checkpoint owner for each historical instance.
+
+The committed runtime revision is absent for a schedule planned ahead of its commit, and is no part
+of the source digest, because a later revision can leave a domain as it is. Application installs it
+with every relay's owner table, where a [delivery to that
+owner](interconnect.md#cancellation-and-branch-changes) takes it from.
 
 The source digest identifies which schedule produced the installed revision. A planned change
 also carries its predecessor digest, so an incremental application is attempted only when the
@@ -649,12 +654,14 @@ This removes the remote admission wait on a paused or partitioned former owner f
 installation. Admission reconciliation asks the former owner again until it answers, membership
 removes it, or the delivery's admission bound passes, independently of the entity gate deadline.
 Other local preparation and drain work retain their own bounds. Admission that already won keeps
-its record-ACK obligations; an unconfirmed outcome fails those obligations and the acknowledged
-ingestor retries using the replacement channel. Recovery can replay records already processed, so
-this is not an exactly-once guarantee. Prepared forced-recovery checkpoints still activate under
-the desired placement before its tasks start. [Cluster Interconnect](./interconnect.md#cancellation-and-branch-changes)
-owns cancellation and its uncertainty; [Data-Plane Concurrency](./data-plane-concurrency.md#dispatch-gate-engagement)
-owns the local routing-generation fence.
+its record-ACK obligations. Rows the former owner confirms it never admitted go to the replacement
+owner through the published routes. An unconfirmed outcome fails the obligations and the
+acknowledged ingestor retries using the replacement channel. Recovery can replay records already
+processed, so this is not an exactly-once guarantee. Prepared forced-recovery checkpoints still
+activate under the desired placement before its tasks start. [Cluster
+Interconnect](./interconnect.md#cancellation-and-branch-changes) owns cancellation and its
+uncertainty; [Data-Plane Concurrency](./data-plane-concurrency.md#dispatch-gate-engagement) owns the
+local routing-generation fence.
 
 Dynamic processor revisions reuse unchanged prepared plans, while a changed node gets a new
 typed plan identity. [Transaction Quiescence And Impact Inspection](./transaction-quiescence.md)
