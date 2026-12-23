@@ -1,19 +1,31 @@
 //! Published server endpoint definitions and ingestor intake lifetimes.
 //!
 //! Layer: data plane.
-//! - **Owns.** Whole-table endpoint publication and the exact lifetime of each bound intake.
-//! - **Depends on.** Typed domain identities, prepared endpoint metadata, and publication primitives.
+//! - **Owns.** Whole-table endpoint publication, the exact lifetime of each bound intake, the
+//!   hostnames whose previous owners go on answering until the next ones do, and the routes that
+//!   stay as they are while a domain does not run the revision.
+//! - **Depends on.** Typed domain identities, prepared endpoint metadata, the hostnames a plan holds,
+//!   what a pass that failed left as it was, and publication primitives.
 //! - **Must not know.** Decoding, request transport, graph planning, or ingestor task scheduling.
+//!
+//! What a route publishes and which intakes it reaches are two facts. A domain's execution declares
+//! the routes, and a revision publishes the declarations of every domain at once. An ingestor binds
+//! its intake whenever it starts and ends it whenever it stops. The table keeps every lifetime that
+//! can still admit a request, on a published route or not, and derives from both what a request
+//! reaches. No route therefore keeps an intake its declaration no longer names, and no teardown,
+//! retry or called-off stop brings a declaration back that the installed revision does not make.
 
 #![cfg_attr(
     nervix_lint,
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use std::{cmp::Ordering as Comparison, collections::BTreeMap};
+use std::{
+    cmp::Ordering as Comparison,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use ahash::{HashMap, HashMapExt as _};
-use meticulous::OptionExt as _;
 use nervix_connector_websockets::CompiledSignalingProtocol;
 use nervix_primitives::{
     publication::{ArcSwap, ArcSwapOption, Guard},
@@ -29,6 +41,7 @@ use super::{
     DomainName, DomainNodeRef, EndpointType, HttpRouteKey, RoutedEndpoint,
     endpoint::normalize_http_host,
 };
+use crate::registry::{HeldHostname, UnfinishedPass};
 
 /// A source's identity and optional intake stay shared across every published route it binds.
 pub(super) struct EndpointBinding<T> {
@@ -42,8 +55,8 @@ struct EndpointBindingLifetime<T> {
     )]
     identity: DomainNodeRef,
     /// When the route table created this lifetime, relative to every other it created. A route
-    /// keeps its bindings in this order, so a binding published again after its domain's stop was
-    /// called off returns to its place, and the first failure of a request stays the one of the
+    /// keeps its bindings in this order, so a binding that a later publication puts on a route
+    /// again takes its place there, and the first failure of a request stays the one of the
     /// earliest binding.
     sequence: u64,
     intake: ArcSwapOption<T>,
@@ -158,9 +171,7 @@ impl<T> EndpointBinding<T> {
 
     /// Whether this is a source of the same identity as `binding`, other than `binding` itself.
     fn is_other_source_of(&self, binding: &Self) -> bool {
-        !self.stands_in()
-            && self.identity() == binding.identity()
-            && !Arc::ptr_eq(&self.inner, &binding.inner)
+        !self.stands_in() && self.identity() == binding.identity() && self != binding
     }
 
     /// Resolves if an enforced end interrupts this exact lifetime.
@@ -200,16 +211,23 @@ impl<T> EndpointIntakeRoute<T> {
         &self.bindings
     }
 
-    fn select_definition(&mut self) {
+    /// The route `definitions` declare, which reaches no intake yet. None when nothing declares it.
+    fn declared(definitions: BTreeMap<DomainName, RoutedEndpoint>) -> Option<Self> {
         // WebSocket routing takes precedence when domains publish both transport kinds. Among
         // definitions of that kind, domain order makes signaling selection deterministic.
-        let selected = self
-            .definitions
+        let mut websockets = definitions
             .values()
-            .find(|definition| definition.kind.endpoint_type() == EndpointType::Websockets)
-            .or_else(|| self.definitions.values().next())
-            .assured("a published endpoint route has at least one configured definition");
-        self.selected = selected.clone();
+            .filter(|definition| definition.kind.endpoint_type() == EndpointType::Websockets);
+        let selected = match websockets.next() {
+            Some(definition) => definition,
+            None => definitions.values().next()?,
+        };
+        let selected = selected.clone();
+        Some(Self {
+            definitions,
+            selected,
+            bindings: SortedVec::new(),
+        })
     }
 }
 
@@ -245,19 +263,309 @@ enum RouteTableInstallation {
     Installed,
 }
 
-struct EndpointRouteTable<T> {
+/// What the domains of one revision declare for one hostname: for each path, the definition of every
+/// domain that declares it.
+#[derive(Clone, Default)]
+struct HostDefinitions {
+    paths: HashMap<String, BTreeMap<DomainName, RoutedEndpoint>>,
+}
+
+impl HostDefinitions {
+    fn declare(&mut self, path: &str, domain: &DomainName, definition: &RoutedEndpoint) {
+        self.paths
+            .entry(path.to_owned())
+            .or_default()
+            .insert(domain.clone(), definition.clone());
+    }
+
+    fn definition(&self, path: &str, domain: &DomainName) -> Option<&RoutedEndpoint> {
+        self.paths.get(path)?.get(domain)
+    }
+
+    /// Takes away every definition of the domains that `leaving` selects.
+    fn withdraw(&mut self, leaving: impl Fn(&DomainName) -> bool) {
+        self.paths.retain(|_, definitions| {
+            definitions.retain(|domain, _| !leaving(domain));
+            !definitions.is_empty()
+        });
+    }
+
+    fn extend(&mut self, other: Self) {
+        for (path, definitions) in other.paths {
+            self.paths.entry(path).or_default().extend(definitions);
+        }
+    }
+}
+
+/// Every published route by host and path, with the intakes each reaches.
+struct PublishedHosts<T> {
     hosts: HashMap<String, HashMap<String, Arc<EndpointIntakeRoute<T>>>>,
-    /// What each stopping domain published before its stop withdrew it, kept until the stop ends,
-    /// which ends it, or is called off, which publishes it again.
-    withdrawn: BTreeMap<DomainName, WithdrawnRoutes<T>>,
+}
+
+impl<T> Default for PublishedHosts<T> {
+    fn default() -> Self {
+        Self {
+            hosts: HashMap::new(),
+        }
+    }
+}
+
+impl<T> Clone for PublishedHosts<T> {
+    fn clone(&self) -> Self {
+        Self {
+            hosts: self.hosts.clone(),
+        }
+    }
+}
+
+impl<T> PublishedHosts<T> {
+    fn route(&self, host: &str, path: &str) -> Option<&Arc<EndpointIntakeRoute<T>>> {
+        self.hosts.get(host)?.get(path)
+    }
+
+    /// Whether the route of `key` publishes a definition of `domain`.
+    fn declares(&self, key: &HttpRouteKey, domain: &DomainName) -> bool {
+        match self.route(&key.host, &key.path) {
+            Some(route) => route.definitions.contains_key(domain),
+            None => false,
+        }
+    }
+
+    /// Publishes `definitions` as the whole route set of `host`, which reaches no intake yet. A
+    /// host without a definition is not published.
+    fn declare(&mut self, host: &str, definitions: HostDefinitions) {
+        let mut paths = HashMap::with_capacity(definitions.paths.len());
+        for (path, definitions) in definitions.paths {
+            if let Some(route) = EndpointIntakeRoute::declared(definitions) {
+                paths.insert(path, Arc::new(route));
+            }
+        }
+        if paths.is_empty() {
+            self.hosts.remove(host);
+        } else {
+            self.hosts.insert(host.to_owned(), paths);
+        }
+    }
+
+    /// Puts `lifetime` on the route of `key` if the route publishes a definition of its domain.
+    fn attach(&mut self, key: &HttpRouteKey, lifetime: &BoundLifetime<T>) {
+        if !self.declares(key, &lifetime.binding.identity().domain) {
+            return;
+        }
+        if let Some(paths) = self.hosts.get_mut(&key.host)
+            && let Some(route) = paths.get_mut(&key.path)
+        {
+            Arc::make_mut(route)
+                .bindings
+                .insert(lifetime.binding.clone());
+        }
+    }
+
+    /// Takes `lifetime` off every route it is on.
+    fn detach(&mut self, lifetime: &BoundLifetime<T>) {
+        for key in lifetime.keys.iter() {
+            if let Some(paths) = self.hosts.get_mut(&key.host)
+                && let Some(route) = paths.get_mut(&key.path)
+                && route.bindings().contains(&lifetime.binding)
+            {
+                Arc::make_mut(route)
+                    .bindings
+                    .retain(|binding| binding != &lifetime.binding);
+            }
+        }
+    }
+
+    /// Takes every definition and binding of `domain` off the routes.
+    fn withdraw(&mut self, domain: &DomainName) {
+        self.hosts.retain(|_, paths| {
+            paths.retain(|_, route| {
+                if !route.definitions.contains_key(domain) {
+                    return true;
+                }
+                let mut definitions = route.definitions.clone();
+                definitions.remove(domain);
+                let Some(mut remaining) = EndpointIntakeRoute::declared(definitions) else {
+                    return false;
+                };
+                for binding in route.bindings() {
+                    if &binding.identity().domain != domain {
+                        remaining.bindings.insert(binding.clone());
+                    }
+                }
+                *route = Arc::new(remaining);
+                true
+            });
+            !paths.is_empty()
+        });
+    }
+}
+
+/// A lifetime that can still admit a request, with every route its ingestor reads from.
+struct BoundLifetime<T> {
+    binding: EndpointBinding<T>,
+    keys: Arc<[HttpRouteKey]>,
+}
+
+impl<T> Clone for BoundLifetime<T> {
+    fn clone(&self) -> Self {
+        Self {
+            binding: self.binding.clone(),
+            keys: self.keys.clone(),
+        }
+    }
+}
+
+impl<T> BoundLifetime<T> {
+    /// Whether a source that still admits requests for `host` runs under this lifetime.
+    fn answers(&self, host: &str) -> bool {
+        !self.binding.stands_in()
+            && !self.binding.has_ended()
+            && self.keys.iter().any(|key| key.host == host)
+    }
+}
+
+/// A hostname that the domains which give it up go on answering.
+#[derive(Clone)]
+enum HeldHost {
+    /// Every domain here runs the revision, so the hostname switches once its next owners answer.
+    Prepared(HostSwitch),
+    /// A domain here does not run the revision yet, so what the hostname passes to is incomplete.
+    Unprepared,
+}
+
+/// What a held hostname waits for, and what it publishes from then on.
+#[derive(Clone)]
+struct HostSwitch {
+    /// The ingestors that each need a source on the hostname before it switches.
+    awaited: BTreeSet<DomainNodeRef>,
+    /// What the revision declares for the hostname.
+    next: HostDefinitions,
+}
+
+/// The routes of one hostname that stayed as they were when the revision was installed.
+#[derive(Clone, Default)]
+struct KeptRoutes {
+    /// The domains whose routes they are.
+    domains: BTreeSet<DomainName>,
+    /// The ingestors of these domains that the routes do not reach: the ones they did not reach
+    /// before, and the ones the revision brings to the hostname.
+    excluded: BTreeSet<DomainNodeRef>,
+}
+
+/// What the installed revision left as it was, for the hostnames that pass on later and for the
+/// domains that do not run it yet.
+#[derive(Clone, Default)]
+struct HeldHosts {
+    /// The hostnames that pass from one domain to another and did not yet.
+    hosts: BTreeMap<String, HeldHost>,
+    /// The routes that stayed, by hostname.
+    kept: BTreeMap<String, KeptRoutes>,
+    /// The ingestors the revision dropped. They run on only to answer routes that stayed.
+    released: BTreeSet<DomainNodeRef>,
+}
+
+impl HeldHosts {
+    /// Whether a published route of `host` may reach `ingestor`.
+    fn admits(&self, host: &str, ingestor: &DomainNodeRef) -> bool {
+        let excluded = match self.kept.get(host) {
+            Some(kept) if kept.domains.contains(&ingestor.domain) => &kept.excluded,
+            Some(_) | None => &self.released,
+        };
+        !excluded.contains(ingestor)
+    }
+}
+
+/// Whether requests resolve the routes a domain declares.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RouteVisibility {
+    Published,
+    /// The domain is stopping. Its intakes keep their lifetimes for the requests they admitted,
+    /// and the routes keep the stand-ins an ingestor's quiesce left on them.
+    Withheld,
+}
+
+/// The routes one domain's execution declares.
+pub(super) struct DomainRoutes {
+    pub(super) visibility: RouteVisibility,
+    pub(super) definitions: HashMap<HttpRouteKey, RoutedEndpoint>,
+}
+
+/// The endpoint routes of one installed revision.
+#[derive(Default)]
+pub(super) struct RevisionRoutes {
+    pub(super) domains: BTreeMap<DomainName, DomainRoutes>,
+    /// The hostnames that keep their previous owners for now.
+    pub(super) held: BTreeMap<String, HeldHostname>,
+    /// The ingestors that the revision drops, or an earlier one did in a domain that is behind, and
+    /// that go on answering those hostnames.
+    pub(super) released: BTreeSet<DomainNodeRef>,
+    /// What stays as it is because the pass over the domains failed. None once every domain of the
+    /// node runs the revision.
+    pub(super) unfinished: Option<UnfinishedPass>,
+}
+
+impl RevisionRoutes {
+    /// Whether the routes that `domain` has on `host` stay as they are.
+    fn keeps(&self, host: &str, domain: &DomainName) -> bool {
+        if let Some(hostname) = self.held.get(host)
+            && hostname.parties.contains(domain)
+        {
+            return true;
+        }
+        match &self.unfinished {
+            Some(unfinished) => unfinished.keeps(host, domain),
+            None => false,
+        }
+    }
+
+    /// Whether the pass failed before `domain` ran the revision.
+    fn is_behind(&self, domain: &DomainName) -> bool {
+        match &self.unfinished {
+            Some(unfinished) => unfinished.behind.contains(domain),
+            None => false,
+        }
+    }
+
+    /// Whether `domain` declares the route of `key`, published or withheld.
+    fn declares(&self, key: &HttpRouteKey, domain: &DomainName) -> bool {
+        match self.domains.get(domain) {
+            Some(routes) => routes.definitions.contains_key(key),
+            None => false,
+        }
+    }
+
+    /// What requests may resolve of the revision, by hostname.
+    fn published(&self) -> BTreeMap<&str, HostDefinitions> {
+        let mut hosts = BTreeMap::<&str, HostDefinitions>::new();
+        for (domain, routes) in &self.domains {
+            if let RouteVisibility::Withheld = routes.visibility {
+                continue;
+            }
+            for (key, definition) in &routes.definitions {
+                hosts
+                    .entry(&key.host)
+                    .or_default()
+                    .declare(&key.path, domain, definition);
+            }
+        }
+        hosts
+    }
+}
+
+struct EndpointRouteTable<T> {
+    published: PublishedHosts<T>,
+    /// Every lifetime that can still admit a request, by its sequence.
+    lifetimes: BTreeMap<u64, BoundLifetime<T>>,
+    held: HeldHosts,
     installation: RouteTableInstallation,
 }
 
 impl<T> Default for EndpointRouteTable<T> {
     fn default() -> Self {
         Self {
-            hosts: HashMap::new(),
-            withdrawn: BTreeMap::new(),
+            published: PublishedHosts::default(),
+            lifetimes: BTreeMap::new(),
+            held: HeldHosts::default(),
             installation: RouteTableInstallation::default(),
         }
     }
@@ -266,275 +574,213 @@ impl<T> Default for EndpointRouteTable<T> {
 impl<T> Clone for EndpointRouteTable<T> {
     fn clone(&self) -> Self {
         Self {
-            hosts: self.hosts.clone(),
-            withdrawn: self.withdrawn.clone(),
+            published: self.published.clone(),
+            lifetimes: self.lifetimes.clone(),
+            held: self.held.clone(),
             installation: self.installation,
         }
     }
 }
 
-/// The routes a stopping domain published before its stop withdrew them: each route's definition,
-/// and each binding of the domain's ingestors with the route it was bound to. A withdrawn binding
-/// keeps its intake lifetime, so a request it admitted before the stop finishes through it.
-struct WithdrawnRoutes<T> {
-    definitions: HashMap<HttpRouteKey, RoutedEndpoint>,
-    bindings: Vec<WithdrawnBinding<T>>,
-}
-
-impl<T> Default for WithdrawnRoutes<T> {
-    fn default() -> Self {
-        Self {
-            definitions: HashMap::new(),
-            bindings: Vec::new(),
-        }
-    }
-}
-
-impl<T> Clone for WithdrawnRoutes<T> {
-    fn clone(&self) -> Self {
-        Self {
-            definitions: self.definitions.clone(),
-            bindings: self.bindings.clone(),
-        }
-    }
-}
-
-/// A binding of a withdrawn route, with the route it returns to.
-struct WithdrawnBinding<T> {
-    key: HttpRouteKey,
-    binding: EndpointBinding<T>,
-}
-
-impl<T> Clone for WithdrawnBinding<T> {
-    fn clone(&self) -> Self {
-        Self {
-            key: self.key.clone(),
-            binding: self.binding.clone(),
-        }
-    }
-}
-
 impl<T> EndpointRouteTable<T> {
-    fn route(&self, host: &str, path: &str) -> Option<&Arc<EndpointIntakeRoute<T>>> {
-        self.hosts.get(host)?.get(path)
+    /// The table once this node installed `revision`. Every hostname publishes what the revision
+    /// declares, except where [`Self::keep_routes`] leaves the routes of a domain as they are. Every
+    /// lifetime goes on, but a stand-in ends when its domain runs the revision and declares no route
+    /// it was left on any more.
+    fn installing(&self, revision: &RevisionRoutes) -> Self {
+        let mut next = Self {
+            published: PublishedHosts::default(),
+            lifetimes: BTreeMap::new(),
+            held: HeldHosts {
+                released: revision.released.clone(),
+                ..HeldHosts::default()
+            },
+            installation: match revision.unfinished {
+                None => RouteTableInstallation::Installed,
+                // A domain that does not run the revision yet may declare the missing route.
+                Some(_) => self.installation,
+            },
+        };
+        if let Some(unfinished) = &revision.unfinished {
+            for host in unfinished.passing.keys() {
+                next.held.hosts.insert(host.clone(), HeldHost::Unprepared);
+            }
+        }
+        let mut hosts = revision.published();
+        // Routes can stay on a hostname that the revision declares nothing for.
+        for host in self.published.hosts.keys().chain(revision.held.keys()) {
+            hosts.entry(host.as_str()).or_default();
+        }
+        for (host, mut definitions) in hosts {
+            if let Some(hostname) = revision.held.get(host) {
+                let held = match revision.unfinished {
+                    None => HeldHost::Prepared(HostSwitch {
+                        awaited: hostname.awaited.clone(),
+                        next: definitions.clone(),
+                    }),
+                    Some(_) => HeldHost::Unprepared,
+                };
+                next.held.hosts.insert(host.to_owned(), held);
+            }
+            let kept = self.keep_routes(host, revision, &mut definitions);
+            if !kept.domains.is_empty() {
+                next.held.kept.insert(host.to_owned(), kept);
+            }
+            next.published.declare(host, definitions);
+        }
+        for (sequence, lifetime) in &self.lifetimes {
+            let domain = &lifetime.binding.identity().domain;
+            if lifetime.binding.stands_in()
+                && !revision.is_behind(domain)
+                && !lifetime.keys.iter().any(|key| {
+                    next.published.declares(key, domain) || revision.declares(key, domain)
+                })
+            {
+                lifetime.binding.interrupt();
+                continue;
+            }
+            next.register(*sequence, lifetime.clone());
+        }
+        next
     }
 
-    /// Whether any route publishes a definition of `domain`. The scan visits every route once, as
-    /// the cold writers that derive a replacement table do.
-    fn publishes(&self, domain: &DomainName) -> bool {
-        for paths in self.hosts.values() {
-            for route in paths.values() {
-                if route.definitions.contains_key(domain) {
-                    return true;
+    /// Leaves the routes that stay on `host` as they are: puts them into `definitions`, which hold
+    /// what `revision` declares there, in place of everything it declares for their domains. A
+    /// domain whose route the revision declares too serves it as the revision does, since its
+    /// ingestor may start again before the hostname passes on.
+    ///
+    /// The routes go on reaching the ingestors they reached, the ones that answered when the
+    /// revision was planned and start again since included, and none that the revision brings to the
+    /// hostname.
+    fn keep_routes(
+        &self,
+        host: &str,
+        revision: &RevisionRoutes,
+        definitions: &mut HostDefinitions,
+    ) -> KeptRoutes {
+        let mut kept = KeptRoutes::default();
+        let mut answering = BTreeSet::new();
+        let mut staying = HostDefinitions::default();
+        if let Some(paths) = self.published.hosts.get(host) {
+            for (path, route) in paths {
+                for (domain, previous) in &route.definitions {
+                    if !revision.keeps(host, domain) {
+                        continue;
+                    }
+                    let definition = match definitions.definition(path, domain) {
+                        Some(next)
+                            if next.kind.endpoint_type() == previous.kind.endpoint_type() =>
+                        {
+                            next
+                        }
+                        Some(_) | None => previous,
+                    };
+                    staying.declare(path, domain, definition);
+                    kept.domains.insert(domain.clone());
+                }
+                for binding in route.bindings() {
+                    answering.insert(binding.identity());
                 }
             }
         }
-        false
-    }
-
-    /// Publishes `definition` of `domain` on the route of `key`, creating the route where no domain
-    /// publishes it yet.
-    fn insert_definition(
-        &mut self,
-        domain: &DomainName,
-        key: &HttpRouteKey,
-        definition: &RoutedEndpoint,
-    ) {
-        let paths = self.hosts.entry(key.host.clone()).or_default();
-        if let Some(route) = paths.get_mut(&key.path) {
-            let route = Arc::make_mut(route);
-            route.definitions.insert(domain.clone(), definition.clone());
-            route.select_definition();
-        } else {
-            paths.insert(
-                key.path.clone(),
-                Arc::new(EndpointIntakeRoute {
-                    definitions: BTreeMap::from([(domain.clone(), definition.clone())]),
-                    selected: definition.clone(),
-                    bindings: SortedVec::new(),
-                }),
-            );
-        }
-    }
-
-    /// Moves what `domain` publishes out of the routes into its withdrawn routes. Each of its
-    /// bindings keeps its intake lifetime.
-    fn withdraw(&mut self, domain: &DomainName) {
-        let mut withdrawn = self.withdrawn.remove(domain).unwrap_or_default();
-        self.hosts.retain(|host, paths| {
-            paths.retain(|path, route| {
-                let Some(definition) = route.definitions.get(domain) else {
-                    return true;
-                };
-                let key = HttpRouteKey {
-                    host: host.clone(),
-                    path: path.clone(),
-                };
-                withdrawn
-                    .definitions
-                    .insert(key.clone(), definition.clone());
-                let route = Arc::make_mut(route);
-                route.definitions.remove(domain);
-                route.bindings.retain(|binding| {
-                    if &binding.identity().domain != domain {
-                        return true;
-                    }
-                    withdrawn.bindings.push(WithdrawnBinding {
-                        key: key.clone(),
-                        binding: binding.clone(),
-                    });
-                    false
-                });
-                if route.definitions.is_empty() {
-                    return false;
+        definitions.withdraw(|domain| revision.keeps(host, domain));
+        definitions.extend(staying);
+        if let Some(hostname) = revision.held.get(host) {
+            for ingestor in &hostname.awaited {
+                if !hostname.serving.contains(ingestor) && !answering.contains(ingestor) {
+                    kept.excluded.insert(ingestor.clone());
                 }
-                route.select_definition();
-                true
-            });
-            !paths.is_empty()
-        });
-        self.withdrawn.insert(domain.clone(), withdrawn);
+            }
+        }
+        let mut excluded = self.held.released.iter().collect::<BTreeSet<_>>();
+        if let Some(before) = self.held.kept.get(host) {
+            excluded.extend(&before.excluded);
+        }
+        for ingestor in excluded {
+            if kept.domains.contains(&ingestor.domain) && !self.held.admits(host, ingestor) {
+                kept.excluded.insert(ingestor.clone());
+            }
+        }
+        kept
     }
 
-    /// Publishes again what `domain` published before its stop withdrew it, with each binding whose
-    /// intake lifetime goes on, in its place among the route's bindings.
-    fn restore(&mut self, domain: &DomainName) {
-        let Some(withdrawn) = self.withdrawn.remove(domain) else {
+    /// Keeps `lifetime` and puts it on every published route that may reach it.
+    fn register(&mut self, sequence: u64, lifetime: BoundLifetime<T>) {
+        for key in lifetime.keys.iter() {
+            if self.held.admits(&key.host, lifetime.binding.identity()) {
+                self.published.attach(key, &lifetime);
+            }
+        }
+        self.lifetimes.insert(sequence, lifetime);
+    }
+
+    /// Takes the lifetime of `binding` out of the table and off its routes, and returns it if the
+    /// table still held it.
+    fn deregister(&mut self, binding: &EndpointBinding<T>) -> Option<BoundLifetime<T>> {
+        let lifetime = self.lifetimes.remove(&binding.inner.sequence)?;
+        self.published.detach(&lifetime);
+        Some(lifetime)
+    }
+
+    /// Takes every lifetime `ending` selects out of the table and off its routes, and returns them
+    /// without ending them.
+    fn deregister_each(
+        &mut self,
+        ending: impl Fn(&EndpointBinding<T>) -> bool,
+    ) -> Vec<BoundLifetime<T>> {
+        let mut taken = Vec::new();
+        self.lifetimes.retain(|_, lifetime| {
+            if !ending(&lifetime.binding) {
+                return true;
+            }
+            taken.push(lifetime.clone());
+            false
+        });
+        for lifetime in &taken {
+            self.published.detach(lifetime);
+        }
+        taken
+    }
+
+    /// The held hostnames whose next owners all answer on this node.
+    fn ready_hosts(&self) -> BTreeSet<String> {
+        let mut ready = BTreeSet::new();
+        for (host, held) in &self.held.hosts {
+            let HeldHost::Prepared(switch) = held else {
+                continue;
+            };
+            let mut answering = BTreeSet::new();
+            for lifetime in self.lifetimes.values() {
+                if lifetime.answers(host) {
+                    answering.insert(lifetime.binding.identity());
+                }
+            }
+            if switch
+                .awaited
+                .iter()
+                .all(|ingestor| answering.contains(ingestor))
+            {
+                ready.insert(host.clone());
+            }
+        }
+        ready
+    }
+
+    /// Publishes what the revision declares for `host`, which [`Self::ready_hosts`] named, with the
+    /// intakes that answer it.
+    fn switch(&mut self, host: &str) {
+        let Some(HeldHost::Prepared(switch)) = self.held.hosts.remove(host) else {
             return;
         };
-        for (key, definition) in &withdrawn.definitions {
-            self.insert_definition(domain, key, definition);
-        }
-        for withdrawn_binding in withdrawn.bindings {
-            if withdrawn_binding.binding.has_ended() {
-                continue;
-            }
-            let Some(paths) = self.hosts.get_mut(&withdrawn_binding.key.host) else {
-                continue;
-            };
-            let Some(route) = paths.get_mut(&withdrawn_binding.key.path) else {
-                continue;
-            };
-            Arc::make_mut(route)
-                .bindings
-                .insert(withdrawn_binding.binding);
-        }
-    }
-
-    /// Whether a route or the withdrawn routes hold a stand-in of `identity`. The scan visits every
-    /// route once, as the cold writers that derive a replacement table do.
-    fn has_stand_in(&self, identity: &DomainNodeRef) -> bool {
-        self.hosts.values().any(|paths| {
-            paths.values().any(|route| {
-                route
-                    .bindings
-                    .iter()
-                    .any(|binding| binding.stands_in_for(identity))
-            })
-        }) || self
-            .withdrawn
-            .get(&identity.domain)
-            .is_some_and(|withdrawn| {
-                withdrawn
-                    .bindings
-                    .iter()
-                    .any(|withdrawn_binding| withdrawn_binding.binding.stands_in_for(identity))
-            })
-    }
-
-    /// Takes every stand-in of `identity` off the routes and out of the withdrawn routes, and
-    /// returns them without ending them.
-    fn take_stand_ins(&mut self, identity: &DomainNodeRef) -> Vec<EndpointBinding<T>> {
-        let mut taken = Vec::new();
-        for paths in self.hosts.values_mut() {
-            for route in paths.values_mut() {
-                if !route
-                    .bindings
-                    .iter()
-                    .any(|binding| binding.stands_in_for(identity))
-                {
-                    continue;
+        self.held.kept.remove(host);
+        self.published.declare(host, switch.next);
+        for lifetime in self.lifetimes.values() {
+            for key in lifetime.keys.iter() {
+                if key.host == host && self.held.admits(host, lifetime.binding.identity()) {
+                    self.published.attach(key, lifetime);
                 }
-                Arc::make_mut(route).bindings.retain(|binding| {
-                    if binding.stands_in_for(identity) {
-                        taken.push(binding.clone());
-                        return false;
-                    }
-                    true
-                });
             }
         }
-        if let Some(withdrawn) = self.withdrawn.get_mut(&identity.domain) {
-            withdrawn.bindings.retain(|withdrawn_binding| {
-                if withdrawn_binding.binding.stands_in_for(identity) {
-                    taken.push(withdrawn_binding.binding.clone());
-                    return false;
-                }
-                true
-            });
-        }
-        taken
-    }
-
-    /// Takes every stand-in of `domain`'s ingestors off the routes, with the route each was on.
-    fn take_domain_stand_ins(
-        &mut self,
-        domain: &DomainName,
-    ) -> Vec<(HttpRouteKey, EndpointBinding<T>)> {
-        let mut taken = Vec::new();
-        for (host, paths) in &mut self.hosts {
-            for (path, route) in paths.iter_mut() {
-                let stands_in = |binding: &EndpointBinding<T>| {
-                    binding.stands_in() && &binding.identity().domain == domain
-                };
-                if !route.bindings.iter().any(stands_in) {
-                    continue;
-                }
-                let key = HttpRouteKey {
-                    host: host.clone(),
-                    path: path.clone(),
-                };
-                Arc::make_mut(route).bindings.retain(|binding| {
-                    if stands_in(binding) {
-                        taken.push((key.clone(), binding.clone()));
-                        return false;
-                    }
-                    true
-                });
-            }
-        }
-        taken
-    }
-
-    fn remove_domain(&mut self, domain: &DomainName) {
-        // A domain whose stop withdrew its routes ends them with every lifetime bound to them.
-        if let Some(withdrawn) = self.withdrawn.remove(domain) {
-            for withdrawn_binding in &withdrawn.bindings {
-                withdrawn_binding.binding.interrupt();
-            }
-        }
-        self.hosts.retain(|_, paths| {
-            paths.retain(|_, route| {
-                if !route.definitions.contains_key(domain) {
-                    return true;
-                }
-                let route = Arc::make_mut(route);
-                route.definitions.remove(domain);
-                route.bindings.retain(|binding| {
-                    if &binding.identity().domain == domain {
-                        binding.interrupt();
-                        return false;
-                    }
-                    true
-                });
-                if route.definitions.is_empty() {
-                    return false;
-                }
-                route.select_definition();
-                true
-            });
-            !paths.is_empty()
-        });
     }
 }
 
@@ -564,7 +810,7 @@ impl<T> EndpointIntakeRoutes<T> {
         path: &str,
     ) -> EndpointResolution<Arc<EndpointIntakeRoute<T>>> {
         let current = self.current.load();
-        if let Some(route) = current.route(&normalize_http_host(host), path) {
+        if let Some(route) = current.published.route(&normalize_http_host(host), path) {
             return EndpointResolution::Routed(route.clone());
         }
         match current.installation {
@@ -573,83 +819,142 @@ impl<T> EndpointIntakeRoutes<T> {
         }
     }
 
-    /// Records that a revision installed every domain's routes, after which a missing route is
-    /// one that no domain publishes.
-    pub(super) fn mark_installed(&self) {
-        if let RouteTableInstallation::Installed = self.current.load().installation {
+    /// Publishes every route of an installed `revision` in one step, after which a missing route is
+    /// one that no domain publishes. A held hostname keeps the routes it had until
+    /// [`Self::switch`]. After a pass that failed, what the revision's
+    /// [`UnfinishedPass`] names stays as it is, and only an earlier revision that every domain ran
+    /// makes a missing route final.
+    pub(super) fn install_revision(&self, revision: &RevisionRoutes) {
+        self.current.rcu(|current| current.installing(revision));
+    }
+
+    /// The ingestors with a source on a route of each published hostname.
+    pub(super) fn serving_ingestors(&self) -> BTreeMap<String, BTreeSet<DomainNodeRef>> {
+        let current = self.current.load();
+        let mut serving = BTreeMap::new();
+        for (host, paths) in &current.published.hosts {
+            let mut ingestors = BTreeSet::new();
+            for route in paths.values() {
+                for binding in route.bindings() {
+                    if !binding.stands_in() && !binding.has_ended() {
+                        ingestors.insert(binding.identity().clone());
+                    }
+                }
+            }
+            if !ingestors.is_empty() {
+                serving.insert(host.clone(), ingestors);
+            }
+        }
+        serving
+    }
+
+    /// The domains with a route on each published hostname.
+    pub(super) fn publishing_domains(&self) -> BTreeMap<String, BTreeSet<DomainName>> {
+        let current = self.current.load();
+        let mut publishing = BTreeMap::new();
+        for (host, paths) in &current.published.hosts {
+            let mut domains = BTreeSet::new();
+            for route in paths.values() {
+                domains.extend(route.definitions.keys().cloned());
+            }
+            publishing.insert(host.clone(), domains);
+        }
+        publishing
+    }
+
+    /// The hostnames whose routes are still the ones of the domains that give them up. A hostname
+    /// that lost every route since, with a domain that failed, is none of them.
+    pub(super) fn held_hosts(&self) -> BTreeSet<String> {
+        let current = self.current.load();
+        let mut held = BTreeSet::new();
+        for host in current.held.hosts.keys() {
+            if current.published.hosts.contains_key(host) {
+                held.insert(host.clone());
+            }
+        }
+        held
+    }
+
+    /// Every ingestor a held hostname waits for.
+    pub(super) fn awaited_ingestors(&self) -> BTreeSet<DomainNodeRef> {
+        let current = self.current.load();
+        let mut awaited = BTreeSet::new();
+        for held in current.held.hosts.values() {
+            if let HeldHost::Prepared(switch) = held {
+                awaited.extend(switch.awaited.iter().cloned());
+            }
+        }
+        awaited
+    }
+
+    /// Hands every held hostname whose next owners all answer over to them, in one publication, and
+    /// returns those hostnames. A request that resolved a route before keeps the intakes it found
+    /// there.
+    pub(super) fn switch(&self) -> BTreeSet<String> {
+        let mut switched = self.current.load().ready_hosts();
+        if switched.is_empty() {
+            return switched;
+        }
+        self.current.rcu(|current| {
+            switched = current.ready_hosts();
+            let mut next = current.as_ref().clone();
+            for host in &switched {
+                next.switch(host);
+            }
+            next
+        });
+        switched
+    }
+
+    /// Ends every lifetime of `domain`, whose execution stops for good, and leaves its routes to
+    /// the revision that drops them with everything else it changes.
+    pub(super) fn end_domain(&self, domain: &DomainName) {
+        self.end_each(|binding| &binding.identity().domain == domain);
+    }
+
+    /// Ends every source of `domain` that outlived the execution it belongs to, which another
+    /// execution replaces. A stand-in goes on until its ingestor's next source binds.
+    pub(super) fn end_sources(&self, domain: &DomainName) {
+        self.end_each(|binding| !binding.stands_in() && &binding.identity().domain == domain);
+    }
+
+    /// Ends every stand-in of `identity` and withdraws it, once the ingestor's quiesce they admit
+    /// into is gone.
+    pub(super) fn end_stand_ins(&self, identity: &DomainNodeRef) {
+        self.end_each(|binding| binding.stands_in_for(identity));
+    }
+
+    fn end_each(&self, ending: impl Fn(&EndpointBinding<T>) -> bool) {
+        let current = self.current.load();
+        if !current
+            .lifetimes
+            .values()
+            .any(|lifetime| ending(&lifetime.binding))
+        {
             return;
         }
         self.current.rcu(|current| {
             let mut next = current.as_ref().clone();
-            next.installation = RouteTableInstallation::Installed;
-            next
-        });
-    }
-
-    /// Replaces every definition `domain` publishes with `definitions` and ends the lifetimes bound
-    /// to its routes. A stand-in of one of its ingestors stays on a route the domain still
-    /// publishes, so a request keeps following that ingestor's quiesce until its next source binds;
-    /// one whose route the domain no longer publishes ends.
-    pub(super) fn replace_domain(
-        &self,
-        domain: &DomainName,
-        definitions: Vec<(HttpRouteKey, RoutedEndpoint)>,
-    ) {
-        self.current.rcu(|current| {
-            let mut next = current.as_ref().clone();
-            let stand_ins = next.take_domain_stand_ins(domain);
-            next.remove_domain(domain);
-            for (key, definition) in &definitions {
-                next.insert_definition(domain, key, definition);
-            }
-            for (key, stand_in) in stand_ins {
-                match next
-                    .hosts
-                    .get_mut(&key.host)
-                    .and_then(|paths| paths.get_mut(&key.path))
-                {
-                    Some(route) if route.definitions.contains_key(domain) => {
-                        Arc::make_mut(route).bindings.insert(stand_in);
-                    }
-                    Some(_) | None => stand_in.interrupt(),
-                }
+            for lifetime in next.deregister_each(&ending) {
+                lifetime.binding.interrupt();
             }
             next
         });
     }
 
+    /// Withdraws every route of `domain` and ends every lifetime bound to them.
     pub(super) fn withdraw_domain(&self, domain: &DomainName) {
         self.current.rcu(|current| {
             let mut next = current.as_ref().clone();
-            next.remove_domain(domain);
-            next
-        });
-    }
-
-    /// Withdraws every route a stopping `domain` publishes, so a request that arrives later finds
-    /// none. Each binding of the domain's ingestors keeps its intake lifetime: a request admitted
-    /// before the stop finishes through the intake it borrowed, and the stop's teardown or its
-    /// calling off decides what follows.
-    pub(super) fn withdraw_stopping_domain(&self, domain: &DomainName) {
-        if !self.current.load().publishes(domain) {
-            return;
-        }
-        self.current.rcu(|current| {
-            let mut next = current.as_ref().clone();
-            next.withdraw(domain);
-            next
-        });
-    }
-
-    /// Publishes again every route a called-off stop of `domain` withdrew, with the bindings whose
-    /// intake lifetime goes on.
-    pub(super) fn restore_withdrawn_domain(&self, domain: &DomainName) {
-        if !self.current.load().withdrawn.contains_key(domain) {
-            return;
-        }
-        self.current.rcu(|current| {
-            let mut next = current.as_ref().clone();
-            next.restore(domain);
+            for lifetime in next.deregister_each(|binding| &binding.identity().domain == domain) {
+                lifetime.binding.interrupt();
+            }
+            next.published.withdraw(domain);
+            for held in next.held.hosts.values_mut() {
+                if let HeldHost::Prepared(switch) = held {
+                    switch.next.withdraw(|leaving| leaving == domain);
+                }
+            }
             next
         });
     }
@@ -669,9 +974,11 @@ impl<T> EndpointIntakeRoutes<T> {
         }
     }
 
-    /// Binds `intake` of `identity` to every route of `keys` its domain publishes. A source binding
-    /// replaces every stand-in of its identity, without ending them: a request that still holds
-    /// one keeps reaching the quiesce, whose payloads this source's replay delivers.
+    /// Binds `intake` of `identity`, which reads from every route of `keys`: from each its domain
+    /// publishes now, and from each a later publication brings. A hostname that is held for its next
+    /// owners reaches a source of one of them only once it switches. A source replaces every
+    /// stand-in of its identity, without ending them: a request that still holds one keeps reaching
+    /// the quiesce, whose payloads this source's replay delivers.
     pub(super) fn bind(
         &self,
         identity: DomainNodeRef,
@@ -679,48 +986,27 @@ impl<T> EndpointIntakeRoutes<T> {
         keys: &[HttpRouteKey],
     ) -> EndpointBinding<T> {
         let binding = self.lifetime(identity, intake, false);
+        let lifetime = BoundLifetime {
+            binding: binding.clone(),
+            keys: Arc::from(keys.to_vec()),
+        };
         self.current.rcu(|current| {
             let mut next = current.as_ref().clone();
-            next.take_stand_ins(binding.identity());
-            // A binding of a domain whose stop withdrew its routes waits with them, and is published
-            // with them if the stop is called off.
-            if let Some(withdrawn) = next.withdrawn.get_mut(&binding.identity().domain) {
-                for key in keys {
-                    if withdrawn.definitions.contains_key(key) {
-                        withdrawn.bindings.push(WithdrawnBinding {
-                            key: key.clone(),
-                            binding: binding.clone(),
-                        });
-                    }
-                }
-                return next;
-            }
-            for key in keys {
-                let Some(paths) = next.hosts.get_mut(&key.host) else {
-                    continue;
-                };
-                let Some(route) = paths.get_mut(&key.path) else {
-                    continue;
-                };
-                if route.definitions.contains_key(&binding.identity().domain) {
-                    Arc::make_mut(route).bindings.insert(binding.clone());
-                }
-            }
+            next.deregister_each(|candidate| candidate.stands_in_for(binding.identity()));
+            next.register(binding.inner.sequence, lifetime.clone());
             next
         });
         binding
     }
 
     /// Ends `binding`, whose source stops while its ingestor's quiesce is engaged, and puts a
-    /// stand-in that admits through `stand_in` in its place on every route of `keys` it was bound
-    /// to, and among its domain's withdrawn routes, in one publication, and returns the stand-in.
-    /// The stand-in is named as `binding`'s successor before `binding` closes, so a request that
-    /// still holds `binding` reaches it.
+    /// stand-in that admits through `stand_in` in its place on every route it reads from, in one
+    /// publication, and returns the stand-in. The stand-in is named as `binding`'s successor before
+    /// `binding` closes, so a request that still holds `binding` reaches it.
     pub(super) fn hand_over(
         &self,
         binding: &EndpointBinding<T>,
         stand_in: T,
-        keys: &[HttpRouteKey],
     ) -> EndpointBinding<T> {
         let stand_in = self.lifetime(binding.identity().clone(), stand_in, true);
         binding
@@ -730,112 +1016,50 @@ impl<T> EndpointIntakeRoutes<T> {
         binding.close_admission();
         self.current.rcu(|current| {
             let mut next = current.as_ref().clone();
-            for key in keys {
-                let Some(route) = next
-                    .hosts
-                    .get_mut(&key.host)
-                    .and_then(|paths| paths.get_mut(&key.path))
-                else {
-                    continue;
-                };
-                if !route
-                    .bindings
-                    .iter()
-                    .any(|candidate| Arc::ptr_eq(&candidate.inner, &binding.inner))
-                {
-                    continue;
-                }
-                // A newer source of the same ingestor that bound first keeps the route to itself,
-                // so no request reaches both; a request that still holds `binding` reaches the
-                // stand-in, whose quiesce that source replays.
-                let newer = route
-                    .bindings
-                    .iter()
-                    .any(|candidate| candidate.is_other_source_of(binding));
-                let route = Arc::make_mut(route);
-                route
-                    .bindings
-                    .retain(|candidate| !Arc::ptr_eq(&candidate.inner, &binding.inner));
+            // A lifetime its domain's teardown already took out of the table leaves nothing behind.
+            let Some(ended) = next.deregister(binding) else {
+                return next;
+            };
+            // A newer source of the same ingestor that bound first keeps its routes to itself, so
+            // no request reaches both; a request that still holds `binding` reaches the stand-in,
+            // whose quiesce that source replays.
+            let mut keys = Vec::new();
+            for key in ended.keys.iter() {
+                let newer = next.lifetimes.values().any(|candidate| {
+                    candidate.binding.is_other_source_of(binding) && candidate.keys.contains(key)
+                });
                 if !newer {
-                    route.bindings.insert(stand_in.clone());
+                    keys.push(key.clone());
                 }
             }
-            if let Some(withdrawn) = next.withdrawn.get_mut(&binding.identity().domain) {
-                let newer: Vec<HttpRouteKey> = withdrawn
-                    .bindings
-                    .iter()
-                    .filter(|withdrawn_binding| {
-                        withdrawn_binding.binding.is_other_source_of(binding)
-                    })
-                    .map(|withdrawn_binding| withdrawn_binding.key.clone())
-                    .collect();
-                withdrawn.bindings.retain_mut(|withdrawn_binding| {
-                    if !Arc::ptr_eq(&withdrawn_binding.binding.inner, &binding.inner) {
-                        return true;
-                    }
-                    withdrawn_binding.binding = stand_in.clone();
-                    !newer.contains(&withdrawn_binding.key)
-                });
+            if !keys.is_empty() {
+                next.register(
+                    stand_in.inner.sequence,
+                    BoundLifetime {
+                        binding: stand_in.clone(),
+                        keys: Arc::from(keys),
+                    },
+                );
             }
             next
         });
         stand_in
     }
 
-    /// Ends every stand-in of `identity` and withdraws it, once the ingestor's quiesce they admit
-    /// into is gone.
-    pub(super) fn end_stand_ins(&self, identity: &DomainNodeRef) {
-        if !self.current.load().has_stand_in(identity) {
-            return;
-        }
-        self.current.rcu(|current| {
-            let mut next = current.as_ref().clone();
-            for stand_in in next.take_stand_ins(identity) {
-                stand_in.interrupt();
-            }
-            next
-        });
-    }
-
-    pub(super) fn unbind(&self, binding: &EndpointBinding<T>, keys: &[HttpRouteKey]) {
+    pub(super) fn unbind(&self, binding: &EndpointBinding<T>) {
         // End admission first, including through route allocations retained by connections.
         binding.close_admission();
         self.current.rcu(|current| {
             let mut next = current.as_ref().clone();
-            for key in keys {
-                let Some(paths) = next.hosts.get_mut(&key.host) else {
-                    continue;
-                };
-                let Some(route) = paths.get_mut(&key.path) else {
-                    continue;
-                };
-                Arc::make_mut(route)
-                    .bindings
-                    .retain(|candidate| !Arc::ptr_eq(&candidate.inner, &binding.inner));
-            }
-            // A binding its domain's stop withdrew is never published again once it ended.
-            if let Some(withdrawn) = next.withdrawn.get_mut(&binding.identity().domain) {
-                withdrawn
-                    .bindings
-                    .retain(|candidate| !Arc::ptr_eq(&candidate.binding.inner, &binding.inner));
-            }
+            next.deregister(binding);
             next
         });
     }
 
     pub(super) fn clear(&self) {
         self.current.rcu(|current| {
-            for paths in current.hosts.values() {
-                for route in paths.values() {
-                    for binding in route.bindings() {
-                        binding.interrupt();
-                    }
-                }
-            }
-            for withdrawn in current.withdrawn.values() {
-                for withdrawn_binding in &withdrawn.bindings {
-                    withdrawn_binding.binding.interrupt();
-                }
+            for lifetime in current.lifetimes.values() {
+                lifetime.binding.interrupt();
             }
             EndpointRouteTable::default()
         });
@@ -845,6 +1069,10 @@ impl<T> EndpointIntakeRoutes<T> {
 #[cfg(test)]
 #[path = "endpoint_route_table_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "endpoint_route_table_properties.rs"]
+mod properties;
 
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "endpoint_route_table_shuttle_tests.rs"]
