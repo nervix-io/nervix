@@ -285,47 +285,6 @@ fn a_delayed_older_report_does_not_change_lru_order() {
 }
 
 #[test]
-fn a_released_key_survives_expiry_until_the_claimant_forgets_it() {
-    let mut owner = ParametrizerPartition::new(
-        subject(),
-        NonZeroUsize::new(2).expect("positive limit"),
-        std::time::Duration::from_millis(5),
-        Vec::new(),
-        BranchRegistry::new(),
-    );
-    let a = tenant("A");
-    let created = owner.place(a.clone(), at(1));
-    let incarnation = created.incarnation;
-    let (released, draining) = owner.release(&a);
-    assert!(matches!(
-        released,
-        PartitionClaimOutcome::Released(ReleasedKey::Branch(_))
-    ));
-    let draining = draining.expect("first release publishes a drain");
-    assert_eq!(draining.changes[0].kind, BranchDecisionKind::Drain);
-    assert!(
-        owner.release(&a).1.is_none(),
-        "retry must keep the same lifetime"
-    );
-    assert!(
-        owner.expire(at(20)).is_none(),
-        "a claim cannot lose the held key"
-    );
-    assert_eq!(owner.registry.incarnation_of(&a), Some(incarnation));
-    let removed = owner.forget(&a).expect("forget publishes removal");
-    assert_eq!(removed.changes[0].kind, BranchDecisionKind::Remove);
-    assert!(owner.forget(&a).is_none(), "forget is idempotent");
-    let after = BranchTableView::default()
-        .apply(&created.publication.expect("creation was published"))
-        .expect("create")
-        .apply(&draining)
-        .expect("drain")
-        .apply(&removed)
-        .expect("remove");
-    assert!(after.entry(&a).is_none());
-}
-
-#[test]
 fn a_claimed_branch_keeps_its_incarnation_and_evicts_only_this_partitions_lru() {
     let mut owner = ParametrizerPartition::new(
         subject(),

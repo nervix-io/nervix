@@ -36,8 +36,8 @@ use nervix_interconnect::{
     UnitPartitionHoldings,
 };
 use nervix_models::{
-    BranchKeyFingerprint, DomainName, DomainNodeRef, DomainNodeUnitRef, ModelKind, NodeUnitRef,
-    ParametrizerName, PartitionEpochNumber, RelayName, Unit, UnitPartitionCounts,
+    BranchKeyFingerprint, DomainName, DomainNodeUnitRef, ModelKind, NodeUnitRef, ParametrizerName,
+    PartitionEpochNumber, RelayName, Unit, UnitPartitionCounts,
 };
 use nervix_primitives::{
     collections::DashMap,
@@ -728,21 +728,15 @@ impl Runtime {
             .holdings_in(domain, parametrizer, epoch)
     }
 
-    /// One page of the keys `holder` holds in `epoch` that the current count places in
-    /// `claimant`, after `after`, with at most `limit` keys. `None` when this node publishes no
-    /// holdings of `holder` in that epoch.
-    pub(crate) fn partition_catalog_page(
+    /// One page of the keys `published` holds that the current count places in `claimant`, after
+    /// `after`, with at most `limit` keys.
+    fn partition_catalog_page(
         &self,
-        holder: &DomainNodeUnitRef,
-        epoch: PartitionEpochNumber,
+        published: &UnitHoldings,
         claimant: Unit,
         after: Option<BranchKeyFingerprint>,
         limit: usize,
-    ) -> Option<PartitionCatalogShard> {
-        let published = self.inner.partition_holdings.get(holder)?;
-        if published.epoch != epoch {
-            return None;
-        }
+    ) -> PartitionCatalogShard {
         let mut keys = Vec::new();
         let frame_bytes = PartitionTransitionRequest::CLASS.payload_limit(self.executor());
         let mut budget = super::branch_key::BranchKeyPageBudget::new(
@@ -773,7 +767,32 @@ impl Runtime {
                 key: fields,
             });
         }
-        Some(PartitionCatalogShard { keys, next })
+        PartitionCatalogShard { keys, next }
+    }
+
+    /// What the unit `claim` asks publishes here in the claimant's epoch, or nothing once the unit
+    /// is a partition whose owner left that epoch's transition, which holds no key for any claimant.
+    async fn holdings_for_claimant(
+        &self,
+        claim: &PartitionClaimSubject,
+    ) -> Result<Option<StdArc<UnitHoldings>>, RemoteOperationFailure> {
+        let unit =
+            DomainNodeUnitRef::new(claim.entity.clone().in_domain(&claim.domain), claim.holder);
+        match self.inner.partition_holdings.get(&unit) {
+            Some(published) if published.epoch == claim.epoch => return Ok(Some(published)),
+            Some(_) => {}
+            None => {
+                if self.partition_owner_left_transition(claim).await {
+                    return Ok(None);
+                }
+            }
+        }
+        Err(RemoteOperationFailure::not_ready(
+            RemoteOperationSubject::Entity {
+                domain: claim.domain.clone(),
+                entity: claim.entity.clone(),
+            },
+        ))
     }
 }
 
@@ -788,26 +807,9 @@ impl Runtime {
                 subject,
                 fingerprint,
             } => {
-                let unit = DomainNodeUnitRef::new(
-                    subject.entity.clone().in_domain(&subject.domain),
-                    subject.holder,
-                );
-                let Some(holdings) = self.inner.partition_holdings.get(&unit) else {
-                    return Err(RemoteOperationFailure::not_ready(
-                        RemoteOperationSubject::Entity {
-                            domain: subject.domain,
-                            entity: subject.entity,
-                        },
-                    ));
+                let Some(holdings) = self.holdings_for_claimant(&subject).await? else {
+                    return Ok(PartitionTransitionAnswer::Located(None));
                 };
-                if holdings.epoch != subject.epoch {
-                    return Err(RemoteOperationFailure::not_ready(
-                        RemoteOperationSubject::Entity {
-                            domain: subject.domain,
-                            entity: subject.entity,
-                        },
-                    ));
-                }
                 Ok(PartitionTransitionAnswer::Located(
                     holdings.misplaced.get(&fingerprint).map(|held| {
                         nervix_interconnect::PartitionKeyLocation {
@@ -817,14 +819,14 @@ impl Runtime {
                 ))
             }
             PartitionTransitionRequest::CatalogShard { subject, after } => {
-                let holder = DomainNodeUnitRef::new(
-                    DomainNodeRef::node_in(
-                        subject.domain.clone(),
-                        subject.entity.kind,
-                        subject.entity.identifier.clone(),
-                    ),
-                    subject.holder,
-                );
+                let Some(holdings) = self.holdings_for_claimant(&subject).await? else {
+                    return Ok(PartitionTransitionAnswer::CatalogShard(
+                        PartitionCatalogShard {
+                            keys: Vec::new(),
+                            next: None,
+                        },
+                    ));
+                };
                 let bytes = PartitionTransitionRequest::CLASS.payload_limit(self.executor());
                 let page = super::branch_key::BranchKeyPageBudget::new(
                     bytes,
@@ -832,21 +834,9 @@ impl Runtime {
                 )
                 .entries()
                 .get();
-                match self.partition_catalog_page(
-                    &holder,
-                    subject.epoch,
-                    subject.claimant,
-                    after,
-                    page,
-                ) {
-                    Some(shard) => Ok(PartitionTransitionAnswer::CatalogShard(shard)),
-                    None => Err(RemoteOperationFailure::not_ready(
-                        RemoteOperationSubject::Entity {
-                            domain: subject.domain,
-                            entity: subject.entity,
-                        },
-                    )),
-                }
+                Ok(PartitionTransitionAnswer::CatalogShard(
+                    self.partition_catalog_page(&holdings, subject.claimant, after, page),
+                ))
             }
             PartitionTransitionRequest::Claim { subject, key, step } => {
                 let outcome = self.answer_partition_claim(subject, key, step).await?;
