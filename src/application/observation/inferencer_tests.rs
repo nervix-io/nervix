@@ -28,6 +28,7 @@ fn summary() -> InferencerStateSummary {
         state_bytes: 16,
         sessions: 2,
         session_bytes: 4096,
+        run_bytes: 512,
         published_revision: Some(7),
         persisted_revision: Some(6),
         replicas: vec![InferencerReplicaProgress {
@@ -56,6 +57,7 @@ fn a_single_unit_reports_its_owner_counts_and_progress_without_a_label() {
             "private state bytes: 16",
             "sessions: 2",
             "session bytes: 4096",
+            "run bytes: 512",
             "published revision: 7",
             "persisted revision: 6",
             "replica node-2 replicated revision: 5",
@@ -83,6 +85,7 @@ fn a_partition_prefixes_every_line_with_its_partition() {
             "partition 3 private state bytes: 16",
             "partition 3 sessions: 2",
             "partition 3 session bytes: 4096",
+            "partition 3 run bytes: 512",
             "partition 3 published revision: 7",
             "partition 3 persisted revision: 6",
             "partition 3 replica node-2 replicated revision: 5",
@@ -110,6 +113,7 @@ fn a_unit_whose_owner_cannot_answer_reports_the_refusal_in_place_of_each_count()
             "partition 1 private state bytes: unavailable (owner_unavailable)",
             "partition 1 sessions: unavailable (owner_unavailable)",
             "partition 1 session bytes: unavailable (owner_unavailable)",
+            "partition 1 run bytes: unavailable (owner_unavailable)",
             "partition 1 published revision: unavailable (owner_unavailable)",
             "partition 1 persisted revision: unavailable (owner_unavailable)",
             "partition 1 replica node-1 replicated revision: unavailable (owner_unavailable)",
@@ -138,6 +142,7 @@ fn a_unit_without_an_owner_writes_a_dash_and_reports_its_counts_as_unavailable()
             "private state bytes: unavailable (owner_unavailable)",
             "sessions: unavailable (owner_unavailable)",
             "session bytes: unavailable (owner_unavailable)",
+            "run bytes: unavailable (owner_unavailable)",
             "published revision: unavailable (owner_unavailable)",
             "persisted revision: unavailable (owner_unavailable)",
             "replica node-2 replicated revision: unavailable (owner_unavailable)",
@@ -169,6 +174,7 @@ fn a_unit_without_replicas_writes_a_dash_in_place_of_their_list() {
             "private state bytes: 16",
             "sessions: 2",
             "session bytes: 4096",
+            "run bytes: 512",
             "published revision: 7",
             "persisted revision: 6",
         ]
@@ -189,6 +195,7 @@ fn a_unit_without_replicas_writes_a_dash_in_place_of_their_list() {
             "partition 0 private state bytes: 16",
             "partition 0 sessions: 2",
             "partition 0 session bytes: 4096",
+            "partition 0 run bytes: 512",
             "partition 0 published revision: 7",
             "partition 0 persisted revision: 6",
         ]
@@ -215,6 +222,7 @@ fn a_partition_without_an_owner_or_replicas_writes_a_dash_for_both() {
             "partition 2 private state bytes: unavailable (owner_unavailable)",
             "partition 2 sessions: unavailable (owner_unavailable)",
             "partition 2 session bytes: unavailable (owner_unavailable)",
+            "partition 2 run bytes: unavailable (owner_unavailable)",
             "partition 2 published revision: unavailable (owner_unavailable)",
             "partition 2 persisted revision: unavailable (owner_unavailable)",
         ]

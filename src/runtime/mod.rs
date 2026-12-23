@@ -219,6 +219,7 @@ mod branch_lifecycle_state;
 mod branch_lru_state;
 mod branch_runtime;
 mod capacity_attempt;
+mod claimed_lifecycle;
 mod client_emitter;
 mod client_ingestor;
 mod correlator;
@@ -406,6 +407,7 @@ mod task_status;
 
 mod scheduled_node;
 mod shared_clients;
+mod shared_loads;
 mod signaling_protocols;
 mod state_assignment;
 mod state_checkpoint_transfer;

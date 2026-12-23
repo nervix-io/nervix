@@ -1,7 +1,7 @@
-# The results each window of the relocated-chain scenario produces from the accepted readings it is
-# given as one slurped array: each branch's readings in sequence order, three at a time, every
-# complete window once, named by its last reading, with its first reading's id as its content and the
-# ids of all its readings.
+# The results a window of three readings produces from the accepted readings it is given as one
+# slurped array: each branch's readings in sequence order, three at a time, every complete window
+# once, named by its last reading, with its first reading's id as its content and the ids of all its
+# readings.
 group_by(.branch_name)[]
 | sort_by(.sequence)
 | . as $readings
