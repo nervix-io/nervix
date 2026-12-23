@@ -2671,6 +2671,9 @@ impl RuntimeStateStore {
     /// Remove the checkpoints stored under `placement_keys` with the revision-index entries kept
     /// beside them, and announce the chunk sets their headers selected, which the restore staging
     /// maintenance then reclaims. Runs under the installation barrier.
+    ///
+    /// A header that does not decode is removed too, since no other step frees its placement again.
+    /// It names no chunk set, so what it selected waits for the maintenance's next whole sweep.
     fn remove_checkpoints(
         &self,
         placement_keys: Vec<Vec<u8>>,
@@ -2683,8 +2686,21 @@ impl RuntimeStateStore {
         let mut batch = self.db.batch();
         let mut unselected = Vec::new();
         for placement_key in placement_keys {
-            if let Some(chunks) = writer.selected_chunks(&view, &placement_key)? {
-                unselected.push(chunk_prefix(&placement_key, &chunks));
+            match writer.selected_chunks(&view, &placement_key) {
+                Ok(Some(chunks)) => unselected.push(chunk_prefix(&placement_key, &chunks)),
+                Ok(None) => {}
+                Err(error)
+                    if matches!(
+                        error.current_context(),
+                        RuntimePersistenceError::DecodeState
+                    ) =>
+                {
+                    tracing::warn!(
+                        error = %format_args!("{error:#}"),
+                        "purging a stored checkpoint whose header does not decode"
+                    );
+                }
+                Err(error) => return Err(error),
             }
             let mut index_prefix = placement_key.clone();
             index_prefix.push(0);

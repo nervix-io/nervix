@@ -388,3 +388,64 @@ pub(in super::super) fn an_entity_purge_announces_its_chunk_sets() {
         0
     );
 }
+
+/// A purge removes a header that does not decode, which refuses every later checkpoint of its
+/// placement. Such a header names no chunk set, so the next whole sweep reclaims its chunks.
+#[test]
+pub(in super::super) fn a_purge_removes_a_header_that_does_not_decode() {
+    let directory = tempfile::tempdir().assured("the test directory opens");
+    let store = store(
+        directory.path(),
+        RestoreStagingMaxBytes::default_value(&()).as_u64(),
+    );
+    let checkpoint = placement("orders");
+    store
+        .persist_latest_snapshot(&checkpoint, 3, &[7; RESTORE_STATE_CHUNK_BYTES * 2])
+        .assured("the checkpoint is stored");
+    let key = StateNamespace::Initial
+        .key(&checkpoint)
+        .assured("the placement fits");
+    store
+        .latest
+        .insert(&key, [0xff_u8; StoredCheckpoint::SEGMENTED_BYTES])
+        .assured("the damaged header is stored");
+    let Err(refused) = store.persist_latest_snapshot(&checkpoint, 4, b"refused") else {
+        panic!("a header that does not decode refuses the next checkpoint");
+    };
+    assert!(matches!(
+        refused.current_context(),
+        RuntimePersistenceError::DecodeState
+    ));
+
+    store
+        .purge_entity(
+            &checkpoint.domain,
+            checkpoint.state.kind(),
+            checkpoint.kind,
+            checkpoint.identifier.clone(),
+        )
+        .assured("the production entity purge completes");
+
+    assert!(
+        store.staging_signals().take().released.is_empty(),
+        "the damaged header names no chunk set"
+    );
+    store
+        .persist_latest_snapshot(&checkpoint, 1, b"a new start")
+        .assured("the placement stores a checkpoint again");
+    store
+        .reclaim_restore_staging(|_, _| false, || Ok(()))
+        .assured("the whole sweep completes");
+    assert_eq!(
+        store.checkpoint_chunks.len().assured("chunk count reads"),
+        0
+    );
+    assert_eq!(
+        store
+            .latest_snapshot(&checkpoint)
+            .assured("the new checkpoint reads")
+            .assured("the new checkpoint exists")
+            .payload,
+        b"a new start"
+    );
+}
