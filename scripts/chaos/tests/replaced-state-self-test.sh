@@ -159,13 +159,39 @@ done
     replaced_state_nodes_on "${tmp_dir}/status.txt" node-3 node-1 \
         && fail 'a graph node the status does not list passes'
 
-    # --- The placement ---------------------------------------------------------------------------
+    # --- The resources ---------------------------------------------------------------------------
 
     statements="${tmp_dir}/statements.txt"
+    # Takes a command of several statements only as a transaction, as the server does.
     run_cli() {
         [[ "$1" == chaos_replaced_state ]] || return 1
+        (($(grep -c ';$' <<<"$2") == 1)) || [[ "$2" == 'BEGIN;'*'COMMIT;' ]] || return 1
         printf '%s\n' "$2" >>"${statements}"
     }
+    # Answers an upload as the packaged CLI does, with the version it installs.
+    compose() {
+        local command="${*: -1}"
+        printf '%s\n' "${command}" >>"${statements}"
+        printf 'uploaded resource version %s\n' "$(grep -cFx -- "${command}" "${statements}")"
+    }
+    CHAOS_PASSWORD=unused
+    replaced_state_dir="${tmp_dir}"
+    : >"${statements}"
+    replaced_state_upload_resources
+    diff - "${statements}" <<'RESOURCES' || fail 'the domain does not get the resources its graph names'
+CREATE RESOURCE running_model;
+UPLOAD RESOURCE running_model VERSION '/chaos-resource';
+UPLOAD RESOURCE running_model VERSION '/chaos-resource';
+CREATE RESOURCE counter_guest;
+UPLOAD RESOURCE counter_guest VERSION '/chaos-resource';
+RESOURCES
+    for file in onnx/models/running_sum.onnx wasm/processors/branch-counter.wat; do
+        cmp -s "${chaos_dir}/fixtures/${file}" "${tmp_dir}/fixtures/${file}" \
+            || fail "the uploaded folder does not hold ${file}"
+    done
+
+    # --- The placement ---------------------------------------------------------------------------
+
     branches=([nervix-2]=2)
     place_all node-3 node-1
     : >"${statements}"

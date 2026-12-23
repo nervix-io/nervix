@@ -97,10 +97,10 @@ replaced_state_upload() {
 
 # Gives the new domain the inferencer's model, as two versions with the same content, and the guest.
 replaced_state_upload_resources() {
-    branch_saves_cli 'CREATE RESOURCE running_model;
-CREATE RESOURCE counter_guest;' >"${replaced_state_dir}/create-resources.txt" 2>&1
+    branch_saves_cli 'CREATE RESOURCE running_model;' >"${replaced_state_dir}/create-model.txt" 2>&1
     replaced_state_upload running_model onnx models/running_sum.onnx 1
     replaced_state_upload running_model onnx models/running_sum.onnx 2
+    branch_saves_cli 'CREATE RESOURCE counter_guest;' >"${replaced_state_dir}/create-guest.txt" 2>&1
     replaced_state_upload counter_guest wasm processors/branch-counter.wat 1
 }
 
