@@ -40,7 +40,7 @@ in the desired schedule, it builds a complete `ExecutionRevision` before asking 
 apply anything. The revision holds:
 
 - the domain and one source digest derived from the scheduled domain's execution configuration,
-  placement and state contracts;
+  placement and state contracts, and from the committed Models its units are owned under;
 - typed nodes with identity, schema fingerprint, resolved parametrization, gate relays, and
   unit-keyed placement, ownership transitions, and applicable state generations;
 - activation, resource, entrypoint, emitter, processor, and message-error plans from that same
@@ -85,8 +85,10 @@ canonical start, prefer the actual preceding owner's progress over a pending see
 seeds for an instance that had not initialized. Metric series retain their complete origin labels
 and values, with one checkpoint owner for each historical instance.
 
-The source digest identifies which schedule produced the installed revision. A planned change
-also carries its predecessor digest, so an incremental application is attempted only when the
+The source digest identifies which schedule produced the installed revision, and the committed
+Models its units are owned under. The two come apart only in a domain that still answers a hostname
+it gave up ([Hostnames That Pass Between Domains](#hostnames-that-pass-between-domains)). A planned
+change also carries its predecessor digest, so an incremental application is attempted only when the
 currently installed revision is the predecessor it was planned against. Application plans each
 domain's change from the schedule that domain's execution runs ([Installation And
 Publication](#installation-and-publication)), and schedule application installs every domain
@@ -312,7 +314,9 @@ owns compilation lifetime, selected-row execution, and VM failure behavior.
 Application serializes local installations. It plans each domain's change against the committed
 schedule that domain's execution runs, then passes the typed cluster revision, domain lifecycle
 state, and clock authorities to the runtime. The runtime applies the revision one domain after
-another and records it as applied only after its schedule application succeeds for every domain.
+another and records it as applied only after its schedule application succeeds for every domain. A
+revision that hands a hostname from one domain to another takes a second pass before it counts as
+applied ([Hostnames That Pass Between Domains](#hostnames-that-pass-between-domains)).
 An unsuccessful attempt leaves that revision unapplied, including after a local WASM reset
 operation, while a domain the attempt had already brought to the revision runs it. After every
 attempt, successful or not, application reads the source digest of each domain execution the
@@ -408,11 +412,28 @@ its optional signaling reference. Installation resolves only that variant's refe
 compiled protocol. Published routes retain that same kind and prepared protocol; the endpoint-type
 projection used by request dispatch and ingestor capabilities derives from the kind.
 
-Server endpoint installation replaces that domain's complete set of host-and-path definitions in
-the node's immutable intake table. Ingestor starts bind prepared intake lifetimes to the same table;
-ingestor ending and domain teardown end those lifetimes before withdrawing them. Other domains'
-definitions and intakes survive the replacement. Passive execution keeps endpoint definitions for
-inspection but publishes none for request routing. HTTP resolves one route per request and a
+A pass ends with one publication of the node's immutable intake table. It holds the host-and-path
+definitions that every running domain declares in the installed revision, whether the revision
+rebuilt the domain, changed it in place or left it alone. A request therefore never finds one
+domain's routes of this revision beside another domain's routes of the revision before, and a
+dropped endpoint leaves the table even when no scheduled unit changed.
+
+A pass that fails ends with a publication as well. It brought some domains to the revision, and
+others are *behind*: their executions do not run it yet. One domain can go on failing for a long
+time, so the others do not wait for it:
+
+- A domain that runs the revision shows what the revision declares. Its dropped endpoint answers
+  `404`, and so does every route of a domain that stops. A stop that is called off shows the
+  domain's routes again.
+- A domain that is behind keeps the routes it has. One whose rebuild failed runs nothing, so it has
+  none.
+- A hostname that passes to or from a domain that is behind keeps its whole route set until a pass
+  succeeds. When the domain that gave it up no longer runs its ingestors, the paths answer `503`
+  until then. They never show some routes of each domain.
+
+Ingestor starts bind prepared intake lifetimes to the same table; ingestor ending and domain
+teardown end those lifetimes before withdrawing them. Passive execution keeps endpoint definitions
+for inspection but publishes none for request routing. HTTP resolves one route per request and a
 WebSocket retains the route and signaling protocol selected at upgrade. The detailed admission and
 publication contract remains in [Data-Plane Concurrency](./data-plane-concurrency.md).
 
@@ -433,6 +454,84 @@ an available installation slot even before the timer driver's next tick. It does
 installation or activation already begun; reconciliation continues applying the newest committed
 revision. [Backup And Restore Architecture](./backup-and-restore-architecture.md#the-quiesced-cut)
 owns a cut's refusal and resumption after its pause commits beyond that deadline.
+
+### Hostnames That Pass Between Domains
+
+A hostname can pass from one domain to another. Say `orders` drops the VHOST of `shop.example.com`
+with its endpoints and ingestors, and `billing` starts with a VHOST of the same name. These are two
+changes, but a node often installs both at once: it was away for a while, or the second one committed
+while it was still installing something else. The node goes through its domains one after another, and
+the ingestors of `billing` start only in the activation, after every node prepared the revision. In
+between, a request must find every path of `orders` or every path of `billing`, never some of each and
+never none. So the node hands the hostname over in four steps.
+
+1. **Plan.** The registry compares the ingestors that answer each hostname on this node with the
+   ingestors the revision gives it to. A hostname that the revision takes from one of them and gives
+   to another is *held*. The domain that gives it up is then planned from a *held schedule*: the
+   revision's own schedule of that domain, plus the ingestors that answer the hostname and the
+   definitions they read. Its units are owned as the committed revision says all the same, so a move
+   of one of them is checked on this node as on every other.
+2. **First pass.** The node installs every domain and publishes its routes once. The held hostname
+   keeps the whole route set it had. `billing` is built, but its ingestors do not run yet. The node
+   reports the revision as prepared.
+3. **Switch.** The activation first starts the ingestors that the held hostname waits for. When all
+   of them answer, one publication replaces the hostname's whole route set. The HTTPS listener then
+   presents the certificate of the next owner
+   ([Resource Versions And Bindings](./resource-versions.md#the-dynamic-tls-refresh)).
+4. **Second pass.** The node plans the same revision once more and applies what the held schedule
+   kept back. The ingestors of `orders` stop as in any other change: a request they admitted finishes
+   in `orders`, and a WebSocket connection opened there closes with the retry code 1013. Nothing
+   starts them again, so they write no branch snapshot.
+
+The node counts the revision as applied after the second pass. Until then a domain with a held
+schedule has not applied what it kept back, so a `DROP` that waits for its report keeps waiting for
+this node.
+
+A hostname that only loses an owner, or only gains one, is not held. When a node installs a release on
+its own, the hostname is gone there: every path answers `404` until a later revision gives it to a
+domain.
+
+The next owner's listener can be missing from this node in the revision that carries both changes. That
+is the usual case for a node that comes back, since the revision was planned while the node counted
+as lost. The hostname then stays with its previous owner beyond the activation, and the revision that
+places the next owner here switches it. A newer revision that overtakes an installation decides
+again from what the node serves at that moment, so the hostname passes to the domain that revision
+names, or stays where it is if its owner got it back. If an ingestor of the next owner does not start,
+the activation fails, the previous owner keeps answering, and reconciliation tries again.
+
+Both passes can fail on some domain. After a first pass that failed, no hostname switches. After a
+second pass that failed, the hostname is with its next owner already, and what the previous owner
+kept back is still there. The revision then counts as unfinished for everyone who asks, so each
+activation of it takes the pass again before the node reports itself ready.
+
+The previous owner can go on only while the revision leaves everything behind its ingestors in place.
+Whatever a revision drops is destroyed with the rows it holds, so a request accepted into a graph that
+lost a part would be answered and then lost. A hostname is therefore not held when the revision
+
+- stops, pauses, restarts or removes the domain that gives it up;
+- drops a relay, processor or emitter that the ingestor's rows reach, or has it read from elsewhere;
+- changes the giving domain in a way that rebuilds it or replaces the ingestor, for example to give up
+  one of several hostnames of a VHOST;
+- lets two domains exchange hostnames;
+- places a unit behind the ingestor nowhere, while that unit ran on another node.
+
+Such a hostname passes whole as well, at the publication that ends the first pass, and its paths
+answer `503` until the next owner's ingestors start. It never shows routes of both owners.
+
+A statement can also change the previous owner while a node still answers a hostname for it. The
+cluster plans the statement from the committed schedule, which no longer names the ingestors that
+answer, and the change may take away what their rows reach. So before a node closes a relay of the
+domain for the statement, it ends those ingestors, and what they admitted enters relays that are still
+open. They do not start again: the hostname's paths answer `503` until the next owner's ingestors
+start. An ownership handoff rewires nothing, and neither does a WASM state reset, so both leave the
+hostname with its previous owner.
+
+`RevisionInstallation`, in the crate `nervix-revision-installation`, decides the order of these passes.
+The installed revision never falls, and it is admitted again only while a hostname of it waits.
+Hostnames may be switched only for the revision that the latest pass prepared them for. A revision
+whose latest pass failed is never taken for one the node runs.
+[Kani](./kani-proofs.md#the-registered-families) proves this for every sequence of up to four passes
+over full-width revisions.
 
 ## Incremental Changes And Rebuilds
 
