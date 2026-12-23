@@ -193,9 +193,9 @@ ownership. State the target contract and name any contradiction and the layer it
   [A branch owns its runtime](#a-branch-owns-its-runtime).
 - Server endpoint definitions and their ingestors' seats form one immutable host-and-path
   publication. A request resolves it once, and a WebSocket connection keeps its route, the seats on
-  it and its signaling protocol. An ingestor's seats and its quiesce, with what its `ON QUIESCE`
-  mode kept, last as long as the ingestor is installed on the node, never only as long as one copy
-  of it. The copies take the seat in turn, so a connection goes on with the next copy. Between two
+  it and its signaling protocol. An ingestor's seats last as long as the ingestor is installed on the
+  node, as its quiesce does, never only as long as one copy of it. The copies take the seat in turn,
+  so a connection goes on with the next copy. Between two
   copies a stand-in has the seat and admits only into the quiesce, whether a pause holds it or not:
   a request or frame reaching the stand-in, or still holding the ended intake, follows the mode, and
   what the mode keeps reaches the next copy only through the quiesce, oldest first. An ingestor that
@@ -212,6 +212,11 @@ ownership. State the target contract and name any contradiction and the layer it
   there. A frame that no ingestor takes and no answer reports closes its connection, during
   signaling too. A pause holds new intake through the quiesce alone, never through the domain's
   clock.
+- An ingestor unit's quiesce, with what its `ON QUIESCE` mode kept, lasts as long as the node runs
+  the unit, never only as long as one copy of it, for every connector. The end of a hold ends the
+  pause alone. What was kept is delivered before anything read after it, oldest first, by the next
+  copy too. A drop, a stop, a shutdown or a unit that leaves the node ends the quiesce and reports
+  how many payloads it still kept.
 - Every server-side runtime entity that binds a configured listening port runs on every live node,
   with a listener independent of leadership and placement that stays present across every cluster
   event: leader changes, node joins, node restarts and recovery.

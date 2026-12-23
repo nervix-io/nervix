@@ -189,6 +189,27 @@ async fn replayed_rows_go_ahead_of_the_acknowledged_batch_read_after_them() {
     fixture.finish().await;
 }
 
+/// Every intake batch of a poll is an ingest group of its own, and so is each batch a pause
+/// retained once it is replayed.
+#[nervix_primitives::test]
+async fn each_batch_a_paced_unit_replays_is_an_ingest_group_of_its_own() {
+    let mut fixture = UnfoldingDomain::start().await;
+    let quiesce = buffering(&fixture, "1MiB");
+    let (_running, shutdown) = watch::channel(false);
+    let mut host = fixture.host(quiesce.clone(), shutdown, PACED_INTAKE).await;
+    retain_two_rows(&mut host, &quiesce).await;
+    for user_id in 1..=2 {
+        let replayed = host.replay_buffered().await;
+        assert!(matches!(replayed, Ok(true)), "{replayed:?}");
+        assert!(
+            host.collector.is_empty(),
+            "the batch of user {user_id} leaves its group as it is replayed"
+        );
+    }
+    assert_eq!(fixture.delivered_user_ids(2).await, user_ids(1..=2));
+    fixture.finish().await;
+}
+
 /// The host of a unit whose loop has `input` in hand, behind the two rows a pause retained, while
 /// the replay of the first of them waits for the node's only data-path permit.
 struct WaitingBehind {

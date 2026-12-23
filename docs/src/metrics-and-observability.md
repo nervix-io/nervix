@@ -932,7 +932,7 @@ decode rejection is also available separately as a diagnostic.
 
 | Family | Kind | Meaning |
 | --- | --- | --- |
-| `nervix_ingestor_quiesce_buffered_records` | Gauge | Raw payloads held in the unit's quiesce buffers, including a draining payload until its messages enter their ingest group. |
+| `nervix_ingestor_quiesce_buffered_records` | Gauge | Raw payloads held in the unit's quiesce buffers, including a draining payload until its messages enter their ingest group. What one run of the ingestor leaves there stays counted until the next run delivers it. |
 | `nervix_ingestor_quiesce_buffered_bytes` | Gauge | Raw payload bytes held in those buffers. |
 | `nervix_ingestor_quiesce_dropped_total` | Counter | Payloads discarded by `DROP`, buffer overflow, memory-pressure zero capacity or an interrupting termination. |
 | `nervix_ingestor_quiesce_rejected_total` | Counter | Endpoint requests or connections quiesce refused, once per request for each refusing ingestor. |

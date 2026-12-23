@@ -5337,7 +5337,7 @@ nothing.
 
 **On the base revision.** A pause that ends while its node has no copy of the ingestor discards what
 it kept, and no counter shows it. On a developer worker, three such pauses of one run lost
-everything they had kept, 505 of the 3,491 records it published. No record arrived twice or out of
+everything they had kept, 503 of the 3,081 records it published. No record arrived twice or out of
 order.
 
 **Evidence.** `kept-records/` keeps the observer's ledger in `arrivals.ndjson`, the accepted and

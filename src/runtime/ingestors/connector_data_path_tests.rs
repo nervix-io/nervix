@@ -44,7 +44,8 @@ pub(super) const WAITING_INTAKE: IngestorIntakePolicy = IngestorIntakePolicy::de
     IngestorAckPolicy::None,
 );
 
-/// The intake a paced ingestor's host has: its loop, not each intake, flushes the ingest group.
+/// The intake a paced ingestor's host has: its loop, not each intake, flushes the ingest group, and
+/// each payload it replays is a group of its own.
 pub(super) const PACED_INTAKE: IngestorIntakePolicy = IngestorIntakePolicy::declared(
     nervix_models::IngestorEntityKind::Prometheus(nervix_models::PrometheusIngestorEntity::Query)
         .capabilities(),
@@ -1395,6 +1396,7 @@ async fn a_batch_whose_ingestor_bypasses_the_quiesce_control_waits_on_through_a_
             IngestorIntakePolicy {
                 quiesced: QuiescedIntake::Dispatched,
                 flushes_each: true,
+                flushes_each_replay: true,
                 value_limit: None,
             },
         )

@@ -547,10 +547,23 @@ The shared mode vocabulary is:
 - Both endpoint buffer forms refuse overflow, with HTTP 503 or WebSocket close code 1013. Each
   serving ingestor keeps its buffered bodies in arrival order ahead of new live input. A `STOP`, a
   `DROP INGESTOR` or the node's shutdown discards the pause buffer with its session and refuses the
-  requests still waiting to enter the graph. A statement that stops the ingestor and starts it again
-  keeps the buffer for the ingestor's next run, even when the pause ends before that run starts, and
-  the ingestor's WebSocket connections stay open for it. See
-  [While A Statement Restarts The Ingestor](#while-a-statement-restarts-the-ingestor).
+  requests still waiting to enter the graph. While a statement stops the ingestor and starts it
+  again, the buffer goes on taking what arrives, and the ingestor's WebSocket connections stay open.
+  See [While A Statement Restarts The Ingestor](#while-a-statement-restarts-the-ingestor).
+
+A pause buffer belongs to the ingestor, not to one run of it. A statement that changes the ingestor
+stops its run and starts the next one with the new definition. What the buffer holds waits for that
+next run, which delivers it before anything it reads itself, in the order it arrived. That holds
+when the pause ends before the next run starts, as it does when an `ALTER` takes longer than the
+cluster parameter `ENTITY_GATE_DEADLINE`, and when a run stops before it has delivered everything an
+earlier pause kept. Only a `STOP` of the domain, a `DROP INGESTOR`, the node's shutdown and the node
+no longer running that instance end a buffer and discard what it still holds. The answers of `STOP`
+and `DROP INGESTOR` name the number of payloads, a shutdown reports it among what it cut, and a node
+that gives the instance up logs it.
+
+Between two runs nothing reads the source, so what a source without a backlog, such as a NATS
+subject, sends in that moment never reaches the ingestor. An endpoint goes on taking requests and
+frames meanwhile.
 
 A read already in progress when an ingestor quiesces ends without losing what it took from
 the transport: under `SUSPEND` those payloads still dispatch before the ingestor suspends, and under
@@ -584,30 +597,31 @@ it have different retention outcomes; see [Syslog quiesce](syslog.md#quiesce) be
 The mode is consulted for resumable model-alteration `ENTITY_PAUSE` holds, `DOMAIN_PAUSE` batches,
 and memory-pressure shedding. A domain's `STOP` is not a pause: it stops the ingestor's intake
 whatever its mode, while the work the ingestor already admitted finishes, and payloads a `BUFFER`
-mode retained for a pause still open at the stop are discarded with the session and listed in the
-stop's answer as `discarded with the ingestor session`. The stopping domain's endpoints are
-withdrawn, so a request that arrives later is answered `404`; one that reached an endpoint without
-being admitted is answered `503`, and a request admitted before the stop gets its real answer once
-its message finishes. A stop that is called off publishes again the endpoints that the domain still
-declares. `STOP` and `DROP INGESTOR` terminate the ingestor session. A `DROP INGESTOR` ends it at
-once and discards what the ingestor retained without admitting it, such as the payloads a `BUFFER`
-mode kept for a pause, which the drop's answer reports as retained payloads; what it already admitted
+mode retained and no run has delivered yet are discarded with the session and listed in the stop's
+answer as `discarded with the ingestor session`. The stopping domain's endpoints are withdrawn, so a
+request that arrives later is answered `404`; one that reached an endpoint without being admitted is
+answered `503`, and a request admitted before the stop gets its real answer once its message
+finishes. A stop that is called off publishes again the endpoints that the domain still declares.
+`STOP` and `DROP INGESTOR` terminate the ingestor session. A `DROP INGESTOR` ends it at once and
+discards what the ingestor retained without admitting it, such as the payloads a `BUFFER` mode kept
+during a pause, which the drop's answer reports as retained payloads; what it already admitted
 travels on, and the acknowledgements it still owes its transport are left to the transport as its
 connector declares. When the same transaction creates an ingestor of another connector or entity
 under the dropped one's name, the created ingestor starts with a pause buffer of its own and takes
 over nothing the dropped one kept. Unexpected owner loss also terminates it immediately; volatile
 quiesce buffers and in-memory ACK state do not survive, so recovery depends on the external system's
-retention and
-redelivery contract.
+retention and redelivery contract.
 
-Node drain, graceful-shutdown drain, placement relocation, and explicit relocation with
-`RELOCATE` use a planned ownership handoff.
-That hold deliberately ignores `ON QUIESCE`: polling and new endpoint admission stop, an already
-admitted payload continues through its routes, and connected-ingestor policy does not buffer or drop
-new work on behalf of the move. Nervix waits for the moved ingestor's admitted ACK roots to resolve
-before it commits the new owner. Kafka offsets, broker acknowledgements, queue deletes, and the
-corresponding downstream attached work therefore complete on the former owner before its ingestor
-session stops. The destination starts only after the schedule revision commits.
+Node drain, graceful-shutdown drain, placement relocation, and explicit relocation with `RELOCATE`
+use a planned ownership handoff. That hold deliberately ignores `ON QUIESCE`: polling and new
+endpoint admission stop, an already admitted payload continues through its routes, and
+connected-ingestor policy does not buffer or drop new work on behalf of the move. Nervix waits for
+the moved ingestor's admitted ACK roots to resolve before it commits the new owner. Kafka offsets,
+broker acknowledgements, queue deletes, and the corresponding downstream attached work therefore
+complete on the former owner before its ingestor session stops. The destination starts only after
+the schedule revision commits. A pause buffer does not move with the ingestor: what an earlier pause
+kept and the former owner has not delivered when it gives the ingestor up is discarded there, and
+that node logs how many payloads it was.
 
 Only moved ingestors take this hold. Every other ingestor keeps its session open and continues
 ingesting, including ingestors on the former and destination cluster nodes. A failed fence or drain
@@ -632,10 +646,11 @@ eligible for redelivery on resume. A connected mode's raw quiesce buffer is outs
 work. Ordinary relay backpressure is also independent of `ON QUIESCE`.
 
 Buffered payloads drain in arrival order per instance before that instance admits new live intake.
-There is no total order across instances. Decode, timestamp selection, filters, construction,
-routing, and domain pacing use the configuration in effect at delivery, so a codec installed by an
-alteration decodes payloads buffered during its hold. `TIMESTAMP NOW` therefore records delivery
-time. Bounds are per instance, and an endpoint has an independent buffer on every serving node.
+Input the instance had already read when the pause ended goes behind them too. There is no total
+order across instances. Decode, timestamp selection, filters, construction, routing, and domain
+pacing use the configuration in effect at delivery, so a codec installed by an alteration decodes
+payloads buffered during its hold. `TIMESTAMP NOW` therefore records delivery time. Bounds are per
+instance, and an endpoint has an independent buffer on every serving node.
 
 A payload stays in its buffer, counted in the buffered records and bytes and within `MAX SIZE`,
 until its messages enter their ingest group, and overflow never discards it while it drains. With a
@@ -643,13 +658,13 @@ until its messages enter their ingest group, and overflow never discards it whil
 already answered or its ingestor has moved past it, so when its codec's `ON INGESTION`
 transformation finds every data-path permit held, or no room in the relay class, the payload waits
 for them. It stays ahead of work that asks later and keeps its place at the front of the buffer. A
-new quiesce or a shutdown before its first messages enter their group ends the wait and leaves the
-payload there. From then on the payload has left the buffer and finishes as work in motion, which a
-graceful stop, a shutdown drain and an ownership handoff wait for. Nothing else holds the payload
-then, so an ingestor that stops delivers the rest of it first, however many pieces its codec decodes
-it in. Only a stop that is enforced cuts it. A payload its codec refuses leaves the buffer as a
-decode rejection, after the messages before the failure. See
-[When The Codec Refuses A Payload](#when-the-codec-refuses-a-payload).
+new quiesce, or the end of the ingestor's run, before its first messages enter their group ends the
+wait and leaves the payload there. From then on the payload has left the buffer and finishes as work
+in motion, which a graceful stop, a shutdown drain and an ownership handoff wait for. Nothing else
+holds the payload then, so an ingestor that stops delivers the rest of it first, however many pieces
+its codec decodes it in. Only a stop that is enforced cuts it. A payload its codec refuses leaves
+the buffer as a decode rejection, after the messages before the failure. See [When The Codec Refuses
+A Payload](#when-the-codec-refuses-a-payload).
 
 Memory pressure never adds buffered bytes. During memory-pressure quiesce, a `BUFFER` push ingestor
 drops and counts new payloads, polling ingestors skip polls, and endpoints reject. Payloads already
@@ -854,16 +869,19 @@ drain and an ownership handoff wait for a payload that waits for a permit, as fo
 motion, because the payload counts as work its ingestor admitted. In `MODE NO ACK` they also wait
 until the records decoded from it have left the ingestor for their routes, because its transport
 presents none of them again. When the ingestor stops while the payload waits, the rest of it is not
-delivered and its positions stay unconfirmed, so a
-transport that keeps positions presents it again: a Kafka offset is not committed, and a Pulsar or
-RabbitMQ acknowledgement is not sent. A transport that keeps no positions loses it with the rest of
-the ingestor's in-flight input; see [Shutdown And Recovery](shutdown.md#connector-contracts). A new
-quiesce decides on the payload again, as on input that arrives while quiesced: `BUFFER` retains it,
-`DROP` drops it and counts it in `nervix_ingestor_quiesce_dropped_total`, and a suspension, under
-which a payload the ingestor already handed over still dispatches, lets it wait until a permit and
-room in the relay class are available. With a `JAQ JSON` or `JAQ CBOR` codec that holds only until
-the batch's first messages are decoded: from then on they move on, and the batch is work in motion
-and finishes.
+delivered and its positions stay unconfirmed, so a transport that keeps positions presents it again:
+a Kafka offset is not committed, and a Pulsar or RabbitMQ acknowledgement is not sent. A transport
+that keeps no positions never presents it again, and an MQTT broker counts a message as delivered
+once a `MODE NO ACK` ingestor has read it. When a statement replaces the run of an ingestor whose
+mode is `BUFFER ... ON OVERFLOW ...`, such a payload therefore joins the pause buffer if none of its
+messages was decoded yet, within `MAX SIZE` and by its `ON OVERFLOW`, and the next run delivers it.
+In every other case it is lost with the rest of the ingestor's in-flight input; see [Shutdown And
+Recovery](shutdown.md#connector-contracts). A new quiesce decides on the payload again, as on input
+that arrives while quiesced: `BUFFER` retains it, `DROP` drops it and counts it in
+`nervix_ingestor_quiesce_dropped_total`, and a suspension, under which a payload the ingestor
+already handed over still dispatches, lets it wait until a permit and room in the relay class are
+available. With a `JAQ JSON` or `JAQ CBOR` codec that holds only until the batch's first messages
+are decoded: from then on they move on, and the batch is work in motion and finishes.
 
 ## Branch Semantics
 
@@ -1857,7 +1875,10 @@ that begins or ends then leaves a gap of one occurrence, under `BUFFER` too. An 
 value whose final response head arrived is work in motion instead: a quiesce, an alteration or a
 stop that meets it waits for it to end, and its messages flow into the graph meanwhile. Only the
 ingestor's own end, such as its node shutting down, cuts it short; the messages decoded and not
-sent on yet are then dropped, and the next poll asks again.
+sent on yet are then dropped, and the next poll asks again. An answer that arrives as a `BUFFER`
+pause ends is not read until everything the pause kept was delivered. If another such pause begins
+meanwhile, the answer is read whole into the buffer, like one polled while the pause holds the
+ingestor.
 
 #### `HTTP CLIENT`
 
