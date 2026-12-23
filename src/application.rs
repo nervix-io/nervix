@@ -2017,36 +2017,6 @@ impl Application {
                 }
             })
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
-        let holdings_awaited_service = service.clone();
-        interconnect
-            .register_handler::<nervix_interconnect::PartitionHoldingsAwaitedRequest, _, _>(
-                move |_context, request| {
-                    let service = holdings_awaited_service.clone();
-                    async move {
-                        service
-                            .inner
-                            .runtime
-                            .partition_holdings_changed(request)
-                            .await
-                    }
-                },
-            )
-            .change_context(AppError::RegisterInterconnectRequestHandler)?;
-        let units_awaited_service = service.clone();
-        interconnect
-            .register_handler::<nervix_interconnect::MaterializedUnitsAwaitedRequest, _, _>(
-                move |_context, request| {
-                    let service = units_awaited_service.clone();
-                    async move {
-                        service
-                            .inner
-                            .runtime
-                            .materialized_units_changed(request)
-                            .await
-                    }
-                },
-            )
-            .change_context(AppError::RegisterInterconnectRequestHandler)?;
         service.register_materialized_inspection_interconnect_handlers()?;
         service.register_processor_inspection_interconnect_handler()?;
         service.register_state_replication_interconnect_handlers()?;
