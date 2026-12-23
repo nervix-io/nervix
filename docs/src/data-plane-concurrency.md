@@ -1211,13 +1211,15 @@ order behind in the data stream.
 An emitter's task answers its drop apart from the work it runs, and every wait of its loop ends at
 the drop. While the task waits for input, publishes, retries, commits or reopens its client, its
 buffer and its connector hold every record, and the drop releases them there: the buffer takes a
-batch before the batch's publish begins. Other rows are in hand, outside both: those of a batch that
-waits for required materialized state, or for a data worker, a data-path permit or memory while the
-emitter's source filter, ordering group, route or envelope runs, and those an error arm has not
-answered yet, the rows of a failed or given-up publish included. The step that waits answers none of
-the rows it holds before its wait ends, so it releases exactly those as done, and the report counts
-each record once. A stop still waits for the batch in hand, and terminal teardown still races the
-whole task, as [Emitter payload assembly](#emitter-payload-assembly) describes.
+batch before the batch's publish begins. A reopen ends at the work cancellation the drop raises, and
+the loop ends with it, so a reopen the drop ended counts no failed reconnect and publishes no retry.
+Other rows are in hand, outside both: those of a batch that waits for required materialized state,
+or for a data worker, a data-path permit or memory while the emitter's source filter, ordering
+group, route or envelope runs, and those an error arm has not answered yet, the rows of a failed or
+given-up publish included. The step that waits answers none of the rows it holds before its wait
+ends, so it releases exactly those as done, and the report counts each record once. A stop still
+waits for the batch in hand, and terminal teardown still races the whole task, as
+[Emitter payload assembly](#emitter-payload-assembly) describes.
 
 A parametrized entry point, the supervisor of an ingestor's or a reingestor's keyed route, answers
 its commands apart from its data work. It hands each accepted batch to its branch on a dispatch task
