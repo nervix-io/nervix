@@ -12,6 +12,11 @@
 //! request would end the new exchange before its answer. The model therefore stands in for the
 //! client's reconnect: under the reconnect lock it ends the old exchange, publishes the new one and
 //! takes each interrupted producer through the transitions of its restoration.
+//!
+//! Losing a session takes fewer steps than sending a batch, so a loss that could start at once
+//! would come before every batch in nearly every schedule. Each schedule therefore chooses how many
+//! frames the first server reads before its session is lost, and how far the restoration has come
+//! when the application closes its producer.
 
 #![cfg_attr(
     nervix_lint,
@@ -38,10 +43,11 @@ use nervix_models::{
     ClientSubmissionOutcome, ClientSubmissionRefusal, DomainName, IngestorName,
 };
 use nervix_primitives::{
-    sync::{Arc, blocking::Mutex, mpsc},
+    sync::{Arc, blocking::Mutex, mpsc, watch},
     task::{JoinHandle, spawn},
 };
 use nervix_recovery::Discarded as _;
+use shuttle::rand::{Rng as _, thread_rng};
 
 use super::{
     Answered, Producer, ProducerBatch, ProducerConnection, ProducerInner, ProducerOutcome,
@@ -137,6 +143,9 @@ struct Server {
     pending: Arc<Mutex<PendingReplies>>,
     /// The answer to the first batch, when the server does not admit that one.
     refusal: Option<ClientSubmissionRefusal>,
+    /// How many frames the server has read. It announces a frame before it answers it, so a loss
+    /// that waits for the frame races the answer.
+    read: watch::Sender<usize>,
     served: Served,
 }
 
@@ -169,6 +178,7 @@ impl Server {
             frames,
             pending: exchange.pending.clone(),
             refusal,
+            read: watch::channel(0).0,
             served: Served::default(),
         }
     }
@@ -186,6 +196,11 @@ impl Server {
                 let Some(frame) = received else {
                     break;
                 };
+                self.read.send_modify(|read| {
+                    *read = read
+                        .checked_add(1)
+                        .assured("a model sends a handful of frames");
+                });
                 self.answer(frame);
             }
         }
@@ -281,46 +296,95 @@ fn attached(refusal: Option<ClientSubmissionRefusal>) -> Attached {
     }
 }
 
-/// Loses the client's session and restores its producers on another exchange, holding the
-/// reconnect lock as the client's own recovery does. Returns the task that serves the new exchange.
-async fn lose_and_restore(client: Client) -> JoinHandle<Served> {
-    let _reconnecting = client.inner.reconnect_lock.lock().await;
-    let emitters = client.inner.events.emitters.clone();
-    let (frames, received) = mpsc::channel(1);
-    let replacement = detached_exchange(frames, emitters.clone());
-    let requests = replacement.requests();
-    let generation = replacement.generation.clone();
-    let serving = spawn(Server::new(received, &requests, None).serve());
-    let lost = std::mem::replace(&mut *client.inner.exchange.lock().await, replacement);
-    lost.close().await;
-    for producer in emitters.producers.restorable() {
-        let Some(request) = producer.begin_restore(&generation) else {
-            // The application closed it.
-            continue;
-        };
-        let answered = opened(&requests, &generation, &emitters.producers, request);
-        producer
-            .restored(answered, requests.clone(), generation.clone())
-            .await
-            .assured("an answer that matches its request restores the producer");
+/// How far the loss of a session and the restoration of its producer have come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Recovery {
+    Attached,
+    Lost,
+    Restoring,
+    Restored,
+}
+
+/// The loss of a client's session, and the restoration of its producer on another exchange.
+struct Loss {
+    client: Client,
+    /// How many frames the server of the session has read.
+    read: watch::Receiver<usize>,
+    /// How many of them it reads before the session is lost.
+    after: usize,
+    recovery: watch::Sender<Recovery>,
+}
+
+impl Loss {
+    /// Loses the session and restores its producer, holding the reconnect lock as the client's own
+    /// recovery does. Returns the task that serves the new exchange.
+    async fn run(mut self) -> JoinHandle<Served> {
+        let emitters = self.client.inner.events.emitters.clone();
+        let (frames, received) = mpsc::channel(1);
+        let replacement = detached_exchange(frames, emitters.clone());
+        let requests = replacement.requests();
+        let generation = replacement.generation.clone();
+        let serving = spawn(Server::new(received, &requests, None).serve());
+
+        let reached = self.read.wait_for(|read| *read >= self.after).await;
+        drop(reached.assured("a server reads until its session is lost"));
+        let _reconnecting = self.client.inner.reconnect_lock.lock().await;
+        let lost = std::mem::replace(&mut *self.client.inner.exchange.lock().await, replacement);
+        lost.close().await;
+        self.recovery.send_replace(Recovery::Lost);
+        for producer in emitters.producers.restorable() {
+            let Some(request) = producer.begin_restore(&generation) else {
+                // The application closed it.
+                continue;
+            };
+            self.recovery.send_replace(Recovery::Restoring);
+            let answered = opened(&requests, &generation, &emitters.producers, request);
+            producer
+                .restored(answered, requests.clone(), generation.clone())
+                .await
+                .assured("an answer that matches its request restores the producer");
+        }
+        self.recovery.send_replace(Recovery::Restored);
+        serving
     }
-    serving
 }
 
 /// A batch the producer still holds goes with it to the next session: whatever the loss
 /// interrupted, one server at most admits the batch, and none is sent it again once its outcome is
-/// unknown. The first server refuses one batch as a node does whose ingestor moves away.
+/// unknown.
 fn a_batch_racing_the_loss_of_its_session_follows_its_producer() {
     const BATCHES: [&[u8]; 2] = [b"first", b"second"];
 
     shuttle::future::block_on(async {
+        // The first server admits every batch, or it refuses the first one as a node does whose
+        // ingestor moves away, or as one does that is ending the producer.
+        let mut refusals = vec![
+            None,
+            Some(ClientSubmissionRefusal::Draining),
+            Some(ClientSubmissionRefusal::ProducerEnded),
+        ];
+        let refusal = refusals.swap_remove(thread_rng().gen_range(0..refusals.len()));
+        // It reads a request for credit and the batch each time one is sent, and only a batch
+        // refused by a move is sent there again.
+        let frames = match &refusal {
+            Some(ClientSubmissionRefusal::Draining) => 6,
+            _ => 4,
+        };
+        let after = thread_rng().gen_range(0..=frames);
+
         let Attached {
             client,
             producer,
             server,
-        } = attached(Some(ClientSubmissionRefusal::Draining));
+        } = attached(refusal);
+        let loss = Loss {
+            client: client.clone(),
+            read: server.read.subscribe(),
+            after,
+            recovery: watch::channel(Recovery::Attached).0,
+        };
         let losing = spawn(server.serve());
-        let restoring = spawn(lose_and_restore(client.clone()));
+        let restoring = spawn(loss.run());
         let mut submissions = Vec::with_capacity(BATCHES.len());
         for body in BATCHES {
             let id = producer
@@ -377,17 +441,37 @@ fn a_close_racing_the_restoration_ends_the_unsent_batch() {
     const BATCH: &[u8] = b"only";
 
     shuttle::future::block_on(async {
+        // The first server reads at most one frame before its session is lost, the request for
+        // credit or the close, so the producer still holds its batch when the loss starts.
+        let after = thread_rng().gen_range(0..=1);
+        let closes = [
+            Recovery::Attached,
+            Recovery::Lost,
+            Recovery::Restoring,
+            Recovery::Restored,
+        ];
+        let close_at = closes[thread_rng().gen_range(0..closes.len())];
+
         let Attached {
             client,
             producer,
             server,
         } = attached(None);
+        let (recovery, mut recovered) = watch::channel(Recovery::Attached);
+        let loss = Loss {
+            client: client.clone(),
+            read: server.read.subscribe(),
+            after,
+            recovery,
+        };
         let losing = spawn(server.serve());
         let id = producer
             .submit(batch(BATCH))
             .await
             .assured("an attached producer takes a batch within its grant");
-        let restoring = spawn(lose_and_restore(client.clone()));
+        let restoring = spawn(loss.run());
+        let reached = recovered.wait_for(|reached| *reached >= close_at).await;
+        drop(reached.assured("the restoration announces its end before it returns"));
         producer
             .close()
             .await
