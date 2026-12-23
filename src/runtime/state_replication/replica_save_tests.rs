@@ -66,6 +66,19 @@ impl SavingServer {
             .assured("the test runtime has a state store")
     }
 
+    /// The offsets of a Kafka ingestor this server owns.
+    fn owned_offsets(&self, run: u64) -> KafkaOffsetStateAssignment {
+        self.runtime
+            .replicated_kafka_offset_state(
+                offsets(run),
+                Some(self.local.clone()),
+                Vec::new(),
+                0,
+                Some(&self.local),
+            )
+            .assured("the offset state initializes")
+    }
+
     /// The offsets of a Kafka ingestor another server owns and this one replicates.
     fn replicated_offsets(&self, run: u64) -> KafkaOffsetStateAssignment {
         self.runtime
@@ -323,16 +336,7 @@ async fn a_restarted_replica_never_files_rows_under_an_owner_run_that_did_not_ma
 #[nervix_primitives::test]
 async fn a_former_owner_saves_its_own_offsets_and_then_the_next_owners_copy() {
     let server = SavingServer::new();
-    let owned = server
-        .runtime
-        .replicated_kafka_offset_state(
-            offsets(EARLIER_RUN),
-            Some(server.local.clone()),
-            Vec::new(),
-            0,
-            Some(&server.local),
-        )
-        .assured("the offset state initializes");
+    let owned = server.owned_offsets(EARLIER_RUN);
     let originator = owned
         .originator
         .assured("the owner commits its own offsets");
@@ -411,16 +415,7 @@ async fn a_restarted_owner_saves_what_it_restored_under_its_new_run() {
         .store()
         .persist_captured_snapshot(&offsets(EARLIER_RUN), &owner_offsets(EARLIER_RUN, 5))
         .assured("the ended process saved its offsets");
-    let state = server
-        .runtime
-        .replicated_kafka_offset_state(
-            offsets(LATER_RUN),
-            Some(server.local.clone()),
-            Vec::new(),
-            0,
-            Some(&server.local),
-        )
-        .assured("the offset state initializes");
+    let state = server.owned_offsets(LATER_RUN);
     assert_eq!(
         server.saved_offsets(&state).await,
         Some(revision(LATER_RUN, 5))
