@@ -1093,10 +1093,11 @@ pub struct CommandExecutionHistory {
 impl CommandExecutionRecords {
     pub(crate) fn load(
         keyspace: &fjall::Keyspace,
+        failures: &nervix_models::LocalDatabaseFailures,
         retry_fence: Option<Timestamp>,
     ) -> io::Result<Self> {
         let entries: Records<CommandExecutionReference, CommandExecution> =
-            Records::load(b'e', keyspace)?;
+            Records::load(b'e', keyspace, failures)?;
         Self::from_entries(entries, retry_fence)
     }
 

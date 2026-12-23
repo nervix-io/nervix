@@ -331,7 +331,8 @@ The claim does not itself resize executor pools or memory budgets.
 - `MAX BRANCHES <n> EVICT LRU` trades branch coverage against a hard branch-population ceiling.
   Eviction drops the least recently used branch and its suspended or buffered branch-local work.
   Rows an emitter already holds are not branch-local work: they are delivered whatever happens to
-  their branch.
+  their branch. Nor are the batches an ingestor's or reingestor's entry point is still handing to
+  the branch's root relay: the entry point ends the branch once those deliveries complete.
   The ceiling is the parametrizer's total: each partition owner applies its partition's share, so
   `PARTITIONS 4 MAX BRANCHES 2000` holds at most 2000 live branches, 500 in each partition, and
   adding partitions divides the same total rather than raising it. Partitions start empty. A

@@ -64,10 +64,19 @@ finish. Raft can keep its core responsive while storage works, but it cannot cou
 durable before that signal. A vote, truncation, purge, or later append queued behind it observes the
 same worker order.
 
-A storage failure marks that node's consensus store failed. Later writes return
+A genuine failure of the consensus database stops the node at once: an open or recovery, a read or
+an iteration, a commit, which writes and synchronizes together, the synchronization the node makes
+before it closes the database, and the storage engine's own background work. The owner reports the
+failure where the storage engine returns it, and the process exits with status `1` before it
+acknowledges anything more; see [Local Database Failures](./shutdown.md#local-database-failures).
+The store also marks itself failed, so a node without a process watchdog, such as one a test runs
+in its own process, refuses later writes with
 `consensus storage stopped after a failed write; restart the node to recover`. The error can arrive
 after the device completed the write, so a failed or disconnected request is an uncertain outcome,
-not proof that the command was absent. Recovery reads the durable state to decide.
+not proof that the command was absent, and the node never retries the write or reads it back to
+find out. Recovery reads the durable state to decide, and the other members see the node leave
+through their ordinary liveness, electing another leader if it led. The decision stays local: no
+decision of the replicated state machine depends on it.
 
 Consensus startup, proposal, and membership operations carry contextual error reports locally.
 Database open failures retain their I/O cause; Raft configuration, startup, and handler
