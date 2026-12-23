@@ -111,12 +111,20 @@ printf '%s\n' \
 "${restart_verifier}" started "${test_run_id}" "${test_project}" nervix-1 \
     "${test_image_id}" "${inspection_before}" "${inspection_started}"
 
-expect_restart_failure() {
-    local case_name="$1"
-    shift
+# Requires the restart verifier to refuse CASE with STATUS: 1 for evidence that is not the target's or
+# a phase that did not take effect, 3 for a target that ended, but not in order.
+expect_restart_refusal() {
+    local expected="$1"
+    local case_name="$2"
+    shift 2
     local status=0
     "${restart_verifier}" "$@" >"${tmp_dir}/restart-failure.txt" 2>&1 || status=$?
-    [[ "${status}" -eq 1 ]] || fail "${case_name} returned ${status}, expected failure 1"
+    [[ "${status}" -eq "${expected}" ]] \
+        || fail "${case_name} returned ${status}, expected failure ${expected}"
+}
+
+expect_restart_failure() {
+    expect_restart_refusal 1 "$@"
 }
 
 jq '.[0].Config.Labels["com.docker.compose.service"] = "nervix-2"' \
@@ -126,11 +134,16 @@ expect_restart_failure 'wrong target' before "${test_run_id}" "${test_project}" 
 expect_restart_failure 'ineffective stop' stopped "${test_run_id}" "${test_project}" nervix-1 \
     "${test_image_id}" "${inspection_before}" "${inspection_before}" "${shutdown_log}"
 jq '.[0].State.ExitCode = 137' "${inspection_stopped}" >"${tmp_dir}/forced.json"
-expect_restart_failure 'forced SIGKILL' stopped "${test_run_id}" "${test_project}" nervix-1 \
+expect_restart_refusal 3 'forced SIGKILL' stopped "${test_run_id}" "${test_project}" nervix-1 \
     "${test_image_id}" "${inspection_before}" "${tmp_dir}/forced.json" "${shutdown_log}"
+grep -Fxq 'nervix-1 did not exit cleanly: exit status 137' "${tmp_dir}/restart-failure.txt" \
+    || fail 'a forced stop did not name its exit status'
+grep -v 'shutdown save phase finished' "${shutdown_log}" >"${tmp_dir}/unsaved-shutdown.log"
+expect_restart_refusal 3 'missing save phase' stopped "${test_run_id}" "${test_project}" nervix-1 \
+    "${test_image_id}" "${inspection_before}" "${inspection_stopped}" "${tmp_dir}/unsaved-shutdown.log"
 printf '%s\n' 'shutdown move phase finished outcome=Disrupted' \
     >>"${shutdown_log}"
-expect_restart_failure 'disrupted moves' stopped "${test_run_id}" "${test_project}" nervix-1 \
+expect_restart_refusal 3 'disrupted moves' stopped "${test_run_id}" "${test_project}" nervix-1 \
     "${test_image_id}" "${inspection_before}" "${inspection_stopped}" "${shutdown_log}"
 jq '.[0].Mounts[0].Name = "other-volume"' \
     "${inspection_started}" >"${tmp_dir}/wrong-volume.json"
@@ -989,6 +1002,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/rate-probe-self-test.sh"
 "${script_dir}/docker-events-self-test.sh"
 "${script_dir}/recovery-self-test.sh"
+"${script_dir}/node-stop-self-test.sh"
 "${script_dir}/node-settings-self-test.sh"
 "${script_dir}/credential-renewal-self-test.sh"
 "${script_dir}/stateful-self-test.sh"
@@ -1006,6 +1020,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/window-terminal-self-test.sh"
 "${script_dir}/returning-branch-self-test.sh"
 "${script_dir}/moved-branch-self-test.sh"
+"${script_dir}/full-staging-self-test.sh"
 "${script_dir}/relocated-chain-self-test.sh"
 "${script_dir}/observed-handoff-self-test.sh"
 "${script_dir}/paused-endpoint-self-test.sh"

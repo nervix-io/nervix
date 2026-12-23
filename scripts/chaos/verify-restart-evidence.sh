@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# Verifies one phase of a node's planned stop and start. Exit 1 says that the evidence is not the
+# target's or that the phase did not take effect. Exit 3, only for "stopped", says that the target
+# ended, but not in order: its exit status, a shutdown phase it never finished or a disrupted one is
+# the product's own answer to the stop.
 set -euo pipefail
 
 if [[ "$#" -lt 7 || "$#" -gt 8 ]]; then
@@ -73,21 +77,26 @@ case "${phase}" in
             printf 'shutdown log is required for stopped check\n' >&2
             exit 2
         fi
-        if ! jq -e '.[0].State.Running == false and .[0].State.ExitCode == 0 and .[0].State.OOMKilled == false' \
-            "${current_json}" >/dev/null; then
-            printf '%s did not exit cleanly\n' "${service}" >&2
+        if ! jq -e '.[0].State.Running == false' "${current_json}" >/dev/null; then
+            printf '%s is still running after its stop\n' "${service}" >&2
             exit 1
+        fi
+        if ! jq -e '.[0].State.ExitCode == 0 and .[0].State.OOMKilled == false' \
+            "${current_json}" >/dev/null; then
+            printf '%s did not exit cleanly: exit status %s\n' "${service}" \
+                "$(jq -r '.[0].State | "\(.ExitCode)" + (if .OOMKilled then ", killed for its memory" else "" end)' "${current_json}")" >&2
+            exit 3
         fi
         for phase_name in admission save move terminal-teardown; do
             if ! grep -Fq "shutdown ${phase_name} phase finished" "${shutdown_log}"; then
                 printf '%s did not finish shutdown phase %s\n' "${service}" "${phase_name}" >&2
-                exit 1
+                exit 3
             fi
         done
         if grep -Eq 'outcome=Disrupted|repeated termination signal received; abandoning' \
             "${shutdown_log}"; then
             printf '%s reported a disrupted or forced shutdown\n' "${service}" >&2
-            exit 1
+            exit 3
         fi
         ;;
     *)

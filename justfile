@@ -5864,6 +5864,11 @@ test-chaos-local-image:
 test-chaos-startup-status:
     exec bash scripts/chaos/tests/startup-status-self-test.sh
 
+# Check what a planned node stop records: nothing for a stop in order, a finding for one that ended
+# any other way, and the end of the run for one that did not take effect.
+test-chaos-node-stop:
+    exec bash scripts/chaos/tests/node-stop-self-test.sh
+
 # Verify fresh public requests in run-owned observation helpers, including input and failures.
 test-chaos-observation-helpers:
     exec bash scripts/chaos/tests/observation-helpers-self-test.sh
@@ -6110,6 +6115,12 @@ test-chaos-returning-branch:
 # checks.
 test-chaos-moved-branch:
     exec bash scripts/chaos/tests/moved-branch-self-test.sh
+
+# Run the full-staging option checks, its record generator, the placement it waits for, the reader of
+# the relay's rows, the rows and answers it expects and its strict verdict without the other external
+# harness checks.
+test-chaos-full-staging:
+    exec bash scripts/chaos/tests/full-staging-self-test.sh
 
 # Run the relocated-chain option checks, its burst generator, its expected results, the readings it
 # names as lost and its strict verdict without the other external harness checks.
