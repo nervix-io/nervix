@@ -24,16 +24,14 @@ use arrow_array::{
     types::{TimestampNanosecondType, UInt32Type, UInt64Type},
 };
 use arrow_schema::{DataType, Field};
-use nervix_models::{
-    HeldRowPosition, ParseAsType, SchemaField, StateTableReach, StateTableRowPositions, Timestamp,
-};
-use nervix_primitives::{sync::blocking::Mutex, time::timeout};
+use nervix_models::{HeldRowPosition, ParseAsType, SchemaField, StateTableRowPositions, Timestamp};
+use nervix_primitives::sync::blocking::Mutex;
 
 use super::*;
 use crate::{
     runtime::state_table_read::{
-        ReadProgress, StateTablePage, StateTableRead,
-        fixtures::{PATIENCE, TableNode, column, layout, read_to_end, tenant, tenant_of},
+        StateTablePage,
+        fixtures::{TableNode, column, layout, read_to_end, row_tenants, tenant},
     },
     runtime_ack::AckSet,
     runtime_schema::{RuntimeRecordMetadata, RuntimeValue, test_runtime_row},
@@ -229,18 +227,6 @@ fn unarmed(tenant: &str, output: u32, batches: &[Range<u64>]) -> Vec<PendingList
     rows
 }
 
-/// The tenant of each row of `page`, whose rows stand in runs of one branch.
-fn row_tenants(page: &StateTablePage) -> Vec<String> {
-    let mut tenants = Vec::new();
-    for run in &page.runs {
-        tenants.extend(std::iter::repeat_n(
-            tenant_of(run.branch.as_ref()),
-            run.rows,
-        ));
-    }
-    tenants
-}
-
 /// The rows of a reorderer's `page`, each at the position the page gives it.
 fn pending_rows(page: &StateTablePage) -> Vec<PendingListed> {
     let StateTableRowPositions::HeldRows(positions) = &page.positions else {
@@ -431,69 +417,14 @@ impl HoldingUnit {
         });
     }
 
-    /// Every page of `section`, each with at most `rows` rows.
-    async fn pages(
-        &self,
-        section: ProcessorStateSection,
-        columns: &[SchemaField],
-        rows: usize,
-    ) -> Vec<StateTablePage> {
-        let table = self.node.section(section);
-        let mut read = self.node.read(&table, &layout(columns));
-        read.bounds.rows = rows;
-        let executor = self.node.runtime.inspection_executor();
-        timeout(PATIENCE, self.node.pages(executor, read))
-            .await
-            .assured("a unit and its branches answer a read at once")
-    }
-
     /// Every row of a reorderer, read with at most `rows` rows a page.
     async fn pending(&self, rows: usize) -> Vec<PendingListed> {
+        let section = ProcessorStateSection::Pending;
         let pages = self
-            .pages(ProcessorStateSection::Pending, &pending_columns(), rows)
+            .node
+            .section_pages(section, &pending_columns(), rows)
             .await;
         pages.iter().flat_map(pending_rows).collect()
-    }
-
-    /// The page `read` asks for, after which `read` asks for what follows it.
-    async fn next(&self, read: &mut StateTableRead<'_>) -> StateTablePage {
-        let executor = self.node.runtime.inspection_executor();
-        let page = timeout(PATIENCE, self.node.page(executor, read))
-            .await
-            .assured("a unit and its branches answer a read at once");
-        let Some(StateTableReach::Branch(reached)) = &page.reached else {
-            panic!("the page leaves rows behind it");
-        };
-        read.after = Some(reached.clone());
-        page
-    }
-
-    /// Why the unit answers no page of `section`.
-    async fn refusal(
-        &self,
-        section: ProcessorStateSection,
-        columns: &[SchemaField],
-    ) -> Report<ProcessorStatePageError> {
-        let table = self.node.section(section);
-        let read = self.node.read(&table, &layout(columns));
-        let runtime = &self.node.runtime;
-        let progress = ReadProgress::default();
-        let page = runtime.read_state_table_page(runtime.inspection_executor(), &read, &progress);
-        timeout(PATIENCE, page)
-            .await
-            .assured("a refusal waits for nothing")
-            .err()
-            .assured("the test asks for a page the unit cannot answer")
-    }
-
-    async fn count(&self) -> error_stack::Result<StateInspectionCounts, ProcessorStatePageError> {
-        let runtime = &self.node.runtime;
-        let unit = NodeUnitRef::new(self.node.node.clone(), Unit::SINGLE);
-        let executor = runtime.inspection_executor();
-        let count = runtime.count_processor_state(executor, &self.node.domain, &unit);
-        timeout(PATIENCE, count)
-            .await
-            .assured("a unit and its branches answer a count at once")
     }
 }
 
@@ -567,7 +498,7 @@ async fn a_read_goes_on_while_a_reorderer_takes_and_releases_rows() {
     let table = unit.node.section(ProcessorStateSection::Pending);
     let mut read = unit.node.read(&table, &layout(&pending_columns()));
     read.bounds.rows = 3;
-    let mut listed = pending_rows(&unit.next(&mut read).await);
+    let mut listed = pending_rows(&unit.node.next_page(&mut read).await);
     assert_eq!(listed, unarmed("acme", 0, &two)[..3]);
 
     // The first route lets its rows go, and both routes take another batch.
@@ -575,7 +506,7 @@ async fn a_read_goes_on_while_a_reorderer_takes_and_releases_rows() {
         route(&three[2..], RouteFlush::Unarmed),
         route(&three, RouteFlush::Unarmed),
     ]));
-    listed.extend(pending_rows(&unit.next(&mut read).await));
+    listed.extend(pending_rows(&unit.node.next_page(&mut read).await));
 
     // The read has come to the second route when both take one more batch.
     acme.send_replace(held_back([
@@ -609,7 +540,8 @@ async fn a_read_of_one_side_goes_on_while_its_records_come_and_go() {
 
     for rows in 1..=4 {
         let right = unit
-            .pages(ProcessorStateSection::Right, &waiting_columns(), rows)
+            .node
+            .section_pages(ProcessorStateSection::Right, &waiting_columns(), rows)
             .await;
         let mut listed = Vec::new();
         for page in &right {
@@ -622,7 +554,7 @@ async fn a_read_of_one_side_goes_on_while_its_records_come_and_go() {
     let table = unit.node.section(ProcessorStateSection::Left);
     let mut read = unit.node.read(&table, &layout(&waiting_columns()));
     read.bounds.rows = 2;
-    let page = unit.next(&mut read).await;
+    let page = unit.node.next_page(&mut read).await;
     assert_eq!(waiting_records(&page), [1, 2]);
     assert_eq!(
         page.positions,
@@ -655,7 +587,10 @@ async fn a_unit_still_restoring_its_branches_refuses_without_asking_one() {
     unit.node.restore.send_replace(UnitRestore::Pending);
     let mut commands = list(&unit.running, Some(tenant("acme")));
     let columns = pending_columns();
-    let refused = unit.refusal(ProcessorStateSection::Pending, &columns).await;
+    let refused = unit
+        .node
+        .section_refusal(ProcessorStateSection::Pending, &columns)
+        .await;
     assert!(
         matches!(
             refused.current_context(),
@@ -663,7 +598,7 @@ async fn a_unit_still_restoring_its_branches_refuses_without_asking_one() {
         ),
         "the page is refused as unrestored, found {refused:?}"
     );
-    let refused = unit.count().await.err();
+    let refused = unit.node.count().await.err();
     let refused = refused.assured("a unit that still restores cannot tell what it holds");
     assert!(matches!(
         refused.current_context(),
@@ -679,7 +614,7 @@ async fn a_unit_still_restoring_its_branches_refuses_without_asking_one() {
     let (_shown, view) = watch::channel(held_back([route(&held, RouteFlush::Unarmed)]));
     nervix_primitives::task::spawn(answer(commands, view));
     assert_eq!(unit.pending(usize::MAX).await, unarmed("acme", 0, &held));
-    let counts = unit.count().await.assured("the unit has restored");
+    let counts = unit.node.count().await.assured("the unit has restored");
     assert_eq!((counts.branches, counts.rows), (1, 3));
 }
 
@@ -711,6 +646,7 @@ async fn a_branch_that_ends_while_it_is_asked_leaves_its_key_to_the_next_one() {
 
     let _gamma = run_all();
     let counts = unit
+        .node
         .count()
         .await
         .assured("two branches tell what they hold");
@@ -724,7 +660,10 @@ async fn a_branch_that_ended_but_is_still_listed_fails_the_page() {
     let unit = HoldingUnit::of_tenants(ModelKind::Reorderer, ["acme"]);
     unit.run_until_asked("acme", |_, _| {});
     let columns = pending_columns();
-    let refused = unit.refusal(ProcessorStateSection::Pending, &columns).await;
+    let refused = unit
+        .node
+        .section_refusal(ProcessorStateSection::Pending, &columns)
+        .await;
     assert!(
         matches!(refused.current_context(), ProcessorStatePageError::Branch),
         "nothing tells what the branch holds, found {refused:?}"
@@ -737,7 +676,7 @@ async fn a_table_the_processor_does_not_keep_is_refused() {
     let unit = HoldingUnit::of_tenants(ModelKind::Reorderer, ["acme"]);
     let _acme = unit.run("acme", HeldRowsView::Unsupported);
     for section in [ProcessorStateSection::Left, ProcessorStateSection::Pending] {
-        let refused = unit.refusal(section, &pending_columns()).await;
+        let refused = unit.node.section_refusal(section, &pending_columns()).await;
         assert!(
             matches!(
                 refused.current_context(),
@@ -765,7 +704,10 @@ async fn a_key_part_outside_its_column_type_fails_the_page() {
     buffer.push(batch, Arc::new(order), arrival(0));
     let _acme = unit.run("acme", held_view(&mut buffer));
     let columns = pending_columns();
-    let refused = unit.refusal(ProcessorStateSection::Pending, &columns).await;
+    let refused = unit
+        .node
+        .section_refusal(ProcessorStateSection::Pending, &columns)
+        .await;
     assert!(
         matches!(refused.current_context(), ProcessorStatePageError::Columns),
         "no number of 32 bits is this row's rank, found {refused:?}"
@@ -791,6 +733,7 @@ async fn a_count_adds_up_what_the_branches_of_a_reorderer_hold() {
     let _beta = unit.run("beta", held_back([route(&[5..6], RouteFlush::Unarmed)]));
 
     let counts = unit
+        .node
         .count()
         .await
         .assured("both branches tell what they hold");
@@ -804,6 +747,34 @@ async fn a_count_adds_up_what_the_branches_of_a_reorderer_hold() {
     held_back([on_route()]).measure_memory(&mut expected);
     held_back([route(&[5..6], RouteFlush::Unarmed)]).measure_memory(&mut expected);
     assert_eq!(memory, expected.report());
+}
+
+/// A record keeps the whole batch it arrived in. Records of one batch count its bytes once, also
+/// when some of them have left, and both sides of the branch count.
+#[nervix_primitives::test]
+async fn a_count_takes_the_batch_that_waiting_records_share_once() {
+    let unit = HoldingUnit::of_tenants(ModelKind::Correlator, ["acme", "beta"]);
+    let mut acme = CorrelatorBranchState::default();
+    wait_on(&mut acme, CorrelatorSide::Left, 1..5, NOTE);
+    wait_on(&mut acme, CorrelatorSide::Left, 10..12, NOTE);
+    wait_on(&mut acme, CorrelatorSide::Right, 20..21, NOTE);
+    let given_up = acme.take_timed_out(MAX_TIME, at(602));
+    assert_eq!(given_up.len(), 2);
+    let _acme = unit.run("acme", HeldRowsView::correlator(&mut acme, MAX_TIME));
+    let mut beta = CorrelatorBranchState::default();
+    let _beta = unit.run("beta", HeldRowsView::correlator(&mut beta, MAX_TIME));
+
+    let counts = unit
+        .node
+        .count()
+        .await
+        .assured("both branches tell what they hold");
+    assert_eq!((counts.branches, counts.rows), (2, 5));
+    let mut batches = 0;
+    for sequences in [1..5, 10..12, 20..21] {
+        batches += batch(sequences, NOTE).0.batch.estimated_bytes();
+    }
+    assert_eq!(counts.bytes, batches);
 }
 
 #[test]

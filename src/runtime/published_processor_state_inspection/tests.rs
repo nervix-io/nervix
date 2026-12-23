@@ -1,416 +1,484 @@
-//! Published-generation paging, expiry and live/sealed window equivalence.
+//! What a reader sees of the keys a deduplicator remembers and of the rows a window processor
+//! retains.
 //!
-//! Layer: test harness.
-//! - **Owns.** Exact typed key pages, read-only expiry, window header facts and state-charge parity.
-//! - **Depends on.** Production page building, window accounting and bounded snapshot decoding.
-//! - **Must not know.** Sessions, cluster placement or test transports.
+//! Layer: test harness, outside the product layer order.
+//! - **Owns.** The order and the positions of published keys and rows, what a read that goes on
+//!   while they change returns, what a window says about itself live, sealed and restored, and what
+//!   its pages and its counts take.
+//! - **Depends on.** States published on one test node, and the production page reader over them.
+//! - **Must not know.** Sessions, other nodes, or how a coordinator joins the pages of several
+//!   units.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "owns the test harness boundary declared above")
+)]
 
 use arrow_array::{
-    ArrayRef, Int64Array, RecordBatch,
+    Array as _, RecordBatch,
     cast::AsArray as _,
-    types::{TimestampNanosecondType, UInt64Type},
+    types::{Int64Type, TimestampNanosecondType, UInt32Type, UInt64Type},
 };
-use arrow_schema::{DataType, Field};
-use nervix_execution::{
-    ADMISSION_TOKEN_BYTES, ExecutionConfig, Executor, MemoryBudgets, OperationLimits,
-};
-use nervix_models::ParseAsType;
+use nervix_execution::{ExecutionConfig, MemoryBudgets, OperationLimits};
+use nervix_models::{SchemaField, SeenKeyPosition, StateTableReach, StateTableRowPositions};
 use ubyte::ByteUnit;
 
-use super::{capture::open_sealed_window, *};
-use crate::{
-    runtime::{
-        DeduplicatorKey, WindowProcessorState, test_schema, window_plan,
-        window_state::{
-            WindowEntrySnapshot, WindowSnapshotError, encode_window_processor_snapshot,
-            window_restore_share,
-        },
+use super::{
+    fixtures::{INCARNATION, LatencyWindows, SeenOrder, SeenOrders, WIDTH},
+    opening::{open_sealed_window, try_open_sealed_window},
+    *,
+};
+use crate::runtime::{
+    UnitRestore,
+    state_memory::StateMemoryMeasure,
+    state_table_read::{
+        StateTablePage,
+        fixtures::{TableNode, hold_all_but, layout, read_to_end, row_tenants, tenant},
     },
-    runtime_schema::{
-        RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeRow, RuntimeValue, test_runtime_row,
-    },
+    window_state::SealedWindowSnapshot,
 };
 
-async fn page(
-    branches: Vec<OpenBranch>,
-    plan: ReadPlan,
-    now: Timestamp,
-    offset: u64,
-    rows: usize,
-) -> ProcessorStatePage {
-    let executor = Executor::default();
-    let memory = executor
-        .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
-        .expect("bounded fixture admission");
-    let after = if offset == 0 {
-        None
-    } else {
-        Some((None, offset))
+/// One remembered order as a page lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ListedOrder {
+    tenant: String,
+    order: SeenOrder,
+}
+
+fn of_tenant(tenant: &str, orders: &[SeenOrder]) -> Vec<ListedOrder> {
+    let mut listed = Vec::new();
+    for order in orders {
+        listed.push(ListedOrder {
+            tenant: tenant.to_owned(),
+            order: order.clone(),
+        });
+    }
+    listed
+}
+
+fn listed_orders(page: &StateTablePage) -> Vec<ListedOrder> {
+    let mut listed = Vec::new();
+    let Some(batch) = page.batches.first() else {
+        return listed;
     };
-    executor
-        .run(
-            nervix_execution::CpuForm::Inline,
-            memory,
-            move |memory, cancellation| {
-                PublishedPage::build(
-                    PublishedPageRequest {
-                        branches,
-                        plan,
-                        table: None,
-                        now,
-                        after,
-                        bounds: ProcessorStatePageBounds {
-                            rows,
-                            bytes: 1024 * 1024,
-                            reply: PageReply::Local,
-                        },
-                        memory,
-                    },
-                    cancellation,
-                )
+    let numbers = batch.column(0).as_primitive::<UInt64Type>();
+    let notes = batch.column(1).as_string::<i32>();
+    let seen = batch.column(2).as_primitive::<TimestampNanosecondType>();
+    for (row, tenant) in row_tenants(page).into_iter().enumerate() {
+        let note = if notes.is_null(row) {
+            None
+        } else {
+            Some(notes.value(row).to_owned())
+        };
+        listed.push(ListedOrder {
+            tenant,
+            order: SeenOrder {
+                number: numbers.value(row),
+                note,
+                seen_at: Timestamp::from_unix_nanos(seen.value(row)),
             },
-        )
-        .await
-        .expect("the bounded job finishes")
-        .expect("the fixture page builds")
+        });
+    }
+    assert_eq!(listed.len(), batch.num_rows(), "each row stands in a run");
+    listed
 }
 
-fn keys() -> (Vec<OpenBranch>, ReadPlan) {
-    let keys = (0..3)
-        .map(|index| PublishedDeduplicatorKey {
-            key: Arc::new(DeduplicatorKey::new(vec![ReorderKeyPart::UInt64(
-                u64::MAX - index,
-            )])),
-            seen_at: Timestamp::from_unix_nanos(
-                i64::try_from(index).expect("three keys") * 1_000_000_000,
-            ),
-        })
-        .collect();
-    let generation = StdArc::new(Generation {
-        owner_bytes: 0,
-        _private: None,
-        revision: 7,
-        value: PublishedKeys {
-            incarnation: None,
-            keys,
-        },
-    });
-    (
-        vec![OpenBranch {
-            key: None,
-            registration: [7; 16],
-            revision: 7,
-            state: OpenState::Keys(generation),
-        }],
-        ReadPlan::Keys {
-            fields: vec![StdArc::new(Field::new("key", DataType::UInt64, true))],
-            masked_widths: vec![8],
-            max_time: std::time::Duration::from_secs(10),
-        },
-    )
+fn all_orders(pages: &[StateTablePage]) -> Vec<ListedOrder> {
+    pages.iter().flat_map(listed_orders).collect()
 }
 
-#[nervix_primitives::test]
-async fn keys_expire_without_mutating_the_publication_and_page_in_exact_types() {
-    let (branches, plan) = keys();
-    let first = page(
-        branches,
-        plan,
-        Timestamp::from_unix_nanos(10_500_000_000),
-        0,
-        1,
-    )
-    .await;
-    assert_eq!(first.counts.rows, 2);
-    assert_eq!(first.offset, 1);
-    assert!(first.more);
-    assert_eq!(
-        first.sections[0].payload[0]
-            .as_primitive::<UInt64Type>()
-            .value(0),
-        u64::MAX - 1
-    );
-    assert_eq!(
-        first.sections[0].appended[0]
-            .as_primitive::<TimestampNanosecondType>()
-            .value(0),
-        1_000_000_000
-    );
-    let (branches, plan) = keys();
-    let next = page(
-        branches,
-        plan,
-        Timestamp::from_unix_nanos(10_500_000_000),
-        1,
-        1,
-    )
-    .await;
-    assert_eq!(next.counts, first.counts);
-    assert_eq!(next.fingerprint, first.fingerprint);
-    assert_eq!(next.offset, 2);
-    assert!(!next.more);
-    assert_eq!(
-        next.sections[0].payload[0]
-            .as_primitive::<UInt64Type>()
-            .value(0),
-        u64::MAX - 2
-    );
-    let (branches, plan) = keys();
-    let earlier = page(
-        branches,
-        plan,
-        Timestamp::from_unix_nanos(9_000_000_000),
-        0,
-        3,
-    )
-    .await;
-    assert_eq!(earlier.counts.rows, 3);
-    assert_ne!(
-        earlier.fingerprint, first.fingerprint,
-        "expiry fences continuations without a new publication"
-    );
+/// Where the keys of `pages` stand, one after another.
+fn key_positions(pages: &[StateTablePage]) -> Vec<SeenKeyPosition> {
+    let mut positions = Vec::new();
+    for page in pages {
+        let StateTableRowPositions::SeenKeys(keys) = &page.positions else {
+            panic!("a key stands where its branch forgets it");
+        };
+        positions.extend(keys.iter().copied());
+    }
+    positions
 }
 
-#[nervix_primitives::test]
-async fn a_replaced_state_registration_fences_identical_keys_and_publication_revisions() {
-    let (branches, plan) = keys();
-    let first = page(
-        branches,
-        plan,
-        Timestamp::from_unix_nanos(9_000_000_000),
-        0,
-        1,
-    )
-    .await;
-    let (mut branches, plan) = keys();
-    branches[0].registration = [8; 16];
-    let replacement = page(
-        branches,
-        plan,
-        Timestamp::from_unix_nanos(9_000_000_000),
-        0,
-        1,
-    )
-    .await;
-    assert_eq!(replacement.generation, first.generation);
-    assert_eq!(replacement.counts, first.counts);
-    assert_ne!(replacement.fingerprint, first.fingerprint);
+/// One retained row as a page lists it, by the number its window gave it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ListedRow {
+    tenant: String,
+    sequence: u64,
 }
 
-fn window() -> (
-    WindowAccumulatorPlan,
-    WindowProcessorStateSnapshot,
-    StdArc<ArrowSchema>,
-) {
-    let plan = window_plan(
-        "SET samples = COUNT(input.latency), total = SUM(input.latency)",
-        ParseAsType::I64,
-        &[("samples", ParseAsType::I64), ("total", ParseAsType::I64)],
-    );
-    let metadata = RuntimeRecordMetadata::from_ingested_at_watermarks(
-        Timestamp::from_unix_nanos(42),
-        Timestamp::from_unix_nanos(42),
-    );
-    let record = test_runtime_row([("latency".to_string(), RuntimeValue::I64(10))])
-        .with_metadata(metadata.clone());
-    let input = record.batch().schema();
-    let arguments = WindowArgumentColumns::snapshot_schema(&plan);
-    let arrays: Vec<ArrayRef> = vec![
-        StdArc::new(Int64Array::from(vec![10])),
-        StdArc::new(Int64Array::from(vec![10])),
-    ];
-    let batch = RecordBatch::try_new(arguments.clone(), arrays).expect("two typed arguments");
-    let batch =
-        RuntimeRecordBatch::from_record_batch(arguments, batch).expect("declared argument schema");
-    let arguments = RuntimeRow::new(Arc::new(batch), 0, metadata).expect("one argument row");
-    let snapshot = WindowProcessorStateSnapshot {
-        live_private_bytes: 0,
-        retained: None,
-        private: None,
-        entries: vec![WindowEntrySnapshot {
-            sequence: 5,
-            timestamp: Timestamp::from_unix_nanos(42),
-            key: None,
-            record,
-            arguments,
-        }],
-        next_sequence: 6,
-        incarnation: Some(7),
-        accumulators: vec![
-            WindowAccumulatorSnapshot::Retained,
-            WindowAccumulatorSnapshot::Retained,
-        ],
-        copy: crate::runtime::WindowCopy::Final,
-        pace: crate::runtime::window_state::WindowSavePace::Interval,
+fn retained(tenant: &str, sequences: impl IntoIterator<Item = u64>) -> Vec<ListedRow> {
+    let mut rows = Vec::new();
+    for sequence in sequences {
+        rows.push(ListedRow {
+            tenant: tenant.to_owned(),
+            sequence,
+        });
+    }
+    rows
+}
+
+/// The rows of a `page` of the retained rows of [`LatencyWindows`], whose columns all say the
+/// number of their row.
+fn listed_rows(page: &StateTablePage) -> Vec<ListedRow> {
+    let StateTableRowPositions::Sequences(positions) = &page.positions else {
+        panic!("a retained row stands at the number its window gave it");
     };
-    (plan, snapshot, input)
+    let mut listed = Vec::new();
+    let Some(batch) = page.batches.first() else {
+        assert!(positions.is_empty());
+        return listed;
+    };
+    let sequences = batch.column(2).as_primitive::<UInt64Type>();
+    for (row, tenant) in row_tenants(page).into_iter().enumerate() {
+        let sequence = sequences.value(row);
+        let number = i64::try_from(sequence).assured("the tests number a few rows");
+        for column in [0, 4, 5] {
+            let column = batch.column(column).as_primitive::<Int64Type>();
+            assert_eq!(column.value(row), number);
+        }
+        let received = batch.column(3).as_primitive::<TimestampNanosecondType>();
+        assert_eq!(received.value(row), number);
+        assert_eq!(positions[row], sequence);
+        listed.push(ListedRow { tenant, sequence });
+    }
+    assert_eq!(listed.len(), batch.num_rows(), "each row stands in a run");
+    listed
 }
 
-fn read_plan(plan: WindowAccumulatorPlan, input: StdArc<ArrowSchema>) -> ReadPlan {
-    ReadPlan::Window {
-        input,
-        arguments: WindowArgumentColumns::snapshot_schema(&plan),
-        plan,
-        width: Some(std::time::Duration::from_secs(1)),
+fn all_rows(pages: &[StateTablePage]) -> Vec<ListedRow> {
+    pages.iter().flat_map(listed_rows).collect()
+}
+
+/// The one batch of the one page the table of `section` takes, with every row it has.
+async fn whole_table(node: &TableNode, section: ProcessorStateSection) -> RecordBatch {
+    let pages = node
+        .section_pages(section, &section_columns(section), usize::MAX)
+        .await;
+    let [page] = pages.as_slice() else {
+        panic!("a small table takes one page");
+    };
+    let [batch] = page.batches.as_slice() else {
+        panic!("a page its owner keeps stands in one batch");
+    };
+    batch.clone()
+}
+
+/// The columns of the table of `section`, as a reader's coordinator declares them.
+fn section_columns(section: ProcessorStateSection) -> Vec<SchemaField> {
+    match section {
+        ProcessorStateSection::Keys => SeenOrders::columns().to_vec(),
+        ProcessorStateSection::Rows => LatencyWindows::row_columns().to_vec(),
+        _ => section.metadata_fields(),
     }
 }
 
+/// A read of keys goes on behind the key it listed last, although the deduplicator has forgotten
+/// that key and learned another since. A key past its time is not listed, even while its branch
+/// still keeps it, and a branch that published nothing yet lists nothing.
 #[nervix_primitives::test]
-async fn window_header_uses_the_live_admission_charge_and_does_not_advance_the_row_cursor() {
-    let (plan, snapshot, input) = window();
-    let restored = WindowProcessorState::from_snapshot(
-        &plan,
-        &test_schema(&[("latency", ParseAsType::I64)]),
-        &snapshot,
-    )
-    .expect("the current snapshot restores");
-    let mut charge = WindowStateCharge::new(&plan);
-    for entry in &restored.entries {
-        charge.admit(&entry.key, &entry.record, &entry.row.arguments);
+async fn a_read_of_keys_goes_on_while_a_deduplicator_learns_and_forgets() {
+    let orders = SeenOrders::of_tenants(["acme", "beta", "gamma"]);
+    let seen = |number, minutes| SeenOrder {
+        number,
+        note: None,
+        seen_at: orders.ago(minutes),
+    };
+    // Numbers this large tell a key from its neighbour only in its own type.
+    let past = seen(u64::MAX - 3, 90);
+    let first = seen(u64::MAX - 2, 50);
+    let kept = [seen(u64::MAX - 1, 40), seen(u64::MAX, 30)];
+    let [second, third] = kept.clone();
+    let acme = [past, first.clone(), second.clone(), third.clone()];
+    orders.remember("acme", &acme);
+    let beta = [seen(7, 10)];
+    orders.remember("beta", &beta);
+
+    let table = orders.node.section(ProcessorStateSection::Keys);
+    let mut read = orders.node.read(&table, &layout(&SeenOrders::columns()));
+    read.bounds.rows = 1;
+    let page = orders.node.next_page(&mut read).await;
+    assert_eq!(listed_orders(&page), of_tenant("acme", &[first]));
+
+    let learned = seen(1, 5);
+    orders.remember("acme", &[second.clone(), third.clone(), learned.clone()]);
+    read.bounds.rows = usize::MAX;
+    let executor = orders.node.runtime.inspection_executor();
+    let rest = orders.node.page(executor, &read).await;
+    assert_eq!(rest.reached, Some(StateTableReach::End));
+    let mut expected = of_tenant("acme", &[second, third, learned]);
+    expected.extend(of_tenant("beta", &beta));
+    assert_eq!(listed_orders(&rest), expected);
+}
+
+/// A domain that was started again at an earlier time stamps a key with a time before that of the
+/// key ahead of it. The branch forgets it after the one ahead of it all the same, so it stands
+/// right behind that one, and a read finds its way back to it.
+#[nervix_primitives::test]
+async fn a_key_seen_earlier_than_the_one_ahead_of_it_stands_right_behind_it() {
+    let orders = SeenOrders::of_tenants(["acme"]);
+    let ahead = orders.ago(50);
+    let latest = orders.ago(20);
+    let times = [ahead, ahead, orders.ago(80), orders.ago(55), latest];
+    let mut acme = Vec::new();
+    for (number, seen_at) in (1..).zip(times) {
+        acme.push(SeenOrder {
+            number,
+            note: Some(format!("order {number}")),
+            seen_at,
+        });
     }
-    let charge =
-        u64::try_from(charge.finish().expect("bounded current state")).expect("bounded bytes");
-    let generation = StdArc::new(Generation {
-        owner_bytes: 0,
-        _private: None,
-        revision: 9,
-        value: Some(WindowPublishedSnapshot::Live(snapshot)),
-    });
-    let page = page(
-        vec![OpenBranch {
-            key: None,
-            registration: [7; 16],
-            revision: 9,
-            state: OpenState::Window(WindowRead::Published(generation)),
-        }],
-        read_plan(plan, input),
-        Timestamp::from_unix_nanos(43),
-        0,
-        1,
-    )
-    .await;
-    assert_eq!(page.counts.rows, 1);
-    assert_eq!(page.counts.bytes, charge);
-    assert_eq!(page.offset, 1);
-    assert!(!page.more);
-    assert_eq!(
-        page.runs
-            .iter()
-            .filter(|run| !run.section.is_metadata())
-            .map(|run| run.rows)
-            .sum::<usize>(),
-        1
-    );
-    assert!(
-        page.runs[0].section.is_metadata(),
-        "metadata is bounded before retained-row frames"
-    );
-    let header = page
-        .sections
-        .iter()
-        .find(|section| section.section == ProcessorStateSection::Header)
-        .expect("branch header");
-    assert_eq!(header.payload[2].as_primitive::<UInt64Type>().value(0), 5);
-    assert_eq!(header.payload[3].as_primitive::<UInt64Type>().value(0), 6);
-    assert_eq!(
-        header.payload[6].as_primitive::<UInt64Type>().value(0),
-        charge
-    );
+    orders.remember("acme", &acme);
+
+    let position = |seen_at, number| SeenKeyPosition { seen_at, number };
+    let expected = [
+        position(ahead, 0),
+        position(ahead, 1),
+        position(ahead, 2),
+        position(ahead, 3),
+        position(latest, 0),
+    ];
+    for rows in 1..=6 {
+        let pages = orders
+            .node
+            .section_pages(ProcessorStateSection::Keys, &SeenOrders::columns(), rows)
+            .await;
+        assert_eq!(all_orders(&pages), of_tenant("acme", &acme));
+        assert_eq!(key_positions(&pages), expected);
+    }
+    let counts = orders
+        .node
+        .count()
+        .await
+        .assured("the unit runs and has restored");
+    assert_eq!((counts.branches, counts.rows), (1, 5));
 }
 
+/// A read of a window goes on behind the row it listed last, although the window has let that row
+/// go and taken others since.
 #[nervix_primitives::test]
-async fn sealed_window_rows_and_metadata_use_the_same_page_contract_as_resident_state() {
-    let (plan, snapshot, input) = window();
-    let executor = Executor::default();
-    let bytes = encode_window_processor_snapshot(&snapshot, 9, &executor)
-        .await
-        .expect("current native window encodes");
-    let sealed = crate::runtime::window_state::SealedWindowSnapshot::new(bytes, None);
-    let checkpoint_bytes = sealed.private_bytes();
-    let source = StdArc::new(Generation {
-        owner_bytes: 0,
-        _private: None,
-        revision: 9,
-        value: Some(WindowPublishedSnapshot::Sealed(sealed)),
-    });
-    let arguments = WindowArgumentColumns::snapshot_schema(&plan);
-    let admitted = open_sealed_window(
-        &executor,
-        source.clone(),
-        WindowSnapshotSchemas {
-            input: &input,
-            arguments: &arguments,
-        },
-    )
-    .await
-    .expect("bounded native column decoding");
-    let page = page(
-        vec![OpenBranch {
-            key: None,
-            registration: [7; 16],
-            revision: 9,
-            state: OpenState::Window(WindowRead::Decoded {
-                admitted: Box::new(admitted),
-                source,
-            }),
-        }],
-        read_plan(plan, input),
-        Timestamp::from_unix_nanos(43),
-        0,
-        1,
-    )
-    .await;
-    assert_eq!(page.counts.rows, 1);
-    assert_eq!(
-        page.counts.resident_memory,
-        Some(nervix_models::ResidentStateMemory {
-            private_bytes: checkpoint_bytes,
-            shared_input_bytes: 0,
-        })
-    );
-    assert_eq!(page.sections.len(), 3);
-    assert_eq!(
-        page.sections[0].appended[0]
-            .as_primitive::<UInt64Type>()
-            .value(0),
-        5
-    );
-    assert!(
-        page.memory.is_some(),
-        "decoded storage remains charged through reporting"
-    );
+async fn a_read_of_rows_goes_on_while_a_window_slides() {
+    let windows = LatencyWindows::of_tenants(["acme", "beta", "gamma"]);
+    windows.retain("acme", 5..8, 1);
+    windows.retain("beta", 1..3, 1);
+    // The window of gamma has ended, and none has begun since.
+    windows.state(Some(tenant("gamma"))).publish(None);
+
+    let table = windows.node.section(ProcessorStateSection::Rows);
+    let mut read = windows
+        .node
+        .read(&table, &layout(&LatencyWindows::row_columns()));
+    read.bounds.rows = 2;
+    let page = windows.node.next_page(&mut read).await;
+    assert_eq!(listed_rows(&page), retained("acme", [5, 6]));
+
+    windows.retain("acme", 7..10, 1);
+    read.bounds.rows = usize::MAX;
+    let executor = windows.node.runtime.inspection_executor();
+    let rest = windows.node.page(executor, &read).await;
+    assert_eq!(rest.reached, Some(StateTableReach::End));
+    let mut expected = retained("acme", 7..10);
+    expected.extend(retained("beta", 1..3));
+    assert_eq!(listed_rows(&rest), expected);
 }
 
-/// A read opens every sealed window of a unit and keeps each open. What one needs beside the ones
-/// before it is room the read's share lacks, which runs the read again within a larger one.
-#[nervix_primitives::test]
-async fn a_read_of_several_sealed_windows_runs_again_within_the_share_they_need_together() {
-    let (_, snapshot, _) = window();
-    let executor = Executor::default();
-    let sealed = encode_window_processor_snapshot(&snapshot, 9, &executor)
-        .await
-        .expect("current native window encodes");
-    let sealed = &sealed;
-    let opened = executor
-        .within_allowance(MemoryClass::RestoreMetadata, 0, |share| async move {
-            let mut opened = Vec::new();
-            for _ in 0..3 {
-                let (_, admitted) =
-                    WindowCheckpointLayout::open_owned(&share, sealed.clone(), |sealed| {
-                        Some(sealed.as_slice())
-                    })
-                    .await?;
-                opened.push(admitted.expect("recorded branch lifetime"));
+/// How a branch publishes its window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// The branch published the rows it works on.
+    Live,
+    /// The branch has not continued from its checkpoint yet.
+    Sealed,
+    /// The branch has continued from its checkpoint, and published nothing since.
+    Restored,
+}
+
+impl Form {
+    async fn publish(self, windows: &LatencyWindows, window: WindowProcessorStateSnapshot) {
+        let published = match self {
+            Self::Live => WindowPublishedSnapshot::Live(window),
+            Self::Sealed => WindowPublishedSnapshot::Sealed(windows.seal(&window).await),
+            Self::Restored => {
+                // Nothing can open this checkpoint, so whoever reads the window reads its rows.
+                let mut sealed = SealedWindowSnapshot::new(b"unreadable".to_vec(), None);
+                sealed.restored = Some(window);
+                WindowPublishedSnapshot::Sealed(sealed)
             }
-            Ok::<_, Report<WindowSnapshotError>>(opened.len())
-        })
+        };
+        let state = windows.state(Some(tenant("acme")));
+        state.publish(Some(published));
+    }
+}
+
+/// A window says the same about itself whether its branch published it live, keeps it sealed, or
+/// has continued from the sealed copy. A page opens a sealed window itself, and reads the rows of a
+/// branch that has them.
+#[nervix_primitives::test]
+async fn a_window_says_the_same_live_sealed_and_restored() {
+    for form in [Form::Live, Form::Sealed, Form::Restored] {
+        let windows = LatencyWindows::of_tenants(["acme"]);
+        let window = windows.window(Some(&tenant("acme")), 5..8, 1);
+        let charge = windows.charge(&window);
+        form.publish(&windows, window).await;
+        let revision = windows
+            .state(Some(tenant("acme")))
+            .generations
+            .load()
+            .revision;
+
+        let pages = windows
+            .node
+            .section_pages(
+                ProcessorStateSection::Rows,
+                &LatencyWindows::row_columns(),
+                2,
+            )
+            .await;
+        assert_eq!(all_rows(&pages), retained("acme", 5..8), "{form:?}");
+
+        let header = whole_table(&windows.node, ProcessorStateSection::Header).await;
+        assert_eq!(header.num_rows(), 1, "{form:?}");
+        let number = |column: usize| header.column(column).as_primitive::<UInt64Type>().value(0);
+        assert_eq!(number(0), revision, "{form:?}");
+        assert_eq!(number(1), 3, "a {form:?} window tells how many rows it has");
+        assert_eq!(number(2), 5, "a {form:?} window tells its first row");
+        assert_eq!(
+            number(3),
+            8,
+            "a {form:?} window tells the row it takes next"
+        );
+        assert_eq!(number(4), INCARNATION, "{form:?}");
+        let due_at = header.column(5).as_primitive::<TimestampNanosecondType>();
+        assert_eq!(
+            Timestamp::from_unix_nanos(due_at.value(0)),
+            checked_add_duration_to_timestamp(Timestamp::from_unix_nanos(5), WIDTH),
+            "a {form:?} window is due when its first row leaves it"
+        );
+        // The charge counts how the rows lie in memory, which opening a sealed window decides.
+        if form != Form::Sealed {
+            assert_eq!(number(6), charge, "a {form:?} window tells its charge");
+        }
+
+        let structures = whole_table(&windows.node, ProcessorStateSection::Accumulators).await;
+        let indexes = structures.column(0).as_primitive::<UInt32Type>();
+        assert_eq!(indexes.values(), &[0, 1], "{form:?}");
+        let kinds = structures.column(1).as_string::<i32>();
+        assert_eq!([kinds.value(0), kinds.value(1)], ["counter", "sum"]);
+        let counts = structures.column(2).as_primitive::<UInt64Type>();
+        assert_eq!(counts.values(), &[3, 3], "every row counts in both");
+    }
+}
+
+/// A window whose rows belong to another branch is damaged, and none of its tables shows it as if
+/// it were whole.
+#[nervix_primitives::test]
+async fn a_window_with_the_rows_of_another_branch_fails_the_page() {
+    let windows = LatencyWindows::of_tenants(["acme"]);
+    let foreign = windows.window(Some(&tenant("beta")), 5..8, 1);
+    Form::Live.publish(&windows, foreign).await;
+    for section in [
+        ProcessorStateSection::Rows,
+        ProcessorStateSection::Header,
+        ProcessorStateSection::Accumulators,
+    ] {
+        let refused = windows
+            .node
+            .section_refusal(section, &section_columns(section))
+            .await;
+        assert!(
+            matches!(refused.current_context(), ProcessorStatePageError::Columns),
+            "the table of {section:?} is refused, found {refused:?}"
+        );
+    }
+    let refused = windows.node.count().await.err();
+    let refused = refused.assured("nothing tells whose rows these are");
+    assert!(matches!(
+        refused.current_context(),
+        ProcessorStatePageError::Columns
+    ));
+}
+
+/// A window with enough bytes in each of its rows that opening it takes some of each class.
+async fn sealed_window(
+    windows: &LatencyWindows,
+) -> StdArc<Generation<Option<WindowPublishedSnapshot>>> {
+    let window = windows.window(None, 0..8, 16 * 1024);
+    StdArc::new(Generation {
+        owner_bytes: 0,
+        _private: None,
+        revision: 1,
+        value: Some(WindowPublishedSnapshot::Sealed(windows.seal(&window).await)),
+    })
+}
+
+fn sealed_bytes(generation: &Generation<Option<WindowPublishedSnapshot>>) -> &[u8] {
+    match &generation.value {
+        Some(WindowPublishedSnapshot::Sealed(sealed)) => sealed.bytes(),
+        published => panic!("the fixture sealed the window, not {published:?}"),
+    }
+}
+
+/// What opening the window of `generation` takes on `executor`.
+async fn opening_need(
+    executor: &Executor,
+    generation: &Generation<Option<WindowPublishedSnapshot>>,
+    schemas: &WindowSnapshotSchemas<'_>,
+) -> WindowOpeningNeed {
+    let payload = sealed_bytes(generation);
+    let (_, admitted) = WindowCheckpointLayout::open_owned(executor, payload.to_vec(), |sealed| {
+        Some(sealed.as_slice())
+    })
+    .await
+    .assured("the fixture's window has a layout");
+    let admitted = admitted.assured("the fixture's window has a lifetime");
+    WindowOpeningNeed::of(payload, executor, schemas, &admitted.layout)
+        .assured("the fixture's window declares its opening")
+}
+
+/// A page takes a sealed window it can go without only while all the memory its opening needs is
+/// free. One byte less in any of the three classes leaves the window sealed, and nothing taken.
+#[nervix_primitives::test]
+async fn a_window_the_page_can_go_without_opens_only_within_free_memory() {
+    let windows = LatencyWindows::unparametrized(Runtime::default());
+    let executor = windows.node.runtime.inspection_executor();
+    let generation = sealed_window(&windows).await;
+    let input = windows.input.arrow_schema();
+    let arguments = WindowArgumentColumns::snapshot_schema(&windows.plan);
+    let schemas = WindowSnapshotSchemas {
+        input: &input,
+        arguments: &arguments,
+    };
+    let need = opening_need(executor, &generation, &schemas).await;
+    let length =
+        u64::try_from(sealed_bytes(&generation).len()).assured("a sealed window's length fits u64");
+    let metadata = WindowCheckpointLayout::metadata_share(length)
+        .assured("a small window takes little metadata");
+    let needs = [
+        (MemoryClass::RestoreMetadata, metadata),
+        (MemoryClass::StateRead, need.kept),
+        (MemoryClass::Bulk, need.working),
+    ];
+    let idle = needs.map(|(class, _)| executor.memory(class).reserved_bytes);
+
+    for (class, needed) in needs {
+        let held = hold_all_but(executor, class, needed - 1);
+        let opened = try_open_sealed_window(executor, generation.clone(), schemas)
+            .await
+            .assured("a window without its memory is no failure");
+        assert!(opened.is_none(), "{class:?} is one byte short of {needed}");
+        drop(held);
+    }
+    let held = needs.map(|(class, needed)| hold_all_but(executor, class, needed));
+    let opened = try_open_sealed_window(executor, generation.clone(), schemas)
         .await
-        .expect("the class holds the share three windows need")
-        .expect("the read finishes within the share they need");
-    assert_eq!(opened, 3);
+        .assured("the window opens")
+        .assured("everything its opening needs is free");
+    assert_eq!(opened.snapshot.entries.len(), 8);
+    drop(opened);
+    drop(held);
     assert_eq!(
-        executor.memory(MemoryClass::RestoreMetadata).reserved_bytes,
-        0
+        needs.map(|(class, _)| executor.memory(class).reserved_bytes),
+        idle,
+        "a window gives back everything its opening took"
     );
 }
 
@@ -418,30 +486,21 @@ async fn a_read_of_several_sealed_windows_runs_again_within_the_share_they_need_
 /// a window the whole class could not hold is an answer of its own, and the page has it at once.
 #[nervix_primitives::test]
 async fn a_sealed_window_is_too_large_for_a_page_only_when_its_class_could_never_hold_it() {
-    let (plan, snapshot, input) = large_window(8, 16 * 1024);
-    let sealed = encode_window_processor_snapshot(&snapshot, 9, &Executor::default())
-        .await
-        .expect("current native window encodes");
-    let executor = Executor::default();
-    let generation = StdArc::new(Generation {
-        owner_bytes: 0,
-        _private: None,
-        revision: 9,
-        value: Some(WindowPublishedSnapshot::Sealed(
-            crate::runtime::window_state::SealedWindowSnapshot::new(sealed.clone(), None),
-        )),
-    });
-    let arguments = WindowArgumentColumns::snapshot_schema(&plan);
+    let windows = LatencyWindows::unparametrized(Runtime::default());
+    let executor = windows.node.runtime.inspection_executor();
+    let generation = sealed_window(&windows).await;
+    let input = windows.input.arrow_schema();
+    let arguments = WindowArgumentColumns::snapshot_schema(&windows.plan);
     let schemas = WindowSnapshotSchemas {
         input: &input,
         arguments: &arguments,
     };
-    // The window's restore admits what its sections' openings declare at once, and its opened
-    // rows keep no more than that.
-    let kept = window_restore_share(&sealed, &executor, &schemas);
-    let opened = open_sealed_window(&executor, generation.clone(), schemas)
+    // The window's opening admits what its sections declare at once, and its opened rows keep no
+    // more than that.
+    let WindowOpeningNeed { kept, .. } = opening_need(executor, &generation, &schemas).await;
+    let opened = open_sealed_window(executor, generation.clone(), schemas)
         .await
-        .expect("the default class holds the window");
+        .assured("the default class holds the window");
     assert!(executor.memory(MemoryClass::StateRead).reserved_bytes <= kept);
     drop(opened);
 
@@ -459,7 +518,7 @@ async fn a_sealed_window_is_too_large_for_a_page_only_when_its_class_could_never
             },
             ..ExecutionConfig::default()
         })
-        .expect("a state-read class above two small relay operations is valid");
+        .assured("a state-read class above two small relay operations is valid");
         let generation = &generation;
         let opened = executor
             .within_allowance(MemoryClass::StateRead, 0, |state_read| async move {
@@ -468,10 +527,10 @@ async fn a_sealed_window_is_too_large_for_a_page_only_when_its_class_could_never
                         open_sealed_window(&share, generation.clone(), schemas).await
                     })
                     .await
-                    .expect("the class holds the window's metadata")
+                    .assured("the class holds the window's metadata")
             })
             .await
-            .expect("no share larger than the class is asked for");
+            .assured("no share larger than the class is asked for");
         match opened {
             Ok(window) => {
                 assert!(
@@ -489,277 +548,399 @@ async fn a_sealed_window_is_too_large_for_a_page_only_when_its_class_could_never
     }
 }
 
-/// A live window of `rows` retained inputs, each carrying its own `payload` bytes.
-fn large_window(
-    rows: u64,
-    payload: usize,
-) -> (
-    WindowAccumulatorPlan,
-    WindowProcessorStateSnapshot,
-    StdArc<ArrowSchema>,
-) {
-    let plan = window_plan(
-        "SET samples = COUNT(input.latency), total = SUM(input.latency)",
-        ParseAsType::I64,
-        &[("samples", ParseAsType::I64), ("total", ParseAsType::I64)],
-    );
-    let arguments_schema = WindowArgumentColumns::snapshot_schema(&plan);
-    let mut entries = Vec::new();
-    for sequence in 0..rows {
-        let latency = i64::try_from(sequence).expect("a fixture row count fits i64");
-        let metadata = RuntimeRecordMetadata::from_ingested_at_watermarks(
-            Timestamp::from_unix_nanos(latency),
-            Timestamp::from_unix_nanos(latency),
-        );
-        let record = test_runtime_row([
-            ("latency".to_string(), RuntimeValue::I64(latency)),
-            (
-                "payload".to_string(),
-                RuntimeValue::String("w".repeat(payload)),
-            ),
-        ])
-        .with_metadata(metadata.clone());
-        let arrays: Vec<ArrayRef> = vec![
-            StdArc::new(Int64Array::from(vec![latency])),
-            StdArc::new(Int64Array::from(vec![latency])),
-        ];
-        let batch =
-            RecordBatch::try_new(arguments_schema.clone(), arrays).expect("two typed arguments");
-        let batch = RuntimeRecordBatch::from_record_batch(arguments_schema.clone(), batch)
-            .expect("declared argument schema");
-        let arguments = RuntimeRow::new(Arc::new(batch), 0, metadata).expect("one argument row");
-        entries.push(WindowEntrySnapshot {
-            sequence,
-            timestamp: Timestamp::from_unix_nanos(latency),
-            key: None,
-            record,
-            arguments,
-        });
+/// A page reads on past sealed windows for as long as the node has room to open them beside those
+/// it already reads. It ends before the first one without, and the next page begins there.
+#[nervix_primitives::test]
+async fn a_page_opens_the_sealed_windows_the_node_has_room_for() {
+    let tenants = ["acme", "beta", "zeta"];
+    let windows = LatencyWindows::of_tenants(tenants);
+    let executor = windows.node.runtime.inspection_executor();
+    let mut one_window = 0;
+    let mut expected = Vec::new();
+    for name in tenants {
+        let window = windows.window(Some(&tenant(name)), 5..8, 1);
+        let sealed = windows.seal(&window).await;
+        let length = u64::try_from(sealed.bytes().len()).assured("a small window has a length");
+        let metadata = WindowCheckpointLayout::metadata_share(length)
+            .assured("a small window takes little metadata");
+        one_window = metadata.max(one_window);
+        let state = windows.state(Some(tenant(name)));
+        state.publish(Some(WindowPublishedSnapshot::Sealed(sealed)));
+        expected.extend(retained(name, 5..8));
     }
-    let input = entries[0].record.batch().schema();
-    let snapshot = WindowProcessorStateSnapshot {
-        live_private_bytes: 0,
-        retained: None,
-        private: None,
-        entries,
-        next_sequence: rows,
-        incarnation: Some(7),
-        accumulators: vec![
-            WindowAccumulatorSnapshot::Retained,
-            WindowAccumulatorSnapshot::Retained,
-        ],
-        copy: crate::runtime::WindowCopy::Final,
-        pace: crate::runtime::window_state::WindowSavePace::Interval,
-    };
-    (plan, snapshot, input)
+
+    let columns = LatencyWindows::row_columns();
+    let read = windows
+        .node
+        .section_pages(ProcessorStateSection::Rows, &columns, usize::MAX);
+    let pages = read.await;
+    assert_eq!(all_rows(&pages), expected);
+    assert_eq!(pages.len(), 1, "an idle node opens all three for one page");
+
+    let _held = hold_all_but(executor, MemoryClass::RestoreMetadata, one_window);
+    let read = windows
+        .node
+        .section_pages(ProcessorStateSection::Rows, &columns, usize::MAX);
+    let pages = read.await;
+    assert_eq!(all_rows(&pages), expected);
+    assert_eq!(pages.len(), 3, "each page has room for one opened window");
 }
 
+/// Rows that the bulk memory cannot hold together arrive in several pages, each with at least one
+/// row, and every row arrives once and in order.
 #[nervix_primitives::test]
-async fn a_window_page_beyond_the_bulk_class_ends_where_it_runs_out_and_the_rest_follow() {
-    // 300 inputs of 64 KiB require over 18 MiB of output buffers. Leave 16 MiB in the bulk class
-    // to exercise paging while the page's logical bounds admit every row.
-    let (plan, snapshot, input) = large_window(300, 64 * 1024);
-    let generation = StdArc::new(Generation {
-        owner_bytes: 0,
-        _private: None,
-        revision: 9,
-        value: Some(WindowPublishedSnapshot::Live(snapshot)),
-    });
-    let executor = Executor::default();
-    let room = 16 * 1024 * 1024;
+async fn rows_beyond_the_bulk_memory_arrive_page_after_page() {
+    const WIDTH: usize = 1024 * 1024;
+    let windows = LatencyWindows::unparametrized(Runtime::default());
+    let executor = windows.node.runtime.inspection_executor();
     let capacity = executor.memory(MemoryClass::Bulk).capacity_bytes;
-    let hold = capacity
-        .checked_sub(room)
-        .assured("the default bulk class holds more");
-    let _hold = executor
-        .try_reserve(MemoryClass::Bulk, hold)
-        .assured("the fixture holds the excess");
-    let mut after = None;
+    let width = u64::try_from(WIDTH).assured("a payload's length fits u64");
+    let held = capacity / width + 8;
+    let window = windows.window(None, 0..held, WIDTH);
+    let state = windows.state(None);
+    state.publish(Some(WindowPublishedSnapshot::Live(window)));
+    let table = windows.node.section(ProcessorStateSection::Rows);
+    let read = windows
+        .node
+        .read(&table, &layout(&LatencyWindows::row_columns()));
+    let pages = read_to_end(read, async |read| {
+        let mut page = windows.node.page_within(executor, 1, read).await;
+        // The reader is done with a page before it asks for the next one.
+        page.memory = None;
+        page
+    })
+    .await;
+    assert!(pages.len() > 1, "no page holds more than the class does");
     let mut sequences = Vec::new();
-    let mut pages = 0_usize;
-    loop {
-        let branch = OpenBranch {
-            key: None,
-            registration: [7; 16],
-            revision: 9,
-            state: OpenState::Window(WindowRead::Published(generation.clone())),
+    for page in &pages {
+        let StateTableRowPositions::Sequences(listed) = &page.positions else {
+            panic!("a retained row stands at the number its window gave it");
         };
-        let read = read_plan(plan.clone(), input.clone());
-        let memory = executor
-            .try_reserve(MemoryClass::Bulk, 1)
-            .expect("bounded fixture admission");
-        let page = executor
-            .run(
-                nervix_execution::CpuForm::Inline,
-                memory,
-                move |memory, cancellation| {
-                    PublishedPage::build(
-                        PublishedPageRequest {
-                            branches: vec![branch],
-                            plan: read,
-                            table: None,
-                            now: Timestamp::from_unix_nanos(43),
-                            after,
-                            bounds: ProcessorStatePageBounds {
-                                rows: 1024,
-                                bytes: 64 * 1024 * 1024,
-                                reply: PageReply::Local,
-                            },
-                            memory,
-                        },
-                        cancellation,
-                    )
-                },
-            )
-            .await
-            .expect("the bounded job finishes")
-            .expect("a page ends where the bulk class runs out instead of refusing the read");
-        pages += 1;
-        assert_eq!(
-            page.counts.rows, 300,
-            "every page counts the complete window"
-        );
-        let rows = &page
-            .sections
-            .iter()
-            .find(|section| section.section == ProcessorStateSection::Rows)
-            .expect("the retained rows section")
-            .appended[0];
-        let returned = rows.as_primitive::<UInt64Type>();
-        assert!(!returned.is_empty(), "every page returns at least one row");
-        sequences.extend(returned.values().iter().copied());
-        if !page.more {
-            break;
-        }
-        after = Some((page.last_branch, page.offset));
-        assert!(pages < 300, "the pages make progress");
+        assert!(!listed.is_empty(), "every page brings the read further");
+        sequences.extend(listed.iter().copied());
     }
-    assert!(
-        pages > 1,
-        "the bulk class cannot hold every row's columns in one page"
-    );
-    assert_eq!(
-        sequences,
-        (0..300).collect::<Vec<u64>>(),
-        "the pages return every retained row once, in order"
-    );
+    assert_eq!(sequences, (0..held).collect::<Vec<_>>());
 }
 
-/// A page another node reads sets aside what its descriptor takes, then charges a section's
-/// framing with its first row and body bytes with each row it admits.
-/// Under the same bulk class it therefore ends before a page its owner presents, and what it set
-/// aside travels with the page to its reply.
+/// One table of a node, and how many rows it has.
+struct KeptTable {
+    section: ProcessorStateSection,
+    rows: usize,
+    /// How many of its bytes are the texts a test chose the length of.
+    texts: usize,
+}
+
+/// A deduplicator and a window processor that keep three rows with texts of `width` bytes in each
+/// of two branches, and every table of both.
+fn kept(width: usize) -> [(TableNode, Vec<KeptTable>); 2] {
+    let names = ["acme", "beta"];
+    let orders = SeenOrders::of_tenants(names);
+    let windows = LatencyWindows::of_tenants(names);
+    for name in names {
+        let mut remembered = Vec::new();
+        for number in 0..3 {
+            remembered.push(SeenOrder {
+                number,
+                note: Some("n".repeat(width)),
+                seen_at: orders.ago(10),
+            });
+        }
+        orders.remember(name, &remembered);
+        windows.retain(name, 0..3, width);
+    }
+    let table = |section, rows, texts| KeptTable {
+        section,
+        rows,
+        texts,
+    };
+    [
+        (
+            orders.node,
+            vec![table(ProcessorStateSection::Keys, 6, 6 * width)],
+        ),
+        (
+            windows.node,
+            vec![
+                table(ProcessorStateSection::Rows, 6, 6 * width),
+                table(ProcessorStateSection::Header, 2, 0),
+                table(ProcessorStateSection::Accumulators, 4, 0),
+            ],
+        ),
+    ]
+}
+
+/// A page is charged what its columns allocate and little more, so it neither holds memory nobody
+/// counted nor ends early for memory it does not need.
 #[nervix_primitives::test]
-async fn a_page_another_node_reads_sets_aside_its_reply_and_ends_sooner() {
-    let (plan, snapshot, input) = large_window(300, 64 * 1024);
-    let mut row_bytes = Vec::with_capacity(snapshot.entries.len());
-    for entry in &snapshot.entries {
-        row_bytes.push(held_row_bytes(&entry.record) + held_row_bytes(&entry.arguments) + 16);
-    }
-    // Each accumulator carries a u32 index, a u64 count and one string. Their offsets include
-    // the terminating offset. The header has seven counters and three nullable slots.
-    let mut metadata_bytes = 7 * 8 + 3 + 4;
-    for demand in plan.demands() {
-        let kind = u64::try_from(demand.storage.as_ref().len()).assured("a storage name fits u64");
-        metadata_bytes += 4 + 8 + 4 + kind;
-    }
-    let generation = StdArc::new(Generation {
-        owner_bytes: 0,
-        _private: None,
-        revision: 9,
-        value: Some(WindowPublishedSnapshot::Live(snapshot)),
-    });
-    let executor = Executor::default();
-    let mut returned = Vec::new();
-    for reply in [PageReply::Local, PageReply::remote(&executor, u32::MAX)] {
-        let branch = OpenBranch {
-            key: None,
-            registration: [7; 16],
-            revision: 9,
-            state: OpenState::Window(WindowRead::Published(generation.clone())),
-        };
-        let read = read_plan(plan.clone(), input.clone());
-        let memory = executor
-            .try_reserve(MemoryClass::Bulk, 1)
-            .expect("bounded fixture admission");
-        let mut page = executor
-            .run(
-                nervix_execution::CpuForm::Inline,
-                memory,
-                move |memory, cancellation| {
-                    PublishedPage::build(
-                        PublishedPageRequest {
-                            branches: vec![branch],
-                            plan: read,
-                            table: None,
-                            now: Timestamp::from_unix_nanos(43),
-                            after: None,
-                            bounds: ProcessorStatePageBounds {
-                                rows: 1024,
-                                bytes: 64 * 1024 * 1024,
-                                reply,
-                            },
-                            memory,
-                        },
-                        cancellation,
-                    )
-                },
-            )
-            .await
-            .expect("the bounded job finishes")
-            .expect("both pages answer with the rows that fit");
-        let rows = page
-            .sections
-            .iter()
-            .find(|section| section.section == ProcessorStateSection::Rows)
-            .expect("the retained rows section")
-            .appended[0]
-            .len();
-        let set_aside = page
-            .memory
-            .as_mut()
-            .expect("a published page keeps its memory")
-            .take_reply();
-        match (reply, set_aside) {
-            (PageReply::Local, None) => {}
-            (
-                PageReply::Remote {
-                    descriptor,
-                    framing,
-                    ..
-                },
-                Some(set_aside),
-            ) => {
-                assert_eq!(
-                    set_aside.descriptor.bytes(),
-                    descriptor,
-                    "the descriptor's encoding is set aside whole"
-                );
-                assert_eq!(set_aside.framing, framing);
-                let rows_bytes: u64 = row_bytes[..rows].iter().sum();
-                assert_eq!(
-                    set_aside.bodies.bytes(),
-                    3 * framing + rows_bytes + metadata_bytes,
-                    "the bodies' memory is each section's framing and every returned row's bytes"
+async fn a_page_is_charged_what_its_rows_allocate() {
+    for (node, tables) in kept(64 * 1024) {
+        for kept in tables {
+            let table = node.section(kept.section);
+            let read = node.read(&table, &layout(&section_columns(kept.section)));
+            let (page, charged) = node.charged_page(&read).await;
+            let [batch] = page.batches.as_slice() else {
+                panic!("a page its owner keeps stands in one batch");
+            };
+            assert_eq!(batch.num_rows(), kept.rows);
+            page_memory::assert_buffers(batch.columns().iter(), charged);
+            if kept.texts > 0 {
+                let texts = u64::try_from(kept.texts).assured("a few texts have a length");
+                assert!(
+                    charged < texts + texts / 10,
+                    "a page of {texts} bytes of text is charged {charged}"
                 );
             }
-            (reply, set_aside) => panic!(
-                "a {reply:?} page set aside {:?}",
-                set_aside.map(|set_aside| set_aside.bodies.bytes())
-            ),
         }
-        returned.push(rows);
     }
-    let [local, remote] = returned.as_slice() else {
-        panic!("one page of each kind");
+}
+
+/// A page for another node encodes its reply from what it set aside while it took its rows, so it
+/// never waits for memory it holds itself.
+#[nervix_primitives::test]
+async fn a_page_for_another_node_is_encoded_from_what_it_set_aside() {
+    // Small rows are mostly numbers and times, long ones mostly text.
+    for width in [1, 64 * 1024] {
+        for (node, tables) in kept(width) {
+            for kept in tables {
+                let table = node.section(kept.section);
+                let read = node.read(&table, &layout(&section_columns(kept.section)));
+                assert_eq!(node.rows_sent_alone(read).await, kept.rows);
+            }
+        }
+    }
+}
+
+/// A unit that still restores its branches does not know all it keeps yet. It refuses a page and a
+/// count then, instead of leaving out what it has not come to.
+#[nervix_primitives::test]
+async fn a_unit_still_restoring_its_branches_refuses_pages_and_counts() {
+    for (node, tables) in kept(1) {
+        node.restore.send_replace(UnitRestore::Pending);
+        let mut refusals = Vec::new();
+        for kept in &tables {
+            let columns = section_columns(kept.section);
+            refusals.push(node.section_refusal(kept.section, &columns).await);
+        }
+        let refused = node.count().await.err();
+        refusals.push(refused.assured("a unit that still restores cannot tell what it keeps"));
+        for refused in refusals {
+            assert!(
+                matches!(
+                    refused.current_context(),
+                    ProcessorStatePageError::Unrestored
+                ),
+                "found {refused:?}"
+            );
+        }
+
+        node.restore.send_replace(UnitRestore::Finished);
+        for kept in tables {
+            let rows = whole_table(&node, kept.section).await.num_rows();
+            assert_eq!(rows, kept.rows);
+        }
+        let counts = node.count().await.assured("the unit has restored");
+        assert_eq!((counts.branches, counts.rows), (2, 6));
+    }
+}
+
+#[nervix_primitives::test]
+async fn a_table_the_processor_does_not_keep_is_refused() {
+    let [(orders, _), (windows, _)] = kept(1);
+    for (node, section) in [
+        (&orders, ProcessorStateSection::Rows),
+        (&orders, ProcessorStateSection::Header),
+        (&windows, ProcessorStateSection::Keys),
+        (&windows, ProcessorStateSection::Pending),
+    ] {
+        let refused = node
+            .section_refusal(section, &section_columns(section))
+            .await;
+        assert!(
+            matches!(
+                refused.current_context(),
+                ProcessorStatePageError::NoSuchTable
+            ),
+            "the table of {section:?} is refused, found {refused:?}"
+        );
+    }
+}
+
+/// A count of keys leaves out those past their time, which none of its pages lists, and still
+/// counts the memory they take until their branch lets go of them.
+#[nervix_primitives::test]
+async fn a_count_of_keys_leaves_out_those_past_their_time() {
+    let orders = SeenOrders::of_tenants(["acme", "beta", "gamma"]);
+    let seen = |number, note: Option<&str>, minutes| SeenOrder {
+        number,
+        note: note.map(ToOwned::to_owned),
+        seen_at: orders.ago(minutes),
     };
-    assert_eq!(
-        *local, 300,
-        "the gathered columns fit the owner's bulk class"
-    );
-    assert!(*remote > 0, "the page another node reads returns rows");
-    assert!(
-        remote < local,
-        "setting each body aside ends the page before one its owner presents"
-    );
+    // The second key was seen before the first, and is forgotten together with it.
+    let acme = [
+        seen(1, None, 90),
+        seen(2, None, 95),
+        seen(3, Some("late"), 40),
+        seen(4, None, 30),
+    ];
+    orders.remember("acme", &acme);
+    orders.remember("beta", &[seen(5, None, 1)]);
+
+    let counts = orders
+        .node
+        .count()
+        .await
+        .assured("the unit runs and has restored");
+    assert_eq!((counts.branches, counts.rows), (2, 3));
+    // Each key takes its number, its time, and its note or the eight bytes of a missing one.
+    let late = u64::try_from("late".len()).assured("a word has a length");
+    assert_eq!(counts.bytes, (8 + 8 + late) + 2 * (8 + 8 + 8));
+    let pages = orders
+        .node
+        .section_pages(ProcessorStateSection::Keys, &SeenOrders::columns(), 2)
+        .await;
+    assert_eq!(all_orders(&pages).len(), 3);
+
+    let mut private_bytes = 0;
+    for name in ["acme", "beta"] {
+        let placement = orders
+            .node
+            .placement(RuntimeStateKind::Deduplicator, Some(tenant(name)));
+        let state = orders
+            .node
+            .runtime
+            .replicated_deduplicator_state(placement)
+            .assured("the branch has its state");
+        let published = state.generations.load();
+        private_bytes += published.index_bytes();
+        for key in &published.value.keys {
+            private_bytes += key.key.state_allocation_bytes();
+        }
+    }
+    let memory = counts
+        .resident_memory
+        .assured("a published count measures memory");
+    assert_eq!(memory.private_bytes, private_bytes);
+    assert_eq!(memory.shared_input_bytes, 0);
+}
+
+/// A count takes every window as its branch published it, live, sealed or restored. A branch whose
+/// window has ended and one that has published none yet hold nothing.
+#[nervix_primitives::test]
+async fn a_count_takes_every_window_as_its_branch_published_it() {
+    let windows = LatencyWindows::of_tenants(["acme", "beta", "delta", "gamma", "zeta"]);
+    windows.retain("acme", 5..8, 1);
+    let sealed = windows.window(Some(&tenant("beta")), 1..3, 1);
+    let sealed = windows.seal(&sealed).await;
+    windows
+        .state(Some(tenant("beta")))
+        .publish(Some(WindowPublishedSnapshot::Sealed(sealed)));
+    let mut restored = SealedWindowSnapshot::new(b"unreadable".to_vec(), None);
+    restored.restored = Some(windows.window(Some(&tenant("delta")), 9..10, 1));
+    windows
+        .state(Some(tenant("delta")))
+        .publish(Some(WindowPublishedSnapshot::Sealed(restored)));
+    windows.state(Some(tenant("gamma"))).publish(None);
+
+    let input = windows.input.arrow_schema();
+    let arguments = WindowArgumentColumns::snapshot_schema(&windows.plan);
+    let schemas = WindowSnapshotSchemas {
+        input: &input,
+        arguments: &arguments,
+    };
+    let executor = windows.node.runtime.inspection_executor();
+    let mut bytes = 0;
+    let mut memory = StateMemoryMeasure::default();
+    for name in ["acme", "beta", "delta"] {
+        let published = windows.state(Some(tenant(name))).generations.load();
+        published.measure_memory(&mut memory);
+        let window = published.value.as_ref().assured("the branch has a window");
+        bytes += match window.rows() {
+            Some(rows) => windows.charge(rows),
+            None => {
+                let opened = open_sealed_window(executor, published.clone(), schemas)
+                    .await
+                    .assured("the sealed window opens");
+                windows.charge(&opened.snapshot)
+            }
+        };
+    }
+    let counts = windows
+        .node
+        .count()
+        .await
+        .assured("the unit runs and has restored");
+    assert_eq!((counts.branches, counts.rows), (3, 6));
+    assert_eq!(counts.bytes, bytes);
+    assert_eq!(counts.resident_memory, Some(memory.report()));
+}
+
+/// A condition reads the columns the processor keeps and those its table adds.
+#[nervix_primitives::test]
+async fn a_condition_reads_every_kind_of_column() {
+    let orders = SeenOrders::of_tenants(["acme", "beta"]);
+    let seen = |number, note: Option<&str>| SeenOrder {
+        number,
+        note: note.map(ToOwned::to_owned),
+        seen_at: orders.ago(10),
+    };
+    orders.remember("acme", &[seen(1, None), seen(2, Some("late"))]);
+    orders.remember("beta", &[seen(1, Some("late")), seen(3, None)]);
+    let windows = LatencyWindows::of_tenants(["acme", "beta"]);
+    windows.retain("acme", 5..9, 1);
+    windows.retain("beta", 1..3, 1);
+
+    for (node, section, condition, rows) in [
+        (
+            &orders.node,
+            ProcessorStateSection::Keys,
+            "is_null(state.note) AND state.number > 1",
+            1,
+        ),
+        (
+            &orders.node,
+            ProcessorStateSection::Keys,
+            "state.seen_at > PARSE::<DATETIME>('1970-01-01T00:00:00Z')",
+            4,
+        ),
+        (
+            &windows.node,
+            ProcessorStateSection::Rows,
+            "state.latency < 8 AND state.sequence >= 6",
+            2,
+        ),
+        (
+            &windows.node,
+            ProcessorStateSection::Rows,
+            "state.argument_1 != 6 AND state.payload = 'w' AND state.received_at < \
+             PARSE::<DATETIME>('1970-01-01T00:00:00.000000007Z')",
+            3,
+        ),
+        (
+            &windows.node,
+            ProcessorStateSection::Header,
+            "state.next_sequence > 3 AND NOT is_null(state.due_at)",
+            1,
+        ),
+        (
+            &windows.node,
+            ProcessorStateSection::Accumulators,
+            "state.kind = 'sum' AND state.count = 4 AND state.structure = 1",
+            1,
+        ),
+    ] {
+        let columns = section_columns(section);
+        let table = node.section(section);
+        let mut read = node.read(&table, &layout(&columns));
+        read.condition = Some(node.condition(condition, &columns));
+        let pages = node.pages(node.runtime.inspection_executor(), read).await;
+        let mut selected = 0;
+        for page in &pages {
+            selected += page
+                .batches
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum::<usize>();
+        }
+        assert_eq!(selected, rows, "{condition}");
+    }
 }

@@ -15,18 +15,17 @@
 
 use std::num::NonZeroUsize;
 
-use arrow_array::{Array as _, cast::AsArray as _, types::TimestampNanosecondType};
+use arrow_array::{cast::AsArray as _, types::TimestampNanosecondType};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    AckMode, ParseAsType, SchemaField, StateTableBranchPosition, StateTableReach, StateTableRef,
-    StateTableRowPositions, Unit,
+    AckMode, StateTableBranchPosition, StateTableReach, StateTableRef, StateTableRowPositions, Unit,
 };
 use nervix_primitives::{sync::watch, time::timeout};
 
 use super::{
     super::fixtures::{
-        PATIENCE, RecordedRelay, TableNode, column, layout, persistent_runtime, tenant, tenant_of,
-        text_record, text_schema,
+        PATIENCE, RecordedRelay, TableNode, layout, persistent_runtime, tenant, tenant_of,
+        text_columns, text_record, text_schema,
     },
     *,
 };
@@ -38,15 +37,6 @@ use crate::{
     runtime_ack::{AckRootTracker, AckSet},
     runtime_schema::{RuntimeRecordMetadata, RuntimeValue},
 };
-
-/// The columns of the table: the relay's own, then the two it adds.
-fn columns() -> [SchemaField; 3] {
-    [
-        column("payload", ParseAsType::String),
-        column("ingested_at_low_watermark", ParseAsType::Datetime),
-        column("ingested_at_high_watermark", ParseAsType::Datetime),
-    ]
-}
 
 /// One record as the table lists it.
 #[derive(Debug, PartialEq, Eq)]
@@ -101,7 +91,7 @@ async fn next_record(
     relay: &RecordedRelay,
     after: Option<StateTableBranchPosition>,
 ) -> StateTablePage {
-    let mut read = relay.node.read(&relay.table, &layout(&columns()));
+    let mut read = relay.node.read(&relay.table, &layout(&text_columns()));
     read.bounds.rows = 1;
     read.after = after;
     let executor = relay.node.runtime.inspection_executor();
@@ -164,7 +154,7 @@ async fn a_relay_without_branches_lists_its_one_record_between_its_two_watermark
         .record(None, text_record("only", 0).with_metadata(metadata))
         .await;
 
-    let read = relay.node.read(&relay.table, &layout(&columns()));
+    let read = relay.node.read(&relay.table, &layout(&text_columns()));
     let executor = relay.node.runtime.inspection_executor();
     let page = relay.node.page(executor, &read).await;
     assert_eq!(page.reached, Some(StateTableReach::End));
@@ -203,7 +193,7 @@ async fn records_are_found_in_the_states_of_their_branches() {
     node.route_installed_records(&schema);
 
     let table = StateTableRef::Relay(RelayName::from(&node.node.identifier));
-    let read = node.read(&table, &layout(&columns()));
+    let read = node.read(&table, &layout(&text_columns()));
     let pages = node.pages(node.runtime.inspection_executor(), read).await;
     assert_eq!(
         listed_all(&pages),
@@ -227,7 +217,7 @@ async fn a_stopped_relay_lists_the_records_stored_last_in_the_order_of_their_key
     node.store_records(&text_schema(), records).await;
 
     let table = StateTableRef::Relay(RelayName::from(&node.node.identifier));
-    let mut read = node.read(&table, &layout(&columns()));
+    let mut read = node.read(&table, &layout(&text_columns()));
     read.bounds.rows = 1;
     let pages = node.pages(node.runtime.inspection_executor(), read).await;
     assert_eq!(
@@ -249,12 +239,12 @@ async fn a_condition_reads_the_columns_the_table_adds() {
     for (at, tenant) in (1..).zip(tenants) {
         relay.record(Some(tenant), text_record(tenant, at)).await;
     }
-    let mut read = relay.node.read(&relay.table, &layout(&columns()));
+    let mut read = relay.node.read(&relay.table, &layout(&text_columns()));
     read.condition = Some(relay.node.condition(
         "state.ingested_at_low_watermark >= PARSE::<DATETIME>('1970-01-01T00:00:00.000000002Z') \
          AND state.ingested_at_high_watermark < \
          PARSE::<DATETIME>('1970-01-01T00:00:00.000000004Z') AND state.payload != 'beta'",
-        &columns(),
+        &text_columns(),
     ));
     let executor = relay.node.runtime.inspection_executor();
     let pages = relay.node.pages(executor, read).await;
@@ -276,7 +266,7 @@ async fn a_record_is_listed_once_the_relays_task_applied_it() {
         records,
     } = recorded;
     let shown = async || {
-        let read = node.read(&table, &layout(&columns()));
+        let read = node.read(&table, &layout(&text_columns()));
         let executor = node.runtime.inspection_executor();
         listed(&node.page(executor, &read).await)
     };
@@ -354,7 +344,7 @@ async fn a_page_is_charged_what_its_records_allocate() {
     const BYTES: usize = 64 * 1024;
     let tenants = ["acme", "beta", "gamma"];
     let relay = RecordedRelay::of_texts(Runtime::default(), tenants, BYTES).await;
-    let read = relay.node.read(&relay.table, &layout(&columns()));
+    let read = relay.node.read(&relay.table, &layout(&text_columns()));
     let (page, charged) = relay.node.charged_page(&read).await;
     assert_eq!(listed(&page).len(), tenants.len());
     let columns = page.batches[0].columns();
@@ -372,6 +362,6 @@ async fn a_page_is_charged_what_its_records_allocate() {
 async fn a_page_for_another_node_is_encoded_from_what_it_set_aside() {
     let tenants = ["acme", "beta", "gamma"];
     let relay = RecordedRelay::of_texts(Runtime::default(), tenants, 64 * 1024).await;
-    let read = relay.node.read(&relay.table, &layout(&columns()));
+    let read = relay.node.read(&relay.table, &layout(&text_columns()));
     assert_eq!(relay.node.rows_sent_alone(read).await, tenants.len());
 }

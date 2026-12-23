@@ -13,14 +13,14 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use meticulous::{OptionExt as _, ResultExt as _};
+use meticulous::ResultExt as _;
 use nervix_models::{
     ExternalPartition, InheritedPartitionOrigin, PartitionEpochNumber, ResidentStateMemory,
 };
 
 use super::*;
 use crate::runtime::state_table_read::fixtures::{
-    RecordedRelay, TableNode, hold_bulk_but, persistent_runtime, tenant, text_record, text_schema,
+    RecordedRelay, TableNode, hold_all_but, persistent_runtime, tenant, text_record, text_schema,
 };
 
 /// How long the text of each record is.
@@ -58,7 +58,11 @@ async fn a_count_covers_every_record_and_takes_no_memory_for_them() {
     let relay =
         RecordedRelay::of_texts(Runtime::default(), ["acme", "beta", "gamma"], TEXT_BYTES).await;
     // The one byte is the walk's place among the jobs.
-    let _held = hold_bulk_but(relay.node.runtime.inspection_executor(), 1);
+    let _held = hold_all_but(
+        relay.node.runtime.inspection_executor(),
+        MemoryClass::Bulk,
+        1,
+    );
     let counts = count(&relay.node, None)
         .await
         .assured("a unit counts the records it holds");

@@ -57,6 +57,8 @@ mod window;
 #[cfg(test)]
 mod cost_tests;
 #[cfg(test)]
+mod fixtures;
+#[cfg(test)]
 mod tests;
 
 type ReadResult<T> = error_stack::Result<T, ProcessorStatePageError>;

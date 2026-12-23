@@ -277,6 +277,7 @@ fn admitted_sections(
 
 #[cfg(all(test, not(any(feature = "shuttle", feature = "loom"))))]
 mod tests {
+    use meticulous::OptionExt as _;
     use nervix_execution::ADMISSION_TOKEN_BYTES;
 
     use super::*;

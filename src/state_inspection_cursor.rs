@@ -595,7 +595,9 @@ mod tests {
 
 #[cfg(test)]
 mod wasm_tests {
-    use nervix_models::{BranchKeyFingerprint, ModelKind, ResourceName, WasmProcessorName};
+    use nervix_models::{
+        BranchKeyFingerprint, ModelKind, ModelName, ResourceName, WasmProcessorName,
+    };
 
     use super::{test_support::*, *};
 

@@ -18,6 +18,7 @@ use std::{ops::Bound, path::Path, time::Duration};
 use ahash::HashMap;
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
+use error_stack::Report;
 use indexmap::IndexMap;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{Executor, MemoryClass, Reservation};
@@ -26,7 +27,7 @@ use nervix_models::{
     AckMode, CheckpointLineage, ClusterNodeName, DomainName, ModelKind, ModelName, NodeRef,
     NodeUnitRef, ParametrizerPartitionEpoch, ParseAsType, PartitionEpochNumber,
     ProcessorStateSection, RelayName, ResolvedParametrization, SchemaField, SchemaFingerprint,
-    StateSnapshotInterval, StateTableReach, StateTableRef, Timestamp, Unit,
+    StateInspectionCounts, StateSnapshotInterval, StateTableReach, StateTableRef, Timestamp, Unit,
 };
 use nervix_primitives::{
     sync::{Arc, StdArc, mpsc, watch},
@@ -53,7 +54,7 @@ use crate::{
         named,
         parametrizer_partition::TestBranchPartition,
         processor_branch_task::PROCESSOR_UNIT_READ_CAPACITY,
-        processor_state_inspection::ProcessorStateTableFilter,
+        processor_state_inspection::{ProcessorStatePageError, ProcessorStateTableFilter},
         publish_state_identity,
         state_inspection_exchange::stream_state_table_page,
         state_store::generation::CheckpointMetadata,
@@ -124,14 +125,18 @@ pub(in crate::runtime) fn persistent_runtime(directory: &Path) -> Runtime {
         .assured("the runtime opens its state store")
 }
 
-/// Holds every free byte of `executor`'s bulk memory but `room`.
-pub(in crate::runtime) fn hold_bulk_but(executor: &Executor, room: u64) -> Reservation {
-    let free = executor.memory(MemoryClass::Bulk).available_bytes();
+/// Holds every free byte of `class` but `room`.
+pub(in crate::runtime) fn hold_all_but(
+    executor: &Executor,
+    class: MemoryClass,
+    room: u64,
+) -> Reservation {
+    let free = executor.memory(class).available_bytes();
     let held = free
         .checked_sub(room)
         .assured("the class has more room than the test leaves");
     executor
-        .try_reserve(MemoryClass::Bulk, held)
+        .try_reserve(class, held)
         .assured("the class has the room it reported")
 }
 
@@ -599,7 +604,7 @@ impl TableNode {
         read.bounds.reply = StateTableReply::Remote(reply);
         let page = self.page(executor, &read).await;
         let rows = page.batches.iter().map(RecordBatch::num_rows).sum();
-        let _held = hold_bulk_but(executor, 0);
+        let _held = hold_all_but(executor, MemoryClass::Bulk, 0);
         let sent = timeout(
             PATIENCE,
             stream_state_table_page(executor, Ok(page), u64::MAX),
@@ -618,6 +623,86 @@ impl TableNode {
     ) -> Vec<StateTablePage> {
         read_to_end(read, async |read| self.page(executor, read).await).await
     }
+
+    /// The page `read` asks for, after which `read` asks for what follows it.
+    pub(in crate::runtime) async fn next_page(
+        &self,
+        read: &mut StateTableRead<'_>,
+    ) -> StateTablePage {
+        let page = timeout(
+            PATIENCE,
+            self.page(self.runtime.inspection_executor(), read),
+        )
+        .await
+        .assured("an idle node answers a page at once");
+        let Some(StateTableReach::Branch(reached)) = &page.reached else {
+            panic!("the page leaves rows behind it");
+        };
+        read.after = Some(reached.clone());
+        page
+    }
+
+    /// Every page of the processor's `section`, each with at most `rows` rows.
+    pub(in crate::runtime) async fn section_pages(
+        &self,
+        section: ProcessorStateSection,
+        columns: &[SchemaField],
+        rows: usize,
+    ) -> Vec<StateTablePage> {
+        let table = self.section(section);
+        let mut read = self.read(&table, &layout(columns));
+        read.bounds.rows = rows;
+        let executor = self.runtime.inspection_executor();
+        timeout(PATIENCE, self.pages(executor, read))
+            .await
+            .assured("an idle node answers a read at once")
+    }
+
+    /// Why the node answers no page of the processor's `section`.
+    pub(in crate::runtime) async fn section_refusal(
+        &self,
+        section: ProcessorStateSection,
+        columns: &[SchemaField],
+    ) -> Report<ProcessorStatePageError> {
+        let table = self.section(section);
+        let read = self.read(&table, &layout(columns));
+        let executor = self.runtime.inspection_executor();
+        let progress = ReadProgress::default();
+        let page = self
+            .runtime
+            .read_state_table_page(executor, &read, &progress);
+        timeout(PATIENCE, page)
+            .await
+            .assured("a refusal waits for nothing")
+            .err()
+            .assured("the test asks for a page the node cannot answer")
+    }
+
+    /// Counts what the processor's one unit keeps.
+    pub(in crate::runtime) async fn count(
+        &self,
+    ) -> error_stack::Result<StateInspectionCounts, ProcessorStatePageError> {
+        let unit = NodeUnitRef::new(self.node.clone(), Unit::SINGLE);
+        let executor = self.runtime.inspection_executor();
+        let count = self
+            .runtime
+            .count_processor_state(executor, &self.domain, &unit);
+        timeout(PATIENCE, count)
+            .await
+            .assured("an idle node counts its state at once")
+    }
+}
+
+/// The tenant of each row of `page`, whose rows stand in runs of one branch.
+pub(in crate::runtime) fn row_tenants(page: &StateTablePage) -> Vec<String> {
+    let mut tenants = Vec::new();
+    for run in &page.runs {
+        tenants.extend(std::iter::repeat_n(
+            tenant_of(run.branch.as_ref()),
+            run.rows,
+        ));
+    }
+    tenants
 }
 
 /// Reads page after page, each from where the one before it came to, until one says that the table
@@ -655,6 +740,15 @@ pub(in crate::runtime) fn text_record(text: impl Into<String>, at: i64) -> Runti
 /// The schema of [`text_record`]s.
 pub(in crate::runtime) fn text_schema() -> Arc<CompiledSchema> {
     test_schema(&[("payload", ParseAsType::String)])
+}
+
+/// The columns of the table a relay of [`text_record`]s shows: its own, then the two it adds.
+pub(in crate::runtime) fn text_columns() -> [SchemaField; 3] {
+    [
+        column("payload", ParseAsType::String),
+        column("ingested_at_low_watermark", ParseAsType::Datetime),
+        column("ingested_at_high_watermark", ParseAsType::Datetime),
+    ]
 }
 
 /// An installed state of a relay, with the right to change it.
