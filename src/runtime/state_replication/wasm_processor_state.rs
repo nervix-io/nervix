@@ -330,7 +330,7 @@ impl Runtime {
         placement: &RuntimeStatePlacement,
     ) -> error_stack::Result<Option<ResumedCopy>, RuntimePersistenceError> {
         if self.holds_transferred_copy(placement) {
-            return self.read_stored_copy(placement).await;
+            return self.read_selected_copy(placement).await;
         }
         let returns = self
             .inner
@@ -358,7 +358,7 @@ impl Runtime {
             return Ok(None);
         }
         drop(stored);
-        self.read_stored_copy(placement).await
+        self.read_selected_copy(placement).await
     }
 
     #[cfg_attr(

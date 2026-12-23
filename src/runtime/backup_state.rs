@@ -673,6 +673,7 @@ impl Runtime {
                 | RuntimeStateKind::Inferencer => Some(RestoreStagingKind::BranchState),
                 RuntimeStateKind::BranchAggregated
                 | RuntimeStateKind::Correlator
+                | RuntimeStateKind::Reorderer
                 | RuntimeStateKind::KafkaOffset
                 | RuntimeStateKind::BranchLru => None,
             };
@@ -1687,10 +1688,12 @@ fn captured_checkpoints(
                     ),
                 });
             }
-            // A guest's checkpoint is listed and captured apart from these.
+            // A guest's checkpoint is listed and captured apart from these, and a backup leaves out
+            // the rows a reorderer holds, as the declaration of its state says.
             RuntimeStateKind::WasmProcessor
             | RuntimeStateKind::BranchAggregated
-            | RuntimeStateKind::Correlator => {}
+            | RuntimeStateKind::Correlator
+            | RuntimeStateKind::Reorderer => {}
         }
     }
     Ok(captured)

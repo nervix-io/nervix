@@ -1081,6 +1081,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/moved-branch-self-test.sh"
 "${script_dir}/wasm-replica-loss-self-test.sh"
 "${script_dir}/wasm-reset-owner-loss-self-test.sh"
+"${script_dir}/held-rows-self-test.sh"
 "${script_dir}/relocated-chain-self-test.sh"
 "${script_dir}/observed-handoff-self-test.sh"
 "${script_dir}/traded-keys-self-test.sh"

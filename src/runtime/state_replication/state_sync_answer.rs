@@ -54,6 +54,11 @@ impl Runtime {
             return Ok(None);
         };
         if let Some(state) = request.state.as_ref()
+            && let ReplicatedState::Reorderer(state) = state.as_ref()
+        {
+            return self.answer_held_rows_request(state, store, after).await;
+        }
+        if let Some(state) = request.state.as_ref()
             && let ReplicatedState::WasmProcessor(state) = state.as_ref()
         {
             // A guest saves after every callback, so its newest save moves on while its replicas

@@ -11,10 +11,10 @@ set -euo pipefail
 # the node that served it in that node's live incarnation, with the owner outside its replicas.
 # Running processor state reads as live; a materialized relay reads live or stored. A read of the
 # outage is refused as owner_unavailable, not_ready or deadline, or is answered by a live owner,
-# never by the killed one. After the fault, a relay profile, a deduplicator key and a guest
-# checkpoint the milestone made durable are still reported, the reorderer and the correlator hold
-# nothing their input never carried, the rows produced after recovery are held, and the milestone's
-# continuation is refused as stale.
+# never by the killed one. After the fault, a relay profile, a deduplicator key, a guest checkpoint
+# and the rows the reorderer held at the milestone are still reported, the reorderer and the
+# correlator hold nothing their input never carried, the rows produced after recovery are held, and
+# the milestone's continuation is refused as stale.
 #
 # Exit status: 0 when the evidence passes, 1 when it fails a check (the result lists every failure),
 # 2 when the evidence is incomplete or unreadable.
@@ -111,6 +111,10 @@ jq -n \
               ($unit | ltrimstr("partition-") | tonumber) as $index
               | ([$entity.units[] | select(.unit == $index) | .owner] | first // null)
           end;
+    # The owner of each execution unit of FAMILY, or of its only one.
+    def placed_owners($placement; $family):
+        $placement[$family | entity_name]
+        | if (.units | length) > 0 then (.units | map({unit, owner}) | sort_by(.unit)) else .owner end;
     def read_label: "\(.phase) read of \(.family)";
     def allowed_refusal: . == "owner_unavailable" or . == "not_ready" or . == "deadline";
     def pairs($section): [.rows[] | select(.section == $section) | {branch, sequence: .fields.sequence}] | unique;
@@ -212,6 +216,10 @@ jq -n \
 
     # What a page must report of the graph`s state. At the milestone the state is known exactly; after
     # the fault, what the milestone made durable must remain and the held rows must come from the input.
+    # The one state replica follows what the reorderer holds, so the server that took it over still
+    # holds every row of the milestone. A planned move after that cuts them, so they are required
+    # after recovery only while the owners stay as the failover left them. Nothing copies the
+    # correlator`s records.
     def content_failures($context; $milestone_reads; $stage):
         ($context.batches.held) as $held
         | ($context.batches.held + $context.batches.recovered) as $carried
@@ -223,8 +231,9 @@ jq -n \
           elif .family == "window" then
               if $stage == "milestone" then branch_failures("rows"; "retained row") else [] end
           elif .family == "reorderer" then
-              if $stage == "milestone" then held_failures("pending"; $held; $held)
-              elif $stage == "failover" then held_failures("pending"; []; $held)
+              if $stage != "recovered" then held_failures("pending"; $held; $held)
+              elif placed_owners($failover_placement[0]; "reorderer") == placed_owners($recovered_placement[0]; "reorderer")
+              then held_failures("pending"; $carried; $carried)
               else held_failures("pending"; $context.batches.recovered; $carried) end
           elif .family == "correlator" then
               (if $stage == "milestone" then held_failures("left"; $held; $held)

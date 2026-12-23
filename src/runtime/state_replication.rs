@@ -89,6 +89,7 @@ impl RestorableBranchLifecycle {
 mod forced_recovery;
 mod handoff;
 mod handoff_capture;
+mod held_rows_state;
 mod ingestor_unit_layout;
 mod preparation;
 mod published_branch_state;
@@ -785,7 +786,8 @@ impl Runtime {
             | RuntimeStateKind::Deduplicator
             | RuntimeStateKind::WasmProcessor
             | RuntimeStateKind::WindowProcessor
-            | RuntimeStateKind::Inferencer => {
+            | RuntimeStateKind::Inferencer
+            | RuntimeStateKind::Reorderer => {
                 return Err(OwnershipHandoffError::state(format!(
                     "cannot synthesize empty branch-local {:?} state without a branch lifecycle \
                      checkpoint",
@@ -1310,8 +1312,10 @@ impl Runtime {
                 )
                 .map_err(|error| OwnershipHandoffError::state(error.to_string()))?;
             }
-            // A sealed window snapshot is opened only when its branch restores the window.
-            RuntimeStateKind::WasmProcessor | RuntimeStateKind::WindowProcessor => {}
+            // A sealed window or held-rows snapshot is opened only when its branch restores it.
+            RuntimeStateKind::WasmProcessor
+            | RuntimeStateKind::WindowProcessor
+            | RuntimeStateKind::Reorderer => {}
             // Native frames travel opaquely after transport length/digest verification. Their
             // bounded decoder and exact tensor-plan check run when the branch restores.
             RuntimeStateKind::Inferencer => {}
@@ -1881,7 +1885,7 @@ impl Runtime {
         lifecycle.passive_checkpoint(placement).is_some()
     }
 
-    /// The copy a transfer left for `placement`, as [`Self::read_stored_copy`] reads it for the
+    /// The copy a transfer left for `placement`, as [`Self::read_selected_copy`] reads it for the
     /// unit starting here. `None` when no transfer left a copy: the unit then resumes from what the
     /// store holds, as a restart does.
     pub(in crate::runtime) async fn read_transferred_copy(
@@ -1891,15 +1895,16 @@ impl Runtime {
         if !self.holds_transferred_copy(placement) {
             return Ok(None);
         }
-        self.read_stored_copy(placement).await
+        self.read_selected_copy(placement).await
     }
 
-    /// The copy of `placement` this node's store selects, read whole under one `restore_metadata`
-    /// charge of its exact length, which the caller holds while the unit decodes the copy. The
-    /// charge waits for room while holding nothing of the class, and covers exactly the copy read:
-    /// when another copy replaced the one described while the charge waited, the charge is given
-    /// back and taken again for that copy. `None` when the store holds none.
-    async fn read_stored_copy(
+    /// The copy of `placement` this node's store selects, whoever left it there, read whole under
+    /// one `restore_metadata` charge of its exact length, which the caller holds while the unit
+    /// decodes the copy. The charge waits for room while holding nothing of the class, and covers
+    /// exactly the copy read: when another copy replaced the one described while the charge
+    /// waited, the charge is given back and taken again for that copy. `None` when the store
+    /// holds none.
+    async fn read_selected_copy(
         &self,
         placement: &RuntimeStatePlacement,
     ) -> error_stack::Result<Option<ResumedCopy>, RuntimePersistenceError> {
@@ -2088,7 +2093,8 @@ impl Runtime {
 
     /// What the live state `state` publishes for `placement` when its revision is after
     /// `after_lsm`, encoded from its current generation. Materialized state travels as a sealed
-    /// stream and a guest's save is copied as the bytes the guest returned, so neither has one.
+    /// stream, a guest's save is copied as the bytes the guest returned, and a reorderer's held
+    /// rows are read from the store, so none of them has one.
     async fn live_state_snapshot(
         &self,
         placement: &RuntimeStatePlacement,
@@ -2132,7 +2138,11 @@ impl Runtime {
                 };
                 Ok(held.snapshot().clone().after(after_lsm))
             }
-            ReplicatedState::WasmProcessor(_) | ReplicatedState::MaterializedRelay(_) => Ok(None),
+            // Held rows can exceed what one memory class holds, so they are stored in pieces and
+            // never encoded here.
+            ReplicatedState::WasmProcessor(_)
+            | ReplicatedState::MaterializedRelay(_)
+            | ReplicatedState::Reorderer(_) => Ok(None),
         }
     }
 
@@ -2929,6 +2939,13 @@ mod tests;
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod inferencer_handoff_tests;
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod held_rows_handoff_tests;
 
 #[cfg(all(test, not(feature = "loom")))]
 mod schedule_installation_tests;

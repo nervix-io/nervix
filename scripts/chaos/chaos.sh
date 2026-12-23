@@ -47,6 +47,7 @@ Usage:
   just chaos run moved-branch --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run wasm-replica-loss --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run wasm-reset-owner-loss --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run held-rows --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run relocated-chain --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run observed-handoff --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run traded-keys --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -259,6 +260,10 @@ wasm-reset-owner-loss  SIGKILL of the server that runs a WASM processor, ten sec
                        reset two of its branches and more records followed, judged strictly: every
                        record once, no negative acknowledgement, and a guest count that goes on on
                        the server with the copy from what it was, or from the reset (three-node)
+held-rows  A burst of notifications out of order from an acknowledged and an unacknowledged Kafka
+           source, held by a reorderer whose server is killed before they are due, judged strictly:
+           each delivered in its branch's order, twice only when the acknowledged source sent it
+           again, which the verdict counts (three-node)
 relocated-chain  Planned moves while readings are on their way to a window: a collecting junction
                  together with the window it feeds, from two servers, and a window alone under a
                  flood, judged by the exact result ledger of each window (three-node)
@@ -338,7 +343,8 @@ case "${command_name}" in
             stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | iceberg-commit-drop | acknowledgements | inferencer-errors | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
-            capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal)
+            capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal \
+                | held-rows)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             *)

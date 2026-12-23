@@ -490,7 +490,8 @@ impl Runtime {
     /// freeze has just made current: it reflects every input the source admitted before the hold,
     /// while the store holds at most the last periodic snapshot. The capture encodes that
     /// publication, and falls back to the store only for a branch without a routed state, as in a
-    /// stopped domain. Every other placement carries the newest checkpoint on this node's storage.
+    /// stopped domain. A reorderer branch keeps its held rows the same way, and stores its newest
+    /// publication first. Every other placement carries the newest checkpoint on this node's storage.
     pub(super) async fn uncaptured_handoff_checkpoint(
         &self,
         placement: &RuntimeStatePlacement,
@@ -513,6 +514,9 @@ impl Runtime {
         let Some(store) = self.inner.state_store.as_ref() else {
             return Ok(None);
         };
+        if placement.state.kind() == RuntimeStateKind::Reorderer {
+            return self.held_rows_handoff_checkpoint(placement, store).await;
+        }
         store
             .latest_snapshot(placement)
             .change_context(OwnershipHandoffError::Persistence)

@@ -86,12 +86,12 @@ impl Runtime {
         }
     }
 
-    /// Drop the published state of a deduplicator, inferencer or window branch that has left its unit:
-    /// its entry on this node, its replication route and its registration in the checkpoint catalog.
-    /// The branch's task wrote an empty last checkpoint before it ended. That checkpoint stays, so a
-    /// later appearance of the same key publishes after it, but a branch that left no longer occupies
-    /// the owner's in-memory state map. An inferencer branch has no entry, and its task retired its
-    /// route.
+    /// Drop the published state of a deduplicator, inferencer, window or reorderer branch that has
+    /// left its unit: its entry on this node, its replication route and its registration in the
+    /// checkpoint catalog. The branch's task wrote an empty last checkpoint before it ended. That
+    /// checkpoint stays, so a later appearance of the same key publishes after it, but a branch that
+    /// left no longer occupies the owner's in-memory state map. An inferencer or reorderer branch has
+    /// no entry, and its task retired its route.
     ///
     /// Guest state outlives its branch on this node, because a key that returns here continues it. Its
     /// entry, route and registration stay for that return, while the save itself leaves memory once
@@ -116,7 +116,7 @@ impl Runtime {
                     .replicated_window_processor_states
                     .remove(placement);
             }
-            ModelKind::Inferencer => {}
+            ModelKind::Inferencer | ModelKind::Reorderer => {}
             ModelKind::WasmProcessor => {
                 if let Some(state) = self.inner.replicated_wasm_processor_states.get(placement) {
                     state.leave_memory();
@@ -157,6 +157,11 @@ impl Runtime {
                 .state_replication_routing
                 .inferencer(placement)
                 .map(PublishedBranchState::Inferencer),
+            ModelKind::Reorderer => self
+                .inner
+                .state_replication_routing
+                .reorderer(placement)
+                .map(PublishedBranchState::Reorderer),
             ModelKind::WindowProcessor => self
                 .inner
                 .replicated_window_processor_states
@@ -347,6 +352,9 @@ impl ReplicatedState {
                 published(&state.placement, state.generations.load().revision)
             }
             Self::Inferencer(state) => {
+                published(&state.placement, state.generations.load().revision)
+            }
+            Self::Reorderer(state) => {
                 published(&state.placement, state.generations.load().revision)
             }
             Self::WindowProcessor(state) => {

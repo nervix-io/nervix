@@ -249,6 +249,7 @@ reference to one repository digest before shards start. A run builds and install
 | `fixtures/returning-branch.plexus`, `fixtures/generate-returning-branch.jq` | The [returning-branch](#returning-branch) domain's graph and its records: a window under a parametrizer that holds two branches, and the readings and the touch of three keys, each record naming its step, its key's lifetime and its sequence |
 | `fixtures/moved-branch.plexus`, `fixtures/generate-moved-branch.jq` | The [moved-branch](#moved-branch) domain's graph and its records: a window under a parametrizer with four partitions, and the readings of five branches, four of which a change to eight partitions moves |
 | `fixtures/wasm-replica-loss.plexus`, `fixtures/generate-wasm-replica-loss.jq` | The graph of the [wasm-replica-loss](#wasm-replica-loss) and [wasm-reset-owner-loss](#wasm-reset-owner-loss) scenarios and its burst records: an unacknowledged and an acknowledged source that each feed two interleaved branches of one counting WASM guest, and a placement rule that keeps the graph on one server |
+| `fixtures/held-rows.plexus`, `fixtures/generate-held-rows.jq` | The [held-rows](#held-rows) domain's graph and its burst notifications: a reorderer that holds what an acknowledged Kafka source and one without acknowledgements send it, and one burst per source whose notifications alternate between two branches out of order |
 | `fixtures/stopped-requests.plexus`, `fixtures/generate-stopped-requests.jq` | The [stopped-requests](#stopped-requests) domain's graph, whose endpoint takes about two seconds to decode a request, and the records its clients post one after another |
 | `fixtures/relocated-chain.plexus`, `fixtures/generate-relocated-chain.jq` | The [relocated-chain](#relocated-chain) domain's graph and its burst readings: a collecting junction that feeds a window from an acknowledged and an unacknowledged source, a second window with an unacknowledged source of its own, and six interleaved branches per source |
 | `fixtures/observed-handoff.plexus`, `fixtures/generate-observed-handoff.jq` | The [observed-handoff](#observed-handoff) domain's graph and its burst records: a Kafka reader with one instance for each of its topic's 32 partitions, and one record for every partition in each burst |
@@ -476,7 +477,8 @@ the check records for its controller.
 | `just chaos help` | Prints the command summary |
 
 `just chaos run` takes these options. A scenario refuses, as a setup error, any option it does not
-take.
+take. Besides the scenarios the table names for it, [held-rows](#held-rows) takes
+`--expect-failure` with the symptoms its verdict names.
 
 | Option | Applies to | Range and default |
 | --- | --- | --- |
@@ -542,6 +544,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-moved-branch` | The option rules of [moved-branch](#moved-branch), its record generator, the moves it waits for before the crash and at the end, the results it expects from accepted readings, three at a time per branch, the readings it names as lost, and its verdict on an exact ledger, readings lost because a window was taken over again or started from nothing, a result produced twice, a result whose total differs from its readings and a partition change that never finished |
 | `just test-chaos-wasm-replica-loss` | The option rules of [wasm-replica-loss](#wasm-replica-loss), its record generator, how it sends a burst to both sources, what it reads from a placement answer and from its bursts, and its verdict on an exact ledger, records whose count was taken back, records read again, a record counted twice, records and a whole branch that never arrived, and records that waited for the lost replica |
 | `just test-chaos-wasm-reset-owner-loss` | The option rules of [wasm-reset-owner-loss](#wasm-reset-owner-loss), its rounds, the resets it asks for, how it recognizes the server that took the processor over, and its verdict on an exact ledger, a new state that was lost with its owner, a reset state that came back, a branch nobody reset that lost its state, a record counted and delivered twice, a record that never arrived, and refusals before and after the loss |
+| `just test-chaos-held-rows` | The option rules of [held-rows](#held-rows), its burst generator, and its verdict on an exact ledger, notifications the acknowledged source sent again, notifications missing from either source, a notification without acknowledgements delivered twice, changed and unattributed records, and a branch whose order is broken |
 | `just test-chaos-stopped-requests` | The option rules of [stopped-requests](#stopped-requests), its record generator, when a round makes its `STOP`, how the client's ledger is read, when a run exercised the stop, and its verdict on a run whose requests all completed and on one whose requests in hand were told that processing failed |
 | `just test-chaos-relocated-chain` | The option rules of [relocated-chain](#relocated-chain), its burst generator, the results it expects from accepted readings, three at a time per branch with an incomplete window left out, and its verdict on exact ledgers, readings either window passed over, a last result that is missing, a result produced twice, a window without results, negative outcomes and a refused move |
 | `just test-chaos-observed-handoff` | The option rules of [observed-handoff](#observed-handoff), its record generator, the transaction it makes, the changes that count as exercised, and its verdict on an exact ledger, a stalled reader whose change was reported as failed, a record delivered twice, a committed change reported as failed although its records arrived, and a change refused before its commit |
@@ -1124,6 +1127,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `moved-branch` | 1 or 3 | SIGKILL of every node after new partitions took three window branches over, while the next regular save of their lists of branches is an hour away and a fourth branch still has to move | 1 s, raised to 1 h and lowered again, and three burst steps of one source | 180, 1,200 s |
 | `wasm-replica-loss` | 3 | SIGKILL of the only node that holds a copy of a WASM processor's state, while no other node can take its place | 1 s, and four burst loads of an unacknowledged and an acknowledged source | 180, 1,200 s |
 | `wasm-reset-owner-loss` | 3 | SIGKILL of the node that runs a WASM processor, ten seconds after an operator reset two of its branches and more records followed | 1 s, and eleven burst loads of an unacknowledged and an acknowledged source | 180, 1,200 s |
+| `held-rows` | 3 | SIGKILL of the node that runs a reorderer while the reorderer holds 1,000 notifications that arrived out of order, with one state replica | 10 min, and one burst load per source | 1,000, 1,800 s |
 | `relocated-chain` | 3 | Four rounds of `RELOCATE` while readings cross a slow link on their way to a window: a collecting junction together with the window it feeds, from two nodes, and a window alone | 1 s, and burst loads of one acknowledged and two unacknowledged sources | 180, 1,800 s |
 | `observed-handoff` | 3 | None; 25 ms on every link between two nodes while one transaction moves a Kafka reader's 32 instances and makes the leader observe their topic again, three times | 1 s, and a burst of one record per partition before and after every change | 180, 1,200 s |
 | `traded-keys` | 1 or 3 | None; a declared parametrizer goes from four to six partitions and back, so that two pairs of partitions take keys over from each other | 1 s, and bursts of one reading for each of 384 customers from an acknowledged and an unacknowledged source before and after each change | 180, 1,200 s |
@@ -2540,9 +2544,12 @@ way. The run reads in four phases:
   batch. After the fault, the relay still holds profile version 2 or later for both branches, the
   deduplicator still remembers every key read at the milestone, and the WASM processor lists the
   guest state of both branches.
-- **Held rows.** The reorderer's and the correlator's rows are task-owned and not replicated, so the
-  `held` batch may be lost with the killed owner. After the fault, neither holds a row its input
-  never carried. After recovery, both hold the `recovered` batch.
+- **Held rows.** The run's one state replica follows what the reorderer holds, so the server that
+  took the reorderer over still holds the whole `held` batch, in the failover read and after
+  recovery. A planned move cuts these rows, so after recovery the verdict requires them only of the
+  owner the failover left. The correlator's records are not replicated, so its `held` batch may be
+  lost with the killed owner. After the fault, neither holds a row its input never carried. After
+  recovery, both hold the `recovered` batch.
 - **The continuation.** The milestone's continuation, resumed after recovery, is refused as
   `stale_continuation`.
 
@@ -4402,6 +4409,49 @@ resets, the owner after the loss and the counters of the killed node. `just
 test-chaos-wasm-reset-owner-loss` checks the option rules, the rounds, the resets, the scenario's own
 readers and the verdict without Docker.
 
+### Held Rows
+
+`just chaos run held-rows --nodes 3 --image IMAGE` reproduces the defect [State Replication
+03](https://app.clickup.com/t/1k5v1m77hfx) repairs: a reorderer keeps the rows it holds in the
+memory of the one node that runs it, so they are gone when that node dies, although the cluster
+keeps a replica of its state. A source that waits for acknowledgements sends such rows again. A
+source without acknowledgements never does.
+
+The domain `chaos_held` installs `fixtures/held-rows.plexus`. An acknowledged Kafka source and one
+without acknowledgements feed one reorderer, which holds every notification for two minutes and
+releases each branch's notifications in the order of their sequences. Each source sends one burst
+of 250 notifications to each of two branches, out of order and alternating between the branches
+(`fixtures/generate-held-rows.jq`). Even sequences come from the acknowledged source and odd ones
+from the other, so a branch's order runs through both.
+
+The sources and their relay run on node-1, the reorderer alone on node-3, and the output relay and
+the emitter on node-2, so the kill takes nothing but what the reorderer holds. The cluster keeps
+one state replica and saves runtime state only every ten minutes, so another node holds the
+notifications only when it follows what the reorderer publishes about once a second. The run takes
+these steps:
+
+1. Both sources send their bursts at once, and the reorderer holds all 1,000 notifications.
+2. The run holds for ten seconds, many publications long, so the last publication names every
+   notification.
+3. node-3 is killed. Right before that, the run checks that the reorderer still holds every
+   notification, that none has left, and that the first one is not due for another 15 seconds.
+4. A surviving node takes the reorderer over, and node-3 returns from its own volume after 20
+   seconds.
+5. The notifications come due and leave. The run waits until the acknowledged source has confirmed
+   everything it read and the output has stopped growing.
+
+The verdict is strict. `verify-ledger.sh` requires every notification of both sources, every field
+included, and those of the source without acknowledgements exactly once. The acknowledged source
+sends again what the lost node had not confirmed, as [Reorderer](processors.md#reorderer)
+documents, so only its notifications may arrive a second time, and the verdict counts each. The
+first deliveries of each branch, whichever source they came from, must leave in the order of their
+sequences. The verdict (`verify-held-rows.jq`) names `missing-records`, `duplicate-records` for the
+source without acknowledgements, `changed-records`, `unexpected-records` and `order-broken`, each
+with its source or branch and count. `held-rows/` holds the reorderer's descriptions before and
+after the kill, the crash evidence, the accepted and delivered notifications of each source and the
+settlement observations. `just test-chaos-held-rows` checks the option rules, the burst generator
+and the verdict without Docker.
+
 ### Relocated Chain
 
 `just chaos run relocated-chain --nodes 3 --image IMAGE` reproduces the defect [Keep every row when
@@ -5509,7 +5559,7 @@ shards:
 | 12 | `endpoints-1` 10; `endpoints-1-cluster-restart` 12; `endpoints-3` 10; `endpoints-3-owner-crash`, `endpoints-3-owner-partition`, `endpoints-3-cluster-restart` 12 each; `repartition-group-claimant-crash` (`--partitioning inherited-group --fault claimant-crash`) 21; `database-failure-consensus-volume` (`--fault consensus-volume`) 20 |
 | 13 | `lifetimes-1` 20; `lifetimes-1-cluster-restart` 22; `lifetimes-3` 22; `repartition-inherited-holder-crash` (`--partitioning inherited --fault holder-crash`) 20; `returning-branch` 15 |
 | 14 | `lifetimes-3-owner-crash`, `lifetimes-3-owner-partition`, `lifetimes-3-cluster-restart` 25 each; `repartition-sequential-group-holder-crash` (`--partitioning inherited-group --growth sequential --fault holder-crash`) 23; `credential-renewal` 8 |
-| 15 | `stateful-partitions-3-owner-crash` 25; `inspection-partitions-3-owner-crash` 30; `alteration-handover` 12; `repartition-holder-crash` 20; `iceberg-commit-drop-1` 8 |
+| 15 | `stateful-partitions-3-owner-crash` 25; `inspection-partitions-3-owner-crash` 30; `alteration-handover` 12; `repartition-holder-crash` 20; `iceberg-commit-drop-1` 8; `held-rows` 12 |
 | 16 | `binding-endpoints-1` 10; `binding-endpoints-3-owner-stop`, `binding-endpoints-3-owner-crash`, `binding-endpoints-1-cluster-restart` 12 each; `key-failures` 10; `repartition-claimant-crash` 21; `repartition-sequential-leader-crash` (`--partitioning inherited --growth sequential --fault leader-crash`) 20 |
 | 17 | `ingestor-metrics-owner-crash`, `emitter-metrics-owner-crash` 10 each; `graceful-stop` 12; `correlator-comparison` 12; `alteration-handover-error-arm` (`--replaces error-arm`) 12; `inspection-3-owner-crash` 30; `repartition-sequential-holder-crash` (`--partitioning inherited --growth sequential --fault holder-crash`) 22; `stateful-3-owner-restart-then-crash` 12 |
 | 18 | `capability-roll` 10; `parameter-return` 9; `parameter-live` 7; `prerequisite-refusal` 10; `acknowledgements` 15; `inferencer-errors` 8; `repartition-holder-loss` (`--fault holder-crash --state-replicas 0`) 24; `new-keys` 12; `stopped-requests-1` 12 |
@@ -5556,6 +5606,13 @@ A few soak entries need explanation:
   image of the base revision took under ten, more than five of them the wait for sources that never
   settle there, so the budget holds either image. The first runs on the CI worker against the image
   of the fix measure it again.
+- **`held-rows`.** The chaos reproduction of [State Replication
+  03](https://app.clickup.com/t/1k5v1m77hfx), so a lost node that takes a reorderer's rows with it
+  cannot return unnoticed. It joins soak shard 15, one of the lightest, with 12 minutes. On a
+  developer worker, a run against the image of the base revision took under four and a half minutes
+  without the verifier self-check, which a suite runs once for every entry. More than two of them
+  went to the time the reorderer holds its rows, which no image shortens. The first runs on the CI
+  worker measure it again.
 - **`relocated-chain`.** The chaos reproduction of [Keep every row when one RELOCATE moves two graph
   nodes that feed each other](https://app.clickup.com/t/1k5v1m78y2z), so a planned move that leaves
   rows behind cannot return unnoticed. It joins the lightest shard with 15 minutes. On a developer
