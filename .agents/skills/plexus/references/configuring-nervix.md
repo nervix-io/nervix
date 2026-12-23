@@ -291,15 +291,17 @@ connection, retry and deadline limits.
   WIRE <format> SCHEMA <wire_schema> MODE STRICT|LOOSE`. SYSLOG is a predefined singleton wire
   schema selected by a `SYSLOG CODEC` head; it has no name or model lifecycle.
 - JSON wire fields use exactly `string`, `number`, `integer`, `boolean`, or `array`; CBOR fields
-  `integer`, `float`, `boolean`, `text`, `bytes`, or `array`, where `bytes` carries native CBOR byte
-  strings; AVRO fields `boolean`, `int`, `long`, `float`, `double`, `string`, `bytes`, or
-  `array<item>`. `DATETIME` binds a JSON or AVRO `string` or a CBOR `text` with `ENCODE field AS
+  `integer`, `float`, `boolean`, `text`, `bytes`, `array`, or `decimal`, where `bytes` carries native
+  CBOR byte strings; AVRO fields `boolean`, `int`, `long`, `float`, `double`, `string`, `bytes`,
+  `decimal<p, s>`, or `array<item>`. `DATETIME` binds a JSON or AVRO `string` or a CBOR `text` with `ENCODE field AS
   RFC3339`, and of the integer types AVRO `int` and `long` bind only `I32` and `I64`. A `DURATION`
   binds a text field with `ENCODE field AS ISO8601`, or an integer or float field (AVRO `long` or
   `double`, never `int` or `float`) with `NANOS`, `MICROS`, `MILLIS` or `SECONDS`, the last three
   with an optional `ROUND`, `CEIL` or `FLOOR`. A JAQ or protobuf codec sees a `DURATION` as ISO 8601
-  text. No wire type binds a `DECIMAL` yet: a codec whose internal schema holds one, alone or as a
-  list element, is refused, and a decimal travels only as a client endpoint's Arrow column.
+  text. An AVRO `decimal<p, s>` binds the same precision and scale as the internal decimal,
+  including as an array item. A CBOR `decimal` binds a scalar decimal field and carries a native
+  decimal fraction whose exact value must fit that field. See
+  [Decimal Wire Fields](../../../../docs/src/schemas-and-codecs.md#decimal-wire-fields).
 - AVRO arrays declare their item type, `array<item>`, nested exactly as deep as the internal
   `ARRAY`/`VEC` layers, and the item binds the innermost element as a scalar field would. JSON and
   CBOR arrays stay bare; a `DATETIME` element in any format, a `BYTES` element carried as text and
