@@ -190,11 +190,6 @@ mod member_runs;
 mod membership_reconciliation;
 mod model_mutation;
 mod model_validation;
-#[cfg(all(
-    feature = "testing",
-    not(any(feature = "shuttle", feature = "turmoil"))
-))]
-mod native_panic_testing;
 mod node_detection;
 mod node_identity;
 mod node_initialization;
@@ -1037,7 +1032,7 @@ impl Application {
                 nervix_primitives::select! {
                     biased;
                     _ = test_shutdown.cancelled() => {},
-                    () = native_panic_testing::panic_running_owners(executor) => {},
+                    () = process::native_panic_testing::panic_running_owners(executor) => {},
                 }
             }));
         }
@@ -2845,7 +2840,7 @@ impl Application {
             feature = "testing",
             not(any(feature = "shuttle", feature = "turmoil"))
         ))]
-        native_panic_testing::panic_in_phase_if_asked("save");
+        process::native_panic_testing::panic_in_phase_if_asked("save");
 
         // The save has no limit of its own: it waits only for work in motion, which ends on its
         // own. The shutdown timeout bounds only the moves that follow it.
@@ -2875,7 +2870,7 @@ impl Application {
             feature = "testing",
             not(any(feature = "shuttle", feature = "turmoil"))
         ))]
-        native_panic_testing::panic_in_phase_if_asked("teardown");
+        process::native_panic_testing::panic_in_phase_if_asked("teardown");
         // A teardown still running past the shutdown timeout names the step it stays on. The task
         // ends with the teardown.
         let teardown_report = nervix_primitives::task::spawn(

@@ -53,7 +53,7 @@ async fn requested(trigger: &str) {
 /// Makes the owner the fixture names panic: a detached task the node spawns and never joins, a
 /// CPU job behind the data-path semaphore, or a job on the executor's shared blocking threads. The
 /// jobs' panic messages carry text formatted at run time, which the process's report withholds.
-pub(super) async fn panic_running_owners(executor: Executor) {
+pub(in crate::application) async fn panic_running_owners(executor: Executor) {
     if std::env::var_os(TRIGGERS).is_none() {
         return;
     }
@@ -93,7 +93,7 @@ pub(super) async fn panic_running_owners(executor: Executor) {
 /// fixture asks, so the panic's record cannot be written.
 fn block_log_sink_if_asked() {
     if std::env::var_os("NERVIX_TEST_PANIC_BLOCK_LOG").is_some() {
-        super::fatal_shutdown_testing::block_log_sink();
+        crate::application::fatal_shutdown_testing::block_log_sink();
     }
 }
 
@@ -115,21 +115,21 @@ fn report_survival(
 
 /// Panics on the thread that polls it once the fixture asks for a main-thread panic: the process
 /// entry point polls it on the main thread, beside the node it runs.
-pub(super) async fn panic_main_thread_when_asked() -> std::convert::Infallible {
+pub(in crate::application) async fn panic_main_thread_when_asked() -> std::convert::Infallible {
     requested("main-thread").await;
     panic!("injected native panic on the main thread");
 }
 
 /// Panics when the leader applies the creation of the domain the fixture names, whether it begins
 /// the command or resumes it after an earlier leader ended, so every leader that applies it ends.
-pub(super) fn panic_creating_domain_if_asked(domain: &str) {
+pub(in crate::application) fn panic_creating_domain_if_asked(domain: &str) {
     if std::env::var("NERVIX_TEST_PANIC_CREATING_DOMAIN").as_deref() == Ok(domain) {
         panic!("injected native panic in a command every leader resumes");
     }
 }
 
 /// Panics when an ordinary shutdown reaches `phase` and the fixture asked for that phase.
-pub(super) fn panic_in_phase_if_asked(phase: &str) {
+pub(in crate::application) fn panic_in_phase_if_asked(phase: &str) {
     if std::env::var(PHASE).as_deref() == Ok(phase) {
         tracing::info!(phase, "native panic test is panicking in the phase");
         panic!("injected native panic in a shutdown phase");

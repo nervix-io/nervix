@@ -1,7 +1,8 @@
 //! Process and caller-owned runtime entry points at the server edge.
 //!
 //! Layer: edges.
-//! - **Owns.** Command-line startup, native runtime construction and application supervision.
+//! - **Owns.** Command-line startup, native runtime construction and application supervision, and
+//!   in a testing build the controls that make one of the process's owners panic.
 //! - **Depends on.** Parsed arguments, resolved runtime settings, tracing and termination signals.
 //! - **Must not know.** Graph planning, branch routing, connector internals or stored shapes.
 
@@ -9,6 +10,12 @@
     nervix_lint,
     nervix::layer(edge, reason = "owns process startup at the server edge")
 )]
+
+#[cfg(all(
+    feature = "testing",
+    not(any(feature = "shuttle", feature = "turmoil"))
+))]
+pub(super) mod native_panic_testing;
 
 #[cfg(not(feature = "shuttle"))]
 use clap::Parser as _;
@@ -159,7 +166,7 @@ pub fn run_server_process() -> Result<(), Report<AppError>> {
             nervix_primitives::select! {
                 biased;
                 ran = running => ran,
-                never = super::native_panic_testing::panic_main_thread_when_asked() => match never {},
+                never = native_panic_testing::panic_main_thread_when_asked() => match never {},
             }
         };
         running.await
