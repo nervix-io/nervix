@@ -112,3 +112,7 @@ pub(in crate::runtime) fn save_branch_list<V>(
     *last_persisted_lsm = lsm;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "list_saves_tests.rs"]
+mod tests;

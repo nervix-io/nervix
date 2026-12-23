@@ -230,3 +230,10 @@ async fn a_unit_that_takes_over_on_its_node_does_not_publish_its_list_again() {
         "the list the predecessor published stands"
     );
 }
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_asked_saves_tests.rs"]
+mod asked_saves;

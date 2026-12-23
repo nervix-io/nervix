@@ -16,6 +16,8 @@ use nervix_models::{BranchKeyFields, ModelKind};
 use super::*;
 use crate::common::cluster::ArchivedBranchList;
 
+mod new_replica;
+
 #[then(
     expr = "in a multi-node cluster backup {string} inferencer {string} is installed on its \
             scheduled owner and replicas"
@@ -341,6 +343,7 @@ fn names_every_branch(list: &BranchLifecycleRecord, lifecycle: &BranchLifecycleR
 /// The state that a branch of a processor of `owner_kind` keeps.
 fn branch_state_kind(owner_kind: ModelKind) -> RuntimeStateKind {
     match owner_kind {
+        ModelKind::Deduplicator => RuntimeStateKind::Deduplicator,
         ModelKind::Inferencer => RuntimeStateKind::Inferencer,
         ModelKind::WindowProcessor => RuntimeStateKind::WindowProcessor,
         _ => unreachable!("the step names one supported branch checkpoint owner"),

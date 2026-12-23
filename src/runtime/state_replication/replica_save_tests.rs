@@ -6,7 +6,8 @@
 //! - **Owns.** The owner run a replica saves such a copy under once a later run of its owner numbers
 //!   its changes from where it restarted, the one an owner saves what it restored under, and the
 //!   one a recovery finds this server's own copy under.
-//! - **Depends on.** The production checkpoint writers, replica installers and state store.
+//! - **Depends on.** The production checkpoint writers and replica installers, and a state store
+//!   whose writes a test can fail.
 //! - **Must not know.** How a copy travelled, placement decisions or connectors.
 
 #![cfg_attr(
@@ -17,12 +18,14 @@
 use std::time::Duration;
 
 use fjall::Database;
-use nervix_models::{CheckpointLineage, CheckpointRevision, ModelKind};
+use nervix_models::{CheckpointLineage, CheckpointRevision, LocalDatabase, ModelKind};
 
 use super::{tests::unchanged_schema_fingerprint, *};
 use crate::{
+    local_database::testing::RecordedFailures,
     runtime::{
-        CheckpointWriter, MaterializedGeneration, MaterializedGenerationRecord, RuntimeState, named,
+        CheckpointWriter, MaterializedGeneration, MaterializedGenerationRecord, RuntimeEnvironment,
+        RuntimeSettings, RuntimeState, named,
     },
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
@@ -40,6 +43,8 @@ fn revision(run: u64, lsm: u64) -> CheckpointRevision {
 struct SavingServer {
     runtime: Runtime,
     local: ClusterNodeName,
+    /// Fails a write of the server's store when a test asks for it.
+    failures: StdArc<RecordedFailures>,
     _directory: tempfile::TempDir,
 }
 
@@ -49,11 +54,20 @@ impl SavingServer {
         let database = Database::builder(directory.path())
             .open()
             .assured("a new directory opens as a database");
-        let runtime = Runtime::with_persistence(Some(database), Duration::from_secs(3_600))
+        let failures = RecordedFailures::new();
+        let environment = RuntimeEnvironment {
+            db: Some(database),
+            database_failures: failures.handle(LocalDatabase::Node),
+            ..RuntimeEnvironment::transient(nervix_execution::Executor::default())
+        };
+        let settings = RuntimeSettings::resolve(Some(Duration::from_secs(3_600)), None)
+            .assured("an hour is a valid snapshot interval");
+        let runtime = Runtime::with_environment(environment, settings)
             .assured("the runtime opens its state store");
         Self {
             runtime,
             local: named("node-2"),
+            failures,
             _directory: directory,
         }
     }
@@ -90,6 +104,17 @@ impl SavingServer {
                 Some(&self.local),
             )
             .assured("the offset state initializes")
+    }
+
+    /// The rows of a materialized relay this server owns.
+    fn owned_rows(&self, run: u64) -> MaterializedRelayStateAssignment {
+        self.runtime.replicated_materialized_stream_state(
+            rows(run),
+            row(0).arrow_schema(),
+            Some(self.local.clone()),
+            Vec::new(),
+            Some(&self.local),
+        )
     }
 
     /// The rows of a materialized relay another server owns and this one replicates.
@@ -202,6 +227,12 @@ fn rows(run: u64) -> RuntimeStatePlacement {
 fn row(value: u64) -> crate::runtime_schema::RuntimeRow {
     let value = i64::try_from(value).assured("a test revision fits i64");
     test_runtime_row([("value".to_string(), RuntimeValue::I64(value))])
+}
+
+/// The relay's row as change `value` leaves it, newer than the row of any change before.
+fn newer_row(value: u64) -> crate::runtime_schema::RuntimeRow {
+    let ingested_at = i64::try_from(value).assured("a test revision fits i64");
+    row(value).with_ingested_at_watermarks(nervix_models::Timestamp::from_unix_nanos(ingested_at))
 }
 
 /// The offsets the owner's run `run` holds after it committed `commits` records.
@@ -373,6 +404,42 @@ async fn a_former_owner_saves_its_own_offsets_and_then_the_next_owners_copy() {
     );
 }
 
+/// The same for a materialized relay's rows. The rows this server applied as the owner have to keep
+/// the run it applied them in: filed under any other, they would hide the next owner's copy, or lose
+/// to an older one.
+#[nervix_primitives::test]
+async fn a_former_owner_saves_its_own_rows_and_then_the_next_owners_copy() {
+    let server = SavingServer::new();
+    let mut owned = server.owned_rows(EARLIER_RUN);
+    let originator = owned
+        .originator
+        .as_mut()
+        .assured("the owner keeps its own rows");
+    for change in 1..=5 {
+        originator
+            .update_last_by_timestamp(&None, newer_row(change))
+            .assured("the owner keeps its assignment")
+            .assured("a newer row replaces the one before it");
+    }
+
+    let replicated = server.replicated_rows(EARLIER_RUN).await;
+    assert_eq!(
+        server.saved_rows(&replicated).await,
+        Some(revision(EARLIER_RUN, 5)),
+        "what the server applied as the owner stays in the run it applied it in"
+    );
+    replicated
+        .installer
+        .as_ref()
+        .assured("the replica installs the next owner's copies")
+        .install(server.copied_row(LATER_RUN, 2))
+        .assured("the replica takes the next owner's copy");
+    assert_eq!(
+        server.saved_rows(&replicated).await,
+        Some(revision(LATER_RUN, 2))
+    );
+}
+
 /// A recovery of a lost owner's offsets compares the surviving copies by run and number, and this
 /// server's own copy is one of them. It counts under the run that made it, although the server has
 /// replicated the offsets since an earlier run of the owner. Filed under that earlier run, it would
@@ -421,3 +488,9 @@ async fn a_restarted_owner_saves_what_it_restored_under_its_new_run() {
         Some(revision(LATER_RUN, 5))
     );
 }
+
+#[path = "asked_save_tests.rs"]
+mod asked;
+
+#[path = "empty_copy_tests.rs"]
+mod empty_copies;
