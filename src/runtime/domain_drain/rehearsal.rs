@@ -11,9 +11,9 @@
 //!
 //! The drain behind a closed gate reads counts that fall to zero, because nothing new arrives. Here
 //! nothing is closed, and the counts of a busy unit may never reach zero. So each part is told by
-//! what was there first. The parts are those the drain counts, and none is enough alone: a record's
-//! root covers its rows on every node, but the results a window or a generator starts have none of
-//! an ingestor's.
+//! what was there first. The parts are those the drain counts, but for a batch an ingestor is still
+//! taking in, which no root stands for yet. None is enough alone: a record's root covers its rows
+//! on every node, but the results a window or a generator starts have none of an ingestor's.
 
 #![cfg_attr(
     nervix_lint,

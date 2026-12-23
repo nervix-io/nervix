@@ -14,6 +14,7 @@ use nervix_primitives::{
 };
 
 use super::tests::RunningNode;
+use crate::runtime::test_fixtures::let_the_raced_work_go_on;
 
 const JOINED: &str = "a modeled task's panic fails the Shuttle execution before its joiner resumes";
 const FLUSHES_OPEN: &str = "the domain's flush coordinator stays open while the check runs";
@@ -32,11 +33,13 @@ impl Held {
         Self(Arc::new(AtomicUsize::new(items)))
     }
 
-    /// Lets one item go in a task of its own. The item counts as gone just before `release` runs, so
-    /// a wait that ends after the last release finds none left.
+    /// Lets one item go in a task of its own, at any moment around the wait. A release that always
+    /// went first would hide a wait that leaves its item out. The item counts as gone just before
+    /// `release` runs, so a wait that ends after the last release finds none left.
     fn release(&self, release: impl Future<Output = ()> + Send + 'static) -> JoinHandle<()> {
         let held = self.0.clone();
         spawn(async move {
+            let_the_raced_work_go_on().await;
             held.fetch_sub(1, Ordering::AcqRel);
             release.await;
         })

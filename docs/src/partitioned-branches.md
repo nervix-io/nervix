@@ -404,7 +404,8 @@ A rehearsal tests what can be tested without pausing a reader:
   set `ENTITY_GATE_DEADLINE` above its `MAX TIME`, which also starts the next try.
 - It follows the records an ingestor read by their acknowledgements. Records read in `MODE NO ACK`
   have none, so it follows them through the relays, buffers and emitters that hold them, and it can
-  miss a batch that a graph node has already taken from its relay.
+  miss a batch that a graph node has already taken from its relay. In every mode it misses a batch
+  that an ingestor has read and is still taking in, which a try waits for.
 - A copy that fails instead of being slow, such as one a node lacks the memory for, ends its part at
   once. The next try then fails for the same cause and reports it. A node whose disk refuses a read
   or a write [stops at once](./shutdown.md#local-database-failures), in a rehearsal as at any other
