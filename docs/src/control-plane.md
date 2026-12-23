@@ -577,7 +577,9 @@ client ingestors included, while all cluster nodes in that assignment are live.
 unrelated graph changes, cluster-node joins or uncordons, and soft placement changes do not restart
 their external sessions. `HTTP ENDPOINT`, `WEBSOCKETS ENDPOINT`, and `SYSLOG LISTENER` ingestors
 are the only ingestors whose assignments follow live membership, because their listeners execute
-on every cluster node.
+on every cluster node. A unit of any kind that has fewer replicas than
+`RUNTIME_STATE_REPLICA_COUNT` asks for keeps its primary and its replicas and gains the missing ones
+from the scheduler's present choice, as [Placement](placement.md#runtime-behavior) describes.
 
 Every relay unit is scheduled with one primary owner. Several declared partitions produce
 independent units. Ordinary relays have no replicas.

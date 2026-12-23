@@ -564,10 +564,8 @@ fn merge_existing_schedule_data_preserves_matching_ingestor_assignment() {
     let mut next = ScheduledDomain::new(
         domain.clone(),
         vec![
-            scheduled_node("ingest_notifications", ModelKind::Ingestor).placed_on(
-                Some(node_named("node-1")),
-                vec![node_named("node-2"), node_named("node-3")],
-            ),
+            scheduled_node("ingest_notifications", ModelKind::Ingestor)
+                .placed_on(Some(node_named("node-2")), vec![node_named("node-2")]),
         ],
         Vec::new(),
     );
@@ -662,6 +660,15 @@ fn a_unit_with_every_replica_asked_for_keeps_its_assignment() {
         desired: &["node-2", "node-1"],
     };
     assert_eq!(elsewhere.published(), ["node-1", "node-3"].map(node_named));
+    let fewer = ReplicaMerge {
+        existing: &["node-1", "node-3", "node-2"],
+        desired: &["node-2", "node-1"],
+    };
+    assert_eq!(
+        fewer.published(),
+        ["node-1", "node-3", "node-2"].map(node_named),
+        "asking for fewer replicas takes none away"
+    );
 }
 
 #[test]

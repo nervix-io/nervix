@@ -295,6 +295,10 @@ admitted node, in name order, whose interval does not fit:
 node-unavailability-timeout (1s) must exceed node 'node-1' control-plane-health-probe-interval (1s) plus probe-timeout (100ms), a tenth of node-unavailability-timeout
 ```
 
+Raising `RUNTIME_STATE_REPLICA_COUNT` also gives the graphs that already run their further replicas,
+as soon as there are nodes for them. Lowering it takes none away from a graph node that stays where
+it is; see [Placement](placement.md#runtime-behavior).
+
 ### Domain Lifecycle And Coordination
 
 | Parameter | Default | Bounds | What the cluster promises |
