@@ -329,6 +329,13 @@
           "run": ["iceberg-commit-drop", "--nodes", "3"]
         },
         {
+          "id": "paused-subscriber",
+          "shard": 6,
+          "budget_minutes": 12,
+          "note": "a client that follows a relay through a node that freezes and stays a member",
+          "run": ["paused-subscriber", "--nodes", "3"]
+        },
+        {
           "id": "kept-connections-1",
           "shard": 4,
           "budget_minutes": 12,
@@ -961,7 +968,7 @@
         },
         {
           "id": "replaced-replica",
-          "shard": 6,
+          "shard": 9,
           "budget_minutes": 10,
           "note": "the chaos reproduction of the copies Sync 01 has a restarted owner give a new replica",
           "run": ["replaced-replica", "--nodes", "3"]
