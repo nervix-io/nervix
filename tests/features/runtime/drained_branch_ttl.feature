@@ -346,13 +346,13 @@ Feature: A branch's TTL counts from the moment the branch is drained
       """
       POST /shipments
 
-      {"region":"north","seq":1,"tenant":"acme"}
+      {"region": "north", "seq": 1, "tenant": "acme"}
       """
     And HTTP receiver "api" eventually captures requests that are
       """
       POST /shipments
 
-      {"region":"south","seq":1,"tenant":"beta"}
+      {"region": "south", "seq": 1, "tenant": "beta"}
       """
     And cluster observability metric "nervix_branches" with labels eventually totals 0
       """
@@ -585,13 +585,13 @@ Feature: A branch's TTL counts from the moment the branch is drained
       """
       POST /heartbeats
 
-      {"amount":10,"tenant":"acme"}
+      {"amount": 10, "tenant": "acme"}
       """
     And HTTP receiver "api" eventually captures requests that are
       """
       POST /heartbeats
 
-      {"amount":20,"tenant":"beta"}
+      {"amount": 20, "tenant": "beta"}
       """
 
     Examples:
@@ -682,7 +682,7 @@ Feature: A branch's TTL counts from the moment the branch is drained
       """
       POST /heartbeats
 
-      {"amount":30,"tenant":"acme"}
+      {"amount": 30, "tenant": "acme"}
       """
     And cluster observability metric "nervix_branches" with labels eventually totals 0
       """
@@ -872,22 +872,22 @@ Feature: A branch's TTL counts from the moment the branch is drained
       """
       POST /parcels
 
-      {"seq":1,"tenant":"acme"}
+      {"seq": 1, "tenant": "acme"}
       """
     When physical time passes for "3s"
-    Then HTTP receiver "api" captured no request whose body contains '"seq":8'
+    Then HTTP receiver "api" captured no request whose body contains '"seq": 8'
     When the active session reads its frames for "10s"
     Then HTTP receiver "api" eventually captures requests that are
       """
       POST /parcels
 
-      {"seq":7,"tenant":"acme"}
+      {"seq": 7, "tenant": "acme"}
       """
     And HTTP receiver "api" eventually captures requests that are
       """
       POST /parcels
 
-      {"seq":8,"tenant":"beta"}
+      {"seq": 8, "tenant": "beta"}
       """
 
     Examples:
