@@ -73,7 +73,7 @@
     "nervix_server::runtime::materialized_state::{impl#5}::rebind_key::entries",
     "nervix_server::runtime::materialized_state::{impl#5}::remove_key::entries",
     "nervix_server::runtime::materialized_state::{impl#5}::update_last_by_timestamp::entries",
-    "nervix_server::runtime::materialized_state::{impl#8}::install::entries",
+    "nervix_server::runtime::materialized_state::{impl#9}::install::entries",
     "nervix_server::runtime::message_error_delivery::MessageErrorRouteTask::pending",
     "nervix_server::runtime::message_error_delivery::{impl#3}::flush_all::keys",
     "nervix_server::runtime::message_error_delivery::{impl#3}::flush_due::keys",
