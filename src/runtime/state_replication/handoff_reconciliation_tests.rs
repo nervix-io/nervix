@@ -54,10 +54,9 @@ async fn a_restarted_destination_keeps_a_preparation_its_leader_may_still_commit
         restarted_destination_incarnation,
         prepared_destination_incarnation
     );
-    let base_revision = PlannedClusterRevision::of(&ClusterSchedule::from_iter([fixture
-        .base_schedule
-        .clone()]))
-    .assured("the handoff fixture has a complete cluster revision");
+    let base_revision =
+        PlannedClusterRevision::of(&ClusterSchedule::from_iter([fixture.base_schedule.clone()]))
+            .assured("the handoff fixture has a complete cluster revision");
     let same_leader = CoordinationIdentity::new(named("coordinator-a"), 11, 2);
     assert_eq!(
         runtime
@@ -128,10 +127,9 @@ async fn a_leader_keeps_its_preparation_after_the_hold_ends_while_the_move_can_s
         .await
         .expect("the move's hold should release");
 
-    let base_revision = PlannedClusterRevision::of(&ClusterSchedule::from_iter([fixture
-        .base_schedule
-        .clone()]))
-    .assured("the handoff fixture has a complete cluster revision");
+    let base_revision =
+        PlannedClusterRevision::of(&ClusterSchedule::from_iter([fixture.base_schedule.clone()]))
+            .assured("the handoff fixture has a complete cluster revision");
     let same_leader = CoordinationIdentity::new(named("coordinator-a"), 11, 2);
     assert_eq!(
         runtime
