@@ -14,7 +14,6 @@
 
 use std::{io, time::Duration};
 
-use meticulous::OptionExt as _;
 use nervix_client_core::Client;
 use nervix_client_wire::{CellView, StateInspectionResult, StateTableColumnScope, StateTablePage};
 use nervix_models::{ClusterNodeName, DomainNodeRef, ModelKind, StateInspectionRejection, Unit};
@@ -139,6 +138,26 @@ impl Answer {
     }
 }
 
+/// One of the three nodes, with a client session on it.
+#[derive(Clone, Copy)]
+struct Member<'a> {
+    name: &'static str,
+    session: &'a Client,
+}
+
+/// The cluster a plan runs on, by what each node does in it. Both partitions of the relay begin on
+/// `owner`, the client reads through `reader`, which runs none of the relay, and the second
+/// partition moves onto `leader`.
+struct MovedRead<'a> {
+    trace: SemanticTrace,
+    faults: &'a mpsc::Sender<FaultRequest>,
+    pauses: &'a ConfiguredFaultInjection,
+    leader: Member<'a>,
+    owner: Member<'a>,
+    reader: Member<'a>,
+    relay: DomainNodeRef,
+}
+
 pub(super) async fn moved_read_plan(
     trace: SemanticTrace,
     sessions: [&Client; NODES.len()],
@@ -147,38 +166,8 @@ pub(super) async fn moved_read_plan(
     leader: &ClusterNodeName,
     fault: MovedReadFault,
 ) -> io::Result<()> {
-    let coordinator = host_name(leader)?;
-    let session_of = |node: &str| {
-        let index = NODES
-            .into_iter()
-            .position(|name| name == node)
-            .assured("the fixture opened a session on every simulated node");
-        sessions[index]
-    };
-    let mut others = NODES.into_iter().filter(|name| *name != coordinator);
-    let (Some(owner), Some(reader), None) = (others.next(), others.next(), others.next()) else {
-        return Err(io::Error::other(format!(
-            "the leader {leader} is not one of the three simulated nodes"
-        )));
-    };
-    let leader_session = session_of(coordinator);
-    let reader_session = session_of(reader);
-    command(leader_session, "CREATE UNPACED DOMAIN replay_domain;").await?;
-    for session in sessions {
-        session.set_domain(Some(domain())).await;
-    }
-    command(leader_session, "BEGIN;").await?;
-    command(leader_session, PARTITIONED_STATE).await?;
-    command(leader_session, "COMMIT;").await?;
-    command(leader_session, "START;").await?;
-    command(
-        leader_session,
-        &format!("RELOCATE INGESTOR tenant_in ONTO NODE {coordinator} IGNORE PREFERENCES;"),
-    )
-    .await?;
-    for partition in [0, MOVING] {
-        command(leader_session, &moved_onto(partition, owner)).await?;
-    }
+    let plan = MovedRead::over(trace, sessions, faults, pauses, leader)?;
+    plan.install_relay().await?;
     let mut expected = vec![
         TenantRow::new(0, "eta", 2),
         TenantRow::new(0, "lambda", 5),
@@ -187,107 +176,214 @@ pub(super) async fn moved_read_plan(
         TenantRow::new(MOVING, "gamma", 3),
         TenantRow::new(MOVING, "kappa", 4),
     ];
-    for row in &expected {
-        publish_tenant(leader_session, &row.tenant, row.value).await?;
-    }
-    wait_for_held_rows(
-        reader_session,
-        "RELAY tenant_state MATERIALIZED",
-        "record",
-        6,
-    )
-    .await?;
-    trace.record(
-        "observer",
-        format!("both partitions of tenant_state run on {owner} and {reader} reads their rows"),
-    );
+    plan.publish(&expected).await?;
 
-    let first = next_reply(reader_session, None).await?;
+    let first = next_reply(plan.reader.session, None).await?;
     let token = first
         .continuation
         .ok_or_else(|| io::Error::other("the first reply named no place to go on from"))?;
-    let relay = DomainNodeRef::node_in(
-        domain(),
-        ModelKind::Relay,
-        "tenant_state"
-            .parse::<nervix_models::ModelName>()
-            .map_err(io::Error::other)?,
-    );
-    let moving = Unit::partition(MOVING);
-    pauses.pause_state_table_page(relay.clone(), moving);
-    let reply = asked_from_a_task(reader_session, &token);
-    timeout(
-        READY,
-        pauses.wait_for_state_table_page_pause(&relay, moving),
-    )
-    .await
-    .map_err(|_| io::Error::other("the second reply never came to the second partition"))?;
-    trace.record(
-        "observer",
-        format!("the second reply is held on {reader} before it asks for partition {MOVING}"),
-    );
-
+    let held = plan.hold_reply(&token).await?;
     let reply = match fault {
-        MovedReadFault::MoveLearnedLate => {
-            // The relocation makes sure that every node is up to date before it plans the move, so
-            // the messages are held only once it has.
-            pauses.pause_relocation_publication(domain());
-            let relocation = moved_from_a_task(leader_session, coordinator);
-            timeout(
-                READY,
-                pauses.wait_for_relocation_publication_pause(&domain()),
-            )
-            .await
-            .map_err(|_| io::Error::other("the relocation was never planned"))?;
-            request(faults, Fault::Hold(coordinator, reader)).await?;
-            pauses.release_relocation_publication_pause(&domain());
-            wait_for_partition(session_of(owner), coordinator).await?;
-            trace.record(
-                "observer",
-                format!("{owner} knows that partition {MOVING} moved, {reader} cannot know it yet"),
-            );
-            pauses.release_state_table_page_pause(&relay, moving);
-            sleep(SETTLE).await;
-            if reply.is_finished() {
-                return Err(io::Error::other(
-                    "the reply ended before its node could know where the partition is",
-                ));
-            }
-            request(faults, Fault::Release(coordinator, reader)).await?;
-            let reply = reply.await.map_err(io::Error::other)??.reply()?;
-            relocation.await.map_err(io::Error::other)??;
-            trace.record(
-                "observer",
-                format!("the reply went on once {reader} knew that partition {MOVING} moved"),
-            );
-            reply
-        }
+        MovedReadFault::MoveLearnedLate => plan.move_unknown_to_the_reader(held).await?,
         MovedReadFault::FormerOwnerUnreachable => {
-            request(faults, Fault::Sever(owner, reader)).await?;
-            command(leader_session, &moved_onto(MOVING, coordinator)).await?;
             // Only the partition's new owner has this row, so a read that returns it asked there.
             expected[3].value = 11;
-            publish_tenant(leader_session, "beta", 11).await?;
-            pauses.release_state_table_page_pause(&relay, moving);
-            let reply = reply.await.map_err(io::Error::other)??.reply()?;
-            trace.record(
-                "observer",
-                format!("the reply went on although {reader} cannot reach {owner}"),
-            );
-            reply
+            plan.move_from_an_unreachable_owner(held, &expected[3])
+                .await?
         }
     };
     let mut rows = first.rows;
     rows.extend(reply.rows);
     if let Some(token) = reply.continuation {
-        rows.extend(read_to_end(reader_session, token).await?);
+        rows.extend(read_to_end(plan.reader.session, token).await?);
     }
     same_rows(&rows, &expected)?;
-    trace.record("observer", "the read returned every row once and in order");
+    plan.observe("the read returned every row once and in order");
 
     if fault == MovedReadFault::FormerOwnerUnreachable {
-        // The partition that stayed still runs on the node the reader's node cannot reach.
-        match ask(reader_session, Some(&token)).await? {
+        plan.refuse_a_reply_out_of_reach(&token).await?;
+        request(plan.faults, Fault::Mend(plan.owner.name, plan.reader.name)).await?;
+    }
+    let again = read_to_end(plan.reader.session, token).await?;
+    same_rows(&again, &expected[REPLY_ROWS..])?;
+    plan.observe("the first reply's token led to the same rows after the move");
+    Ok(())
+}
+
+impl<'a> MovedRead<'a> {
+    /// Gives each node its part. `sessions` stand in the order of the nodes' names.
+    fn over(
+        trace: SemanticTrace,
+        sessions: [&'a Client; NODES.len()],
+        faults: &'a mpsc::Sender<FaultRequest>,
+        pauses: &'a ConfiguredFaultInjection,
+        leader: &ClusterNodeName,
+    ) -> io::Result<Self> {
+        let coordinator = host_name(leader)?;
+        let mut leading = None;
+        let mut following = Vec::new();
+        for (name, session) in NODES.into_iter().zip(sessions) {
+            let member = Member { name, session };
+            if name == coordinator {
+                leading = Some(member);
+            } else {
+                following.push(member);
+            }
+        }
+        let (Some(leader), [owner, reader]) = (leading, following.as_slice()) else {
+            return Err(io::Error::other(format!(
+                "the leader {leader} is not one of the three simulated nodes"
+            )));
+        };
+        let relay = "tenant_state"
+            .parse::<nervix_models::ModelName>()
+            .map_err(io::Error::other)?;
+        Ok(Self {
+            trace,
+            faults,
+            pauses,
+            leader,
+            owner: *owner,
+            reader: *reader,
+            relay: DomainNodeRef::node_in(domain(), ModelKind::Relay, relay),
+        })
+    }
+
+    fn observe(&self, event: impl Into<String>) {
+        self.trace.record("observer", event);
+    }
+
+    /// Starts the domain with both of the relay's partitions on their first owner.
+    async fn install_relay(&self) -> io::Result<()> {
+        let session = self.leader.session;
+        command(session, "CREATE UNPACED DOMAIN replay_domain;").await?;
+        for member in [self.leader, self.owner, self.reader] {
+            member.session.set_domain(Some(domain())).await;
+        }
+        for statement in ["BEGIN;", PARTITIONED_STATE, "COMMIT;", "START;"] {
+            command(session, statement).await?;
+        }
+        let ingestor = format!(
+            "RELOCATE INGESTOR tenant_in ONTO NODE {} IGNORE PREFERENCES;",
+            self.leader.name
+        );
+        command(session, &ingestor).await?;
+        for partition in [0, MOVING] {
+            command(session, &moved_onto(partition, self.owner.name)).await?;
+        }
+        Ok(())
+    }
+
+    /// Publishes `rows` and waits until the reader's node reads them all.
+    async fn publish(&self, rows: &[TenantRow]) -> io::Result<()> {
+        for row in rows {
+            publish_tenant(self.leader.session, &row.tenant, row.value).await?;
+        }
+        wait_for_held_rows(
+            self.reader.session,
+            "RELAY tenant_state MATERIALIZED",
+            "record",
+            6,
+        )
+        .await?;
+        self.observe(format!(
+            "both partitions of tenant_state run on {} and {} reads their rows",
+            self.owner.name, self.reader.name
+        ));
+        Ok(())
+    }
+
+    /// Asks for the reply after `token` and returns once that reply is about to ask for the rows
+    /// of the partition that moves.
+    async fn hold_reply(&self, token: &str) -> io::Result<HeldReply> {
+        let moving = Unit::partition(MOVING);
+        self.pauses
+            .pause_state_table_page(self.relay.clone(), moving);
+        let answer = asked_from_a_task(self.reader.session, token);
+        timeout(
+            READY,
+            self.pauses
+                .wait_for_state_table_page_pause(&self.relay, moving),
+        )
+        .await
+        .map_err(|_| io::Error::other("the second reply never came to the second partition"))?;
+        self.observe(format!(
+            "the second reply is held on {} before it asks for partition {MOVING}",
+            self.reader.name
+        ));
+        Ok(HeldReply { answer })
+    }
+
+    /// Lets the held reply ask for the partition's rows.
+    fn release_reply(&self) {
+        self.pauses
+            .release_state_table_page_pause(&self.relay, Unit::partition(MOVING));
+    }
+
+    /// Moves the partition while the reader's node cannot hear of it, lets the reply go on, and
+    /// lets the node hear of the move only once the reply had time to ask the former owner.
+    async fn move_unknown_to_the_reader(&self, held: HeldReply) -> io::Result<Reply> {
+        // The relocation makes sure that every node is up to date before it plans the move, so the
+        // messages are held only once it has.
+        self.pauses.pause_relocation_publication(domain());
+        let relocation = moved_from_a_task(self.leader.session, self.leader.name);
+        timeout(
+            READY,
+            self.pauses.wait_for_relocation_publication_pause(&domain()),
+        )
+        .await
+        .map_err(|_| io::Error::other("the relocation was never planned"))?;
+        request(self.faults, Fault::Hold(self.leader.name, self.reader.name)).await?;
+        self.pauses.release_relocation_publication_pause(&domain());
+        wait_for_partition(self.owner.session, self.leader.name).await?;
+        self.observe(format!(
+            "{} knows that partition {MOVING} moved, {} cannot know it yet",
+            self.owner.name, self.reader.name
+        ));
+        self.release_reply();
+        sleep(SETTLE).await;
+        if held.answer.is_finished() {
+            return Err(io::Error::other(
+                "the reply ended before its node could know where the partition is",
+            ));
+        }
+        request(
+            self.faults,
+            Fault::Release(self.leader.name, self.reader.name),
+        )
+        .await?;
+        let reply = held.reply().await?;
+        relocation.await.map_err(io::Error::other)??;
+        self.observe(format!(
+            "the reply went on once {} knew that partition {MOVING} moved",
+            self.reader.name
+        ));
+        Ok(reply)
+    }
+
+    /// Breaks the link between the reader's node and the partition's owner, moves the partition,
+    /// publishes `newest` to its new owner, and lets the reply go on.
+    async fn move_from_an_unreachable_owner(
+        &self,
+        held: HeldReply,
+        newest: &TenantRow,
+    ) -> io::Result<Reply> {
+        request(self.faults, Fault::Sever(self.owner.name, self.reader.name)).await?;
+        command(self.leader.session, &moved_onto(MOVING, self.leader.name)).await?;
+        publish_tenant(self.leader.session, &newest.tenant, newest.value).await?;
+        self.release_reply();
+        let reply = held.reply().await?;
+        self.observe(format!(
+            "the reply went on although {} cannot reach {}",
+            self.reader.name, self.owner.name
+        ));
+        Ok(reply)
+    }
+
+    /// Asks for the reply after `token`, which begins in the partition that stayed on the node the
+    /// reader's node cannot reach.
+    async fn refuse_a_reply_out_of_reach(&self, token: &str) -> io::Result<()> {
+        match ask(self.reader.session, Some(token)).await? {
             Answer::Refused(StateInspectionRejection::OwnerUnavailable) => {}
             Answer::Refused(reason) => {
                 return Err(io::Error::other(format!(
@@ -301,19 +397,25 @@ pub(super) async fn moved_read_plan(
                 )));
             }
         }
-        request(faults, Fault::Mend(owner, reader)).await?;
-        trace.record(
-            "observer",
-            format!("{reader} was refused a reply from {owner}, and their link was mended"),
-        );
+        self.observe(format!(
+            "{} was refused a reply from {}, which it cannot reach",
+            self.reader.name, self.owner.name
+        ));
+        Ok(())
     }
-    let again = read_to_end(reader_session, token).await?;
-    same_rows(&again, &expected[REPLY_ROWS..])?;
-    trace.record(
-        "observer",
-        "the first reply's token led to the same rows after the move",
-    );
-    Ok(())
+}
+
+/// A reply whose node was asked for it and has not answered yet.
+struct HeldReply {
+    answer: AbortOnDropHandle<io::Result<Answer>>,
+}
+
+impl HeldReply {
+    /// The reply once its node answers, which nothing may have refused.
+    async fn reply(self) -> io::Result<Reply> {
+        let answer = self.answer.await.map_err(io::Error::other)??;
+        answer.reply()
+    }
 }
 
 /// The statement that moves `partition` of the relay onto `node`.

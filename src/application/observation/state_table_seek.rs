@@ -189,19 +189,23 @@ fn mirrored(operator: BinaryOperator) -> BinaryOperator {
 /// literal, or either of them cast to `ty`, and for a `DATETIME` the text a `PARSE` reads. Any other
 /// expression gives nothing, a constant one included.
 fn constant(expression: &Expression, ty: &ParseAsType) -> Option<RuntimeValue> {
-    let written = match expression {
+    match expression {
         Expression::Conversion {
             expression,
             function,
             target: Some(target),
         } if target == ty => match function {
-            ConversionFunction::Cast | ConversionFunction::TryCast => expression.as_ref(),
+            ConversionFunction::Cast | ConversionFunction::TryCast => written_value(expression, ty),
             ConversionFunction::Parse | ConversionFunction::TryParse => {
-                return parsed_instant(expression, ty);
+                parsed_instant(expression, ty)
             }
         },
-        written => written,
-    };
+        written => written_value(written, ty),
+    }
+}
+
+/// The value of type `ty` that a literal or a negated literal writes.
+fn written_value(written: &Expression, ty: &ParseAsType) -> Option<RuntimeValue> {
     let value = match ty {
         ParseAsType::String => match written {
             Expression::Literal(Literal::String(text)) => RuntimeValue::String(text.clone()),
@@ -220,13 +224,7 @@ fn constant(expression: &Expression, ty: &ParseAsType) -> Option<RuntimeValue> {
         ParseAsType::I32 => RuntimeValue::I32(written_integer(written)?),
         ParseAsType::U64 => RuntimeValue::U64(written_integer(written)?),
         ParseAsType::I64 => RuntimeValue::I64(written_integer(written)?),
-        ParseAsType::F32 => {
-            let narrowed: f32 = extract_float_literal(written)?.approx_into();
-            if !narrowed.is_finite() {
-                return None;
-            }
-            RuntimeValue::F32(OrderedFloat(narrowed))
-        }
+        ParseAsType::F32 => RuntimeValue::F32(OrderedFloat(written_single(written)?)),
         ParseAsType::F64 => RuntimeValue::F64(OrderedFloat(extract_float_literal(written)?)),
         // No literal writes a value of these types.
         ParseAsType::Datetime
@@ -241,6 +239,15 @@ fn constant(expression: &Expression, ty: &ParseAsType) -> Option<RuntimeValue> {
 /// The integer a literal writes, when the field's type holds it.
 fn written_integer<N: TryFrom<i128>>(written: &Expression) -> Option<N> {
     N::try_from(extract_signed_integer(written)?).ok()
+}
+
+/// The number a literal writes in single precision, when it is a finite one there.
+fn written_single(written: &Expression) -> Option<f32> {
+    let narrowed: f32 = extract_float_literal(written)?.approx_into();
+    if !narrowed.is_finite() {
+        return None;
+    }
+    Some(narrowed)
 }
 
 fn written_duration(written: &Expression) -> Option<DurationValue> {
