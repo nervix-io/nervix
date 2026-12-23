@@ -13,13 +13,14 @@
     nervix::layer(data_plane, reason = "owns the boundary declared above")
 )]
 
-use arrow_array::ArrayRef;
-use arrow_schema::FieldRef;
+use arrow_array::RecordBatch;
+use arrow_schema::Schema;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_execution::{CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation};
 use nervix_interconnect::{PoolClass, StateTableDescriptorRoom};
-use nervix_models::{SchemaField, StateTableReach, StateTableRowPositions};
+use nervix_models::{StateTableReach, StateTableRowPositions};
+use nervix_primitives::sync::StdArc;
 
 use super::{
     ReadResult, StateTableSource,
@@ -52,16 +53,17 @@ pub(crate) struct RemoteStateTableReply {
     descriptor: u64,
     /// The most the framing of one body adds to its rows.
     framing: u64,
-    /// The encoded bodies the reader has free memory for.
-    preferred_body_bytes: u32,
+    /// The encoded bodies the reader takes beyond those of the page's first row.
+    body_bytes: u32,
 }
 
 impl RemoteStateTableReply {
-    /// The reply of a page whose rows have `fields`, or nothing when no descriptor can name them.
+    /// The reply to a reader that has free memory for encoded bodies of `preferred_body_bytes`
+    /// and takes none longer than `max_bytes`. A node whose messages cannot hold any page has none.
     pub(crate) fn new(
         executor: &Executor,
-        fields: &Vec<SchemaField>,
         preferred_body_bytes: u32,
+        max_bytes: u32,
     ) -> Option<Self> {
         let framing = PageReply::body_framing(executor);
         // A body within this many row bytes stays within the bound of one section once it is framed.
@@ -72,10 +74,10 @@ impl RemoteStateTableReply {
             .checked_sub(framing)?;
         let limit = PoolClass::Bulk.payload_limit(executor);
         Some(Self {
-            room: StateTableDescriptorRoom::for_fields(fields, limit, undivided)?,
+            room: StateTableDescriptorRoom::new(limit, undivided)?,
             descriptor: PageReply::descriptor_share(executor),
             framing,
-            preferred_body_bytes,
+            body_bytes: preferred_body_bytes.min(max_bytes),
         })
     }
 
@@ -151,24 +153,29 @@ pub(crate) struct StateTablePage {
     pub(crate) positions: StateTableRowPositions,
     /// How far the page examined the unit's branches, or nothing when it examined none.
     pub(crate) reached: Option<StateTableReach>,
-    pub(crate) columns: StateTableColumns,
-    pub(crate) memory: ProcessorStatePageMemory,
+    /// The rows in the columns of the table's layout. A page without rows has none.
+    pub(crate) batches: Vec<RecordBatch>,
+    /// What the rows are held within.
+    pub(crate) memory: Option<ProcessorStatePageMemory>,
+}
+
+impl StateTablePage {
+    /// The page of a read whose time ran out before it had examined anything.
+    pub(crate) fn unexamined() -> Self {
+        Self {
+            runs: Vec::new(),
+            positions: StateTableRowPositions::OnePerBranch,
+            reached: None,
+            batches: Vec::new(),
+            memory: None,
+        }
+    }
 }
 
 /// One branch of a page and how many of the page's rows are its own.
 pub(crate) struct StateTableRun {
     pub(crate) branch: Option<BranchKey>,
     pub(crate) rows: usize,
-}
-
-/// The rows of a page as Arrow columns. A page without rows has none.
-#[derive(Default)]
-pub(crate) struct StateTableColumns {
-    pub(crate) payload: Vec<ArrayRef>,
-    /// The columns the table adds to its rows' own.
-    pub(crate) appended: Vec<ArrayRef>,
-    /// The fields of a key the rows' owner builds, as its program types them.
-    pub(crate) key_fields: Vec<FieldRef>,
 }
 
 /// Whether a page may go without what it charges.
@@ -356,8 +363,8 @@ impl<S: StateTableSource> PageRows<S> {
                 return Self::past_descriptor(charging);
             };
             let bodies = remote.bodies(&room, row_bytes).ok_or_else(Self::overflow)?;
-            // The reader named what it has room for now. It takes a page of one row regardless.
-            if !self.rows.is_empty() && bodies > u64::from(remote.preferred_body_bytes) {
+            // A page of one row is encoded regardless, and its exact length then decides.
+            if !self.rows.is_empty() && bodies > u64::from(remote.body_bytes) {
                 return Ok(false);
             }
             let held = remote
@@ -411,11 +418,13 @@ impl<S: StateTableSource> PageRows<S> {
         Report::new(ProcessorStatePageError::Admission)
     }
 
-    /// Gathers the rows into columns, and leaves what the page set aside for its reply.
+    /// Gathers the rows into the columns of `layout`, and leaves what the page set aside for its
+    /// reply.
     pub(super) async fn finish(
         self,
         executor: &Executor,
         source: S,
+        layout: StdArc<Schema>,
         reached: Option<StateTableReach>,
     ) -> ReadResult<StateTablePage> {
         let Self {
@@ -431,7 +440,7 @@ impl<S: StateTableSource> PageRows<S> {
         let gathered = if rows.is_empty() {
             GatheredRows {
                 memory,
-                columns: StateTableColumns::default(),
+                batches: Vec::new(),
             }
         } else {
             executor
@@ -440,9 +449,13 @@ impl<S: StateTableSource> PageRows<S> {
                     memory,
                     move |memory, cancellation| {
                         let columns = source.columns(rows, cancellation)?;
-                        let arrays = columns.payload.iter().chain(&columns.appended);
-                        page_memory::assert_buffers(arrays, admitted);
-                        Ok::<_, Report<ProcessorStatePageError>>(GatheredRows { memory, columns })
+                        page_memory::assert_buffers(columns.iter(), admitted);
+                        let batch = RecordBatch::try_new(layout, columns)
+                            .change_context(ProcessorStatePageError::Columns)?;
+                        Ok::<_, Report<ProcessorStatePageError>>(GatheredRows {
+                            memory,
+                            batches: vec![batch],
+                        })
                     },
                 )
                 .await
@@ -473,20 +486,20 @@ impl<S: StateTableSource> PageRows<S> {
             runs,
             positions: S::Position::list(positions),
             reached,
-            columns: gathered.columns,
-            memory: ProcessorStatePageMemory {
+            batches: gathered.batches,
+            memory: Some(ProcessorStatePageMemory {
                 _reservation: memory,
                 _windows: Vec::new(),
                 reply,
-            },
+            }),
         })
     }
 }
 
-/// A page's columns, and the memory that holds them.
+/// A page's rows in columns, and the memory that holds them.
 struct GatheredRows {
     memory: Reservation,
-    columns: StateTableColumns,
+    batches: Vec<RecordBatch>,
 }
 
 impl StateTableRun {

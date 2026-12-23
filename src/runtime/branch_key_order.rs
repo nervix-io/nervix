@@ -81,7 +81,7 @@ const F64_SIGN: u64 = (-0.0_f64).to_bits();
 /// Two different keys never stand in one place, even where every value of one equals the other's,
 /// such as one instant written with two offsets.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct BranchKeyOrder {
+pub(crate) struct BranchKeyOrder {
     fields: Arc<[OrderedField]>,
 }
 
@@ -96,7 +96,7 @@ struct OrderedField {
 
 impl BranchKeyOrder {
     /// The order of the keys whose schema declares `fields`.
-    pub(super) fn of(fields: &[SchemaField]) -> Self {
+    pub(crate) fn of(fields: &[SchemaField]) -> Self {
         let mut names = fields.iter().map(|field| &field.name).collect::<Vec<_>>();
         names.sort_unstable();
         let fields = fields

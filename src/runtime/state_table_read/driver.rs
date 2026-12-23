@@ -15,6 +15,7 @@
 
 use std::future::Future;
 
+use arrow_array::ArrayRef;
 use error_stack::Report;
 use meticulous::OptionExt as _;
 use nervix_execution::{
@@ -34,7 +35,7 @@ use nervix_vm::{RowSelection, TypedArray};
 use super::{
     ReadResult, StateTableRead,
     keys::{BranchRow, NextBranch, PageBranches, PageKey, UnitBranches},
-    page::{Charging, PageRows, RowCharge, StateTableColumns, StateTablePage},
+    page::{Charging, PageRows, RowCharge, StateTablePage},
 };
 use crate::runtime::{
     processor_state_inspection::{
@@ -95,12 +96,13 @@ pub(in crate::runtime) trait StateTableSource:
         Err(Report::new(ProcessorStatePageError::Filter))
     }
 
-    /// Gathers the page's rows, of which there is at least one, into columns.
+    /// Gathers the page's rows, of which there is at least one, into the table's columns: those of
+    /// its state in the order the table declares them, then those of an ordering key.
     fn columns(
         self,
         rows: Vec<Self::Row>,
         cancellation: &Cancellation,
-    ) -> ReadResult<StateTableColumns>;
+    ) -> ReadResult<Vec<ArrayRef>>;
 
     /// Whether the branches the unit was found without really have no state in it. A unit whose
     /// state was loaded or taken away while the page was read cannot say so.
@@ -281,6 +283,11 @@ impl RowPosition for SeenKeyPosition {
 pub(crate) struct ReadProgress(AtomicBool);
 
 impl ReadProgress {
+    /// The read begins, or begins again within a larger share.
+    pub(crate) fn begin(&self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+
     pub(crate) fn has_examined(&self) -> bool {
         self.0.load(Ordering::Relaxed)
     }
@@ -341,7 +348,8 @@ pub(in crate::runtime) async fn read_page<S: StateTableSource>(
             rows: reached.rows,
         })),
     };
-    page.finish(executor, source, reached).await
+    page.finish(executor, source, read.layout.clone(), reached)
+        .await
 }
 
 /// Where in the middle of a branch a page goes on.
@@ -731,16 +739,11 @@ impl<S: StateTableSource> Examination<'_, S> {
             ..
         } = self;
         chunk.bytes = 0;
+        let finished = chunk.finished.take();
         let mut selected = selection.iter().peekable();
         let mut rows = chunk.rows.drain(..).enumerate();
-        let mut previous = None;
-        for ChunkBranch { key, rows: count } in chunk.branches.drain(..) {
-            if let Some(previous) = previous.replace(key.clone()) {
-                examined.reach(previous, StateTableBranchRows::All);
-            }
-            if *names_every_branch && !page.name(&key, examined.charging())? {
-                return Ok(Flow::Stop);
-            }
+        let mut branches = chunk.branches.drain(..).peekable();
+        while let Some(ChunkBranch { key, rows: count }) = branches.next() {
             let mut through = None;
             let mut has_room = true;
             for (index, candidate) in rows.by_ref().take(count) {
@@ -757,15 +760,25 @@ impl<S: StateTableSource> Examination<'_, S> {
                 }
                 through = Some(position);
             }
-            if let Some(position) = through {
-                examined.reach(key, position.through());
+            // The examination has come past the branch's last row once it went on from the branch.
+            let ended = has_room && (branches.peek().is_some() || finished.is_some());
+            let examined_rows = if ended {
+                Some(StateTableBranchRows::All)
+            } else {
+                through.map(RowPosition::through)
+            };
+            if let Some(examined_rows) = examined_rows {
+                if *names_every_branch && !page.name(&key, examined.charging())? {
+                    return Ok(Flow::Stop);
+                }
+                examined.reach(key, examined_rows);
             }
             if !has_room {
                 return Ok(Flow::Stop);
             }
         }
         drop(rows);
-        if let Some(finished) = chunk.finished.take() {
+        if let Some(finished) = finished {
             examined.reach(finished, StateTableBranchRows::All);
         }
         yield_unit().await;

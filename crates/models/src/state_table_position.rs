@@ -181,6 +181,21 @@ pub enum StateTableRowPosition {
     SeenKey(SeenKeyPosition),
 }
 
+impl StateTableRowPosition {
+    /// Whether this row stands after `earlier` in their branch. Rows of two kinds of state have no
+    /// order.
+    fn follows(self, earlier: Self) -> bool {
+        match (self, earlier) {
+            (Self::Sequence(row), Self::Sequence(earlier))
+            | (Self::HeldRecord(row), Self::HeldRecord(earlier)) => row > earlier,
+            (Self::Accumulator(row), Self::Accumulator(earlier)) => row > earlier,
+            (Self::HeldRow(row), Self::HeldRow(earlier)) => row > earlier,
+            (Self::SeenKey(row), Self::SeenKey(earlier)) => row > earlier,
+            _ => false,
+        }
+    }
+}
+
 /// Which rows of one branch a read has examined.
 #[derive(
     Debug,
@@ -201,6 +216,17 @@ pub enum StateTableBranchRows {
     Through(StateTableRowPosition),
 }
 
+impl StateTableBranchRows {
+    /// Whether these are more rows of a branch than `fewer`.
+    fn exceed(self, fewer: Self) -> bool {
+        match (self, fewer) {
+            (_, Self::All) => false,
+            (Self::All, Self::Through(_)) => true,
+            (Self::Through(row), Self::Through(earlier)) => row.follows(earlier),
+        }
+    }
+}
+
 /// The last branch of a lane a read examined, and which of its rows.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
@@ -210,6 +236,19 @@ pub struct StateTableBranchPosition {
     /// The branch, or nothing for unparametrized work.
     pub branch: Option<BranchKeyPosition>,
     pub rows: StateTableBranchRows,
+}
+
+impl StateTableBranchPosition {
+    /// Whether a read that came here has examined more of its lane than one that came to
+    /// `earlier`. A parametrized and an unparametrized position have no order, since no state has
+    /// both.
+    pub fn follows(&self, earlier: &Self) -> bool {
+        match (&self.branch, &earlier.branch) {
+            (Some(branch), Some(previous)) if branch != previous => branch > previous,
+            (Some(_), Some(_)) | (None, None) => self.rows.exceed(earlier.rows),
+            (Some(_), None) | (None, Some(_)) => false,
+        }
+    }
 }
 
 /// How far into one lane a read has come.
@@ -312,6 +351,51 @@ mod tests {
     fn a_key_positions_debug_text_holds_none_of_the_keys_values() {
         let position = BranchKeyPosition::new(b"acme".to_vec());
         assert_eq!(format!("{position:?}"), "BranchKeyPosition(4 bytes)");
+    }
+
+    #[test]
+    fn a_position_follows_those_a_read_comes_to_before_it() {
+        let at = |branch: &[u8], rows| StateTableBranchPosition {
+            branch: Some(BranchKeyPosition::new(branch.to_vec())),
+            rows,
+        };
+        let through =
+            |sequence| StateTableBranchRows::Through(StateTableRowPosition::Sequence(sequence));
+        let positions = [
+            at(b"acme", through(3)),
+            at(b"acme", through(7)),
+            at(b"acme", StateTableBranchRows::All),
+            at(b"beta", through(1)),
+            at(b"beta", StateTableBranchRows::All),
+        ];
+        for (index, position) in positions.iter().enumerate() {
+            for (other, earlier) in positions.iter().enumerate() {
+                assert_eq!(
+                    position.follows(earlier),
+                    index > other,
+                    "{position:?} against {earlier:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn positions_of_two_kinds_of_state_have_no_order() {
+        let of = |row| StateTableBranchPosition {
+            branch: None,
+            rows: StateTableBranchRows::Through(row),
+        };
+        let sequence = of(StateTableRowPosition::Sequence(1));
+        let record = of(StateTableRowPosition::HeldRecord(2));
+        assert!(!sequence.follows(&record));
+        assert!(!record.follows(&sequence));
+
+        let parametrized = StateTableBranchPosition {
+            branch: Some(BranchKeyPosition::new(b"acme".to_vec())),
+            rows: StateTableBranchRows::All,
+        };
+        assert!(!parametrized.follows(&sequence));
+        assert!(!sequence.follows(&parametrized));
     }
 
     #[test]

@@ -31,21 +31,21 @@ mod materialized;
 mod page;
 mod restored;
 
+use arrow_schema::Schema;
 use error_stack::Report;
 use nervix_execution::Executor;
 use nervix_interconnect::StateTableCopies;
 use nervix_models::{
     BranchKeyPosition, DomainName, ModelKind, PartitionEpochNumber, ProcessorStateSection,
-    StateTableBranchPosition, StateTableRef, Unit,
+    SchemaFingerprint, StateTableBranchPosition, StateTableRef, Unit,
 };
-use nervix_primitives::time::Instant;
+use nervix_primitives::{sync::StdArc, time::Instant};
 
 pub(crate) use self::{
     driver::ReadProgress,
     keys::StateTableSeek,
     page::{
-        RemoteStateTableReply, StateTableColumns, StateTablePage, StateTablePageBounds,
-        StateTableReply, StateTableRun,
+        RemoteStateTableReply, StateTablePage, StateTablePageBounds, StateTableReply, StateTableRun,
     },
 };
 pub(super) use self::{
@@ -69,6 +69,10 @@ pub(crate) struct StateTableRead<'a> {
     pub(crate) domain: &'a DomainName,
     pub(crate) table: &'a StateTableRef,
     pub(crate) unit: Unit,
+    /// The identity of the state that the condition, the seek and the layout were planned for.
+    pub(crate) schema: SchemaFingerprint,
+    /// The columns of the table's rows: those of the state, then those of an ordering key.
+    pub(crate) layout: StdArc<Schema>,
     /// The partition epoch the unit was chosen under.
     pub(crate) epoch: PartitionEpochNumber,
     pub(crate) copies: StateTableCopies,
@@ -98,8 +102,7 @@ impl Runtime {
         read: &StateTableRead<'_>,
         progress: &ReadProgress,
     ) -> ReadResult<StateTablePage> {
-        let node = read.table.entity();
-        let branches = self.table_branches(read.domain, &node, read.epoch)?;
+        let branches = self.table_branches(read)?;
         match read.table {
             StateTableRef::Relay(relay) => {
                 self.read_relay_records(executor, read, relay, &branches, progress)

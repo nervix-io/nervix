@@ -23,8 +23,8 @@ use crate::{
         RuntimeStatePlacement,
         state_table_read::{
             AccumulatorIndex, Charging, OnlyRow, OpenLimits, Opened, PageKey, ReadProgress,
-            RestoredUnit, RowCharge, RowStep, StateTableColumns, StateTablePage, StateTableRead,
-            StateTableSource, TableBranches, WindowSequence, read_page,
+            RestoredUnit, RowCharge, RowStep, StateTablePage, StateTableRead, StateTableSource,
+            TableBranches, WindowSequence, read_page,
         },
         window_state::WindowEntrySnapshot,
     },
@@ -307,23 +307,16 @@ impl StateTableSource for KeyTable {
         typed_array_from_arrow(column).map_err(map_processor_filter_error)
     }
 
-    fn columns(
-        self,
-        rows: Vec<KeyRow>,
-        cancellation: &Cancellation,
-    ) -> ReadResult<StateTableColumns> {
-        let mut payload = Vec::with_capacity(self.fields.len());
+    fn columns(self, rows: Vec<KeyRow>, cancellation: &Cancellation) -> ReadResult<Vec<ArrayRef>> {
+        let mut columns = Vec::new();
         for (index, field) in self.fields.iter().enumerate() {
             cancellation
                 .check()
                 .change_context(ProcessorStatePageError::Admission)?;
-            payload.push(Self::key_column(field, index, rows.iter())?);
+            columns.push(Self::key_column(field, index, rows.iter())?);
         }
-        Ok(StateTableColumns {
-            payload,
-            appended: vec![timestamp_column(rows.iter().map(|row| row.seen_at))],
-            key_fields: self.fields,
-        })
+        columns.push(timestamp_column(rows.iter().map(|row| row.seen_at)));
+        Ok(columns)
     }
 
     fn confirm(&self) -> ReadResult<()> {
@@ -651,23 +644,19 @@ impl StateTableSource for RetainedRowTable {
         self,
         rows: Vec<RetainedRow>,
         cancellation: &Cancellation,
-    ) -> ReadResult<StateTableColumns> {
+    ) -> ReadResult<Vec<ArrayRef>> {
         let entries = rows.iter().map(RetainedRow::entry);
-        let payload = payload_columns(entries.clone().map(|entry| &entry.record))?;
+        let mut columns = payload_columns(entries.clone().map(|entry| &entry.record))?;
         cancellation
             .check()
             .change_context(ProcessorStatePageError::Admission)?;
         let sequences = UInt64Array::from_iter_values(entries.clone().map(|entry| entry.sequence));
-        let mut appended: Vec<ArrayRef> = vec![
-            StdArc::new(sequences),
-            timestamp_column(entries.clone().map(|entry| entry.timestamp)),
-        ];
-        appended.extend(payload_columns(entries.map(|entry| &entry.arguments))?);
-        Ok(StateTableColumns {
-            payload,
-            appended,
-            key_fields: self.windows.arguments.fields().to_vec(),
-        })
+        columns.push(StdArc::new(sequences));
+        columns.push(timestamp_column(
+            entries.clone().map(|entry| entry.timestamp),
+        ));
+        columns.extend(payload_columns(entries.map(|entry| &entry.arguments))?);
+        Ok(columns)
     }
 
     fn confirm(&self) -> ReadResult<()> {
@@ -751,14 +740,9 @@ impl StateTableSource for WindowHeaderTable {
         self,
         rows: Vec<HeaderRow>,
         _cancellation: &Cancellation,
-    ) -> ReadResult<StateTableColumns> {
-        let payload = (0..)
-            .map_while(|index| header_column(index, rows.iter()))
-            .collect();
-        Ok(StateTableColumns {
-            payload,
-            ..StateTableColumns::default()
-        })
+    ) -> ReadResult<Vec<ArrayRef>> {
+        let columns = (0..).map_while(|index| header_column(index, rows.iter()));
+        Ok(columns.collect())
     }
 
     fn confirm(&self) -> ReadResult<()> {
@@ -852,14 +836,9 @@ impl StateTableSource for AccumulatorTable {
         self,
         rows: Vec<StructureRow>,
         _cancellation: &Cancellation,
-    ) -> ReadResult<StateTableColumns> {
-        let payload = (0..)
-            .map_while(|index| accumulator_column(index, rows.iter()))
-            .collect();
-        Ok(StateTableColumns {
-            payload,
-            ..StateTableColumns::default()
-        })
+    ) -> ReadResult<Vec<ArrayRef>> {
+        let columns = (0..).map_while(|index| accumulator_column(index, rows.iter()));
+        Ok(columns.collect())
     }
 
     fn confirm(&self) -> ReadResult<()> {

@@ -12,6 +12,7 @@
     nervix::layer(data_plane, reason = "owns the boundary declared above")
 )]
 
+use arrow_array::ArrayRef;
 use error_stack::{Report, ResultExt as _};
 use nervix_execution::{Cancellation, Executor, MemoryClass, Reservation};
 use nervix_models::{ModelKind, RelayName, Timestamp};
@@ -20,8 +21,8 @@ use nervix_vm::TypedArray;
 
 use super::{
     OnlyRow, OpenLimits, Opened, PageKey, ReadProgress, ReadResult, RowCharge, RowStep,
-    StateTableColumns, StateTablePage, StateTableRead, StateTableSource, TableBranches,
-    keys::StoredBranches, read_page,
+    StateTablePage, StateTableRead, StateTableSource, TableBranches, keys::StoredBranches,
+    read_page,
 };
 use crate::{
     runtime::{
@@ -236,18 +237,14 @@ impl StateTableSource for RelayRecords {
         self,
         rows: Vec<RuntimeRow>,
         cancellation: &Cancellation,
-    ) -> ReadResult<StateTableColumns> {
+    ) -> ReadResult<Vec<ArrayRef>> {
         cancellation
             .check()
             .change_context(ProcessorStatePageError::Admission)?;
-        Ok(StateTableColumns {
-            payload: payload_columns(rows.iter())?,
-            appended: vec![
-                timestamp_column(rows.iter().map(low_watermark)),
-                timestamp_column(rows.iter().map(high_watermark)),
-            ],
-            key_fields: Vec::new(),
-        })
+        let mut columns = payload_columns(rows.iter())?;
+        columns.push(timestamp_column(rows.iter().map(low_watermark)));
+        columns.push(timestamp_column(rows.iter().map(high_watermark)));
+        Ok(columns)
     }
 }
 

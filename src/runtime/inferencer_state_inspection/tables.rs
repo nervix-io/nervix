@@ -19,8 +19,7 @@ use super::{
         processor_state_inspection::memory as page_memory,
         state_table_read::{
             OnlyRow, OpenLimits, Opened, PageKey, ReadProgress, RestoredUnit, RowCharge, RowStep,
-            StateTableColumns, StateTablePage, StateTableRead, StateTableSource, TableBranches,
-            read_page,
+            StateTablePage, StateTableRead, StateTableSource, TableBranches, read_page,
         },
     },
     columns::{State, StateCapacity},
@@ -299,15 +298,10 @@ impl StateTableSource for CarriedHeaderTable {
         self,
         rows: Vec<CarriedHeader>,
         _cancellation: &Cancellation,
-    ) -> ReadResult<StateTableColumns> {
+    ) -> ReadResult<Vec<ArrayRef>> {
         let bytes = self.state.plan.bytes_per_branch;
-        let payload = (0..)
-            .map_while(|index| header_column(index, rows.iter(), bytes))
-            .collect();
-        Ok(StateTableColumns {
-            payload,
-            ..StateTableColumns::default()
-        })
+        let columns = (0..).map_while(|index| header_column(index, rows.iter(), bytes));
+        Ok(columns.collect())
     }
 
     fn confirm(&self) -> ReadResult<()> {
@@ -440,16 +434,13 @@ impl StateTableSource for CarriedRecordTable {
         self,
         rows: Vec<Self::Row>,
         cancellation: &Cancellation,
-    ) -> ReadResult<StateTableColumns> {
+    ) -> ReadResult<Vec<ArrayRef>> {
         let fields = self.state.plan.bindings.len();
-        let mut payload = Vec::with_capacity(fields);
+        let mut columns = Vec::with_capacity(fields);
         for index in 0..fields {
-            payload.push(self.field_column(index, rows.iter(), cancellation)?);
+            columns.push(self.field_column(index, rows.iter(), cancellation)?);
         }
-        Ok(StateTableColumns {
-            payload,
-            ..StateTableColumns::default()
-        })
+        Ok(columns)
     }
 
     fn confirm(&self) -> ReadResult<()> {

@@ -10,6 +10,8 @@
     nervix::layer(control_plane, reason = "owns the boundary declared above")
 )]
 
+mod table;
+
 use arch_into::ArchInto as _;
 use arrow_array::RecordBatch;
 use error_stack::{Report, ResultExt as _};
@@ -193,7 +195,7 @@ pub(crate) async fn stream_materialized_page(
         Ok(page) => page,
         Err(reason) => {
             let reply: MaterializedStatePageReply = Err(reason);
-            return stream_refusal(executor, reply).await;
+            return stream_without_bodies(executor, reply).await;
         }
     };
     let MaterializedReplyMemory {
@@ -326,11 +328,11 @@ pub(crate) async fn stream_processor_page(
     page_stream(executor, header, charge, prefix, bodies)
 }
 
-/// The page stream of an owner's typed refusal `reply`, which carries no body. It holds nothing
-/// else while it waits for the room its descriptor and the descriptor's length take. The refusal is
+/// The page stream of a `reply` without bodies, such as an owner's typed refusal. It holds nothing
+/// else while it waits for the room its descriptor and the descriptor's length take. The reply is
 /// the owner's answer to a read it already served, so a full bulk queue holds its encoding back;
 /// the caller's reset of the page stream ends the wait.
-async fn stream_refusal<R: RkyvMessage>(
+async fn stream_without_bodies<R: RkyvMessage>(
     executor: &Executor,
     reply: R,
 ) -> Result<StreamingResponse, Report<StreamHandlerError>> {
@@ -1170,8 +1172,9 @@ pub(crate) async fn receive_processor_page(
     };
     let mut sections = Vec::with_capacity(descriptor.sections.len());
     for (index, transfer) in descriptor.sections.iter().enumerate() {
+        let schema = StdArc::new(SchemaField::arrow_schema(&transfer.fields));
         let batches = bodies
-            .section(executor, transfer, section_rows[index])
+            .section(executor, &schema, &transfer.bodies, section_rows[index])
             .await?;
         sections.push(ReceivedProcessorSection {
             section: transfer.section,
@@ -1268,33 +1271,32 @@ struct ReceivedBodies<'a> {
 }
 
 impl ReceivedBodies<'_> {
-    /// The `rows` returned rows of one section, in the batches its bodies carry them in. Each body
-    /// it names is the next in the stream, verified against its digest and decoded with exactly
-    /// the section's declared fields; each holds at least one row, and together they hold exactly
-    /// those rows.
+    /// The `rows` returned rows of one section, in the batches its `identities` name. Each body is
+    /// the next in the stream, verified against its digest and decoded with exactly the fields of
+    /// `schema`; each holds at least one row, and together they hold exactly those rows.
     async fn section(
         &mut self,
         executor: &Executor,
-        transfer: &ProcessorStateSectionTransfer,
+        schema: &StdArc<arrow_schema::Schema>,
+        identities: &[StatePageBody],
         rows: u64,
     ) -> Result<Vec<RecordBatch>, Report<StatePageExchangeError>> {
         let framing = || Report::new(StatePageExchangeError::Framing);
-        let schema = StdArc::new(SchemaField::arrow_schema(&transfer.fields));
-        let mut batches = Vec::with_capacity(transfer.bodies.len());
+        let mut batches = Vec::with_capacity(identities.len());
         let mut carried = 0_u64;
-        for identity in &transfer.bodies {
+        for identity in identities {
             let length = usize::try_from(identity.bytes).map_err(|_| framing())?;
             let end = self.offset.checked_add(length).ok_or_else(framing)?;
             let body = self.bytes.slice(self.offset, end).ok_or_else(framing)?;
             self.offset = end;
-            let charge = self.decoding_charge(&schema, identity.bytes)?;
+            let charge = self.decoding_charge(schema, identity.bytes)?;
             let (body, charge) = verified_body_within(body, identity.clone(), charge).await?;
             // The body holds rows the owner already read, so a full bulk queue holds its decoding
             // back; the caller's own read deadline bounds the wait.
             let (decoded, charge) = RuntimeRecordBatch::decode_arrow_snapshot_section_within(
                 executor,
                 INSPECTION_SEMAPHORE,
-                StdArc::clone(&schema),
+                StdArc::clone(schema),
                 body,
                 charge,
             )

@@ -3,7 +3,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use error_stack::ResultExt as _;
 use nervix_models::{
     BranchShares, ExternalPartition, InheritedPartitionOrigin, InheritedRemoteBranchKey,
-    RemoteBranchKey, SchemaField, UnitKind,
+    RemoteBranchKey, SchemaField,
 };
 use nervix_primitives::sync::{ArcUnion, ArcUnionBorrow};
 use serde::{
@@ -395,20 +395,11 @@ impl RelayPartitioning {
     }
 
     /// Whether a key this partitioning places in `unit` can be one that `next` places in `target`.
-    ///
-    /// Each partitioning places a key by the remainder its seed leaves when it is divided by the
-    /// number of partitions. Two remainders belong to one seed exactly when they agree in the
-    /// greatest common divisor of the two numbers.
-    pub(crate) fn may_move(self, unit: Unit, next: Self, target: Unit) -> bool {
-        let (Some(layout), Some(next)) = (self.layout(), next.layout()) else {
-            return false;
-        };
-        let mut shared = u32::from(layout.count().get());
-        let mut divisor = u32::from(next.count().get());
-        while divisor != 0 {
-            (shared, divisor) = (divisor, shared % divisor);
+    pub(super) fn may_move(self, unit: Unit, next: Self, target: Unit) -> bool {
+        match (self.layout(), next.layout()) {
+            (Some(layout), Some(next)) => layout.may_move(unit, next, target),
+            _ => false,
         }
-        partition_number(unit) % shared == partition_number(target) % shared
     }
 
     /// Whether this partitioning gives `key` to another unit than `unit`. A key it gives to no unit
@@ -443,15 +434,6 @@ impl RelayPartitioning {
                 RelayPartitionError::UnparametrizedBatchOfPartitionedRelay,
             )),
         }
-    }
-}
-
-/// The number of the partition a parametrizer's `unit` is. The one unit of a parametrizer without
-/// partitions is its partition 0.
-fn partition_number(unit: Unit) -> u32 {
-    match unit.kind() {
-        UnitKind::Partition(number) => number,
-        UnitKind::Single | UnitKind::Instance(_) => 0,
     }
 }
 

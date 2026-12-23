@@ -31,8 +31,7 @@ use crate::runtime::{
     processor_key_columns::named_key_column,
     state_table_read::{
         HeldRecordNumber, OpenLimits, Opened, PageKey, ReadProgress, RowCharge, RowStep,
-        StateTableColumns, StateTablePage, StateTableRead, StateTableSource, TableBranches,
-        read_page,
+        StateTablePage, StateTableRead, StateTableSource, TableBranches, read_page,
     },
 };
 
@@ -530,32 +529,25 @@ impl StateTableSource for PendingTable {
         self,
         rows: Vec<PendingRow>,
         cancellation: &Cancellation,
-    ) -> ReadResult<StateTableColumns> {
+    ) -> ReadResult<Vec<ArrayRef>> {
         cancellation
             .check()
             .change_context(ProcessorStatePageError::Admission)?;
-        let payload = payload_columns(rows.iter().map(|row| &row.row))?;
+        let mut columns = payload_columns(rows.iter().map(|row| &row.row))?;
         let output = UInt32Array::from_iter_values(rows.iter().map(|row| row.output));
-        let mut appended: Vec<ArrayRef> = vec![
-            StdArc::new(output),
-            timestamp_column(rows.iter().map(|row| row.received_at)),
-            timestamp_column(rows.iter().map(|row| row.release_at)),
-        ];
-        let key_fields = self.key_fields.unwrap_or_default();
-        for (index, field) in key_fields.iter().enumerate() {
+        columns.push(StdArc::new(output));
+        columns.push(timestamp_column(rows.iter().map(|row| row.received_at)));
+        columns.push(timestamp_column(rows.iter().map(|row| row.release_at)));
+        for (index, field) in self.named_key_fields().iter().enumerate() {
             cancellation
                 .check()
                 .change_context(ProcessorStatePageError::Admission)?;
             let parts = rows.iter().map(|row| &row.key()[index]);
             let column = named_key_column(field.data_type(), parts, rows.len())
                 .change_context(ProcessorStatePageError::Columns)?;
-            appended.push(column);
+            columns.push(column);
         }
-        Ok(StateTableColumns {
-            payload,
-            appended,
-            key_fields,
-        })
+        Ok(columns)
     }
 }
 
@@ -689,18 +681,14 @@ impl StateTableSource for WaitingTable {
         self,
         rows: Vec<WaitingRow>,
         cancellation: &Cancellation,
-    ) -> ReadResult<StateTableColumns> {
+    ) -> ReadResult<Vec<ArrayRef>> {
         cancellation
             .check()
             .change_context(ProcessorStatePageError::Admission)?;
-        Ok(StateTableColumns {
-            payload: payload_columns(rows.iter().map(|row| &row.row))?,
-            appended: vec![
-                timestamp_column(rows.iter().map(|row| row.received_at)),
-                timestamp_column(rows.iter().map(|row| row.timeout_at)),
-            ],
-            key_fields: Vec::new(),
-        })
+        let mut columns = payload_columns(rows.iter().map(|row| &row.row))?;
+        columns.push(timestamp_column(rows.iter().map(|row| row.received_at)));
+        columns.push(timestamp_column(rows.iter().map(|row| row.timeout_at)));
+        Ok(columns)
     }
 }
 

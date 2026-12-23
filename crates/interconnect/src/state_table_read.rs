@@ -17,8 +17,8 @@ use std::{mem::size_of, num::NonZeroU64, time::Duration};
 use meticulous::ResultExt as _;
 use nervix_models::{
     BranchKeyPosition, ClusterNodeIdentity, DomainName, Expression, PartitionEpochNumber,
-    RemoteBranchKey, SchemaField, SchemaFingerprint, StateInspectionRejection,
-    StateTableBranchPosition, StateTableReach, StateTableRef, StateTableRowPositions, Unit,
+    RemoteBranchKey, SchemaFingerprint, StateInspectionRejection, StateTableBranchPosition,
+    StateTableReach, StateTableRef, StateTableRowPositions, Unit,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -74,13 +74,31 @@ pub struct ReadStateTablePage {
     pub target: ClusterNodeIdentity,
 }
 
+impl ReadStateTablePage {
+    /// Whether a page that came to `reached` has examined anything this request asked for. A
+    /// reader that asked for the next page from a position it had already come to would never end.
+    pub fn moves_on_to(&self, reached: &StateTableBranchPosition) -> bool {
+        if let Some(after) = &self.after
+            && !reached.follows(after)
+        {
+            return false;
+        }
+        match (&self.until, &reached.branch) {
+            (Some(until), Some(branch)) => branch <= until,
+            (Some(_), None) => false,
+            (None, _) => true,
+        }
+    }
+}
+
 impl InterconnectStreamRequest for ReadStateTablePage {
     const NAME: &'static str = "read_state_table_page";
     const CLASS: PoolClass = PoolClass::Bulk;
     const SUBQUOTA: RequestSubquota = RequestSubquota::Snapshot;
 }
 
-/// What one page holds. Its rows follow in Arrow bodies.
+/// What one page holds. Its rows follow in Arrow bodies, which have the fields the table's state
+/// identity gives them.
 #[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
 pub struct StateTablePageDescriptor {
     /// The branches of the page in key order, each with its share of the page's rows. A page asked
@@ -91,8 +109,6 @@ pub struct StateTablePageDescriptor {
     pub positions: StateTableRowPositions,
     /// How far the owner has examined the unit's branches, or nothing when it examined none.
     pub reached: Option<StateTableReach>,
-    /// The complete fields of the page's rows.
-    pub fields: Vec<SchemaField>,
     /// The identities of the Arrow bodies that hold the rows, in row order, each within the owner's
     /// snapshot section bound. A page without rows has none.
     pub bodies: Vec<StatePageBody>,
@@ -145,23 +161,19 @@ impl StateTableDescriptorRoom {
     )]
     const PADDING_BYTES: u64 = 16;
 
-    /// The lists of a descriptor, each of which begins aligned: its fields, runs, row positions,
-    /// position bytes and bodies.
+    /// The lists of a descriptor, each of which begins aligned: its runs, row positions, position
+    /// bytes and bodies.
     #[cfg_attr(
         nervix_lint,
-        nervix::constant(fixed, reason = "a page descriptor holds five lists")
+        nervix::constant(fixed, reason = "a page descriptor holds four lists")
     )]
-    const LISTS: u64 = 5;
+    const LISTS: u64 = 4;
 
-    /// The room of a page whose rows have `fields`, in a descriptor of at most `limit` bytes. The
-    /// owner halves the rows of every body that carries more than `body_bytes` row bytes.
-    pub fn for_fields(fields: &Vec<SchemaField>, limit: u64, body_bytes: u64) -> Option<Self> {
-        let fields = rkyv::to_bytes::<rkyv::rancor::Error>(fields)
-            .assured("a list of fields in memory is encoded into memory");
+    /// The room of an empty page in a descriptor of at most `limit` bytes. The owner halves the
+    /// rows of every body that carries more than `body_bytes` row bytes.
+    pub fn new(limit: u64, body_bytes: u64) -> Option<Self> {
         let padding = Self::LISTS.checked_mul(Self::PADDING_BYTES)?;
-        let fixed = bytes_of::<rkyv::Archived<StateTablePageReply>>()
-            .checked_add(padding)?
-            .checked_add(length(fields.len()))?;
+        let fixed = bytes_of::<rkyv::Archived<StateTablePageReply>>().checked_add(padding)?;
         let room = Self {
             limit,
             body_bytes: body_bytes.max(1),
@@ -254,6 +266,7 @@ mod tests {
     use nervix_execution::Executor;
     use nervix_models::{
         ClusterNodeIncarnation, ModelKind, ModelName, NodeRef, ProcessorStateSection,
+        StateTableBranchRows,
     };
     use nervix_primitives::runtime::{Builder, Runtime};
 
@@ -382,7 +395,6 @@ mod tests {
             runs,
             positions: arbitrary.state_table_row_positions(rows),
             reached,
-            fields: arbitrary.schema_fields(1),
             bodies,
         }
     }
@@ -414,6 +426,33 @@ mod tests {
             });
     }
 
+    #[test]
+    fn a_page_moves_on_only_past_where_its_request_begins_and_up_to_where_it_ends() {
+        let mut arbitrary = Arbitrary::new(&[7; 256], Domain::Vocabulary);
+        let key = |bytes: &[u8]| BranchKeyPosition::new(bytes.to_vec());
+        let all_of = |bytes: &[u8]| StateTableBranchPosition {
+            branch: Some(key(bytes)),
+            rows: StateTableBranchRows::All,
+        };
+        let request = ReadStateTablePage {
+            after: Some(all_of(b"b")),
+            until: Some(key(b"d")),
+            ..request(&mut arbitrary)
+        };
+        assert!(!request.moves_on_to(&all_of(b"a")));
+        assert!(!request.moves_on_to(&all_of(b"b")));
+        assert!(request.moves_on_to(&all_of(b"c")));
+        assert!(request.moves_on_to(&all_of(b"d")));
+        assert!(!request.moves_on_to(&all_of(b"e")));
+
+        let request = ReadStateTablePage {
+            after: None,
+            until: None,
+            ..request
+        };
+        assert!(request.moves_on_to(&all_of(b"a")));
+    }
+
     /// How many bodies an owner divides `rows`, the bytes of each row, into.
     fn divided(rows: &[u64], body_bytes: u64) -> usize {
         if rows.len() <= 1 || rows.iter().sum::<u64>() <= body_bytes {
@@ -434,8 +473,7 @@ mod tests {
             .for_each(|bytes: &[u8]| {
                 let mut arbitrary = Arbitrary::new(bytes, Domain::Vocabulary);
                 let body_bytes = arbitrary.entropy().between(1..=96);
-                let fields = arbitrary.schema_fields(1);
-                let mut room = StateTableDescriptorRoom::for_fields(&fields, u64::MAX, body_bytes)
+                let mut room = StateTableDescriptorRoom::new(u64::MAX, body_bytes)
                     .assured("every descriptor fits the greatest limit");
                 let mut runs = Vec::new();
                 let mut rows = Vec::new();
@@ -485,7 +523,6 @@ mod tests {
                     runs,
                     positions: arbitrary.state_table_row_positions(rows.len()),
                     reached: Some(StateTableReach::Branch(position)),
-                    fields,
                     bodies,
                 });
                 let counted = room

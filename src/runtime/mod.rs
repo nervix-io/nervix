@@ -449,6 +449,7 @@ use branch_buffering::{
     RuntimeWake, wait_for_branch_buffer_deadlines,
 };
 pub(crate) use branch_key::BranchScope;
+pub(crate) use branch_key_order::BranchKeyOrder;
 use branch_lifecycle_state::{BranchLifecycleCheckpoint, ReplicatedBranchLifecycle};
 use branch_lru_state::{
     BranchLruSnapshotError, decode_branch_lru_snapshot, encode_branch_lru_snapshot,

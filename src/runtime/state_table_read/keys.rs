@@ -204,14 +204,32 @@ enum ListedCopies {
 }
 
 impl ListedCopies {
-    fn lists(&self, key: &BranchKey) -> bool {
-        match self {
+    /// What the page does with `branch`, which its walk has come to.
+    fn listed(&self, branch: WalkedBranch) -> NextBranch {
+        let WalkedBranch { sort_key, key } = branch;
+        let mut own = None;
+        let listed = match self {
             Self::All => true,
             Self::PlacedIn { partitioning, unit } => partitioning
                 .unit_of(&Some(key.clone()))
                 .is_ok_and(|placed| placed == *unit),
-            Self::AwaitingClaim(holdings) => holdings.misplaced.contains_key(&key.fingerprint()),
+            Self::AwaitingClaim(holdings) => {
+                own = holdings.misplaced.get(&key.fingerprint());
+                own.is_some()
+            }
             Self::Claimed(holdings) => !holdings.misplaced.contains_key(&key.fingerprint()),
+        };
+        // An unclaimed copy can be older than the entry of the branch table. Its own key says where
+        // and when the copy began, which a reader compares it by.
+        let key = match own {
+            Some(misplaced) => misplaced.key.clone(),
+            None => key,
+        };
+        let key = PageKey::Branch(WalkedBranch { sort_key, key });
+        if listed {
+            NextBranch::Listed(key)
+        } else {
+            NextBranch::Elsewhere(key)
         }
     }
 }
@@ -228,13 +246,7 @@ impl UnitBranches {
             UnitKeys::Tables(walk) => walk.next()?,
             UnitKeys::Stored(stored) => stored.next()?,
         };
-        let listed = self.copies.lists(&branch.key);
-        let key = PageKey::Branch(branch);
-        if listed {
-            Some(NextBranch::Listed(key))
-        } else {
-            Some(NextBranch::Elsewhere(key))
-        }
+        Some(self.copies.listed(branch))
     }
 }
 
@@ -260,24 +272,22 @@ pub(in crate::runtime) struct TableBranches {
 }
 
 impl Runtime {
-    /// How the branches of `node` are ordered and divided, when this node has applied the partition
-    /// `epoch` a read names.
-    pub(super) fn table_branches(
-        &self,
-        domain: &DomainName,
-        node: &NodeRef,
-        epoch: PartitionEpochNumber,
-    ) -> ReadResult<TableBranches> {
+    /// How the branches of the table's graph node are ordered and divided, when this node has
+    /// applied the state identity and the partition epoch that `read` was planned under.
+    pub(super) fn table_branches(&self, read: &StateTableRead<'_>) -> ReadResult<TableBranches> {
         let execution = self
             .inner
             .executions
-            .get(domain)
+            .get(read.domain)
             .ok_or_else(|| Report::new(ProcessorStatePageError::Unavailable))?;
         let revision = &execution.revision;
         let applied = revision
             .nodes
-            .get(node)
+            .get(&read.table.entity())
             .ok_or_else(|| Report::new(ProcessorStatePageError::Unavailable))?;
+        if applied.schema_fingerprint != read.schema {
+            return Err(Report::new(ProcessorStatePageError::Unapplied));
+        }
         let Some(parametrization) = &applied.resolved_parametrization else {
             return Ok(TableBranches { divided: None });
         };
@@ -308,7 +318,7 @@ impl Runtime {
                 divided.previous = Some(RelayPartitioning::of_partitions(transition.previous));
             }
         }
-        if divided.epoch != epoch {
+        if divided.epoch != read.epoch {
             return Err(Report::new(ProcessorStatePageError::Unapplied));
         }
         Ok(TableBranches {
