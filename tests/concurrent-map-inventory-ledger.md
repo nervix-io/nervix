@@ -550,27 +550,30 @@ outcomes. External smoke and soak integration belongs to Typed Ratchet 10.
 
 ## Endpoint intake publication evidence
 
-Configured definitions and bound source lifetimes are published through `EndpointIntakeRoutes`.
-HTTP resolves a borrowed host/path once; an established WebSocket keeps its route and signaling
-protocol, including signaling data intake. The source lifetime's optional intake fences admission
-through retained routes before unbind or domain withdrawal publishes the replacement. A lease
-already admitted may finish; closing a preceding source removes only its exact allocation.
-Intakes need not implement `Clone`. An installed revision publishes the definitions of every domain
-in one replacement. A hostname that waits for its next owner keeps its routes in that replacement and
+Configured definitions and the seats of their ingestors are published through
+`EndpointIntakeRoutes`. HTTP resolves a borrowed host/path once; an established WebSocket keeps its
+route, the seats on it and its signaling protocol, including signaling data intake. Each seat
+publishes who takes its ingestor's requests, so a retained route follows the ingestor from one
+source to the next, and a vacated seat fences admission through it. A lease already admitted may
+finish; closing a preceding source gives up only the seats that exact source has. Intakes need not
+implement `Clone`. An installed revision publishes the definitions of every domain in one
+replacement. A hostname that waits for its next owner keeps its routes in that replacement and
 changes whole in one more.
 
 `endpoint_requests_reuse_bound_routes` dispatches real JSON requests and observes the prepared
 output-route reference count during header capture, requiring it to stay steady across requests.
 The registered `endpoint-route-table` Bolero target exercises whole revisions with held hostnames,
-switches, bind, unbind, hand-over, domain withdrawal and clear against an independent visible-route
-and retained-lifetime reference. Unit regressions cover shared intake allocations, other-domain
-preservation, exact unbind identity, teardown and retained signaling allocation.
+switches, bind, unbind, hand-over, the end of an ingestor, domain withdrawal and clear against an
+independent visible-route, seat and retained-lifetime reference. Unit regressions cover shared
+intake allocations, other-domain preservation, exact unbind identity, teardown and retained
+signaling allocation.
 
-The production owner uses the existing opaque `ArcSwap` and `ArcSwapOption` boundary. Shuttle
-checks whole-revision publication, a held hostname's switch against requests, a hand-over and the end
-of the next owner's source, concurrent replacement and unbind with a retained request, and teardown
-with a retained table. Loom does not model those publication internals. Listener and network
-contracts remain with their existing owners.
+The production owner uses the existing opaque `ArcSwap` boundary, and its changes take turns on one
+thread-blocking lock no request takes. Shuttle checks whole-revision publication, a held hostname's
+switch against requests, open connections, a hand-over and the end of the next owner's source,
+concurrent replacement and unbind with a retained request, a hand-over and a rebuild with a retained
+connection, and teardown with a retained table. Loom does not model those publication internals.
+Listener and network contracts remain with their existing owners.
 
 [Typed Ratchet 12](https://app.clickup.com/t/86bc9v76a) retains the validation counts, coverage,
 sanitizer-build limitations and same-host routing measurements. `just bench-endpoint-routing`
