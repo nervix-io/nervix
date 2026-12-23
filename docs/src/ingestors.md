@@ -539,8 +539,9 @@ The shared mode vocabulary is:
   per-frame reply.
 - `BUFFER MAX SIZE <bytes> RESPOND AFTER RESUME` holds the client's reply while the body waits.
   An unacknowledged HTTP request receives 202 once its payload proceeds. An acknowledged HTTP
-  request or WebSocket frame gets the outcome of its graph acknowledgement. A disconnected
-  client’s waiting body is removed before it can reach the graph.
+  request or WebSocket frame gets the outcome of its graph acknowledgement. When a client
+  disconnects, each ingestor that still keeps its waiting body removes it and never sends it into
+  the graph. Another ingestor of the same endpoint can have delivered it by then.
 - Both endpoint buffer forms refuse overflow, with HTTP 503 or WebSocket close code 1013. Each
   serving ingestor keeps its buffered bodies in arrival order ahead of new live input. A `STOP`, a
   `DROP INGESTOR` or the node's shutdown discards the pause buffer with its session and refuses the
@@ -586,13 +587,15 @@ stop's answer as `discarded with the ingestor session`. The stopping domain's en
 withdrawn, so a request that arrives later is answered `404`; one that reached an endpoint without
 being admitted is answered `503`, and a request admitted before the stop gets its real answer once
 its message finishes. A stop that is called off publishes the endpoints again. `STOP` and
-`DROP INGESTOR` terminate the ingestor session. A `DROP INGESTOR` ends it at once and discards
-what the ingestor retained without admitting it, such as the payloads a `BUFFER` mode kept for a
-pause, which the drop's answer reports as retained payloads; what it already admitted travels on,
-and the acknowledgements it still owes its transport are left to the transport as its connector
-declares. Unexpected
-owner loss also terminates it immediately; volatile quiesce buffers and in-memory ACK state do not
-survive, so recovery depends on the external system's retention and redelivery contract.
+`DROP INGESTOR` terminate the ingestor session. A `DROP INGESTOR` ends it at once and discards what
+the ingestor retained without admitting it, such as the payloads a `BUFFER` mode kept for a pause,
+which the drop's answer reports as retained payloads; what it already admitted travels on, and the
+acknowledgements it still owes its transport are left to the transport as its connector declares.
+When the same transaction creates an ingestor of another connector or entity under the dropped one's
+name, the created ingestor starts with a pause buffer of its own and takes over nothing the dropped
+one kept. Unexpected owner loss also terminates it immediately; volatile quiesce buffers and
+in-memory ACK state do not survive, so recovery depends on the external system's retention and
+redelivery contract.
 
 Node drain, graceful-shutdown drain, placement relocation, and explicit relocation with
 `RELOCATE` use a planned ownership handoff.
@@ -639,8 +642,10 @@ transformation finds every data-path permit held, or no room in the relay class,
 for them. It stays ahead of work that asks later and keeps its place at the front of the buffer. A
 new quiesce or a shutdown before its first messages enter their group ends the wait and leaves the
 payload there. From then on the payload has left the buffer and finishes as work in motion, which a
-graceful stop, a shutdown drain and an ownership handoff wait for. A payload its codec refuses
-leaves the buffer as a decode rejection, after the messages before the failure. See
+graceful stop, a shutdown drain and an ownership handoff wait for. Nothing else holds the payload
+then, so an ingestor that stops delivers the rest of it first, however many pieces its codec decodes
+it in. Only a stop that is enforced cuts it. A payload its codec refuses leaves the buffer as a
+decode rejection, after the messages before the failure. See
 [When The Codec Refuses A Payload](#when-the-codec-refuses-a-payload).
 
 Memory pressure never adds buffered bytes. During memory-pressure quiesce, a `BUFFER` push ingestor
@@ -4540,6 +4545,11 @@ what becomes of whatever arrives:
 - The next run delivers what `BUFFER` kept first, in the order it arrived, and then takes whatever
   arrives later. A WebSocket client therefore sees its connection go on: each frame it sent before,
   during and after the statement is delivered once, in order.
+
+In `MODE ACK` the client is told what became of its own payload, whichever run of the ingestor
+delivers it. A run that stops leaves the answer to the graph, which still acknowledges what the run
+delivered. A request or a frame that a statement finds waiting for its answer still gets it when the
+statement changes the ingestor to `MODE NO ACK`.
 
 The same holds for a request whose route was resolved while the stopped ingestor still ran, such as
 one still uploading its body when the ingestor stopped. An ingestor that the statement replaces with

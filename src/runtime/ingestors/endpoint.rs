@@ -1286,6 +1286,85 @@ pub(super) mod tests {
         runtime.shutdown().await;
     }
 
+    /// A body can still be arriving when one statement has its ingestor answer no request any more
+    /// and another one pauses it. The request was let in by a copy that answers, so it waits until
+    /// the ingestor delivered it and is told so, although the `BUFFER` the ingestor declares by then
+    /// answers what it keeps at once.
+    #[nervix_primitives::test]
+    async fn a_request_its_ingestor_owes_an_answer_waits_out_a_pause_that_answers_at_once() {
+        let domain = domain("default");
+        let ingestor = named::<IngestorName>("event_ingestor");
+        let runtime = Runtime::default();
+        attach_loopback_cluster(&runtime, &fixture_node()).await;
+        let runtime = start_endpoint_ingestors(
+            runtime,
+            &domain,
+            EndpointType::Http,
+            &[EndpointIngestorFixture {
+                name: &ingestor,
+                mode: EndpointIngestMode::Ack {
+                    max: nonzero!(8u16),
+                    timeout: "30s".to_string(),
+                },
+                quiesce: IngestQuiesceMode::EndpointBuffer {
+                    max_size: "1MiB".to_string(),
+                    response: nervix_models::EndpointPauseResponse::AfterResume,
+                },
+            }],
+            event_wire_format(),
+        )
+        .await;
+        let mut delivered = subscribe_to_fixture_events(&runtime, &domain).await;
+        let uploading = runtime
+            .resolve_endpoint("edge.example.com", "/events")
+            .into_route()
+            .expect("the endpoint is installed");
+
+        apply_endpoint_ingestors(
+            &runtime,
+            &domain,
+            EndpointType::Http,
+            &[EndpointIngestorFixture {
+                name: &ingestor,
+                mode: EndpointIngestMode::NoAck,
+                quiesce: IngestQuiesceMode::EndpointBuffer {
+                    max_size: "1MiB".to_string(),
+                    response: nervix_models::EndpointPauseResponse::Immediate,
+                },
+            }],
+            event_wire_format(),
+        )
+        .await;
+        pause_fixture_domain(&runtime, &domain);
+        {
+            let cancellation = CancellationToken::new();
+            let mut request = std::pin::pin!(uploading.dispatch(
+                &runtime,
+                br#"{"user_id":1}"#,
+                IngestMetadataRow::headers(
+                    &NoIngestHeaders,
+                    &nervix_connector::NoIngestMetadata(0),
+                ),
+                &cancellation,
+            ));
+            assert_eq!(
+                futures_util::poll!(request.as_mut()),
+                std::task::Poll::Pending,
+                "the request waits for its delivery"
+            );
+            runtime.sync_domains(&fixture_domain(&domain, DomainStatus::Running));
+            runtime.release_domain_ingestor_quiesce(&domain);
+            let (told, users) = futures_util::future::join(
+                request,
+                next_user_ids(&mut delivered, 1, "the request"),
+            )
+            .await;
+            assert!(told.is_accepted(), "the request's client is told {told:?}");
+            assert_eq!(users, vec![1]);
+        }
+        runtime.shutdown().await;
+    }
+
     /// A body whose unfolding finds every data-path permit held waits for one while its request
     /// lasts and is accepted once a permit frees: a fully held semaphore is no reason to refuse it,
     /// and no unfolding refusal is counted.

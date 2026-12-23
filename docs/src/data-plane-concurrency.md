@@ -997,13 +997,16 @@ the stop of its execution to the installation of the next one, whose publication
 domain's definitions and keeps each stand-in on a route the domain still publishes; a rebuild that
 ends without installing withdraws them as a stop does.
 
-The unit that stops its source waits for the closed tracker to empty before stopping its routes.
-An admitted request holds its token through decoding and the handoff to those routes. A request
+The unit that stops its source waits for the closed tracker to empty before stopping its routes. An
+admitted request holds its token through decoding and the handoff to those routes. A request
 retained in a pause buffer gives ownership to that buffer. A response still waiting on a graph
-acknowledgement has already released its handoff token. The stop waits on the tracker without a
-deadline of its own. An enforced stop or the limit of node termination can interrupt the
-remaining handoffs. A planned retry follows the same upstream-first order as the first attempt.
-The route publication and handoff tracker are volatile data-plane state.
+acknowledgement has already released its handoff token. That wait belongs to the request, not to the
+source that delivered it, whether the source took the request live or replayed it from the pause
+buffer: an ordinary stop of the source leaves the answer to the graph, and only an enforced stop,
+the node's shutdown or a handoff of the ingestor ends the wait as interrupted. The stop waits on the
+tracker without a deadline of its own. An enforced stop or the limit of node termination can
+interrupt the remaining handoffs. A planned retry follows the same upstream-first order as the first
+attempt. The route publication and handoff tracker are volatile data-plane state.
 
 The token only keeps the routes alive while their unit ends. A drain that decides whether the unit
 may end at all, such as a domain's graceful stop, waits for the request through the item of the

@@ -1,23 +1,42 @@
 //! Endpoint pause buffer checks.
 //!
 //! Layer: test harness.
-//! - **Owns.** Assertions about retained endpoint payloads and the active pause response policy.
-//! - **Depends on.** The production quiesce control and the runtime's test fixtures.
+//! - **Owns.** Assertions about retained endpoint payloads, the active pause response policy and the
+//!   entity a quiesce belongs to.
+//! - **Depends on.** The production quiesce control, the domain's ingestor plans and the runtime's
+//!   test fixtures.
 //! - **Must not know.** Transport framing or socket delivery.
+
+use std::time::Duration;
 
 use meticulous::OptionExt as _;
 use nervix_connector::IngestMetadataRow;
-use nervix_models::{EndpointPauseResponse, IngestQuiesceMode, Timestamp};
-use nervix_primitives::sync::{Arc, CancellationToken};
+use nervix_models::{
+    CreateClientSyslog, CreateClientZeroMq, CreateEndpoint, CreateIngestor, CreateVhost,
+    DomainName, EndpointIngestMode, EndpointKind, EndpointPauseResponse, ErrorArms, FlushPolicy,
+    HttpEndpointIngestor, IngestQuiesceMode, IngestQuiesceOverflow, IngestorEntity, IngestorInput,
+    IngestorName, Model, ParseAsType, ProcessorOutputs, RateLimits, RouteParametrization,
+    SyslogIngestMode, SyslogListenerIngestor, Timestamp, TransportIngestorInput, Unit,
+    ZeroMqIngestMode, ZeroMqPullIngestor,
+};
+use nervix_primitives::{
+    sync::{Arc, CancellationToken},
+    time::Instant,
+};
 
 use super::{
     BufferedIngestMetadata, BufferedIngestPayload, EndpointPauseIntake, IngestorQuiesceCause,
     IngestorQuiesceEnd, IngestorQuiesceIntake,
 };
-use crate::runtime::{
-    NodeQuiesceCounters, Runtime,
-    endpoint_acknowledgement::{EndpointAdmissionRefusal, EndpointRequestOutcome},
-    test_fixtures::{domain, named, test_ingestor_quiesce_control},
+use crate::{
+    registry::IngestorStartPlan,
+    runtime::{
+        NodeQuiesceCounters, Runtime,
+        endpoint_acknowledgement::{EndpointAdmissionRefusal, EndpointRequestOutcome},
+        test_fixtures::{
+            EntrypointTestDomain, domain, named, test_ingestor_quiesce_control, with_inherit_all,
+        },
+    },
 };
 
 #[test]
@@ -113,6 +132,178 @@ fn a_replacement_can_still_hold_replies_under_the_pauses_original_policy() {
     assert!(control.has_endpoint_pause_replies(), "replay is pending");
     drop(wait);
     assert!(!control.has_endpoint_pause_replies());
+}
+
+/// A request that is owed its delivery's outcome waits for it, although the `BUFFER` its ingestor
+/// declares by the time its body arrived answers what it keeps at once. A request owed nothing more
+/// is answered as that `BUFFER` declares.
+#[test]
+fn a_request_owed_an_outcome_waits_under_a_buffer_that_answers_at_once() {
+    let runtime = Runtime::default();
+    let control = test_ingestor_quiesce_control(
+        &runtime,
+        &domain("default"),
+        &named("paused_ingestor"),
+        IngestQuiesceMode::EndpointBuffer {
+            max_size: "1KiB".to_string(),
+            response: EndpointPauseResponse::Immediate,
+        },
+    );
+    let metadata = IngestMetadataRow::headers(
+        &nervix_connector::NoIngestHeaders,
+        &nervix_connector::NoIngestMetadata(4),
+    );
+    let work = Arc::new(NodeQuiesceCounters::default());
+    let owed = Some(Instant::now() + Duration::from_secs(30));
+    control.engage(IngestorQuiesceCause::EntityHold);
+    for (deadline, kept_at) in [(owed, 1), (None, 2)] {
+        let observed_at = Timestamp::from_unix_nanos(kept_at);
+        for intake in [
+            control.pause_endpoint(&work, b"sent", metadata, observed_at, deadline, None),
+            control.hold_endpoint(b"sent", metadata, observed_at, deadline, None),
+        ] {
+            match intake {
+                EndpointPauseIntake::Waiting(_) => assert!(deadline.is_some()),
+                EndpointPauseIntake::Buffered => assert!(deadline.is_none()),
+                EndpointPauseIntake::Live(_) | EndpointPauseIntake::Refused { .. } => {
+                    panic!("the pause keeps every request its buffer has room for")
+                }
+            }
+        }
+    }
+}
+
+/// The plan of the ingestor `event_source` that reads `entity`, in a domain that has the client or
+/// the endpoint each entity of these tests reads from.
+fn planned_source(domain: &DomainName, entity: IngestorEntity) -> Arc<IngestorStartPlan> {
+    let ingestor = named::<IngestorName>("event_source");
+    let models = vec![
+        Model::ClientZeroMq(CreateClientZeroMq {
+            labels: Default::default(),
+            name: named("sockets"),
+            mount: None,
+            config: Default::default(),
+        }),
+        Model::ClientSyslog(CreateClientSyslog {
+            labels: Default::default(),
+            name: named("datagrams"),
+            mount: None,
+            config: Default::default(),
+        }),
+        Model::Vhost(CreateVhost {
+            labels: Default::default(),
+            name: named("edge"),
+            hostnames: vec!["edge.example.com".to_string()],
+            tls: None,
+        }),
+        Model::Endpoint(CreateEndpoint {
+            labels: Default::default(),
+            name: named("ingress"),
+            on_vhost: named("edge"),
+            path: "/events".to_string(),
+            kind: EndpointKind::Http,
+        }),
+        Model::Ingestor(CreateIngestor {
+            labels: Default::default(),
+            name: ingestor.clone(),
+            output_routes: with_inherit_all(ProcessorOutputs::single(named("events")))
+                .with_flush_policy(FlushPolicy::Immediate)
+                .with_parametrization(RouteParametrization::Unparametrized),
+            input: IngestorInput::Transport(TransportIngestorInput {
+                source: entity,
+                codec: named("payload_codec"),
+            }),
+            timestamp_source: None,
+            error_arms: ErrorArms::NONE,
+            filter_where: None,
+        }),
+    ];
+    EntrypointTestDomain {
+        relays: &["events"],
+        fields: &[("user_id", ParseAsType::I64)],
+        branch_fields: &[],
+    }
+    .plan(domain, models)
+    .ingestor(&ingestor, Unit::SINGLE)
+    .cloned()
+    .assured("the fixture schedules the ingestor")
+}
+
+/// What a quiesce kept was taken in as its ingestor's entity takes it, its metadata included, and
+/// no other entity can deliver it. One statement can drop an ingestor and create another entity
+/// under its name, so the created ingestor starts with a quiesce of its own, whichever two entities
+/// they are, and what the dropped one still kept counts as dropped. An ingestor that stays the same
+/// entity keeps its quiesce and what it holds.
+#[test]
+fn an_ingestor_created_as_another_entity_starts_with_a_quiesce_of_its_own() {
+    let buffered = || IngestQuiesceMode::Buffer {
+        max_size: "1KiB".to_string(),
+        overflow: IngestQuiesceOverflow::DropOldest,
+    };
+    let pulling = || {
+        IngestorEntity::from(ZeroMqPullIngestor {
+            client: named("sockets"),
+            mode: ZeroMqIngestMode::NoAck,
+            rate_limits: RateLimits::NONE,
+            quiesce: buffered(),
+        })
+    };
+    let listening = || {
+        IngestorEntity::from(SyslogListenerIngestor {
+            client: named("datagrams"),
+            mode: SyslogIngestMode::NoAck,
+            rate_limits: RateLimits::NONE,
+            quiesce: buffered(),
+        })
+    };
+    let serving = || {
+        IngestorEntity::from(HttpEndpointIngestor {
+            endpoint: named("ingress"),
+            mode: EndpointIngestMode::NoAck,
+            quiesce: IngestQuiesceMode::EndpointBuffer {
+                max_size: "1KiB".to_string(),
+                response: EndpointPauseResponse::Immediate,
+            },
+        })
+    };
+    let domain = domain("default");
+    for (dropped, created) in [
+        (pulling(), listening()),
+        (pulling(), serving()),
+        (serving(), listening()),
+    ] {
+        let runtime = Runtime::default();
+        let dropped = planned_source(&domain, dropped);
+        let created = planned_source(&domain, created);
+        let quiesce = runtime.prepare_ingestor_quiescence(&domain, &dropped.ingestor);
+        quiesce.engage(IngestorQuiesceCause::EntityHold);
+        assert!(matches!(
+            quiesce.intake(
+                BufferedIngestPayload::new(
+                    b"kept",
+                    BufferedIngestMetadata::without_headers(),
+                    Timestamp::from_unix_nanos(1),
+                ),
+                false,
+            ),
+            IngestorQuiesceIntake::Buffered
+        ));
+        let restarted = runtime.prepare_ingestor_quiescence(&domain, &dropped.ingestor);
+        assert!(Arc::ptr_eq(&restarted, &quiesce));
+        assert_eq!(restarted.counters().buffered_records, 1);
+
+        let own = runtime.prepare_ingestor_quiescence(&domain, &created.ingestor);
+        assert!(
+            !Arc::ptr_eq(&own, &quiesce),
+            "{:?} goes on with the quiesce of {:?}",
+            created.ingestor.declared_input.entity_kind(),
+            dropped.ingestor.declared_input.entity_kind(),
+        );
+        assert_eq!(own.counters().buffered_records, 0);
+        assert!(!own.is_quiesced());
+        assert_eq!(quiesce.counters().buffered_records, 0);
+        assert_eq!(quiesce.counters().dropped_total, 1);
+    }
 }
 
 /// A request let in live counts among its ingestor's work until its holder lets it go, whatever

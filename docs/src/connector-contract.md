@@ -2613,7 +2613,10 @@ Retirement is final, so late polling or teardown cannot mark a replacement ready
 Readiness, transient status, ACK roots and quiesce controls are registered under `DomainNodeUnitRef`.
 Every host retains one scalar readiness handle and one intake buffer. Whole-entity operations
 select every current unit; ownership handoffs select only the units they transfer. Retiring a
-handle or buffer cannot modify a successor's lifetime.
+handle or buffer cannot modify a successor's lifetime. A quiesce control belongs to the connector and
+entity it was made for, since the metadata a retained payload keeps is that entity's. An ingestor
+created as another entity under a dropped one's name therefore gets a control of its own, and what
+the former control still retained is dropped and counted.
 
 The host runs three ingestor loop families, with an external transport listener using the broker
 loop:
@@ -2692,6 +2695,11 @@ to the control as input that arrived under that decision: `BUFFER` retains it, `
 counts it, and a suspension lets it dispatch, so it waits on. An ingestor whose input bypasses the
 control waits on whatever the decision. A wait ends in a refusal only once the node's executor
 admits no more work, which the host treats as the ingestor's stop.
+
+A payload the pause buffer kept races them only until its first messages are decoded, and the
+buffer has it back when it loses. Then it leaves the buffer and nothing else holds it, so neither the
+stop nor a new decision ends it: the stop waits until the host has delivered all of it, in however
+many pieces the codec decodes it.
 
 An enforced stop of the domain ends more than that wait, because the operator no longer lets the
 work finish. Right after the stop signal the host ends whatever its loop has under way for a

@@ -1151,3 +1151,112 @@ Feature: A WebSocket endpoint keeps its connections while a statement replaces i
       | nodes | intake |
       | 1     | node-1 |
       | 3     | node-3 |
+
+  # The previous copy can also be delivering what the hold kept when the node stops it. A message of
+  # several values leaves the ingestor value by value, so the stop finds it partly delivered. The copy
+  # delivers the rest before it ends, and the client is told what became of its message, not that the
+  # ingestor stopped.
+  @endpoint_kept_payload_outlives_its_copy
+  Scenario Outline: An endpoint delivers a kept message whole when its ingestor restarts in the middle of it on <nodes> nodes
+    Given a <nodes> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE JAQ JSON CODEC stream_codec TO SCHEMA event WITH JAQ TRANSFORMATIONS ON INGESTION '.';
+      CREATE JAQ JSON CODEC posts_codec TO SCHEMA event WITH JAQ TRANSFORMATIONS ON INGESTION '.';
+      CREATE JAQ JSON CODEC next_codec TO SCHEMA event WITH JAQ TRANSFORMATIONS ON INGESTION '.';
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge ws-rebuild-{{test_id}}.example.com;
+      CREATE SIGNALING PROTOCOL greeting FORMAT JSON
+        ON CONNECT ACCEPT DATA SEND JAQ '{"ready":true}' WAIT JAQ '.ready == true' TIMEOUT 2m;
+      CREATE WEBSOCKETS ENDPOINT stream ON edge PATH '/stream' WITH SIGNALING PROTOCOL greeting;
+      CREATE WEBSOCKETS ENDPOINT INGESTOR stream_source FROM stream MODE ACK MAX 8 ACK TIMEOUT 2m
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME DECODE USING stream_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE HTTP ENDPOINT posts ON edge PATH '/posts';
+      CREATE HTTP ENDPOINT INGESTOR posts_source FROM posts MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING posts_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      START;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER CLUSTER SET ENTITY_GATE_DEADLINE = 10s;
+      CREATE SUBSCRIPTION observed TO events;
+      """
+    And endpoint websocket "sensor" is opened on node "<intake>" host "ws-rebuild-{{test_id}}.example.com" path "/stream"
+    Then endpoint websocket "sensor" receives a JSON frame
+      """
+      {"ready":true}
+      """
+    When a payload is sent on endpoint websocket "sensor"
+      """
+      {"ready":true}
+      """
+    And a payload is sent on endpoint websocket "sensor"
+      """
+      {"tenant":"eta","seq":1}
+      """
+    Then endpoint websocket "sensor" acknowledges with "completed" cause "none"
+    When runtime installation on node "<intake>" is paused
+    And the decoding through codec "stream_codec" holds before value 1
+    And the decoding through codec "posts_codec" holds before value 1
+    And these Plexus commands begin executing in the background
+      """
+      BEGIN;
+      ALTER WEBSOCKETS ENDPOINT INGESTOR stream_source SET DECODE USING next_codec;
+      ALTER HTTP ENDPOINT INGESTOR posts_source SET DECODE USING next_codec;
+      COMMIT;
+      """
+    Then node "<intake>" reaches its runtime installation pause
+    When a payload is sent on endpoint websocket "sensor"
+      """
+      {"tenant":"eta","seq":2}
+      {"tenant":"acme","seq":1}
+      {"tenant":"eta","seq":3}
+      """
+    And endpoint request "kept" is posted on node "<intake>" host "ws-rebuild-{{test_id}}.example.com" path "/posts"
+      """
+      {"tenant":"posted-eta","seq":1}
+      {"tenant":"posted-acme","seq":1}
+      {"tenant":"posted-eta","seq":2}
+      """
+    Then endpoint request "kept" answers HTTP 202
+    # The hold ends at its deadline. The previous copies still run, so they deliver what it kept.
+    And the decoding through codec "stream_codec" reaches its hold
+    And the decoding through codec "posts_codec" reaches its hold
+    # The node now stops both copies, each with two values of its message still to decode.
+    When runtime installation on node "<intake>" is released
+    Then endpoint websocket "sensor" stays open and silent for "2s"
+    When the decoding through codec "stream_codec" leaves its hold
+    And the decoding through codec "posts_codec" leaves its hold
+    Then endpoint websocket "sensor" acknowledges with "completed" cause "none"
+    And within "90s" the background Plexus execution reaches a terminal outcome
+    When a payload is sent on endpoint websocket "sensor"
+      """
+      {"tenant":"acme","seq":2}
+      """
+    Then endpoint websocket "sensor" acknowledges with "completed" cause "none"
+    When endpoint request "next" is posted on node "<intake>" host "ws-rebuild-{{test_id}}.example.com" path "/posts"
+      """
+      {"tenant":"posted-acme","seq":2}
+      """
+    Then endpoint request "next" answers HTTP 202
+    And within "60s" the relay subscription receives the "seq" values of each "tenant" exactly once in order
+      """
+      eta: 1 2 3
+      acme: 1 2
+      posted-eta: 1 2
+      posted-acme: 1 2
+      """
+    And the relay subscription does not receive a payload within "2s"
+
+    Examples:
+      | nodes | intake |
+      | 1     | node-1 |
+      | 3     | node-3 |

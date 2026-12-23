@@ -19,9 +19,9 @@ use nervix_interconnect::{
     entity_drop::{DropReportAnswer, NodeDropReport},
 };
 use nervix_models::{
-    ClusterNodeName, ClusterSchedule, CoordinationIdentity, DiscardedWork, DiscardedWorkKind,
-    DomainStatus, EndpointIngestMode, EndpointPauseResponse, EntityGateTargets, IngestQuiesceMode,
-    ModelKind, ModelName, NodeRef, ScheduledDomain,
+    ClusterNodeName, ClusterSchedule, CodecWireFormat, CoordinationIdentity, DiscardedWork,
+    DiscardedWorkKind, DomainStatus, EndpointIngestMode, EndpointPauseResponse, EntityGateTargets,
+    IngestQuiesceMode, ModelKind, ModelName, NodeRef, ScheduledDomain,
 };
 use nervix_primitives::time::Instant;
 use nonzero_ext::nonzero;
@@ -87,26 +87,36 @@ impl Connection {
 
     /// Sends one frame that carries `user_id`.
     async fn send(&self, user_id: i64) -> EndpointDispatchOutcome {
-        self.send_frame(user_id, None).await
+        self.send_frame(&[user_id], None).await
+    }
+
+    /// Sends one frame that carries each of `user_ids` as a value of its own, one after the other.
+    #[cfg(feature = "testing")]
+    async fn send_values(&self, user_ids: &[i64]) -> EndpointDispatchOutcome {
+        self.send_frame(user_ids, None).await
     }
 
     /// Sends one frame that carries `user_id`, as a connection whose client expects an answer does:
     /// the ingestors that keep the frame waiting register that with `pause`, and the connection can
     /// call the frame off there when its client's next one arrives.
     async fn send_with(&self, user_id: i64, pause: &EndpointFramePause) -> EndpointDispatchOutcome {
-        self.send_frame(user_id, Some(pause)).await
+        self.send_frame(&[user_id], Some(pause)).await
     }
 
     async fn send_frame(
         &self,
-        user_id: i64,
+        user_ids: &[i64],
         pause: Option<&EndpointFramePause>,
     ) -> EndpointDispatchOutcome {
+        let values = user_ids
+            .iter()
+            .map(|user_id| format!(r#"{{"user_id":{user_id}}}"#))
+            .collect::<Vec<_>>();
         self.route
             .dispatch_received(
                 &self.runtime,
                 EndpointPayload {
-                    bytes: format!(r#"{{"user_id":{user_id}}}"#).as_bytes(),
+                    bytes: values.join("\n").as_bytes(),
                     metadata: IngestMetadataRow::headers(
                         &NoIngestHeaders,
                         &nervix_connector::NoIngestMetadata(0),
@@ -125,11 +135,21 @@ impl Connection {
 struct WebsocketDomain {
     runtime: Runtime,
     domain: DomainName,
+    /// The format of the one codec its ingestors read frames through.
+    wire_format: CodecWireFormat,
     delivered: RelaySubscriptionReceiver<RelayRecordBatch>,
 }
 
 impl WebsocketDomain {
     async fn running(ingestors: &[EndpointIngestorFixture<'_>]) -> Self {
+        Self::reading(event_wire_format(), ingestors).await
+    }
+
+    /// A running domain whose `ingestors` read each frame through a codec of `wire_format`.
+    async fn reading(
+        wire_format: CodecWireFormat,
+        ingestors: &[EndpointIngestorFixture<'_>],
+    ) -> Self {
         let domain = domain("default");
         let runtime = Runtime::default();
         attach_loopback_cluster(&runtime, &fixture_node()).await;
@@ -138,13 +158,14 @@ impl WebsocketDomain {
             &domain,
             EndpointType::Websockets,
             ingestors,
-            event_wire_format(),
+            wire_format.clone(),
         )
         .await;
         let delivered = subscribe_to_fixture_events(&runtime, &domain).await;
         Self {
             runtime,
             domain,
+            wire_format,
             delivered,
         }
     }
@@ -183,6 +204,26 @@ impl WebsocketDomain {
     /// Pauses the domain as a statement does before it changes anything.
     fn pause(&self) {
         pause_fixture_domain(&self.runtime, &self.domain);
+    }
+
+    /// Waits until the ingestor's pause buffer holds exactly `frames` frames.
+    async fn wait_until_kept(&self, frames: usize) {
+        nervix_primitives::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let kept = self
+                    .runtime
+                    .ingestor_quiesce_control(&self.domain, &event_ingestor(), Unit::SINGLE)
+                    .expect("the ingestor has its quiesce")
+                    .counters()
+                    .buffered_records;
+                if kept == frames {
+                    break;
+                }
+                nervix_primitives::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the pause buffer holds {frames} frames within ten seconds"));
     }
 
     /// Stops the running copy of the ingestor, as the change of the paused domain does.
@@ -237,7 +278,7 @@ impl WebsocketDomain {
             &self.domain,
             EndpointType::Websockets,
             ingestors,
-            event_wire_format(),
+            self.wire_format.clone(),
         )
         .await;
     }
@@ -252,7 +293,7 @@ impl WebsocketDomain {
             &self.domain,
             EndpointType::Websockets,
             ingestors,
-            event_wire_format(),
+            self.wire_format.clone(),
             node,
         )
     }
@@ -839,6 +880,236 @@ async fn a_frame_a_stopped_copy_took_is_answered_once_it_was_delivered() {
     .await;
     assert!(told.is_accepted(), "the frame's client is told {told:?}");
     assert_eq!(rows, vec![1]);
+    websocket.finish().await;
+}
+
+/// A copy can also stop after it took a frame out of the pause buffer and before the graph
+/// acknowledged that frame, as when the pause ended at its limit before the node stopped the copy.
+/// The frame's client is told that it completed once it was delivered, as the client of a frame the
+/// copy took live is.
+#[nervix_primitives::test]
+async fn a_kept_frame_a_stopped_copy_replayed_is_answered_once_it_was_delivered() {
+    let mut websocket = WebsocketDomain::running(&[answering(&event_ingestor())]).await;
+    let connection = websocket.upgrade();
+    // The relay's subscriber holds one batch at a time, so the relay hands on no later frame, and
+    // acknowledges none, before the test reads this one.
+    assert!(connection.send(1).await.is_accepted());
+
+    websocket.pause();
+    {
+        let mut waiting = std::pin::pin!(connection.send(2));
+        assert_eq!(
+            futures_util::poll!(waiting.as_mut()),
+            Poll::Pending,
+            "the pause keeps the frame"
+        );
+        websocket.wait_until_kept(1).await;
+        websocket.end_pause();
+        websocket.wait_until_kept(0).await;
+        websocket.stop_copy().await;
+        assert_eq!(
+            futures_util::poll!(waiting.as_mut()),
+            Poll::Pending,
+            "the frame's answer waits until the relay handed on its row"
+        );
+        let (told, rows) = futures_util::future::join(
+            waiting,
+            next_user_ids(&mut websocket.delivered, 2, "the connection's frames"),
+        )
+        .await;
+        assert!(told.is_accepted(), "the frame's client is told {told:?}");
+        assert_eq!(rows, vec![1, 2]);
+    }
+    websocket.finish().await;
+}
+
+/// One frame can carry many values, which its ingestor decodes in pieces. A copy that stops between
+/// two pieces of a frame it took out of the pause buffer delivers the rest of it first, since no
+/// next copy finds that rest anywhere: neither when the client was told at once that the frame was
+/// taken, nor when it still waits for the frame's outcome.
+#[cfg(feature = "testing")]
+#[nervix_primitives::test]
+async fn a_stopping_copy_delivers_the_rest_of_a_kept_frame_it_decodes_in_pieces() {
+    use super::tests::unfolding_wire_format;
+
+    let codec = named::<ModelName>("event_json");
+    let ingestor = event_ingestor();
+    for fixture in [buffering(&ingestor), answering(&ingestor)] {
+        let mode = fixture.mode.clone();
+        let mut websocket = WebsocketDomain::reading(unfolding_wire_format(), &[fixture]).await;
+        let connection = websocket.upgrade();
+        websocket.pause();
+        let sent =
+            nervix_primitives::task::spawn(async move { connection.send_values(&[1, 2, 3]).await });
+        websocket.wait_until_kept(1).await;
+
+        let faults = &websocket.runtime.inner.fault_injection;
+        faults.hold_payload_decoding(codec.clone(), 1);
+        websocket.end_pause();
+        nervix_primitives::time::timeout(
+            Duration::from_secs(10),
+            faults.wait_for_payload_decoding_hold(&codec),
+        )
+        .await
+        .expect("the copy decodes the frame's first value");
+        {
+            let mut stopping = std::pin::pin!(websocket.stop_copy());
+            assert!(
+                nervix_primitives::time::timeout(Duration::from_millis(200), stopping.as_mut())
+                    .await
+                    .is_err(),
+                "the stop waits until the copy delivered the rest of the frame: {mode:?}"
+            );
+            faults.release_payload_decoding_hold(&codec);
+            stopping.await;
+        }
+        assert_eq!(
+            next_user_ids(&mut websocket.delivered, 3, "the frame's values").await,
+            vec![1, 2, 3],
+            "{mode:?}"
+        );
+        let told = nervix_primitives::time::timeout(Duration::from_secs(10), sent)
+            .await
+            .expect("the frame's client is told within ten seconds")
+            .expect("the connection's task does not panic");
+        assert!(told.is_accepted(), "the frame's client is told {told:?}");
+        websocket.finish().await;
+    }
+}
+
+/// A rebuild that fails partway has already stopped the domain's execution, and a frame a pause kept
+/// waits for the next attempt. Once the cluster schedules nothing of the domain any more, no attempt
+/// follows, so the frame is refused and its client told.
+#[nervix_primitives::test]
+async fn a_frame_a_failed_rebuild_left_waiting_is_refused_once_its_domain_is_gone() {
+    let websocket = WebsocketDomain::running(&[answering(&event_ingestor())]).await;
+    let connection = websocket.upgrade();
+    websocket.pause();
+    {
+        let mut waiting = std::pin::pin!(connection.send(1));
+        assert_eq!(
+            futures_util::poll!(waiting.as_mut()),
+            Poll::Pending,
+            "the pause keeps the frame"
+        );
+
+        // The next execution of a paced domain needs a committed clock, which this revision lacks.
+        let paced = BTreeMap::from([(
+            websocket.domain.clone(),
+            paced_domain_state(websocket.domain.as_str()),
+        )]);
+        let created = named::<IngestorName>("created_ingestor");
+        let unbuildable = websocket.schedule(
+            &[answering(&event_ingestor()), buffering(&created)],
+            &fixture_node(),
+        );
+        websocket
+            .runtime
+            .apply_cluster_state(
+                &fixture_node(),
+                100,
+                &paced,
+                &BTreeMap::new(),
+                &ClusterSchedule::from_iter([unbuildable]),
+            )
+            .await
+            .expect_err("the rebuild fails once it stopped the domain's execution");
+        assert!(
+            !websocket
+                .runtime
+                .inner
+                .executions
+                .contains_key(&websocket.domain)
+        );
+        assert_eq!(
+            futures_util::poll!(waiting.as_mut()),
+            Poll::Pending,
+            "the frame waits for the next attempt"
+        );
+
+        websocket
+            .runtime
+            .apply_cluster_state(
+                &fixture_node(),
+                101,
+                &paced,
+                &BTreeMap::new(),
+                &ClusterSchedule::from_iter([]),
+            )
+            .await
+            .expect("a revision that schedules nothing applies");
+        let refused = nervix_primitives::time::timeout(Duration::from_secs(10), waiting)
+            .await
+            .expect("no frame waits for a domain the cluster no longer schedules");
+        assert!(!refused.is_accepted());
+    }
+    assert!(
+        websocket
+            .runtime
+            .ingestor_quiesce_control(&websocket.domain, &event_ingestor(), Unit::SINGLE)
+            .is_none()
+    );
+    websocket.finish().await;
+}
+
+/// A statement can drop an ingestor while a failed rebuild has left the domain no execution to drop it
+/// from. The revision that is installed next runs no such ingestor, so what its pause kept ends
+/// there, whatever the ingestor read: the pause of one that reads no endpoint ends with it as well.
+#[nervix_primitives::test]
+async fn an_ingestor_the_installed_revision_lacks_leaves_nothing_a_pause_kept() {
+    let websocket = WebsocketDomain::buffering().await;
+    let dropped = named::<IngestorName>("dropped_ingestor");
+    let quiesce = test_ingestor_quiesce_control(
+        &websocket.runtime,
+        &websocket.domain,
+        &dropped,
+        IngestQuiesceMode::Buffer {
+            max_size: "1KiB".to_string(),
+            overflow: IngestQuiesceOverflow::DropOldest,
+        },
+    );
+    websocket.runtime.inner.ingestor_quiescence.insert(
+        DomainNodeUnitRef::new(
+            DomainNodeRef::node_in(
+                websocket.domain.clone(),
+                ModelKind::Ingestor,
+                dropped.clone(),
+            ),
+            Unit::SINGLE,
+        ),
+        quiesce.clone(),
+    );
+    websocket.pause();
+    assert!(matches!(
+        quiesce.intake(
+            BufferedIngestPayload::new(
+                b"kept",
+                BufferedIngestMetadata::without_headers(),
+                Timestamp::from_unix_nanos(1),
+            ),
+            false,
+        ),
+        IngestorQuiesceIntake::Buffered
+    ));
+
+    let created = named::<IngestorName>("created_ingestor");
+    let rebuilt = websocket.schedule(
+        &[buffering(&event_ingestor()), buffering(&created)],
+        &fixture_node(),
+    );
+    websocket.install(DomainStatus::Running, rebuilt).await;
+    let left = |ingestor: &IngestorName| {
+        websocket
+            .runtime
+            .ingestor_quiesce_control(&websocket.domain, ingestor, Unit::SINGLE)
+    };
+    assert!(left(&event_ingestor()).is_some());
+    assert!(
+        left(&dropped).is_none(),
+        "no copy of the dropped ingestor delivers what its pause kept"
+    );
+    assert_eq!(quiesce.counters().dropped_total, 1);
+    websocket.start_next_copy().await;
     websocket.finish().await;
 }
 

@@ -1302,6 +1302,76 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       | 1            |
       | 3            |
 
+  # A name can pass from a polling ingestor to an endpoint's in one transaction. What a pause kept for
+  # the polling one is written for it alone, so the endpoint's starts with nothing kept, and at once.
+  @drop_entity_name_taken_by_another_kind
+  Scenario Outline: An endpoint's ingestor that takes the name of a polling one dropped with it serves its endpoint at once on <cluster_size> nodes
+    Given HTTP receiver "polled" is running
+    And HTTP receiver "polled" answers unscripted requests with "respond 204"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE HTTP CLIENT polled_api CONFIG {
+        'endpoint' = '{{http_receiver.polled}}/readings', 'timeout_ms' = 5000
+      };
+      CREATE HTTP REQUEST INGESTOR readings FROM polled_api METHOD 'GET'
+        ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
+        MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB ON OVERFLOW DROP OLDEST
+        DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE VHOST edge drop-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT posted ON edge PATH '/readings';
+      START;
+      """
+    Then HTTP receiver "polled" eventually receives at least 1 request
+    And within "20s" these Plexus commands complete on node "node-1"
+      """
+      CREATE SUBSCRIPTION observed TO events;
+      BEGIN;
+      DROP INGESTOR readings;
+      CREATE HTTP ENDPOINT INGESTOR readings FROM posted MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      COMMIT;
+      """
+    When endpoint request "first" is posted on node "<intake>" host "drop-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"acme","seq":1}
+      """
+    Then endpoint request "first" answers HTTP 202
+    When endpoint request "second" is posted on node "<intake>" host "drop-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"globex","seq":1}
+      """
+    Then endpoint request "second" answers HTTP 202
+    When endpoint request "third" is posted on node "<intake>" host "drop-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"acme","seq":2}
+      """
+    Then endpoint request "third" answers HTTP 202
+    And within "60s" the relay subscription receives the "seq" values of each "tenant" exactly once in order
+      """
+      acme: 1 2
+      globex: 1
+      """
+
+    Examples:
+      | cluster_size | intake |
+      | 1            | node-1 |
+      | 3            | node-3 |
+
   @drop_entity_cancelled
   Scenario Outline: A transaction that drops an entity and creates it again unchanged reports no drop and waits for nothing on <cluster_size> nodes
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
