@@ -35,7 +35,10 @@ use crate::runtime::{
     partition_claims::{CatalogedKey, ReadCatalog, UnitPartitionTransition},
     processor_branch_task::ProcessorBranchInput,
     processor_partition_moves::{ClaimProgressOutcome, ProcessorBranchSlot},
-    test_fixtures::{install_test_domain_revision, place_test_units, small_bulk_executor},
+    test_fixtures::{
+        install_test_domain_revision, place_test_units, small_bulk_executor,
+        test_execution_revision,
+    },
 };
 
 /// The unit whose claims the tests follow.
@@ -164,6 +167,21 @@ impl RepartitionedUnit {
             .expect("the runtime opens its state store");
         let domain = domain("restarted");
         install_unpaced_test_domain(&runtime, &domain);
+        // Every unit of the processor runs on this node, so each claim step finds the owner of the
+        // unit it asks; with no interconnect here, the step then fails at once and reports it.
+        let mut revision = test_execution_revision(&domain, Vec::new());
+        place_test_units(
+            &mut revision,
+            &fixture.template.owner.node,
+            (0..u32::from(PARTITIONS.get())).map(Unit::partition),
+            &named("node-1"),
+        );
+        install_test_domain_revision(
+            &runtime,
+            &domain,
+            revision,
+            DomainRoutingSnapshot::default(),
+        );
         runtime.publish_unit_state_assignment(
             DomainNodeUnitRef::new(
                 DomainNodeRef::node_in(
