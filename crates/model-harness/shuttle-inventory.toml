@@ -571,6 +571,7 @@ checks = [
   "runtime::state_store::shuttle_tests::shuttle_snapshot_installation_never_overlaps_origination_or_a_capture",
   "runtime::state_store::staging_signals::shuttle_tests::shuttle_a_release_between_the_take_and_the_wait_ends_the_wait",
   "runtime::state_store::staging_signals::shuttle_tests::shuttle_an_owed_sweep_is_taken_once_whichever_round_sees_it",
+  "runtime::state_table_read::keys::shuttle_tests::shuttle_a_page_goes_on_once_its_node_shows_the_tables_it_walks",
   "runtime::task_status::tests::shuttle_status_observers_read_coherent_error_and_retry",
   "runtime::wasm_checkpoint::shuttle_tests::shuttle_a_checkpoint_waiting_for_its_replicas_misses_no_confirmation",
   "runtime::wasm_checkpoint::shuttle_tests::shuttle_a_held_input_resolves_once_after_its_completed_checkpoint",

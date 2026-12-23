@@ -1,8 +1,9 @@
 //! Which branches a unit answers a page with, and where a page begins and ends among them.
 //!
 //! Layer: test harness, outside the product layer order.
-//! - **Owns.** That a stored copy is walked as the branch table is, and which copies of its keys a
-//!   unit lists while the partitions of a parametrizer move.
+//! - **Owns.** That a stored copy is walked as the branch table is, which copies of its keys a unit
+//!   lists while the partitions of a parametrizer move, and that a page waits for the branch tables
+//!   its node does not show yet.
 //! - **Depends on.** The branches of a page, and a test node with the branch tables it follows.
 //! - **Must not know.** What state a branch has, or how the pages of several units are merged.
 
@@ -11,19 +12,22 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use std::pin::pin;
+
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     ExternalPartition, InheritedPartitionOrigin, ModelKind, ParametrizerPartitionEpoch, RelayName,
     ResolvedParametrizerPartitions, StateTableRef,
 };
+use nervix_primitives::time::timeout;
 
 use super::{
-    super::fixtures::{TableNode, layout, tenant, tenant_of},
+    super::fixtures::{PATIENCE, TableNode, layout, tenant, tenant_of},
     *,
 };
 use crate::runtime::{
     named,
-    parametrizer_partition::tenant_order,
+    parametrizer_partition::{TestBranchPartition, tenant_order},
     partition_claims::KeyPartitionTarget,
     partition_holdings::{MisplacedKey, MisplacedKeys, UnitHoldingsPublication},
 };
@@ -233,6 +237,127 @@ async fn a_moving_key_is_found_wherever_its_entry_stands() {
     ));
 }
 
+/// A page of the keys of partition 3 while a parametrizer goes from two partitions to four, on a
+/// node that has installed neither partition 3 nor partition 1, where those keys may still lie.
+pub(super) struct AwaitedPage {
+    pub(super) node: TableNode,
+    epoch: PartitionEpochNumber,
+    /// Two tenants of partition 3, in the order of their keys.
+    pub(super) moving: Vec<String>,
+}
+
+impl AwaitedPage {
+    pub(super) const FORMER: Unit = Unit::partition(1);
+    pub(super) const CURRENT: Unit = Unit::partition(3);
+
+    pub(super) fn planned() -> Self {
+        let epoch = ParametrizerPartitionEpoch::changed(None, direct(2), direct(4));
+        let number = epoch.number;
+        let runtime = Runtime::default();
+        let kind = ModelKind::Relay;
+        let node = TableNode::of_partitions(runtime, kind, "events", epoch, std::iter::empty());
+        Self {
+            node,
+            epoch: number,
+            moving: tenants_of(direct(4), Self::CURRENT, 2),
+        }
+    }
+
+    /// Installs partition `unit`, whose table is still to come.
+    pub(super) fn install(&self, unit: Unit) -> TestBranchPartition {
+        self.node.install_partition(unit, self.epoch)
+    }
+
+    fn read<'a>(&'a self, table: &'a StateTableRef) -> StateTableRead<'a> {
+        let mut read = self.node.read(table, &layout(&[]));
+        read.epoch = self.epoch;
+        read.unit = Self::CURRENT;
+        read.copies = StateTableCopies::PlacedIn(Self::CURRENT);
+        read
+    }
+
+    /// Waits as the page does before it takes any memory.
+    pub(super) async fn follow(&self) {
+        let table = table();
+        let read = self.read(&table);
+        self.node
+            .runtime
+            .follow_branch_tables(read.read_unit())
+            .await;
+    }
+
+    /// Checks that the page comes to the branches of `tenants` in the tables its node shows, and to
+    /// no other.
+    pub(super) fn assert_comes_to(&self, tenants: &[String]) {
+        let table = table();
+        let came = walk(self.node.branches(&self.read(&table)).branches);
+        let expected = tenants.iter().map(|name| listed(name));
+        assert_eq!(came, expected.collect::<Vec<_>>());
+    }
+}
+
+/// A node shows no branch of a partition it has just installed until the partition's owner has sent
+/// its table. A page waits for every table it walks, and then comes to the branches of them all.
+#[nervix_primitives::test]
+async fn a_page_waits_until_its_node_shows_the_tables_it_walks() {
+    let page = AwaitedPage::planned();
+    let former = page.install(AwaitedPage::FORMER);
+    let current = page.install(AwaitedPage::CURRENT);
+    let mut followed = pin!(page.follow());
+    assert!(futures_util::poll!(followed.as_mut()).is_pending());
+    current.replace(1, [(tenant(&page.moving[1]), 1)]);
+    assert!(
+        futures_util::poll!(followed.as_mut()).is_pending(),
+        "a key of the page may still lie in the former partition"
+    );
+    former.replace(1, [(tenant(&page.moving[0]), 1)]);
+    timeout(PATIENCE, followed)
+        .await
+        .assured("the node shows both tables");
+    page.assert_comes_to(&page.moving);
+}
+
+/// The next revision of a domain can put another partition in the place of the one whose table a
+/// page waits for, for example when another node owns it now. The page then waits for the table of
+/// the partition that is there.
+#[nervix_primitives::test]
+async fn a_page_waits_for_the_table_of_the_partition_that_is_there_now() {
+    let page = AwaitedPage::planned();
+    page.install(AwaitedPage::FORMER).replace(1, []);
+    // Whoever still holds the replaced partition keeps its announcements open, and none comes.
+    let _replaced = page.install(AwaitedPage::CURRENT);
+    let mut followed = pin!(page.follow());
+    assert!(futures_util::poll!(followed.as_mut()).is_pending());
+    let current = page.install(AwaitedPage::CURRENT);
+    page.node
+        .runtime
+        .announce_installed_revision(&page.node.domain);
+    assert!(futures_util::poll!(followed.as_mut()).is_pending());
+    current.replace(1, [(tenant(&page.moving[0]), 1)]);
+    timeout(PATIENCE, followed)
+        .await
+        .assured("the node shows the table of the partition it has now");
+    page.assert_comes_to(&page.moving[..1]);
+}
+
+/// Waiting brings no table of a partition this node has not installed. A page asks for the branches
+/// at once then, so that its reader learns what is missing, or reads what a stopped domain stored.
+#[nervix_primitives::test]
+async fn a_page_waits_for_no_partition_its_node_has_not_installed() {
+    let page = AwaitedPage::planned();
+    timeout(PATIENCE, page.follow())
+        .await
+        .assured("the node follows neither partition");
+
+    let stopped = TableNode::without_partition(Runtime::default(), ModelKind::Relay, "events");
+    let table = table();
+    let read = stopped.read(&table, &layout(&[]));
+    let followed = stopped.runtime.follow_branch_tables(read.read_unit());
+    timeout(PATIENCE, followed)
+        .await
+        .assured("a stopped domain has no branch table");
+}
+
 /// The key `name` of an inherited parametrizer, which its producer sent to `partition` in `epoch`.
 fn inherited(name: &str, partition: u32, epoch: PartitionEpochNumber, unit: Unit) -> BranchKey {
     let origin = InheritedPartitionOrigin {
@@ -296,6 +421,7 @@ async fn a_unit_tells_the_keys_it_claimed_from_those_it_held_before() {
             claimed: 1,
             claiming: 0,
             waiting: 0,
+            revision: 0,
         },
     );
     let table = table();

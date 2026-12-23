@@ -2,8 +2,8 @@
 //!
 //! Layer: test harness, outside the product layer order.
 //! - **Owns.** That a record keeps every bit of every field it declares, what a header says about
-//!   its branch, what a read that goes on while the branches run their models returns, and what its
-//!   pages take.
+//!   its branch, what a read that goes on while the branches run their models returns, what a page
+//!   makes of a record that is gone before it is copied, and what the pages take.
 //! - **Depends on.** States published on one test node, and the production page reader over them.
 //! - **Must not know.** How a model runs, sessions, other nodes, or how a coordinator joins the
 //!   pages of several units.
@@ -13,7 +13,7 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::{borrow::Cow, num::NonZeroU32};
+use std::{borrow::Cow, num::NonZeroU32, pin::pin};
 
 use arrow_array::{
     Array as _, ArrayRef, RecordBatch,
@@ -21,25 +21,31 @@ use arrow_array::{
     types::{Float32Type, UInt64Type},
 };
 use nervix_arbitrary::Entropy;
+use nervix_execution::CpuSemaphore;
 use nervix_models::{
     CheckpointLineage, CheckpointRevision, DomainNodeRef, InferencerExecutionMode,
     InferencerModelFingerprint, InferencerStateInitial, InferencerTensorElementType,
     InferencerTensorRepresentation, InferencerTensorSchema, InferencerWorkingMemory, SchemaField,
     SchemaFingerprint, StateTableReach, StateTableRowPositions,
 };
+use nervix_primitives::time::timeout;
 
 use super::*;
 use crate::{
     inferencer_state_snapshot::TensorSnapshot,
     runtime::{
-        CheckpointOwners, CompiledInferencerInputProgram, RelayProcessorOutputsTemplate,
-        ScheduledStateAssignment, ScheduledStateIdentity, UnitRestore,
+        CheckpointOwners, CompiledInferencerInputProgram, FilledCpuPlace,
+        RelayProcessorOutputsTemplate, ScheduledStateAssignment, ScheduledStateIdentity,
+        UnitRestore,
         inferencer::NativeGeneration,
         named,
         processor_state_inspection::memory as page_memory,
         state_table_read::{
             StateTablePage,
-            fixtures::{TableNode, hold_all_but, layout, read_to_end, row_tenants, tenant},
+            fixtures::{
+                PATIENCE, TableNode, hold_all_but, layout, read_to_end, row_tenants, tenant,
+                until_it_waits_for_the_permit,
+            },
         },
         test_schema,
     },
@@ -452,8 +458,8 @@ async fn a_header_tells_how_far_the_state_of_its_branch_has_come() {
 /// one record, and every record arrives once and in order.
 #[nervix_primitives::test]
 async fn records_beyond_the_bulk_memory_arrive_page_after_page() {
-    // Each record takes 256 KiB, so all eight take the whole room, and a page also keeps what it
-    // reads in memory until its columns are built.
+    // Each record takes 256 KiB, so all eight take the whole room, and a page also keeps the record
+    // it copies in memory.
     const NUMBERS: u32 = 64 * 1024;
     const ROOM: u64 = 2 * 1024 * 1024;
     let tenants = ["a", "b", "c", "d", "e", "f", "g", "h"];
@@ -485,6 +491,119 @@ async fn records_beyond_the_bulk_memory_arrive_page_after_page() {
         );
     }
     assert!(all_records(&pages) == expected, "every record arrives once");
+}
+
+/// A page keeps one record in memory beside its columns, and copies the others into them after it.
+/// Only a page whose condition is asked about the records keeps all it returns: they are the ones
+/// the condition was asked about, whatever their branches publish meanwhile.
+#[nervix_primitives::test]
+async fn a_page_keeps_only_the_records_its_condition_is_asked_about() {
+    // Six records take 1.5 MiB. The room holds them and one of them again, but not all of them
+    // twice.
+    const NUMBERS: u32 = 64 * 1024;
+    const ROOM: u64 = 2 * 1024 * 1024;
+    let tenants = ["a", "b", "c", "d", "e", "f"];
+    let fields = [declared("hidden", &[NUMBERS]), declared("total", &[])];
+    let carrier = Carrier::of_tenants(plan(fields), tenants);
+    let numbers = usize::try_from(NUMBERS).assured("a field's length fits the address space");
+    let mut expected = Vec::new();
+    for (number, name) in (0_u8..).zip(tenants) {
+        let number = f32::from(number);
+        let record = [vec![number; numbers], vec![number]];
+        carrier.carry(name, &record).await;
+        expected.push(listed(name, &record));
+    }
+    let executor = carrier.node.runtime.inspection_executor();
+    let _held = hold_all_but(executor, MemoryClass::Bulk, ROOM);
+    let table = carrier.node.section(ProcessorStateSection::State);
+    let columns = carrier.columns(ProcessorStateSection::State);
+    for (condition, in_one_page) in [
+        (None, true),
+        (Some("branch.tenant >= 'a'"), true),
+        (Some("state.total >= 0.0"), false),
+    ] {
+        let mut read = carrier.node.read(&table, &layout(&columns));
+        read.condition = condition.map(|text| carrier.node.condition(text, &columns));
+        let pages = read_to_end(read, async |read| {
+            let mut page = carrier.node.page(executor, read).await;
+            page.memory = None;
+            page
+        })
+        .await;
+        assert_eq!(
+            pages.len() == 1,
+            in_one_page,
+            "a read with the condition {condition:?} took {} pages",
+            pages.len()
+        );
+        assert!(all_records(&pages) == expected, "every record arrives once");
+    }
+}
+
+/// A key that moves to another partition takes its state along, and its former unit gives up the
+/// record it published. A page that came to the branch before, but has not copied the record yet,
+/// leaves it out and returns the others.
+#[nervix_primitives::test]
+async fn a_record_that_is_gone_before_its_page_copies_it_is_left_out() {
+    let tenants = ["acme", "beta", "gamma"];
+    let carrier = Carrier::of_tenants(plan([declared("total", &[])]), tenants);
+    let mut left = Vec::new();
+    for (name, total) in tenants.into_iter().zip([1.0, 2.0, 3.0]) {
+        carrier.carry(name, &[vec![total]]).await;
+        left.push(listed(name, &[vec![total]]));
+    }
+    let executor = carrier.node.runtime.inspection_executor();
+    let table = carrier.node.section(ProcessorStateSection::State);
+    let columns = carrier.columns(ProcessorStateSection::State);
+    let read = carrier.node.read(&table, &layout(&columns));
+    for gone in ["beta", "gamma", "acme"] {
+        let busy = FilledCpuPlace::fill(executor, CpuSemaphore::Control).await;
+        let mut page = pin!(carrier.node.page(executor, &read));
+        until_it_waits_for_the_permit(executor, page.as_mut()).await;
+        assert!(
+            carrier.state(gone).await.withdraw_tensors(),
+            "the branch had a state to give up"
+        );
+        busy.release().await;
+        let page = timeout(PATIENCE, page)
+            .await
+            .assured("the page is put together once the permit is free");
+        left.retain(|record| record.tenant != gone);
+        assert_eq!(listed_records(&page), left);
+        assert_eq!(page.runs.len(), left.len(), "the page names no branch more");
+        assert_eq!(page.batches.is_empty(), left.is_empty());
+        assert_eq!(page.reached, Some(StateTableReach::End));
+    }
+}
+
+/// A condition selects the record it was asked about. The page returns that one, although the branch
+/// has published another since, or none.
+#[nervix_primitives::test]
+async fn a_page_returns_the_record_its_condition_was_asked_about() {
+    let tenants = ["acme", "beta"];
+    let carrier = Carrier::of_tenants(plan([declared("total", &[])]), tenants);
+    for name in tenants {
+        carrier.carry(name, &[vec![1.0]]).await;
+    }
+    let executor = carrier.node.runtime.inspection_executor();
+    let table = carrier.node.section(ProcessorStateSection::State);
+    let columns = carrier.columns(ProcessorStateSection::State);
+    let mut read = carrier.node.read(&table, &layout(&columns));
+    read.condition = Some(carrier.node.condition("state.total = 1.0", &columns));
+    let busy = FilledCpuPlace::fill(executor, CpuSemaphore::Control).await;
+    let mut page = pin!(carrier.node.page(executor, &read));
+    until_it_waits_for_the_permit(executor, page.as_mut()).await;
+    carrier.carry("acme", &[vec![2.0]]).await;
+    assert!(
+        carrier.state("beta").await.withdraw_tensors(),
+        "the branch had a state to give up"
+    );
+    busy.release().await;
+    let page = timeout(PATIENCE, page)
+        .await
+        .assured("the page is put together once the permit is free");
+    let asked = tenants.map(|name| listed(name, &[vec![1.0]]));
+    assert_eq!(listed_records(&page), asked);
 }
 
 /// The two tables of a carrier.

@@ -13,7 +13,7 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::{num::NonZeroU64, ops::Bound, path::Path, time::Duration};
+use std::{num::NonZeroU64, ops::Bound, path::Path, pin::Pin, time::Duration};
 
 use ahash::HashMap;
 use arrow_array::RecordBatch;
@@ -21,7 +21,9 @@ use arrow_schema::Schema;
 use error_stack::Report;
 use indexmap::IndexMap;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{ExecutionOverrides, ExecutionSettings, Executor, MemoryClass, Reservation};
+use nervix_execution::{
+    CpuSemaphore, ExecutionOverrides, ExecutionSettings, Executor, MemoryClass, Reservation,
+};
 use nervix_interconnect::StateTableCopies;
 use nervix_models::{
     AckMode, CheckpointLineage, ClusterNodeName, DomainName, ModelKind, ModelName, NodeRef,
@@ -59,7 +61,9 @@ use crate::{
         state_inspection_exchange::stream_state_table_page,
         state_store::generation::CheckpointMetadata,
         state_table_filter::{CompiledStateTableFilter, StateTableScopes},
-        string_branch_key, test_execution_revision, test_parametrization, test_schema,
+        string_branch_key, test_execution_revision,
+        test_fixtures::CpuPlace,
+        test_parametrization, test_schema,
     },
     runtime_schema::{RuntimeRow, RuntimeValue, test_runtime_row},
 };
@@ -155,6 +159,28 @@ pub(in crate::runtime) fn hold_all_but(
         .assured("the class has the room it reported")
 }
 
+/// Runs `work` until a job of it waits for the control permit of `executor`, which a test holds.
+pub(in crate::runtime) async fn until_it_waits_for_the_permit(
+    executor: &Executor,
+    mut work: Pin<&mut impl Future>,
+) {
+    let control = CpuPlace::from(CpuSemaphore::Control);
+    let before = control.waiting(&executor.snapshot());
+    for _ in 0..1024 {
+        nervix_primitives::task::consume_budget().await;
+        let polled = futures_util::poll!(work.as_mut());
+        assert!(
+            polled.is_pending(),
+            "the work ended without the permit it needs"
+        );
+        if control.waiting(&executor.snapshot()) > before {
+            return;
+        }
+        nervix_primitives::task::yield_now().await;
+    }
+    panic!("the work never came to wait for the permit");
+}
+
 /// A graph node that one test runtime runs as a single unit.
 pub(in crate::runtime) struct TableNode {
     pub(in crate::runtime) runtime: Runtime,
@@ -209,16 +235,26 @@ impl TableNode {
         let number = epoch.number;
         let node = Self::install(runtime, kind, name, tenant_parametrization(), Some(epoch));
         for (unit, branches) in tables {
-            let partition = node.runtime.install_test_branch_partition_of_epoch(
-                &node.domain,
-                &named(PARAMETRIZER),
-                unit,
-                number,
-                this_node(),
-            );
+            let partition = node.install_partition(unit, number);
             partition.replace(1, branches.into_iter().map(|key| (key, 1)));
         }
         node
+    }
+
+    /// Installs partition `unit` of `epoch` in place of whichever one the node has there. It shows
+    /// no table before the test sends the one its owner decides by.
+    pub(in crate::runtime) fn install_partition(
+        &self,
+        unit: Unit,
+        epoch: PartitionEpochNumber,
+    ) -> TestBranchPartition {
+        self.runtime.install_test_branch_partition_of_epoch(
+            &self.domain,
+            &named(PARAMETRIZER),
+            unit,
+            epoch,
+            this_node(),
+        )
     }
 
     /// Installs a node parametrized by `tenant` as a stopped domain has it, without a partition.

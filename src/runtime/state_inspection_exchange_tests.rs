@@ -49,10 +49,10 @@ use crate::{
             StateTablePage, StateTableReply,
             fixtures::{
                 PATIENCE, RecordedRelay, column, hold_all_but, layout, row_tenants, tenant,
-                text_columns,
+                text_columns, until_it_waits_for_the_permit,
             },
         },
-        test_fixtures::{CpuPlace, small_bulk_executor},
+        test_fixtures::small_bulk_executor,
     },
 };
 
@@ -1004,25 +1004,6 @@ async fn until_it_waits_for_memory(executor: &Executor, mut work: Pin<&mut impl 
         nervix_primitives::task::yield_now().await;
     }
     panic!("the work never came to wait for memory");
-}
-
-/// Runs `work` until a job of it waits for the control permit of `executor`, which a test holds.
-async fn until_it_waits_for_the_permit(executor: &Executor, mut work: Pin<&mut impl Future>) {
-    let control = CpuPlace::from(CpuSemaphore::Control);
-    let before = control.waiting(&executor.snapshot());
-    for _ in 0..1024 {
-        nervix_primitives::task::consume_budget().await;
-        let polled = futures_util::poll!(work.as_mut());
-        assert!(
-            polled.is_pending(),
-            "the work ended without the permit it needs"
-        );
-        if control.waiting(&executor.snapshot()) > before {
-            return;
-        }
-        nervix_primitives::task::yield_now().await;
-    }
-    panic!("the work never came to wait for the permit");
 }
 
 /// The bytes of a text that make a page larger than what a task encodes or decodes itself.

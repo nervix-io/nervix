@@ -434,7 +434,7 @@ Feature: State reads in key order
   # to ask one of them. It goes on by the partitions there are and reads every key once.
   Scenario Outline: A reply goes on when the change of the partition count it began under ends on <cluster_size> nodes
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
-    # The reply waits while the keys move, and that must not use up its time.
+    # The reply waits while a key moves, and that must not use up its time.
     And node-1 starts with state-inspection-read-timeout = 5m
     And node-2 starts with state-inspection-read-timeout = 5m
     And node-3 starts with state-inspection-read-timeout = 5m
@@ -443,61 +443,70 @@ Feature: State reads in key order
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE SCHEMA event_id ( seq I64 );
       CREATE JAQ JSON CODEC event_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 8 MAX BRANCHES 1024 EVICT LRU;
-      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY first_events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge ending-change-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR remembered FROM events
+        DEDUPLICATE ON SCHEMA event_id INHERIT seq MAX TIME 1h
+        PARAMETRIZED BY by_tenant
+        TO first_events INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
-    # Under eight partitions beta, kappa, lambda and xi lie in 5, 7, 6 and 4, and under four in 1, 3,
-    # 2 and 0. The keys eta and gamma lie in 0 and 1 under both.
+    # Under four partitions eta and xi lie in 0, beta and gamma in 1, and kappa in 3. Under two only
+    # kappa has to move, to 1.
     When http payload is posted to node "node-1" with host "ending-change-{{test_id}}.example.com" path "/events"
       """
       [
         {"tenant":"beta","seq":1}, {"tenant":"eta","seq":2}, {"tenant":"gamma","seq":3},
-        {"tenant":"kappa","seq":4}, {"tenant":"lambda","seq":5}, {"tenant":"xi","seq":6}
+        {"tenant":"kappa","seq":4}, {"tenant":"xi","seq":6}
       ]
       """
-    Then within "30s" a client of every node sees relay "events" hold 6 materialized rows
+    Given client "reader" is connected to node "node-1"
+    And client "observer" is connected to node "node-1"
+    Then within "30s" client "observer" sees deduplicator "remembered" hold 5 rows
+    # The next record of a key takes what a deduplicator remembers of it to the new partition.
+    Given the deduplicator key claim is paused before install and before forget
     When these Plexus commands are executed on the leader node
       """
-      ALTER PARAMETRIZER by_tenant SET PARTITIONS 4;
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 2;
       """
-    Then within "30s" a client of every node sees relay "events" hold 6 materialized rows
-    Given client "reader" is connected to node "node-1"
-    And the next page of partition 5 of RELAY "events" is held before a reply asks for it
+    And http payload is posted to node "node-1" with host "ending-change-{{test_id}}.example.com" path "/events"
+      """
+      [ {"tenant":"kappa","seq":14} ]
+      """
+    Then the deduplicator key claim reaches the install pause
+    Given the next page of partition 3 of DEDUPLICATOR "remembered" is held before a reply asks for it
     When client "reader" begins executing these Plexus commands in the background
       """
-      SHOW RELAY events MATERIALIZED STATE record FORMAT JSON;
+      SHOW DEDUPLICATOR remembered STATE keys FORMAT JSON;
       """
-    Then a reply is held before it asks for the page of partition 5 of RELAY "events"
-    # The next record of a key takes it to its new partition, and the last key ends the change.
-    When http payload is posted to node "node-1" with host "ending-change-{{test_id}}.example.com" path "/events"
-      """
-      [
-        {"tenant":"beta","seq":11}, {"tenant":"kappa","seq":14}, {"tenant":"lambda","seq":15},
-        {"tenant":"xi","seq":16}
-      ]
-      """
+    Then a reply is held before it asks for the page of partition 3 of DEDUPLICATOR "remembered"
+    When the deduplicator key claim's install pause is released
+    Then the deduplicator key claim reaches the forget pause
+    And within "30s" client "observer" sees deduplicator "remembered" hold 6 rows
+    # The last key that moves ends the change.
+    When the deduplicator key claim's forget pause is released
     Then within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
-    When the held page of partition 5 of RELAY "events" is released
+    When the held page of partition 3 of DEDUPLICATOR "remembered" is released
     Then within "60s" the background Plexus execution reaches a successful outcome
-    # The reply had read the first partition's keys before they moved.
     And the last command output is a state table with exactly these rows in this order
       | partition | branch.tenant | state.seq |
       | 0         | eta           | 2         |
-      | 4         | xi            | 6         |
-      | 1         | beta          | 11        |
+      | 0         | xi            | 6         |
+      | 1         | beta          | 1         |
       | 1         | gamma         | 3         |
-      | 2         | lambda        | 15        |
-      | 3         | kappa         | 14        |
+      | 1         | kappa         | 4         |
+      | 1         | kappa         | 14        |
 
     Examples:
       | cluster_size |
