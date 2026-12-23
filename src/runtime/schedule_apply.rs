@@ -31,18 +31,6 @@ use super::{
     *,
 };
 
-/// What one node has applied of the cluster schedule its leader publishes.
-///
-/// The applied revision lives behind the same lock that serializes application, so the revision a
-/// node acts on and the revision it records cannot be read apart. Before the first successful
-/// application there is no applied revision, which absence states directly: every value a
-/// published revision can take, including the largest one, is an ordinary revision that still
-/// suppresses the stale revisions following it.
-#[derive(Debug, Default)]
-pub(in crate::runtime) struct ScheduleApplication {
-    applied_revision: Option<u64>,
-}
-
 /// How a domain's schedule delta reached its running execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) enum ScheduleDeltaApplication {
@@ -81,25 +69,45 @@ struct SwapPublication {
     materialized_routing_changed: bool,
 }
 
-impl ScheduleApplication {
-    /// Whether `revision` carries cluster state this node has not applied. The first revision a
-    /// node sees always does, and one at or below the applied revision carries nothing newer.
-    fn advances_beyond_applied(&self, revision: u64) -> bool {
-        match self.applied_revision {
-            None => true,
-            Some(applied) => revision > applied,
+/// What the turn of every domain in one pass over a schedule shares.
+#[derive(Clone, Copy)]
+struct SchedulePass<'a> {
+    local_node_id: &'a ClusterNodeName,
+    /// Whether the pass starts the ingestors itself, before the cluster prepared the schedule.
+    start_ingestors: bool,
+    /// The committed runtime revision, when one committed the schedule.
+    revision: Option<u64>,
+}
+
+/// What a domain's execution runs under, beside its revision.
+#[derive(PartialEq, Eq)]
+struct StandingExecution {
+    /// Whether the node keeps the domain stopped.
+    passive_only: bool,
+    start_version: u64,
+}
+
+impl StandingExecution {
+    fn of(execution: &DomainExecution) -> Self {
+        Self {
+            passive_only: execution.passive_only,
+            start_version: execution.start_version,
         }
     }
 
-    /// Record `revision` as this node's applied revision, once its schedule has been applied.
-    fn record_applied(&mut self, revision: u64) {
-        self.applied_revision = Some(revision);
+    /// What the committed `state` of a domain has its execution run under.
+    fn committed(state: &RuntimeDomainState) -> Self {
+        Self {
+            passive_only: matches!(state.status, nervix_models::DomainStatus::Stopped),
+            start_version: state.start_version,
+        }
     }
 }
 
 impl Runtime {
     /// Applies `schedule` the way the control plane applies a committed one, planning each domain's
-    /// change against the schedule its execution runs, and starting ingestors directly.
+    /// change against the schedule its execution runs, and starting ingestors directly. A hostname
+    /// that passes to another domain switches at once, since its next owners start here.
     #[cfg(test)]
     pub(in crate::runtime) async fn apply_cluster_schedule(
         &self,
@@ -108,14 +116,42 @@ impl Runtime {
     ) -> error_stack::Result<(), RuntimeError> {
         let mut installed = self.inner.test_installed_schedule.lock().await;
         let _application = self.inner.schedule_application.lock().await;
-        let revision_plan = installed
-            .plan(schedule)
-            .change_context(RuntimeError::PlanScheduleRevision)?;
-        let application =
-            Box::pin(self.apply_cluster_schedule_locked(local_node_id, &revision_plan, true, None))
-                .await;
-        installed.record_attempt(&revision_plan, schedule, &self.installed_revision_digests());
-        application
+        let domains = self.test_committed_domains();
+        loop {
+            let revision_plan = installed
+                .plan(
+                    local_node_id,
+                    crate::registry::CommittedRevision {
+                        schedule,
+                        domains: &domains,
+                    },
+                    &self.served_hostnames(),
+                )
+                .change_context(RuntimeError::PlanScheduleRevision)?;
+            let application = Box::pin(self.apply_cluster_schedule_locked(
+                local_node_id,
+                &revision_plan,
+                true,
+                None,
+            ))
+            .await;
+            installed.record_attempt(&revision_plan, schedule, &self.installed_revision_digests());
+            application?;
+            if self.inner.endpoint_intake_routes.switch().is_empty() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// The state of each domain of this runtime, as the cluster state that installed it committed
+    /// it.
+    #[cfg(test)]
+    fn test_committed_domains(&self) -> BTreeMap<DomainName, DomainState> {
+        let mut domains = BTreeMap::new();
+        for domain in self.inner.domains.iter() {
+            domains.insert(domain.key().clone(), domain.committed_state(domain.key()));
+        }
+        domains
     }
 
     /// Applies one committed cluster state the way the control plane does, planning each domain's
@@ -131,7 +167,11 @@ impl Runtime {
     ) -> error_stack::Result<(), RuntimeError> {
         let mut installed = self.inner.test_installed_schedule.lock().await;
         let revision_plan = installed
-            .plan(schedule)
+            .plan(
+                local_node_id,
+                crate::registry::CommittedRevision { schedule, domains },
+                &self.served_hostnames(),
+            )
             .change_context(RuntimeError::PlanScheduleRevision)?;
         let mqtt_session_retirements = BTreeMap::new();
         let checkpoint_lineages = BTreeMap::new();
@@ -162,6 +202,9 @@ impl Runtime {
         digests
     }
 
+    /// Takes one pass of `revision`, whose changes `revision_plan` holds. A revision that hands
+    /// hostnames to other domains takes another pass once the node switched them, which the caller
+    /// plans anew.
     pub(crate) async fn apply_planned_cluster_state(
         &self,
         local_node_id: &ClusterNodeName,
@@ -169,10 +212,10 @@ impl Runtime {
         facts: CommittedRuntimeFacts<'_>,
         revision_plan: &PlannedClusterRevision,
     ) -> error_stack::Result<(), RuntimeError> {
-        let mut application = self.inner.schedule_application.lock().await;
-        if !application.advances_beyond_applied(revision) {
+        let mut installation = self.inner.schedule_application.lock().await;
+        let Some(pass) = installation.begin(revision) else {
             return Ok(());
-        }
+        };
 
         self.install_checkpoint_lineages(facts.checkpoint_lineages, revision_plan, local_node_id);
 
@@ -190,8 +233,12 @@ impl Runtime {
             Some(revision),
         ))
         .await?;
-        application.record_applied(revision);
-        self.record_applied_runtime_revision(revision);
+        if revision_plan.transfers.hostnames.is_empty() {
+            pass.complete();
+        } else {
+            pass.prepare();
+        }
+        self.record_applied_runtime_revision(revision, revision_plan.transfers.givers.keys());
         Ok(())
     }
 
@@ -204,180 +251,202 @@ impl Runtime {
         start_ingestors: bool,
         revision: Option<u64>,
     ) -> error_stack::Result<(), RuntimeError> {
-        // Delta application and full rebuild each own substantial state. Poll them indirectly so
-        // applying a cluster revision does not embed both state machines in this coordinator.
-        let scheduled_domains = revision_plan
-            .domains
-            .keys()
-            .cloned()
-            .collect::<std::collections::BTreeSet<_>>();
-        let existing_domains = {
-            self.inner
-                .executions
-                .iter()
-                .map(|entry| entry.key().clone())
-                .collect::<std::collections::BTreeSet<_>>()
+        let pass = SchedulePass {
+            local_node_id,
+            start_ingestors,
+            revision,
         };
-        let existing_passive_only = {
-            self.inner
-                .executions
-                .iter()
-                .map(|entry| (entry.key().clone(), entry.value().passive_only))
-                .collect::<HashMap<_, _>>()
-        };
-        let existing_start_versions = {
-            self.inner
-                .executions
-                .iter()
-                .map(|entry| (entry.key().clone(), entry.value().start_version))
-                .collect::<HashMap<_, _>>()
-        };
-        for domain in existing_domains.difference(&scheduled_domains) {
-            match Box::pin(self.rebuild_domain_from_revision(
-                local_node_id,
-                domain,
-                None,
-                start_ingestors,
-            ))
-            .await
-            {
-                Ok(()) => {
-                    self.inner.domain_instantiation_errors.remove(domain);
-                }
-                Err(error) => {
-                    self.inner
-                        .domain_instantiation_errors
-                        .insert(domain.clone(), format!("{error:#}"));
-                    return Err(error);
-                }
-            }
-        }
-
-        for (domain_id, change) in &revision_plan.domains {
-            let domain = &change.revision;
-            // The control plane plans each domain's change against the schedule its execution
-            // runs, and schedule application installs every execution, so the predecessor
-            // matches. An execution found running another revision would have been installed
-            // outside it: if it already runs the desired schedule it takes no change, and any other
-            // one is rebuilt rather than given a delta planned for another predecessor.
-            let (already_applied, predecessor_matches) = match self.inner.executions.get(domain_id)
-            {
-                Some(execution) => (
-                    execution.revision.source_digest == domain.source_digest,
-                    Some(execution.revision.source_digest) == change.predecessor_digest,
-                ),
-                None => (false, false),
-            };
-            let predecessor_matches = predecessor_matches || already_applied;
-            let delta = if already_applied {
-                &ExecutionDelta::Unchanged
-            } else {
-                &change.delta
-            };
-            let Some(domain_state) = self.inner.domains.get(domain_id) else {
-                continue;
-            };
-            let domain_status = domain_state.status.clone();
-            let desired_start_version = domain_state.start_version;
-            drop(domain_state);
-
-            if let nervix_models::DomainStatus::Paused = domain_status {
-                self.engage_domain_ingestor_quiesce(&domain.domain);
-            }
-            // A stopping domain's intake ends on every node at once, whatever each ingestor's
-            // `ON QUIESCE` declares; its graph runs on while the work in motion finishes.
-            if let nervix_models::DomainStatus::Stopping = domain_status {
-                self.engage_domain_stop_intake(&domain.domain);
-            }
-            let desired_passive_only =
-                matches!(domain_status, nervix_models::DomainStatus::Stopped);
-            // The entities the change drops are destroyed before anything else of it runs on this
-            // node, whatever else it does, and nothing waits for what they hold.
-            if !already_applied {
-                Box::pin(self.destroy_dropped_entities(&domain.domain, domain, revision)).await?;
-            }
-            if !matches!(delta, ExecutionDelta::Unchanged)
-                || !existing_domains.contains(&domain.domain)
-                || !predecessor_matches
-                || existing_passive_only.get(&domain.domain) != Some(&desired_passive_only)
-                || existing_start_versions.get(&domain.domain) != Some(&desired_start_version)
-            {
-                let delta_application = if !desired_passive_only
-                    && predecessor_matches
-                    && existing_passive_only.get(&domain.domain) == Some(&desired_passive_only)
-                    && existing_start_versions.get(&domain.domain) == Some(&desired_start_version)
-                {
-                    Box::pin(self.apply_schedule_delta(domain, delta)).await?
-                } else {
-                    ScheduleDeltaApplication::RebuildRequired
-                };
-                if let ScheduleDeltaApplication::RebuildRequired = delta_application {
-                    match Box::pin(self.rebuild_domain_from_revision(
-                        local_node_id,
-                        &domain.domain,
-                        Some(domain.clone()),
-                        start_ingestors,
-                    ))
-                    .await
-                    {
-                        Ok(()) => {
-                            self.inner
-                                .domain_instantiation_errors
-                                .remove(&domain.domain);
-                        }
-                        Err(error) => {
-                            self.inner
-                                .domain_instantiation_errors
-                                .insert(domain.domain.clone(), format!("{error:#}"));
-                            return Err(error);
-                        }
-                    }
-                }
-            }
-
-            // A stopping domain withdraws its endpoints once its intake holds, so a request that
-            // arrives later finds no route, and withdraws them again after a rebuild published
-            // them. A request admitted before the stop finishes through the intake it borrowed. A
-            // domain that runs again, its stop called off, publishes them again.
-            match domain_status {
-                nervix_models::DomainStatus::Stopping => {
-                    self.inner
-                        .endpoint_intake_routes
-                        .withdraw_stopping_domain(&domain.domain);
-                }
-                nervix_models::DomainStatus::Running | nervix_models::DomainStatus::Paused => {
-                    self.inner
-                        .endpoint_intake_routes
-                        .restore_withdrawn_domain(&domain.domain);
-                }
-                nervix_models::DomainStatus::Stopped => {}
-            }
-
-            if !desired_passive_only && !matches!(delta, ExecutionDelta::Unchanged) {
-                self.release_unassigned_graph_state(&domain.domain, local_node_id);
-            }
-            if let nervix_models::DomainStatus::Running = domain_status {
-                let build = || RuntimeError::build_domain_execution(&domain.domain);
-                self.purge_stale_runtime_state(&domain.domain)
-                    .change_context(ExecutionBuildError::PurgeStaleState)
-                    .change_context_lazy(build)?;
-                if start_ingestors {
-                    Box::pin(self.start_missing_domain_ingestors(&domain.domain))
-                        .await
-                        .change_context_lazy(build)?;
-                }
-                self.release_domain_ingestor_quiesce(&domain.domain);
-                self.release_domain_stop_intake(&domain.domain);
-                // A pause whose drain ended a key and then ran out resumes the units it left.
-                self.continue_held_row_orderings(&domain.domain);
-            }
+        if let Err(error) = self.apply_domain_changes(pass, revision_plan).await {
+            // The domains the pass brought to the revision answer as it says, since the one that
+            // failed can go on failing for long.
+            self.publish_unfinished_routes(revision_plan, self.domains_behind(revision_plan));
+            return Err(error);
         }
         self.retain_assigned_wasm_modules(local_node_id, revision_plan);
-        // Every domain of the revision now publishes its routes, so the endpoint listener answers
-        // a route none of them publishes as missing rather than as not yet installed.
-        self.inner.endpoint_intake_routes.mark_installed();
+        // Every domain now runs its part of the revision. Their routes become current here in one
+        // step, so a request finds the routes the previous revision left or the ones this revision
+        // gives, never some of each.
+        self.publish_installed_routes(&revision_plan.transfers);
 
         Ok(())
+    }
+
+    /// Brings one domain after another to `revision_plan`, up to the first that fails.
+    async fn apply_domain_changes(
+        &self,
+        pass: SchedulePass<'_>,
+        revision_plan: &PlannedClusterRevision,
+    ) -> error_stack::Result<(), RuntimeError> {
+        let mut standing = BTreeMap::new();
+        for execution in self.inner.executions.iter() {
+            standing.insert(execution.key().clone(), StandingExecution::of(&execution));
+        }
+        // Delta application and full rebuild each own substantial state. Poll them indirectly so
+        // applying a cluster revision does not embed both state machines in this coordinator.
+        for domain in standing.keys() {
+            nervix_primitives::task::consume_budget().await;
+            if !revision_plan.domains.contains_key(domain) {
+                Box::pin(self.rebuild_domain_in_pass(pass, domain, None)).await?;
+            }
+        }
+        for (domain, change) in &revision_plan.domains {
+            nervix_primitives::task::consume_budget().await;
+            Box::pin(self.apply_domain_change(pass, change, standing.get(domain))).await?;
+        }
+        Ok(())
+    }
+
+    /// The domains whose executions on this node do not run what `revision_plan` gives them, because
+    /// the pass that failed did not bring them to it.
+    fn domains_behind(&self, revision_plan: &PlannedClusterRevision) -> BTreeSet<DomainName> {
+        let mut behind = BTreeSet::new();
+        for execution in self.inner.executions.iter() {
+            if !revision_plan.domains.contains_key(execution.key()) {
+                behind.insert(execution.key().clone());
+            }
+        }
+        for (domain, change) in &revision_plan.domains {
+            if !self.runs_domain_change(domain, change) {
+                behind.insert(domain.clone());
+            }
+        }
+        behind
+    }
+
+    /// Whether this node runs `domain` at the revision of `change`, under the domain's committed
+    /// state.
+    fn runs_domain_change(&self, domain: &DomainName, change: &PlannedDomainChange) -> bool {
+        let Some(execution) = self.inner.executions.get(domain) else {
+            return false;
+        };
+        let source_digest = execution.revision.source_digest;
+        let standing = StandingExecution::of(&execution);
+        drop(execution);
+        let Some(state) = self.inner.domains.get(domain) else {
+            return false;
+        };
+        source_digest == change.revision.source_digest
+            && standing == StandingExecution::committed(&state)
+    }
+
+    /// One domain's turn in `pass`: brings its execution to the revision of `change`. `standing` is
+    /// the execution the domain had when the pass began.
+    async fn apply_domain_change(
+        &self,
+        pass: SchedulePass<'_>,
+        change: &PlannedDomainChange,
+        standing: Option<&StandingExecution>,
+    ) -> error_stack::Result<(), RuntimeError> {
+        let revision = &change.revision;
+        let domain = &revision.domain;
+        // The control plane plans each domain's change against the schedule its execution
+        // runs, and schedule application installs every execution, so the predecessor
+        // matches. An execution found running another revision would have been installed
+        // outside it: if it already runs the desired schedule it takes no change, and any other
+        // one is rebuilt rather than given a delta planned for another predecessor.
+        let (already_applied, predecessor_matches) = match self.inner.executions.get(domain) {
+            Some(execution) => (
+                execution.revision.source_digest == revision.source_digest,
+                Some(execution.revision.source_digest) == change.predecessor_digest,
+            ),
+            None => (false, false),
+        };
+        let predecessor_matches = predecessor_matches || already_applied;
+        let delta = if already_applied {
+            &ExecutionDelta::Unchanged
+        } else {
+            &change.delta
+        };
+        let Some(domain_state) = self.inner.domains.get(domain) else {
+            return Ok(());
+        };
+        let domain_status = domain_state.status.clone();
+        let desired = StandingExecution::committed(&domain_state);
+        drop(domain_state);
+
+        if let nervix_models::DomainStatus::Paused = domain_status {
+            self.engage_domain_ingestor_quiesce(domain);
+        }
+        // A stopping domain's intake ends on every node at once, whatever each ingestor's
+        // `ON QUIESCE` declares; its graph runs on while the work in motion finishes.
+        if let nervix_models::DomainStatus::Stopping = domain_status {
+            self.engage_domain_stop_intake(domain);
+        }
+        // The entities the change drops are destroyed before anything else of it runs on this
+        // node, whatever else it does, and nothing waits for what they hold.
+        if !already_applied {
+            Box::pin(self.destroy_dropped_entities(domain, revision, pass.revision)).await?;
+        }
+        // An execution takes the change in place only where it runs the change's predecessor under
+        // the same start.
+        let in_place = predecessor_matches && standing == Some(&desired);
+        if !matches!(delta, ExecutionDelta::Unchanged) || !in_place {
+            let delta_application = if !desired.passive_only && in_place {
+                Box::pin(self.apply_schedule_delta(revision, delta)).await?
+            } else {
+                ScheduleDeltaApplication::RebuildRequired
+            };
+            if let ScheduleDeltaApplication::RebuildRequired = delta_application {
+                Box::pin(self.rebuild_domain_in_pass(pass, domain, Some(revision.clone()))).await?;
+            }
+        }
+
+        if !desired.passive_only && !matches!(delta, ExecutionDelta::Unchanged) {
+            self.release_unassigned_graph_state(domain, pass.local_node_id);
+        }
+        // A test build can hold the installation here, where it holds only a part of the
+        // revision: the first domain the revision changes is applied, and the next is not.
+        #[cfg(feature = "testing")]
+        if !already_applied {
+            self.inner
+                .fault_injection
+                .pause_runtime_installation_after_a_domain_if_armed(pass.local_node_id)
+                .await;
+        }
+        if let nervix_models::DomainStatus::Running = domain_status {
+            let build = || RuntimeError::build_domain_execution(domain);
+            self.purge_stale_runtime_state(domain)
+                .change_context(ExecutionBuildError::PurgeStaleState)
+                .change_context_lazy(build)?;
+            if pass.start_ingestors {
+                Box::pin(self.start_missing_domain_ingestors(domain))
+                    .await
+                    .change_context_lazy(build)?;
+            }
+            self.release_domain_ingestor_quiesce(domain);
+            self.release_domain_stop_intake(domain);
+            // A pause whose drain ended a key and then ran out resumes the units it left.
+            self.continue_held_row_orderings(domain);
+        }
+        Ok(())
+    }
+
+    /// Replaces the whole execution of `domain` by one of `revision`, or ends it for a schedule that
+    /// no longer holds the domain, and records why where that fails.
+    async fn rebuild_domain_in_pass(
+        &self,
+        pass: SchedulePass<'_>,
+        domain: &DomainName,
+        revision: Option<Arc<ExecutionRevision>>,
+    ) -> error_stack::Result<(), RuntimeError> {
+        let rebuilt = Box::pin(self.rebuild_domain_from_revision(
+            pass.local_node_id,
+            domain,
+            revision,
+            pass.start_ingestors,
+        ))
+        .await;
+        match &rebuilt {
+            Ok(()) => {
+                self.inner.domain_instantiation_errors.remove(domain);
+            }
+            Err(error) => {
+                self.inner
+                    .domain_instantiation_errors
+                    .insert(domain.clone(), format!("{error:#}"));
+            }
+        }
+        rebuilt
     }
 
     /// Applies a changed schedule without tearing the domain down when the delta allows it, and
@@ -1040,6 +1109,7 @@ impl Runtime {
             SortedSet::from_unsorted(reassignments.iter().map(|unit| unit.node.clone()).collect())
                 .into_vec();
         let resource_plans = &revision.resources;
+        let endpoints = self.current_domain_endpoints(domain, &revision).await;
         let dispatcher = self.inner.remote_dispatcher.load_full();
         let local_node_id = dispatcher.as_deref().map(RemoteDispatcher::local_node_id);
         // A reassignment only replaces this cluster node's runtime when the node stopped or
@@ -1212,6 +1282,8 @@ impl Runtime {
                 super::relay_repartition::relay_transitions(&revision);
             self.observe_partition_epochs(domain, &revision);
             execution.revision = revision;
+            execution.endpoint_routes = endpoints.routes;
+            execution.routing.signaling_protocols = endpoints.signaling_protocols;
             execution.routing.error_arms = error_arms;
             execution.routing.processor_plans = processor_plans;
             execution.routing.activate(self, domain);
@@ -1554,6 +1626,7 @@ impl Runtime {
         // first state. Publishing the identity first is safe because the selected inputs remain
         // fenced until the same schedule reaches Ready.
         self.install_state_identities(&revision);
+        let endpoints = self.current_domain_endpoints(domain, &revision).await;
         self.apply_dynamic_model_updates(domain, &revision, updates)
             .await?;
         if let Some(mut execution) = self.inner.executions.get_mut(domain) {
@@ -1580,6 +1653,8 @@ impl Runtime {
                 super::relay_repartition::relay_transitions(&revision);
             self.observe_partition_epochs(domain, &revision);
             execution.revision = revision;
+            execution.endpoint_routes = endpoints.routes;
+            execution.routing.signaling_protocols = endpoints.signaling_protocols;
             execution.routing.error_arms = error_arms;
             execution.routing.processor_plans = processor_plans;
             execution.routing.activate(self, domain);

@@ -123,7 +123,9 @@ applied carries nothing newer and is ignored, and the first revision a node sees
 revision value is reserved to mean that a node has applied nothing yet, so every revision a cluster
 can publish, including the largest one, still suppresses the stale revisions that follow it. A
 revision whose application fails is not recorded as applied, so the node applies that revision again
-instead of treating the failed attempt as its current state.
+instead of treating the failed attempt as its current state. A revision that hands a hostname from
+one domain to another is recorded once the hostname passed on this node ([Hostnames That Pass
+Between Domains](execution-plans.md#hostnames-that-pass-between-domains)).
 
 ### The Registry View
 
@@ -1001,10 +1003,10 @@ cluster's membership finds that it left, the coordinator stops asking whether it
 never asks a node that had left before the hold engaged. A participant the coordinator cannot reach
 while it stays a member still fails the unit when that deadline passes.
 
-The coordinator asks the participants to engage one after another. A participant that hands batches
-to the owner of a fenced relay on another node goes before that owner, so that the batches it still
-has on their way enter the relay rather than hold the participant's own part of the hold back
-([Data-Plane Concurrency](data-plane-concurrency.md#dispatch-gate-engagement)).
+The coordinator asks the participants to engage one after another. The ones that own none of the
+fenced relays go first, and an owner that hands batches to another owner goes before it, so that the
+batches a participant still has on their way enter the relay rather than hold its own part of the
+hold back ([Data-Plane Concurrency](data-plane-concurrency.md#dispatch-gate-engagement)).
 
 **A moved unit freezes only when nothing can still reach it.** Its capture carries what the unit has
 taken in by then, and nothing that arrives later. One participant cannot tell that moment on its

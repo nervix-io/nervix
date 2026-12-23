@@ -1510,7 +1510,7 @@ mod tests {
                 Vec::new(),
             ),
         );
-        let assigned_revision = PlannedClusterRevision::between(None, &assigned)
+        let assigned_revision = PlannedClusterRevision::of(&assigned)
             .assured("the WASM fixture has a complete assigned revision");
         runtime.retain_assigned_wasm_modules(&local_node, &assigned_revision);
         let kept = compile().await.expect("the kept module is handed out");
@@ -1519,7 +1519,7 @@ mod tests {
             "the module of a processor assigned to the node must be kept"
         );
 
-        let empty_revision = PlannedClusterRevision::between(None, &ClusterSchedule::default())
+        let empty_revision = PlannedClusterRevision::of(&ClusterSchedule::default())
             .assured("an empty cluster schedule has a complete revision");
         runtime.retain_assigned_wasm_modules(&local_node, &empty_revision);
         let recompiled = compile().await.expect("the module compiles again");

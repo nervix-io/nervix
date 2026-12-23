@@ -599,6 +599,8 @@ struct ScenarioWorld {
     active_session_has_subscription: bool,
     endpoint_websockets: BTreeMap<String, endpoint_intake::EndpointWebsocket>,
     endpoint_requests: endpoint_intake::requests::EndpointRequests,
+    /// The tag of the last request a route set step posted, so every such request has its own.
+    route_set_tag: u64,
     websocket_peer: Option<websocket_lifecycle::WebsocketPeer>,
     websocket_handoff_peer: Option<websocket_lifecycle::HandoffPeer>,
     transaction_clients: BTreeMap<String, Client>,
@@ -16022,6 +16024,55 @@ async fn when_runtime_installation_is_released_on_every_node(world: &mut Scenari
             .fault_injection
             .release_runtime_installation_pause(&crate::common::cluster::node_name(&node_id));
     }
+}
+
+/// Holds the next runtime installation a node begins between two of its domains: once it applied
+/// the first domain the revision changes, before it applies the next one.
+#[when(expr = "runtime installation on node {string} is paused after its first changed domain")]
+async fn when_runtime_installation_is_paused_after_a_domain(
+    world: &mut ScenarioWorld,
+    node_id: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .fault_injection
+        .pause_runtime_installation_after_a_domain_on(crate::common::cluster::node_name(&node_id));
+}
+
+#[then(
+    expr = "within {string} node {string} reaches its runtime installation pause after its first \
+            changed domain"
+)]
+async fn then_runtime_installation_is_paused_after_a_domain(
+    world: &mut ScenarioWorld,
+    within: String,
+    node_id: String,
+) {
+    let bound = parse_duration_text(&within).assured("the step's bound is a valid duration");
+    let node_id = expand_placeholders(world, &node_id);
+    nervix_primitives::time::timeout(
+        bound,
+        world
+            .fault_injection
+            .wait_for_runtime_installation_domain_pause(&crate::common::cluster::node_name(
+                &node_id,
+            )),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("node '{node_id}' did not pause between two domains of an installation in {within}")
+    });
+}
+
+#[when(expr = "runtime installation on node {string} is released after its first changed domain")]
+fn when_runtime_installation_is_released_after_a_domain(
+    world: &mut ScenarioWorld,
+    node_id: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .fault_injection
+        .release_runtime_installation_domain_pause(&crate::common::cluster::node_name(&node_id));
 }
 
 #[when(expr = "runtime preparation on node {string} is paused")]
@@ -38783,20 +38834,35 @@ async fn then_named_client_receives_subscription_payload(
         .assured("the scenario subscription deadline is a valid duration");
     let client_name = expand_placeholders(world, &client_name);
     let expected = expand_placeholders(world, docstring(step));
+    let payload = next_named_client_payload(world, &client_name, duration).await;
+    assert!(
+        payload_matches_expected(&payload, &expected),
+        "client '{client_name}' expected subscription payload {expected:?}, got {payload:?}"
+    );
+    world.last_subscription_payload = Some(payload);
+}
+
+/// The next row a named client's subscriptions deliver, as the client displays it, which has to
+/// arrive within `duration`.
+async fn next_named_client_payload(
+    world: &mut ScenarioWorld,
+    client_name: &str,
+    duration: Duration,
+) -> String {
     let client = world
         .transaction_clients
-        .get(&client_name)
+        .get(client_name)
         .unwrap_or_else(|| panic!("client '{client_name}' must be connected"))
         .clone();
     let deadline = Instant::now() + duration;
-    let payload = loop {
+    loop {
         nervix_primitives::task::consume_budget().await;
         let pending = world
             .client_subscription_rows
-            .entry(client_name.clone())
+            .entry(client_name.to_owned())
             .or_default();
         if let Some(payload) = pending.pop_front() {
-            break payload;
+            return payload;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         let event = nervix_primitives::time::timeout(remaining, client.next_subscription())
@@ -38829,12 +38895,7 @@ async fn then_named_client_receives_subscription_payload(
             .display_lines()
             .unwrap_or_else(|error| panic!("client '{client_name}' rows do not render: {error}"));
         pending.extend(lines);
-    };
-    assert!(
-        payload_matches_expected(&payload, &expected),
-        "client '{client_name}' expected subscription payload {expected:?}, got {payload:?}"
-    );
-    world.last_subscription_payload = Some(payload);
+    }
 }
 
 /// Posts the docstring to one node, once a second, until the active session's subscription

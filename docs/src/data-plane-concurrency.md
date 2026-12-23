@@ -890,13 +890,34 @@ The concurrent map inventory records their lifecycle registration, observation a
 
 ### Server endpoint intake
 
-`EndpointIntakeRoutes` owns one immutable host-and-path table containing each domain's configured
-endpoint definitions and the ingestor lifetimes bound to them. Domain install or teardown, a stopping
-domain's withdrawal and its calling off, and ingestor bind or unbind derive a replacement from the
-current publication with `ArcSwap::rcu`. Concurrent
-writers retry against the latest complete table, preserving unrelated domains and ingestors. A
-passive installation publishes no endpoint definitions. The listening socket remains present on
-every node independently of this table.
+`EndpointIntakeRoutes` owns one immutable table. It holds the published routes by host and path,
+each with the definition of every domain that declares it and the intakes it reaches. Beside them it
+holds every ingestor lifetime that can still admit a request, with the routes its ingestor reads
+from. Definitions and lifetimes change apart. A revision publishes what all domains of the node
+declare in one step, at the end of the pass over them, and an ingestor's start or end binds or ends
+one lifetime. The table derives from both what a route reaches. No route keeps an
+intake its definition no longer names, and no teardown, retry or called-off stop brings back a
+definition that the installed revision does not make. Every writer derives a replacement from the
+current publication with `ArcSwap::rcu`, and concurrent writers retry against the latest complete
+table. A passive execution declares nothing for the publication. The listening socket remains present
+on every node independently of this table.
+
+A hostname that the installed revision gives to other domains can stay with its previous owners for a
+while. The plan names it as held, with the domains that are parties to the change, the ingestors that
+answer it now and the ingestors of its next owners
+([Hostnames That Pass Between Domains](./execution-plans.md#hostnames-that-pass-between-domains)). The
+publication that installs the revision keeps on it the routes its parties had. The next owners'
+sources bind in the table and reach none of them. `switch` then replaces the whole route set of every
+held hostname whose next owners all have a live source, again in one publication, so a request finds
+every path of the hostname in one set or in the other. A request or connection that resolved a route
+before keeps the intakes it found there and never reaches one of the next owner's.
+
+The publication that ends a failed pass names the domains that do not run the revision yet, and the
+hostnames that pass to or from one of them ([Installation And
+Publication](./execution-plans.md#installation-and-publication)). Such a domain keeps its routes. On
+such a hostname every domain it passes between keeps its own, and an ingestor that the revision
+brings to the hostname reaches none of them. No hostname is prepared, so `switch` finds none before
+a pass succeeds. All other routes follow the revision at once.
 
 Endpoint definitions carry `EndpointKind` through activation and route publication. Its WebSockets
 variant carries the optional prepared signaling protocol, and request classification derives from
@@ -905,10 +926,10 @@ alongside the intakes whose exact lifetimes it borrows. The existing route-table
 Shuttle checks construct these typed definitions and exercise their publication and intake owners.
 
 The table also records whether a revision installed it since the node started or the runtime last
-cleared it. A revision application marks it installed once every domain of the revision has
-published its definitions. A request reads the route and that state from the same load. A
-published route is served whatever the state. A missing route is unrouted, answered with 404, only
-in an installed table; before installation it is uninstalled, answered with 503.
+cleared it. The first pass that succeeds marks it installed: after a failed one, a missing route may
+still belong to a domain the pass did not reach. A request reads the route and that state from the
+same load. A published route is served whatever the state. A missing route is unrouted, answered
+with 404, only in an installed table; before installation it is uninstalled, answered with 503.
 
 An HTTP request resolves one route using borrowed host and path keys; only uppercase hosts need a
 normalization allocation. A WebSocket retains the resolved route and its signaling protocol from
@@ -947,10 +968,10 @@ misses one. That next
 source replaces every stand-in of its identity when it binds, without ending them, and its replay
 delivers what the quiesce kept, including what a request still holding a stand-in left there.
 Removing the ingestor's quiesce control, which discards what it kept, ends and withdraws its
-stand-ins. A paused domain's rebuild keeps the domain's routes published from the stop of its
-execution to the installation of the next one, whose publication replaces the domain's definitions
-and keeps each stand-in on a route the domain still publishes; a rebuild that ends without
-installing withdraws them as a stop does.
+stand-ins. A paused domain's rebuild leaves the domain's routes published from the stop of its
+execution to the publication that ends the installation. That one keeps a stand-in as long as the
+domain declares one of its routes, and ends it otherwise. A rebuild that ends without installing
+withdraws the domain's routes as a stop does.
 
 The unit that stops its source waits for the closed tracker to empty before stopping its routes.
 An admitted request holds its token through decoding and the handoff to those routes. A request
@@ -965,14 +986,17 @@ may end at all, such as a domain's graceful stop, waits for the request through 
 ingestor's work the request holds for the same time ([Node quiesce
 accounting](#node-quiesce-accounting)).
 
-A stopping domain withdraws its routes once its intake holds. The table moves the domain's
-definitions and the bindings of its ingestors aside without ending their lifetimes: a request that
-resolved the route before keeps the intake it borrowed, so work it admitted finishes, while a later
-request finds no route and is answered 404. The stop's teardown ends the withdrawn lifetimes with
-the domain. A stop that is called off publishes the definitions again with every lifetime that has
-not ended, and a source bound meanwhile waits with them. Each route keeps its bindings in the order
-the table created them, a sequence a relaxed counter assigns for uniqueness alone. A binding
-published again returns to its place. An interrupted handoff makes the shared HTTP result
+A stopping domain's routes are withheld once its intake holds. The publication of the revision that
+stops it leaves the domain's definitions out and keeps its lifetimes in the table without ending
+them: a request that resolved the route before keeps the intake it borrowed, so work it admitted
+finishes, while a later request finds no route and is answered 404. The stop's teardown ends those
+lifetimes with the domain. The revision that calls the stop off publishes what the domain declares
+in that revision, with every lifetime that has not ended, a source bound meanwhile included. An
+endpoint dropped since the stop began does not come back. The routes come back also when that pass
+fails on another domain. If it failed before the stopped domain's turn, the ingestors still hold
+their intake, so a request is answered 503 until a pass gets that far. Each route keeps its bindings
+in the order the table created them, a sequence a relaxed counter assigns for uniqueness alone. A
+binding published again returns to its place. An interrupted handoff makes the shared HTTP result
 uncertain. Otherwise the first failure stays the earliest acknowledged binding's.
 
 A request dispatches all bindings of its resolved endpoint concurrently before waiting for their
@@ -999,24 +1023,31 @@ scenarios join the active, order and stressed lifecycle selections and reach the
 entity-gate and root-lifecycle blocking owners; the restore selection retains its existing scope.
 The bounded outcome-body property checks the public projection separately.
 
-Unit regressions and the registered Bolero operation sequence, which includes a source's hand-over
-to a stand-in and the ending of an ingestor's stand-ins, exercise the production owner and retained
-lifetimes. Shuttle races whole-domain publication with resolution, unbind with admitted requests and
-replacement, a hand-over with a request that holds the stopping source, domain teardown with
-retained routes, a stopping domain's withdrawal with a retained request, and a called-off stop's
-restoration with an unbind. Two further Shuttle checks race a request the quiesce let in live with a
-pause that publishes itself in the domain's clock before the quiesce engages, so that the request
-takes its ingestion time wherever the pause lands, and a request a stand-in keeps after the quiesce
-ended with the next source's replay loop, which it always wakes. The checks of
-`src/runtime/ingestors/endpoint_shuttle_tests.rs` race a domain's stop, graceful or enforced, with a
-request on its way into the graph, let in live or replayed after a pause. All of them treat
-publication operations as opaque scheduling points. Both publications reuse the primitive boundary's
-existing implementation, and Loom does not model their internals. The intake's one memory-ordering
-claim, the [endpoint request admission fence](#endpoint-request-admission-fence), has a model of its
-own. Listener ownership and network primitives retain their existing contracts; Turmoil is outside
-this owner's scope. Public scenarios cover one and three nodes, and the external chaos `endpoints`
-workload qualifies this owner against immutable images in the smoke and soak suites. The inventory
-ledger records the routing measurement and verification evidence.
+Unit regressions and a registered Bolero property exercise the production owner and retained
+lifetimes. The property generates sequences of whole revisions, failed passes, held hostnames,
+switches, binds, hand-overs to a stand-in, stops and endings. After every step it compares each
+route with a reference that keeps only the facts and derives the route anew. Shuttle races a
+revision's publication with requests for two routes of a hostname, a switch with the same two
+requests, a switch with the end of a next owner's source, a hand-over with a switch, unbind with
+admitted requests and replacement, a hand-over with a request that holds the stopping source, domain
+teardown with retained routes, a stopping domain's withdrawal with a retained request, and the
+publication that calls a stop off with an unbind. Two further Shuttle checks race a request the
+quiesce let in live with a pause that publishes itself in the domain's clock before the quiesce
+engages, so that the request takes its ingestion time wherever the pause lands, and a request a
+stand-in keeps after the quiesce ended with the next source's replay loop, which it always wakes.
+The checks of `src/runtime/ingestors/endpoint_shuttle_tests.rs` race a domain's stop, graceful or
+enforced, with a request on its way into the graph, let in live or replayed after a pause. All of
+them treat publication operations as opaque scheduling points. A switch replaces the same one
+pointer that every other writer of the table replaces, and both publications reuse the primitive
+boundary's existing implementation: they introduce no memory-ordering protocol, and Loom does not
+model their internals. The intake's one memory-ordering claim, the [endpoint request admission
+fence](#endpoint-request-admission-fence), has a model of its own. Listener ownership and network
+primitives retain their existing contracts. The whole-node simulation passes a hostname on at a node
+that returns while the cluster's progress reaches it late or its leader changes ([Whole-Node
+Scenarios](./interconnect-simulation.md#whole-node-scenarios)). Public scenarios cover one and three
+nodes. The external chaos `endpoints` workload qualifies this owner against immutable images in the
+smoke and soak suites, and `hostname-handover` holds a returning node to one whole route set at
+every moment. The inventory ledger records the routing measurement and verification evidence.
 
 ## Emitter Construction Observations
 
@@ -3356,15 +3387,27 @@ batches of one sender one after another, each once the one before has entered th
 owner's gate is closed, an earlier batch can wait at it, and the producer's next batch behind it,
 with the permit its own node's fence waits for. The hold therefore engages every cluster node that
 hands batches to the owner of a relay it closes before that owner, while what the node still sends
-can enter the relay. The coordinator reads who hands batches to whom from the schedule the hold
-covers, unit by unit, so a partition that runs beside the partition it writes into orders nothing,
-and a graph node that runs on every cluster node hands batches from each of them. Every other
-cluster node keeps name order. Cluster nodes that hand batches to each other, directly or through
-others, cannot each go after the others: once every cluster node still to go waits for another, the
-first by name goes that only such cluster nodes hand batches to, so a cluster node outside them
-still goes before the one it hands batches to. Such a hold can still wait out its deadline until a
-sender waits for its turn before it takes a permit, which is the relay channel's work in
-[Relay Capacity 02](https://app.clickup.com/t/86bd1z226).
+can enter the relay.
+
+Only owners take batches in, so the cluster nodes that own none of the closed relays go first, in
+name order. That covers a sender the committed schedule does not name: a node that still answers a
+hostname for its previous owner runs an ingestor that the schedule dropped ([Hostnames That Pass
+Between Domains](./execution-plans.md#hostnames-that-pass-between-domains)). Such an ingestor runs on
+through an ownership handoff. For an alteration or a partition change, a node ends it before closing
+any gate of its own (`Runtime::end_released_ingestors`), so the ingestor's last batches enter relays
+that are still open.
+
+Among the owners the coordinator reads who hands batches to whom from the schedule the hold covers,
+unit by unit, so a partition that runs beside the partition it writes into orders nothing, and a
+graph node that runs on every cluster node hands batches from each of them. Every other owner keeps
+name order.
+
+Owners that hand batches to each other, directly or through others, cannot each go after the others.
+Once every owner still to go waits for another, the first by name goes that only such owners hand
+batches to, so an owner outside them still goes before the one it hands batches to. Such a hold can
+still wait out its deadline, and so can one where an owner sends batches that the committed schedule
+does not name. Both end once a sender waits for its turn before it takes a permit, which is the
+relay channel's work in [Relay Capacity 02](https://app.clickup.com/t/86bd1z226).
 
 A local schedule swap engages its holds upstream first, because every part it stops delivers what
 it holds before it ends, with no limit of its own. Before any engagement it stops the generator
