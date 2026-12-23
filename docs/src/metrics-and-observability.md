@@ -144,9 +144,10 @@ families for ingestors and emitters. Nervix also records these raw metric famili
 - `nervix_parametrizer_partition_keys_claimed_total`: total concrete keys the physical node's units claimed
   from the unit a previous partition count placed them in
 - `nervix_inferencer_state_bytes`: declared native tensor bytes held by active stateful branches
-- `nervix_inferencer_sessions`: model sessions loaded by active inferencer branches
-- `nervix_inferencer_session_bytes`: native memory those sessions hold, their models and the working
-  memory they retain
+- `nervix_inferencer_sessions`: loaded model sessions the unit's branches run, each once
+- `nervix_inferencer_session_bytes`: native memory those sessions hold: the model, its graph and
+  kernels and the working memory its pool keeps
+- `nervix_inferencer_run_bytes`: working memory of those branches' model runs in progress
 - `nervix_inferencer_snapshot_failures_total`: failed inferencer snapshot publication or persistence
   attempts
 - `nervix_inferencer_restored_branches_total`: branches initialized from a matching published
@@ -515,10 +516,12 @@ lifetimes when a broker stops answering.
   from the moment its batch is made or reaches its first counted holder until the buffer is freed,
   so memory that work outside these holders still keeps alive, such as a processor working on a
   batch, stays in it.
-  The total also covers resident state and the temporary reservation for a lookup's long line.
+  The total also covers resident state, the temporary reservation for a lookup's long line, the
+  inferencers' loaded model sessions, each once on the node, the working memory of their runs in
+  progress, and the linear memory and tables of WASM guests.
 - `nervix_held_memory_by_holder_bytes`: what the holders of one kind hold now, by `holder`
   (`ingest`, `buffers`, `relays`, `waiting_for_room`, `deliveries`, `emitters`, `generators`,
-  `state`). A line counts the bytes a batch's columns carry, the visible part of each column and its
+  `state`, `sessions`, `runs`, `guests`). A line counts the bytes a batch's columns carry, the visible part of each column and its
   watermark columns; a delivery counts the memory charge it holds, and a client producer's batch
   the credit it holds. A batch that two kinds hold counts in both lines, and memory only other work
   keeps alive counts in none, so the lines need not add up to `nervix_held_memory_bytes`. No label
@@ -526,6 +529,13 @@ lifetimes when a broker stops answering.
   The `state` holder covers stateful processors, materialized relay records, retained
   publications and loaded lookup tables. It includes distinct Arrow backing allocations held by
   state on this server and a lookup reader's long-line reservation while the reader holds it.
+  The `sessions` holder covers each loaded model session once, however many branches run it, its
+  retained working memory included; `runs` the working memory each model run is admitted with, while
+  it runs; and `guests` what every live WASM guest's linear memory and table are charged, scratch
+  guests included. The state tensors a session that keeps its working memory returns to a branch
+  live in its pool, so they count in the `state` line and in the total through the session.
+  [What A Model Session Holds](capacity-planning.md#what-a-model-session-holds) and [Guest Memory On
+  A Node](wasm-processor-guests.md#guest-memory-on-a-node) say how they are measured.
 - `nervix_graph_node_private_state_bytes` and `nervix_graph_node_shared_state_input_bytes`:
   resident state of a graph node on this server, with `domain`, `kind` and `node` labels.
   Shared input includes the full capacity of each backing allocation once across the live
@@ -1106,11 +1116,15 @@ replica snapshots. The initialization counters distinguish a branch restored fro
 generation from one started from `INITIALIZE`; the latter includes a fresh branch and a branch whose
 previous incarnation cannot be reused.
 
-`nervix_inferencer_sessions` counts the ONNX Runtime sessions the unit's branches have loaded, and
-`nervix_inferencer_session_bytes` the native memory they hold together: each loaded model and, under
-`WORKING MEMORY RETAINED`, what the session's pool keeps for a later run. A branch loads its session
-on its first batch, so a unit without input reports zero. Each session leaves both figures when it
-ends. `DESCRIBE INFERENCER` reports the same two figures. [What A Model Session
+`nervix_inferencer_sessions` counts the ONNX Runtime sessions the unit's branches run, each once,
+and `nervix_inferencer_session_bytes` the native memory they hold: the model, its graph and kernels
+and, under `WORKING MEMORY RETAINED`, what the session's pool has taken for its runs. A node loads
+one session of a model for every branch that runs it, so a session that several units or
+inferencers run shows in each of their figures and once in the node's held memory, and each unit's
+figure grows with the runs of any of them. `nervix_inferencer_run_bytes` counts the working memory
+each run of the unit's branches is admitted with, while it runs. A branch binds to its model's
+session on its first batch, so a unit without input reports zero. A session leaves a unit's figures
+when the unit's last branch that runs it ends. `DESCRIBE INFERENCER` reports the same figures. [What A Model Session
 Holds](capacity-planning.md#what-a-model-session-holds) says how the bytes are measured and what
 they leave out.
 

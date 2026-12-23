@@ -795,7 +795,7 @@ class InventoryTests(unittest.TestCase):
             "runtime-state-replication-malformed": 45,
             "client-consumer-stream-frames": 37,
             "client-consumer-stream-frames-malformed": 37,
-            "inferencer-describe-envelope": 2,
+            "inferencer-describe-envelope": 3,
             "inferencer-tensor-columns": 2,
             "inferencer-state-snapshots": 14,
             "backup-inferencer-values": 8,
