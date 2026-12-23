@@ -29,6 +29,7 @@ use super::{
     MaterializedRelayStateRead, ProcessorRuntimeContext, RelayBroadcast, RelayPartitioning,
     RelayRecordBatch, RelayRuntimeFanIn, Runtime, RuntimeState, RuntimeStatePlacement,
     ScheduledNodeTask, TaskStopWait,
+    materialized_read::MaterializedStateWait,
     processor_branch_benchmark::{
         DrainedOutput, FixtureExecution, FixtureProcessor, PlannedProcessor, event_batch,
         event_schema, name, running_domain,
@@ -191,20 +192,45 @@ impl StateUnitBenchmark {
         let mut last = None;
         for _ in 0..batches {
             nervix_primitives::task::consume_budget().await;
-            let (batch, finished) = self.next_batch();
+            let last_row = match &self.unit {
+                MeasuredUnit::Deduplicator { .. } => {
+                    let (root, finished) = AckSet::root();
+                    last = Some(finished);
+                    root
+                }
+                // A relay's state task gets the rows without their acknowledgements.
+                MeasuredUnit::MaterializedRelay { .. } => AckSet::empty(),
+            };
+            let batch = self.next_batch(last_row);
             self.input
                 .broadcast(batch)
                 .await
                 .assured("the unit reads its relay until it is stopped");
-            last = Some(finished);
         }
-        if let Some(last) = last {
-            assert_eq!(last.wait().await, AckOutcome::Ack);
+        match &self.unit {
+            MeasuredUnit::Deduplicator { .. } => {
+                if let Some(last) = last {
+                    assert_eq!(last.wait().await, AckOutcome::Ack);
+                }
+            }
+            MeasuredUnit::MaterializedRelay { .. } => self.until_newest_row_is_kept().await,
         }
     }
 
-    /// The next batch, whose last row completes the returned acknowledgement.
-    fn next_batch(&mut self) -> (RelayRecordBatch, crate::runtime_ack::AckCompletion) {
+    /// Waits until the relay keeps the newest row it was handed. Its state task wakes the readers of
+    /// its records after each batch.
+    async fn until_newest_row_is_kept(&self) {
+        let mut changed =
+            MaterializedStateWait::new(&self.runtime.inner.materialized_state_changed);
+        while !self.took_every_row() {
+            nervix_primitives::task::consume_budget().await;
+            changed.changed().await;
+            changed.register_again();
+        }
+    }
+
+    /// The next batch, whose last row carries `last_row`.
+    fn next_batch(&mut self, last_row: AckSet) -> RelayRecordBatch {
         let first = self.handed;
         let mut ingested = Vec::with_capacity(self.rows.get());
         for _ in 0..self.rows.get() {
@@ -214,10 +240,9 @@ impl StateUnitBenchmark {
                 .checked_add(1)
                 .assured("a measurement hands over fewer than 2^63 rows");
         }
-        let (root, finished) = AckSet::root();
         let mut before_last = self.rows.get() - 1;
-        let mut root = Some(root);
-        let batch = event_batch(
+        let mut last_row = Some(last_row);
+        event_batch(
             &self.schema,
             first,
             ingested,
@@ -227,10 +252,9 @@ impl StateUnitBenchmark {
                     before_last = left;
                     AckSet::empty()
                 }
-                None => root.take().verified("a batch has one last row"),
+                None => last_row.take().verified("a batch has one last row"),
             },
-        );
-        (batch, finished)
+        )
     }
 
     /// Whether the unit did its work with every row it was handed: the deduplicator passed each one

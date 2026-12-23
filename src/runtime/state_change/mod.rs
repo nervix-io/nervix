@@ -79,6 +79,16 @@ impl ChangeTurn {
         self.0.ended.clone().drop_guard()
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the statements that change one unit take turns, page by page",
+            key = "the running unit whose rows the statements change",
+            bound = "one page at a time has the turn, for its own branches, and a page that is \
+                     cut leaves the queue"
+        )
+    )]
     async fn take(&self) -> MutexGuard<'_, ()> {
         self.0.page.lock().await
     }
@@ -350,16 +360,6 @@ impl StateChangeUnit {
 
     /// The unit's turn for one page, in the order the pages came. Until a page has it, the page
     /// holds nothing of the unit, so a scenario can hold a statement there while the unit moves.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            bounded,
-            reason = "the statements that change one unit take turns, page by page",
-            key = "the running unit whose rows the statements change",
-            bound = "one page at a time has the turn, for its own branches, and a page that is \
-                     cut leaves the queue"
-        )
-    )]
     async fn take_turn(&self, stop: &CancellationToken) -> Result<MutexGuard<'_, ()>, PageCut> {
         let turn = async {
             self.runtime

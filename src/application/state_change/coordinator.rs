@@ -665,7 +665,7 @@ impl UnitPart<'_> {
                 schedule: &mut self.schedule,
                 stop: &self.stop,
             };
-            match run.to_its_end(scope).await {
+            match run.carry_out(scope).await {
                 AskedRun::Ended(end) => end,
                 AskedRun::Lost => return AfterRun::StartOver,
                 AskedRun::Unaskable => return AfterRun::Settled(PartEnding::Refused),

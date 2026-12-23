@@ -75,7 +75,7 @@ enum Reachable {
 
 impl PeerRun<'_> {
     /// Has the node carry the run out in the branches of `scope`, and waits for the run's end.
-    pub(super) async fn to_its_end(mut self, scope: StateChangeScope) -> AskedRun {
+    pub(super) async fn carry_out(mut self, scope: StateChangeScope) -> AskedRun {
         loop {
             nervix_primitives::task::consume_budget().await;
             let run = match self.service.inner.interconnect.next_coordination_identity() {

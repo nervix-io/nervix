@@ -202,6 +202,16 @@ pub(in crate::runtime) struct UnitBranches<'a> {
 impl UnitBranches<'_> {
     /// Whether the branch of `key`, which no task runs, has published keys that its next task would
     /// go on with. The state inspection lists those keys too.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "a statement asks what a branch that no task runs has published",
+            key = "one branch of the page the statement looks for",
+            bound = "one short lookup each time the unit looks for the branch, whose guard ends \
+                     before the published keys are read"
+        )
+    )]
     fn left_keys_behind(&self, key: &Option<BranchKey>) -> bool {
         let owner = &self.template.owner;
         let placement = self.runtime.state_placement_for_unit(
@@ -216,16 +226,12 @@ impl UnitBranches<'_> {
         let Ok(placement) = placement else {
             return false;
         };
-        let published = nervix_primitives::expect_lint!(
-            nervix::sync_acquisition,
-            "one short lookup for each branch of a page that no task runs, while a statement \
-             changes the unit",
-            self.runtime
-                .inner
-                .replicated_deduplicator_states
-                .get(&placement),
-        );
-        let published = match published {
+        let published = match self
+            .runtime
+            .inner
+            .replicated_deduplicator_states
+            .get(&placement)
+        {
             Some(published) => published.value().clone(),
             None => return false,
         };
