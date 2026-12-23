@@ -11,6 +11,7 @@ use std::{
     fs::OpenOptions,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    num::NonZeroU16,
     path::{Path, PathBuf},
     str::FromStr,
     time::{Duration, SystemTime},
@@ -3647,7 +3648,30 @@ impl Cluster {
         topic: &str,
         payloads: &[Vec<u8>],
     ) -> io::Result<()> {
-        publish_kafka_payloads(&self.dependencies, topic, payloads).await
+        publish_kafka_payloads(
+            &self.dependencies,
+            topic,
+            payloads,
+            KafkaBurstPlacement::ProducerChoice,
+        )
+        .await
+    }
+
+    /// Publishes every payload through one producer, the first to partition 0, the next to
+    /// partition 1 and so on, starting over after the last of the topic's `partitions`.
+    pub(crate) async fn publish_kafka_payloads_evenly(
+        &self,
+        topic: &str,
+        partitions: NonZeroU16,
+        payloads: &[Vec<u8>],
+    ) -> io::Result<()> {
+        publish_kafka_payloads(
+            &self.dependencies,
+            topic,
+            payloads,
+            KafkaBurstPlacement::InTurn { partitions },
+        )
+        .await
     }
 
     pub(crate) async fn publish_kafka_partition(
@@ -7947,11 +7971,35 @@ async fn publish_kafka_with_headers(
     publish_kafka_record(dependencies, topic, None, payload, &headers).await
 }
 
-/// Publishes every payload through one producer, so the ingestor polls them as one group.
+/// Which partitions of its topic one burst of payloads is published to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KafkaBurstPlacement {
+    /// The producer chooses. It keeps a burst without keys together in one or two partitions.
+    ProducerChoice,
+    /// Each payload goes to the partition after the one before it, over the topic's `partitions`.
+    InTurn { partitions: NonZeroU16 },
+}
+
+impl KafkaBurstPlacement {
+    /// The partition of the burst's payload at `index`, or none when the producer chooses it.
+    fn partition_of(self, index: usize) -> Option<i32> {
+        match self {
+            Self::ProducerChoice => None,
+            Self::InTurn { partitions } => {
+                let turn = index % usize::from(partitions.get());
+                Some(i32::try_from(turn).assured("a turn stays below a 16-bit partition count"))
+            }
+        }
+    }
+}
+
+/// Publishes every payload through one producer, so an ingestor polls a partition's payloads as one
+/// group.
 async fn publish_kafka_payloads(
     dependencies: &DependencyEndpoints,
     topic: &str,
     payloads: &[Vec<u8>],
+    placement: KafkaBurstPlacement,
 ) -> io::Result<()> {
     let mut client_config = kafka_client_config(dependencies)?;
     let producer: FutureProducer = client_config
@@ -7960,12 +8008,13 @@ async fn publish_kafka_payloads(
         .create()
         .map_err(io::Error::other)?;
     let mut deliveries = Vec::with_capacity(payloads.len());
-    for payload in payloads {
+    for (index, payload) in payloads.iter().enumerate() {
         nervix_primitives::task::consume_budget().await;
-        deliveries.push(producer.send(
-            FutureRecord::<(), [u8]>::to(topic).payload(payload.as_slice()),
-            Duration::from_secs(5),
-        ));
+        let mut record = FutureRecord::<(), [u8]>::to(topic).payload(payload.as_slice());
+        if let Some(partition) = placement.partition_of(index) {
+            record = record.partition(partition);
+        }
+        deliveries.push(producer.send(record, Duration::from_secs(5)));
     }
     let results = nervix_primitives::time::timeout(
         Duration::from_secs(10),
