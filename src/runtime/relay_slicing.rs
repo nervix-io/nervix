@@ -309,9 +309,9 @@ mod tests {
     /// Scheduler-independent hang guard for event-driven observations.
     const HANG_GUARD: Duration = Duration::from_secs(30);
 
-    /// A receiver asks for a batch above its receive bound in parts. A part waits for relay memory
-    /// of its own, so the delivery gives its whole body back first: here a part finds room only
-    /// where that body was. A delivery that kept it would wait for room only it could free.
+    /// A receiver asks for a batch above its receive bound in parts. Encoding its rows again waits
+    /// for relay memory, so the delivery gives its whole body back first: here the rows find room
+    /// only where that body was. A delivery that kept it would wait for room only it could free.
     #[nervix_primitives::test]
     async fn a_delivery_in_parts_gives_its_whole_body_back_before_a_part_waits_for_memory() {
         let authority = TestCertificateAuthority::generate();
@@ -394,18 +394,18 @@ mod tests {
             admission: None,
         };
 
-        // A part's encoding charges what its columns occupy, which it shares with the whole batch.
-        // Other work leaves half a body too little for it.
+        // Encoding rows charges at least what their columns occupy, and a part shares the columns
+        // of the whole batch. Other work leaves one byte too little for that.
         let executor = dispatcher.executor();
-        let part_room = rows
+        let room = rows
             .batch()
             .get_array_memory_size()
-            .checked_sub(whole_bytes / 2)
-            .expect("the batch's columns occupy at least what its body takes");
+            .checked_sub(1)
+            .expect("the batch's columns occupy memory");
         let others = executor
             .memory(MemoryClass::Relay)
             .available_bytes()
-            .checked_sub(part_room.arch_into())
+            .checked_sub(room.arch_into())
             .expect("the relay budget holds far more than the batch");
         let others = executor
             .try_reserve(MemoryClass::Relay, others)
