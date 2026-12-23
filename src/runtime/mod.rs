@@ -112,6 +112,7 @@ use nervix_primitives::{
     time::{Instant, sleep, sleep_until, timeout_at},
 };
 use nervix_recovery::{Discarded as _, NoReceiver as _};
+use nervix_revision_installation::RevisionInstallation;
 use nervix_roto::{UdfExecutor, UdfProgram};
 #[cfg(test)]
 use nervix_vm::VmInlineRowLimit;
@@ -181,14 +182,15 @@ use crate::{
         ParametrizedProcessorNodeSpec, ParametrizedProcessorOperationSpec,
         ParametrizedProcessorOutputSpec, ParametrizedProcessorOutputsSpec,
         ParametrizedProcessorSpec, PlannedClusterRevision, PlannedCodec, PlannedCodecWireFormat,
-        PlannedEntryRoute, PlannedRouteParametrization, PlannedSignalingProtocol,
-        PrometheusIngestorStartPlan, PrometheusQueryIngestorStartPlan, PulsarIngestorStartPlan,
-        PulsarTopicIngestorStartPlan, RabbitMqIngestorStartPlan, RabbitMqQueueIngestorStartPlan,
-        RedisIngestorStartPlan, RedisPubSubIngestorStartPlan, ReingestorInputPlan, ReingestorPlan,
-        SqsIngestorStartPlan, SqsQueueIngestorStartPlan, SwapStopOrder, SyslogIngestorStartPlan,
-        SyslogListenerIngestorStartPlan, TransportInputPlan, WasmModulePlan,
-        WebsocketsConnectionIngestorStartPlan, WebsocketsEndpointIngestorStartPlan,
-        WebsocketsIngestorStartPlan, ZeroMqIngestorStartPlan, ZeroMqPullIngestorStartPlan,
+        PlannedDomainChange, PlannedEntryRoute, PlannedRouteParametrization,
+        PlannedSignalingProtocol, PrometheusIngestorStartPlan, PrometheusQueryIngestorStartPlan,
+        PulsarIngestorStartPlan, PulsarTopicIngestorStartPlan, RabbitMqIngestorStartPlan,
+        RabbitMqQueueIngestorStartPlan, RedisIngestorStartPlan, RedisPubSubIngestorStartPlan,
+        ReingestorInputPlan, ReingestorPlan, SqsIngestorStartPlan, SqsQueueIngestorStartPlan,
+        SwapStopOrder, SyslogIngestorStartPlan, SyslogListenerIngestorStartPlan,
+        TransportInputPlan, WasmModulePlan, WebsocketsConnectionIngestorStartPlan,
+        WebsocketsEndpointIngestorStartPlan, WebsocketsIngestorStartPlan, ZeroMqIngestorStartPlan,
+        ZeroMqPullIngestorStartPlan,
     },
     resource::ResourceStore,
     runtime_ack::{
@@ -269,6 +271,10 @@ mod forced_recovery_decision;
 mod generator;
 mod held_batches;
 mod held_rows_journal;
+#[cfg(test)]
+pub(crate) mod hostname_fixtures;
+mod hostname_switch;
+pub(crate) use hostname_switch::HostnameSwitch;
 mod inferencer;
 mod inferencer_admission;
 #[cfg(test)]
@@ -314,6 +320,11 @@ mod materialized_partition_moves;
 mod materialized_read;
 mod materialized_snapshot;
 mod materialized_state;
+mod materialized_unit_watch;
+#[cfg(feature = "benchmarks")]
+#[doc(hidden)]
+pub mod materialized_update_benchmark;
+mod materialized_wait;
 mod message_error;
 mod message_error_arms;
 mod message_error_decode;
@@ -380,6 +391,7 @@ mod relay_transit;
 mod remote_ack_owner;
 mod remote_ack_registrar;
 mod remote_dispatch;
+mod remote_unit_watch;
 mod reorderer;
 mod reorderer_state;
 mod replicated_branch_state;
@@ -588,7 +600,7 @@ use ingest_rate_limit::{
 };
 pub(in crate::runtime) use ingestor_quiesce::{
     BufferedIngestMetadata, BufferedIngestPayload, IngestorQuiesceCause, IngestorQuiesceControl,
-    IngestorQuiesceIntake, MemoryPressurePause,
+    IngestorQuiesceEnd, IngestorQuiesceIntake, MemoryPressurePause,
 };
 use ingestor_quiesce::{
     IngestorInstanceReadiness, IngestorRetryStatus, IngestorStatus, RuntimeReconnectStatus,
@@ -723,7 +735,6 @@ use reorderer::{
 };
 use reorderer_state::{HeldRowSchemas, ReplicatedReordererState};
 pub(crate) use schedule_apply::CommittedRuntimeFacts;
-use schedule_apply::ScheduleApplication;
 use scheduled_node::{
     EmitterTaskBuildDeps, EmitterTaskDeps, ExecutionBuildDeps, PlacedNodeState, PlacementTasks,
     ScheduledNodePlacement, ScheduledNodeTask,

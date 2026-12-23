@@ -80,11 +80,11 @@ cat >"${tmp_dir}/node.log" <<'EOF'
 2026-12-21T10:00:00.000003Z  INFO nervix::runtime::ingestors::connector: stopped ingestor instance domain="chaos_paused" ingestor="chaos_paused_source_copy" connector="http" instance=0
 {"level":"INFO","fields":{"message":"stopped ingestor instance","domain":"chaos_paused","ingestor":"chaos_paused_source","connector":"http","instance":0}}
 EOF
-[[ "$(paused_endpoint_ingestor_events "${tmp_dir}/node.log" 'stopped ingestor instance')" == 2 \
-    && "$(paused_endpoint_ingestor_events "${tmp_dir}/node.log" 'started ingestor instance')" == 1 ]] \
+[[ "$(endpoint_statement_ingestor_events "${tmp_dir}/node.log" 'stopped ingestor instance' chaos_paused_source)" == 2 \
+    && "$(endpoint_statement_ingestor_events "${tmp_dir}/node.log" 'started ingestor instance' chaos_paused_source)" == 1 ]] \
     || fail 'the ingestor restarts in node logs are not counted'
 : >"${tmp_dir}/empty.log"
-[[ "$(paused_endpoint_ingestor_events "${tmp_dir}/empty.log" 'stopped ingestor instance')" == 0 ]] \
+[[ "$(endpoint_statement_ingestor_events "${tmp_dir}/empty.log" 'stopped ingestor instance' chaos_paused_source)" == 0 ]] \
     || fail 'a node log without a restart does not count zero'
 
 # --- The client's posts mode ---------------------------------------------------------------------

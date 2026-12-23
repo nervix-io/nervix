@@ -7,10 +7,14 @@
 
 #[path = "whole_nodes_turmoil/credential_reload.rs"]
 mod credential_reload;
+#[path = "whole_nodes_turmoil/hostname_handover.rs"]
+mod hostname_handover;
 #[path = "common/node_detection.rs"]
 mod node_detection;
 #[path = "common/presented_certificate.rs"]
 mod presented_certificate;
+#[path = "whole_nodes_turmoil/required_wait.rs"]
+mod required_wait;
 #[path = "../crates/interconnect/tests/simulation/runner.rs"]
 mod runner;
 #[path = "../crates/interconnect/tests/simulation/scenario.rs"]
@@ -27,6 +31,7 @@ use std::{
 };
 
 use arrow_array::{Int64Array, RecordBatch, StringArray};
+use hostname_handover::HandoverFault;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_core::{
     Client, CommandOutcome, ConnectOptions, DomainClockEvent, EmitterConsumer, Producer,
@@ -58,6 +63,7 @@ use rcgen::{
     BasicConstraints, Certificate, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
     KeyUsagePurpose, PKCS_RSA_SHA256, SanType,
 };
+use required_wait::RemoteWaitFault;
 use runner::{
     HostSupervisor, NetworkParameters, SemanticTrace, SimulatedEntropy, SimulationBounds,
     SimulationConfig, SimulationError, Topology,
@@ -126,6 +132,36 @@ fn whole_nodes_answer_a_returning_node_from_one_committed_revision_after_snapsho
             .assured("the simulation provisions node directories and certificates")
             .run(run, Check::Registry(RegistryFault::SnapshotCatchUp))
     });
+}
+
+#[test]
+fn whole_nodes_hand_a_hostname_over_whole_on_a_node_that_returns() {
+    for (name, fault, fault_plan) in [
+        (
+            "a returning node hands a hostname over whole behind late progress reports",
+            HandoverFault::LateProgress,
+            "cut a follower off, move a hostname from one domain to another, hold every progress \
+             report and reply of the other follower, heal the partition, and release the reports \
+             once the follower waited behind them",
+        ),
+        (
+            "a returning node hands a hostname over whole while leadership moves",
+            HandoverFault::LeaderChange,
+            "the same, with leadership moved to the other follower before its reports are \
+             released, so that the new leader's own progress ends the wait",
+        ),
+    ] {
+        Scenario {
+            name,
+            fault_plan,
+            seeds: &[41],
+        }
+        .check(configuration, |run| {
+            Fixture::new()
+                .assured("the simulation provisions node directories and certificates")
+                .run(run, Check::Handover(fault))
+        });
+    }
 }
 
 #[test]
@@ -559,6 +595,39 @@ fn whole_nodes_keep_a_branch_on_another_node_until_its_delayed_removal_arrives()
 }
 
 #[test]
+fn whole_nodes_release_a_parked_message_through_its_held_question_across_link_loss_failover_and_moves()
+ {
+    for (fault, plan) in [
+        (
+            RemoteWaitFault::LinkBreak,
+            "break the link between a parked message's node and the owner of its materialized \
+             relay while the owner holds its question, write its row, then mend the link",
+        ),
+        (
+            RemoteWaitFault::OwnerLoss,
+            "crash the owner of a parked message's materialized relay while it holds the \
+             message's question, then write the row once failover names a new owner",
+        ),
+        (
+            RemoteWaitFault::Relocation,
+            "move a parked message's materialized relay to the third node while its owner holds \
+             the message's question, then write the row on the new owner",
+        ),
+    ] {
+        Scenario {
+            name: plan,
+            fault_plan: plan,
+            seeds: &[41],
+        }
+        .check(configuration, |run| {
+            Fixture::new()
+                .assured("the simulation provisions node directories and certificates")
+                .run(run, Check::RemoteWait(fault))
+        });
+    }
+}
+
+#[test]
 fn whole_nodes_name_the_state_no_replica_keeps_when_its_owner_is_lost() {
     Scenario {
         name: "a failover names the records no replica keeps and continues the rows one keeps",
@@ -700,9 +769,11 @@ enum Check {
     FilteredStateTable,
     Retirement(RetirementFault),
     UnreplicatedState,
+    RemoteWait(RemoteWaitFault),
     Listener(ListenerFault),
     ClockAttachment(AttachmentFault),
     Registry(RegistryFault),
+    Handover(HandoverFault),
 }
 
 /// How a follower that crashed catches up again while a read through it waits.
@@ -1002,9 +1073,11 @@ impl Fixture {
             | Check::FilteredStateTable
             | Check::Retirement(_)
             | Check::UnreplicatedState
+            | Check::RemoteWait(_)
             | Check::Listener(_)
             | Check::ClockAttachment(_)
-            | Check::Registry(_) => run.simulate_with_control(setup, move |simulation| {
+            | Check::Registry(_)
+            | Check::Handover(_) => run.simulate_with_control(setup, move |simulation| {
                 if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
                     fault.apply(simulation, &controls);
                     applied
@@ -1084,20 +1157,13 @@ impl Fixture {
             check,
             Check::ReplicaFreshness | Check::RestartedOwnerHistory | Check::FormerOwnerHistory
         ) {
-            // Checkpoints are saved every second until the scenario stops them, and no replica
-            // asks its owner within the scenario, so a replica holds only what its owner offers.
+            // Checkpoints are saved every second until the scenario stops them. A replica never
+            // asks its owner on its own, so it holds only what its owner offers.
             settings.scheduling = nervix_server::application::SchedulingSettings::resolve(Some(1))
                 .map_err(|report| io::Error::other(report.into_error()))?;
             settings.runtime = nervix_server::runtime::RuntimeSettings::resolve(
                 Some(Duration::from_secs(1)),
                 None,
-            )
-            .map_err(|report| io::Error::other(report.into_error()))?;
-            settings.runtime.data_plane = nervix_models::DataPlaneSettings::resolve(
-                nervix_models::DataPlaneSettingOverrides {
-                    replication_poll: Some(Duration::from_secs(3600)),
-                    ..Default::default()
-                },
             )
             .map_err(|report| io::Error::other(report.into_error()))?;
         }
@@ -1278,6 +1344,16 @@ async fn exercise(
             return unreplicated_state_plan(trace, [&first, &second, &third], &faults, &leader)
                 .await;
         }
+        Check::RemoteWait(fault) => {
+            return required_wait::remote_wait_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &leader,
+                fault,
+            )
+            .await;
+        }
         Check::Admission(_) => unreachable!("admission starts the newcomer after the fault"),
         Check::Barrier(fault) => {
             return barrier_fault_plan(
@@ -1303,6 +1379,10 @@ async fn exercise(
         }
         Check::Registry(fault) => {
             return registry_admission_plan(trace, faults, pauses, leader, fault).await;
+        }
+        Check::Handover(fault) => {
+            return hostname_handover::hostname_handover_plan(trace, faults, pauses, leader, fault)
+                .await;
         }
         Check::ClockAttachment(fault) => {
             return clock_attachment_plan(

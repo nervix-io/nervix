@@ -2,7 +2,10 @@ use std::time::Duration;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use nervix_primitives::time::Instant;
-use nervix_server::runtime::{ReplicaCatchUpBenchmark, StateReplicationBenchmark};
+use nervix_server::runtime::{
+    ReplicaCatchUpBenchmark, StateReplicationBenchmark,
+    materialized_update_benchmark::MaterializedUpdateBenchmark,
+};
 
 /// Branches the replica's branch lifecycle names. Installing each of them checks the lifecycle
 /// once.
@@ -54,6 +57,28 @@ fn catch_up_requests(benchmark: &mut ReplicaCatchUpBenchmark) -> usize {
     })
 }
 
+/// The time `iterations` rows of a materialized relay unit take, each either a newer row of the
+/// branch the unit holds or, with `new_branch`, the first row of another branch and its removal.
+fn materialized_updates(iterations: u64, new_branch: bool) -> Duration {
+    let runtime = nervix_primitives::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("benchmark runtime must build");
+    runtime.block_on(async move {
+        let mut benchmark = MaterializedUpdateBenchmark::new().await;
+        let started = Instant::now();
+        for _ in 0..iterations {
+            nervix_primitives::task::consume_budget().await;
+            if new_branch {
+                benchmark.add_and_remove_branch().await;
+            } else {
+                benchmark.update_held_branch().await;
+            }
+        }
+        started.elapsed()
+    })
+}
+
 fn state_replication_benches(criterion: &mut Criterion) {
     let frames = StateReplicationBenchmark::new(0);
     criterion.bench_function("state_replication/acknowledgement_frame", |bencher| {
@@ -95,6 +120,15 @@ fn state_replication_benches(criterion: &mut Criterion) {
         });
     }
     catch_up.finish();
+
+    let mut updates = criterion.benchmark_group("state_replication/materialized_update");
+    updates.bench_function("held_branch_newer_row", |bencher| {
+        bencher.iter_custom(|iterations| materialized_updates(iterations, false));
+    });
+    updates.bench_function("new_branch_first_row_and_removal", |bencher| {
+        bencher.iter_custom(|iterations| materialized_updates(iterations, true));
+    });
+    updates.finish();
 }
 
 criterion_group!(benches, state_replication_benches);

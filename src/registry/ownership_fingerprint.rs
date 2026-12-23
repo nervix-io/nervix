@@ -142,6 +142,11 @@ impl OwnedModels {
         Ok(Self { whole, nodes })
     }
 
+    /// The fingerprint of all of them together, with the topology the leader observed for them.
+    pub(in crate::registry) fn whole(&self) -> &[u8; 32] {
+        &self.whole
+    }
+
     /// The fingerprint of what `node` is declared as, without anything the leader observed for it.
     /// Non-security BLAKE3: identifies a trusted schedule predecessor, not an ownership credential.
     fn definition(identity: &NodeRef, node: &ScheduledNode) -> Result<[u8; 32], serde_json::Error> {

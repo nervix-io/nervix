@@ -2,9 +2,10 @@
 //!
 //! Layer: test harness, outside the product layer order.
 //!
-//! - **Owns.** Bounded installation refusals, installation, preparation and readiness pauses, the
-//!   background reconciliation hold that waits for a domain's stop, and the forced-recovery
-//!   observation that releases a held initial installation.
+//! - **Owns.** Bounded installation refusals, installation, preparation, activation and readiness
+//!   pauses, the pause of an installation between two of its domains, the background
+//!   reconciliation hold that waits for a domain's stop, and the forced-recovery observation that
+//!   releases a held initial installation.
 //! - **Depends on.** The fault harness's shared seam registry, typed node and domain identities and
 //!   pause points, the committed domain status, and governed atomic ordering.
 //! - **Must not know.** Graph construction, schedules, connector drivers, or persisted runtime state.
@@ -81,6 +82,36 @@ impl FaultInjection {
         self.release_command_pause(&CommandPausePoint::RuntimeInstallation(node_id.clone()));
     }
 
+    /// Holds the next runtime installation the node begins once it applied the first domain the
+    /// revision changes, before it applies the next one. Whatever the node serves meanwhile, it
+    /// serves while its installation holds only a part of the revision.
+    pub fn pause_runtime_installation_after_a_domain_on(&self, node_id: ClusterNodeName) {
+        self.arm_command_pause(CommandPausePoint::RuntimeInstallationDomain(node_id));
+    }
+
+    pub async fn wait_for_runtime_installation_domain_pause(&self, node_id: &ClusterNodeName) {
+        self.wait_for_command_pause(&CommandPausePoint::RuntimeInstallationDomain(
+            node_id.clone(),
+        ))
+        .await;
+    }
+
+    pub fn release_runtime_installation_domain_pause(&self, node_id: &ClusterNodeName) {
+        self.release_command_pause(&CommandPausePoint::RuntimeInstallationDomain(
+            node_id.clone(),
+        ));
+    }
+
+    pub(crate) async fn pause_runtime_installation_after_a_domain_if_armed(
+        &self,
+        node_id: &ClusterNodeName,
+    ) {
+        self.pause_command_if_armed(CommandPausePoint::RuntimeInstallationDomain(
+            node_id.clone(),
+        ))
+        .await;
+    }
+
     /// Resume a held initial installation only after forced recovery observes its missing
     /// schedule. The observation precedes release, so the fixture never races two scenario steps
     /// against the recovery budget.
@@ -155,10 +186,10 @@ impl FaultInjection {
         self.inner.background_reconciliation_holds.remove(node_id);
     }
 
-    /// Holds the next rebuild of `domain` a node begins once it has taken the domain's execution
-    /// out of the node, before it ends that execution's tasks, as a teardown slow to end them
-    /// would. The installation that runs the rebuild keeps waiting there until the test releases
-    /// it, unless its caller drops it first.
+    /// Holds the next teardown of `domain` a node begins, a rebuild's or the one of its own stop,
+    /// once it has taken the domain's execution out of the node, before it ends that execution's
+    /// tasks, as a teardown slow to end them would. The installation or the stop that runs the
+    /// teardown keeps waiting there until the test releases it, unless its caller drops it first.
     pub fn pause_domain_teardown(&self, domain: DomainName) {
         self.arm_command_pause(CommandPausePoint::DomainTeardown(domain));
     }
@@ -172,7 +203,7 @@ impl FaultInjection {
         self.release_command_pause(&CommandPausePoint::DomainTeardown(domain.clone()));
     }
 
-    /// Holds the next rebuild of `domain` that `node_id` begins, at the point
+    /// Holds the next teardown of `domain` that `node_id` begins, at the point
     /// [`Self::pause_domain_teardown`] holds any node's, so a test can act on the node it holds.
     pub fn pause_domain_teardown_on(&self, node_id: ClusterNodeName, domain: DomainName) {
         self.arm_command_pause(CommandPausePoint::NodeDomainTeardown {
@@ -225,6 +256,55 @@ impl FaultInjection {
 
     pub fn release_runtime_preparation_pause(&self, node_id: &ClusterNodeName) {
         self.release_command_pause(&CommandPausePoint::RuntimePreparation(node_id.clone()));
+    }
+
+    /// Holds this node before it starts the ingestors of the first runtime revision it applies that
+    /// runs `domain`, as a node whose peers are slow to prepare that revision would wait: the node
+    /// has installed the revision, so a pause the revision ends is over there, and it starts the
+    /// revision's ingestors only once the scenario releases it.
+    pub fn pause_runtime_activation_on(&self, node_id: ClusterNodeName, domain: DomainName) {
+        self.arm_command_pause(CommandPausePoint::RuntimeActivation {
+            node: node_id,
+            domain,
+        });
+    }
+
+    pub async fn wait_for_runtime_activation_pause(
+        &self,
+        node_id: &ClusterNodeName,
+        domain: &DomainName,
+    ) {
+        self.wait_for_command_pause(&CommandPausePoint::RuntimeActivation {
+            node: node_id.clone(),
+            domain: domain.clone(),
+        })
+        .await;
+    }
+
+    pub fn release_runtime_activation_pause(&self, node_id: &ClusterNodeName, domain: &DomainName) {
+        self.release_command_pause(&CommandPausePoint::RuntimeActivation {
+            node: node_id.clone(),
+            domain: domain.clone(),
+        });
+    }
+
+    /// Holds the start of a revision's ingestors on this node while a scenario holds it for one of
+    /// the revision's running domains.
+    pub(crate) async fn pause_runtime_activation_if_armed(
+        &self,
+        node_id: &ClusterNodeName,
+        domains: &BTreeMap<DomainName, DomainState>,
+    ) {
+        for (domain, state) in domains {
+            nervix_primitives::task::consume_budget().await;
+            if let DomainStatus::Running = state.status {
+                self.pause_command_if_armed(CommandPausePoint::RuntimeActivation {
+                    node: node_id.clone(),
+                    domain: domain.clone(),
+                })
+                .await;
+            }
+        }
     }
 
     /// Holds this node's readiness for the first runtime revision it applies that runs `domain`,

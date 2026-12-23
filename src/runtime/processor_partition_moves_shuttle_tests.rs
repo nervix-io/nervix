@@ -31,11 +31,12 @@ use nervix_primitives::sync::mpsc;
 use super::*;
 use crate::{
     runtime::{
-        NodeQuiesceWorkGuard, RelayPartitioning, RelayRecordBatch, ScheduledStateAssignment,
-        ScheduledStateIdentity,
+        DomainRoutingSnapshot, NodeQuiesceWorkGuard, RelayPartitioning, RelayRecordBatch,
+        ScheduledStateAssignment, ScheduledStateIdentity,
         test_fixtures::{
-            domain, install_unpaced_test_domain, junction_branch_template, named,
-            string_branch_key, test_schema,
+            domain, install_test_domain_revision, install_unpaced_test_domain,
+            junction_branch_template, named, place_test_units, string_branch_key,
+            test_execution_revision, test_schema,
         },
     },
     runtime_ack::AckSet,
@@ -89,6 +90,21 @@ impl ClaimantUnit {
         let mut template = junction_branch_template("route_orders", "orders");
         template.owner = NodeUnitRef::new(template.owner.node.clone(), CLAIMANT);
         template.partition_transition = Some(transition.clone());
+        // Every unit of the junction runs on this node, so each claim task finds the owner of the
+        // unit it asks; with no interconnect in the model, its request then fails at once.
+        let mut revision = test_execution_revision(&domain, Vec::new());
+        place_test_units(
+            &mut revision,
+            &template.owner.node,
+            (0..8).map(Unit::partition),
+            &named("node-1"),
+        );
+        install_test_domain_revision(
+            &runtime,
+            &domain,
+            revision,
+            DomainRoutingSnapshot::default(),
+        );
         runtime.publish_unit_state_assignment(
             DomainNodeUnitRef::new(
                 DomainNodeRef::node_in(

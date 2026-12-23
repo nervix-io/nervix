@@ -25,7 +25,7 @@ use crate::{
     sync::{
         AtomicWaker, Notify,
         atomic::{AtomicBool, Ordering},
-        watch,
+        broadcast, watch,
     },
     thread,
 };
@@ -204,6 +204,76 @@ fn shuttle_reaches_a_send_between_a_read_and_the_subscription() {
 #[test]
 fn shuttle_subscribing_before_reading_never_misses_a_send() {
     shuttle::check_dfs(subscribe_then_read, None);
+}
+
+/// Some state, and the channel its publisher announces the change on.
+struct Announced {
+    done: AtomicBool,
+    changes: broadcast::Sender<u8>,
+}
+
+impl Announced {
+    fn new() -> Arc<Self> {
+        let (changes, _) = broadcast::channel(1);
+        Arc::new(Self {
+            done: AtomicBool::new(false),
+            changes,
+        })
+    }
+
+    /// Changes the state and announces it. The thread returns whether anybody had subscribed.
+    fn start_publisher(self: &Arc<Self>) -> thread::JoinHandle<bool> {
+        let announced = Arc::clone(self);
+        thread::spawn(move || {
+            announced.done.store(true, Ordering::SeqCst);
+            announced.changes.send(1).is_ok()
+        })
+    }
+}
+
+fn read_then_subscribe_to_announcements() {
+    let announced = Announced::new();
+    let publisher = announced.start_publisher();
+    block_on(async {
+        let done = announced.done.load(Ordering::SeqCst);
+        let mut changes = announced.changes.subscribe();
+        if !done {
+            changes
+                .recv()
+                .await
+                .assured("the announced state holds its sender");
+        }
+    });
+    publisher.join().assured(PUBLISHER_JOINS);
+}
+
+fn subscribe_to_announcements_then_read() {
+    let announced = Announced::new();
+    let publisher = announced.start_publisher();
+    block_on(async {
+        let mut changes = announced.changes.subscribe();
+        let done = announced.done.load(Ordering::SeqCst);
+        if !done {
+            changes
+                .recv()
+                .await
+                .assured("the announced state holds its sender");
+        }
+    });
+    publisher.join().assured(PUBLISHER_JOINS);
+}
+
+#[test]
+fn shuttle_reaches_a_broadcast_between_a_read_and_the_subscription() {
+    assert!(
+        some_schedule_deadlocks(read_then_subscribe_to_announcements),
+        "a receiver that subscribes after it reads must miss a broadcast in some schedule"
+    );
+}
+
+#[test]
+fn shuttle_subscribing_before_reading_never_misses_a_broadcast() {
+    shuttle::check_dfs(subscribe_to_announcements_then_read, None);
 }
 
 fn read_then_mark_seen() {

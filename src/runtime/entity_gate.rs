@@ -1510,6 +1510,16 @@ impl Runtime {
                 let engagement = operation.clone();
                 let stopping = self.inner.entity_gate_tasks.stopping();
                 drop(self.inner.entity_gate_tasks.spawn(async move {
+                    // What the domain runs on only for a hostname it gave up ends before a relay
+                    // closes for a statement that rewires the domain. It ends whole, also when this
+                    // runtime stops meanwhile.
+                    match scope.purpose {
+                        EntityGatePurpose::ModelAlteration | EntityGatePurpose::PartitionChange => {
+                            runtime.end_released_ingestors(&scope.domain).await;
+                        }
+                        EntityGatePurpose::OwnershipHandoff
+                        | EntityGatePurpose::WasmStateReset(_) => {}
+                    }
                     let completion = runtime.clone().complete_entity_gate_engagement(
                         coordination.clone(),
                         scope,
@@ -2188,11 +2198,14 @@ impl Runtime {
                 ),
                 quiesced.unit,
             );
-            if !ingestors.contains_key(&key)
+            // The quiesce of an endpoint's ingestor ends with the ingestor. The hold can end first,
+            // at its deadline, and what the quiesce kept until then is the next copy's to deliver.
+            if !quiesced.control.outlives_its_copies()
+                && !ingestors.contains_key(&key)
                 && let Some((_, control)) = ingestor_quiescence
                     .remove_if(&key, |_, current| Arc::ptr_eq(current, &quiesced.control))
             {
-                control.terminate();
+                control.terminate(IngestorQuiesceEnd::Stopped);
             }
         }
         hold.gates.release();

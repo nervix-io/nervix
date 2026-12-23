@@ -10,17 +10,23 @@
     nervix::layer(harness, reason = "checks the production endpoint request window")
 )]
 
-use std::future::pending;
+use std::{collections::BTreeMap, future::pending};
 
+use ahash::HashMap;
 use nervix_model_harness::shuttle::check_interleavings;
-use nervix_models::{DomainName, DomainNodeRef, IngestorName, ModelKind};
+use nervix_models::{DomainName, DomainNodeRef, EndpointType, IngestorName, ModelKind};
 use nervix_primitives::{
     sync::{Arc, oneshot},
     task::spawn,
 };
 
 use super::*;
-use crate::runtime::{HttpRouteKey, RoutedEndpoint, endpoint_route_table::EndpointIntakeRoutes};
+use crate::runtime::{
+    HttpRouteKey, RoutedEndpoint,
+    endpoint_route_table::{
+        DomainRoutes, EndpointIntakeRoutes, RevisionRoutes, RouteVisibility, SeatAdmission,
+    },
+};
 
 const JOIN: &str = "a panicking check task fails its Shuttle execution";
 
@@ -118,16 +124,25 @@ fn ending_a_retained_intake_resolves_its_held_response_and_preserves_replacement
             host: "edge.example.com".to_owned(),
             path: "/events".to_owned(),
         };
-        routes.replace_domain(
-            &domain,
-            vec![(
+        let declared = DomainRoutes {
+            visibility: RouteVisibility::Published,
+            definitions: HashMap::from_iter([(
                 key.clone(),
                 RoutedEndpoint {
                     kind: nervix_models::EndpointKind::Http,
                 },
-            )],
+            )]),
+        };
+        routes.install_revision(&RevisionRoutes {
+            domains: BTreeMap::from([(domain.clone(), declared)]),
+            ..RevisionRoutes::default()
+        });
+        let binding = routes.bind(
+            identity.clone(),
+            (),
+            EndpointReplies::Acknowledged,
+            std::slice::from_ref(&key),
         );
-        let binding = routes.bind(identity.clone(), (), std::slice::from_ref(&key));
         let retained = routes
             .resolve(&key.host, &key.path)
             .into_route()
@@ -136,8 +151,12 @@ fn ending_a_retained_intake_resolves_its_held_response_and_preserves_replacement
         let held_window = window.clone();
         let (started, is_started) = oneshot::channel();
         let response = spawn(async move {
+            let SeatAdmission::Through(lease) = retained.seats()[0].lease(EndpointType::Http)
+            else {
+                panic!("the bound source takes the request");
+            };
             held_window
-                .run_until(retained.bindings()[0].interrupted(), pending(), async {
+                .run_until(lease.interrupted(), pending(), async {
                     started.send(()).assured("the observer waits for admission");
                     pending::<EndpointRequestOutcome>().await
                 })
@@ -146,20 +165,25 @@ fn ending_a_retained_intake_resolves_its_held_response_and_preserves_replacement
         is_started
             .await
             .assured("the response is held by the exact source lifetime");
-        let replacement = routes.bind(identity, (), std::slice::from_ref(&key));
+        let replacement = routes.bind(
+            identity,
+            (),
+            EndpointReplies::Acknowledged,
+            std::slice::from_ref(&key),
+        );
         binding.interrupt();
-        routes.unbind(&binding, std::slice::from_ref(&key));
+        routes.unbind(&binding);
         assert_eq!(
             response.await.assured(JOIN),
             EndpointRequestOutcome::Interrupted
         );
         assert_eq!(window.available_slots(), 1);
-        assert!(replacement.intake().is_some());
+        assert!(replacement.admits());
         let current = routes
             .resolve(&key.host, &key.path)
             .into_route()
             .assured("the replacement remains bound");
-        assert_eq!(current.bindings().len(), 1);
+        assert_eq!(current.seats().len(), 1);
     });
 }
 
@@ -289,7 +313,9 @@ fn shuttle_endpoint_intake_stop_wakes_a_held_response_without_waiting_for_ingest
 
 fn every_binding_starts_before_a_shared_request_waits_for_acknowledgements() {
     shuttle::future::block_on(async {
-        use crate::runtime::endpoint::{EndpointDispatchOutcome, dispatch_endpoint_bindings};
+        use crate::runtime::endpoint::{
+            EndpointDispatchOutcome, EndpointShare, dispatch_endpoint_bindings,
+        };
         let first_window = window(1);
         let second_window = window(1);
         let (first_started, first_is_started) = oneshot::channel();
@@ -313,27 +339,30 @@ fn every_binding_starts_before_a_shared_request_waits_for_acknowledgements() {
             ),
         ];
         let response = spawn(async move {
-            dispatch_endpoint_bindings(bindings.into_iter().map(
-                |(window, started, acknowledged, done)| async move {
-                    let outcome = window
-                        .run_until(pending(), pending(), async {
-                            started
-                                .send(())
-                                .assured("the observer waits for both admissions");
-                            acknowledged
-                                .await
-                                .assured("each consumer explicitly acknowledges");
-                            EndpointRequestOutcome::Completed
+            dispatch_endpoint_bindings(
+                EndpointType::Http,
+                bindings
+                    .into_iter()
+                    .map(|(window, started, acknowledged, done)| async move {
+                        let outcome = window
+                            .run_until(pending(), pending(), async {
+                                started
+                                    .send(())
+                                    .assured("the observer waits for both admissions");
+                                acknowledged
+                                    .await
+                                    .assured("each consumer explicitly acknowledges");
+                                EndpointRequestOutcome::Completed
+                            })
+                            .await;
+                        done.send(())
+                            .assured("the observer waits for each permit release");
+                        EndpointShare::from(EndpointRequestReply {
+                            outcome,
+                            retry_after: window.retry_after,
                         })
-                        .await;
-                    done.send(())
-                        .assured("the observer waits for each permit release");
-                    EndpointDispatchOutcome::Ack(EndpointRequestReply {
-                        outcome,
-                        retry_after: window.retry_after,
-                    })
-                },
-            ))
+                    }),
+            )
             .await
         });
         first_is_started

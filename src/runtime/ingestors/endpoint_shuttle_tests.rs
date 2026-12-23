@@ -35,7 +35,11 @@ use super::{
     },
     *,
 };
-use crate::runtime::{endpoint::RoutedEndpoint, test_fixtures::let_the_raced_work_go_on};
+use crate::runtime::{
+    endpoint::RoutedEndpoint,
+    endpoint_route_table::{DomainRoutes, RevisionRoutes, RouteVisibility},
+    test_fixtures::let_the_raced_work_go_on,
+};
 
 const HOST: &str = "edge.example.com";
 const PATH: &str = "/events";
@@ -104,15 +108,21 @@ impl RoutedIngestor {
             host: HOST.to_string(),
             path: PATH.to_string(),
         };
-        node.runtime.inner.endpoint_intake_routes.replace_domain(
-            &node.domain,
-            vec![(
-                key.clone(),
-                RoutedEndpoint {
-                    kind: nervix_models::EndpointKind::Http,
-                },
-            )],
+        let endpoint = RoutedEndpoint {
+            kind: nervix_models::EndpointKind::Http,
+        };
+        let mut published = RevisionRoutes::default();
+        published.domains.insert(
+            node.domain.clone(),
+            DomainRoutes {
+                visibility: RouteVisibility::Published,
+                definitions: [(key.clone(), endpoint)].into_iter().collect(),
+            },
         );
+        node.runtime
+            .inner
+            .endpoint_intake_routes
+            .install_revision(&published);
         let quiesce = node.quiesce(IngestQuiesceMode::EndpointBuffer {
             max_size: "1MiB".to_string(),
             response: EndpointPauseResponse::AfterResume,
@@ -204,7 +214,12 @@ fn a_stop_meets_a_request(mode: EndpointRequestPlan, arrives: Arrives) {
 
         // The stop's teardown ends the quiesce, which answers a request it still keeps.
         let ingestor = node.ingestor();
-        runtime.remove_ingestor_quiescence(&domain, &ingestor.name, ingestor.unit);
+        runtime.remove_ingestor_quiescence(
+            &domain,
+            &ingestor.name,
+            ingestor.unit,
+            IngestorQuiesceEnd::Stopped,
+        );
         let mut late = Vec::new();
         let answer = loop {
             nervix_primitives::task::consume_budget().await;
@@ -258,8 +273,12 @@ fn an_enforced_stop_meets_a_request(mode: EndpointRequestPlan, arrives: Arrives)
             .await;
         // The teardown ends the quiesce last, which answers a request it still keeps.
         let ingestor = node.ingestor();
-        node.runtime
-            .remove_ingestor_quiescence(&node.domain, &ingestor.name, ingestor.unit);
+        node.runtime.remove_ingestor_quiescence(
+            &node.domain,
+            &ingestor.name,
+            ingestor.unit,
+            IngestorQuiesceEnd::Stopped,
+        );
         let answer = request.await.assured(JOIN);
 
         let cut_or_kept_out = match answer {

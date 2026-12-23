@@ -309,7 +309,10 @@ Runtime activation has two explicit phases. First, every required node applies t
 models, schedules, clocks, resource bindings, and stopped or running lifecycle state and reports
 `prepared` for that revision. Only after the preparation barrier may running-domain ingestors and
 listeners start. Each node then reports `ready`, and success waits for the readiness barrier. This
-prevents an ingestor from publishing into a peer that still has the preceding graph.
+prevents an ingestor from publishing into a peer that still has the preceding graph. A hostname that
+the revision passes from one domain to another stays with its previous owner through the first phase.
+Each node hands it over at the start of the second, once the next owner's ingestors run there
+([Hostnames That Pass Between Domains](./execution-plans.md#hostnames-that-pass-between-domains)).
 
 A command whose committed change waits for every live node waits in rounds: `START`, the applying
 step of a committed transaction and the visibility of the transaction's finished outcome. Each
@@ -480,7 +483,9 @@ tasks at once; one whose `CANCEL AFTER` acts fails with the cancelled answer. Se
 Domain](./domains-and-time.md#stopping-a-domain).
 A `DROP` of an entity that runs on nodes, alone or in a committed transaction, waits for the
 revision that drops it to be applied on the live nodes, then collects what each live node
-discarded as it destroyed the entity. The answer names a node as not reporting if it missed the
+discarded as it destroyed the entity. A node that still answers a hostname through a dropped
+ingestor, until another domain's ingestors take the hostname over, has not applied the drop yet. The
+answer names a node as not reporting if it missed the
 domain drain deadline, left or restarted, or replaced the earlier collected report during a later
 drop. For each dropped entity, the text and typed drop report say what was discarded and that its
 state was removed. The durable command record keeps both. A step that drops an entity and creates

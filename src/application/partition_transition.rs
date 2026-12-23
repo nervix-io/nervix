@@ -4,7 +4,8 @@
 //!
 //! Layer: control plane.
 //!
-//! - **Owns.** The interconnect handler for partition-transition requests, the gathering of each
+//! - **Owns.** The interconnect handlers for partition-transition requests and for a peer's held
+//!   question about the holdings of units this node owns, the gathering of each
 //!   unit's move counts from every node owning a unit of a parametrizer's keyed entities,
 //!   `DESCRIBE PARAMETRIZER` with those counts, and the leader's retirement of a transition once
 //!   every node that runs its units answered that they hold nothing outside their partition.
@@ -31,9 +32,9 @@ use error_stack::{Report, ResultExt as _};
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use meticulous::OptionExt as _;
 use nervix_interconnect::{
-    BranchClaimRequest, PartitionHoldingsRequest, PartitionHoldingsResponse,
-    PartitionTransitionRequest, PartitionTransitionResponse, StateClaimRequest,
-    UnitPartitionHoldings,
+    BranchClaimRequest, PartitionHoldingsAwaitedRequest, PartitionHoldingsRequest,
+    PartitionHoldingsResponse, PartitionTransitionRequest, PartitionTransitionResponse,
+    StateClaimRequest, UnitPartitionHoldings,
 };
 use nervix_models::{
     BranchShares, ClusterNodeName, CreateParametrizer, DescribeParametrizer, DomainName,
@@ -526,7 +527,8 @@ impl SessionServiceImpl {
     /// Answers a peer's partition-transition requests from this node's runtime: a holder's
     /// release or forget of one key and a catalog page of the keys one unit holds for a claimant,
     /// both for a parametrizer's keys and for the state processors and relays keep for them, and
-    /// the holdings of every unit of a parametrizer this node owns.
+    /// the holdings of every unit of a parametrizer this node owns. A peer's held question about
+    /// the holdings of units this node owns is answered once one of them changes.
     pub(super) fn register_partition_transition_handler(
         &self,
     ) -> error_stack::Result<(), AppError> {
@@ -559,6 +561,20 @@ impl SessionServiceImpl {
                             request.epoch,
                         ),
                     }
+                }
+            })
+            .change_context(AppError::RegisterInterconnectRequestHandler)?;
+        let holdings_awaited_service = self.clone();
+        self.inner
+            .interconnect
+            .register_handler::<PartitionHoldingsAwaitedRequest, _, _>(move |_context, request| {
+                let service = holdings_awaited_service.clone();
+                async move {
+                    service
+                        .inner
+                        .runtime
+                        .partition_holdings_changed(request)
+                        .await
                 }
             })
             .change_context(AppError::RegisterInterconnectRequestHandler)

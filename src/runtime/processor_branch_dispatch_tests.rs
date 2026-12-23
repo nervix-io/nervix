@@ -48,6 +48,7 @@ async fn report_of_dispatched_input(
     )
     .expect("one test row forms a relay batch");
 
+    let (_domain, stop) = watch::channel(false);
     dispatch_processor_node_input(
         ProcessorNodeDispatchContext {
             runtime_handle: runtime,
@@ -55,6 +56,7 @@ async fn report_of_dispatched_input(
             template: &template,
             domain_clock,
             held_rows: &continuing_held_rows(),
+            stop: &stop,
         },
         instances,
         input_relay,

@@ -168,9 +168,6 @@ macro_rules! setting_name {
     (branch_expiration_scan) => {
         "runtime-branch-expiration-scan"
     };
-    (replication_poll) => {
-        "runtime-replication-poll"
-    };
     (relay_memory_recheck) => {
         "runtime-relay-memory-recheck"
     };
@@ -230,8 +227,6 @@ runtime_capabilities! {
     reconnect_max: RuntimeReconnectMax(Duration) = Duration::from_secs(30) => duration,
     /// Cadence of branch lifetime expiration scans.
     branch_expiration_scan: RuntimeBranchExpirationScan(Duration) = Duration::from_secs(30) => duration,
-    /// Cadence of the `REQUIRED WAIT` rechecks of held batches.
-    replication_poll: RuntimeReplicationPoll(Duration) = Duration::from_secs(1) => duration,
     /// Delay before a held relay delivery checks for room again.
     relay_memory_recheck: RuntimeRelayMemoryRecheck(Duration) = Duration::from_millis(10) => duration,
     /// How often a changed runtime state's newest version reaches its replicas: the most often a branch publishes its state and a node's metric totals are offered.
