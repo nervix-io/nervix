@@ -25,12 +25,12 @@
     )
 )]
 
-use nervix_primitives::task::TaskTrackerToken;
+use nervix_primitives::{sync::blocking, task::TaskTrackerToken};
 
 use super::{
     relay_binding::UnitBranches,
     relay_channel::RelayDispatchPermit,
-    relay_readers::{ReaderInbox, RelayRuntimeFanIn, UnreadBatch},
+    relay_readers::{KeptReaders, ReaderEnd, ReaderInbox, RelayRuntimeFanIn, UnreadBatch},
     *,
 };
 use crate::runtime_drain_count::DrainCount;
@@ -307,10 +307,16 @@ impl RelayUnit {
         }
     }
 
-    /// Ends every wait and delivery that follows the unit's routes, because the relay ends here. The
-    /// owner's route stays installed: a sender that sees it end and still finds it knows why.
-    pub(super) fn end_routes(&self) {
+    /// Ends every wait and delivery that follows the route to the unit's owner, because the relay
+    /// ends here. The route stays installed: a sender that sees it end and still finds it knows why.
+    pub(super) fn end_owner_route(&self) {
         self.owner.load().end.end(RouteChange::Planned);
+    }
+
+    /// Ends the route to the unit's owner and every route to its readers elsewhere, because the
+    /// relay ends here.
+    pub(super) fn end_routes(&self) {
+        self.end_owner_route();
         let ended = self.remote.swap(StdArc::new(RemoteReaders::default()));
         for route in ended.routes.values() {
             route.withdraw(RouteChange::Planned);
@@ -409,11 +415,18 @@ impl RelayUnit {
 
 /// The runtime readers registered for one relay, or for one of its units, on this node.
 ///
-/// A reader is known by its graph node. Its registration is its inbox: whatever is handed over
-/// while no task reads waits there for the task that attaches next, so replacing a reader's task
-/// loses nothing and refuses nothing.
-#[derive(Debug, Default)]
-pub(super) struct LocalReaders(ArcSwap<ReaderList>);
+/// A reader is known by its graph node, and its registration is its inbox. A registration lives for
+/// as long as somebody holds an end of it, so a change that holds it while it replaces the reader's
+/// task loses nothing and refuses nothing: what is handed over meanwhile waits for the task that
+/// attaches next. A reader that nobody holds any more stays listed until the change that knows
+/// about it withdraws it, and refuses what is sent to it until then.
+#[derive(Debug)]
+pub(super) struct LocalReaders {
+    list: ArcSwap<ReaderList>,
+    /// Held while the list changes. A change attaches to a registration or ends one, which it must
+    /// do once however many changes meet.
+    changing: blocking::Mutex<()>,
+}
 
 /// One version of the registrations.
 #[derive(Debug, Clone, Default)]
@@ -446,7 +459,10 @@ impl ReaderList {
 
     /// Whether `node` reads here, or did until a drop destroyed it.
     pub(super) fn knows(&self, node: &NodeRef) -> bool {
-        self.readers.contains_key(node) || self.was_dropped(node)
+        match self.readers.get(node) {
+            Some(reader) => !reader.inbox.is_gone(),
+            None => self.was_dropped(node),
+        }
     }
 
     /// How each reader answers the batches it takes.
@@ -460,87 +476,108 @@ impl ReaderList {
 }
 
 impl LocalReaders {
-    pub(super) fn load(&self) -> StdArc<ReaderList> {
-        self.0.load_full()
+    fn new() -> Self {
+        Self {
+            list: ArcSwap::from_pointee(ReaderList::default()),
+            changing: blocking::Mutex::new(()),
+        }
     }
 
-    /// Registers `node` as a reader in `mode`. A node that is registered already keeps its inbox and
-    /// what is in it, in whichever mode it goes on.
+    pub(super) fn load(&self) -> StdArc<ReaderList> {
+        self.list.load_full()
+    }
+
+    /// Registers `node` as a reader in `mode`. A node whose registration somebody holds keeps it and
+    /// what is in it, in whichever mode it goes on. One whose registration ended starts anew.
     pub(super) fn register(
         &self,
         node: &NodeRef,
         mode: AckMode,
         unread: &Arc<DrainCount>,
     ) -> RelayRuntimeFanIn {
-        let fresh = ReaderInbox::new(unread.clone());
-        let before = self.0.rcu(|list| {
-            let mut next = list.as_ref().clone();
-            let inbox = match list.readers.get(node) {
-                Some(reader) => reader.inbox.clone(),
-                None => fresh.clone(),
-            };
-            next.readers
-                .insert(node.clone(), LocalReader { mode, inbox });
-            next.dropped.remove(node);
-            next
-        });
-        let inbox = match before.readers.get(node) {
-            Some(reader) => reader.inbox.clone(),
-            None => fresh,
+        let _changing = self.changing.lock();
+        let mut next = self.load().as_ref().clone();
+        let held = match next.readers.get(node) {
+            Some(reader) => RelayRuntimeFanIn::attach(&reader.inbox),
+            None => None,
         };
-        RelayRuntimeFanIn::new(inbox)
+        let reader = match held {
+            Some(reader) => reader,
+            None => RelayRuntimeFanIn::new(unread.clone()),
+        };
+        next.readers.insert(
+            node.clone(),
+            LocalReader {
+                mode,
+                inbox: reader.registration().clone(),
+            },
+        );
+        next.dropped.remove(node);
+        self.list.store(StdArc::new(next));
+        reader
     }
 
-    /// Withdraws `node`'s registration and gives back what it has not taken.
+    /// Withdraws `node`'s registration, which ends as `end` says, and gives back what the reader has
+    /// not taken.
     ///
     /// The list without it is published first. A publication that still read the earlier list finds
-    /// the inbox ended and releases the reader's share as done.
-    pub(super) fn withdraw(&self, node: &NodeRef) -> Vec<UnreadBatch> {
-        self.take_out(node, |_| {})
-    }
-
-    /// As [`Self::withdraw`], for a reader a `DROP` destroys.
-    pub(super) fn withdraw_dropped(&self, node: &NodeRef) -> Vec<UnreadBatch> {
-        self.take_out(node, |list| {
-            list.dropped.insert(node.clone());
-        })
-    }
-
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(reason = "one synchronous change of the list that is being published")
-    )]
-    fn take_out(&self, node: &NodeRef, record: impl Fn(&mut ReaderList)) -> Vec<UnreadBatch> {
-        let before = self.0.rcu(|list| {
-            let mut next = list.as_ref().clone();
-            next.readers.remove(node);
-            record(&mut next);
-            next
-        });
-        match before.readers.get(node) {
-            Some(reader) => reader.inbox.end_and_take_unread(),
+    /// the registration ended, and answers the reader's share as that end says.
+    pub(super) fn withdraw(&self, node: &NodeRef, end: ReaderEnd) -> Vec<UnreadBatch> {
+        let withdrawn = {
+            let _changing = self.changing.lock();
+            let mut next = self.load().as_ref().clone();
+            let withdrawn = next.readers.remove(node);
+            match end {
+                ReaderEnd::Gone => {}
+                ReaderEnd::Dropped => {
+                    next.dropped.insert(node.clone());
+                }
+            }
+            self.list.store(StdArc::new(next));
+            withdrawn
+        };
+        match withdrawn {
+            Some(reader) => reader.inbox.end(end),
             None => Vec::new(),
         }
     }
 
-    /// Replaces the whole list with none, for an execution that ended with its readers.
-    pub(super) fn clear(&self) -> Vec<UnreadBatch> {
-        let before = self.0.swap(StdArc::new(ReaderList::default()));
+    /// Withdraws every registration, for an execution that ended with its readers as `end` says.
+    pub(super) fn clear(&self, end: ReaderEnd) -> Vec<UnreadBatch> {
+        let withdrawn = {
+            let _changing = self.changing.lock();
+            let withdrawn = self.load();
+            self.list.store(StdArc::new(ReaderList::default()));
+            withdrawn
+        };
         let mut unread = Vec::new();
-        for reader in before.readers.values() {
-            unread.extend(reader.inbox.end_and_take_unread());
+        for reader in withdrawn.readers.values() {
+            unread.extend(reader.inbox.end(end));
         }
         unread
     }
 
+    /// Holds every registration listed here in `kept`, for a change that replaces readers.
+    pub(super) fn keep(&self, kept: &mut KeptReaders) {
+        for reader in self.load().readers.values() {
+            kept.keep(&reader.inbox);
+        }
+    }
+
     pub(super) fn unread_len(&self) -> usize {
         let mut unread = 0_usize;
-        for reader in self.0.load().readers.values() {
+        for reader in self.load().readers.values() {
             unread = unread
                 .checked_add(reader.inbox.backlog().len())
                 .assured("the count totals batches this node already holds in memory");
         }
         unread
+    }
+}
+
+impl Default for LocalReaders {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

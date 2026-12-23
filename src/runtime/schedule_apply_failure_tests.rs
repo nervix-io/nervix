@@ -30,7 +30,10 @@ use nervix_primitives::{
 };
 use nonzero_ext::nonzero;
 
-use super::{entity_swap::EntitySwapContext, entity_swap_restore::EntitySwapJournal, *};
+use super::{
+    entity_swap::EntitySwapContext, entity_swap_restore::EntitySwapJournal,
+    relay_readers::KeptReaders, *,
+};
 
 /// One deduplicator between two unparametrized relays of one schema.
 fn deduplicating_revision(domain: &DomainName) -> Arc<ExecutionRevision> {
@@ -275,7 +278,7 @@ async fn a_reassignment_names_the_execution_or_the_node_it_cannot_find() {
             context,
             std::slice::from_ref(&absent),
             &std::collections::BTreeSet::new(),
-            &mut EntitySwapJournal::new(None),
+            &mut EntitySwapJournal::new(None, KeptReaders::default()),
         )
         .await
         .expect_err("a reassignment needs the installed execution");
@@ -298,7 +301,7 @@ async fn a_reassignment_names_the_execution_or_the_node_it_cannot_find() {
             context,
             std::slice::from_ref(&absent),
             &std::collections::BTreeSet::new(),
-            &mut EntitySwapJournal::new(None),
+            &mut EntitySwapJournal::new(None, KeptReaders::default()),
         )
         .await
         .expect_err("a reassigned node its revision does not plan cannot be placed");

@@ -3,7 +3,8 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Races of senders, deliveries and a branch's runs with the change or the end of the route
-//!   they follow, of one lifetime of a branch with the next, and of a part's uses with its end.
+//!   they follow, of one lifetime of a branch with the next, of a part's uses with its end, and of
+//!   what a part takes with the relay's stop.
 //! - **Depends on.** The production relay part, unit and routes, and the primitive and model
 //!   boundaries.
 //! - **Must not know.** Sockets, gates, graph scheduling or who decides that a branch exists.
@@ -25,10 +26,10 @@ use nervix_model_harness::shuttle::check_interleavings;
 use nervix_primitives::{sync::atomic::AtomicBool, thread};
 
 use super::{
-    tests::{Stored, part_of, read_on, store, undivided_unit},
+    tests::{Stored, part_of, read_on, store, store_from, undivided_unit},
     *,
 };
-use crate::runtime_ack::AckOutcome;
+use crate::runtime_ack::{AckCompletion, AckOutcome};
 
 const JOINS: &str = "Shuttle fails an execution when a model thread panics";
 
@@ -333,6 +334,61 @@ fn shuttle_a_relay_that_ends_answers_every_batch_and_ends_every_run() {
                 let outcome = source.wait().await;
                 assert_eq!(outcome == AckOutcome::Ack, taken.contains(&value));
             }
+        });
+    });
+}
+
+/// A relay takes nothing more from some point on while a sender stores two batches for another node
+/// and their run delivers. The run delivers exactly the batches the part took, in their order, and
+/// each of their sources hears so.
+#[test]
+fn shuttle_a_part_that_stops_taking_still_delivers_every_batch_it_took() {
+    struct Accepted {
+        value: i64,
+        source: AckCompletion,
+        runs: Vec<JoinHandle<()>>,
+    }
+
+    check_interleavings(|| {
+        shuttle::future::block_on(async {
+            let unit = undivided_unit(2);
+            read_on(&unit, "node-2", AckMode::Attached);
+            let part = part_of(&unit, "acme", 1, None);
+            let taken = Taken::default();
+            let sender = nervix_primitives::task::spawn({
+                let part = part.clone();
+                let taken = taken.clone();
+                async move {
+                    let mut accepted = Vec::new();
+                    for value in [1, 2] {
+                        nervix_primitives::task::consume_budget().await;
+                        let TryTake::Reserved(turn) = part.try_take_turn() else {
+                            break;
+                        };
+                        let Ok(stored) = store_from(turn, &part, "acme", value, &[]) else {
+                            break;
+                        };
+                        accepted.push(Accepted {
+                            value,
+                            source: stored.source,
+                            runs: taken.start(&part, stored.runs),
+                        });
+                    }
+                    accepted
+                }
+            });
+            part.stop_taking();
+
+            let mut expected = Vec::new();
+            for accepted in sender.await.assured(JOINS) {
+                for run in accepted.runs {
+                    run.await.assured(JOINS);
+                }
+                assert_eq!(accepted.source.wait().await, AckOutcome::Ack);
+                expected.push(accepted.value);
+            }
+            assert_eq!(taken.values(), expected);
+            assert_eq!(part.usage().taken, 0);
         });
     });
 }

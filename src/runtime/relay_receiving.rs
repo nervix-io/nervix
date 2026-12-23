@@ -93,6 +93,14 @@ impl Arrival {
 struct HeldDelivery<'a> {
     runtime: &'a Runtime,
     sender: Sender<'a>,
+    /// Whether the delivery found the relay running here. Until then it is held for the execution
+    /// that comes to run the relay. From then on it ends with that execution, as every batch that
+    /// waits for its turn there does.
+    ///
+    /// Holding it for the execution after that would hold the node that sent it, whose own stop
+    /// waits for the answer. When both nodes take the domain down at once, each would wait for the
+    /// other to begin again.
+    found_relay: bool,
     /// The delivery's own admission bound.
     deadline: Instant,
     waits: RuntimeReconnectBackoff,
@@ -107,6 +115,7 @@ impl<'a> HeldDelivery<'a> {
         Self {
             runtime,
             sender,
+            found_relay: false,
             deadline: Instant::now()
                 .checked_add(timing.remote_relay_total_timeout)
                 .assured("a validated total admission budget fits the monotonic clock"),
@@ -163,7 +172,7 @@ impl<'a> HeldDelivery<'a> {
             let target = match found {
                 Ok(target) => target,
                 Err(missing) => {
-                    if self.look_again(missing).await? {
+                    if self.wait_for_execution(remote, missing).await? {
                         continue;
                     }
                     return Ok(None);
@@ -185,7 +194,7 @@ impl<'a> HeldDelivery<'a> {
                         &remote.domain,
                         &remote.relay,
                     ));
-                    if !self.look_again(missing).await? {
+                    if !self.wait_for_execution(remote, missing).await? {
                         return Ok(None);
                     }
                 }
@@ -196,6 +205,7 @@ impl<'a> HeldDelivery<'a> {
                 RelayPayloadRoute::Routed(_) | RelayPayloadRoute::SubscriptionFanout(_) => false,
             };
             if !needs_owner || route.is_local(target.services.local_node()) {
+                self.found_relay = true;
                 return Ok(Some(target));
             }
             nervix_primitives::select! {
@@ -203,6 +213,28 @@ impl<'a> HeldDelivery<'a> {
                 () = self.sender.gone() => return Ok(None),
                 () = route.ended().cancelled() => {}
             }
+        }
+    }
+
+    /// Waits for an execution that runs the relay here, as [`Self::look_again`] does for `missing`.
+    /// A delivery whose execution ended waits for no other one.
+    async fn wait_for_execution(
+        &mut self,
+        remote: &RelayPayload,
+        missing: Report<RuntimeError>,
+    ) -> error_stack::Result<bool, RuntimeError> {
+        if self.found_relay {
+            return Err(Report::new(RelayRefusal::ServiceLifetimeEnded)
+                .change_context(Self::not_taken_in(remote)));
+        }
+        self.look_again(missing).await
+    }
+
+    /// The failure of a delivery that this node never takes in.
+    fn not_taken_in(remote: &RelayPayload) -> RuntimeError {
+        RuntimeError::DispatchRemoteRelay {
+            domain: remote.domain.clone(),
+            relay: remote.relay.clone(),
         }
     }
 
@@ -238,10 +270,6 @@ impl<'a> HeldDelivery<'a> {
         mut target: RemoteRelayTarget,
         routing: &mut DomainRoutingCache,
     ) -> error_stack::Result<Option<Reached>, RuntimeError> {
-        let not_taken_in = || RuntimeError::DispatchRemoteRelay {
-            domain: remote.domain.clone(),
-            relay: remote.relay.clone(),
-        };
         loop {
             nervix_primitives::task::consume_budget().await;
             // The drop released what the relay held as done, and this batch goes the same way.
@@ -255,8 +283,7 @@ impl<'a> HeldDelivery<'a> {
                 .change_context_lazy(|| {
                     RuntimeError::decode_remote_relay(&remote.domain, &remote.relay)
                 })?;
-            // What this node waits for before it tries again, unless it can at once.
-            let missing = match self.bind(remote, arrival, &target.services).await {
+            match self.bind(remote, arrival, &target.services).await {
                 Ok(part) => {
                     let route = part.part().unit().owner_route();
                     let entering = arrival.entering(remote, &route);
@@ -279,45 +306,42 @@ impl<'a> HeldDelivery<'a> {
                     } else {
                         Err(NotEntered::RouteChanged)
                     };
-                    match passed {
+                    let refusal = match passed {
                         Ok(reached) => return Ok(Some(reached)),
                         Err(NotEntered::SenderGone) => return Ok(None),
-                        Err(NotEntered::NoReader) => {
-                            return Err(Report::new(RelayRefusal::NoAttachedConsumerOnNode)
-                                .change_context(not_taken_in()));
-                        }
-                        // A drop marks the relay before it ends the parts, so the next look finds
-                        // it dropped.
+                        // The next look finds where the unit is now. A drop marks the relay before
+                        // it ends the parts, so it finds a dropped relay too.
                         Err(
                             NotEntered::RouteChanged | NotEntered::RelayEnded(RelayEnd::Dropped),
                         ) => None,
-                        // The next execution of the domain runs the relay again.
                         Err(NotEntered::RelayEnded(RelayEnd::Stopped)) => {
-                            Some(Report::new(RelayRefusal::ServiceLifetimeEnded))
+                            Some(RelayRefusal::ServiceLifetimeEnded)
                         }
+                        Err(NotEntered::NoReader) => Some(RelayRefusal::NoAttachedConsumerOnNode),
+                        Err(NotEntered::ReaderGone) => Some(RelayRefusal::ReaderEnded),
+                    };
+                    if let Some(refusal) = refusal {
+                        return Err(Report::new(refusal).change_context(Self::not_taken_in(remote)));
                     }
                 }
-                Err(refusal) if arrival.batch.key.is_none() => {
-                    return Err(refusal.change_context(not_taken_in()));
+                Err(refusal) => {
+                    let missing = refusal.change_context(Self::not_taken_in(remote));
+                    if arrival.batch.key.is_none() {
+                        return Err(missing);
+                    }
+                    // The partition of the batch's branch is not installed here now.
+                    if !self.look_again(missing).await? {
+                        return Ok(None);
+                    }
                 }
-                // The partition of the batch's branch is not installed here now.
-                Err(refusal) => Some(refusal),
-            };
-            if let Some(missing) = missing
-                && !self
-                    .look_again(missing.change_context(not_taken_in()))
-                    .await?
-            {
-                return Ok(None);
             }
             let Some(found) = self.relay_here(remote, routing).await? else {
                 return Ok(None);
             };
             if found.schema != target.schema {
                 // The batch was decoded as a record type the relay no longer has.
-                return Err(
-                    Report::new(RelayRefusal::ChannelRetired).change_context(not_taken_in())
-                );
+                return Err(Report::new(RelayRefusal::ChannelRetired)
+                    .change_context(Self::not_taken_in(remote)));
             }
             target = found;
         }

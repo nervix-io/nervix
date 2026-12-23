@@ -30,7 +30,7 @@ use super::{
     relay_binding::BranchesOwner,
     relay_held_messages::RelayHeldMessages,
     relay_part::{PartUse, RelayEnd, RelayPart},
-    relay_readers::{ReaderInbox, RelayRuntimeFanIn, UnreadBatch},
+    relay_readers::{KeptReaders, ReaderEnd, RelayRuntimeFanIn, UnreadBatch},
     relay_sending::Sending,
     relay_unit::{LocalReaders, OwnedUnitMetrics, RelayGates, RelayHold, RelayUnit, RouteChange},
     *,
@@ -758,7 +758,8 @@ impl RelayBoundaryFanout {
     }
 
     /// Registers the graph node `reader` for every unit of the relay, or attaches to the
-    /// registration it has. The task that reads next finds there what the one before it left.
+    /// registration it has. The task that reads next finds there what the one before it left, when
+    /// the change that replaces it holds the registration meanwhile.
     pub(super) fn register_reader(&self, reader: &NodeRef, mode: AckMode) -> RelayRuntimeFanIn {
         self.0
             .shared
@@ -790,11 +791,20 @@ impl RelayBoundaryFanout {
         self.unit(unit).readers().load().modes()
     }
 
+    /// Holds the registration of every reader of the relay on this node in `kept`, for a change that
+    /// replaces some of them.
+    pub(super) fn keep_readers(&self, kept: &mut KeptReaders) {
+        self.0.shared.readers.keep(kept);
+        for unit in self.units() {
+            unit.readers().keep(kept);
+        }
+    }
+
     /// Withdraws `reader` from the relay. What it has not taken is refused, because no reader comes
     /// after it here.
     pub(super) fn withdraw_reader(&self, reader: &NodeRef) {
         Self::refuse_unread(
-            self.0.shared.readers.withdraw(reader),
+            self.0.shared.readers.withdraw(reader, ReaderEnd::Gone),
             &RelayRefusal::ReaderEnded,
         );
     }
@@ -806,7 +816,7 @@ impl RelayBoundaryFanout {
             return;
         }
         Self::refuse_unread(
-            self.unit(unit).readers().withdraw(reader),
+            self.unit(unit).readers().withdraw(reader, ReaderEnd::Gone),
             &RelayRefusal::ReaderEnded,
         );
     }
@@ -814,7 +824,7 @@ impl RelayBoundaryFanout {
     /// Withdraws `reader`, which a drop destroys, from the relay. What it has not taken counts as
     /// done, and so does every batch another node still sends it.
     pub(super) fn withdraw_dropped_reader(&self, reader: &NodeRef) {
-        Self::release_unread(self.0.shared.readers.withdraw_dropped(reader));
+        Self::release_unread(self.0.shared.readers.withdraw(reader, ReaderEnd::Dropped));
     }
 
     /// As [`Self::withdraw_dropped_reader`], for one unit of the relay.
@@ -823,13 +833,17 @@ impl RelayBoundaryFanout {
             self.withdraw_dropped_reader(reader);
             return;
         }
-        Self::release_unread(self.unit(unit).readers().withdraw_dropped(reader));
+        Self::release_unread(
+            self.unit(unit)
+                .readers()
+                .withdraw(reader, ReaderEnd::Dropped),
+        );
     }
 
     /// The input of a reader unit that holds only keys the parametrizer's previous partition count
-    /// placed there. It is registered nowhere, so no batch ever comes.
+    /// placed there. No sender finds its registration, so no batch ever comes.
     pub(super) fn dormant_fan_in(&self) -> RelayRuntimeFanIn {
-        RelayRuntimeFanIn::new(ReaderInbox::new(self.0.shared.unread.clone()))
+        RelayRuntimeFanIn::new(self.0.shared.unread.clone())
     }
 
     fn refuse_unread(unread: Vec<UnreadBatch>, refusal: &RelayRefusal) {
@@ -844,13 +858,28 @@ impl RelayBoundaryFanout {
         }
     }
 
-    /// Withdraws every runtime reader, and gives back what they have not taken.
-    fn clear_readers(&self) -> Vec<UnreadBatch> {
-        let mut unread = self.0.shared.readers.clear();
+    /// Withdraws every runtime reader as `end` says, and gives back what they have not taken.
+    fn clear_readers(&self, end: ReaderEnd) -> Vec<UnreadBatch> {
+        let mut unread = self.0.shared.readers.clear(end);
         for unit in self.units() {
-            unread.extend(unit.readers().clear());
+            unread.extend(unit.readers().clear(end));
         }
         unread
+    }
+
+    /// Lets nothing more into the relay on this node, whose name is `local`, because the relay's
+    /// execution stops here. What the relay holds still goes to its readers, here and on other nodes.
+    ///
+    /// The route of a unit this node owns ends first. A sender that binds a part made after this
+    /// went over the parts therefore finds its route ended. The routes to owners elsewhere stay,
+    /// for what the tasks here send there as they end.
+    pub(super) fn stop_taking(&self, local: Option<&ClusterNodeName>) {
+        for unit in self.units() {
+            if unit.is_owned_by(local) {
+                unit.end_owner_route();
+            }
+            self.visit_parts(&unit, RelayPart::stop_taking);
+        }
     }
 
     /// Ends the relay's execution on this node, for the stop or the drop that `end` names.
@@ -882,20 +911,21 @@ impl RelayBoundaryFanout {
                 }
             }
         }
-        let unread = self.clear_readers();
         match end {
             RelayEnd::Stopped => {
+                let unread = self.clear_readers(ReaderEnd::Gone);
                 Self::refuse_unread(unread, &RelayRefusal::ServiceLifetimeEnded);
             }
-            RelayEnd::Dropped => Self::release_unread(unread),
+            RelayEnd::Dropped => Self::release_unread(self.clear_readers(ReaderEnd::Dropped)),
         }
         for unit in &units {
             unit.end_routes();
         }
     }
 
-    /// Waits until every batch this relay had on its way to another node came back or was taken
-    /// there. After [`Self::end_execution`] each waits only for the other node to say which.
+    /// Waits until every batch this relay had for another node was taken there or came back for good.
+    /// After [`Self::stop_taking`] no other batch follows them, and after [`Self::end_execution`]
+    /// each waits only for the other node to say which it was.
     pub(super) async fn settle_forwards(&self) {
         let forwards = self.0.shared.forwards();
         forwards.close();
@@ -1060,6 +1090,12 @@ impl RelayBoundaryServices {
         }
     }
 
+    /// Lets nothing more into the relay on this node, because its execution stops here. See
+    /// [`RelayBoundaryFanout::stop_taking`].
+    pub(super) fn stop_taking(&self) {
+        self.fanout.stop_taking(self.local_node());
+    }
+
     /// Whether `node_id` owns `unit`. Only a standalone runtime owns an unplaced unit.
     pub(super) fn is_owned_by(&self, node_id: Option<&ClusterNodeName>, unit: Unit) -> bool {
         match self.units.get(&unit) {
@@ -1078,10 +1114,13 @@ pub(super) struct RelayBoundaryBuilder {
 }
 
 impl RelayBoundaryBuilder {
-    /// Begins with no reader. A build that failed before may have left some registered, and a batch
-    /// would wait for one that no task reads.
+    /// Begins with no reader. A build that failed before may have left some listed, and a batch
+    /// would be refused for one that no task reads.
     pub(super) fn new(fanout: RelayBoundaryFanout, partitioning: RelayPartitioning) -> Self {
-        RelayBoundaryFanout::refuse_unread(fanout.clear_readers(), &RelayRefusal::ReaderEnded);
+        RelayBoundaryFanout::refuse_unread(
+            fanout.clear_readers(ReaderEnd::Gone),
+            &RelayRefusal::ReaderEnded,
+        );
         Self {
             fanout,
             partitioning,

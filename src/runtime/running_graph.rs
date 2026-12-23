@@ -1,0 +1,89 @@
+//! A graph written in Plexus and run on one node, for tests that follow rows through all of it.
+//!
+//! Layer: test harness.
+//!
+//! - **Owns.** Building a running domain from the text of its statements on a cluster of one node,
+//!   and sending a row into one of its relays for a source that waits for the answer.
+//! - **Depends on.** The registry's Plexus examples, the production rebuild of a domain and the
+//!   runtime's test fixtures.
+//! - **Must not know.** What a test expects of the graph, or how an application or an outside system
+//!   reads it.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "owns the test harness boundary declared above")
+)]
+
+use super::*;
+use crate::registry::example_graph_models;
+
+/// A domain that runs on a cluster of one node.
+pub(super) struct RunningGraph {
+    pub(super) runtime: Runtime,
+    pub(super) domain: DomainName,
+    pub(super) scheduled: ScheduledDomain,
+}
+
+impl RunningGraph {
+    /// Runs the domain that `statements` declare. `name` says whose graph it is.
+    pub(super) async fn start(name: &str, statements: &str) -> Self {
+        let (domain, models) = example_graph_models(name, statements);
+        let nodes = models.into_iter().map(scheduled_model).collect::<Vec<_>>();
+        let scheduled = ScheduledDomain::new(domain.clone(), nodes, Vec::new());
+        let runtime = Runtime::default();
+        attach_loopback_cluster(&runtime, &Self::node()).await;
+        runtime.sync_domains(&BTreeMap::from([(
+            domain.clone(),
+            unpaced_domain_state(domain.as_str()),
+        )]));
+        runtime
+            .rebuild_domain_from_schedule(&Self::node(), &domain, Some(scheduled.clone()), true)
+            .await
+            .assured("the graph builds a running domain");
+        Self {
+            runtime,
+            domain,
+            scheduled,
+        }
+    }
+
+    /// The node every graph runs on.
+    pub(super) fn node() -> ClusterNodeName {
+        ClusterNodeName::parse("node-1").assured("the test node is an identifier-shaped literal")
+    }
+
+    /// The relays the domain runs now, with the state they keep.
+    pub(super) fn routing(&self) -> StdArc<DomainRoutingSnapshot> {
+        self.runtime
+            .inner
+            .executions
+            .get(&self.domain)
+            .assured("the domain keeps its execution installed while a test looks at it")
+            .routing
+            .published_snapshot()
+    }
+
+    /// Sends one row into `relay` and returns what its source hears once every reader of the relay
+    /// answered for it.
+    pub(super) async fn enter(&self, relay: &str, row: RuntimeRow) -> AckCompletion {
+        let relay = named::<RelayName>(relay);
+        let routing = self.routing();
+        let schema = routing
+            .relay_schemas
+            .get(&relay)
+            .assured("the graph declares the relay a test writes to");
+        let services = routing
+            .relay_services
+            .get(&relay)
+            .assured("the graph declares the relay a test writes to");
+        let (acks, completion) = AckSet::root();
+        let batch = RelayRecordBatch::single(schema.clone(), None, row, acks.clone())
+            .assured("the row has the relay's fields");
+        self.runtime
+            .ingest_stream_boundary_message(&self.domain, &relay, services, &batch)
+            .await
+            .expect("an open relay takes the row");
+        acks.ack_success();
+        completion
+    }
+}

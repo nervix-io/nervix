@@ -876,6 +876,12 @@ use crate::registry::{PlannedModel, parametrized_node_specs_from_models};
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 pub(crate) mod report_observer;
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod running_graph;
 mod vm_compile;
 mod vm_input;
 mod wasm_checkpoint;

@@ -79,9 +79,7 @@ struct PartContents {
     /// The bound senders, the deliveries being handled and the stored batches that keep the part.
     uses: usize,
     lifetime: PartLifetime,
-    /// How the relay ended here, once it did. Whatever comes back to the part after that is
-    /// answered at once.
-    ended: Option<RelayEnd>,
+    ending: PartEnding,
     /// The part of the branch's lifetime before this one, whose last batches go first.
     earlier: Option<RelayPart>,
     /// The sessions' shares of the batches that may still hold a place, oldest first.
@@ -115,6 +113,18 @@ impl PartLifetime {
     }
 }
 
+/// How far the end of the relay on this node has come in one of its parts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PartEnding {
+    /// The relay goes on.
+    Running,
+    /// The domain's execution stops here. The part takes nothing more, and what it holds still
+    /// goes to its readers.
+    Stopping,
+    /// The relay ended as this says. Whatever comes back to the part is answered at once.
+    Ended(RelayEnd),
+}
+
 /// How a relay that ends on this node answers for the batches its parts still hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RelayEnd {
@@ -122,6 +132,18 @@ pub(super) enum RelayEnd {
     Stopped,
     /// A drop destroyed the relay and its readers, so every share counts as done.
     Dropped,
+}
+
+impl PartEnding {
+    /// How the relay ends for a sender that comes too late, or nothing while the part takes
+    /// batches.
+    fn for_senders(self) -> Option<RelayEnd> {
+        match self {
+            Self::Running => None,
+            Self::Stopping => Some(RelayEnd::Stopped),
+            Self::Ended(end) => Some(end),
+        }
+    }
 }
 
 /// The branch's channel to one owner, which ends with the route it was made for.
@@ -346,6 +368,32 @@ impl PartContents {
         })
     }
 
+    /// How a session gets the part's batches now. Nothing waits for one that has no room once the
+    /// branch or the relay no longer goes on.
+    fn session_hand_over(&self) -> SessionHandOver {
+        match self.ending {
+            PartEnding::Running => self.lifetime.session_hand_over(),
+            PartEnding::Stopping | PartEnding::Ended(_) => SessionHandOver::Offered,
+        }
+    }
+
+    /// Lets every batch that is still queued for a session on another node wait for that session no
+    /// longer. The channels that come back carry the deliveries that wait for one now. Once the
+    /// caller ended them, each of those batches comes back to the head of its queue and is sent
+    /// again as one that waits for nobody.
+    fn let_go_of_sessions_elsewhere(&mut self) -> Vec<StdArc<RelayOutboundSlot>> {
+        let mut waiting = Vec::new();
+        for queue in self.forwarding.values_mut() {
+            for batch in &mut queue.items {
+                if let Recipients::Sessions(hand_over) = &mut batch.recipients {
+                    *hand_over = SessionHandOver::Offered;
+                }
+            }
+            waiting.extend(queue.to_sessions.take());
+        }
+        waiting
+    }
+
     /// Remembers the sessions' shares of the batch just stored. The batches that still hold a place
     /// are the latest `taken` ones, because every reader takes them in order, so older shares
     /// have nothing left to withdraw.
@@ -520,7 +568,7 @@ impl RelayPart {
             contents: blocking::Mutex::new(PartContents {
                 uses: 0,
                 lifetime: PartLifetime::Kept(standing),
-                ended: None,
+                ending: PartEnding::Running,
                 earlier,
                 sessions: VecDeque::new(),
                 forwarding: BTreeMap::new(),
@@ -571,9 +619,10 @@ impl RelayPart {
         Some(contents.begin_use(self))
     }
 
-    /// How the relay ended here, once it did. A sender that finds the line closed reads it.
+    /// How the relay ends here, once the part takes nothing more. A sender that finds the line
+    /// closed reads it.
     pub(super) fn ended(&self) -> Option<RelayEnd> {
-        self.0.contents.lock().ended
+        self.0.contents.lock().ending.for_senders()
     }
 
     /// Takes a place if one is free and no other sender waits for it.
@@ -628,7 +677,7 @@ impl RelayPart {
         let stored;
         {
             let mut contents = self.0.contents.lock();
-            if let Some(end) = contents.ended {
+            if let Some(end) = contents.ending.for_senders() {
                 return Err(NotEntered::RelayEnded(end));
             }
             if !sender.admit() {
@@ -690,7 +739,7 @@ impl RelayPart {
                     .inbox
                     .hand_over(stored.clone(), reader.mode, Some(place.clone()));
             }
-            let hand_over = contents.lifetime.session_hand_over();
+            let hand_over = contents.session_hand_over();
             let sessions_here = match audience {
                 Audience::Everyone { .. } => RoutedSessions::ReadAlong,
                 Audience::Named { sessions, .. } => sessions,
@@ -862,13 +911,13 @@ impl RelayPart {
     /// Puts a batch the other node certainly did not take back to the head of its queue.
     pub(super) fn return_forward(&self, target: &ClusterNodeName, batch: ForwardedBatch) {
         let mut batch = batch;
-        let ended = {
+        let end = {
             let mut contents = self.0.contents.lock();
-            match contents.ended {
-                Some(ended) => ended,
-                None => {
+            match contents.ending {
+                PartEnding::Ended(end) => end,
+                PartEnding::Running | PartEnding::Stopping => {
                     if let Recipients::Sessions(hand_over) = &mut batch.recipients
-                        && contents.lifetime.session_hand_over() == SessionHandOver::Offered
+                        && contents.session_hand_over() == SessionHandOver::Offered
                     {
                         *hand_over = SessionHandOver::Offered;
                     }
@@ -877,7 +926,7 @@ impl RelayPart {
                 }
             }
         };
-        batch.settle(ended);
+        batch.settle(end);
     }
 
     /// Whether this part, or one before it, still has a batch of `key` for `target`. What comes back
@@ -939,7 +988,7 @@ impl RelayPart {
             let mut contents = self.0.contents.lock();
             let of_relay = unit.relay().readers().load();
             let of_unit = unit.readers().load();
-            let hand_over = contents.lifetime.session_hand_over();
+            let hand_over = contents.session_hand_over();
             let mut withdrawn = Vec::new();
             for (target, queue) in &mut contents.forwarding {
                 let mut kept = VecDeque::new();
@@ -1093,7 +1142,7 @@ impl RelayPart {
         let _following;
         // Dropped after the lock: a share a session let go of may end a use of this part.
         let mut let_go = Vec::new();
-        let mut withdrawn = Vec::new();
+        let mut waiting = Vec::new();
         let metrics;
         {
             let mut contents = self.0.contents.lock();
@@ -1111,19 +1160,10 @@ impl RelayPart {
                 for share in std::mem::take(&mut contents.sessions).into_iter().flatten() {
                     let_go.extend(share.offer());
                 }
-                for queue in contents.forwarding.values_mut() {
-                    for batch in &mut queue.items {
-                        if let Recipients::Sessions(hand_over) = &mut batch.recipients {
-                            *hand_over = SessionHandOver::Offered;
-                        }
-                    }
-                    withdrawn.extend(queue.to_sessions.take());
-                }
+                waiting = contents.let_go_of_sessions_elsewhere();
             }
         }
-        // A delivery that waits for a session elsewhere is withdrawn, comes back to the head of its
-        // queue and is sent again as one that waits for nobody.
-        for slot in withdrawn {
+        for slot in waiting {
             slot.cancellation().cancel();
         }
         drop(metrics);
@@ -1142,6 +1182,33 @@ impl RelayPart {
         }
     }
 
+    /// Takes nothing more, because the domain's execution stops on this node. What the part holds
+    /// still goes to its readers: those here read it before they end, and the runs deliver it to
+    /// the other nodes. Only the sessions elsewhere are not waited for any longer, and learn how
+    /// many rows they did not get.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "the stop of a domain closes each part of its relays once"
+        )
+    )]
+    pub(super) fn stop_taking(&self) {
+        let waiting = {
+            let mut contents = self.0.contents.lock();
+            match contents.ending {
+                PartEnding::Running => contents.ending = PartEnding::Stopping,
+                PartEnding::Stopping | PartEnding::Ended(_) => return,
+            }
+            contents.let_go_of_sessions_elsewhere()
+        };
+        // A sender the closed line sends away reads how the relay ends, so that is set before.
+        self.0.places.close();
+        for slot in waiting {
+            slot.cancellation().cancel();
+        }
+    }
+
     /// Ends the part, because the relay ends on this node, and answers what it still has for other
     /// nodes as `end` says. The readers here ended before, each with what was in its inbox.
     #[cfg_attr(
@@ -1154,7 +1221,7 @@ impl RelayPart {
     pub(super) fn end(&self, end: RelayEnd) {
         let (forwarding, sessions) = {
             let mut contents = self.0.contents.lock();
-            contents.ended = Some(end);
+            contents.ending = PartEnding::Ended(end);
             (
                 std::mem::take(&mut contents.forwarding),
                 std::mem::take(&mut contents.sessions),

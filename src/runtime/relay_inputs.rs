@@ -9,10 +9,11 @@
 //! - **Must not know.** How a reader takes a batch, the order in which a swap replaces its parts, or
 //!   how a relay keeps what a reader has not taken.
 //!
-//! A registration belongs to the relay, not to the task that reads. A task that replaces another one
-//! attaches to the registration it finds and reads on where the task before it stopped, so replacing
-//! a reader withdraws nothing. Only a relay, or a unit of one, that the reader no longer reads here
-//! loses its registration, and what is left in it is refused.
+//! A registration belongs to the graph node that reads, not to one of its tasks. It lives for as long
+//! as somebody holds an end of it. A change that replaces a task holds the reader's registrations
+//! meanwhile, so the task that comes after it attaches to what it finds and reads on where the one
+//! before it stopped, and replacing a reader withdraws nothing. Only a relay, or a unit of one, that
+//! the reader no longer reads here loses its registration, and what is left in it is refused.
 
 #![cfg_attr(
     nervix_lint,
@@ -34,7 +35,7 @@ use nervix_models::{
     ReingestorName, RelayName, Unit,
 };
 
-use super::{ExecutionRevision, RelayBoundaryFanout, Runtime};
+use super::{ExecutionRevision, RelayBoundaryFanout, Runtime, relay_readers::KeptReaders};
 use crate::emitter_execution_plan::EmitterInputUnits;
 
 /// One relay a unit reads, or one unit of it.
@@ -142,6 +143,22 @@ impl UnitInputs {
 }
 
 impl Runtime {
+    /// Holds the registration of every reader of the domain's relays on this node, for a change that
+    /// replaces some of them. A task that ends before its successor starts then leaves what it has
+    /// not taken to that successor, or to the task a failed change puts back.
+    ///
+    /// Whoever lets go of them borrows nothing of the domain's execution: a reader that nobody
+    /// started again refuses its batches then.
+    pub(super) fn keep_domain_readers(&self, domain: &DomainName) -> KeptReaders {
+        let mut kept = KeptReaders::default();
+        if let Some(execution) = self.inner.executions.get(domain) {
+            for services in execution.routing.relay_services.values() {
+                services.fanout.keep_readers(&mut kept);
+            }
+        }
+        kept
+    }
+
     /// Ends every registration of `before` that `after` does not go on with, once the task that read
     /// through it has ended. What the reader has not taken is refused, because nothing reads it here
     /// any more.

@@ -116,6 +116,9 @@ pub(super) enum NotEntered {
     RouteChanged,
     /// None of the readers the batch was sent to runs here.
     NoReader,
+    /// An attached reader of the relay ended here although no drop destroyed it, so the batch's
+    /// records would never be done.
+    ReaderGone,
     /// The relay ended here.
     RelayEnded(RelayEnd),
 }
@@ -178,9 +181,11 @@ impl<'part> Entrance<'part, '_> {
             let closed = match passed {
                 Ok(permits) => {
                     // Whoever moves the unit closes these gates and waits for their permits first,
-                    // so what the permits find stays so until the batch is stored.
+                    // so what the permits find stays so until the batch is stored. The end of the
+                    // relay here waits for no permit: the parts it finds take nothing more, and a
+                    // sender whose part it missed finds the route ended.
                     if let Entering::Relay { route } = self.entering
-                        && !unit.is_current_route(route)
+                        && (!unit.is_current_route(route) || route.ended().is_cancelled())
                     {
                         return Err(NotEntered::RouteChanged);
                     }
@@ -288,16 +293,34 @@ impl<'part> Entrance<'part, '_> {
         Ok(reached)
     }
 
-    /// Whether the readers the batch was sent to run here. It is asked under the permits, so no
+    /// Whether the batch reaches everyone its records wait for. It is asked under the permits, so no
     /// reader moves before the batch is stored. A reader that a drop destroyed here counts as one
     /// that got the batch, and the records wait for no detached one.
     fn who_gets_it(&self) -> Result<Reached, NotEntered> {
-        let Entering::Readers { readers, .. } = self.entering else {
-            return Ok(Reached::All);
-        };
         let unit = self.part.unit();
         let of_unit = unit.readers().load();
         let of_relay = unit.relay().readers().load();
+        let Entering::Readers { readers, .. } = self.entering else {
+            let mut a_detached_one_is_gone = false;
+            for reader in of_relay.readers().chain(of_unit.readers()) {
+                if !reader.inbox.is_gone() {
+                    continue;
+                }
+                match reader.mode {
+                    // The source sends the records again, so no other reader gets them before.
+                    AckMode::Attached => return Err(NotEntered::ReaderGone),
+                    AckMode::Detached => a_detached_one_is_gone = true,
+                }
+            }
+            if a_detached_one_is_gone {
+                warn!(
+                    domain = self.domain.as_str(),
+                    relay = self.relay.as_str(),
+                    "detached runtime consumer receiver is unavailable"
+                );
+            }
+            return Ok(Reached::All);
+        };
         let mut here = false;
         let mut missing = false;
         for reader in readers {
@@ -380,6 +403,7 @@ impl RelayBoundaryServices {
                     RelayRefusal::ServiceLifetimeEnded
                 }
                 Err(NotEntered::NoReader) => RelayRefusal::NoAttachedConsumerOnNode,
+                Err(NotEntered::ReaderGone) => RelayRefusal::ReaderEnded,
             };
             return RelayRejection::refuse(batch, refusal);
         }

@@ -1080,6 +1080,14 @@ impl Runtime {
         for emitter_task in execution.emitter_tasks.values() {
             emitter_task.finish_by(emitter_finish_deadline);
         }
+        // The domain's relays take nothing more on this node before any reader learns of the stop.
+        // Each reader takes what it was handed before it ends, so a row that a relay took reaches
+        // every reader here, the task that keeps the relay's materialized state among them. What a
+        // task still makes as it ends is refused, unless its relay's owner runs elsewhere.
+        let relays = &execution.routing.relay_services;
+        for services in relays.values() {
+            services.stop_taking();
+        }
         execution.shutdown.send_replace(true);
         // The domain's plan has left this node, so no route can ask the owner of a branch's
         // partition any more. A route that waits for one holds up the tasks that feed it, so a
@@ -1184,9 +1192,8 @@ impl Runtime {
             Self::await_shutdown_task(task, wait, domain, None, "domain execution").await;
         }
         self.stop_message_error_routes_for_domain(domain).await;
-        // Whatever publishes into the domain's relays has ended, so what they still hand to
-        // readers on other nodes is all there is, and it goes there before the relays end.
-        let relays = &execution.routing.relay_services;
+        // What the domain's relays took goes to its readers on other nodes too, before the relays
+        // end.
         Self::finish_relay_deliveries(domain, relays, wait).await;
         // The partition's maintenance task retains the runtime for periodic expiry and
         // replication. End it with this execution, then write its last activity order before
@@ -1540,3 +1547,7 @@ impl Runtime {
 #[cfg(test)]
 #[path = "runtime_lifecycle_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "relay_teardown_tests.rs"]
+mod relay_teardown_tests;

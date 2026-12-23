@@ -4,7 +4,8 @@
 //!
 //! - **Owns.** The way a branch's senders share to the relay's owner, the order in which the batches of
 //!   a branch and of its lifetimes reach a reader elsewhere, where they go when that reader moves,
-//!   and who answers for them when it is gone or the relay ends.
+//!   what still goes there when the relay stops, and who answers for them when it is gone or the
+//!   relay ends.
 //! - **Depends on.** The production relay part, unit and routes, and the shared one-row batches.
 //! - **Must not know.** Sockets, encoding, the gates a sender passed, or who decides that a branch
 //!   exists.
@@ -78,31 +79,42 @@ pub(super) fn store_for(
     value: i64,
     subscribers: &[ClusterNodeName],
 ) -> Stored {
-    let (acks, source) = AckSet::root();
-    let batch = valued_batch(string_branch_key("tenant", tenant), value, acks);
-    let TryTake::Reserved(place) = part.try_take_turn() else {
+    let TryTake::Reserved(turn) = part.try_take_turn() else {
         panic!("the part has a free place for {value}");
     };
+    store_from(turn, part, tenant, value, subscribers)
+        .expect("the relay goes on, and a producer without a lifetime does not leave")
+}
+
+/// Does what [`store_for`] does for a sender that has its turn already, unless the relay ended
+/// since.
+pub(super) fn store_from(
+    turn: Reserved,
+    part: &RelayPart,
+    tenant: &str,
+    value: i64,
+    subscribers: &[ClusterNodeName],
+) -> Result<Stored, NotEntered> {
+    let (acks, source) = AckSet::root();
+    let batch = valued_batch(string_branch_key("tenant", tenant), value, acks);
     let held_messages = part.unit().relay().held_messages();
     let hold =
         RelayHeldMessages::admit_local(held_messages, batch.message_count(), batch.held_bytes())
             .expect("no drop discarded the relay's messages");
     let transit = Arc::new(RelayTransitStay::begin(part.unit().transit().clone()));
-    let runs = part
-        .publish(
-            place,
-            &batch,
-            hold,
-            transit,
-            Sender::Producer(None),
-            Audience::Everyone { subscribers },
-        )
-        .expect("the relay goes on, and a producer without a lifetime does not leave");
+    let runs = part.publish(
+        turn,
+        &batch,
+        hold,
+        transit,
+        Sender::Producer(None),
+        Audience::Everyone { subscribers },
+    )?;
     batch.ack_success();
-    Stored {
+    Ok(Stored {
         source,
         runs: runs.0,
-    }
+    })
 }
 
 pub(super) fn store(part: &RelayPart, tenant: &str, value: i64) -> Stored {
@@ -321,6 +333,85 @@ async fn a_relay_that_ends_answers_what_waits_for_other_nodes(#[case] end: Relay
         NextForward::Nothing
     ));
     assert!(matches!(part.try_take_turn(), TryTake::Closed));
+}
+
+/// A part whose relay stops here takes nothing more, not even from a sender that had its turn
+/// already. What it took still goes to the other nodes in its order, the batch of a delivery that
+/// comes back first. Only what no node has taken when the relay ends here is refused.
+#[nervix_primitives::test]
+async fn a_part_that_stops_taking_still_delivers_what_it_took() {
+    let unit = undivided_unit(3);
+    read_on(&unit, "node-2", AckMode::Attached);
+    let part = part_of(&unit, "acme", 1, None);
+    let [first, second, third] = [1, 2, 3].map(|value| store(&part, "acme", value));
+    let under_way = next_delivery(&part, "node-2");
+    let TryTake::Reserved(turn) = part.try_take_turn() else {
+        panic!("the batch under way left its place");
+    };
+
+    part.stop_taking();
+    assert_eq!(part.ended(), Some(RelayEnd::Stopped));
+    assert!(matches!(part.try_take_turn(), TryTake::Closed));
+    assert_eq!(
+        store_from(turn, &part, "acme", 4, &[]).err(),
+        Some(NotEntered::RelayEnded(RelayEnd::Stopped))
+    );
+
+    part.return_forward(&named("node-2"), under_way.batch);
+    for expected in [1, 2] {
+        let forward = next_delivery(&part, "node-2");
+        let batch = forward.batch.stored.batch();
+        assert_eq!(value_of(batch), expected);
+        batch.ack_success();
+    }
+    for delivered in [first, second] {
+        assert_eq!(source_answer(delivered.source).await, AckOutcome::Ack);
+    }
+
+    part.end(RelayEnd::Stopped);
+    assert_eq!(
+        source_answer(third.source).await,
+        AckOutcome::NoAck("relay service lifetime ended".to_string())
+    );
+    assert!(matches!(
+        part.next_forward(&named("node-2")),
+        NextForward::Nothing
+    ));
+}
+
+/// A relay that stops waits for no session on another node. The delivery that waits for one ends
+/// and comes back, and then every batch goes there as one that waits for nobody.
+#[test]
+fn a_part_that_stops_taking_waits_for_no_session_elsewhere() {
+    let unit = undivided_unit(2);
+    let part = part_of(&unit, "acme", 1, None);
+    let subscriber = named("node-2");
+    for value in [1, 2] {
+        store_for(&part, "acme", value, std::slice::from_ref(&subscriber));
+    }
+    let waiting = next_delivery(&part, "node-2");
+    assert!(matches!(
+        waiting.batch.recipients,
+        Recipients::Sessions(SessionHandOver::Awaited)
+    ));
+
+    part.stop_taking();
+    assert!(waiting.slot.cancellation().is_cancelled());
+    part.return_forward(&subscriber, waiting.batch);
+
+    for expected in [1, 2] {
+        let forward = next_delivery(&part, "node-2");
+        assert_eq!(value_of(forward.batch.stored.batch()), expected);
+        assert!(matches!(
+            forward.batch.recipients,
+            Recipients::Sessions(SessionHandOver::Offered)
+        ));
+        assert!(!forward.slot.cancellation().is_cancelled());
+    }
+    assert!(matches!(
+        part.next_forward(&subscriber),
+        NextForward::Nothing
+    ));
 }
 
 /// What a sender put into a branch before the branch ended reaches another node before what it put

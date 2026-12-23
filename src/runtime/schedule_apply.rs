@@ -1148,7 +1148,8 @@ impl Runtime {
             .executions
             .get(domain)
             .map(|execution| execution.revision.clone());
-        let mut journal = EntitySwapJournal::new(installed.clone());
+        let mut journal =
+            EntitySwapJournal::new(installed.clone(), self.keep_domain_readers(domain));
         // Every part the swap stops delivers what it holds before it ends, so the swap stops them
         // upstream first: the sources before any hold, then each reader once its input relays are
         // held, so no stopping part delivers into a relay the swap already holds.
@@ -1252,6 +1253,9 @@ impl Runtime {
             self.bump_relay_state_epoch(domain);
             self.inner.materialized_state_changed.notify_waiters();
         }
+        // The replacements read on from here, so the swap lets go of the readers it kept before
+        // anything new reaches them.
+        drop(journal);
         for hold in holds {
             hold.release();
         }

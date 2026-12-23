@@ -5,7 +5,7 @@
 //!   sends on what each of them holds as it stops, once and out of the domain, and that the parts
 //!   the stops ended read on once a restore put them back.
 //! - **Depends on.** The production entity swap and its restore, the client emitter an application
-//!   reads, the registry's Plexus examples and the runtime's test fixtures.
+//!   reads, the graph the runtime's fixtures run on one node.
 //! - **Must not know.** Control-plane orchestration or a client session's transport.
 
 #![cfg_attr(
@@ -18,8 +18,7 @@ use nervix_primitives::{
     time::timeout,
 };
 
-use super::*;
-use crate::registry::example_graph_models;
+use super::{running_graph::RunningGraph, *};
 
 /// Far longer than a swap of a few idle parts takes, and far shorter than the hour each route of
 /// the chain rests its rows.
@@ -50,10 +49,6 @@ const RESTING_CHAIN: &str = "
       INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;
 ";
 
-fn local_node() -> ClusterNodeName {
-    ClusterNodeName::parse("node-1").assured("the test node is an identifier-shaped literal")
-}
-
 /// Every part of the chain, in node order.
 fn chain_parts() -> Vec<NodeRef> {
     let parts = vec![
@@ -67,76 +62,30 @@ fn chain_parts() -> Vec<NodeRef> {
 
 /// The resting chain running on a cluster of one node.
 struct RunningChain {
-    runtime: Runtime,
-    domain: DomainName,
-    scheduled: ScheduledDomain,
+    graph: RunningGraph,
 }
 
 impl RunningChain {
     async fn start() -> Self {
-        let (domain, models) = example_graph_models("resting chain", RESTING_CHAIN);
-        let nodes = models.into_iter().map(scheduled_model).collect::<Vec<_>>();
-        let scheduled = ScheduledDomain::new(domain.clone(), nodes, Vec::new());
-        let runtime = Runtime::default();
-        attach_loopback_cluster(&runtime, &local_node()).await;
-        runtime.sync_domains(&BTreeMap::from([(
-            domain.clone(),
-            unpaced_domain_state(domain.as_str()),
-        )]));
-        runtime
-            .rebuild_domain_from_schedule(&local_node(), &domain, Some(scheduled.clone()), true)
-            .await
-            .assured("the chain builds a running domain");
         Self {
-            runtime,
-            domain,
-            scheduled,
+            graph: RunningGraph::start("resting chain", RESTING_CHAIN).await,
         }
     }
 
     /// Sends one row into the chain and returns what its source hears once the row left it.
     async fn enter(&self) -> AckCompletion {
-        let relay = named::<RelayName>("entered");
-        let routing = self
-            .runtime
-            .inner
-            .executions
-            .get(&self.domain)
-            .assured("the chain keeps its execution installed")
-            .routing
-            .published_snapshot();
-        let schema = routing
-            .relay_schemas
-            .get(&relay)
-            .assured("the chain begins at this relay");
-        let services = routing
-            .relay_services
-            .get(&relay)
-            .assured("the chain begins at this relay");
-        let (acks, completion) = AckSet::root();
-        let batch = RelayRecordBatch::single(
-            schema.clone(),
-            None,
-            test_runtime_row([("k".to_string(), RuntimeValue::String("row".to_string()))]),
-            acks.clone(),
-        )
-        .assured("the row has the relay's one field");
-        self.runtime
-            .ingest_stream_boundary_message(&self.domain, &relay, services, &batch)
-            .await
-            .expect("an open relay takes the row");
-        acks.ack_success();
-        completion
+        let row = test_runtime_row([("k".to_string(), RuntimeValue::String("row".to_string()))]);
+        self.graph.enter("entered", row).await
     }
 
     fn desired_revision(&self) -> Arc<ExecutionRevision> {
-        ExecutionRevision::from_scheduled(&self.scheduled)
+        ExecutionRevision::from_scheduled(&self.graph.scheduled)
             .assured("the chain schedules a complete revision")
     }
 
     /// The change that replaces every part, with the stop order the registry decides for it.
     fn change_of_every_part(&self) -> EntitySwapExecution {
-        let schedule = &self.scheduled.schedule;
+        let schedule = &self.graph.scheduled.schedule;
         let entities = chain_parts();
         let held = crate::registry::entity_pause_relays_for_schedule(schedule, &entities);
         EntitySwapExecution {
@@ -152,10 +101,12 @@ impl RunningChain {
 
     async fn swap_every_part(&self) {
         let change = self.change_of_every_part();
+        let RunningGraph {
+            runtime, domain, ..
+        } = &self.graph;
         timeout(
             CHAIN_BOUND,
-            self.runtime
-                .swap_scheduled_nodes(&self.domain, self.desired_revision(), &change),
+            runtime.swap_scheduled_nodes(domain, self.desired_revision(), &change),
         )
         .await
         .expect("no part the swap stops waits for a relay the same swap holds")
@@ -168,21 +119,24 @@ impl RunningChain {
         let change = self.change_of_every_part();
         let explicitly_replaced = change.entities.iter().cloned().collect::<BTreeSet<_>>();
         let targets = EntityGateTargets::Entities(change.entities.clone());
-        let local_node = local_node();
-        let installed = self
-            .runtime
+        let local_node = RunningGraph::node();
+        let RunningGraph {
+            runtime, domain, ..
+        } = &self.graph;
+        let installed = runtime
             .inner
             .executions
-            .get(&self.domain)
+            .get(domain)
             .assured("the chain keeps its execution installed")
             .revision
             .clone();
         let desired = self.desired_revision();
-        let mut journal = EntitySwapJournal::new(Some(installed));
+        let mut journal =
+            EntitySwapJournal::new(Some(installed), runtime.keep_domain_readers(domain));
         let ReaderStops { holds, outcome } = timeout(
             CHAIN_BOUND,
-            self.runtime.stop_swapped_readers(
-                &self.domain,
+            runtime.stop_swapped_readers(
+                domain,
                 &desired,
                 UpstreamStops {
                     entities: &change.entities,
@@ -200,9 +154,7 @@ impl RunningChain {
         .expect("no part waits for a relay the stops already hold");
         outcome.expect("every part stops");
         assert!(
-            self.runtime
-                .restore_entity_swap(&self.domain, journal)
-                .await,
+            runtime.restore_entity_swap(domain, journal).await,
             "every part the stops ended comes back"
         );
         for hold in holds {
@@ -221,14 +173,14 @@ impl Application {
     /// Attaches to the instance of the emitter that `chain` runs now, once it serves applications.
     async fn attach(chain: &RunningChain) -> Self {
         let emitter = named::<EmitterName>("audit");
-        let mut starts = chain.runtime.subscribe_client_endpoint_starts();
+        let RunningGraph {
+            runtime, domain, ..
+        } = &chain.graph;
+        let mut starts = runtime.subscribe_client_endpoint_starts();
         loop {
             consume_budget().await;
             starts.borrow_and_update();
-            if chain
-                .runtime
-                .executes_client_emitter(&chain.domain, &emitter)
-            {
+            if runtime.executes_client_emitter(domain, &emitter) {
                 break;
             }
             timeout(CHAIN_BOUND, starts.changed())
@@ -244,9 +196,8 @@ impl Application {
         }];
         let window_bytes =
             NonZeroU64::new(1024 * 1024).assured("the window holds the emitter's largest payload");
-        let (_, consumer) = chain
-            .runtime
-            .open_client_consumer(&chain.domain, &emitter, &fields, 1, window_bytes, false)
+        let (_, consumer) = runtime
+            .open_client_consumer(domain, &emitter, &fields, 1, window_bytes, false)
             .await
             .expect("the emitter serves the application");
         let (responder, mut attempts) = consumer.split();

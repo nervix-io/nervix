@@ -1482,15 +1482,21 @@ terminal teardown cuts, and a generator or route flushing into such a relay as i
 for a peer that has stopped. Stopping a domain's execution goes one domain at a time. Before it
 publishes the domain's stop, it gives every emitter the deadline by which the emitter finishes its
 emitter once the stop ends its task: the domain drain timeout from that moment, the same for every
-domain. It then publishes the domain's stop to its processors, emitters, generators, reingestors,
-and the placement tasks that replicate state at once, and then waits for the domain's tasks kind by
-kind: relay owners and materialized relay state, each of which is told to stop when its turn comes,
-then processors, emitters, generators, reingestors with their routes, and the placement tasks that
-replicate state. No task has a stop limit of its own: each is waited for until it has finished the
-work in its hands and ended, and one still stopping after the node's `--runtime-stop-report-after`
-is reported once at `warn`, as `stopping task is still finishing the work it holds; waiting for it`
-with the domain, the task's kind and its name, or with the relay owner, relay state or processor
-branch wording for those tasks, and waited for further. Here, in terminal teardown, the node's
+domain. The domain's relays then take nothing more on this node. What they took goes on to their
+readers, here and on other nodes, and a batch sent into one of them from then on is refused, so its
+source presents it again. The teardown then publishes the domain's stop to its processors, emitters,
+generators, reingestors, and the placement tasks that replicate state at once, and waits for the
+domain's tasks kind by kind: materialized relay state, each unit of which is told to stop when its
+turn comes, then processors, emitters, generators, reingestors with their routes, the placement
+tasks that replicate state, and last the batches a relay still delivers to its readers on other
+nodes. A task that reads a relay takes everything the relay holds for it at that moment before it
+ends, so the state of a materialized relay has every record the relay took. What reaches a reader
+after it looked for the last time is refused too, so no task waits for a relay that nobody reads any
+more. No task has a stop limit of its own: each is waited for until it has finished the work in its
+hands and ended, and one still stopping after the node's `--runtime-stop-report-after` is reported
+once at `warn`, as `stopping task is still finishing the work it holds; waiting for it` with the
+domain, the task's kind and its name, or with the relay state, relay delivery or processor branch
+wording for those, and waited for further. Here, in terminal teardown, the node's
 termination limits that wait: a task still running once the shutdown timeout has passed is ended at
 once and reported, as [Saving What The Node Holds](#saving-what-the-node-holds) describes for an
 execution no save stopped. An emitter finishes its emitter by the deadline its domain's stop gave
@@ -2229,16 +2235,20 @@ Runtime teardown records, once at `warn`, every domain task still stopping after
 `stopping task is still finishing the work it holds; waiting for it` carries the `domain`, the
 task's entity as `ingestor`, its `task_kind` (`scheduled node`, `scheduled emitter`, `generator`,
 `reingestor`, `scheduled node placement` or `domain execution`) and the time `waited`, and a relay's
-owner and state tasks and a processor's branch tasks record the same wording for their kind. The
+state tasks and a processor's branch tasks record the same wording for their kind. The
 generators and the reingestors of a domain still stopping at the threshold are recorded at the
-same moment, one record for each. A task terminal teardown ends because the limit of the node's
-termination passed while it was still finishing its work is recorded once at `warn`:
+same moment, one record for each. A relay with a batch still on its way to a reader on another node
+records `a stopping relay still delivers batches to readers on other nodes; waiting for them` with
+the `domain`, the `relay` and the time `waited`. A task terminal teardown ends because the limit of
+the node's termination passed while it was still finishing its work is recorded once at `warn`:
 `stopping task was still finishing the work it holds when the limit of its stop passed; ending it`
 carries the same `domain`, `ingestor` and `task_kind`, an ingestor's source recording the
-`task_kind` `ingestor`. `relay owner task did not stop cleanly` and
-`relay state task did not stop cleanly` carry the `domain`, the `relay` and the `reason` of a relay
-task that failed as it ended, or that the limit ended, whose reason then says it
-`was still finishing the work it holds when the limit of its stop passed, and was ended`.
+`task_kind` `ingestor`. `relay state task did not stop cleanly` carries the `domain`, the `relay`,
+the `unit` and the `reason` of a relay state task that was cancelled or that the limit ended, whose
+reason then says it
+`was still finishing the work it holds when the limit of its stop passed, and was ended`. For the
+batches a relay still delivered then, `a stopping relay still delivered batches to readers on other
+nodes when the limit of its stop passed` carries the `domain` and the `relay`.
 
 Existing metric families move during shutdown without naming it. Interconnect stream resets count
 `reason="shutdown"`. The ingestor quiesce families change as intake stops, but they carry no cause

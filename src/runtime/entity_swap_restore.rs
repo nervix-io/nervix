@@ -24,7 +24,10 @@ use std::marker::PhantomData;
 
 use error_stack::ResultExt as _;
 
-use super::{emitter_supervision::EmitterInput, partition_claims::UnitPartitionTransition, *};
+use super::{
+    emitter_supervision::EmitterInput, partition_claims::UnitPartitionTransition,
+    relay_readers::KeptReaders, *,
+};
 
 // The tests fail swaps through the swap fault injection, which only a test build carries.
 #[cfg(all(test, feature = "testing"))]
@@ -68,6 +71,10 @@ pub(super) struct EntitySwapJournal {
     /// The revision the domain ran before the swap. Without an installed execution a swap
     /// replaces nothing, so there is nothing to put back.
     previous: Option<Arc<ExecutionRevision>>,
+    /// Every reader the domain's relays had on this node before the swap, held until the swap or
+    /// its restore is over. What a stopped reader has not taken waits there for the task that
+    /// follows it, and only a reader that nothing follows refuses what it left.
+    _readers: KeptReaders,
     steps: Vec<EntitySwapStep>,
     /// The ingestor units the swap stopped before it held any relay. Its later steps do not stop
     /// them again, and a failed swap starts them through the steps that recorded their stops.
@@ -240,9 +247,10 @@ pub(super) struct RelayRepartitionSwap {
 }
 
 impl EntitySwapJournal {
-    pub(super) fn new(previous: Option<Arc<ExecutionRevision>>) -> Self {
+    pub(super) fn new(previous: Option<Arc<ExecutionRevision>>, readers: KeptReaders) -> Self {
         Self {
             previous,
+            _readers: readers,
             steps: Vec::new(),
             stopped_before_holds: BTreeSet::new(),
             stopped_processors: BTreeMap::new(),

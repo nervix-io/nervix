@@ -374,8 +374,9 @@ async fn a_batch_waits_for_a_swap_and_reaches_the_reader_it_installed() {
     assert_eq!(source_answer(completion).await, AckOutcome::Ack);
 }
 
-/// A batch the relay took stays where it is while a swap replaces the task that reads it. That
-/// task's successor reads it, and its source never learns of the swap.
+/// A batch the relay took stays where it is while a swap replaces the task that reads it, because
+/// the swap holds the reader's registration until the task's successor reads. The successor reads
+/// the batch, and its source never learns of the swap.
 #[nervix_primitives::test]
 async fn a_batch_inside_the_relay_is_read_after_the_swap_that_replaced_its_readers_task() {
     let relay = RelayUnderTest::with_places(NonZeroUsize::MIN);
@@ -387,6 +388,7 @@ async fn a_batch_inside_the_relay_is_read_after_the_swap_that_replaced_its_reade
         .expect("the relay takes the batch");
     acks.ack_success();
 
+    let kept = relay.kept_readers();
     let swap = relay.held(RelayHold::EntriesAndArrivals).await;
     drop(previous);
     let mut successor = relay.reader("consumer", AckMode::Attached);
@@ -395,6 +397,7 @@ async fn a_batch_inside_the_relay_is_read_after_the_swap_that_replaced_its_reade
         1,
         "the batch keeps its place through the swap"
     );
+    drop(kept);
     drop(swap);
 
     let batch = successor
@@ -404,6 +407,159 @@ async fn a_batch_inside_the_relay_is_read_after_the_swap_that_replaced_its_reade
     assert_eq!(value_of(&batch), 1);
     batch.ack_success();
     assert_eq!(source_answer(completion).await, AckOutcome::Ack);
+}
+
+/// A swap keeps what a stopped reader left for the one that reads after it. When nobody comes, as
+/// after a swap that failed and could not be undone, the end of the swap refuses what is left and
+/// frees the relay for its senders.
+#[nervix_primitives::test]
+async fn what_a_stopped_reader_left_is_refused_when_nobody_reads_after_it() {
+    let relay = RelayUnderTest::with_places(NonZeroUsize::MIN);
+    let previous = relay.reader("consumer", AckMode::Attached);
+    let (acks, completion) = AckSet::root();
+    relay
+        .send(&valued_batch(None, 1, acks.clone()))
+        .await
+        .expect("the relay takes the batch");
+    acks.ack_success();
+
+    let kept = relay.kept_readers();
+    drop(previous);
+    let mut completion = std::pin::pin!(completion.wait());
+    assert!(
+        futures_util::poll!(completion.as_mut()).is_pending(),
+        "the batch waits for whoever reads next"
+    );
+    assert_eq!(relay.places().taken, 1);
+
+    drop(kept);
+    assert_eq!(
+        timeout(Duration::from_secs(5), completion)
+            .await
+            .expect("nobody comes to read the batch any more"),
+        AckOutcome::NoAck("the relay's reader ended before it took the batch".to_string())
+    );
+    assert_eq!(relay.places().taken, 0);
+}
+
+/// An attached reader that ended, although no change replaces it, holds back no sender. What it had
+/// not taken is refused. So is every later batch, before any other reader gets it: its source sends
+/// the records again, and a reader that had them already would see them twice.
+#[nervix_primitives::test]
+async fn an_attached_reader_that_ended_holds_back_no_sender_and_its_batches_are_refused() {
+    let relay = RelayUnderTest::with_places(NonZeroUsize::MIN);
+    let ending = relay.reader("ending", AckMode::Attached);
+    let mut staying = relay.reader("staying", AckMode::Attached);
+    let (inside, inside_completion) = AckSet::root();
+    relay
+        .send(&valued_batch(None, 1, inside.clone()))
+        .await
+        .expect("the relay has room for one batch");
+    inside.ack_success();
+    staying
+        .recv()
+        .await
+        .expect("the relay keeps the reader that stays")
+        .ack_success();
+    let (waiting, waiting_completion) = AckSet::root();
+    let next = valued_batch(None, 2, waiting);
+    let mut sending = std::pin::pin!(relay.send(&next));
+    assert!(
+        futures_util::poll!(sending.as_mut()).is_pending(),
+        "the reader that has not taken the first batch holds the relay's one place"
+    );
+
+    drop(ending);
+    let rejection = timeout(Duration::from_secs(5), sending)
+        .await
+        .expect("a reader that ended holds back no sender")
+        .expect_err("records that one of their readers would never complete are refused");
+    assert!(
+        matches!(rejection.cause.current_context(), RelayRefusal::ReaderEnded),
+        "{:#}",
+        rejection.cause
+    );
+    for completion in [inside_completion, waiting_completion] {
+        assert_eq!(
+            source_answer(completion).await,
+            AckOutcome::NoAck("the relay's reader ended before it took the batch".to_string())
+        );
+    }
+    assert!(
+        matches!(staying.try_recv(), RelayTryRecv::Empty),
+        "no reader gets a batch that is refused"
+    );
+    assert_eq!(relay.places().taken, 0);
+}
+
+/// A detached reader that ended costs the other readers and the source nothing. The node reports
+/// that it misses a batch.
+#[nervix_primitives::test]
+async fn a_detached_reader_that_ended_costs_the_others_nothing() {
+    use crate::runtime::report_observer::ReportLogObserver;
+
+    let relay = RelayUnderTest::with_places(NonZeroUsize::MIN);
+    drop(relay.reader("audit", AckMode::Detached));
+    let mut reader = relay.reader("reader", AckMode::Attached);
+    let (acks, completion) = AckSet::root();
+    let batch = valued_batch(None, 1, acks.clone());
+    let mut logs = ReportLogObserver::new();
+
+    logs.observe(relay.send(&batch))
+        .await
+        .expect("the relay takes the batch for the reader that is there");
+    acks.ack_success();
+    reader
+        .recv()
+        .await
+        .expect("the relay keeps its reader")
+        .ack_success();
+
+    assert_eq!(source_answer(completion).await, AckOutcome::Ack);
+    assert_eq!(relay.places().taken, 0);
+    let report = logs.next("detached runtime consumer receiver is unavailable");
+    assert_eq!(report.fields["relay"], "\"orders\"");
+}
+
+/// A domain that stops takes nothing more into its relays before any of its tasks ends. What a
+/// relay took stays for its readers, which read it before they end. A producer that waits for its
+/// turn is refused, and so is one that comes later, so that their sources send the batches again.
+#[nervix_primitives::test]
+async fn a_relay_that_takes_nothing_more_leaves_what_it_took_to_its_readers() {
+    let relay = RelayUnderTest::with_places(NonZeroUsize::MIN);
+    let mut reader = relay.reader("reader", AckMode::Attached);
+    let (acks, completion) = AckSet::root();
+    relay
+        .send(&valued_batch(None, 1, acks.clone()))
+        .await
+        .expect("the relay has room for one batch");
+    acks.ack_success();
+    let waiting = valued_batch(None, 2, AckSet::empty());
+    let mut sending = std::pin::pin!(relay.send(&waiting));
+    assert!(
+        futures_util::poll!(sending.as_mut()).is_pending(),
+        "a batch nobody has taken holds the relay's one place"
+    );
+
+    relay.services.stop_taking();
+
+    let late = valued_batch(None, 3, AckSet::empty());
+    for sent in [sending.await, relay.send(&late).await] {
+        let rejection = sent.expect_err("a relay that stops takes no batch");
+        assert!(
+            matches!(
+                rejection.cause.current_context(),
+                RelayRefusal::ServiceLifetimeEnded
+            ),
+            "{:#}",
+            rejection.cause
+        );
+    }
+    let taken = reader.recv().await.expect("the relay keeps its reader");
+    assert_eq!(value_of(&taken), 1);
+    taken.ack_success();
+    assert_eq!(source_answer(completion).await, AckOutcome::Ack);
+    assert!(matches!(reader.try_recv(), RelayTryRecv::Empty));
 }
 
 /// A hold that waits for the relay to empty keeps out only what enters the relay. A batch that its
@@ -837,26 +993,27 @@ impl JoinedRelayOwner {
         let domain = DomainName::parse("default").expect("valid domain");
         let relay = RelayName::parse("notifications").expect("valid identifier");
         let schema = test_schema(&[("user_id", ParseAsType::U32)]);
-        let services = test_relay_boundary_services();
+        let dispatcher = runtime
+            .inner
+            .remote_dispatcher
+            .load_full()
+            .expect("the loopback cluster installs its dispatcher");
+        let services = Arc::new(RelayBoundaryServices::new(
+            RelayBoundaryFanout::unparametrized_with_capacity(NonZeroUsize::MIN),
+            &RemoteRuntimeConsumers::default(),
+            Some(dispatcher),
+            RelayPartitioning::Whole,
+            Arc::new(crate::runtime_ack::AckRootTracker::default()),
+        ));
         services.replace_owner_routes(
             &RelayOwnerRoutes::single(node.clone()),
             RouteChange::Planned,
-        );
-        install_test_domain_execution(
-            &runtime,
-            &domain,
-            Vec::new(),
-            DomainRoutingSnapshot {
-                relay_schemas: HashMap::from_iter([(relay.clone(), schema.clone())]),
-                relay_services: HashMap::from_iter([(relay.clone(), services.clone())]),
-                ..DomainRoutingSnapshot::default()
-            },
         );
         let earlier_run = incarnation
             .get()
             .checked_sub(1)
             .expect("a loopback cluster's incarnation is its start time in nanoseconds");
-        Self {
+        let owner = Self {
             runtime,
             domain,
             relay,
@@ -866,7 +1023,23 @@ impl JoinedRelayOwner {
                 ack_id: 1,
                 registrar: ClusterNodeIdentity::new(node, ClusterNodeIncarnation::new(earlier_run)),
             },
-        }
+        };
+        owner.run_relay();
+        owner
+    }
+
+    /// Installs the execution that runs the relay here.
+    fn run_relay(&self) {
+        install_test_domain_execution(
+            &self.runtime,
+            &self.domain,
+            Vec::new(),
+            DomainRoutingSnapshot {
+                relay_schemas: HashMap::from_iter([(self.relay.clone(), self.schema.clone())]),
+                relay_services: HashMap::from_iter([(self.relay.clone(), self.services.clone())]),
+                ..DomainRoutingSnapshot::default()
+            },
+        );
     }
 
     /// A delivery of one row on `key` whose acknowledgement a remote watch reports.
@@ -954,6 +1127,90 @@ async fn a_remote_ingress_waits_for_its_failover_owner_to_install() {
     assert_eq!(delivered.key, key);
     assert_eq!(delivered.batch.batch().num_rows(), 1);
     assert!(matches!(fanned_out.try_recv(), RelayTryRecv::Empty));
+    owner.runtime.shutdown().await;
+}
+
+/// Another node can install a schedule, and send the first batch along it, before this one runs the
+/// relay. The delivery waits for the installation here and then goes in.
+#[nervix_primitives::test]
+async fn a_delivery_that_comes_before_its_relay_runs_here_waits_for_it() {
+    let owner = JoinedRelayOwner::start().await;
+    let mut reader = owner
+        .services
+        .fanout
+        .register_reader(&test_reader("reader"), AckMode::Attached);
+    install_test_domain_execution(
+        &owner.runtime,
+        &owner.domain,
+        Vec::new(),
+        DomainRoutingSnapshot::default(),
+    );
+    let key = u32_branch_key("user_id", 42);
+    let delivery = owner.delivery(&key).await;
+    let mut handling = std::pin::pin!(owner.runtime.receive_from_test(delivery));
+    assert!(
+        timeout(Duration::from_millis(200), handling.as_mut())
+            .await
+            .is_err(),
+        "the delivery waits while no execution here runs its relay"
+    );
+
+    owner.run_relay();
+    timeout(Duration::from_secs(10), handling)
+        .await
+        .expect("the delivery finds the execution that runs its relay")
+        .expect("the relay takes the delivery");
+    let delivered = reader.recv().await.expect("the relay keeps its reader");
+    assert_eq!(delivered.key, key);
+    delivered.ack_success();
+    owner.runtime.shutdown().await;
+}
+
+/// A delivery that waits for its turn here ends with the execution that runs the relay, as every
+/// batch does that waits there. Held for the execution after that one, it would hold the node that
+/// sent it, whose own stop waits for the answer: two nodes that take the domain down at once would
+/// each wait for the other to run it again.
+#[nervix_primitives::test]
+async fn a_delivery_that_waits_for_its_turn_ends_with_the_relays_execution() {
+    let owner = JoinedRelayOwner::start().await;
+    let mut reader = owner
+        .services
+        .fanout
+        .register_reader(&test_reader("reader"), AckMode::Attached);
+    let key = u32_branch_key("user_id", 42);
+    let first = owner.delivery(&key).await;
+    owner
+        .runtime
+        .receive_from_test(first)
+        .await
+        .expect("the relay has room for one batch");
+    let second = owner.delivery(&key).await;
+    let mut waiting = std::pin::pin!(owner.runtime.receive_from_test(second));
+    assert!(
+        timeout(Duration::from_millis(200), waiting.as_mut())
+            .await
+            .is_err(),
+        "the second delivery waits until the reader took the first"
+    );
+
+    owner.services.stop_taking();
+    let refused = timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("the delivery waits for no other execution of the domain")
+        .expect_err("a relay that stops takes no batch");
+    assert!(
+        matches!(
+            refused.downcast_ref::<RelayRefusal>(),
+            Some(RelayRefusal::ServiceLifetimeEnded)
+        ),
+        "the refusal says that the relay ended here: {refused:#}"
+    );
+    reader
+        .recv()
+        .await
+        .expect("the reader still gets what the relay took")
+        .ack_success();
+    assert!(matches!(reader.try_recv(), RelayTryRecv::Empty));
     owner.runtime.shutdown().await;
 }
 
@@ -1427,6 +1684,28 @@ async fn a_routed_batch_misses_only_the_attached_readers_it_names() {
         );
         assert!(matches!(here.try_recv(), RelayTryRecv::Batch(_)));
     }
+}
+
+/// A reader that ended here is missing for the batches its owner on another node still names it
+/// for, as one is that never ran here.
+#[nervix_primitives::test]
+async fn a_routed_batch_misses_a_reader_that_ended() {
+    let relay = RelayUnderTest::with_places(NonZeroUsize::MIN);
+    drop(relay.reader("ended", AckMode::Attached));
+    let mut named = vec![routed_to("ended", AckMode::Attached)];
+    assert_eq!(
+        relay.route(&quiesce_test_batch(), &named).await,
+        Err(NotEntered::NoReader)
+    );
+
+    let mut here = relay.reader("here", AckMode::Attached);
+    named.push(routed_to("here", AckMode::Attached));
+    assert_eq!(
+        relay.route(&quiesce_test_batch(), &named).await,
+        Ok(Reached::SomeAreMissing)
+    );
+    assert!(matches!(here.try_recv(), RelayTryRecv::Batch(_)));
+    assert_eq!(relay.places().taken, 0);
 }
 
 /// A reader that joins while a producer waits for its turn gets the batch that enters afterwards

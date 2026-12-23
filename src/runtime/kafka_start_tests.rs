@@ -16,7 +16,10 @@ use nervix_models::{
     IngestorInstances, KafkaIngestor, Model, NodeUnitRef, ScheduledDomain, Statement,
 };
 
-use super::{entity_swap::EntitySwapContext, entity_swap_restore::EntitySwapJournal, *};
+use super::{
+    entity_swap::EntitySwapContext, entity_swap_restore::EntitySwapJournal,
+    relay_readers::KeptReaders, *,
+};
 use crate::runtime::state_replication::{
     OwnershipHandoffActivation, OwnershipHandoffActivationAuthorization,
 };
@@ -342,7 +345,7 @@ async fn regroup_reinstalls_prepared_offsets(
             },
             std::slice::from_ref(&unit_ref.entity.node),
             &BTreeSet::new(),
-            &mut EntitySwapJournal::new(None),
+            &mut EntitySwapJournal::new(None, KeptReaders::default()),
         )
         .await
         .assured("the remaining units can install the regrouped layout");
@@ -451,7 +454,10 @@ async fn a_failed_swap_refuses_no_commit_of_a_unit_it_kept_running() {
         .assured("the fixture installed the domain")
         .revision
         .clone();
-    let mut journal = EntitySwapJournal::new(Some(previous.clone()));
+    let mut journal = EntitySwapJournal::new(
+        Some(previous.clone()),
+        runtime.keep_domain_readers(&fixture.domain),
+    );
 
     let started = kept.current();
     let swapped = runtime

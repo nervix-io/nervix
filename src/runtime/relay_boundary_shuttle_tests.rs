@@ -2,8 +2,8 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** What the source of a batch hears, and which readers get the batch and how often,
-//!   while readers join and leave, senders wait for their turn, gates close, and the relay changes
-//!   its capacity or its owner.
+//!   while readers join, leave and end, senders wait for their turn, gates close, and the relay
+//!   changes its capacity or its owner or takes nothing more.
 //! - **Depends on.** The production relay with its gates and readers, the acknowledgement tree, and
 //!   the Shuttle runner.
 //! - **Must not know.** Plexus, placement policy, or connector internals.
@@ -714,6 +714,7 @@ fn holds_through_a_failed_swap(partitions: NonZeroU16, failed: FailedSwap) {
         let (batch, completion) = tracked(key, 1);
         let sender = producer(&relay, batch);
 
+        let kept = relay.kept_readers();
         let hold = relay
             .held_in(Some(unit), RelayHold::EntriesAndArrivals)
             .await;
@@ -733,6 +734,7 @@ fn holds_through_a_failed_swap(partitions: NonZeroU16, failed: FailedSwap) {
                 .withdraw_unit_reader(&test_reader("processor"), unit);
         }
         let mut restored = relay.unit_reader("processor", AckMode::Attached, unit);
+        drop(kept);
         drop(hold);
 
         assert!(
@@ -1043,9 +1045,9 @@ fn shuttle_a_smaller_capacity_keeps_what_the_relay_holds_and_still_wakes_its_sen
     });
 }
 
-/// Senders wait for the slowest reader, and only as long as it is there. One reader never reads and
-/// is withdrawn at some point, which fails the batch it had and lets the next one in. Another joins
-/// at some point and gets, in order, every batch sent after that.
+/// Senders wait for the slowest reader, and only as long as it is there. One reader never reads, and
+/// a swap withdraws it at some point, which fails the batch it had and lets the next one in. Another
+/// joins at some point and gets, in order, every batch sent after that.
 #[test]
 fn shuttle_senders_wait_for_the_slowest_reader_and_never_for_one_that_left() {
     const LAST: i64 = 3;
@@ -1068,11 +1070,13 @@ fn shuttle_senders_wait_for_the_slowest_reader_and_never_for_one_that_left() {
             let leaving = spawn({
                 let relay = relay.clone();
                 async move {
-                    drop(lagging);
+                    let swap = relay.held(RelayHold::EntriesAndArrivals).await;
                     relay
                         .services
                         .fanout
                         .withdraw_reader(&test_reader("lagging"));
+                    drop(lagging);
+                    drop(swap);
                 }
             });
             let mut reading = Vec::new();
@@ -1125,8 +1129,9 @@ fn shuttle_a_sender_gets_its_turn_once_every_reader_of_a_full_relay_left() {
     check_interleavings(|| {
         shuttle::future::block_on(async {
             let relay = Arc::new(RelayUnderTest::with_places(NonZeroUsize::MIN));
+            let mut readers = Vec::new();
             for name in ["first", "second"] {
-                drop(relay.reader(name, AckMode::Attached));
+                readers.push((name, relay.reader(name, AckMode::Attached)));
             }
             let (failed, failed_completion) = tracked(None, 0);
             relay
@@ -1137,10 +1142,11 @@ fn shuttle_a_sender_gets_its_turn_once_every_reader_of_a_full_relay_left() {
             let (batch, completion) = tracked(None, 1);
             let sender = producer(&relay, batch);
             let mut leaving = Vec::new();
-            for name in ["first", "second"] {
+            for (name, reader) in readers {
                 let relay = relay.clone();
                 leaving.push(spawn(async move {
                     relay.services.fanout.withdraw_reader(&test_reader(name));
+                    drop(reader);
                 }));
             }
             let joining = spawn({
@@ -1160,6 +1166,111 @@ fn shuttle_a_sender_gets_its_turn_once_every_reader_of_a_full_relay_left() {
             assert_eq!(relay.places(), idle(NonZeroUsize::MIN));
         });
     });
+}
+
+/// A reader's task ends with a batch unread, and nobody reads after it. Of two producers that send
+/// meanwhile, one may find room and the other waits for it. Each source hears that its batch was not
+/// processed, whether or not the relay had taken it, and no producer waits for a reader that will
+/// not come.
+#[test]
+fn shuttle_a_reader_that_ends_holds_back_no_sender_and_its_batches_are_refused() {
+    const PLACES: NonZeroUsize = nonzero!(2usize);
+    check_interleavings(|| {
+        shuttle::future::block_on(async {
+            let relay = Arc::new(RelayUnderTest::with_places(PLACES));
+            let ending = relay.reader("ending", AckMode::Attached);
+            let (left, left_completion) = tracked(None, 1);
+            relay
+                .send(&left)
+                .await
+                .assured("the relay has a free place");
+            left.ack_success();
+            let mut sources = vec![left_completion];
+            let mut senders = Vec::new();
+            for value in [2, 3] {
+                let (batch, completion) = tracked(None, value);
+                senders.push(producer(&relay, batch));
+                sources.push(completion);
+            }
+            let end = spawn(async move { drop(ending) });
+
+            for sender in senders {
+                sender.await.assured(JOINS);
+            }
+            end.await.assured(JOINS);
+            for source in sources {
+                assert!(matches!(source.wait().await, AckOutcome::NoAck(_)));
+            }
+            assert_eq!(relay.places(), idle(PLACES));
+        });
+    });
+}
+
+/// A reader's task ends with a batch unread just as the one that replaces it registers, and nothing
+/// else holds the registration in between. The new task reads that batch, or its source hears that
+/// it was not processed. Later batches reach the new task either way.
+#[test]
+fn shuttle_a_reader_that_registers_as_the_one_before_it_ends_reads_on_or_starts_afresh() {
+    check_interleavings(|| {
+        shuttle::future::block_on(async {
+            let relay = Arc::new(RelayUnderTest::with_places(NonZeroUsize::MIN));
+            let ending = relay.reader("reader", AckMode::Attached);
+            let (left, left_completion) = tracked(None, 1);
+            relay
+                .send(&left)
+                .await
+                .assured("the relay has a free place");
+            left.ack_success();
+            let end = spawn(async move { drop(ending) });
+            let joining = spawn({
+                let relay = relay.clone();
+                async move { relay.reader("reader", AckMode::Attached) }
+            });
+            end.await.assured(JOINS);
+            let mut successor = joining.await.assured(JOINS);
+
+            let (next, next_completion) = tracked(None, 2);
+            let sender = producer(&relay, next);
+            let read = complete_through(&mut successor, 2).await;
+            assert!(sender.await.assured(JOINS));
+            let reads_on = left_completion.wait().await == AckOutcome::Ack;
+            let expected: &[i64] = if reads_on { &[1, 2] } else { &[2] };
+            assert_eq!(read, expected);
+            assert_eq!(next_completion.wait().await, AckOutcome::Ack);
+            assert_eq!(relay.places(), idle(NonZeroUsize::MIN));
+        });
+    });
+}
+
+/// Lets a producer send a batch of `key` while a relay takes nothing more from some point on, as at
+/// its domain's teardown. The relay's reader looks once after that point, as a task does that ends.
+fn stop_taking_beside_a_sender(relay: fn() -> RelayUnderTest, key: fn() -> Option<BranchKey>) {
+    check_interleavings(move || {
+        shuttle::future::block_on(async {
+            let relay = Arc::new(relay());
+            let mut reader = relay.reader("reader", AckMode::Attached);
+            let (batch, completion) = tracked(key(), 1);
+            let sender = producer(&relay, batch);
+            relay.services.stop_taking();
+            let read = complete_waiting(&mut reader);
+
+            let taken = sender.await.assured(JOINS);
+            let expected: &[i64] = if taken { &[1] } else { &[] };
+            assert_eq!(read, expected);
+            assert_eq!(completion.wait().await == AckOutcome::Ack, taken);
+        });
+    });
+}
+
+/// Once a relay takes nothing more, its readers have every batch it took, so a reader that looks
+/// once more and ends misses none. That holds for a branch that nothing used before as well.
+#[test]
+fn shuttle_a_relay_that_stops_taking_leaves_every_batch_it_took_to_its_readers() {
+    stop_taking_beside_a_sender(|| RelayUnderTest::with_places(NonZeroUsize::MIN), || None);
+    stop_taking_beside_a_sender(
+        || RelayUnderTest::of_tenants(nonzero!(1u16), &["acme"]),
+        || string_branch_key("tenant", "acme"),
+    );
 }
 
 /// A drop destroys one of two readers while a producer waits for the place that reader holds. Its

@@ -13,7 +13,10 @@ use nervix_models::ResolvedParametrizerPartitions;
 use nervix_relay_channel::PlacesUsage;
 
 use super::*;
-use crate::runtime::relay_sending::{NotEntered, Reached};
+use crate::runtime::{
+    relay_readers::KeptReaders,
+    relay_sending::{NotEntered, Reached},
+};
 
 /// A relay on a runtime of its own, which no other node reads.
 pub(in crate::runtime::relay_boundary) struct RelayUnderTest {
@@ -105,6 +108,14 @@ impl RelayUnderTest {
         self.services
             .fanout
             .register_unit_reader(&test_reader(name), mode, unit)
+    }
+
+    /// Holds the registration of every reader the relay has now, as a swap does from before it stops
+    /// the first of them until their successors read.
+    pub(in crate::runtime::relay_boundary) fn kept_readers(&self) -> KeptReaders {
+        let mut kept = KeptReaders::default();
+        self.services.fanout.keep_readers(&mut kept);
+        kept
     }
 
     /// Sends `batch` as a producer on this node does. The batch's own share stays the caller's.
