@@ -215,6 +215,8 @@ struct EndpointWebsocketConnection {
     headers: Arc<RetainedIngestHeaders>,
     remote_addr: SocketAddr,
     path: String,
+    /// The client is owed a frame's outcome while the route's ingestors decide it.
+    answers: OwedAnswers,
 }
 
 impl EndpointWebsocketConnection {
@@ -289,7 +291,6 @@ impl EndpointWebsocketConnection {
             runtime: &runtime,
             connection: &self,
             shutdown: &shutdown,
-            watch_pause: self.route.holds_frames_in_a_pause(),
             held_frames: runtime
                 .executor()
                 .held_memory()
@@ -346,10 +347,7 @@ impl EndpointWebsocketConnection {
                     break;
                 }
             };
-            match intake
-                .respond(frame, &mut websocket, EndpointFramePhase::Established)
-                .await
-            {
+            match intake.respond(frame, &mut websocket).await {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(error) => {
@@ -371,7 +369,6 @@ struct EndpointWebsocketIntake<'a> {
     runtime: &'a Runtime,
     connection: &'a EndpointWebsocketConnection,
     shutdown: &'a CancellationToken,
-    watch_pause: bool,
     /// The node's line for ingest, resolved when the connection was upgraded: each frame counts in
     /// it as a payload the endpoint holds before decoding.
     held_frames: nervix_execution::HeldLine,
@@ -386,10 +383,7 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send>
         frame: WebsocketDataFrame,
         websocket: &mut WebsocketSessionSocket<'_, S>,
     ) -> error_stack::Result<(), WebsocketSignalingError> {
-        if self
-            .respond(frame, websocket, EndpointFramePhase::Signaling)
-            .await?
-        {
+        if self.respond(frame, websocket).await? {
             return Ok(());
         }
         Err(error_stack::Report::new(WebsocketSignalingError::Ended))
@@ -402,19 +396,16 @@ enum EndpointFrameOutcome {
     FrameAlreadyWaiting,
 }
 
-enum EndpointFramePhase {
-    Signaling,
-    Established,
-}
-
 impl EndpointWebsocketIntake<'_> {
+    /// Delivers one data frame and answers it, and returns whether the connection goes on. A frame
+    /// no ingestor takes closes it, also while the connection still signals: without a per-frame
+    /// answer, closing is the only way its client learns to send the frame again.
     async fn respond<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         &self,
         frame: WebsocketDataFrame,
         websocket: &mut WebsocketSessionSocket<'_, S>,
-        phase: EndpointFramePhase,
     ) -> error_stack::Result<bool, WebsocketSignalingError> {
-        let answer = self.dispatch_and_reply(&frame, websocket, phase);
+        let answer = self.dispatch_and_reply(&frame, websocket);
         Self::await_frame_answer(&frame, &self.held_frames, answer).await
     }
 
@@ -433,20 +424,15 @@ impl EndpointWebsocketIntake<'_> {
         &self,
         frame: &WebsocketDataFrame,
         websocket: &mut WebsocketSessionSocket<'_, S>,
-        phase: EndpointFramePhase,
     ) -> error_stack::Result<bool, WebsocketSignalingError> {
         let received_at = websocket
             .take_deferred_arrival()
             .unwrap_or_else(Instant::now);
-        let outcome = if self.watch_pause {
-            self.dispatch_until_reply_or_close(frame, received_at, websocket)
-                .await?
-        } else {
-            let outcome = self
-                .connection
-                .dispatch(self.runtime, frame, received_at, self.shutdown, None)
-                .await;
-            EndpointFrameOutcome::Dispatched(outcome)
+        // From the frame's arrival until its outcome, the client waits on the node, not idly, as
+        // the sender of a request does.
+        let outcome = {
+            let decision = std::pin::pin!(self.decide(frame, received_at, websocket));
+            self.connection.answers.owe_until_ready(decision).await?
         };
         let reply = match outcome {
             EndpointFrameOutcome::ConnectionEnded => return Ok(false),
@@ -454,10 +440,9 @@ impl EndpointWebsocketIntake<'_> {
             EndpointFrameOutcome::Dispatched(outcome) if outcome.pause_buffer_full() => {
                 Some(Self::retry_close())
             }
-            EndpointFrameOutcome::Dispatched(outcome) => self.reply(outcome).or_else(|| {
-                (matches!(phase, EndpointFramePhase::Established) && !outcome.is_accepted())
-                    .then(Self::retry_close)
-            }),
+            EndpointFrameOutcome::Dispatched(outcome) => self
+                .reply(outcome)
+                .or_else(|| (!outcome.is_accepted()).then(Self::retry_close)),
         };
         let Some(reply) = reply else {
             return Ok(true);
@@ -467,9 +452,29 @@ impl EndpointWebsocketIntake<'_> {
         Ok(!closing)
     }
 
-    /// Reads for peer closure only after a frame is buffered. If another data frame wins the
-    /// race while the first is still held, dropping dispatch removes that first frame before the
-    /// socket closes. A frame read after graph admission stays in serial order.
+    /// Dispatches one data frame, and returns what became of it.
+    async fn decide<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        &self,
+        frame: &WebsocketDataFrame,
+        received_at: Instant,
+        websocket: &mut WebsocketSessionSocket<'_, S>,
+    ) -> error_stack::Result<EndpointFrameOutcome, WebsocketSignalingError> {
+        if self.connection.route.holds_frames_in_a_pause() {
+            return self
+                .dispatch_until_reply_or_close(frame, received_at, websocket)
+                .await;
+        }
+        let outcome = self
+            .connection
+            .dispatch(self.runtime, frame, received_at, self.shutdown, None)
+            .await;
+        Ok(EndpointFrameOutcome::Dispatched(outcome))
+    }
+
+    /// Reads for peer closure only after a frame is buffered. If another data frame arrives while
+    /// every ingestor still holds the first, the first is called off: dropping dispatch removes it
+    /// before the socket closes. Once an ingestor took the first frame, the other stays in serial
+    /// order behind it.
     async fn dispatch_until_reply_or_close<
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     >(
@@ -504,7 +509,7 @@ impl EndpointWebsocketIntake<'_> {
                     return Ok(EndpointFrameOutcome::ConnectionEnded);
                 }
                 Some(Ok(message @ (Message::Text(_) | Message::Binary(_)))) => {
-                    if pause.abandon_waiting() {
+                    if pause.call_off() {
                         return Ok(EndpointFrameOutcome::FrameAlreadyWaiting);
                     }
                     websocket.put_back(message, Instant::now());
@@ -670,6 +675,7 @@ async fn dispatch_http_request(
             headers: Arc::new(RetainedIngestHeaders::capture(&request_headers)),
             remote_addr,
             path,
+            answers,
         };
 
         let response = HyperResponse::builder()
@@ -747,20 +753,17 @@ async fn dispatch_http_request(
         // From the complete body until its outcome, the client waits on the node, not idly: that
         // wait ends as the ingestor's mode declares, at its ACK TIMEOUT, the client's disconnect or
         // the intake's end.
-        let owed = answers.owe();
-        let outcome = route
-            .dispatch_received(
-                &runtime,
-                EndpointPayload {
-                    bytes: body.as_ref(),
-                    metadata: row,
-                    received_at,
-                },
-                &shutdown,
-                None,
-            )
-            .await;
-        drop(owed);
+        let dispatch = std::pin::pin!(route.dispatch_received(
+            &runtime,
+            EndpointPayload {
+                bytes: body.as_ref(),
+                metadata: row,
+                received_at,
+            },
+            &shutdown,
+            None,
+        ));
+        let outcome = answers.owe_until_ready(dispatch).await;
         return Ok(endpoint_dispatch_response(outcome));
     }
 

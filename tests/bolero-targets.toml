@@ -807,10 +807,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/__fuzz__/runtime__endpoint_route_table__properties__bolero_revisions_and_switches_publish_whole_route_sets_and_exact_intake_lifetimes/corpus"
-domain_version = 5
+domain_version = 6
 features = []
 id = "endpoint-route-table"
-invariant = "Any sequence of whole revisions over three domains, of passes that failed, of switches and of source binds, unbinds, hand-overs to a stand-in, stand-in ends, execution ends and teardowns leaves each route with exactly the endpoints and the live sources and stand-ins, in creation order, that a reference derives from scratch: those the installed revision declares, or on a held hostname those its previous owners answered with. After a failed pass a domain that is behind keeps its routes, a hostname that passes to or from one keeps those of every domain it passes between, no ingestor the revision brings to that hostname reaches them, no hostname is prepared to switch, and every other route follows the revision. A revision leaves what the previous owners of a held hostname answer unchanged route by route, a hostname switches exactly when every awaited ingestor has a source on it, a switch changes no other hostname, a stopping domain's routes stay withheld while its sources keep their intakes, a retained route admits through each lifetime it lists only as that lifetime does now, and a missing route is final only in an installed table."
+invariant = "Any sequence of whole revisions over three domains, of passes that failed, of switches and of source binds, unbinds, hand-overs to a stand-in, ingestor ends, execution ends and teardowns leaves each route with exactly the endpoints and the seats of its live sources and stand-ins, in creation order, that a reference derives from scratch: those the installed revision declares, or on a held hostname those its previous owners answered with. After a failed pass a domain that is behind keeps its routes, a hostname that passes to or from one keeps those of every domain it passes between, no ingestor the revision brings to that hostname reaches them, no hostname is prepared to switch, and every other route follows the revision. A revision leaves what the previous owners of a held hostname answer unchanged route by route, a hostname switches exactly when every awaited ingestor has a source on it, a switch changes no other hostname, a stopping domain's routes stay withheld while its sources keep their intakes, and a missing route is final only in an installed table. A stand-in keeps its seat on a route its domain still declares until the next source of its ingestor binds or the ingestor ends, and shares a route with no other seat of that ingestor. A retained route admits a request through whoever has the ingestor's seat, and a connection only through an intake that replies to frames as the one it opened with, behind the definition it opened with. One request or frame reaches every ingestor its route still has, or none where one of a connection's ingestors went on at another seat or the last one that replies to it ended."
 manifest = "Cargo.toml"
 max_input_bytes = 512
 package = "nervix-server"
@@ -6132,10 +6132,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/__fuzz__/runtime__endpoint_acknowledgement__tests__bolero_endpoint_bodies_preserve_the_complete_client_outcome_object/corpus"
-domain_version = 4
+domain_version = 5
 features = []
 id = "endpoint-acknowledgement-body"
-invariant = "The one-way endpoint reply projection encodes exactly the complete existing client outcome class and cause object for every outcome a request can reach, with fixed labels, bounded bytes and no payload or diagnostics; local refusal and downstream rejection share the same cause, a full window, a full pause buffer and an unfolding the node refuses share busy, and expiry or intake loss before replay shares suspended."
+invariant = "The one-way endpoint reply projection encodes exactly the complete existing client outcome class and cause object for every outcome a request can reach, with fixed labels, bounded bytes and no payload or diagnostics; local refusal and downstream rejection share the same cause, a full window, a full pause buffer and an unfolding the node refuses share busy, and expiry, intake loss or a retired input before replay shares suspended."
 manifest = "Cargo.toml"
 max_input_bytes = 64
 package = "nervix-server"

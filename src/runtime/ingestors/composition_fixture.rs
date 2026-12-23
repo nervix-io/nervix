@@ -400,8 +400,8 @@ impl ComposingNode {
     }
 
     /// Has the next teardown of the fixture's domain be that of the enforced stop that just ended
-    /// it. The domain's clock runs on here, although the ending stops it: a payload that reads the
-    /// clock later is refused with a runtime event, and Shuttle models no broadcast channel.
+    /// it. The domain's clock runs on here, although the ending stops it, so that a payload which
+    /// reads the clock later meets the stop itself instead of being refused for want of a clock.
     #[cfg(feature = "shuttle")]
     pub(super) fn end_by_an_enforced_stop(&self) {
         let mut domain = self
