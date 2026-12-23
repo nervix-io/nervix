@@ -300,6 +300,7 @@ impl HeldNode {
             RaftOperationSettings::default(),
             RaftRetentionSettings::default(),
             LicensingEnvironment::default(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Consensus),
         )
         .await?;
         let voter = node("node-1");
