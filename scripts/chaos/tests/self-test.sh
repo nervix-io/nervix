@@ -1094,6 +1094,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/new-keys-self-test.sh"
 "${script_dir}/paused-endpoint-self-test.sh"
 "${script_dir}/stopped-requests-self-test.sh"
+"${script_dir}/stopped-confirmations-self-test.sh"
 "${script_dir}/iceberg-commit-drop-self-test.sh"
 "${script_dir}/kept-connections-self-test.sh"
 "${script_dir}/kept-records-self-test.sh"
