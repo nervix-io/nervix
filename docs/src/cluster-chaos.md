@@ -5206,6 +5206,12 @@ source is told that a record failed. A run that delivered everything must also h
 by their own metrics, each source handed on batches of more than 233,016 rows on average, the most
 that node-3 can describe at once. A run without them fails as an observation failure.
 
+**On the base revision.** None of the 520,000 records arrived. Node-3 gave its own batch up as soon
+as it had to describe it, so the source without acknowledgements lost its whole burst at once. The
+acknowledged source sent its burst three times. Each time node-3 refused the description, the sender
+asked again until its 30 seconds were over, and the source was told that its records had failed. The
+red run expects both symptoms.
+
 **Evidence.** `many-rows/` keeps the owners in `placement.txt`, the observations in `settle.ndjson`,
 every node's metrics before and after the burst, the negative-outcome counters and `delivery.json`.
 `results/many-rows-progress.json` summarizes them. `just test-chaos-many-rows` checks the option
@@ -5883,6 +5889,13 @@ A few soak entries need explanation:
   verifier self-check, which a suite runs once for every entry. Two of them went to the wait for
   records that never arrive there. The first runs on the CI worker against the image of the fix
   measure it again.
+- **`many-rows`.** The chaos reproduction of [Node Memory
+  38](https://app.clickup.com/t/1k5v1m797f0), so a node that gives a batch up because the batch has
+  too many rows to describe at once cannot return unnoticed. It joins shard 11 with 12 minutes. On a
+  developer worker, a run against the image of the base revision took just over four minutes without
+  the verifier self-check, which a suite runs once for every entry. Two and a half of them went to
+  the wait for records that never arrive there. The first runs on the CI worker against the image of
+  the fix measure it again.
 - **`hostname-handover`.** The chaos reproduction of [Publish a hostname's complete set of routes
   together when domains change](https://app.clickup.com/t/1k5v1m78qnw), so a node that shows two
   owners of a hostname, or neither, while it catches up cannot return unnoticed. It joins soak shard
