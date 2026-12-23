@@ -321,8 +321,8 @@ mod tests {
                 ),
             ]),
             unsaved: BTreeMap::from([(
-                entity(ModelKind::Reorderer, "fix"),
-                BTreeSet::from([OwnershipStateComponent::ReordererRows]),
+                entity(ModelKind::Emitter, "receipts"),
+                BTreeSet::from([OwnershipStateComponent::EmitterUncommittedRecords]),
             )]),
         };
         assert_eq!(
@@ -331,7 +331,7 @@ mod tests {
              deduplicator 'ledger' on 'node-1': confirmed by 1 replica (asked for 1)\n  relay \
              'payments' partition 1 on 'node-1': confirmed by 2 replicas (asked for 1)\n  relay \
              'payments' partitions 0, 3 on 'node-2': confirmed by 2 replicas (asked for 1)\nnot \
-             saved, because it has no saved form: reorderer 'fix' (reorderer_rows)"
+             saved, because it has no saved form: emitter 'receipts' (emitter_uncommitted_records)"
         );
     }
 

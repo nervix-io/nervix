@@ -19,8 +19,12 @@ Feature: Language-level client suites
   in-transaction, checks the interrupted clock and refusal details, then reads its restored state
   with the same domain and generation. Every fault is cleared during test teardown.
 
+  The cluster keeps eight replicas of every partition, more than it has servers for, so a suite can
+  ask for them with a SYNC and read what each partition waited for.
+
   Scenario Outline: A <runtime> client's suite passes its cluster tests over <transport> on <cluster_size> nodes
     Given client grpc transport is configured with mode "<transport>"
+    And runtime replication is configured with replica count 8 and snapshot interval "30s"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """

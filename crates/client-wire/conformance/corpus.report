@@ -431,9 +431,9 @@ SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:2 owner=n
 SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:3 owner=node-1 confirmed=4294967294 asked=4294967295 outcome=cancelled waiting_for=capacity:BranchAggregated,BranchLifecycle,Deduplicator,KafkaOffsets,MaterializedRelay,WasmProcessor,WindowProcessor,Inferencer,ReordererRows,CorrelatorRecords,RequiredWaitMessages,EmitterUncommittedRecords,IcebergStagedRows,RateLimitAllowances
 SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:4 owner=node-1 confirmed=4294967294 asked=4294967295 outcome=cancelled waiting_for=servers:1
 SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:5 owner=node-1 confirmed=4294967294 asked=4294967295 outcome=cancelled waiting_for=replicas:node-2,node-3
+UNSAVED entity=Correlator/matches states=CorrelatorRecords
 UNSAVED entity=Emitter/published states=RequiredWaitMessages,EmitterUncommittedRecords,IcebergStagedRows
 UNSAVED entity=Ingestor/orders_in states=RateLimitAllowances
-UNSAVED entity=Reorderer/held states=ReordererRows
 FRAME server_command_sync_cancelled_by_leadership_loss.nxsm
 REPLY 37 COMMAND failed reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Executed message=str:636f6d6d6974746564207472616e73616374696f6e3b2071756965736365206c6576656c3a20454e544954595f5041555345
 DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c415927
@@ -452,9 +452,9 @@ SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:2 owner=n
 SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:3 owner=node-1 confirmed=0 asked=0 outcome=cancelled waiting_for=capacity:BranchAggregated,BranchLifecycle,Deduplicator,KafkaOffsets,MaterializedRelay,WasmProcessor,WindowProcessor,Inferencer,ReordererRows,CorrelatorRecords,RequiredWaitMessages,EmitterUncommittedRecords,IcebergStagedRows,RateLimitAllowances
 SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:4 owner=node-1 confirmed=0 asked=0 outcome=cancelled waiting_for=servers:1
 SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:5 owner=node-1 confirmed=0 asked=0 outcome=cancelled waiting_for=replicas:node-2,node-3
+UNSAVED entity=Correlator/matches states=CorrelatorRecords
 UNSAVED entity=Emitter/published states=RequiredWaitMessages,EmitterUncommittedRecords,IcebergStagedRows
 UNSAVED entity=Ingestor/orders_in states=RateLimitAllowances
-UNSAVED entity=Reorderer/held states=ReordererRows
 FRAME server_command_sync_cancelled_by_stop.nxsm
 REPLY 38 COMMAND failed reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Executed message=str:636f6d6d6974746564207472616e73616374696f6e3b2071756965736365206c6576656c3a20454e544954595f5041555345
 DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c415927
@@ -473,9 +473,9 @@ SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:2 owner=n
 SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:3 owner=node-1 confirmed=1 asked=2 outcome=cancelled waiting_for=capacity:BranchAggregated,BranchLifecycle,Deduplicator,KafkaOffsets,MaterializedRelay,WasmProcessor,WindowProcessor,Inferencer,ReordererRows,CorrelatorRecords,RequiredWaitMessages,EmitterUncommittedRecords,IcebergStagedRows,RateLimitAllowances
 SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:4 owner=node-1 confirmed=1 asked=2 outcome=cancelled waiting_for=servers:1
 SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:5 owner=node-1 confirmed=1 asked=2 outcome=cancelled waiting_for=replicas:node-2,node-3
+UNSAVED entity=Correlator/matches states=CorrelatorRecords
 UNSAVED entity=Emitter/published states=RequiredWaitMessages,EmitterUncommittedRecords,IcebergStagedRows
 UNSAVED entity=Ingestor/orders_in states=RateLimitAllowances
-UNSAVED entity=Reorderer/held states=ReordererRows
 FRAME server_command_sync_cancelled_on_request.nxsm
 REPLY 39 COMMAND failed reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Executed message=str:636f6d6d6974746564207472616e73616374696f6e3b2071756965736365206c6576656c3a20454e544954595f5041555345
 DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c415927
@@ -494,9 +494,9 @@ SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:2 owner=n
 SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:3 owner=node-1 confirmed=1 asked=2 outcome=cancelled waiting_for=capacity:BranchAggregated,BranchLifecycle,Deduplicator,KafkaOffsets,MaterializedRelay,WasmProcessor,WindowProcessor,Inferencer,ReordererRows,CorrelatorRecords,RequiredWaitMessages,EmitterUncommittedRecords,IcebergStagedRows,RateLimitAllowances
 SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:4 owner=node-1 confirmed=1 asked=2 outcome=cancelled waiting_for=servers:1
 SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:5 owner=node-1 confirmed=1 asked=2 outcome=cancelled waiting_for=replicas:node-2,node-3
+UNSAVED entity=Correlator/matches states=CorrelatorRecords
 UNSAVED entity=Emitter/published states=RequiredWaitMessages,EmitterUncommittedRecords,IcebergStagedRows
 UNSAVED entity=Ingestor/orders_in states=RateLimitAllowances
-UNSAVED entity=Reorderer/held states=ReordererRows
 FRAME server_command_sync_failed.nxsm
 REPLY 40 COMMAND failed reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Executed message=str:636f6d6d6974746564207472616e73616374696f6e3b2071756965736365206c6576656c3a20454e544954595f5041555345
 DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c415927
@@ -517,9 +517,9 @@ SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:2 owner=n
 SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:3 owner=node-1 confirmed=1 asked=2 outcome=cancelled waiting_for=capacity:BranchAggregated,BranchLifecycle,Deduplicator,KafkaOffsets,MaterializedRelay,WasmProcessor,WindowProcessor,Inferencer,ReordererRows,CorrelatorRecords,RequiredWaitMessages,EmitterUncommittedRecords,IcebergStagedRows,RateLimitAllowances
 SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:4 owner=node-1 confirmed=1 asked=2 outcome=cancelled waiting_for=servers:1
 SYNC_PARTITION entity=WindowProcessor/collection_window unit=partition:5 owner=node-1 confirmed=1 asked=2 outcome=cancelled waiting_for=replicas:node-2,node-3
+UNSAVED entity=Correlator/matches states=CorrelatorRecords
 UNSAVED entity=Emitter/published states=RequiredWaitMessages,EmitterUncommittedRecords,IcebergStagedRows
 UNSAVED entity=Ingestor/orders_in states=RateLimitAllowances
-UNSAVED entity=Reorderer/held states=ReordererRows
 FRAME server_command_sync_reached.nxsm
 REPLY 41 COMMAND completed reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Executed message=str:636f6d6d6974746564207472616e73616374696f6e3b2071756965736365206c6576656c3a20454e544954595f5041555345
 DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c415927
@@ -532,9 +532,9 @@ SYNC_PARTITION entity=Ingestor/orders_in unit=single owner=node-1 confirmed=0 as
 SYNC_PARTITION entity=Ingestor/orders_in unit=single owner=node-2 confirmed=0 asked=0 outcome=reached
 SYNC_PARTITION entity=Ingestor/orders_in unit=single owner=node-3 confirmed=0 asked=0 outcome=reached
 SYNC_PARTITION entity=Ingestor/prices_in unit=instance:18446744069414584318 owner=node-2 confirmed=0 asked=0 outcome=reached
+UNSAVED entity=Correlator/matches states=CorrelatorRecords
 UNSAVED entity=Emitter/published states=RequiredWaitMessages,EmitterUncommittedRecords,IcebergStagedRows
 UNSAVED entity=Ingestor/orders_in states=RateLimitAllowances
-UNSAVED entity=Reorderer/held states=ReordererRows
 FRAME server_command_unknown.nxsm
 REPLY 4 COMMAND outcome_unknown reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Recovered message=str:636f6d6d6974746564207472616e73616374696f6e3b2071756965736365206c6576656c3a20454e544954595f5041555345
 DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c415927

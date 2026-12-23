@@ -163,8 +163,8 @@ pub(crate) fn sync_example(level: SyncLevel, ending: SyncEnding) -> SyncReport {
     }
     let unsaved = BTreeMap::from([
         (
-            entity(ModelKind::Reorderer, "held"),
-            BTreeSet::from([OwnershipStateComponent::ReordererRows]),
+            entity(ModelKind::Correlator, "matches"),
+            BTreeSet::from([OwnershipStateComponent::CorrelatorRecords]),
         ),
         (
             entity(ModelKind::Emitter, "published"),

@@ -556,8 +556,8 @@ fn a_sync_report_lists_every_state_with_no_saved_form() {
     );
     report.unsaved = BTreeMap::from([
         (
-            NodeRef::new(ModelKind::Reorderer, name::<ModelName>("held")),
-            BTreeSet::from([State::ReordererRows]),
+            NodeRef::new(ModelKind::Ingestor, name::<ModelName>("orders_in")),
+            BTreeSet::from([State::RateLimitAllowances]),
         ),
         (
             NodeRef::new(ModelKind::Emitter, name::<ModelName>("published")),
@@ -583,9 +583,9 @@ fn a_sync_report_lists_every_state_with_no_saved_form() {
                 ],
             ),
             (
-                b"REORDERER",
-                b"held",
-                &[crate::OwnershipStateComponent::ReordererRows],
+                b"INGESTOR",
+                b"orders_in",
+                &[crate::OwnershipStateComponent::RateLimitAllowances],
             ),
         ];
         assert_eq!(nx_sync_report_unsaved_count(report), expected.len());

@@ -183,10 +183,10 @@ fn a_failed_outcome_still_carries_how_far_its_sync_came() {
         )]),
         unsaved: BTreeMap::from([(
             NodeRef::new(
-                ModelKind::Reorderer,
-                ModelName::parse("held").assured("the test entity name is valid"),
+                ModelKind::Emitter,
+                ModelName::parse("receipts").assured("the test entity name is valid"),
             ),
-            BTreeSet::from([OwnershipStateComponent::ReordererRows]),
+            BTreeSet::from([OwnershipStateComponent::EmitterUncommittedRecords]),
         )]),
     };
     let mut cancelled = wire_outcome("command-6", CommandDisposition::Failed, "cancelled");

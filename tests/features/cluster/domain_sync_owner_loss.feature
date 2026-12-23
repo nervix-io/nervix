@@ -7,7 +7,9 @@ Feature: SYNC IN MEMORY keeps what a domain remembers when the server that runs 
   # The schedules for saving and for copying never come due here. A tenant's first change is copied
   # at once, so without the SYNC the other servers would know little more than that. The endpoints
   # answer once the whole graph has completed a payload, so nothing is on its way any more when the
-  # statement is sent, except for the readings of two tenants that keep arriving while it runs.
+  # statement is sent, except for the readings of two tenants that keep arriving while it runs. The
+  # reorderer would hold each answer back for a day, so it takes its payments apart from the answers,
+  # and the scenario waits until it has them.
   Scenario: After "SYNC IN MEMORY TO 1 REPLICAS" the servers that take over remember every payment
     Given an ONNX fixture resource directory "onnx_model" exists
     And a state-counting WASM processor fixture resource directory "guest_module" exists
@@ -48,6 +50,7 @@ Feature: SYNC IN MEMORY keeps what a domain remembers when the server that runs 
       CREATE RELAY payments SCHEMA payment PARAMETRIZED BY tenants
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY unique_payments SCHEMA payment PARAMETRIZED BY tenants;
+      CREATE RELAY ordered_payments SCHEMA payment PARAMETRIZED BY tenants;
       CREATE RELAY payment_counts SCHEMA tenant_count PARAMETRIZED BY tenants;
       CREATE RELAY scored SCHEMA scored PARAMETRIZED BY tenants;
       CREATE RELAY counted_events SCHEMA counted_event PARAMETRIZED BY tenants;
@@ -69,6 +72,9 @@ Feature: SYNC IN MEMORY keeps what a domain remembers when the server that runs 
       CREATE DEDUPLICATOR ledger FROM payments
         DEDUPLICATE ON SCHEMA payment_key INHERIT payment_id
         MAX TIME 24h PARAMETRIZED BY tenants TO unique_payments INHERIT ALL FLUSH IMMEDIATE;
+      CREATE REORDERER held_payments FROM unique_payments DETACHED
+        BY SCHEMA payment_key INHERIT payment_id MAX TIME 24h PARAMETRIZED BY tenants
+        TO ordered_payments INHERIT ALL FLUSH EACH 24h MAX BATCH SIZE 1MiB;
       CREATE WINDOW PROCESSOR payment_window FROM unique_payments
         WIDTH 100 MESSAGES 24h DURATION STEP 100 MESSAGES MAX STATE SIZE 1MiB PARAMETRIZED BY tenants
         TO payment_counts SET tenant = FIRST(input.tenant), count = COUNT(input.payment_id);
@@ -102,6 +108,7 @@ Feature: SYNC IN MEMORY keeps what a domain remembers when the server that runs 
       """
       kind=relay name=payments owner={{owner}} replicas=node-
       kind=deduplicator name=ledger owner={{owner}} replicas=node-
+      kind=reorderer name=held_payments owner={{owner}} replicas=node-
       kind=window_processor name=payment_window owner={{owner}} replicas=node-
       kind=inferencer name=running owner={{owner}} replicas=node-
       kind=wasm_processor name=counting_guest owner={{owner}} replicas=node-
@@ -142,6 +149,7 @@ Feature: SYNC IN MEMORY keeps what a domain remembers when the server that runs 
       {"tenant":"gamma","payment_id":"paid-1","vector":[5.0,50.0]}
       """
     Then within "60s" client "app" sees relay "payments" hold 3 materialized rows
+    And within "60s" client "app" sees reorderer "held_payments" hold 6 rows
     And the number of payloads the HTTP load got admitted is saved as placeholder "readings"
     When client "app" executes these Plexus commands
       """
@@ -159,6 +167,7 @@ Feature: SYNC IN MEMORY keeps what a domain remembers when the server that runs 
       parametrizer tenants: reached, 1 asked
       relay payments: reached, 1 asked
       deduplicator ledger: reached, 1 asked
+      reorderer held_payments: reached, 1 asked
       window_processor payment_window: reached, 1 asked
       inferencer running: reached, 1 asked
       wasm_processor counting_guest: reached, 1 asked
@@ -171,6 +180,8 @@ Feature: SYNC IN MEMORY keeps what a domain remembers when the server that runs 
       ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 4s;
       """
     Then within "60s" client "app" sees deduplicator "ledger" hold 6 rows
+    And the last processor state counts 6 rows in 3 branches
+    And within "60s" client "app" sees reorderer "held_payments" hold 6 rows
     And the last processor state counts 6 rows in 3 branches
     And within "60s" client "app" sees window "payment_window" hold 6 rows
     And the last processor state counts 6 rows in 3 branches
@@ -218,9 +229,11 @@ Feature: SYNC IN MEMORY keeps what a domain remembers when the server that runs 
       """
     Then the last command output contains
       """
-      synced domain '{{domain}}' IN MEMORY TO 1 REPLICAS: 13 partitions reached it
+      synced domain '{{domain}}' IN MEMORY TO 1 REPLICAS: 14 partitions reached it
       """
     And within "60s" client "app" sees deduplicator "ledger" hold 9 rows
+    And the last processor state counts 9 rows in 3 branches
+    And within "60s" client "app" sees reorderer "held_payments" hold 9 rows
     And the last processor state counts 9 rows in 3 branches
     And within "60s" client "app" sees window "payment_window" hold 9 rows
     And the last processor state counts 9 rows in 3 branches

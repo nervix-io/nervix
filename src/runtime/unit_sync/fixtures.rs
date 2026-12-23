@@ -60,21 +60,26 @@ pub(super) const TOPIC: &str = "payloads";
 /// |---|---|
 /// | relay `latest` | the newest row |
 /// | deduplicator `ledger` | what it has seen in each branch, and the list of its branches |
+/// | reorderer `waiting` | the rows it holds back in each branch, and the list of its branches |
 /// | reingestor `repartition` | the list each of its routes keeps |
 /// | ingestor `source` | how far the domain read the topic, and the list its readers left |
 /// | ingestor `intake` | the list its running route keeps |
 ///
-/// All but the relay count what they do.
-const GRAPH: [&str; 12] = [
+/// All but the relay count what they do. The reorderer holds its rows for longer than any test
+/// runs, so it takes them apart from the answers to them.
+const GRAPH: [&str; 14] = [
     "CREATE SCHEMA payload (tenant STRING)",
     "CREATE WIRE JSON SCHEMA payload_wire MODE STRICT (tenant string)",
     "CREATE WIRE JSON CODEC payload_codec FROM WIRE SCHEMA payload_wire TO SCHEMA payload",
     "CREATE RELAY incoming SCHEMA payload UNPARAMETRIZED",
     "CREATE RELAY once SCHEMA payload UNPARAMETRIZED",
+    "CREATE RELAY ordered SCHEMA payload UNPARAMETRIZED",
     "CREATE RELAY outgoing SCHEMA payload UNPARAMETRIZED",
     "CREATE RELAY latest SCHEMA payload UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP",
     "CREATE DEDUPLICATOR ledger FROM incoming DEDUPLICATE ON SCHEMA payload INHERIT ALL MAX TIME \
      24h UNPARAMETRIZED TO once INHERIT ALL FLUSH IMMEDIATE",
+    "CREATE REORDERER waiting FROM once DETACHED BY SCHEMA payload INHERIT ALL MAX TIME 24h \
+     UNPARAMETRIZED TO ordered INHERIT ALL FLUSH EACH 24h MAX BATCH SIZE 1MiB",
     "CREATE REINGESTOR repartition FROM once TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH \
      IMMEDIATE",
     "CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' }",
@@ -238,11 +243,12 @@ impl SyncedServer {
         // test what lies behind the deduplicator.
         let latest = unit(ModelKind::Relay, "latest");
         let repartition = unit(ModelKind::Reingestor, "repartition");
+        let waiting = unit(ModelKind::Reorderer, "waiting");
         until(|| {
             self.holds_row(&latest)
-                && self
-                    .held(&repartition, RuntimeStateKind::BranchAggregated)
-                    .is_some_and(|held| held.lsm > 0)
+                && self.has_changed(&repartition, RuntimeStateKind::BranchAggregated)
+                && self.has_changed(&waiting, RuntimeStateKind::BranchAggregated)
+                && self.has_changed(&waiting, RuntimeStateKind::Reorderer)
         })
         .await;
     }
@@ -393,6 +399,11 @@ impl SyncedServer {
             .state()
     }
 
+    /// Whether the state `kind` of `unit` has ever changed in this server's memory.
+    fn has_changed(&self, unit: &NodeUnitRef, kind: RuntimeStateKind) -> bool {
+        self.held(unit, kind).is_some_and(|held| held.lsm > 0)
+    }
+
     /// How far the state `kind` of `unit` has come in this server's memory.
     pub(super) fn held(
         &self,
@@ -415,6 +426,10 @@ impl SyncedServer {
             ReplicatedState::MaterializedRelay(state) => {
                 Some(ReplicatedMaterializedRelayState::read(state).current_revision())
             }
+            ReplicatedState::Reorderer(state) => Some(CheckpointRevision::new(
+                state.placement.checkpoint_lineage.current(),
+                state.generations.load().revision,
+            )),
             ReplicatedState::Inferencer(_)
             | ReplicatedState::WasmProcessor(_)
             | ReplicatedState::WindowProcessor(_) => {

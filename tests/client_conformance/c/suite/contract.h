@@ -1775,7 +1775,7 @@ static bool suite_sync_waits_for_more_servers(nx_session *owner) {
     REQUIRE(nx_sync_report_level(report) == NX_SYNC_LEVEL_IN_MEMORY_TO_REPLICAS);
     REQUIRE(nx_sync_report_level_replicas(report, &replicas) && replicas == 8);
     REQUIRE(nx_sync_report_cancel_after(report, &nanos) && nanos == 1000000000u);
-    REQUIRE(nx_sync_report_partition_count(report) == 2);
+    REQUIRE(nx_sync_report_partition_count(report) == 3);
     suite_cleanup_to(mark);
     return servers;
 }
@@ -1791,6 +1791,12 @@ static void test_sync_report_says_how_far_each_partition_came(void) {
     suite_completed(session, create);
     nx_session *owner = suite_connect(NULL, domain);
     suite_completed(owner, "START;");
+    suite_completed(owner, "CREATE SCHEMA c_receipt ( id U32 );");
+    suite_completed(owner, "CREATE RELAY c_receipts SCHEMA c_receipt UNPARAMETRIZED;");
+    suite_completed(owner,
+        "CREATE CLIENT CONSUMER EMITTER c_receipts_out FROM c_receipts TO SCHEMA c_receipt "
+        "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s "
+        "INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;");
     nx_producer *producer = suite_rows_held_by_a_reorderer(owner, domain);
     // ANCHOR: sync_report
     nx_outcome *outcome = suite_completed(owner, "SYNC DURABLE TO OWNER;");
@@ -1804,9 +1810,10 @@ static void test_sync_report_says_how_far_each_partition_came(void) {
     REQUIRE(suite_equal(text, text_len, domain));
     REQUIRE(nx_sync_report_level(report) == NX_SYNC_LEVEL_DURABLE_TO_OWNER);
     REQUIRE(nx_sync_report_ending(report) == NX_SYNC_REACHED);
-    const char *entities[][2] = {{"INGESTOR", "c_readings_in"}, {"REORDERER", "c_held"}};
-    REQUIRE(nx_sync_report_partition_count(report) == 2);
-    for (size_t index = 0; index < 2; ++index) {
+    const char *entities[][2] = {
+        {"EMITTER", "c_receipts_out"}, {"INGESTOR", "c_readings_in"}, {"REORDERER", "c_held"}};
+    REQUIRE(nx_sync_report_partition_count(report) == 3);
+    for (size_t index = 0; index < 3; ++index) {
         nx_partition_sync_outcome ended = NX_PARTITION_SYNC_FAILED;
         uint32_t confirmed = 0, asked = 1;
         REQUIRE(nx_sync_report_partition(report, index, &kind, &kind_len, &text, &text_len, &ended,
@@ -1816,15 +1823,15 @@ static void test_sync_report_says_how_far_each_partition_came(void) {
         REQUIRE(ended == NX_PARTITION_SYNC_REACHED && asked == 0);
         REQUIRE(nx_sync_report_partition_owner(report, index, &text, &text_len) && text_len > 0);
     }
-    /* The rows the reorderer holds back have no saved form, so no SYNC covers them. */
+    /* What an emitter has not sent yet has no saved form, so no SYNC covers it. */
     size_t states = 0;
     REQUIRE(nx_sync_report_unsaved_count(report) == 1);
     REQUIRE(nx_sync_report_unsaved(report, 0, &kind, &kind_len, &text, &text_len, &states));
-    REQUIRE(suite_equal(kind, kind_len, "REORDERER"));
-    REQUIRE(suite_equal(text, text_len, "c_held"));
+    REQUIRE(suite_equal(kind, kind_len, "EMITTER"));
+    REQUIRE(suite_equal(text, text_len, "c_receipts_out"));
     nx_ownership_state_component state = NX_OWNERSHIP_STATE_BRANCH_AGGREGATED;
     REQUIRE(states == 1 && nx_sync_report_unsaved_state(report, 0, 0, &state));
-    REQUIRE(state == NX_OWNERSHIP_STATE_REORDERER_ROWS);
+    REQUIRE(state == NX_OWNERSHIP_STATE_EMITTER_UNCOMMITTED_RECORDS);
     // ANCHOR_END: sync_report
     uint32_t replicas = 0;
     uint64_t number = 0;
@@ -1836,7 +1843,7 @@ static void test_sync_report_says_how_far_each_partition_came(void) {
     size_t nodes = 0;
     REQUIRE(!nx_sync_report_partition_wait(report, 0, &wait, &states, &nodes));
     REQUIRE(!nx_sync_report_partition_wait_assigned(report, 0, &replicas));
-    REQUIRE(!nx_sync_report_partition_owner(report, 2, &text, &text_len));
+    REQUIRE(!nx_sync_report_partition_owner(report, 3, &text, &text_len));
     REQUIRE(!nx_sync_report_unsaved_state(report, 0, 1, &state));
     REQUIRE(!nx_sync_report_unsaved(report, 1, &kind, &kind_len, &text, &text_len, &states));
     suite_drop(report);

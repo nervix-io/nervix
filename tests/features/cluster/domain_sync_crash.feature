@@ -39,6 +39,7 @@ Feature: SYNC DURABLE keeps what a domain remembers when every server crashes
       CREATE RELAY payments SCHEMA payment PARAMETRIZED BY tenants
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY unique_payments SCHEMA payment PARAMETRIZED BY tenants;
+      CREATE RELAY ordered_payments SCHEMA payment PARAMETRIZED BY tenants;
       CREATE RELAY payment_counts SCHEMA tenant_count PARAMETRIZED BY tenants;
       CREATE RELAY scored SCHEMA scored PARAMETRIZED BY tenants;
       CREATE RELAY counted_events SCHEMA counted_event PARAMETRIZED BY tenants;
@@ -60,6 +61,9 @@ Feature: SYNC DURABLE keeps what a domain remembers when every server crashes
       CREATE DEDUPLICATOR ledger FROM payments
         DEDUPLICATE ON SCHEMA payment_key INHERIT payment_id
         MAX TIME 24h PARAMETRIZED BY tenants TO unique_payments INHERIT ALL FLUSH IMMEDIATE;
+      CREATE REORDERER held_payments FROM unique_payments BY SCHEMA payment_key INHERIT payment_id
+        MAX TIME 24h PARAMETRIZED BY tenants
+        TO ordered_payments INHERIT ALL FLUSH EACH 24h MAX BATCH SIZE 1MiB;
       CREATE WINDOW PROCESSOR payment_window FROM unique_payments
         WIDTH 100 MESSAGES 24h DURATION STEP 100 MESSAGES MAX STATE SIZE 1MiB PARAMETRIZED BY tenants
         TO payment_counts SET tenant = FIRST(input.tenant), count = COUNT(input.payment_id);
@@ -122,6 +126,8 @@ Feature: SYNC DURABLE keeps what a domain remembers when every server crashes
     And the last processor state counts 6 rows in 2 branches
     And within "60s" client "app" sees window "payment_window" hold 6 rows
     And the last processor state counts 6 rows in 2 branches
+    And within "60s" client "app" sees reorderer "held_payments" hold 6 rows
+    And the last processor state counts 6 rows in 2 branches
     And within "60s" client "app" sees inferencer "running" section "state" rows matching
       """
       {"branch":{"tenant":"alpha"},"fields":{"total":[6.0,60.0]}}
@@ -144,6 +150,8 @@ Feature: SYNC DURABLE keeps what a domain remembers when every server crashes
     And the last processor state counts <kept> rows in <branches> branches
     And within "60s" client "after-restart" sees window "payment_window" hold <kept> rows
     And the last processor state counts <kept> rows in <branches> branches
+    And within "60s" client "after-restart" sees reorderer "held_payments" hold <kept> rows
+    And the last processor state counts <kept> rows in <branches> branches
     And within "60s" client "after-restart" sees inferencer "running" hold <branches> rows
     And within "60s" client "after-restart" sees relay "payments" hold <branches> materialized rows
     And within "60s" client "after-restart" sees deduplicator "reading_ledger" hold <ledger_readings> rows
@@ -161,6 +169,8 @@ Feature: SYNC DURABLE keeps what a domain remembers when every server crashes
     Then within "60s" client "after-restart" sees deduplicator "ledger" hold <payments> rows
     And the last processor state counts <payments> rows in <tenants> branches
     And within "60s" client "after-restart" sees window "payment_window" hold <payments> rows
+    And the last processor state counts <payments> rows in <tenants> branches
+    And within "60s" client "after-restart" sees reorderer "held_payments" hold <payments> rows
     And the last processor state counts <payments> rows in <tenants> branches
     And within "60s" client "after-restart" sees inferencer "running" section "state" rows matching
       """

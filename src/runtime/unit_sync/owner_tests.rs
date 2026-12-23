@@ -126,7 +126,17 @@ async fn a_sync_saves_everything_each_unit_held_when_it_asked() {
     }
     assert_eq!(
         synced,
-        BTreeSet::from(["intake", "latest", "ledger", "repartition", "source"].map(String::from)),
+        BTreeSet::from(
+            [
+                "intake",
+                "latest",
+                "ledger",
+                "repartition",
+                "source",
+                "waiting"
+            ]
+            .map(String::from)
+        ),
         "every node of the graph that remembers something was synced"
     );
     assert_eq!(server.remembered_keys(), 1);

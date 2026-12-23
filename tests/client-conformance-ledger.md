@@ -352,14 +352,15 @@ execution reference. The tests are
 `test_stop_report_says_how_the_stop_ended_and_what_it_cut` (C and C++); the host guides include their
 `drop_report` and `stop_report` anchors, and each boundary tier checks the four enumerations.
 
-It also saves a domain of its own twice, while a reorderer holds two rows. `SYNC DURABLE TO OWNER;`
-completes: the typed sync report has the reached ending and the level without a number of replicas,
-one partition for the ingestor and one for the reorderer, in that order, each on a named server with
-no replica asked for, and names `REORDERER_ROWS` of that reorderer as the one state no save covers.
-`SYNC IN MEMORY TO 8 REPLICAS CANCEL AFTER 1s;` asks for more replicas than the cluster has servers,
-so its own limit ends it: the outcome failed and still carries the report, whose ending keeps the
-limit's nanoseconds and whose partitions are cancelled, each waiting for more servers beside the ones
-that keep a copy. A `SHOW NODES` and a `STOP` carry no sync report. The tests are
+It also saves a domain of its own twice, while a reorderer holds two rows and an emitter waits for
+its consumer. `SYNC DURABLE TO OWNER;` completes: the typed sync report has the reached ending and
+the level without a number of replicas, one partition each for the emitter, the ingestor and the
+reorderer, in that order, on a named server with no replica asked for, and names
+`EMITTER_UNCOMMITTED_RECORDS` of that emitter as the one state no save covers. `SYNC IN MEMORY TO 8
+REPLICAS CANCEL AFTER 1s;` asks for as many replicas as the cluster keeps, and it has fewer servers,
+so the statement's own limit ends it: the outcome failed and still carries the report, whose ending
+keeps the limit's nanoseconds and whose partitions are cancelled, each waiting for more servers
+beside the ones that keep a copy. A `SHOW NODES` and a `STOP` carry no sync report. The tests are
 `test_a_sync_report_says_how_far_each_partition_came` (pytest and minitest),
 `aSyncReportSaysHowFarEachPartitionCame` (JUnit) and
 `test_sync_report_says_how_far_each_partition_came` (C and C++); the host guides include their

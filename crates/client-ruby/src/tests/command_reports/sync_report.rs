@@ -65,7 +65,7 @@ fn partition(
 }
 
 /// The view of a report of these partitions, at `level` and ended as `ending`, of a domain where
-/// a reorderer and an emitter keep states with no saved form.
+/// an ingestor and an emitter keep states with no saved form.
 fn view(
     level: SyncLevel,
     ending: SyncEnding,
@@ -78,8 +78,8 @@ fn view(
         partitions,
         unsaved: BTreeMap::from([
             (
-                entity(ModelKind::Reorderer, "held"),
-                BTreeSet::from([OwnershipStateComponent::ReordererRows]),
+                entity(ModelKind::Ingestor, "prices_in"),
+                BTreeSet::from([OwnershipStateComponent::RateLimitAllowances]),
             ),
             (
                 entity(ModelKind::Emitter, "published"),
@@ -238,7 +238,7 @@ raise 'every partition' unless facts == [
 unsaved = failed.unsaved
 raise 'every state with no saved form' unless unsaved.map { |kept| [kept.entity_kind, kept.entity, kept.states] } == [
   ['EMITTER', 'published', [states::EMITTER_UNCOMMITTED_RECORDS, states::ICEBERG_STAGED_ROWS]],
-  ['REORDERER', 'held', [states::REORDERER_ROWS]]
+  ['INGESTOR', 'prices_in', [states::RATE_LIMIT_ALLOWANCES]]
 ]
 cancelled = RubySyncReportFixture.cancelled
 raise 'a level that names a number' unless [cancelled.level, cancelled.level_replicas] == [levels::IN_MEMORY_TO_REPLICAS, 2**32 - 1]

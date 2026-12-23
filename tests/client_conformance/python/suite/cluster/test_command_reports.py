@@ -124,6 +124,16 @@ def test_a_sync_report_says_how_far_each_partition_came(
     completed(session, f"CREATE UNPACED DOMAIN {domain};")
     with cluster.connect(domain=domain) as owner:
         completed(owner, "START;")
+        emitter = f"receipts_out_{unique}"
+        for statement in (
+            f"CREATE SCHEMA receipt_{unique} ( id U32 );",
+            f"CREATE RELAY receipts_{unique} SCHEMA receipt_{unique} UNPARAMETRIZED;",
+            f"""CREATE CLIENT CONSUMER EMITTER {emitter} FROM receipts_{unique}
+                TO SCHEMA receipt_{unique}
+                  MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
+                INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;""",
+        ):
+            completed(owner, statement)
         with rows_held_by_a_reorderer(owner, domain, unique) as reorderer:
             # ANCHOR: sync_report
             outcome = execute(owner, "SYNC DURABLE TO OWNER;")
@@ -137,15 +147,16 @@ def test_a_sync_report_says_how_far_each_partition_came(
                 assert isinstance(partition, nx.PartitionSync)
                 assert partition.outcome == nx.PartitionSyncOutcome.REACHED
                 assert partition.owner is not None
-            # The rows the reorderer holds back have no saved form, so no SYNC covers them.
+            # What an emitter has not sent yet has no saved form, so no SYNC covers it.
             (kept,) = report.unsaved
             assert isinstance(kept, nx.UnsavedStates)
-            assert (kept.entity_kind, kept.entity) == ("REORDERER", reorderer)
-            assert kept.states == [nx.OwnershipStateComponent.REORDERER_ROWS]
+            assert (kept.entity_kind, kept.entity) == ("EMITTER", emitter)
+            assert kept.states == [nx.OwnershipStateComponent.EMITTER_UNCOMMITTED_RECORDS]
             # ANCHOR_END: sync_report
             assert (report.level_replicas, report.cancel_after_nanos) == (None, None)
             entities = [(partition.entity_kind, partition.entity) for partition in report.partitions]
             assert entities == [
+                ("EMITTER", emitter),
                 ("INGESTOR", f"readings_in_{unique}"),
                 ("REORDERER", reorderer),
             ]
@@ -174,7 +185,7 @@ def test_a_sync_report_says_how_far_each_partition_came(
                 assert (report.level_replicas, report.cancel_after_nanos) == (8, 1_000_000_000)
                 if any(wait.kind != nx.SyncWaitKind.SERVERS for wait in waits):
                     return False
-                assert len(waits) == 2
+                assert len(waits) == 3
                 for wait in waits:
                     # A server beside the owner keeps each copy, and the cluster has at most three.
                     assert wait.assigned is not None and wait.assigned < 3

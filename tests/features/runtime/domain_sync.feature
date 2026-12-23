@@ -132,12 +132,13 @@ Feature: SYNC saves and copies what a domain remembers on request, and answers o
       | 1            |
       | 3            |
 
-  # The rows a reorderer holds back have no saved form, so no statement can save them, and the reply
-  # says so. Every payload has a number of its own: the window keeps each payload it takes, so it
-  # shows one that was lost and one that came twice.
+  # What an emitter has taken in and not sent yet has no saved form, so no statement can save it, and
+  # the reply says so. Every payload has a number of its own: the window keeps each payload it takes,
+  # so it shows one that was lost and one that came twice.
   @domain_sync_reached
   Scenario Outline: SYNC <level> covers every partition of a busy domain and names what it cannot save on <cluster_size> nodes with <kept> replicas
-    Given runtime replication is configured with replica count <kept> and snapshot interval "10h"
+    Given HTTP receiver "receipts" is running
+    And runtime replication is configured with replica count <kept> and snapshot interval "10h"
     And a <cluster_size> node nervix cluster is started
     And the active domain is "{{domain}}"
     And the leader node is configured with these Plexus commands
@@ -171,6 +172,18 @@ Feature: SYNC saves and copies what a domain remembers on request, and answers o
       CREATE REORDERER held_payments FROM unique_payments BY SCHEMA payment_key INHERIT payment_id
         MAX TIME 10m PARAMETRIZED BY tenants
         TO ordered_payments INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
+      CREATE HTTP CLIENT receipt_api CONFIG {
+        'endpoint' = '{{http_receiver.receipts}}', 'timeout_ms' = 60000
+      };
+      CREATE HTTP REQUEST EMITTER receipts_out FROM unique_payments
+        TO receipt_api METHOD 'POST' PATH '/receipts'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING payment_codec
+        INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 16MiB;
       START;
       """
     And client "operator" is connected to the leader node
@@ -191,7 +204,7 @@ Feature: SYNC saves and copies what a domain remembers on request, and answers o
       """
     And the last command output contains
       """
-      not saved, because it has no saved form: reorderer 'held_payments' (reorderer_rows)
+      not saved, because it has no saved form: emitter 'receipts_out' (emitter_uncommitted_records)
       """
     And the typed sync report is
       """
@@ -204,20 +217,30 @@ Feature: SYNC saves and copies what a domain remembers on request, and answers o
       deduplicator ledger: reached, <asked> asked
       window_processor payment_window: reached, <asked> asked
       reorderer held_payments: reached, <asked> asked
-      not saved: reorderer held_payments: reorderer_rows
+      emitter receipts_out: reached, <asked> asked
+      not saved: emitter receipts_out: emitter_uncommitted_records
       """
     And the HTTP load admits 20 more payloads
     When the HTTP load ends
     Then within "60s" client "operator" sees window "payment_window" hold one row for each payload the HTTP load got admitted
     And within "60s" client "operator" sees deduplicator "ledger" hold one row for each payload the HTTP load got admitted
+    And within "60s" client "operator" sees reorderer "held_payments" hold one row for each payload the HTTP load got admitted
+    # The emitter held every payment all along, and sends each of them once as soon as it may.
+    And the number of payloads the HTTP load got admitted is saved as placeholder "admitted"
+    And HTTP receiver "receipts" has captured exactly 0 requests
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER HTTP REQUEST EMITTER receipts_out SET FLUSH IMMEDIATE;
+      """
+    Then within "60s" DESCRIBE EMITTER "receipts_out" on the leader node reports "messages_total" "sent" relay "unique_payments" totalling "{{admitted}}"
 
     Examples:
       | cluster_size | kept | level                   | asked | listeners      | partitions |
-      | 1            | 0    | DURABLE TO OWNER        | 0     |                | 6          |
-      | 3            | 1    | DURABLE TO OWNER        | 0     | , on 3 servers | 8          |
-      | 3            | 1    | DURABLE TO ALL REPLICAS | 1     | , on 3 servers | 8          |
-      | 3            | 2    | DURABLE TO 2 REPLICAS   | 2     | , on 3 servers | 8          |
-      | 3            | 2    | IN MEMORY TO 1 REPLICAS | 1     | , on 3 servers | 8          |
+      | 1            | 0    | DURABLE TO OWNER        | 0     |                | 7          |
+      | 3            | 1    | DURABLE TO OWNER        | 0     | , on 3 servers | 9          |
+      | 3            | 1    | DURABLE TO ALL REPLICAS | 1     | , on 3 servers | 9          |
+      | 3            | 2    | DURABLE TO 2 REPLICAS   | 2     | , on 3 servers | 9          |
+      | 3            | 2    | IN MEMORY TO 1 REPLICAS | 1     | , on 3 servers | 9          |
 
   # As many copies are asked for as the cluster has servers, and a partition's owner keeps none of
   # them, so one server is missing until another one joins. The endpoint listens on every server, and

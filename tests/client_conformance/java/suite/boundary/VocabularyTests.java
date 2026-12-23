@@ -477,10 +477,10 @@ public final class VocabularyTests {
         assertEquals(saving, called.waitingFor());
         var lost = new Nervix.PartitionSync("DEDUPLICATOR", "ledger", Nervix.InspectionUnitKind.PARTITION, 3L, "node-1", 1, 2, Nervix.PartitionSyncOutcome.FAILED, null, Nervix.SyncFailure.OWNER_LOST);
         assertEquals(Nervix.SyncFailure.OWNER_LOST, lost.failure());
-        var unsaved = new Nervix.UnsavedStates("REORDERER", "held", List.of(Nervix.OwnershipStateComponent.REORDERER_ROWS));
-        assertEquals("REORDERER", unsaved.entityKind());
-        assertEquals("held", unsaved.entity());
-        assertEquals(List.of(Nervix.OwnershipStateComponent.REORDERER_ROWS), unsaved.states());
+        var unsaved = new Nervix.UnsavedStates("EMITTER", "receipts", List.of(Nervix.OwnershipStateComponent.EMITTER_UNCOMMITTED_RECORDS));
+        assertEquals("EMITTER", unsaved.entityKind());
+        assertEquals("receipts", unsaved.entity());
+        assertEquals(List.of(Nervix.OwnershipStateComponent.EMITTER_UNCOMMITTED_RECORDS), unsaved.states());
         var sync = new Nervix.SyncReport("tenant", Nervix.SyncLevel.DURABLE_TO_REPLICAS, 2L, Nervix.SyncEnding.CANCELLED_BY_LIMIT, -1L, List.of(levelled, called), List.of(unsaved));
         assertEquals("tenant", sync.domain());
         assertEquals(Nervix.SyncLevel.DURABLE_TO_REPLICAS, sync.level());

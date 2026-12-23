@@ -71,10 +71,18 @@ module RubySuite
 
     def test_a_sync_report_says_how_far_each_partition_came
       domain = "#{cluster.domain}_#{unique('sync')}"
+      emitter = unique('receipts')
       completed("CREATE UNPACED DOMAIN #{domain};")
       owner = cluster.connect(domain: domain)
       begin
         completed('START;', owner)
+        [
+          "CREATE SCHEMA row_#{emitter} ( id U32 );",
+          "CREATE RELAY rows_#{emitter} SCHEMA row_#{emitter} UNPARAMETRIZED;",
+          "CREATE CLIENT CONSUMER EMITTER #{emitter} FROM rows_#{emitter} TO SCHEMA row_#{emitter} " \
+          'MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ' \
+          'INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;'
+        ].each { |statement| completed(statement, owner) }
         rows_held_by_a_reorderer(owner, domain) do |reorderer, _ordered|
           # ANCHOR: sync_report
           outcome = execute('SYNC DURABLE TO OWNER;', owner)
@@ -90,12 +98,12 @@ module RubySuite
             assert_equal NX::PartitionSyncOutcome::REACHED, partition.outcome
             refute_nil partition.owner
           end
-          # The rows the reorderer holds back have no saved form, so no SYNC covers them.
+          # What an emitter has not sent yet has no saved form, so no SYNC covers it.
           assert_equal 1, report.unsaved.length
           kept = report.unsaved.fetch(0)
           assert_instance_of NX::UnsavedStates, kept
-          assert_equal ['REORDERER', reorderer], [kept.entity_kind, kept.entity]
-          assert_equal [NX::OwnershipStateComponent::REORDERER_ROWS], kept.states
+          assert_equal ['EMITTER', emitter], [kept.entity_kind, kept.entity]
+          assert_equal [NX::OwnershipStateComponent::EMITTER_UNCOMMITTED_RECORDS], kept.states
           # ANCHOR_END: sync_report
           assert_nil report.level_replicas
           assert_nil report.cancel_after_nanos
@@ -108,7 +116,7 @@ module RubySuite
             assert_nil partition.failure
             [partition.entity_kind, partition.entity]
           end
-          assert_equal [['INGESTOR', "readings_in_#{reorderer}"], ['REORDERER', reorderer]], entities
+          assert_equal [['EMITTER', emitter], ['INGESTOR', "readings_in_#{reorderer}"], ['REORDERER', reorderer]], entities
           RubySuite.wait_until('no partition waited for more servers') do
             every_partition_waits_for_more_servers?(owner)
           end
@@ -140,7 +148,7 @@ module RubySuite
       assert_equal NX::SyncLevel::IN_MEMORY_TO_REPLICAS, report.level
       assert_equal 8, report.level_replicas
       assert_equal 1_000_000_000, report.cancel_after_nanos
-      assert_equal 2, waits.length
+      assert_equal 3, waits.length
       waits.all? do |wait|
         assert_instance_of NX::SyncWait, wait
         next false unless wait.kind == NX::SyncWaitKind::SERVERS

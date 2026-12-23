@@ -99,12 +99,21 @@ public final class CommandReportTests {
     void aSyncReportSaysHowFarEachPartitionCame() throws Exception {
         var cluster = new Cluster();
         String reorderer = cluster.unique("held");
+        String emitter = cluster.unique("receipts");
         String domain = cluster.domain + "_" + cluster.unique("sync");
         try (var session = cluster.connect()) {
             completed(session, "CREATE UNPACED DOMAIN " + domain + ";");
         }
         try (var owner = cluster.connect(cluster.server, domain); var cancel = deadline()) {
             completed(owner, "START;");
+            for (String statement : List.of(
+                    "CREATE SCHEMA row_" + emitter + " ( id U32 );",
+                    "CREATE RELAY rows_" + emitter + " SCHEMA row_" + emitter + " UNPARAMETRIZED;",
+                    "CREATE CLIENT CONSUMER EMITTER " + emitter + " FROM rows_" + emitter + " TO SCHEMA row_" + emitter
+                        + " MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s "
+                        + "INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;")) {
+                completed(owner, statement);
+            }
             try (var writing = rowsHeldByAReorderer(owner, domain, reorderer)) {
                 assertNotNull(writing);
                 // ANCHOR: sync_report
@@ -121,12 +130,12 @@ public final class CommandReportTests {
                     assertEquals(Nervix.PartitionSyncOutcome.REACHED, partition.outcome());
                     assertNotNull(partition.owner());
                 }
-                // The rows the reorderer holds back have no saved form, so no SYNC covers them.
+                // What an emitter has not sent yet has no saved form, so no SYNC covers it.
                 assertEquals(1, report.unsaved().size());
                 Nervix.UnsavedStates kept = report.unsaved().getFirst();
-                assertEquals("REORDERER", kept.entityKind());
-                assertEquals(reorderer, kept.entity());
-                assertEquals(List.of(Nervix.OwnershipStateComponent.REORDERER_ROWS), kept.states());
+                assertEquals("EMITTER", kept.entityKind());
+                assertEquals(emitter, kept.entity());
+                assertEquals(List.of(Nervix.OwnershipStateComponent.EMITTER_UNCOMMITTED_RECORDS), kept.states());
                 // ANCHOR_END: sync_report
                 assertNull(report.levelReplicas());
                 assertNull(report.cancelAfterNanos());
@@ -139,7 +148,7 @@ public final class CommandReportTests {
                     assertNull(partition.waitingFor());
                     assertNull(partition.failure());
                 }
-                assertEquals(List.of("INGESTOR readings_in_" + reorderer, "REORDERER " + reorderer), entities);
+                assertEquals(List.of("EMITTER " + emitter, "INGESTOR readings_in_" + reorderer, "REORDERER " + reorderer), entities);
                 waitUntil(() -> everyPartitionWaitsForMoreServers(owner), "no partition waited for more servers");
                 try (var outcome = owner.command("STOP;", cancel)) {
                     assertEquals(Nervix.Disposition.COMPLETED, outcome.disposition(), outcome.message());
@@ -181,7 +190,7 @@ public final class CommandReportTests {
             assertNull(wait.states());
             assertNull(wait.nodes());
         }
-        assertEquals(2, waits.size());
+        assertEquals(3, waits.size());
         return true;
     }
 
