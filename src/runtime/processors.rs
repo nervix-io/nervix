@@ -31,14 +31,15 @@ use nervix_wasm::CompiledWasmProcessor;
 use ordered_float::OrderedFloat;
 
 use super::{
-    BranchBufferDeadline, BranchBufferTimer, BranchBufferTimingResult, BranchRuntime, BranchScope,
-    CompiledDeduplicatorKeyProgram, CompiledProgramWithMaterializedInterest, CorrelatorBranchState,
-    CorrelatorStateLayout, DeduplicatorKeyspace, DomainClock, DomainExecutionSnapshot,
-    HeldReordererBatch, HeldRowsJournal, HeldRowsSnapshot, KeyPartErrors, PendingMaterializedBatch,
-    RelayBoundaryServices, RelayMessage, RelayRecordBatch, ReplicatedWasmProcessorState,
-    ReplicatedWindowProcessorState, RuntimeFlushPolicy, RuntimeInputCollectPolicy,
-    RuntimeInputCollector, SharedRemoteAckTiming, WaitingRecordsPublisher,
-    WasmGuestStateResetFence, WasmLiveInstance, WindowAccumulatorPlan, WindowProcessorState,
+    BranchBufferDeadline, BranchBufferTimer, BranchBufferTimingResult, BranchKey, BranchRuntime,
+    BranchScope, CompiledDeduplicatorKeyProgram, CompiledProgramWithMaterializedInterest,
+    CorrelatorBranchState, CorrelatorStateLayout, DeduplicatorKeyspace, DomainClock,
+    DomainExecutionSnapshot, HeldReordererBatch, HeldRowsJournal, HeldRowsSnapshot, KeyPartErrors,
+    PendingMaterializedBatch, RelayBoundaryServices, RelayMessage, RelayRecordBatch,
+    ReplicatedWasmProcessorState, ReplicatedWindowProcessorState, RuntimeFlushPolicy,
+    RuntimeInputCollectPolicy, RuntimeInputCollector, SharedRemoteAckTiming,
+    WaitingRecordsPublisher, WasmGuestStateResetFence, WasmLiveInstance, WindowAccumulatorPlan,
+    WindowProcessorState,
     inferencer::{InferenceSession, PreparedInference},
 };
 use crate::{
@@ -236,6 +237,29 @@ pub(super) struct BranchTemplate {
     /// The partition transition this unit's parametrizer is in while keys placed under its previous
     /// count may lie outside their partition; absent for an entity without state per key.
     pub(super) partition_transition: Option<super::partition_claims::UnitPartitionTransition>,
+}
+
+impl BranchTemplate {
+    /// Whether `key` left this processor unit for good, so that a stored lifecycle which still
+    /// names it is outdated.
+    ///
+    /// The unit forgets a moved key in memory, and the next lifecycle it stores records that, so a
+    /// crash in between leaves a lifecycle that names the key. A partition transition ends only
+    /// once no unit holds a key its partition count places in another one. Outside a transition
+    /// such a key therefore goes on in that unit, or has ended there. An inherited parametrizer's
+    /// keys are placed by their external producer, so its partition count tells nothing about them.
+    pub(super) fn has_moved_away(&self, key: &Option<BranchKey>) -> bool {
+        if self.partition_transition.is_some() {
+            return false;
+        }
+        // Every relay the processor feeds has its exact parametrizer, and the unit's plan binds the
+        // services of those relays under the partition count the unit runs with.
+        let Some(relay) = self.relays.values().next() else {
+            return false;
+        };
+        let partitioning = relay.services.partitioning;
+        !partitioning.is_inherited() && partitioning.places_outside(self.owner.unit, key)
+    }
 }
 
 #[derive(Debug, Clone)]

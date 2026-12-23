@@ -222,6 +222,7 @@ mod branch_lifecycle_state;
 mod branch_lru_state;
 mod branch_runtime;
 mod capacity_attempt;
+mod claimed_lifecycle;
 mod client_emitter;
 mod client_ingestor;
 mod correlator;
