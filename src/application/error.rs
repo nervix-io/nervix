@@ -228,6 +228,9 @@ pub enum AppError {
     #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
     #[error("failed to start process fatal shutdown supervision")]
     SuperviseFatalShutdown,
+    #[cfg(not(any(feature = "loom", feature = "shuttle", feature = "turmoil")))]
+    #[error("failed to install the process's panic endpoint")]
+    InstallPanicEndpoint,
     #[error("the AWS-LC module this executable runs failed its verification")]
     CryptoModule,
     #[error("the task running the public listeners failed")]

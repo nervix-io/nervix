@@ -30,66 +30,70 @@ impl EntityLabelsInspection {
 #[pymethods]
 impl EntityLabelsInspection {
     #[getter]
-    fn domain(&self) -> Option<&str> {
-        self.owner.domain()
+    fn domain(&self) -> PyResult<Option<&str>> {
+        crate::errors::guarded_value(None, || self.owner.domain())
     }
     #[getter]
-    fn entity_kind(&self) -> &str {
-        self.owner.entity_kind()
+    fn entity_kind(&self) -> PyResult<&str> {
+        crate::errors::guarded_value(None, || self.owner.entity_kind())
     }
     #[getter]
-    fn entity_name(&self) -> &str {
-        self.owner.entity_name()
+    fn entity_name(&self) -> PyResult<&str> {
+        crate::errors::guarded_value(None, || self.owner.entity_name())
     }
     #[getter]
-    fn revision(&self) -> Option<u64> {
-        self.owner.revision()
+    fn revision(&self) -> PyResult<Option<u64>> {
+        crate::errors::guarded_value(None, || self.owner.revision())
     }
     #[getter]
-    fn transaction_id(&self) -> Option<&str> {
-        self.owner.transaction_id()
+    fn transaction_id(&self) -> PyResult<Option<&str>> {
+        crate::errors::guarded_value(None, || self.owner.transaction_id())
     }
     #[getter]
-    fn position(&self) -> Option<u64> {
-        self.owner.position()
+    fn position(&self) -> PyResult<Option<u64>> {
+        crate::errors::guarded_value(None, || self.owner.position())
     }
     #[getter]
-    fn policy_revision(&self) -> u64 {
-        self.owner.policy_revision()
+    fn policy_revision(&self) -> PyResult<u64> {
+        crate::errors::guarded_value(None, || self.owner.policy_revision())
     }
     #[getter]
-    fn max_count(&self) -> u64 {
-        self.owner.max_count()
+    fn max_count(&self) -> PyResult<u64> {
+        crate::errors::guarded_value(None, || self.owner.max_count())
     }
     #[getter]
-    fn max_key_bytes(&self) -> u64 {
-        self.owner.max_key_bytes()
+    fn max_key_bytes(&self) -> PyResult<u64> {
+        crate::errors::guarded_value(None, || self.owner.max_key_bytes())
     }
     #[getter]
-    fn max_value_bytes(&self) -> u64 {
-        self.owner.max_value_bytes()
+    fn max_value_bytes(&self) -> PyResult<u64> {
+        crate::errors::guarded_value(None, || self.owner.max_value_bytes())
     }
     #[getter]
-    fn max_bytes(&self) -> u64 {
-        self.owner.max_bytes()
+    fn max_bytes(&self) -> PyResult<u64> {
+        crate::errors::guarded_value(None, || self.owner.max_bytes())
     }
     #[getter]
-    fn labels(&self) -> BTreeMap<String, String> {
-        self.owner
-            .labels()
-            .iter()
-            .map(|(key, value)| (key.as_str().to_owned(), value.to_owned()))
-            .collect()
+    fn labels(&self) -> PyResult<BTreeMap<String, String>> {
+        crate::errors::guarded_value(None, || {
+            self.owner
+                .labels()
+                .iter()
+                .map(|(key, value)| (key.as_str().to_owned(), value.to_owned()))
+                .collect()
+        })
     }
     #[getter]
-    fn view(&self) -> EntityLabelViewKind {
-        self.owner.view().into()
+    fn view(&self) -> PyResult<EntityLabelViewKind> {
+        crate::errors::guarded_value(None, || self.owner.view().into())
     }
     #[getter]
-    fn planning_basis<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyBytes>> {
-        self.owner
-            .planning_basis()
-            .map(|bytes| PyBytes::new(py, bytes))
+    fn planning_basis<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        crate::errors::guarded_value(None, || {
+            self.owner
+                .planning_basis()
+                .map(|bytes| PyBytes::new(py, bytes))
+        })
     }
 }
 

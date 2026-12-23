@@ -59,9 +59,11 @@ impl ServiceTasks {
         F::Output: Send + 'static,
     {
         let cancellation = self.inner.participation.clone();
-        self.inner
-            .tracker
-            .spawn(cancellation.run_until_cancelled_owned(task))
+        nervix_primitives::task::spawn(
+            self.inner
+                .tracker
+                .track_future(cancellation.run_until_cancelled_owned(task)),
+        )
     }
 
     /// Stops this node taking part in service work: every service task ends at its next await, and

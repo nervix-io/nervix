@@ -119,6 +119,11 @@ impl Action {
 }
 
 fn main() {
+    // A panic anywhere in the report tool ends it with one record before anything unwinds.
+    nervix_primitives::panic_endpoint::install_or_exit(
+        "nervix-deadlock-report",
+        nervix_deadlock::DIAGNOSTIC_FAILURE_EXIT_STATUS,
+    );
     let status = match Arguments::parse().command.execute() {
         Ok(status) => status,
         Err(error) => {
