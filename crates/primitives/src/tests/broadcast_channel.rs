@@ -1,185 +1,157 @@
 //! The contract of the broadcast channel, which every mode's backend keeps: which values a receiver
-//! reads, what it hears when it fell behind, when a wait completes, and what dropping an endpoint
-//! does.
+//! takes, what it learns when it falls behind, and what dropping an endpoint does.
 //!
 //! The ordinary build runs these scripts against Tokio's channel and the Shuttle build against this
-//! crate's, so a difference between the two fails here.
+//! crate's, so a difference between the two fails here. Every capacity is a power of two, because
+//! both backends round it up to one.
 
-use std::{fmt::Debug, pin::pin};
+use std::{
+    pin::pin,
+    sync::Arc,
+    task::{Context, Waker},
+};
 
 use meticulous::ResultExt as _;
 
-use super::notification::{poll_once, ready};
-use crate::sync::{
-    StdArc,
-    broadcast::{
-        self,
-        error::{RecvError, SendError, TryRecvError},
-    },
-};
+use super::notification::{WakeCount, poll_once, ready};
+use crate::sync::broadcast::{self, error::RecvError};
 
-/// Sends `value`, and returns how many receivers the send says it reached.
-fn receivers_reached<T: Debug>(sender: &broadcast::Sender<T>, value: T) -> usize {
-    sender.send(value).assured("the channel has a receiver")
+const SENT: &str = "the channel holds a value for this receiver";
+const RECEIVED: &str = "this script keeps a receiver";
+
+/// What `receiver` finds without waiting.
+fn next<T: Clone>(receiver: &mut broadcast::Receiver<T>) -> Result<T, RecvError> {
+    ready(poll_once(pin!(receiver.recv())), SENT)
 }
 
-/// Every receiver reads each value sent after it subscribed, in order, and a send reports how many
-/// receivers it reached.
-pub(super) fn every_receiver_reads_what_was_sent_after_it_subscribed() {
+/// Every receiver takes each value sent after it subscribed, in the order the values were sent, and
+/// a send counts the receivers it reaches.
+pub(super) fn a_receiver_takes_every_value_sent_after_it_subscribed() {
     let (sender, mut first) = broadcast::channel(4);
-    assert_eq!(receivers_reached(&sender, 1_u8), 1);
+    assert_eq!(sender.send(1_u8).assured(RECEIVED), 1);
     let mut second = sender.subscribe();
-    assert_eq!(receivers_reached(&sender, 2), 2);
-    assert_eq!(first.try_recv(), Ok(1));
-    assert_eq!(first.try_recv(), Ok(2));
-    assert_eq!(first.try_recv(), Err(TryRecvError::Empty));
-    assert_eq!(second.try_recv(), Ok(2));
-    assert_eq!(second.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(sender.send(2).assured(RECEIVED), 2);
+    assert_eq!(sender.send(3).assured(RECEIVED), 2);
+    for value in [1, 2, 3] {
+        assert_eq!(next(&mut first), Ok(value));
+    }
+    for value in [2, 3] {
+        assert_eq!(next(&mut second), Ok(value));
+    }
+    assert!(poll_once(pin!(first.recv())).is_pending());
+    assert!(poll_once(pin!(second.recv())).is_pending());
 }
 
-/// Sending without receivers fails, returning the value, and a later subscriber never reads it.
-pub(super) fn sending_without_receivers_fails_and_returns_the_value() {
-    let (sender, receiver) = broadcast::channel(4);
+/// A send wakes a waiting receiver, and a wait that is dropped takes nothing.
+pub(super) fn a_send_wakes_a_waiting_receiver() {
+    let (sender, mut receiver) = broadcast::channel(1);
+    assert!(poll_once(pin!(receiver.recv())).is_pending());
+    let wakes = Arc::new(WakeCount::default());
+    let waker = Waker::from(Arc::clone(&wakes));
+    {
+        let mut waiting = pin!(receiver.recv());
+        assert!(
+            waiting
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        assert_eq!(wakes.count(), 0);
+        sender.send(1_u8).assured(RECEIVED);
+        assert_eq!(wakes.count(), 1);
+    }
+    assert_eq!(next(&mut receiver), Ok(1));
+}
+
+/// Once the channel is full, its oldest value makes room for the next one. A receiver that had not
+/// taken it learns once how many values it missed, and goes on with the oldest value left.
+pub(super) fn a_receiver_that_fell_behind_learns_how_many_values_it_missed() {
+    let (sender, mut slow) = broadcast::channel(2);
+    let mut quick = sender.subscribe();
+    for value in 1..=5_u8 {
+        sender.send(value).assured(RECEIVED);
+        assert_eq!(next(&mut quick), Ok(value));
+    }
+    assert_eq!(next(&mut slow), Err(RecvError::Lagged(3)));
+    assert_eq!(next(&mut slow), Ok(4));
+    assert_eq!(next(&mut slow), Ok(5));
+    assert!(poll_once(pin!(slow.recv())).is_pending());
+}
+
+/// A value nobody receives returns to its sender, and a later subscriber does not see it.
+pub(super) fn a_value_without_a_receiver_returns_to_its_sender() {
+    let (sender, receiver) = broadcast::channel(2);
     drop(receiver);
-    let failed = sender.send(1_u8);
-    assert!(matches!(failed, Err(SendError(1))));
+    assert!(matches!(
+        sender.send(1_u8),
+        Err(broadcast::error::SendError(1))
+    ));
     let mut later = sender.subscribe();
-    assert_eq!(receivers_reached(&sender, 2), 1);
-    assert_eq!(later.try_recv(), Ok(2));
+    assert_eq!(sender.send(2).assured(RECEIVED), 1);
+    assert_eq!(next(&mut later), Ok(2));
 }
 
-/// A receiver that falls behind hears how many values it missed and goes on with the oldest value
-/// kept. A capacity of three keeps four values, because Tokio rounds it up to a power of two.
-pub(super) fn a_receiver_that_falls_behind_hears_how_many_values_it_missed() {
-    let (sender, mut behind) = broadcast::channel(3);
-    let mut waiting = sender.subscribe();
-    for value in 0_u8..6 {
-        assert_eq!(receivers_reached(&sender, value), 2);
-    }
-    assert_eq!(behind.try_recv(), Err(TryRecvError::Lagged(2)));
-    assert_eq!(behind.try_recv(), Ok(2));
-    {
-        let mut missed = pin!(waiting.recv());
-        assert_eq!(
-            ready(poll_once(missed.as_mut()), "missed values end the wait"),
-            Err(RecvError::Lagged(2))
-        );
-    }
-    let mut next = pin!(waiting.recv());
-    assert_eq!(
-        ready(poll_once(next.as_mut()), "the oldest value kept is there"),
-        Ok(2)
-    );
-}
-
-/// A wait completes at once for a value the receiver has not read, and otherwise with the next send.
-/// A wait that is given up takes no value with it.
-pub(super) fn a_wait_completes_for_an_unread_or_a_later_value() {
-    let (sender, mut receiver) = broadcast::channel(4);
-    assert_eq!(receivers_reached(&sender, 1_u8), 1);
-    {
-        let mut unread = pin!(receiver.recv());
-        assert_eq!(
-            ready(poll_once(unread.as_mut()), "an unread value is there"),
-            Ok(1)
-        );
-    }
-    {
-        let mut given_up = pin!(receiver.recv());
-        assert!(poll_once(given_up.as_mut()).is_pending());
-        assert_eq!(receivers_reached(&sender, 2), 1);
-    }
-    {
-        let mut again = pin!(receiver.recv());
-        assert_eq!(
-            ready(poll_once(again.as_mut()), "the given up wait took nothing"),
-            Ok(2)
-        );
-    }
-    let mut later = pin!(receiver.recv());
-    assert!(poll_once(later.as_mut()).is_pending());
-    assert_eq!(receivers_reached(&sender, 3), 1);
-    assert_eq!(
-        ready(poll_once(later.as_mut()), "the send ends the wait"),
-        Ok(3)
-    );
-}
-
-/// Once every sender is dropped, a receiver still reads the values kept for it and then hears that
-/// the channel is closed.
-pub(super) fn a_closed_channel_delivers_what_it_keeps_and_then_ends() {
-    let (sender, mut receiver) = broadcast::channel(4);
-    assert_eq!(receivers_reached(&sender, 1_u8), 1);
+/// The channel closes with its last sender. That wakes a waiting receiver, and a receiver takes the
+/// values it has left before it learns of the end.
+pub(super) fn the_channel_closes_with_its_last_sender() {
+    let (sender, mut waiting) = broadcast::channel(2);
+    let other = sender.clone();
     drop(sender);
+    let mut late = other.subscribe();
+    other.send(1_u8).assured(RECEIVED);
+    assert_eq!(next(&mut waiting), Ok(1));
+    let wakes = Arc::new(WakeCount::default());
+    let waker = Waker::from(Arc::clone(&wakes));
     {
-        let mut kept = pin!(receiver.recv());
-        assert_eq!(
-            ready(poll_once(kept.as_mut()), "the kept value is there"),
-            Ok(1)
+        let mut end = pin!(waiting.recv());
+        assert!(
+            end.as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
         );
+        drop(other);
+        assert_eq!(wakes.count(), 1);
+        assert_eq!(ready(poll_once(end.as_mut()), SENT), Err(RecvError::Closed));
     }
-    assert_eq!(receiver.try_recv(), Err(TryRecvError::Closed));
-    let mut closed = pin!(receiver.recv());
-    assert_eq!(
-        ready(poll_once(closed.as_mut()), "a closed channel ends the wait"),
-        Err(RecvError::Closed)
-    );
+    assert_eq!(next(&mut late), Ok(1));
+    assert_eq!(next(&mut late), Err(RecvError::Closed));
+    assert_eq!(next(&mut late), Err(RecvError::Closed));
 }
 
-/// A pending wait ends when the last sender is dropped, and not before.
-pub(super) fn dropping_the_last_sender_ends_a_pending_wait() {
-    let (sender, mut receiver) = broadcast::channel::<u8>(4);
-    let clone = sender.clone();
-    let mut waiting = pin!(receiver.recv());
-    assert!(poll_once(waiting.as_mut()).is_pending());
-    drop(sender);
-    assert!(poll_once(waiting.as_mut()).is_pending());
-    drop(clone);
-    assert_eq!(
-        ready(
-            poll_once(waiting.as_mut()),
-            "the last sender's drop ends the wait"
-        ),
-        Err(RecvError::Closed)
-    );
+/// The channel drops a value once every receiver has taken it or is gone.
+pub(super) fn the_channel_keeps_a_value_only_for_receivers_that_wait_for_it() {
+    let value = Arc::new(());
+    let (sender, mut first) = broadcast::channel(4);
+    let mut second = sender.subscribe();
+    let third = sender.subscribe();
+    sender.send(Arc::clone(&value)).assured(RECEIVED);
+    sender.send(Arc::clone(&value)).assured(RECEIVED);
+    assert_eq!(Arc::strong_count(&value), 3);
+    drop(third);
+    assert_eq!(Arc::strong_count(&value), 3);
+    for receiver in [&mut first, &mut second] {
+        assert!(next(receiver).is_ok());
+    }
+    assert_eq!(Arc::strong_count(&value), 2);
+    assert!(next(&mut first).is_ok());
+    drop(second);
+    assert_eq!(Arc::strong_count(&value), 1);
+
+    // A receiver that fell behind lets go of what the channel still holds, too.
+    let (sender, behind) = broadcast::channel(1);
+    sender.send(Arc::clone(&value)).assured(RECEIVED);
+    sender.send(Arc::clone(&value)).assured(RECEIVED);
+    assert_eq!(Arc::strong_count(&value), 2);
+    drop(behind);
+    assert_eq!(Arc::strong_count(&value), 1);
 }
 
-/// The channel holds a value only until every receiver it was sent to has read it or is gone.
-pub(super) fn a_value_leaves_the_channel_with_its_last_reader() {
-    let (sender, mut reads) = broadcast::channel(4);
-    let leaves = sender.subscribe();
-    let value = StdArc::new(1_u8);
-    assert_eq!(receivers_reached(&sender, StdArc::clone(&value)), 2);
-    assert_eq!(receivers_reached(&sender, StdArc::clone(&value)), 2);
-    assert_eq!(StdArc::strong_count(&value), 3);
-    let read = reads.try_recv().assured("the value was sent");
-    assert_eq!(StdArc::strong_count(&value), 4);
-    drop(read);
-    assert_eq!(StdArc::strong_count(&value), 3);
-    drop(leaves);
-    assert_eq!(StdArc::strong_count(&value), 2);
-    let late = sender.subscribe();
-    drop(late);
-    assert_eq!(StdArc::strong_count(&value), 2);
-    drop(reads);
-    assert_eq!(StdArc::strong_count(&value), 1);
-}
-
-/// The endpoints can be debugged, and read the same in every mode.
-pub(super) fn the_endpoints_read_alike() {
-    let (sender, receiver) = broadcast::channel::<u8>(1);
-    assert_eq!(format!("{sender:?}"), "broadcast::Sender");
-    assert_eq!(format!("{receiver:?}"), "broadcast::Receiver");
-}
-
-/// Every script of this contract, in one run.
+/// Run every script of the contract.
 pub(super) fn keeps_the_channel_contract() {
-    every_receiver_reads_what_was_sent_after_it_subscribed();
-    sending_without_receivers_fails_and_returns_the_value();
-    a_receiver_that_falls_behind_hears_how_many_values_it_missed();
-    a_wait_completes_for_an_unread_or_a_later_value();
-    a_closed_channel_delivers_what_it_keeps_and_then_ends();
-    dropping_the_last_sender_ends_a_pending_wait();
-    a_value_leaves_the_channel_with_its_last_reader();
-    the_endpoints_read_alike();
+    a_receiver_takes_every_value_sent_after_it_subscribed();
+    a_send_wakes_a_waiting_receiver();
+    a_receiver_that_fell_behind_learns_how_many_values_it_missed();
+    a_value_without_a_receiver_returns_to_its_sender();
+    the_channel_closes_with_its_last_sender();
+    the_channel_keeps_a_value_only_for_receivers_that_wait_for_it();
 }

@@ -236,6 +236,10 @@ mod ordinary {
             tokio::sync::watch::Sender<u8>,
         >());
         assert!(is_same_type::<
+            crate::sync::broadcast::Sender<u8>,
+            tokio::sync::broadcast::Sender<u8>,
+        >());
+        assert!(is_same_type::<
             crate::sync::mpsc::Sender<u8>,
             tokio::sync::mpsc::Sender<u8>,
         >());
@@ -704,14 +708,15 @@ mod shuttle_mode {
     }
 
     /// Each registration and notification of `Notify`, each registration, take and wake of an
-    /// atomic waker, and each read of the watch channel's version that registers or decides, lets
-    /// the scheduler choose the next task. A drop does not.
+    /// atomic waker, each read of the watch channel's version that registers or decides, and each
+    /// subscription and send of the broadcast channel, lets the scheduler choose the next task. A
+    /// drop does not.
     #[cfg(feature = "native")]
     #[test]
     fn every_registration_and_notification_is_a_scheduling_point() {
         use std::pin::pin;
 
-        use crate::sync::{AtomicWaker, Notify, watch};
+        use crate::sync::{AtomicWaker, Notify, broadcast, watch};
 
         shuttle::check_random(
             || {
@@ -753,6 +758,19 @@ mod shuttle_mode {
                 assert!(context_switches() > before);
                 let before = context_switches();
                 drop(subscribed);
+                assert_eq!(context_switches(), before);
+
+                let (sender, receiver) = broadcast::channel(1);
+                let before = context_switches();
+                let subscribed = sender.subscribe();
+                assert!(context_switches() > before);
+                let before = context_switches();
+                assert!(sender.send(0_u8).is_ok());
+                assert!(context_switches() > before);
+                let before = context_switches();
+                drop(subscribed);
+                drop(receiver);
+                drop(sender);
                 assert_eq!(context_switches(), before);
             },
             1,

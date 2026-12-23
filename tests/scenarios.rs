@@ -16781,6 +16781,82 @@ async fn when_accepted_work_classes_stay_full(world: &mut ScenarioWorld, duratio
     when_accepted_work_class_released(world).await;
 }
 
+/// Counts the messages the deduplicator first parks on `REQUIRED WAIT`, without slowing its reads.
+#[given(expr = "deduplicator {string} counts the messages it parks on its materialized state")]
+async fn given_deduplicator_counts_parked_messages(
+    world: &mut ScenarioWorld,
+    deduplicator: String,
+) {
+    let deduplicator =
+        materialized_read_processor(world, nervix_models::ModelKind::Deduplicator, &deduplicator);
+    world
+        .fault_injection
+        .delay_materialized_dependency_reads(deduplicator, Duration::ZERO);
+}
+
+/// Waits until the deduplicator, whose parks the scenario counts, has parked that many messages on
+/// `REQUIRED WAIT`.
+#[then(expr = "deduplicator {string} has parked {int} messages on its materialized state")]
+async fn then_deduplicator_parked_messages(
+    world: &mut ScenarioWorld,
+    deduplicator: String,
+    messages: u64,
+) {
+    let deduplicator =
+        materialized_read_processor(world, nervix_models::ModelKind::Deduplicator, &deduplicator);
+    nervix_primitives::time::timeout(
+        Duration::from_secs(60),
+        world
+            .fault_injection
+            .wait_for_materialized_waits(&deduplicator, messages),
+    )
+    .await
+    .expect("the deduplicator parks the messages on their materialized state");
+}
+
+/// Waits until the deduplicator, whose parks the scenario counts, goes `window` without beginning a
+/// read of its materialized state: a parked message is read again only when what it waits for
+/// changes, so once the reads that follow its park end, it costs no read while nothing changes.
+#[then(expr = "deduplicator {string} eventually reads its materialized state no more for {string}")]
+async fn then_deduplicator_stops_reading_materialized_state(
+    world: &mut ScenarioWorld,
+    deduplicator: String,
+    window: String,
+) {
+    let deduplicator =
+        materialized_read_processor(world, nervix_models::ModelKind::Deduplicator, &deduplicator);
+    let window = parse_duration_text(&window).expect("step duration must be a valid duration");
+    let faults = world.fault_injection.clone();
+    nervix_primitives::time::timeout(Duration::from_secs(60), async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let began = faults.materialized_reads(&deduplicator);
+            nervix_primitives::time::sleep(window).await;
+            if faults.materialized_reads(&deduplicator) == began {
+                return;
+            }
+        }
+    })
+    .await
+    .expect(
+        "the deduplicator stops reading its materialized state while nothing it waits for changes",
+    );
+}
+
+/// The relay processor of `kind` that `name` names, as the materialized read seam keys it.
+fn materialized_read_processor(
+    world: &ScenarioWorld,
+    kind: nervix_models::ModelKind,
+    name: &str,
+) -> nervix_models::DomainNodeRef {
+    let name = expand_placeholders(world, name);
+    let domain = nervix_models::DomainName::try_from(world.domain.as_str())
+        .assured("the scenario domain is an identifier-shaped name");
+    let name = nervix_models::ModelName::try_from(name.as_str())
+        .assured("the scenario processor is an identifier-shaped name");
+    nervix_models::DomainNodeRef::node_in(domain, kind, name)
+}
+
 /// The relay processor `junction` names, as the materialized read seam keys it.
 fn materialized_read_junction(
     world: &ScenarioWorld,
@@ -16819,10 +16895,10 @@ async fn then_junction_parked_messages(world: &mut ScenarioWorld, junction: Stri
     .expect("the junction parks the messages on their materialized state");
 }
 
-/// A junction reads the state its parked messages wait for again, at its recheck interval and as
-/// state changes. This waits until that many of its reads, which the scenario slowed, run at once,
-/// so the step that follows meets the junction while it reads. With no input on its way, each of
-/// them reads for a message the junction has parked.
+/// A junction reads the state its parked messages wait for again once that state changes. This
+/// waits until that many of its reads, which the scenario slowed, run at once, so the step that
+/// follows meets the junction while it reads. With no input on its way, each of them reads for a
+/// message the junction has parked.
 #[then(expr = "junction {string} is reading its materialized state for {int} parked messages")]
 async fn then_junction_reads_for_parked_messages(
     world: &mut ScenarioWorld,
@@ -19039,9 +19115,9 @@ fn scenario_domain_teardown(
     (crate::common::cluster::node_name(&node_id), domain)
 }
 
-/// Holds the next rebuild of the domain that the node begins once the rebuild has stopped the
-/// domain's ingestors and taken its execution out of the node, before it ends the execution's
-/// tasks.
+/// Holds the next teardown of the domain that the node begins, by a rebuild or by its own stop, once
+/// it has stopped the domain's ingestors and taken its execution out of the node, before it ends the
+/// execution's tasks.
 #[given(expr = "the teardown of domain {string} on node {string} holds")]
 #[when(expr = "the teardown of domain {string} on node {string} holds")]
 async fn given_domain_teardown_hold_on_node(
@@ -19069,7 +19145,7 @@ async fn then_domain_teardown_hold_is_reached_on_node(
     .await;
     assert!(
         reached.is_ok(),
-        "the rebuild of domain {domain} on node {node} did not reach its armed teardown hold \
+        "the teardown of domain {domain} on node {node} did not reach its armed teardown hold \
          within sixty seconds"
     );
 }

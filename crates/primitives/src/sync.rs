@@ -9,12 +9,12 @@
 //!
 //! A Shuttle build takes Shuttle's modeled Tokio for the locks, semaphores, one-time cells and the
 //! `mpsc` and `oneshot` channels. `Notify`, `watch` and `broadcast` are this crate's own, with
-//! Tokio's semantics and a scheduling point before every registration: Shuttle's `Notify` and
-//! `watch` keep their registrations out of the scheduler's sight, and its `broadcast` only
-//! type-checks. The waker registration runs each operation between two scheduling points, and the
-//! cancellation token wraps Shuttle's to give it Tokio Util's clone identity and owned operations.
-//! Loom models none of these: a Loom build takes the ordinary libraries, outside every model, and
-//! its model code may not name them.
+//! Tokio's semantics and a scheduling point before every waiter registration, because Shuttle's
+//! `Notify` and `watch` keep their registrations out of the scheduler's sight and its `broadcast`
+//! has no implementation. The waker registration runs each operation between two scheduling points,
+//! and the cancellation token wraps Shuttle's to give it Tokio Util's clone identity and owned
+//! operations. Loom models none of these: a Loom build takes the ordinary libraries, outside every
+//! model, and its model code may not name them.
 //!
 //! Shared ownership is the same in every mode and on every target, portable like the atomics.
 //! [`Arc`] is `triomphe`'s, the reference Nervix-owned state is shared through; [`StdArc`] and

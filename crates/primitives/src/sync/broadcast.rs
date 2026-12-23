@@ -1,20 +1,24 @@
-//! A broadcast channel for a Shuttle build: Tokio's semantics, with every operation a point Shuttle
-//! can schedule around.
+//! A broadcast channel for a Shuttle build: Tokio's semantics, with every registration, every send
+//! and every read of the sent values a point Shuttle can schedule around.
 //!
-//! Every receiver reads each value sent after it subscribed, in order. The channel keeps a bounded
-//! number of values, and a receiver that falls further behind is told how many it missed and goes on
-//! with the oldest value kept. Subscribing is the registration a lost value hides behind: an owner
-//! that reads some state and only then subscribes never sees a value sent in between. The channel of
-//! Shuttle's own Tokio only type-checks, so this one stands in for it, with the operations Nervix
-//! uses: any other fails to compile.
+//! Each receiver takes every value sent after it subscribed, in the order the values were sent. A
+//! send never waits: once the channel holds as many values as it has places, the oldest makes room
+//! for the next one, and a receiver that had not taken it learns how many values it missed.
+//! Subscribing is the registration a lost value hides behind: an owner that reads some state and
+//! only then subscribes never learns of a value sent in between. Shuttle's Tokio only names this
+//! channel, and every use of its endpoints panics.
 //!
-//! The channel takes a scheduling point immediately before each send, each subscription and each
-//! look for a value. A receiver waits on this crate's `Notify`, which it registers with before it
-//! looks, so a value sent after the look wakes it.
+//! The values and the endpoint counts are kept under a real lock. The channel takes a scheduling
+//! point immediately before each subscription and each send, and a receiver waits on this crate's
+//! `Notify`, whose registrations and notifications are scheduling points too. A receiver registers
+//! before it reads the values, as in Tokio, so no send falls between the two unseen.
 //!
 //! Dropping an endpoint is not a scheduling point, because a drop can run while Shuttle ends an
-//! execution. The last sender's drop closes the channel and wakes every waiting receiver, and a
-//! value leaves the channel once every receiver it was sent to has read it or is gone, as in Tokio.
+//! execution. The last sender's drop still closes the channel and wakes every waiting receiver,
+//! which takes the values it has left first, as in Tokio.
+//!
+//! The channel has the operations Nervix uses. Tokio's others are absent, so a Shuttle build that
+//! needs one fails to compile.
 
 #![cfg_attr(
     nervix_lint,
@@ -32,15 +36,9 @@ use std::{
 };
 
 use meticulous::{OptionExt as _, ResultExt as _};
-pub use shuttle_tokio::sync::broadcast::error;
 
 use super::notify::Notify;
 use crate::scheduling;
-
-const COUNTS_ENDPOINTS: &str = "a model holds far fewer than usize::MAX endpoints of a channel";
-const COUNTS_VALUES: &str = "a model sends far fewer than u64::MAX values";
-const COUNTED_AT_SEND: &str =
-    "each value counts every receiver it was sent to until that receiver reads it or is dropped";
 
 /// The sending half of a broadcast channel.
 pub struct Sender<T> {
@@ -50,178 +48,178 @@ pub struct Sender<T> {
 /// The receiving half of a broadcast channel.
 pub struct Receiver<T> {
     shared: Arc<Shared<T>>,
-    /// The position of the next value this receiver reads.
-    next: u64,
+    /// The position of the next value this receiver takes.
+    next: usize,
+}
+
+pub mod error {
+    //! Why a broadcast channel could not send or receive.
+
+    pub use shuttle_tokio::sync::broadcast::error::{RecvError, SendError};
 }
 
 struct Shared<T> {
-    // A real lock, as in `Notify`: no scheduling point is taken while it is held, so it is never
-    // contended, and a drop can take it. Values are cloned and dropped outside it, because a value
-    // may take scheduling points of its own.
+    // A real lock: no scheduling point is taken while it is held, so it is never contended.
     log: Mutex<Log<T>>,
-    /// Wakes receivers waiting for a value or for the channel to close.
-    changed: Notify,
+    /// Wakes receivers waiting for the next value or for the channel to close.
+    sent: Notify,
 }
 
-/// The values the channel keeps, and the endpoints that send and read them.
+/// The values sent and not yet taken by every receiver they were sent to, oldest first.
 struct Log<T> {
-    capacity: usize,
-    /// The kept values, oldest first, up to the position before `next`.
-    kept: VecDeque<Kept<T>>,
-    /// The position the next value takes.
-    next: u64,
+    held: VecDeque<Held<T>>,
+    /// The position of the next value to be sent. Positions count every value ever sent.
+    next: usize,
+    /// How many of the latest values the channel keeps for a receiver that has not taken them.
+    places: usize,
     receivers: usize,
     senders: usize,
 }
 
-struct Kept<T> {
+/// One sent value and how many receivers have not taken it yet.
+struct Held<T> {
     value: Arc<T>,
-    /// Receivers the value was sent to that have neither read it nor gone. A receiver reads in
-    /// order, so the values no receiver waits for any more are always the oldest.
-    unread: usize,
+    receivers: usize,
 }
 
-/// A channel that keeps up to `capacity` values, rounded up to a power of two as Tokio rounds it.
-///
-/// # Panics
-///
-/// When `capacity` is zero or larger than `usize::MAX / 2`, as Tokio's does.
+/// What a receiver finds at its position.
+enum Taken<T> {
+    Value(Arc<T>),
+    /// The channel made room for newer values before the receiver took this many.
+    Missed(usize),
+    /// Every value sent so far was taken.
+    Nothing,
+    /// Every value was taken, and no sender is left to send another.
+    Closed,
+}
+
+const COUNTED: &str =
+    "a model holds far fewer endpoints and sends far fewer values than fit a count";
+const REGISTERED: &str = "every endpoint and every value waiting for it was counted as it appeared";
+
+/// A channel that keeps at least `capacity` values, with one sender and one receiver.
 pub fn channel<T: Clone>(capacity: usize) -> (Sender<T>, Receiver<T>) {
     assert!(capacity > 0, "broadcast channel capacity cannot be zero");
-    assert!(
-        capacity <= usize::MAX >> 1,
-        "broadcast channel capacity exceeded `usize::MAX / 2`"
-    );
     let shared = Arc::new(Shared {
         log: Mutex::new(Log {
-            capacity: capacity.next_power_of_two(),
-            kept: VecDeque::new(),
+            held: VecDeque::new(),
             next: 0,
+            // Tokio rounds the capacity up the same way.
+            places: capacity.next_power_of_two(),
             receivers: 1,
             senders: 1,
         }),
-        changed: Notify::new(),
+        sent: Notify::new(),
     });
     let sender = Sender {
         shared: Arc::clone(&shared),
     };
-    let receiver = Receiver { shared, next: 0 };
-    (sender, receiver)
+    (sender, Receiver { shared, next: 0 })
 }
 
 impl<T> Shared<T> {
-    fn log(&self) -> MutexGuard<'_, Log<T>> {
+    fn lock(&self) -> MutexGuard<'_, Log<T>> {
         match self.log.lock() {
-            Ok(log) => log,
-            // Nothing that can panic runs while the lock is held, so the log stays whole.
+            Ok(guard) => guard,
+            // Every change to the log is complete before anything under the lock can panic.
             Err(poisoned) => poisoned.into_inner(),
         }
     }
+}
 
-    /// The value at `next`, which the receiver at that position has then read.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::error_boundary(
-            library,
-            reason = "the modeled broadcast adapter must keep the external channel's receive \
-                      contract"
-        )
-    )]
-    fn read(&self, next: &mut u64) -> Result<Arc<T>, error::TryRecvError> {
-        scheduling::point();
-        self.log().read(next)
+impl<T: Clone> Shared<T> {
+    /// Wait for the value at `next` and take it.
+    ///
+    /// Registers for the next send before reading the log: a send after the read wakes the
+    /// registration, and a send before it is in the log.
+    async fn take_next(&self, next: &mut usize) -> Result<T, error::RecvError> {
+        loop {
+            let notified = self.sent.notified();
+            let taken = self.lock().take(next);
+            match taken {
+                // Cloned after the lock is released, since a clone can be a scheduling point.
+                Taken::Value(value) => return Ok(T::clone(&value)),
+                Taken::Missed(values) => {
+                    let values = u64::try_from(values)
+                        .assured("a native target's pointer width is at most 64 bits");
+                    return Err(error::RecvError::Lagged(values));
+                }
+                Taken::Closed => return Err(error::RecvError::Closed),
+                Taken::Nothing => notified.await,
+            }
+        }
     }
 }
 
 impl<T> Log<T> {
-    /// The position of the oldest value kept, or of the next value when none is.
-    fn oldest(&self) -> u64 {
-        let kept = u64::try_from(self.kept.len()).assured("a pointer has at most 64 bits");
+    /// The position of the oldest value held, or of the next one when none is.
+    fn oldest(&self) -> usize {
         self.next
-            .checked_sub(kept)
-            .assured("the log keeps only values it has numbered")
+            .checked_sub(self.held.len())
+            .assured("the channel holds only values that were sent")
     }
 
-    /// Append `value` for every receiver, and return the value the log no longer has room for.
-    fn append(&mut self, value: T) -> Option<Kept<T>> {
-        let displaced = if self.kept.len() == self.capacity {
-            self.kept.pop_front()
-        } else {
-            None
-        };
-        self.kept.push_back(Kept {
+    /// Append `value` for the receivers of now, and return what made room for it.
+    fn push(&mut self, value: T) -> Option<Held<T>> {
+        self.held.push_back(Held {
             value: Arc::new(value),
-            unread: self.receivers,
+            receivers: self.receivers,
         });
-        self.next = self.next.checked_add(1).assured(COUNTS_VALUES);
-        displaced
+        self.next = self.next.checked_add(1).assured(COUNTED);
+        if self.held.len() > self.places {
+            return self.held.pop_front();
+        }
+        None
     }
 
-    #[cfg_attr(
-        nervix_lint,
-        nervix::error_boundary(
-            library,
-            reason = "the modeled broadcast adapter must keep the external channel's receive \
-                      contract"
-        )
-    )]
-    fn read(&mut self, next: &mut u64) -> Result<Arc<T>, error::TryRecvError> {
+    /// Take the value at `next` for one receiver, and move the receiver past it.
+    fn take(&mut self, next: &mut usize) -> Taken<T> {
         let oldest = self.oldest();
-        if *next < oldest {
-            let missed = oldest
-                .checked_sub(*next)
-                .verified("the branch above compared the two positions");
+        if let Some(missed) = oldest.checked_sub(*next)
+            && missed > 0
+        {
             *next = oldest;
-            return Err(error::TryRecvError::Lagged(missed));
+            return Taken::Missed(missed);
         }
-        if *next == self.next {
-            if self.senders == 0 {
-                return Err(error::TryRecvError::Closed);
-            }
-            return Err(error::TryRecvError::Empty);
-        }
-        let index = next
+        let place = next
             .checked_sub(oldest)
-            .verified("the branch above returned for a position before the oldest value");
-        let index = usize::try_from(index).assured("the index is below the number of kept values");
-        let read = self
-            .kept
-            .get_mut(index)
-            .assured("the position lies between the oldest value and the next one");
-        read.unread = read.unread.checked_sub(1).assured(COUNTED_AT_SEND);
-        let value = Arc::clone(&read.value);
-        *next = next.checked_add(1).assured(COUNTS_VALUES);
-        // The reader holds on to the value, so taking it out of the log drops none here.
-        self.release_read();
-        Ok(value)
+            .verified("a receiver behind the oldest value returned above");
+        let Some(held) = self.held.get_mut(place) else {
+            if self.senders == 0 {
+                return Taken::Closed;
+            }
+            return Taken::Nothing;
+        };
+        held.receivers = held.receivers.checked_sub(1).assured(REGISTERED);
+        let value = Arc::clone(&held.value);
+        *next = next.checked_add(1).assured(COUNTED);
+        // Only this value can leave now, and `value` holds it, so nothing is dropped under the lock.
+        drop(self.release_taken());
+        Taken::Value(value)
     }
 
-    /// Forget the receiver at `next`, and return the values only it had not read.
-    fn leave(&mut self, next: u64) -> Vec<Kept<T>> {
-        self.receivers = self
-            .receivers
-            .checked_sub(1)
-            .assured("each receiver is counted from its creation to its drop");
-        let unread_from = next.max(self.oldest());
-        let unread = self
-            .next
-            .checked_sub(unread_from)
-            .assured("a receiver never reads past the values sent");
-        let unread =
-            usize::try_from(unread).assured("a receiver has at most every kept value to read");
-        for kept in self.kept.iter_mut().rev().take(unread) {
-            kept.unread = kept.unread.checked_sub(1).assured(COUNTED_AT_SEND);
-        }
-        self.release_read()
-    }
-
-    /// Take out the oldest values no receiver waits for any more.
-    fn release_read(&mut self) -> Vec<Kept<T>> {
+    /// Remove the values every receiver has taken. A receiver takes the values in order, so they
+    /// are always the oldest ones.
+    fn release_taken(&mut self) -> Vec<Held<T>> {
         let mut released = Vec::new();
-        while let Some(kept) = self.kept.pop_front_if(|kept| kept.unread == 0) {
-            released.push(kept);
+        while let Some(oldest) = self.held.front()
+            && oldest.receivers == 0
+        {
+            released.extend(self.held.pop_front());
         }
         released
+    }
+
+    /// Release every value a dropped receiver at `next` had not taken.
+    fn leave(&mut self, next: usize) -> Vec<Held<T>> {
+        self.receivers = self.receivers.checked_sub(1).assured(REGISTERED);
+        let positions = self.oldest()..;
+        for (position, held) in positions.zip(&mut self.held) {
+            if position >= next {
+                held.receivers = held.receivers.checked_sub(1).assured(REGISTERED);
+            }
+        }
+        self.release_taken()
     }
 }
 
@@ -232,32 +230,32 @@ impl<T> Sender<T> {
         nervix_lint,
         nervix::error_boundary(
             library,
-            reason = "the modeled broadcast adapter must keep the external channel's send contract"
+            reason = "the modeled broadcast adapter must keep the external channel's contract, \
+                      which returns the unaccepted value"
         )
     )]
     pub fn send(&self, value: T) -> Result<usize, error::SendError<T>> {
         scheduling::point();
-        let (receivers, displaced) = {
-            let mut log = self.shared.log();
-            if log.receivers == 0 {
-                return Err(error::SendError(value));
-            }
-            let displaced = log.append(value);
-            (log.receivers, displaced)
-        };
+        let mut log = self.shared.lock();
+        if log.receivers == 0 {
+            return Err(error::SendError(value));
+        }
+        let receivers = log.receivers;
+        let displaced = log.push(value);
+        drop(log);
+        // Dropped after the lock is released, since a drop can use the channel again.
         drop(displaced);
-        self.shared.changed.notify_waiters();
+        self.shared.sent.notify_waiters();
         Ok(receivers)
     }
 
-    /// A receiver of every value sent from now on.
+    /// A receiver of the values sent from now on.
     pub fn subscribe(&self) -> Receiver<T> {
         scheduling::point();
-        let next = {
-            let mut log = self.shared.log();
-            log.receivers = log.receivers.checked_add(1).assured(COUNTS_ENDPOINTS);
-            log.next
-        };
+        let mut log = self.shared.lock();
+        log.receivers = log.receivers.checked_add(1).assured(COUNTED);
+        let next = log.next;
+        drop(log);
         Receiver {
             shared: Arc::clone(&self.shared),
             next,
@@ -266,52 +264,26 @@ impl<T> Sender<T> {
 }
 
 impl<T: Clone> Receiver<T> {
-    /// Wait for the next value. Fails when this receiver missed values, and once every sender was
-    /// dropped and it has read every value kept.
+    /// Wait for the next value. Fails once with how many values this receiver missed, when the
+    /// channel made room for newer ones, and fails for good once every sender was dropped and no
+    /// value is left. A wait that is dropped takes nothing.
     #[cfg_attr(
         nervix_lint,
         nervix::error_boundary(
             library,
-            reason = "the modeled broadcast adapter must keep the external channel's receive \
-                      contract"
+            reason = "the modeled broadcast adapter must keep the external channel's contract"
         )
     )]
     pub async fn recv(&mut self) -> Result<T, error::RecvError> {
-        loop {
-            let changed = self.shared.changed.notified();
-            match self.shared.read(&mut self.next) {
-                Ok(value) => return Ok(T::clone(&value)),
-                Err(error::TryRecvError::Lagged(missed)) => {
-                    return Err(error::RecvError::Lagged(missed));
-                }
-                Err(error::TryRecvError::Closed) => return Err(error::RecvError::Closed),
-                Err(error::TryRecvError::Empty) => {}
-            }
-            changed.await;
-        }
-    }
-
-    /// The next value, if one is there.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::error_boundary(
-            library,
-            reason = "the modeled broadcast adapter must keep the external channel's receive \
-                      contract"
-        )
-    )]
-    pub fn try_recv(&mut self) -> Result<T, error::TryRecvError> {
-        let value = self.shared.read(&mut self.next)?;
-        Ok(T::clone(&value))
+        self.shared.take_next(&mut self.next).await
     }
 }
 
 impl<T> Clone for Sender<T> {
     fn clone(&self) -> Self {
-        {
-            let mut log = self.shared.log();
-            log.senders = log.senders.checked_add(1).assured(COUNTS_ENDPOINTS);
-        }
+        let mut log = self.shared.lock();
+        log.senders = log.senders.checked_add(1).assured(COUNTED);
+        drop(log);
         Self {
             shared: Arc::clone(&self.shared),
         }
@@ -320,35 +292,31 @@ impl<T> Clone for Sender<T> {
 
 impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
-        let closed = {
-            let mut log = self.shared.log();
-            log.senders = log
-                .senders
-                .checked_sub(1)
-                .assured("each sender is counted from its creation to its drop");
-            log.senders == 0
-        };
+        let mut log = self.shared.lock();
+        log.senders = log.senders.checked_sub(1).assured(REGISTERED);
+        let closed = log.senders == 0;
+        drop(log);
         if closed {
-            self.shared.changed.notify_waiters_from_drop();
+            self.shared.sent.notify_waiters_from_drop();
         }
     }
 }
 
 impl<T> Drop for Receiver<T> {
     fn drop(&mut self) {
-        let released = self.shared.log().leave(self.next);
+        let released = self.shared.lock().leave(self.next);
         drop(released);
     }
 }
 
 impl<T> fmt::Debug for Sender<T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("broadcast::Sender")
+        formatter.debug_struct("Sender").finish_non_exhaustive()
     }
 }
 
 impl<T> fmt::Debug for Receiver<T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("broadcast::Receiver")
+        formatter.debug_struct("Receiver").finish_non_exhaustive()
     }
 }

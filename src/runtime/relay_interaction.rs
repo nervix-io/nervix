@@ -1249,7 +1249,8 @@ async fn recv_optional_command<C>(commands: &mut Option<mpsc::Receiver<C>>) -> O
     }
 }
 
-async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
+/// Waits until `shutdown` tells its receiver to stop, or nobody is left to tell it.
+pub(super) async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
     // A closed watch also calls for the terminal drain and holds no guard.
     if let Ok(stopped) = shutdown.wait_for(|stopped| *stopped).await {
         drop(stopped);

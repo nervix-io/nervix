@@ -160,11 +160,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
         domain: domain.clone(),
         held_rows,
     };
-    let mut pending_restore = Some(PendingProcessorBranchRestore::new(
-        restored_handoffs,
-        runtime_handle.inner.data_plane,
-        runtime_handle.inner.connector_host.retry,
-    ));
+    let mut pending_restore = Some(PendingProcessorBranchRestore::new(restored_handoffs));
     let mut restore_attempt = None::<ProcessorBranchRestoreAttempt>;
     let quiesce_counters = nervix_primitives::expect_lint!(
         nervix::lifecycle_call,
@@ -177,6 +173,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
         // interaction therefore delivers each dequeued batch unchanged.
         .map(|(relay, receiver)| RelayInteractionInput::immediate(relay, receiver))
         .collect();
+    // The dispatch of a batch waits for the partition's owner outside the interaction, and the stop
+    // ends that wait too.
+    let stop = shutdown_rx.clone();
     let mut interaction = RelayInteraction::with_commands(
         interaction_inputs,
         shutdown_rx,
@@ -258,14 +257,14 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
             break;
         }
         let mut did_scheduled_work = false;
-        if let Some(restore) = pending_restore.as_ref()
+        if let Some(restore) = pending_restore.as_mut()
             && restore_attempt.is_none()
-            && Instant::now() >= restore.retry_at()
+            && restore.attempt_due()
         {
             restore_attempt = Some(nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "the processor task begins an attempt to restore its branch lifetimes at start \
-                 and again only after a failed attempt's backoff",
+                 and again only once what a failed attempt waited for arrived",
                 restore.begin(&restore_context, &template)
             ));
         }
@@ -291,7 +290,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
             let installed = nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "the processor task installs the branch lifetimes it restored before it accepts \
-                 input, and a failed attempt retries only after its backoff",
+                 input, and a failed attempt waits for what can end its cause",
                 restore.finish(
                     attempt,
                     &restore_context,
@@ -345,12 +344,26 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     }
                 }
                 Err(error) => {
-                    warn!(
-                        domain = domain.as_str(),
-                        processor = processor.as_str(),
-                        error = %format_args!("{error:#}"),
-                        "failed to restore processor branches; their input waits for the next attempt"
-                    );
+                    if restore.has_failed() {
+                        // Nothing this node announces ends the failure, so it fails the same way
+                        // however often it is tried.
+                        tracing::error!(
+                            domain = domain.as_str(),
+                            processor = processor.as_str(),
+                            error = %format_args!("{error:#}"),
+                            "failed to restore processor branches; this node makes no further \
+                             attempt, and their input waits until the processor moves or this \
+                             node restarts"
+                        );
+                    } else {
+                        debug!(
+                            domain = domain.as_str(),
+                            processor = processor.as_str(),
+                            error = %format_args!("{error:#}"),
+                            "processor branches wait to restore until what they read arrives on \
+                             this node"
+                        );
+                    }
                 }
             }
             did_scheduled_work = true;
@@ -492,14 +505,6 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
             next_expiration_scan = Instant::now() + expiration_scan_interval;
             did_scheduled_work = true;
         }
-        if let Some(moves) = moves.as_mut()
-            && moves
-                .next_retry()
-                .is_some_and(|retry_at| Instant::now() >= retry_at)
-        {
-            moves.retry_due(&runtime_handle, &domain, &template);
-            did_scheduled_work = true;
-        }
         // A reset offers and confirms the branch lifecycle it changes itself, from its preparation
         // until it is complete, so the unit takes no lifecycle snapshot of its own meanwhile.
         let snapshots_lifecycle =
@@ -578,9 +583,6 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
             // build, a step, a reset or the unit wakes the task for the rest: the expiry scan
             // waits for a build, a step that changes single branches or visits every branch, and
             // the unit's end, and the lifecycle snapshot and offers wait for a reset.
-            let restore_retry = pending_restore
-                .as_ref()
-                .map(PendingProcessorBranchRestore::retry_at);
             let expiry_scan = (pending_restore.is_none()
                 && pending_build.is_none()
                 && !steps.branch_step_runs()
@@ -593,26 +595,20 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
             } else {
                 None
             };
-            let claim_retry = moves.as_ref().and_then(ProcessorPartitionMoves::next_retry);
-            [
-                restore_retry,
-                expiry_scan,
-                lifecycle_snapshot,
-                lifecycle_offer,
-                claim_retry,
-            ]
-            .into_iter()
-            .flatten()
-            .min()
-            .map(|due| {
-                due.checked_duration_since(Instant::now())
-                    .unwrap_or(Duration::ZERO)
-            })
+            [expiry_scan, lifecycle_snapshot, lifecycle_offer]
+                .into_iter()
+                .flatten()
+                .min()
+                .map(|due| {
+                    due.checked_duration_since(Instant::now())
+                        .unwrap_or(Duration::ZERO)
+                })
         };
         let wake = match maintenance_timeout {
-            Some(timeout) => match nervix_primitives::expect_lint!(
-                nervix::undeclared_timer,
-                "Rechecks a failed branch restore or partition claim alongside branch maintenance. https://app.clickup.com/t/86bd9guq8",
+            Some(timeout) => match nervix_primitives::declare_timer!(
+                deadline,
+                "Wakes the unit when its branch expiry scan, its next lifecycle snapshot or its \
+                 next lifecycle offer falls due",
                 RuntimeWake::after(timeout)
             ) {
                 Ok(wake) => wake,
@@ -669,6 +665,10 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     }
                     () = until_restore_progresses(&mut restore_attempt),
                         if restore_attempt.is_some() => UnitEvent::Progressed,
+                    () = until_restore_due(&mut pending_restore),
+                        if restore_attempt.is_none()
+                            && pending_restore.as_ref().is_some_and(|restore| !restore.attempt_due())
+                        => UnitEvent::Progressed,
                     () = freeze.changed(), if ownership_frozen => UnitEvent::Progressed,
                     () = until_branch_table_change(&mut branch_changes) => UnitEvent::BranchTable,
                     () = lifecycle_offers.until_replicated(),
@@ -800,6 +800,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     template: &template,
                     domain_clock: &domain_clock,
                     held_rows: &restore_context.held_rows,
+                    stop: &stop,
                 };
                 let branches = instances.len();
                 nervix_primitives::expect_lint!(
@@ -939,6 +940,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         template: &template,
                         domain_clock: &domain_clock,
                         held_rows: &restore_context.held_rows,
+                        stop: &stop,
                     },
                     &mut instances,
                     input.relay,
@@ -1322,6 +1324,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     template: &template,
                     domain_clock: &domain_clock,
                     held_rows: &restore_context.held_rows,
+                    stop: &stop,
                 },
                 &mut instances,
                 input.relay,
@@ -1407,6 +1410,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
             template: &template,
             domain_clock: &domain_clock,
             held_rows: &restore_context.held_rows,
+            stop: &stop,
         };
         nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
@@ -1446,6 +1450,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                                 template: &template,
                                 domain_clock: &domain_clock,
                                 held_rows: &restore_context.held_rows,
+                                stop: &stop,
                             },
                             &mut instances,
                             input,
