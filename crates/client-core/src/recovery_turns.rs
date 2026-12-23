@@ -107,7 +107,10 @@ impl RecoveryPace {
 
     /// How long a recovery waits from `now` before it starts, or `None` when it starts at once.
     fn pause(&self, now: Instant) -> Option<Duration> {
-        let due = self.ended? + self.delay();
+        let ended = self.ended?;
+        let due = ended
+            .checked_add(self.delay())
+            .assured("a retry delay is at most a day, which the monotonic clock can add");
         due.checked_duration_since(now)
     }
 
@@ -162,10 +165,7 @@ mod tests {
         let ended = Instant::now();
         pace.ended(ended, false);
         let backoff = pace.capabilities.retry_backoff();
-        assert_eq!(
-            pace.pause(ended + backoff - MILLISECOND),
-            Some(MILLISECOND)
-        );
+        assert_eq!(pace.pause(ended + backoff - MILLISECOND), Some(MILLISECOND));
         assert_eq!(pace.pause(ended + backoff + MILLISECOND), None);
     }
 

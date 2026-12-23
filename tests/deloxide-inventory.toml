@@ -4722,6 +4722,7 @@ workloads = [
 ]
 
 [[owner]]
+gap = "The listed workloads reach the producer's phase lock through opens, submissions, reported ends and the restorations of a reopened session. None loses a session while a batch waits to be sent, so the reads such a batch's delivery makes of the phase, and those of the recovery it starts, are exercised only by the client-core unit tests, by the Shuttle checks shuttle_a_batch_racing_the_loss_of_its_session_follows_its_producer and shuttle_a_close_racing_the_restoration_ends_the_unsent_batch and by client_ingestors.feature, outside the lane. Each of these reads takes the lock alone."
 path = "crates/client-core/src/producer.rs"
 workloads = [
   "scenario.client-alter-drain",

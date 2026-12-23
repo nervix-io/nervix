@@ -36,7 +36,7 @@ use nervix_plexus::client_statement::{
     ClientStatement, ClientStatementGrammar, ParsedClientStatement,
 };
 use nervix_primitives::{
-    sync::{Arc, CancellationToken, Mutex, StdArc as SharedClientArc},
+    sync::{Arc, CancellationToken, Mutex, OwnedMutexGuard, StdArc as SharedClientArc},
     time::{Instant, sleep, uuid_v7},
 };
 use tonic::transport::Channel;
@@ -385,12 +385,22 @@ impl StatementRoute {
     }
 }
 
+/// The right to replace the client's exchange, which one reconnect has at a time.
+///
+/// The installation of a session shares it with the call that opened the session, and so keeps it
+/// when that call goes away.
+#[derive(Clone)]
+pub(crate) struct ReconnectGuard {
+    _held: Arc<OwnedMutexGuard<()>>,
+}
+
 pub(crate) struct ClientInner {
     pub(crate) domain: Mutex<Option<DomainName>>,
     pub(crate) servers: Mutex<ServerDirectory>,
     pub(crate) connector: GrpcConnector,
     pub(crate) exchange: Mutex<Exchange>,
-    pub(crate) reconnect_lock: Mutex<()>,
+    /// What a [`ReconnectGuard`] holds. Tokio's owned guard takes the standard `Arc`.
+    pub(crate) reconnect_lock: SharedClientArc<Mutex<()>>,
     /// The turns of the recoveries no call waits for.
     recovery_turns: RecoveryTurns,
     pub(crate) command_lock: Mutex<()>,
@@ -505,7 +515,7 @@ impl Client {
                 servers: Mutex::new(servers),
                 connector,
                 exchange: Mutex::new(exchange),
-                reconnect_lock: Mutex::new(()),
+                reconnect_lock: SharedClientArc::new(Mutex::new(())),
                 recovery_turns,
                 command_lock: Mutex::new(()),
                 previews: Mutex::new(BTreeMap::new()),
@@ -2160,11 +2170,25 @@ impl Client {
     /// Replaces the exchange with a new one on `server`. Every request still waiting on the
     /// previous exchange observes the closed session.
     async fn reconnect(&self, server: &Url) -> error_stack::Result<(), ClientError> {
-        let _reconnect_guard = self.inner.reconnect_lock.lock().await;
-        self.reconnect_unlocked(server).await
+        let guard = self.reconnect_guard().await;
+        self.reconnect_guarded(server, &guard).await
     }
 
-    async fn reconnect_unlocked(&self, server: &Url) -> error_stack::Result<(), ClientError> {
+    /// Waits for the right to replace the exchange.
+    pub(crate) async fn reconnect_guard(&self) -> ReconnectGuard {
+        let held = SharedClientArc::clone(&self.inner.reconnect_lock)
+            .lock_owned()
+            .await;
+        ReconnectGuard {
+            _held: Arc::new(held),
+        }
+    }
+
+    async fn reconnect_guarded(
+        &self,
+        server: &Url,
+        guard: &ReconnectGuard,
+    ) -> error_stack::Result<(), ClientError> {
         let channel = self.inner.connector.connect(server).await?;
         let exchange = Exchange::open(
             channel,
@@ -2173,18 +2197,42 @@ impl Client {
         )
         .await?;
         self.inner.servers.lock().await.connected(server);
-        self.install(exchange).await;
-        Ok(())
+        self.install(exchange, guard).await
     }
 
-    /// Makes `exchange` the client's exchange, restores on it what the client holds, and ends
-    /// the exchange it replaces.
+    /// Runs `work` to its end even when the caller stops waiting for it: a restoration stopped
+    /// halfway would leave what the client holds interrupted on a session that goes on.
+    async fn run_to_its_end<T: Send + 'static>(
+        work: impl Future<Output = T> + Send + 'static,
+    ) -> error_stack::Result<T, ClientError> {
+        nervix_primitives::task::spawn(work)
+            .await
+            .change_context(ClientError::SessionClosed)
+    }
+
+    /// Makes `exchange` the client's exchange. The installation keeps `guard` until it ends, also
+    /// when its caller stops waiting for it.
+    pub(crate) async fn install(
+        &self,
+        exchange: Exchange,
+        guard: &ReconnectGuard,
+    ) -> error_stack::Result<(), ClientError> {
+        let client = self.clone();
+        let guard = guard.clone();
+        Self::run_to_its_end(async move {
+            client.take_over(exchange).await;
+            drop(guard);
+        })
+        .await
+    }
+
+    /// Moves the client to `exchange`, restores on it what the client holds, and ends the exchange
+    /// it replaces.
     ///
-    /// The caller holds the reconnect lock, and every restoration request is sent before this
-    /// returns. What may give the session a transaction waits until then, because a session that
-    /// holds one refuses them. The exchange owes the client's transaction until a reply on it
-    /// shows that its session holds it.
-    pub(crate) async fn install(&self, exchange: Exchange) {
+    /// Every restoration request is sent before this returns. What may give the session a
+    /// transaction waits until then, because a session that holds one refuses them. The exchange
+    /// owes the client's transaction until a reply on it shows that its session holds it.
+    async fn take_over(&self, exchange: Exchange) {
         let requests = exchange.requests();
         requests.pending.lock().take_over();
         let mut restoration = Restoration::new(&exchange, self.inner.connector.capabilities());
@@ -2203,15 +2251,22 @@ impl Client {
     /// Reuses the session recovery owner when an endpoint moved while its exchange stayed open.
     /// The reconnect lock serializes this with installing a replacement exchange; each desired
     /// handle starts at most one open on the chosen exchange.
-    pub(crate) async fn restore_interrupted_endpoints(&self) {
-        let _reconnect_guard = self.inner.reconnect_lock.lock().await;
-        let mut restoration = {
-            let exchange = self.inner.exchange.lock().await;
-            Restoration::new(&exchange, self.inner.connector.capabilities())
-        };
-        restoration.open_producers().await;
-        restoration.open_consumers().await;
-        restoration.follow();
+    pub(crate) async fn restore_interrupted_endpoints(
+        &self,
+    ) -> error_stack::Result<(), ClientError> {
+        let client = self.clone();
+        Self::run_to_its_end(async move {
+            let guard = client.reconnect_guard().await;
+            let mut restoration = {
+                let exchange = client.inner.exchange.lock().await;
+                Restoration::new(&exchange, client.inner.connector.capabilities())
+            };
+            restoration.open_producers().await;
+            restoration.open_consumers().await;
+            restoration.follow();
+            drop(guard);
+        })
+        .await
     }
 
     /// Restores a lost session, and the producers and consumers that wait for one, when it is the
@@ -2225,17 +2280,12 @@ impl Client {
             return Ok(SessionRecovery::Ready);
         };
         let client = self.clone();
-        // The attempt runs to its end even when nobody waits for it any more: stopped while it
-        // installs a session, it would leave what the client holds only partly restored there.
-        let attempt = nervix_primitives::task::spawn(async move {
+        Self::run_to_its_end(async move {
             let restored = client.restore_once().await;
             drop(turn);
             restored
-        });
-        match attempt.await {
-            Ok(restored) => restored,
-            Err(_) => Err(Report::new(ClientError::SessionClosed)),
-        }
+        })
+        .await?
     }
 
     /// Tries every known server once for a session in place of a lost one, and restores there the
@@ -2249,7 +2299,7 @@ impl Client {
             )
             .await?;
         if let SessionRecovery::Ready = recovered {
-            self.restore_interrupted_endpoints().await;
+            self.restore_interrupted_endpoints().await?;
         }
         Ok(recovered)
     }
@@ -2262,7 +2312,7 @@ impl Client {
         deadline: RecoveryDeadline,
     ) -> error_stack::Result<SessionRecovery, ClientError> {
         let recovered = 'recovery: {
-            let _reconnect_guard = self.inner.reconnect_lock.lock().await;
+            let guard = self.reconnect_guard().await;
             let exchange = self.inner.exchange.lock().await.requests();
             if !matches!(mode, RecoveryMode::Replace) && exchange.pending.lock().is_open() {
                 break 'recovery SessionRecovery::Ready;
@@ -2290,7 +2340,7 @@ impl Client {
                         "Bounds the wait by the operation's deadline",
                         nervix_primitives::time::timeout_at(
                             deadline,
-                            self.reconnect_unlocked(&server),
+                            self.reconnect_guarded(&server, &guard),
                         )
                     )
                     .await

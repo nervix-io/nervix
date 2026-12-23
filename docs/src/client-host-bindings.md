@@ -71,6 +71,8 @@ the same handle again to recover an uncertain, cancelled or expired attempt. Ses
 subscription and clock commands have no durable outcome identity: a repeat can be refused after
 the first took effect, so the application inspects its state or events. Cancelling a producer
 outcome wait leaves its submission with the producer; releasing a delivery never settles it.
+Cancelling a call that has just reopened the session leaves the session's restoration running, so
+every subscription, clock, producer and consumer the session held is opened there again.
 The endpoint distinctions are specified in
 [Client Ingestors And Emitters](client-io-architecture.md#completion-attempts-and-replay).
 

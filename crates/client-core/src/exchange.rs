@@ -29,8 +29,8 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::{
     self as wire, AttachDisposition, BufferedWasmStateRead, CancelRequest, ClientFrame,
     ClientMessage, ClientRequest, ClientRequestKind, DescribeRecord, DomainInfo, EncodedFrame,
-    Leadership, OpenIngestorDisposition, ProducerId, RefusedOpenAvailable, RefusedOpenKind, Reply, ReplyBody,
-    ReplyBodyKind, RequestId, RowSchema, ServerFrame, ServerMessage, SessionLimits,
+    Leadership, OpenIngestorDisposition, ProducerId, RefusedOpenAvailable, RefusedOpenKind, Reply,
+    ReplyBody, ReplyBodyKind, RequestId, RowSchema, ServerFrame, ServerMessage, SessionLimits,
     SubscribeDisposition, SubscriptionHandle, SubscriptionOpened, TransferAssembly, TransferPart,
     UnsubscribeDisposition, VerifiedFrame, WaitingOperation, WasmStateReadSequence,
     WasmStateRecord, grpc::EXCHANGE_PATH,

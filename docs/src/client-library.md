@@ -580,6 +580,10 @@ waiting to be restored, and the next read tries again. Only `ClientError::Sessio
 stream: the session ended and the client knows no server to open another on, as happens to a
 client built with `Client::from_channel` that has not been redirected.
 
+A read may be dropped at any time, for example when another branch of a `select!` completes first,
+and so may any other call. A session such a call had already opened is still restored completely:
+the client goes on to open every subscription, clock, producer and consumer it holds there.
+
 ## Producers
 
 `Client::open_ingestor(domain, ingestor, expected_fields, limits)` attaches a producer to a

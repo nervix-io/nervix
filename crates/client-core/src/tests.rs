@@ -297,8 +297,18 @@ fn ended_frame(handle: SubscriptionHandle) -> VerifiedFrame<ServerFrame> {
     )
 }
 
+/// Runs nothing: a channel built with it reaches no server and needs no runtime, which the models
+/// of a Shuttle build do not have.
+struct NoConnection;
+
+impl<F> hyper::rt::Executor<F> for NoConnection {
+    fn execute(&self, connection: F) {
+        drop(connection);
+    }
+}
+
 /// An exchange served by hand, whose production reader waits until the exchange ends.
-fn detached_exchange(
+pub(crate) fn detached_exchange(
     frames: mpsc::Sender<EncodedFrame<ClientFrame>>,
     emitters: EventTargets,
 ) -> Exchange {
@@ -328,13 +338,15 @@ fn detached_exchange(
         )),
         emitters,
         generation,
-        channel: Channel::from_static("http://127.0.0.1:9").connect_lazy(),
+        channel: Channel::from_static("http://127.0.0.1:9")
+            .executor(NoConnection)
+            .connect_lazy(),
         leadership_announcements,
         ending,
     }
 }
 
-fn client_on(exchange: Exchange, session_domain: Option<DomainName>) -> Client {
+pub(crate) fn client_on(exchange: Exchange, session_domain: Option<DomainName>) -> Client {
     client_reaching(exchange, session_domain, ServerDirectory::default())
 }
 
@@ -364,6 +376,15 @@ fn client_configured(
         emitters,
     };
     Client::assemble(exchange, events, connector, session_domain, servers)
+}
+
+/// Makes `exchange` the client's, as the reconnect that opened it does.
+async fn install(client: &Client, exchange: Exchange) {
+    let guard = client.reconnect_guard().await;
+    client
+        .install(exchange, &guard)
+        .await
+        .assured("an installation nothing stops makes the exchange the client's");
 }
 
 /// A client whose exchange lost its transport: every request finds nothing to send it on.
@@ -515,7 +536,7 @@ impl Loopback {
         let replacement = detached_exchange(frames, emitters);
         self.requests = requests;
         self.pending = replacement.requests.pending.clone();
-        self.client.install(replacement).await;
+        install(&self.client, replacement).await;
     }
 }
 

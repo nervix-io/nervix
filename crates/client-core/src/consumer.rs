@@ -24,7 +24,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use error_stack::Report;
+use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_client_wire::{
     ClientRequest, CloseEmitterRequest, ConsumerId, EmitterBatchDecision, EmitterCloseDisposition,
@@ -680,7 +680,10 @@ impl ConsumerHandle {
             ) {
                 return Err(Report::new(ClientError::ConsumerSessionUnavailable));
             }
-            self.client.restore_interrupted_endpoints().await;
+            self.client
+                .restore_interrupted_endpoints()
+                .await
+                .change_context(ClientError::ConsumerSessionUnavailable)?;
             if self.current().is_some() {
                 continue;
             }

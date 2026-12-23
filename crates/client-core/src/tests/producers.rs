@@ -32,10 +32,10 @@ use nervix_models::{
 };
 use nervix_primitives::sync::{Arc, StdArc, mpsc};
 
-use super::{DEADLINE, Loopback, detached_exchange, domain, field, open_transaction};
+use super::{DEADLINE, Loopback, detached_exchange, domain, field, install, open_transaction};
 use crate::{
     ClientError, Producer, ProducerBatch, ProducerConnection, ProducerEnd, ProducerOutcome,
-    ProducerReopenReason, SubmissionId, SubmissionUncertainty,
+    ProducerReopenReason, SubmissionId, SubmissionUncertainty, exchange::Exchange,
 };
 
 pub(super) fn ingestor() -> IngestorName {
@@ -830,32 +830,46 @@ async fn an_unsent_batch_ends_not_admitted_when_no_server_can_restore_its_sessio
     assert!(ended_unsent(&ended), "{ended:?}");
 }
 
-/// What a statement that starts while the next session is still being installed sends there first.
-/// Checks that the client's producers were opened before it: a session that holds a transaction
-/// refuses every open for good.
-async fn sent_after_every_open(loopback: &mut Loopback, statement: &'static str) -> ClientRequest {
-    // The paused clock moves only while every task waits.
-    let settled = Duration::from_millis(1);
+/// Long enough for every task to go as far as it can: the paused clock moves only while all wait.
+const SETTLED: Duration = Duration::from_millis(1);
+
+/// Opens three producers, whose next session takes one frame at a time: whoever restores them
+/// there waits before it has sent every open. Returns them with that session's exchange, which
+/// the loopback serves from here on.
+async fn crowded(loopback: &mut Loopback) -> (Vec<Producer>, Exchange) {
     let mut producers = Vec::new();
     for _ in 0..3 {
         producers.push(open(loopback, 1).await);
     }
-
-    // The next session takes one frame at a time, so it is still being installed when the
-    // statement starts.
-    let client = loopback.client.clone();
     let (frames, requests) = mpsc::channel(1);
-    let next = detached_exchange(frames, client.inner.events.emitters.clone());
+    let next = detached_exchange(frames, loopback.client.inner.events.emitters.clone());
     loopback.requests = requests;
     loopback.pending = next.requests.pending.clone();
+    (producers, next)
+}
+
+/// Serves the restoration of every producer of `producers` on the client's current exchange.
+async fn restore_every(loopback: &mut Loopback, producers: &[Producer]) {
+    for _ in producers {
+        restore(loopback, description(1)).await;
+    }
+    nervix_primitives::time::sleep(SETTLED).await;
+    for producer in producers {
+        assert_eq!(producer.connection(), ProducerConnection::Active);
+    }
+}
+
+/// What a statement that starts while the next session is still being installed sends there first.
+/// Checks that the client's producers were opened before it: a session that holds a transaction
+/// refuses every open for good.
+async fn sent_after_every_open(loopback: &mut Loopback, statement: &'static str) -> ClientRequest {
+    let (producers, next) = crowded(loopback).await;
+    let client = loopback.client.clone();
     let recovering = client.clone();
-    let installed = nervix_primitives::task::spawn(async move {
-        let _recovery = recovering.inner.reconnect_lock.lock().await;
-        recovering.install(next).await;
-    });
-    nervix_primitives::time::sleep(settled).await;
+    let installed = nervix_primitives::task::spawn(async move { install(&recovering, next).await });
+    nervix_primitives::time::sleep(SETTLED).await;
     let executing = nervix_primitives::task::spawn(async move { client.execute(statement).await });
-    nervix_primitives::time::sleep(settled).await;
+    nervix_primitives::time::sleep(SETTLED).await;
 
     for _ in &producers {
         let request = loopback.next_request().await;
@@ -881,7 +895,10 @@ async fn a_statement_attaches_its_transaction_after_its_session_opened_every_pro
         .adopt_transaction_status(open_transaction("tx", 0))
         .await;
     let sent = sent_after_every_open(&mut loopback, "CREATE SCHEMA record (id I64);").await;
-    assert!(matches!(sent, ClientRequest::AttachTransaction(_)), "{sent:?}");
+    assert!(
+        matches!(sent, ClientRequest::AttachTransaction(_)),
+        "{sent:?}"
+    );
 }
 
 #[nervix_primitives::test(start_paused = true)]
@@ -889,6 +906,63 @@ async fn a_transaction_begins_after_its_session_opened_every_producer() {
     let mut loopback = Loopback::reopenable(Some(domain("tenant")));
     let sent = sent_after_every_open(&mut loopback, "BEGIN TRANSACTION;").await;
     assert!(matches!(sent, ClientRequest::Command(_)), "{sent:?}");
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn a_session_restores_every_producer_without_the_call_that_opened_it() {
+    let mut loopback = Loopback::new(Some(domain("tenant")));
+    let (producers, next) = crowded(&mut loopback).await;
+    let client = loopback.client.clone();
+    let given_up = nervix_primitives::time::timeout(SETTLED, install(&client, next)).await;
+    assert!(given_up.is_err(), "the session takes one open at a time");
+    restore_every(&mut loopback, &producers).await;
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn an_open_session_restores_every_producer_without_the_call_that_asked_for_one() {
+    let mut loopback = Loopback::new(Some(domain("tenant")));
+    let (producers, next) = crowded(&mut loopback).await;
+    let client = loopback.client.clone();
+    let installed = nervix_primitives::task::spawn(async move { install(&client, next).await });
+    restore_every(&mut loopback, &producers).await;
+    installed
+        .await
+        .assured("the installation completes once its requests were read");
+
+    // Every producer's ingestor moves to another node, and the session goes on.
+    for producer in &producers {
+        end(&loopback, producer, ClientProducerEndReason::Relocated).await;
+        assert_eq!(producer.connection(), ProducerConnection::Interrupted);
+    }
+    let submitted = producers[0].submit(batch(b"given up"));
+    let given_up = nervix_primitives::time::timeout(SETTLED, submitted).await;
+    assert!(given_up.is_err(), "the session takes one open at a time");
+    restore_every(&mut loopback, &producers).await;
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn a_session_that_takes_no_request_for_the_request_timeout_ends() {
+    let mut loopback = Loopback::new(Some(domain("tenant")));
+    let (producers, next) = crowded(&mut loopback).await;
+    let client = loopback.client.clone();
+    let session = next.requests();
+    let patience = client.inner.connector.request_timeout();
+    let installed = nervix_primitives::task::spawn(async move { install(&client, next).await });
+
+    nervix_primitives::time::sleep(patience - SETTLED).await;
+    assert!(
+        session.pending.lock().is_open(),
+        "a session that may still take the request was ended"
+    );
+    nervix_primitives::time::sleep(SETTLED + SETTLED).await;
+    assert!(
+        !session.pending.lock().is_open(),
+        "a session nobody reads outlived the request timeout"
+    );
+    assert!(installed.is_finished());
+    for producer in &producers {
+        assert_eq!(producer.connection(), ProducerConnection::Interrupted);
+    }
 }
 
 #[nervix_primitives::test]

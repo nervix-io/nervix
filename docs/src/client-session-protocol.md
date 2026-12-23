@@ -1445,6 +1445,12 @@ them as well, because it may begin a transaction. Only then does the client repe
 commands, each under its original execution reference and, for an append, its original expected
 position.
 
+Once the new session is open, steps 2 to 4 run to their end even when the call that opened it is
+cancelled, is dropped or reaches its deadline. Nothing the client holds is left interrupted on a
+session that goes on, and no other call opens a session meanwhile. A session that does not take one
+of these requests within the request timeout is ended, as one that leaves a request unanswered so
+long is.
+
 A session the client opens for a batch its producer still holds has no call that waits for it. The
 client then leaves step 5 to the first request whose answer depends on the transaction: a command,
 an autocomplete request, a choice lookup or a transaction inspection. That request is sent once the

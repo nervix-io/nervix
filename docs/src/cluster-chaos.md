@@ -2751,10 +2751,12 @@ the recovered cluster. `none` releases the hold without a fault; `owner-stop`
 verifies the owner's graceful drain and shutdown before restarting it; `owner-crash` kills and
 restarts it; `cluster-restart` kills every node and restarts each from its own volume. The owner
 faults require three nodes and observed failover while the owner is down. The outage is held for
-`--outage-seconds` (default 8). Every input record gets exactly one application `submit`;
-the SDK owns its declared Busy/Suspended backoff. `ProcessingFailed` retains its typed rejection or
+`--outage-seconds` (default 8). Every input record gets exactly one application `submit`; the SDK
+keeps a batch the nodes hold nothing of through its declared backoff and through a lost session, and
+sends it on the producer's next attachment. `ProcessingFailed` retains its typed rejection or
 ACK-timeout cause and bounded server message; `OutcomeUnknown` remains uncertain. Neither outcome
-authorizes this client to resubmit.
+authorizes this client to resubmit. `NotAdmitted` retains its typed refusal and message and fails
+the run: the client keeps its producer until the last outcome, so no record may end unsent.
 The consumer logs each delivery's stable identity, attempt reference and exact columns, applies
 one idempotent effect per event ID, and logs the result of one ACK per received attempt. A lost ACK
 answer remains unknown. An interrupted consumer keeps reading through the SDK's restoration and
@@ -2767,10 +2769,14 @@ effects; its separate count never joins Completed. This follows [P-5](./client-i
 and the [submission outcome contract](./client-session-protocol.md#outcomes-admission-and-ends).
 A Completed producer outcome does not fabricate confirmation of a lost ACK reply;
 that settlement stays unknown and only an actual Confirmed result joins the confirmed count.
-Unknown submissions may have effects but are never assumed complete; the first and final records must complete so an entirely uncertain run
-cannot pass as recovery. The client must finish its complete input. Malformed or truncated evidence
-is a controller failure, not a product verdict. `endpoints/binding.ndjson`, `binding.stderr`,
-`verdict-binding.json` and `diagnostics/binding-provenance.json` keep the evidence.
+Unknown submissions may have effects but are never assumed complete; the first and final records
+must complete so an entirely uncertain run cannot pass as recovery. The verdict's
+`carried_submissions` counts the records the client had submitted when it saw its session lost and
+that completed later. Such a record was normally not sent before the loss, so the count tells
+whether a run reached this case; it decides no verdict. The client must finish its complete input.
+Malformed or truncated evidence is a controller failure, not a product verdict.
+`endpoints/binding.ndjson`, `binding.stderr`, `verdict-binding.json` and
+`diagnostics/binding-provenance.json` keep the evidence.
 `results/binding-endpoints-progress.json` records its placement, fault, failover latency and verdict.
 
 The client's whole lifetime is bounded to 900 seconds, including holds and producer waits;

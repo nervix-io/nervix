@@ -1158,7 +1158,10 @@ impl ProducerInner {
             if !matches!(recovered, Ok(SessionRecovery::Ready)) {
                 return Err(Report::new(ProducerError::SessionUnavailable));
             }
-            self.client.restore_interrupted_endpoints().await;
+            self.client
+                .restore_interrupted_endpoints()
+                .await
+                .change_context(ProducerError::SessionUnavailable)?;
             if let Some(attachment) = self.current() {
                 return Ok(attachment);
             }
@@ -1776,6 +1779,9 @@ mod shuttle_tests {
         });
     }
 }
+
+#[cfg(all(test, feature = "shuttle"))]
+mod unsent_shuttle_tests;
 
 #[cfg(test)]
 #[path = "producer_tests.rs"]
