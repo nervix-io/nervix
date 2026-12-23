@@ -72,8 +72,9 @@ pub enum Domain {
     /// literal (a negative number is written as a negation of its magnitude), an empty array or a
     /// `CASE` without a `WHEN`, a fixed-length array longer than Arrow carries, a `DROP` of a kind
     /// Plexus cannot drop, a batching HTTP emitter, a correlator filter, a relay named `message` or
-    /// `branch`, a placement member named like an `ALTER` operation keyword, and a Postgres update
-    /// whose conflict target includes every mapped column.
+    /// `branch`, a placement member named like an `ALTER` operation keyword, a Postgres update whose
+    /// conflict target includes every mapped column, and an ordinary model input that is one `state`
+    /// field and nothing else.
     Plexus,
     /// Every value the vocabulary types hold, including the states Plexus cannot spell. Stored and
     /// archived forms carry these, so their round trips draw from this domain.
@@ -114,7 +115,8 @@ impl<'bytes> Arbitrary<'bytes> {
 #[cfg(test)]
 mod tests {
     use nervix_models::{
-        EmitterEntityKind, IngestorEntityKind, NatsEmitterEntity, PostgresEmitterEntity,
+        EmitterEntityKind, Expression, FieldScope, IngestorEntityKind, NatsEmitterEntity,
+        PostgresEmitterEntity,
     };
     use strum::IntoEnumIterator as _;
 
@@ -299,6 +301,24 @@ mod tests {
                 Ok(()),
                 "{values:?} {conflict_action:?}"
             );
+        }
+    }
+
+    /// Plexus reads `state.<field>` alone as the binding of a carried field, so only the vocabulary
+    /// holds an ordinary model input that is one.
+    #[test]
+    fn an_ordinary_model_input_is_a_carried_field_alone_only_in_the_vocabulary() {
+        // One input without a name or an axis, whose value is drawn as a field of the `state` scope.
+        let bytes = [0, 0, 0, 0, 0, 1, 13];
+        for (domain, scope) in [
+            (Domain::Plexus, FieldScope::Input),
+            (Domain::Vocabulary, FieldScope::State),
+        ] {
+            let inferencer = Arbitrary::new(&bytes, domain).create_inferencer();
+            let Some(Expression::Field(reference)) = inferencer.inputs[0].expression() else {
+                panic!("the bytes draw one field, found {:?}", inferencer.inputs);
+            };
+            assert_eq!(reference.scope, scope, "{domain:?}");
         }
     }
 
