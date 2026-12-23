@@ -17,11 +17,10 @@
     )
 )]
 
-use std::pin::Pin;
-
 use error_stack::ResultExt as _;
 
 use super::{
+    materialized_wait::MaterializedStateWait,
     state_snapshot_exchange::MaterializedSnapshotExchangeError,
     state_snapshot_transfer::SealedSnapshotEnvelope, *,
 };
@@ -309,6 +308,68 @@ impl MaterializedRelayReads {
             Some(published) => published.states(),
             None => Vec::new(),
         }
+    }
+
+    /// The publication of `unit`'s installed states.
+    pub(in crate::runtime) fn unit(
+        &self,
+        unit: Unit,
+    ) -> Option<&state_replication::routing::MaterializedRelayPublication> {
+        self.by_unit.get(&unit)
+    }
+}
+
+impl DomainRoutingSnapshot {
+    /// Whether a read of `relay` for `key` selects the row by its origin among every unit of the
+    /// relay: while the key's own unit cannot tell where its row lies.
+    pub(super) fn materialized_read_by_origin(
+        &self,
+        relay: &RelayName,
+        key: &Option<BranchKey>,
+    ) -> bool {
+        let partitioning = self.relay_partitioning(relay);
+        let previous = self.relay_previous_partitioning(relay);
+        let unknown_origin = key
+            .as_ref()
+            .is_some_and(|key| key.inherited_origin().is_none());
+        (partitioning.is_inherited() && (unknown_origin || previous.is_some()))
+            || previous.is_some_and(|previous| previous.is_inherited())
+    }
+
+    /// Every unit of the materialized relay `relay`: those the schedule places, or those whose
+    /// states this revision publishes when it places none.
+    pub(super) fn materialized_units(&self, relay: &RelayName) -> Vec<Unit> {
+        match self.materialized_stream_owner_nodes.get(relay) {
+            Some(owners) if owners.is_placed() => owners.units().collect(),
+            _ => match self.materialized_stream_reads.get(relay) {
+                Some(reads) => reads.by_unit.keys().copied().collect(),
+                None => Vec::new(),
+            },
+        }
+    }
+
+    /// The units a read of `relay` for `key`'s row consults: every unit of the relay when it
+    /// selects by origin, and otherwise the key's unit and the unit the previous partition count
+    /// placed the key in.
+    pub(super) fn materialized_read_units(
+        &self,
+        relay: &RelayName,
+        key: &Option<BranchKey>,
+    ) -> Vec<Unit> {
+        if self.materialized_read_by_origin(relay, key) {
+            return self.materialized_units(relay);
+        }
+        let mut units = Vec::new();
+        if let Ok(unit) = self.relay_partitioning(relay).unit_of(key) {
+            units.push(unit);
+        }
+        if let Some(previous) = self.relay_previous_partitioning(relay)
+            && let Ok(holder) = previous.unit_of(key)
+            && !units.contains(&holder)
+        {
+            units.push(holder);
+        }
+        units
     }
 }
 
@@ -698,14 +759,7 @@ impl Runtime {
             }
             MaterializedLookupKeyMode::Root => None,
         };
-        let partitioning = routing.relay_partitioning(relay);
-        let previous = routing.relay_previous_partitioning(relay);
-        let unknown_origin = placement_branch_key
-            .as_ref()
-            .is_some_and(|key| key.inherited_origin().is_none());
-        if (partitioning.is_inherited() && (unknown_origin || previous.is_some()))
-            || previous.is_some_and(|previous| previous.is_inherited())
-        {
+        if routing.materialized_read_by_origin(relay, &placement_branch_key) {
             let Some(record) = self
                 .materialized_record_by_origin(
                     routing,
@@ -807,13 +861,7 @@ impl Runtime {
         }
         let partitioning = routing.relay_partitioning(relay);
         let current = partitioning.unit_of(key).ok();
-        let units = match routing.materialized_stream_owner_nodes.get(relay) {
-            Some(owners) if owners.is_placed() => owners.units().collect::<Vec<_>>(),
-            _ => match routing.materialized_stream_reads.get(relay) {
-                Some(reads) => reads.by_unit.keys().copied().collect(),
-                None => Vec::new(),
-            },
-        };
+        let units = routing.materialized_units(relay);
         let mut selected = None::<Candidate>;
         let mut ambiguous = false;
         for unit in units {
@@ -1324,6 +1372,8 @@ impl Runtime {
             mut quiesce_work,
         } = wait;
         let mut required_wait = None;
+        // Made when a read first finds a required row absent, and kept while the batch waits.
+        let mut registration = None::<MaterializedStateWait>;
         loop {
             nervix_primitives::task::consume_budget().await;
             let execution_now = domain_clock
@@ -1333,9 +1383,10 @@ impl Runtime {
                     branch: batch.key.clone(),
                 })?
                 .now();
-            let (resolution, changed) = self
-                .observe_materialized_dependencies(
-                    routing.load(),
+            let snapshot = StdArc::clone(routing.load());
+            let resolution = self
+                .resolve_materialized_dependencies(
+                    &snapshot,
                     domain,
                     &batch.key,
                     dependencies,
@@ -1377,9 +1428,17 @@ impl Runtime {
                         }
                         return Ok(None);
                     }
+                    // The batch sleeps only after a read the registration preceded; a read it did
+                    // not cover is made again once the registration covers what it consulted.
+                    let scope =
+                        self.materialized_wait_scope(&snapshot, domain, &batch.key, dependencies);
+                    let Some(registered) =
+                        MaterializedStateWait::covering(&mut registration, self, domain, scope)
+                    else {
+                        continue;
+                    };
                     nervix_primitives::select! {
-                        _ = changed => {}
-                        _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "REQUIRED WAIT recheck for a held batch (hybrid). https://app.clickup.com/t/86bd9guq8", sleep(self.inner.state_replication_poll_interval)) => {}
+                        () = registered.changed() => registered.arm(),
                         result = shutdown_rx.changed() => {
                             if result.is_err() || *shutdown_rx.borrow() {
                                 for ack in batch.acks.iter() {
@@ -1407,29 +1466,6 @@ impl Runtime {
             }
         }
     }
-
-    /// Registration and observation are one protocol boundary. The returned future already
-    /// observes notify_waiters, including a publication after the read and before its first poll.
-    pub(in crate::runtime) async fn observe_materialized_dependencies<'a>(
-        &'a self,
-        routing: &DomainRoutingSnapshot,
-        domain: &DomainName,
-        branch: &Option<BranchKey>,
-        dependencies: &[nervix_models::MaterializedStateDependency],
-        execution_now: Timestamp,
-    ) -> error_stack::Result<
-        (
-            MaterializedDependencyResolution,
-            nervix_primitives::sync::futures::Notified<'a>,
-        ),
-        MaterializedReadError,
-    > {
-        let changed = self.inner.materialized_state_changed.notified();
-        let resolution = self
-            .resolve_materialized_dependencies(routing, domain, branch, dependencies, execution_now)
-            .await?;
-        Ok((resolution, changed))
-    }
 }
 
 /// Resolves once `stop` is cancelled, and never for a task that has no stop of its own.
@@ -1437,88 +1473,6 @@ async fn cancelled_task_stop(stop: Option<&CancellationToken>) {
     match stop {
         Some(stop) => stop.cancelled().await,
         None => std::future::pending().await,
-    }
-}
-
-/// The wait of one branch task for the materialized state its parked messages need.
-///
-/// A message parks when the state it needs is missing, and the owner of that state notifies every
-/// waiter once it changes. A notification that lands between the read that parked a message and a
-/// registration made afterwards wakes nothing, so the wait registers when it is made, before the
-/// task processes anything that may park, stays registered until a change wakes it, and registers
-/// again before the task retries its parked messages, which reads the state again.
-pub(in crate::runtime) struct MaterializedStateWait<'runtime> {
-    notify: &'runtime Notify,
-    changed: Pin<Box<nervix_primitives::sync::futures::Notified<'runtime>>>,
-}
-
-impl<'runtime> MaterializedStateWait<'runtime> {
-    pub(in crate::runtime) fn new(notify: &'runtime Notify) -> Self {
-        let mut changed = Box::pin(notify.notified());
-        changed.as_mut().enable();
-        Self { notify, changed }
-    }
-
-    /// Waits for a change of materialized state since the wait was made or last registered again.
-    pub(in crate::runtime) async fn changed(&mut self) {
-        self.changed.as_mut().await;
-    }
-
-    /// Registers for the next change before a retry reads the state again.
-    pub(in crate::runtime) fn register_again(&mut self) {
-        self.changed.set(self.notify.notified());
-        self.changed.as_mut().enable();
-    }
-}
-
-#[cfg(all(test, feature = "shuttle"))]
-#[cfg_attr(
-    nervix_lint,
-    nervix::layer(harness, reason = "test module remains outside product execution")
-)]
-mod shuttle_tests {
-    use nervix_model_harness::shuttle::check_random_and_pct;
-    use nervix_primitives::sync::atomic::AtomicBool;
-
-    use super::*;
-
-    const MODEL_TASK_JOINS: &str =
-        "Shuttle fails the whole execution when a model task panics, so no join observes one";
-
-    /// Waits the way a branch task waits for a parked message's state: it reads the state that
-    /// decides whether the message stays parked, and waits for the next change while it does.
-    async fn wait_until_present(notify: Arc<Notify>, present: Arc<AtomicBool>) {
-        let mut wait = MaterializedStateWait::new(&notify);
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            if present.load(Ordering::SeqCst) {
-                return;
-            }
-            wait.changed().await;
-            wait.register_again();
-        }
-    }
-
-    /// The owner of a materialized state publishes the state a branch task's parked message needs
-    /// while the task decides to park it: the task's wait observes that publication.
-    fn a_parked_message_is_woken_by_the_state_it_waits_for() {
-        shuttle::future::block_on(async {
-            let notify = Arc::new(Notify::new());
-            let present = Arc::new(AtomicBool::new(false));
-            let waiting =
-                nervix_primitives::task::spawn(wait_until_present(notify.clone(), present.clone()));
-            let publishing = nervix_primitives::task::spawn(async move {
-                present.store(true, Ordering::SeqCst);
-                notify.notify_waiters();
-            });
-            publishing.await.assured(MODEL_TASK_JOINS);
-            waiting.await.assured(MODEL_TASK_JOINS);
-        });
-    }
-
-    #[test]
-    fn shuttle_a_parked_message_is_woken_by_the_materialized_state_it_waits_for() {
-        check_random_and_pct(a_parked_message_is_woken_by_the_state_it_waits_for);
     }
 }
 

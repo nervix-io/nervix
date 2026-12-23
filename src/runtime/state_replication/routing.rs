@@ -72,13 +72,41 @@ pub(in crate::runtime) struct MaterializedRelayPublication {
         )
     )]
     current: Arc<ArcSwap<MaterializedRoutes>>,
+    /// Announces each change of the states installed for this relay unit, once the change is
+    /// published: a state installed, ended or reclaimed. A message that `REQUIRED WAIT` parks for
+    /// a row of this unit waits for it beside the announcements of the states it read.
+    installed: Arc<nervix_primitives::sync::watch::Sender<u64>>,
 }
 
 impl MaterializedRelayPublication {
     fn new() -> Self {
         Self {
             current: Arc::new(ArcSwap::from_pointee(MaterializedRoutes::default())),
+            installed: Arc::new(nervix_primitives::sync::watch::Sender::new(0)),
         }
+    }
+
+    /// The announcements of each change of the states installed for this relay unit. A waiter
+    /// subscribes before it reads them.
+    pub(in crate::runtime) fn installed_state_changes(
+        &self,
+    ) -> nervix_primitives::sync::watch::Receiver<u64> {
+        self.installed.subscribe()
+    }
+
+    /// Whether `other` publishes the same relay unit's states, as every routing revision that
+    /// binds the unit shares one publication.
+    pub(in crate::runtime) fn is_same_unit(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.current, &other.current)
+    }
+
+    /// Announces a published change of this unit's installed states.
+    fn announce_installed(&self) {
+        self.installed.send_modify(|announced| {
+            *announced = announced
+                .checked_add(1)
+                .assured("a node installs fewer than 2^64 states of one relay unit");
+        });
     }
 
     pub(in crate::runtime) fn record(
@@ -98,6 +126,27 @@ impl MaterializedRelayPublication {
             return state.record(branch);
         }
         None
+    }
+
+    /// The states a read of `branch`'s record consults, as [`Self::record`] reads them: the
+    /// branch's own state and the relay-owned one.
+    pub(in crate::runtime) fn key_states(
+        &self,
+        branch: &Option<BranchKey>,
+    ) -> impl Iterator<Item = MaterializedRelayStateRead> {
+        let routes = self.current.load();
+        let own = branch
+            .is_some()
+            .then(|| {
+                routes
+                    .get(branch)
+                    .and_then(|route| route.materialized_read())
+            })
+            .flatten();
+        let relay = routes
+            .get(&None)
+            .and_then(|route| route.materialized_read());
+        own.into_iter().chain(relay)
     }
 
     /// Visit one immutable publication without allocating a second list of its routes.
@@ -184,9 +233,13 @@ impl MaterializedRelayPublication {
         )
     )]
     fn install(&self, route: &Arc<StateReplicationRoute>) {
+        // RCU may run the update again after another publication wins; the announcement follows
+        // the attempt that was stored.
+        let installed = std::cell::Cell::new(false);
         self.current.rcu(|current| {
             #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"))]
             let mut next = current.as_ref().clone();
+            installed.set(false);
             if !route.is_current() {
                 return next;
             }
@@ -195,8 +248,12 @@ impl MaterializedRelayPublication {
             {
                 previous.end();
             }
+            installed.set(true);
             next
         });
+        if installed.get() {
+            self.announce_installed();
+        }
     }
 
     #[cfg_attr(
@@ -207,17 +264,23 @@ impl MaterializedRelayPublication {
         )
     )]
     fn retire(&self, ended: &Arc<StateReplicationRoute>) {
+        let retired = std::cell::Cell::new(false);
         self.current.rcu(|current| {
             #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"))]
             let mut next = current.as_ref().clone();
+            retired.set(false);
             if let Some(route) = next.get(&ended.placement.branch_key)
                 && Arc::ptr_eq(route, ended)
             {
                 route.end();
                 next.remove(&ended.placement.branch_key);
+                retired.set(true);
             }
             next
         });
+        if retired.get() {
+            self.announce_installed();
+        }
     }
 
     #[cfg_attr(
@@ -228,12 +291,18 @@ impl MaterializedRelayPublication {
         )
     )]
     fn purge_stale(&self) {
+        let purged = std::cell::Cell::new(false);
         self.current.rcu(|current| {
             #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"))]
             let mut next = current.as_ref().clone();
+            let before = next.len();
             next.retain(|_, route| route.is_current());
+            purged.set(next.len() != before);
             next
         });
+        if purged.get() {
+            self.announce_installed();
+        }
     }
 }
 
