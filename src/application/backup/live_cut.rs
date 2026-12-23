@@ -52,8 +52,10 @@ enum Attempt {
     Complete,
     /// The domain changed, so what its owners answered says nothing about it.
     Overtaken(DomainReadConflict),
-    /// The cut ends with this failure.
+    /// The domain held still, or this coordinator lost its place, and the cut ends here.
     Failed(Report<BackupError>),
+    /// The budget ended before the attempt could be judged, after an owner's failure if one failed.
+    OutOfTime(Option<Report<BackupError>>),
 }
 
 impl SessionServiceImpl {
@@ -76,6 +78,7 @@ impl SessionServiceImpl {
             CutPhase::ConfigurationRead,
             started,
         );
+        let mut last_change = None;
         loop {
             nervix_primitives::task::consume_budget().await;
             // The records come first, so a write between the two reads is found as well.
@@ -89,7 +92,7 @@ impl SessionServiceImpl {
                 }));
             }
             let captured_at = current_timestamp();
-            progress.enter_within(CutPhase::OwnerCapture, deadline)?;
+            progress.enter(CutPhase::OwnerCapture);
             let OwnerCaptures {
                 inventories,
                 failure,
@@ -105,10 +108,10 @@ impl SessionServiceImpl {
                 );
             }
             progress.enter(CutPhase::DomainRecheck);
-            let attempt = self
-                .judge_live_attempt(domain, &before, failure, &progress, deadline)
-                .await;
-            let change = match attempt {
+            let failure = match self
+                .judge_live_attempt(domain, &before, failure, deadline)
+                .await
+            {
                 Attempt::Complete => {
                     progress.log_completed();
                     return Ok(LiveCapture {
@@ -117,21 +120,36 @@ impl SessionServiceImpl {
                         inventories,
                     });
                 }
-                Attempt::Overtaken(change) => change,
-                Attempt::Failed(failure) => {
+                Attempt::Overtaken(change) if Instant::now() < deadline => {
+                    info!(
+                        domain = %domain,
+                        execution = %execution,
+                        change = %change,
+                        "a live backup captures its domain again, which changed while its owners \
+                         read it"
+                    );
+                    // The next attempt stages the same state again, within the same quota.
                     self.release_captured_sections(&inventories).await;
-                    return Err(failure);
+                    progress.start_over(CutPhase::ConfigurationRead);
+                    last_change = Some(change);
+                    continue;
+                }
+                Attempt::Overtaken(change) => {
+                    Report::new(change).change_context(progress.timeout())
+                }
+                Attempt::Failed(failure) => failure,
+                Attempt::OutOfTime(failure) => {
+                    let timeout = progress.timeout();
+                    // An attempt that began late ran out of time because of the change before it.
+                    match (last_change, failure) {
+                        (Some(change), _) => Report::new(change).change_context(timeout),
+                        (None, Some(failure)) => failure.change_context(timeout),
+                        (None, None) => Report::new(timeout),
+                    }
                 }
             };
-            info!(
-                domain = %domain,
-                execution = %execution,
-                change = %change,
-                "a live backup captures its domain again, which changed while its owners read it"
-            );
-            // The next attempt stages the same state again, within the same quota.
             self.release_captured_sections(&inventories).await;
-            progress.start_over(CutPhase::ConfigurationRead);
+            return Err(failure);
         }
     }
 
@@ -142,7 +160,6 @@ impl SessionServiceImpl {
         domain: &DomainName,
         before: &DomainRecords,
         failure: Option<Report<BackupError>>,
-        progress: &CutProgress,
         deadline: Instant,
     ) -> Attempt {
         let confirmed = nervix_primitives::declare_timer!(
@@ -154,34 +171,29 @@ impl SessionServiceImpl {
             )
         )
         .await;
-        let after = match confirmed {
-            Ok(Ok(after)) => after,
+        match confirmed {
+            Ok(Ok(after)) => match (after.changed_since(before), failure) {
+                (Some(change), _) => Attempt::Overtaken(change),
+                (None, Some(failure)) => Attempt::Failed(failure),
+                (None, None) => Attempt::Complete,
+            },
+            // The read fails only once this leader's tenure or its node ends, and the next leader
+            // takes the backup.
             Ok(Err(error)) => {
-                // The read fails only once this leader's tenure or its node ends, and the next
-                // leader takes the backup.
-                return Attempt::Failed(error.change_context(BackupError::CoordinatorChanged {
+                Attempt::Failed(error.change_context(BackupError::CoordinatorChanged {
                     domain: domain.clone(),
-                }));
+                }))
             }
-            Err(_) => {
-                let timeout = progress.timeout();
-                return Attempt::Failed(match failure {
-                    Some(failure) => failure.change_context(timeout),
-                    None => Report::new(timeout),
-                });
-            }
-        };
-        let expired = Instant::now() >= deadline;
-        if let Some(change) = after.changed_since(before) {
-            if expired {
-                return Attempt::Failed(Report::new(change).change_context(progress.timeout()));
-            }
-            return Attempt::Overtaken(change);
-        }
-        match failure {
-            None => Attempt::Complete,
-            Some(failure) if expired => Attempt::Failed(failure.change_context(progress.timeout())),
-            Some(failure) => Attempt::Failed(failure),
+            // Nothing can be confirmed any more. What this node applied can still name a change.
+            Err(_) => match self
+                .inner
+                .consensus
+                .domain_records(domain)
+                .changed_since(before)
+            {
+                Some(change) => Attempt::Overtaken(change),
+                None => Attempt::OutOfTime(failure),
+            },
         }
     }
 }
