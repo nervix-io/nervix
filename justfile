@@ -6153,6 +6153,11 @@ test-chaos-iceberg-commit-drop:
 test-chaos-state-defaults:
     exec bash scripts/chaos/tests/state-defaults-self-test.sh
 
+# Run the crowded-relays option checks, its record generator, its graph and placement, its readings of
+# the small server and its verdict without the other external harness checks.
+test-chaos-crowded-relays:
+    exec bash scripts/chaos/tests/crowded-relays-self-test.sh
+
 # Retain shell coverage of the lifetimes verifier controls.
 coverage-chaos-lifetimes-verifiers:
     #!/usr/bin/env bash
