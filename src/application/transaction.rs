@@ -1214,7 +1214,7 @@ impl SessionServiceImpl {
             schedule: control.planning_inputs.scheduled().cloned(),
             basis,
             operation_references: operation_references.to_vec(),
-            served_hostnames: control.served_hostnames.clone(),
+            hostname_owners: control.hostname_owners.clone(),
         };
         let planning_domain = domain.clone();
         let (plan, inspected) = Registry::plan_transaction_captured(

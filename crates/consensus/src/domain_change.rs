@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ConsensusConflict, DomainResourcePlanningInputs, ScheduleTopologyInputs, StateMachineData,
-    schedule_records::ScheduleRecords, served_hostnames::vhosts_of,
+    hostname_owners::vhosts_of, schedule_records::ScheduleRecords,
 };
 
 /// The generation of every record a captured schedule was read from.
@@ -1004,8 +1004,8 @@ impl StateMachineData {
                     domain: domain.clone(),
                     vhost: claim.vhost,
                     hostname: claim.hostname,
-                    owner_domain: claim.server.domain,
-                    owner_vhost: claim.server.vhost,
+                    owner_domain: claim.owner.domain,
+                    owner_vhost: claim.owner.vhost,
                 },
             }));
         }
@@ -1037,7 +1037,7 @@ impl StateMachineData {
             .schedule(domain)
             .into_iter()
             .flat_map(vhosts_of);
-        self.hostnames_served_beside(domain)
+        self.hostname_owners_beside(domain)
             .first_claim(before, vhosts_of(after))
     }
 

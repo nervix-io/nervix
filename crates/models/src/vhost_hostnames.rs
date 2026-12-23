@@ -9,7 +9,7 @@
 //! - **Must not know.** Where the Models were read, or what refuses a claim.
 //!
 //! A hostname belongs to the one domain whose vhost serves it. The registry judges a change by
-//! [`ServedHostnames::first_claim`] before planning it, and consensus judges the same change again
+//! [`HostnameOwners::first_claim`] before planning it, and consensus judges the same change again
 //! when it commits, so a claim that lost a race to another domain takes no effect.
 
 #![cfg_attr(
@@ -38,7 +38,7 @@ pub fn vhosts_among<'a>(
 
 /// The vhost that serves a hostname, and the domain it belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HostnameServer {
+pub struct HostnameOwner {
     pub domain: DomainName,
     pub vhost: VhostName,
 }
@@ -51,32 +51,33 @@ pub struct HostnameClaim {
     /// The hostname as the claiming vhost writes it.
     pub hostname: String,
     /// The vhost that serves it.
-    pub server: HostnameServer,
+    pub owner: HostnameOwner,
 }
 
-/// The hostnames the vhosts of some domains serve, each with the vhost that serves it.
+/// The owner of each hostname the vhosts of some domains serve: the vhost that serves it and
+/// its domain.
 ///
 /// State committed before a hostname belonged to one domain can let two domains serve it. The
 /// first of them in name order answers for it, so every reader of the same domains finds the same
-/// server.
+/// owner.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ServedHostnames {
-    servers: BTreeMap<String, HostnameServer>,
+pub struct HostnameOwners {
+    owners: BTreeMap<String, HostnameOwner>,
 }
 
-impl ServedHostnames {
+impl HostnameOwners {
     /// Records the hostnames `vhosts` of `domain` serve. A hostname already recorded keeps its
-    /// server, so domains recorded in name order leave each hostname with the first of them.
-    pub fn serve<'a>(
+    /// owner, so domains recorded in name order leave each hostname with the first of them.
+    pub fn record<'a>(
         &mut self,
         domain: &DomainName,
         vhosts: impl IntoIterator<Item = &'a CreateVhost>,
     ) {
         for vhost in vhosts {
             for hostname in &vhost.hostnames {
-                self.servers
+                self.owners
                     .entry(comparable_hostname(hostname))
-                    .or_insert_with(|| HostnameServer {
+                    .or_insert_with(|| HostnameOwner {
                         domain: domain.clone(),
                         vhost: vhost.name.clone(),
                     });
@@ -85,8 +86,8 @@ impl ServedHostnames {
     }
 
     /// The vhost that serves `hostname`, in any letter case.
-    pub fn server_of(&self, hostname: &str) -> Option<&HostnameServer> {
-        self.servers.get(&comparable_hostname(hostname))
+    pub fn owner_of(&self, hostname: &str) -> Option<&HostnameOwner> {
+        self.owners.get(&comparable_hostname(hostname))
     }
 
     /// The first hostname that the vhosts `after` serve and the vhosts `before` did not, which one
@@ -98,7 +99,7 @@ impl ServedHostnames {
         before: impl IntoIterator<Item = &'a CreateVhost>,
         after: impl IntoIterator<Item = &'a CreateVhost>,
     ) -> Option<HostnameClaim> {
-        if self.servers.is_empty() {
+        if self.owners.is_empty() {
             return None;
         }
         let served_before = before
@@ -114,11 +115,11 @@ impl ServedHostnames {
                 if served_before.contains(&comparable) {
                     return None;
                 }
-                let server = self.servers.get(&comparable)?;
+                let owner = self.owners.get(&comparable)?;
                 Some(HostnameClaim {
                     vhost: vhost.name.clone(),
                     hostname: hostname.clone(),
-                    server: server.clone(),
+                    owner: owner.clone(),
                 })
             })
         })

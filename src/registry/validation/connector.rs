@@ -23,14 +23,14 @@ use nervix_models::{
     CreateEmitter, CreateIngestor, CreateSchema, CreateSignalingProtocol, DomainName,
     EmitterEntity, EmitterEntityModel, EmitterEnvelope, EndpointName, EnvelopeClauseForm,
     EnvelopeClauseKind, EnvelopeValueType, Expression, FieldName, FieldScope,
-    HTTP_BODY_CODE_CLAUSE, HTTP_BODY_CONDITION_CLAUSE, HttpBodyMode, HttpEmitter, HttpMethod,
-    HttpOrigin, HttpRequestIngestor, HttpResponseReader, HttpResponseRules,
+    HTTP_BODY_CODE_CLAUSE, HTTP_BODY_CONDITION_CLAUSE, HostnameOwners, HttpBodyMode, HttpEmitter,
+    HttpMethod, HttpOrigin, HttpRequestIngestor, HttpResponseReader, HttpResponseRules,
     IcebergCatalogProperties, IcebergStorageBackend, IcebergTableEmitter, IngestTimestampSource,
     IngestorEntity, IngestorInput, IngestorMetadataType, LiteralHeaderWrite, Model, ModelIndex,
     ModelKind, ModelName, NodeRef, OtelEmitter, OtelMappings, OtelMetricKind, OtelMetricsEmitter,
     ParseAsType, ProcessorOutput, PropertyType, RelayName, RouteConstruction, SQS_DELAY_MAXIMUM,
-    SchemaField, SchemaName, ServedHostnames, SignalingWireFormat, SqsEmitter, SqsQueueEmitter,
-    SqsQueueName, VhostName, parse_duration_text,
+    SchemaField, SchemaName, SignalingWireFormat, SqsEmitter, SqsQueueEmitter, SqsQueueName,
+    VhostName, parse_duration_text,
 };
 use nervix_primitives::sync::StdArc;
 use nervix_vm::{
@@ -2244,9 +2244,9 @@ pub(in crate::registry) fn validate_vhost_hostname_claims(
     domain: &DomainName,
     before: &ModelIndex,
     after: &ModelIndex,
-    served: &ServedHostnames,
+    owners: &HostnameOwners,
 ) -> Result<(), Report<RegistryError>> {
-    let claim = served.first_claim(
+    let claim = owners.first_claim(
         nervix_models::vhosts_among(before.models()),
         nervix_models::vhosts_among(after.models()),
     );
@@ -2257,8 +2257,8 @@ pub(in crate::registry) fn validate_vhost_hostname_claims(
         domain: domain.clone(),
         vhost: claim.vhost,
         hostname: claim.hostname,
-        owner_domain: claim.server.domain,
-        owner_vhost: claim.server.vhost,
+        owner_domain: claim.owner.domain,
+        owner_vhost: claim.owner.vhost,
     }))
 }
 

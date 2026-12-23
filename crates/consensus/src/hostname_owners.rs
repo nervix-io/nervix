@@ -20,13 +20,13 @@
 
 use std::collections::BTreeMap;
 
-use nervix_models::{DomainName, DomainSchedule, ModelsWrite, ServedHostnames, vhosts_among};
+use nervix_models::{DomainName, DomainSchedule, HostnameOwners, ModelsWrite, vhosts_among};
 
 use crate::{ReplicatedTransaction, StateMachineData, TransactionState};
 
 impl StateMachineData {
     /// The hostnames the vhosts of every domain but `domain` serve, in this state.
-    pub(crate) fn hostnames_served_beside(&self, domain: &DomainName) -> ServedHostnames {
+    pub(crate) fn hostname_owners_beside(&self, domain: &DomainName) -> HostnameOwners {
         let mut held = BTreeMap::<&DomainName, Vec<&DomainSchedule>>::new();
         for (other, schedule) in self.schedule.schedules() {
             if other != domain {
@@ -41,13 +41,13 @@ impl StateMachineData {
                 held.entry(&transaction.domain).or_default().push(schedule);
             }
         }
-        let mut served = ServedHostnames::default();
+        let mut owners = HostnameOwners::default();
         for (other, schedules) in held {
             for schedule in schedules {
-                served.serve(other, vhosts_of(schedule));
+                owners.record(other, vhosts_of(schedule));
             }
         }
-        served
+        owners
     }
 }
 

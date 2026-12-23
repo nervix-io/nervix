@@ -2,7 +2,7 @@
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** Coverage of the comparison in any letter case, of the server that answers for a
+//! - **Owns.** Coverage of the comparison in any letter case, of the owner named for a
 //!   hostname two domains serve, of what a domain's change claims, and of the order claims are
 //!   judged in.
 //! - **Depends on.** The vhost Model and the names of domains and vhosts.
@@ -15,7 +15,7 @@
 
 use meticulous::ResultExt as _;
 
-use super::{HostnameClaim, HostnameServer, ServedHostnames, vhosts_among};
+use super::{HostnameClaim, HostnameOwner, HostnameOwners, vhosts_among};
 use crate::{CreateVhost, DomainName, EntityLabels, Model, VhostName};
 
 fn domain(raw: &str) -> DomainName {
@@ -38,18 +38,18 @@ fn vhost(name: &str, hostnames: &[&str]) -> CreateVhost {
     }
 }
 
-fn server(domain_name: &str, vhost: &str) -> HostnameServer {
-    HostnameServer {
+fn owner(domain_name: &str, vhost: &str) -> HostnameOwner {
+    HostnameOwner {
         domain: domain(domain_name),
         vhost: vhost_name(vhost),
     }
 }
 
 /// `orders` serving `shop.example.com` through its vhost `web`.
-fn served_by_orders() -> ServedHostnames {
-    let mut served = ServedHostnames::default();
-    served.serve(&domain("orders"), [&vhost("web", &["shop.example.com"])]);
-    served
+fn served_by_orders() -> HostnameOwners {
+    let mut owners = HostnameOwners::default();
+    owners.record(&domain("orders"), [&vhost("web", &["shop.example.com"])]);
+    owners
 }
 
 #[test]
@@ -63,7 +63,7 @@ fn a_hostname_another_domain_serves_is_claimed_in_any_letter_case() {
         Some(HostnameClaim {
             vhost: vhost_name("edge"),
             hostname: "SHOP.Example.com".to_string(),
-            server: server("orders", "web"),
+            owner: owner("orders", "web"),
         })
     );
 }
@@ -82,25 +82,25 @@ fn a_hostname_no_other_domain_serves_is_no_claim() {
     let claimed = vhost("edge", &["api.example.com"]);
 
     assert_eq!(served_by_orders().first_claim([], [&claimed]), None);
-    assert_eq!(ServedHostnames::default().first_claim([], [&claimed]), None);
+    assert_eq!(HostnameOwners::default().first_claim([], [&claimed]), None);
 }
 
 #[test]
 fn a_hostname_two_domains_serve_answers_with_the_first_in_name_order() {
-    let mut served = ServedHostnames::default();
-    served.serve(&domain("alpha"), [&vhost("first", &["shop.example.com"])]);
-    served.serve(&domain("beta"), [&vhost("second", &["SHOP.example.com"])]);
+    let mut owners = HostnameOwners::default();
+    owners.record(&domain("alpha"), [&vhost("first", &["shop.example.com"])]);
+    owners.record(&domain("beta"), [&vhost("second", &["SHOP.example.com"])]);
 
     assert_eq!(
-        served.server_of("shop.EXAMPLE.com"),
-        Some(&server("alpha", "first"))
+        owners.owner_of("shop.EXAMPLE.com"),
+        Some(&owner("alpha", "first"))
     );
 }
 
 #[test]
 fn claims_are_judged_by_vhost_name_then_in_written_order() {
-    let mut served = ServedHostnames::default();
-    served.serve(
+    let mut owners = HostnameOwners::default();
+    owners.record(
         &domain("orders"),
         [&vhost(
             "web",
@@ -110,14 +110,14 @@ fn claims_are_judged_by_vhost_name_then_in_written_order() {
     let last = vhost("zeta", &["a.example.com"]);
     let first = vhost("alpha", &["c.example.com", "b.example.com"]);
 
-    let claim = served.first_claim([], [&last, &first]);
+    let claim = owners.first_claim([], [&last, &first]);
 
     assert_eq!(
         claim,
         Some(HostnameClaim {
             vhost: vhost_name("alpha"),
             hostname: "c.example.com".to_string(),
-            server: server("orders", "web"),
+            owner: owner("orders", "web"),
         })
     );
 }

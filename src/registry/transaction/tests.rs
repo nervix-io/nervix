@@ -49,7 +49,7 @@ pub(super) fn snapshot(
         schedule: None,
         basis: ImpactPlanningBasis::new([7; 32]),
         operation_references: Vec::new(),
-        served_hostnames: nervix_models::ServedHostnames::default(),
+        hostname_owners: nervix_models::HostnameOwners::default(),
     }
 }
 
@@ -82,7 +82,7 @@ pub(super) fn scheduled_snapshot(
         schedule: Some(schedule),
         basis: ImpactPlanningBasis::new([7; 32]),
         operation_references: Vec::new(),
-        served_hostnames: nervix_models::ServedHostnames::default(),
+        hostname_owners: nervix_models::HostnameOwners::default(),
     }
 }
 
@@ -513,7 +513,7 @@ fn an_incomplete_model_run_cannot_be_repaired_after_a_resource_boundary() {
 #[test]
 fn a_queued_vhost_that_claims_a_hostname_another_domain_serves_is_refused() {
     let mut captured = snapshot(DomainStatus::Running, []);
-    captured.served_hostnames.serve(
+    captured.hostname_owners.record(
         &named("orders"),
         [&CreateVhost {
             labels: nervix_models::EntityLabels::default(),

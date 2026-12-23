@@ -576,7 +576,7 @@ pub use unit_placement::{
     OwnershipStateResetCause, OwnershipTransition, RecordGeneration, ScheduledUnit, UnitRecord,
 };
 pub use vhost_hostnames::{
-    HostnameClaim, HostnameServer, ServedHostnames, comparable_hostname, vhosts_among,
+    HostnameClaim, HostnameOwner, HostnameOwners, comparable_hostname, vhosts_among,
 };
 pub use wasm_state_generation::{
     InvalidWasmStateGeneration, WasmSavedStateRejection, WasmStateGeneration, WasmStateGenerations,

@@ -159,8 +159,8 @@ mod restore;
 mod retention;
 mod runtime_admission_read;
 pub use runtime_admission_read::RuntimeAdmissionReadError;
+mod hostname_owners;
 mod schedule_records;
-mod served_hostnames;
 mod settings;
 mod snapshot;
 mod write_readiness;
@@ -454,9 +454,9 @@ impl ScheduleTopologyInputs {
 pub struct TransactionControlSnapshot {
     pub planning_inputs: DomainPlanningInputs,
     pub resources: ResourceVersionStatus,
-    /// The hostnames the vhosts of every other domain serve, which a change of the domain may not
-    /// claim.
-    pub served_hostnames: nervix_models::ServedHostnames,
+    /// The owner of each hostname the vhosts of every other domain serve, which a change of the
+    /// domain may not claim.
+    pub hostname_owners: nervix_models::HostnameOwners,
 }
 
 #[derive(
@@ -2165,7 +2165,7 @@ impl StateMachineData {
         TransactionControlSnapshot {
             planning_inputs: self.domain_planning_inputs(domain),
             resources: (&self.resources).into(),
-            served_hostnames: self.hostnames_served_beside(domain),
+            hostname_owners: self.hostname_owners_beside(domain),
         }
     }
 
@@ -13335,9 +13335,7 @@ mod tests {
         applying_model_step(&mut state, &before, &after);
         let edge = nervix_models::VhostName::try_from("edge").expect("valid vhost name");
 
-        let served = state
-            .transaction_control(&domain("orders"))
-            .served_hostnames;
+        let owners = state.transaction_control(&domain("orders")).hostname_owners;
         let claim = ScheduledDomain::new(
             domain("orders"),
             vec![nervix_models::NodeSchedule::new(
@@ -13362,8 +13360,8 @@ mod tests {
         );
 
         assert_eq!(
-            served.server_of("edge.example.com"),
-            Some(&nervix_models::HostnameServer {
+            owners.owner_of("edge.example.com"),
+            Some(&nervix_models::HostnameOwner {
                 domain: domain("tenant"),
                 vhost: edge.clone(),
             }),
