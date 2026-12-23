@@ -247,6 +247,7 @@ impl ScheduledStateIdentity {
             }
             RuntimeStateKind::WindowProcessor => RuntimeState::WindowProcessor { schema },
             RuntimeStateKind::BranchLru => RuntimeState::BranchLru { schema },
+            RuntimeStateKind::Reorderer => RuntimeState::Reorderer { schema },
         };
         Some(state)
     }
@@ -916,6 +917,8 @@ pub(crate) enum RuntimePersistenceError {
     WindowSnapshot,
     #[error("failed to seal or restore an inferencer snapshot")]
     InferencerSnapshot,
+    #[error("failed to seal or restore the rows a reorderer holds")]
+    ReordererSnapshot,
     #[error("deduplicator snapshot has an invalid format header")]
     InvalidDeduplicatorSnapshotHeader,
     #[error("prepared ownership handoff state is unavailable")]

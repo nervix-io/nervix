@@ -299,7 +299,7 @@ async fn surviving_authority_reconciles_a_dead_coordinators_preparation() {
 
     let surviving_authority = CoordinationIdentity::new(named("coordinator-b"), 12, 1);
     let schedule = ClusterSchedule::from_iter([fixture.base_schedule.clone()]);
-    let revision_plan = PlannedClusterRevision::between(None, &schedule)
+    let revision_plan = PlannedClusterRevision::of(&schedule)
         .assured("the handoff fixture has a complete cluster revision");
     assert_eq!(
         runtime
@@ -383,7 +383,7 @@ async fn committed_preparation_survives_coordinator_failure_and_destination_rest
         prepared_destination_incarnation
     );
     let committed_schedule = ClusterSchedule::from_iter([fixture.target_schedule.clone()]);
-    let committed_revision = PlannedClusterRevision::between(None, &committed_schedule)
+    let committed_revision = PlannedClusterRevision::of(&committed_schedule)
         .assured("the committed handoff fixture has a complete cluster revision");
     let surviving_authority = CoordinationIdentity::new(named("coordinator-b"), 12, 1);
     assert_eq!(
@@ -2186,7 +2186,7 @@ fn a_replaced_owners_in_flight_state_keeps_its_original_history() {
         .inner
         .checkpoint_lineages
         .insert(unit.clone(), placement.checkpoint_lineage.clone());
-    let revision_plan = PlannedClusterRevision::between(None, &ClusterSchedule::default())
+    let revision_plan = PlannedClusterRevision::of(&ClusterSchedule::default())
         .expect("an empty schedule has a complete revision plan");
     let local = ClusterNodeName::parse("node-1").expect("the local node name is valid");
 
@@ -2309,7 +2309,7 @@ fn an_owner_lists_the_branch_checkpoints_of_the_states_it_owns(#[case] kind: Mod
     );
 
     let revision = match &state {
-        PublishedBranchState::Inferencer(_) => {
+        PublishedBranchState::Inferencer(_) | PublishedBranchState::Reorderer(_) => {
             unreachable!("this fixture constructs deduplicator and window publications")
         }
         PublishedBranchState::Deduplicator(state) => {
@@ -2740,6 +2740,7 @@ fn schema_bound_state_is_placed_only_under_a_published_identity() {
         RuntimeStateKind::WasmProcessor,
         RuntimeStateKind::WindowProcessor,
         RuntimeStateKind::BranchLru,
+        RuntimeStateKind::Reorderer,
     ] {
         let unpublished =
             place(state).expect_err("replicated state needs a published owner history");

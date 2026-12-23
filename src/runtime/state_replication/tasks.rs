@@ -875,8 +875,8 @@ impl Runtime {
     }
 
     /// Spawn the replica task that keeps one branch-keyed entity current on this node: the
-    /// entity's branch lifecycle and, for a deduplicator, window or WASM processor, the state of
-    /// each of its branches.
+    /// entity's branch lifecycle and, for a deduplicator, window, reorderer or WASM processor or
+    /// an inferencer that declares state, the state of each of its branches.
     ///
     /// The task retains the entity's lifecycle handle and owns everything it learns of the
     /// entity's branch checkpoints, so each round asks the owner only what changed since the
@@ -1658,6 +1658,7 @@ impl Runtime {
             | RuntimeStateKind::WasmProcessor
             | RuntimeStateKind::WindowProcessor
             | RuntimeStateKind::Inferencer
+            | RuntimeStateKind::Reorderer
             | RuntimeStateKind::BranchLru => {
                 let node = DomainNodeUnitRef::new(
                     DomainNodeRef::node_in(domain.clone(), kind, identifier.clone()),

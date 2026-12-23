@@ -77,12 +77,12 @@ impl Runtime {
         }
     }
 
-    /// Drop the published state of a deduplicator, inferencer or window branch that has left its unit:
-    /// its entry on this node, its replication route and its registration in the checkpoint catalog.
-    /// The branch's task wrote an empty last checkpoint before it ended. That checkpoint stays, so a
-    /// later appearance of the same key publishes after it, but a branch that left no longer occupies
-    /// the owner's in-memory state map. An inferencer branch has no entry, and its task retired its
-    /// route. Guest state stays for the branch key's return.
+    /// Drop the published state of a deduplicator, inferencer, window or reorderer branch that has
+    /// left its unit: its entry on this node, its replication route and its registration in the
+    /// checkpoint catalog. The branch's task wrote an empty last checkpoint before it ended. That
+    /// checkpoint stays, so a later appearance of the same key publishes after it, but a branch that
+    /// left no longer occupies the owner's in-memory state map. An inferencer or reorderer branch has
+    /// no entry, and its task retired its route. Guest state stays for the branch key's return.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -103,7 +103,7 @@ impl Runtime {
                     .replicated_window_processor_states
                     .remove(placement);
             }
-            ModelKind::Inferencer => {}
+            ModelKind::Inferencer | ModelKind::Reorderer => {}
             _ => return,
         }
         self.inner.state_replication_routing.retire(placement);
@@ -172,6 +172,11 @@ impl Runtime {
                 .state_replication_routing
                 .inferencer(placement)
                 .map(PublishedBranchState::Inferencer),
+            ModelKind::Reorderer => self
+                .inner
+                .state_replication_routing
+                .reorderer(placement)
+                .map(PublishedBranchState::Reorderer),
             ModelKind::WindowProcessor => self
                 .inner
                 .replicated_window_processor_states
@@ -350,6 +355,10 @@ impl ReplicatedState {
                 state.generations.load().revision,
             )),
             Self::Inferencer(state) => Some(published(
+                &state.placement,
+                state.generations.load().revision,
+            )),
+            Self::Reorderer(state) => Some(published(
                 &state.placement,
                 state.generations.load().revision,
             )),
