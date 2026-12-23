@@ -374,7 +374,7 @@ impl StateReplicationRouting {
         // The routes are read by a read-modify-write, which orders this read against every
         // publication of a route. One that this read misses is published after it, and reads the
         // later history from its placement itself ([`Self::install`]).
-        let published = self.current.rcu(|current| StdArc::clone(current));
+        let published = self.current.rcu(StdArc::clone);
         for route in published.routes.values() {
             if let Some(state) = route.state.load_full()
                 && let Some(lineage) = lineages.get(&route.placement.unit_ref())
