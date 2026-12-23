@@ -96,8 +96,9 @@ async fn a_stop_racing_an_open_question(stop: RouteStop) {
 /// The owner of a partition decides nothing while a planned move takes the partition away, and the
 /// operation that ends a route can be what keeps the move from ending on its node. So a route that
 /// leaves with its domain, or that an enforced stop ends, gives up its wait for the move, wherever
-/// the stop finds it. The domain's plan stays on the node and no move ends in this model, so a wait
-/// that missed the stop would last for good, which Shuttle reports as a deadlock.
+/// the stop finds it. The enforced stop cuts the whole question, while a route that leaves with its
+/// domain hears of it inside the wait. The domain's plan stays on the node and no move ends in this
+/// model, so a wait that missed the stop would last for good, which Shuttle reports as a deadlock.
 #[test]
 fn shuttle_a_stop_ends_a_routes_wait_for_a_planned_move() {
     for stop in [RouteStop::FinishWithDomain, RouteStop::Now] {

@@ -313,10 +313,13 @@ owns compilation lifetime, selected-row execution, and VM failure behavior.
 
 Application serializes local installations. It plans each domain's change against the committed
 schedule that domain's execution runs, then passes the typed cluster revision, domain lifecycle
-state, and clock authorities to the runtime. The runtime applies the revision one domain after
-another and records it as applied only after its schedule application succeeds for every domain. A
-revision that hands a hostname from one domain to another takes a second pass before it counts as
-applied ([Hostnames That Pass Between Domains](#hostnames-that-pass-between-domains)).
+state, and clock authorities to the runtime. The runtime first installs the next owner of every
+parametrizer partition the revision moves, in all domains whose execution goes on ([Moving a
+parametrizer partition](data-plane-concurrency.md#moving-a-parametrizer-partition)). It then applies
+the revision one domain after another and records it as applied only after its schedule application
+succeeds for every domain. A revision that hands a hostname from one domain to another takes a
+second pass before it counts as applied ([Hostnames That Pass Between
+Domains](#hostnames-that-pass-between-domains)).
 An unsuccessful attempt leaves that revision unapplied, including after a local WASM reset
 operation, while a domain the attempt had already brought to the revision runs it. After every
 attempt, successful or not, application reads the source digest of each domain execution the

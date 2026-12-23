@@ -2224,9 +2224,13 @@ runs it. Whoever asked keeps what it holds and asks again once the move ended:
   move. No record is refused, dropped or sent again. Records of keys the partition knows wait as
   well: the next owner counts a branch's idle time from the activity in the copy, and would end a
   branch in use if the old owner had gone on taking its activity. A route that ends with a change of
-  its running domain waits the move out too, because such a change refuses nothing. A route that
-  leaves with its domain asks once more, and if the owner still rests, the node's own branch table
-  decides about the record.
+  its running domain waits the move out too, because such a change refuses nothing. That wait can
+  outlast the move when the change was committed first and the node still applies it: the node
+  installs the next owner only after that change, so the route goes on asking the former owner until
+  that owner's node leaves the cluster. [Let a server finish dropping an ingestor after a partition
+  moved meanwhile](https://app.clickup.com/t/1k5v1m797r2) closes this gap. A route that leaves with
+  its domain asks once more, and if the owner still rests, the node's own branch table decides about
+  the record.
 - **A processor unit** parks the batch whose activity it reports, as [Control Commands Beside Data
   Work](#control-commands-beside-data-work) describes. The unit holds keys of the moving partition
   alone, so no other partition waits with it. A unit that is told to end meanwhile waits for the
@@ -2244,9 +2248,11 @@ runs it. Whoever asked keeps what it holds and asks again once the move ended:
 
 A committed move and one that is given up end the wait in different ways, so an asker waits for
 whichever comes first. A committed move gives the partition its next owner through a schedule. A
-node that applies one to a running domain installs that owner's service before anything else of it:
-before it drops an entity, stops one it replaces, or fences a relay, because each of those can wait
-for a batch or a record that waits for this very owner. When the rest of the change fails and the
+node that applies one first installs the next owner of every partition the schedule moves, in every
+domain whose execution goes on. Only then does it change anything else, in any domain. Dropping an
+entity, stopping one that is replaced or fencing a relay can each wait for a batch or a record that
+waits for one of these owners. The node also changes its domains one after another, so a domain that
+cannot take its change keeps those after it from theirs. When the rest of the change fails and the
 node goes back to what it ran, the service stays: the committed schedule names that owner whatever
 becomes of this attempt, and other nodes may have been told already what it decided.
 
@@ -2267,12 +2273,14 @@ The Shuttle checks
 `shuttle_a_branch_placed_during_a_committed_move_is_known_to_the_next_owner` and
 `shuttle_a_branch_placed_while_a_move_is_given_up_is_known_to_the_owner_that_stays` race two places,
 one beside the copy and one after it, against the end of the move.
-`shuttle_a_stop_ends_a_routes_wait_for_a_planned_move` and
-`shuttle_a_units_end_takes_back_a_batch_that_waits_for_a_move` race the end of a route and of a
-processor unit against their wait for a move. The owner tests beside them hold the registry to the
-copy for each decision named above, and
-`tests/features/cluster/parametrizer_partition_move.feature` drains a node while new and known keys
-arrive.
+`shuttle_a_stop_ends_a_routes_wait_for_a_planned_move` races the end of a route against its wait for
+a move, and `shuttle_a_units_end_takes_back_a_batch_that_waits_for_a_move` races each signal that
+ends a processor unit against the wait of a batch the unit set aside. The owner tests beside them
+hold the registry to the copy for each decision named above. They also end a unit in every way while
+its batch waits, and install a partition's next owner while the change of its own domain, or of
+another one, still waits or fails. `tests/features/cluster/parametrizer_partition_move.feature`
+drains a node while new and known keys arrive, stops the drained node, and stops the leader that
+drains it.
 
 ### Replica catch-up
 
@@ -5218,8 +5226,9 @@ stops. The check found exactly that schedule while `finish_installations` still 
 A stopping node's save keeps the turn through `save_ending_installations` instead, before it stops
 any execution, and teardown then finds it kept. The work the save waits for can itself wait for an
 installation, so the save drains without the turn, takes it only once everything rests, and then
-looks without waiting: when work moved or an application ended meanwhile, it gives the turn back and
-drains on ([Saving What The Node Holds](shutdown.md#saving-what-the-node-holds)).
+looks without waiting: when it finds work in motion, or an application that ended meanwhile, it
+gives the turn back and drains on ([Saving What The Node
+Holds](shutdown.md#saving-what-the-node-holds)).
 `shuttle_a_save_lets_installations_begin_until_its_node_rests_and_none_afterwards` in
 `src/application/runtime_admission_shuttle_tests.rs` races the production save against an
 installation that a record the node holds waits for, and against another one that installs a domain

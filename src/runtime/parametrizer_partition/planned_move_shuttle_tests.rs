@@ -6,8 +6,9 @@
 //!   registry, and that every asker the resting owner refused is answered in the end.
 //! - **Depends on.** The production freeze, copy, installation and asking of a partition, and the
 //!   Shuttle runner of the model harness.
-//! - **Must not know.** How the leader of a move drives its steps, how a question reaches another
-//!   node, or how a decision reaches the nodes that follow the partition.
+//! - **Must not know.** How the leader of a move drives its steps, in which order a node applies
+//!   what a schedule changes, how a question reaches another node, or how a decision reaches the
+//!   nodes that follow the partition.
 //!
 //! An asker needs few steps, so one that starts before the copy is nearly always answered before
 //! it. A second asker therefore starts after the copy, and the move ends only once an owner

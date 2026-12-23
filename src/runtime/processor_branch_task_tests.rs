@@ -466,7 +466,8 @@ mod set_aside_input_shuttle {
     /// can be what keeps the move from ending on this node. So the unit takes the batch back once
     /// it is told to stop, to hand over or to end with its processor, wherever that finds the wait,
     /// and not before. No move ends in this model, so a wait that missed the signal would last for
-    /// good, which Shuttle reports as a deadlock.
+    /// good, which Shuttle reports as a deadlock. The check runs the wait alone. That a unit waits
+    /// this way, and what becomes of its batch, is what the owner tests of a planned move show.
     #[test]
     fn shuttle_a_units_end_takes_back_a_batch_that_waits_for_a_move() {
         for end in [End::StopWithTheDomain, End::HandoverOrDrop] {

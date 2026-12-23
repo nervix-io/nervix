@@ -173,7 +173,9 @@ fn shuttle_an_installation_whose_caller_goes_away_ends_before_the_next_turn_and_
 }
 
 /// The record a stopping node holds goes on only once the node installed a revision, and another
-/// installation brings a record of its own. Both race the node's save.
+/// installation brings a record of its own. Both race the node's save. The save looks twice under
+/// the turn it keeps, before and after it closes the sources, and either look finds the second
+/// record here. The owner tests of the save tell the two looks apart.
 fn installations_racing_the_save_of_a_stopping_node() {
     block_on(async {
         let identity = ClusterNodeIdentity::new(

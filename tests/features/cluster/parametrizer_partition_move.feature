@@ -272,13 +272,14 @@ Feature: A branch that begins while its parametrizer partition moves
     When node "{{before}}" begins stopping
     Then node "{{before}}" is still saving or moving its units after "2s"
     When the ownership handoff commit pause for domain "{{domain}}" is released
-    Then the background Plexus execution succeeds
-    And within "60s" the relay subscription receives exactly one payload for each fragment set
+    Then within "60s" the relay subscription receives exactly one payload for each fragment set
       """
       "tenant":"acme" | "seq":1
       """
     When node "{{before}}" is stopped
-    And http payload is posted to node "{{kept}}" with host "moving-{{test_id}}.example.com" path "/payments"
+    # The drain waits until every live node runs the new placement, and this one may have ended first.
+    Then within "90s" the background Plexus execution reaches a terminal outcome
+    When http payload is posted to node "{{kept}}" with host "moving-{{test_id}}.example.com" path "/payments"
       """
       {"tenant":"globex","seq":1}
       """
@@ -293,9 +294,10 @@ Feature: A branch that begins while its parametrizer partition moves
     Then the relay subscription does not receive a payload within "20s"
 
   # The leader that moves the partition is told to stop while the move is held, and a payment waits
-  # on the leader itself. The move ends with the leader's work for the cluster, so nobody commits it
-  # any more. The old owner decides again only once the leader lifted its hold, and the leader's own
-  # save waits for that payment, so the leader has to lift the hold before it ends.
+  # on the leader itself. The leader gives the move up, because its work for the cluster has ended,
+  # and only the next leader can take the drain up again. The old owner decides again only once this
+  # leader lifted its hold, and this leader's save waits for the payment, so it has to lift the hold
+  # before it ends.
   @ownership-state-handoff
   Scenario: A leader that stops while it moves a partition gives the move up and passes on the payment that waits
     When leadership is transferred to node "{{kept}}"
