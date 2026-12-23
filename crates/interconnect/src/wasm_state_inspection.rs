@@ -588,6 +588,56 @@ mod tests {
         assert_eq!(decoded.item, frame);
     }
 
+    /// One page request addressed to `target`.
+    fn request(arbitrary: &mut Arbitrary<'_>, target: ClusterNodeIdentity) -> ReadWasmStatePage {
+        ReadWasmStatePage {
+            domain: arbitrary.name(),
+            processor: arbitrary.name(),
+            unit: arbitrary.unit(),
+            control_revision: arbitrary.positive_u64().get(),
+            selection: match arbitrary.entropy().byte() % 3 {
+                0 => StateInspectionBranchSelection::All,
+                1 => StateInspectionBranchSelection::Unparametrized,
+                _ => StateInspectionBranchSelection::Branch(arbitrary.branch_fingerprint()),
+            },
+            after: match arbitrary.entropy().byte() % 3 {
+                0 => None,
+                1 => Some(WasmStateEntryKey(None)),
+                _ => Some(WasmStateEntryKey(Some(arbitrary.branch_fingerprint()))),
+            },
+            max_entries: arbitrary.positive_u64().get(),
+            max_sections: arbitrary.entropy().any_u64(),
+            max_bytes: arbitrary.entropy().any_u64(),
+            read_remaining: Duration::from_nanos(arbitrary.entropy().any_u64()),
+            target,
+        }
+    }
+
+    /// Every frame `owner` answers one request with: a refusal, or a whole page.
+    fn answer(
+        arbitrary: &mut Arbitrary<'_>,
+        owner: ClusterNodeIdentity,
+    ) -> Vec<WasmStatePageFrame> {
+        if arbitrary.entropy().flag() {
+            return vec![WasmStatePageFrame::Refused(arbitrary.entropy().pick([
+                StateInspectionRejection::UnknownEntity,
+                StateInspectionRejection::InvalidSelection,
+                StateInspectionRejection::StaleContinuation,
+                StateInspectionRejection::OwnerUnavailable,
+                StateInspectionRejection::NotReady,
+                StateInspectionRejection::Deadline,
+            ]))];
+        }
+        let origin = StateInspectionOrigin {
+            node: owner,
+            fingerprint: arbitrary.digest(),
+            generation: arbitrary.positive_u64().get(),
+            revision: arbitrary.positive_u64().get(),
+            stage: StateInspectionStage::Live,
+        };
+        page_frames(origin, page(arbitrary))
+    }
+
     #[test]
     fn bolero_wasm_state_page_messages_round_trip() {
         let runtime = nervix_primitives::runtime::Builder::new_current_thread()
@@ -600,46 +650,8 @@ mod tests {
             .for_each(|bytes: &[u8]| {
                 let mut arbitrary = Arbitrary::new(bytes, nervix_arbitrary::Domain::Vocabulary);
                 let target = arbitrary.node_identity();
-                let request = ReadWasmStatePage {
-                    domain: arbitrary.name(),
-                    processor: arbitrary.name(),
-                    unit: arbitrary.unit(),
-                    control_revision: arbitrary.positive_u64().get(),
-                    selection: match arbitrary.entropy().byte() % 3 {
-                        0 => StateInspectionBranchSelection::All,
-                        1 => StateInspectionBranchSelection::Unparametrized,
-                        _ => StateInspectionBranchSelection::Branch(arbitrary.branch_fingerprint()),
-                    },
-                    after: match arbitrary.entropy().byte() % 3 {
-                        0 => None,
-                        1 => Some(WasmStateEntryKey(None)),
-                        _ => Some(WasmStateEntryKey(Some(arbitrary.branch_fingerprint()))),
-                    },
-                    max_entries: arbitrary.positive_u64().get(),
-                    max_sections: arbitrary.entropy().any_u64(),
-                    max_bytes: arbitrary.entropy().any_u64(),
-                    read_remaining: Duration::from_nanos(arbitrary.entropy().any_u64()),
-                    target: target.clone(),
-                };
-                let frames = if arbitrary.entropy().flag() {
-                    vec![WasmStatePageFrame::Refused(arbitrary.entropy().pick([
-                        StateInspectionRejection::UnknownEntity,
-                        StateInspectionRejection::InvalidSelection,
-                        StateInspectionRejection::StaleContinuation,
-                        StateInspectionRejection::OwnerUnavailable,
-                        StateInspectionRejection::NotReady,
-                        StateInspectionRejection::Deadline,
-                    ]))]
-                } else {
-                    let origin = StateInspectionOrigin {
-                        node: target,
-                        fingerprint: arbitrary.digest(),
-                        generation: arbitrary.positive_u64().get(),
-                        revision: arbitrary.positive_u64().get(),
-                        stage: StateInspectionStage::Live,
-                    };
-                    page_frames(origin, page(&mut arbitrary))
-                };
+                let request = request(&mut arbitrary, target.clone());
+                let frames = answer(&mut arbitrary, target);
                 let inherited = crate::DescribeInheritedWasmStateRequest {
                     domain: arbitrary.name(),
                     processor: arbitrary.name(),
@@ -693,6 +705,110 @@ mod tests {
                     for frame in frames {
                         assert_wasm_frame_round_trip(frame).await;
                     }
+                });
+            });
+    }
+
+    /// `encoded` cut short, with one bit flipped, with one of its words raised to its largest
+    /// value, or replaced by a few arbitrary bytes. A word is a length, a count, a revision or the
+    /// offset of another part.
+    fn damaged(arbitrary: &mut Arbitrary<'_>, mut encoded: Vec<u8>) -> Vec<u8> {
+        let entropy = arbitrary.entropy();
+        let last = encoded
+            .len()
+            .checked_sub(1)
+            .assured("every message of the page stream has archived fields");
+        match entropy.byte() % 4 {
+            0 => {
+                encoded.truncate(entropy.count(last));
+                encoded
+            }
+            1 => {
+                let offset = entropy.count(last);
+                encoded[offset] ^= 1 << (entropy.byte() % 8);
+                encoded
+            }
+            2 => {
+                let word = entropy.count(last / 4);
+                let mut words = encoded.chunks_exact_mut(4);
+                if let Some(word) = words.nth(word) {
+                    word.copy_from_slice(&u32::MAX.to_le_bytes());
+                }
+                encoded
+            }
+            _ => {
+                let length = entropy.count(64);
+                (0..length).map(|_| entropy.byte()).collect()
+            }
+        }
+    }
+
+    /// Damages the encoding of `message` once. The damaged bytes are refused as a typed decode
+    /// failure, or they are a message that its own encoding decodes to again.
+    async fn assert_damage_is_refused_or_canonical<M>(
+        executor: &Executor,
+        arbitrary: &mut Arbitrary<'_>,
+        message: M,
+    ) where
+        M: RkyvMessage + Clone + PartialEq + std::fmt::Debug,
+    {
+        let class = ReadWasmStatePage::CLASS;
+        let limit = class.payload_limit(executor);
+        let (encoded, charge) = message
+            .encode_rkyv(executor.clone(), class, limit)
+            .await
+            .assured("the bounded current message encodes");
+        drop(charge);
+        let damaged = damaged(arbitrary, encoded);
+        let accepted = match M::decode_rkyv(executor.clone(), class, damaged).await {
+            Ok((accepted, _charge)) => accepted,
+            Err(error) => {
+                assert!(
+                    matches!(error.current_context(), crate::TransportError::Decode(_)),
+                    "a damaged message is refused as a typed decode failure: {error:#}"
+                );
+                return;
+            }
+        };
+        let (encoded, charge) = accepted
+            .clone()
+            .encode_rkyv(executor.clone(), class, limit)
+            .await
+            .assured("an accepted message encodes");
+        drop(charge);
+        let (again, _charge) = M::decode_rkyv(executor.clone(), class, encoded)
+            .await
+            .assured("the encoding of an accepted message decodes");
+        assert_eq!(again, accepted);
+    }
+
+    #[test]
+    fn bolero_damaged_wasm_state_page_messages_fail_typed() {
+        let runtime = nervix_primitives::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .assured("ordinary fixture runtime");
+        bolero::check!()
+            .with_iterations(128)
+            .with_max_len(1024)
+            .for_each(|bytes: &[u8]| {
+                let mut arbitrary = Arbitrary::new(bytes, nervix_arbitrary::Domain::Vocabulary);
+                let target = arbitrary.node_identity();
+                let request = request(&mut arbitrary, target.clone());
+                let frames = answer(&mut arbitrary, target);
+                runtime.block_on(async {
+                    let executor = Executor::default();
+                    assert_damage_is_refused_or_canonical(&executor, &mut arbitrary, request).await;
+                    for frame in frames {
+                        nervix_primitives::task::consume_budget().await;
+                        assert_damage_is_refused_or_canonical(&executor, &mut arbitrary, frame)
+                            .await;
+                    }
+                    assert_eq!(
+                        executor.snapshot().commands_memory.reserved_bytes,
+                        0,
+                        "neither a refused nor an accepted message stays charged"
+                    );
                 });
             });
     }

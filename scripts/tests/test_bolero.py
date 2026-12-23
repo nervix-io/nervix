@@ -226,6 +226,7 @@ class InventoryTests(unittest.TestCase):
             "state-inspection-sealed-continuation",
             "state-inspection-sealed-continuation-malformed",
             "interconnect-wasm-state-inspection",
+            "interconnect-wasm-state-inspection-malformed",
             "dataflow-node-status-wire",
             "wasm-state-inspection-cursor",
             "completion-page-continuations",
@@ -766,7 +767,7 @@ class InventoryTests(unittest.TestCase):
             "runtime-checkpoint-description-wire": 4,
             "runtime-checkpoint-listing-malformed": 7,
             "runtime-checkpoint-listing-owner": 7,
-            "runtime-state-store-checkpoints": 39,
+            "runtime-state-store-checkpoints": 40,
             "scheduled-units": 43,
             "wasm-stored-checkpoints": 34,
             "wasm-stored-checkpoints-malformed": 7,
@@ -831,7 +832,7 @@ class InventoryTests(unittest.TestCase):
         for name, version in (
             ("client-state-inspection", 33),
             ("state-inspection-cursor", 32),
-            ("interconnect-wasm-state-inspection", 26),
+            ("interconnect-wasm-state-inspection", 27),
             ("wasm-state-inspection-cursor", 21),
             ("client-published-processor-sections", 8),
         ):
