@@ -80,8 +80,8 @@ impl SnapshotCadence {
 }
 
 /// The tasks that write this node's checkpoints of runtime state: the snapshot task of each
-/// deduplicator and window branch, and the [`CheckpointWriter`] of the state each scheduled node's
-/// placement keeps on this node.
+/// deduplicator, window, inferencer and WASM processor branch, and the [`CheckpointWriter`] of the
+/// state each scheduled node's placement keeps on this node.
 ///
 /// Each task outlives the tasks that change its state. A branch's snapshot task still writes what
 /// the branch published last once its branch task is gone, whether that task stopped or an

@@ -2155,11 +2155,11 @@ scenario = "Stored branch checkpoints above the bulk budget re-export exactly un
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "A three-node WASM processor commits two branch saves above the replication-message limit, then drains its owner through checkpoint capture, bulk fetch, verification, and successor installation while state-store locks are tracked. Async stream waits and interconnect transport scheduling remain outside Deloxide."
+coverage = "A three-node WASM processor copies two branch saves above the replication-message limit to its disk and a replica, then drains its owner through checkpoint capture, bulk fetch, verification, and successor installation while state-store locks are tracked. Async stream waits and interconnect transport scheduling remain outside Deloxide."
 examples = 1
 feature = "tests/features/runtime/large_wasm_state_replication.feature"
 id = "scenario.wasm-large-handoff"
-invariant = "The planned handoff completes after both branches reach a replica-confirmed checkpoint, and the successor restores each branch once without a tracked-lock cycle."
+invariant = "The planned handoff completes after both branches' saves are on disk and on a replica, and the successor restores each branch once without a tracked-lock cycle."
 invocation = "scenarios"
 scenario = "Draining a large-state owner prepares its successor through bulk checkpoint streams"
 selections = ["deloxide", "deloxide-order"]
@@ -3315,11 +3315,11 @@ scenario = "Stored branch checkpoints above the bulk budget re-export exactly un
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
-coverage = "Under scheduling stress: a three-node WASM processor commits two branch saves above the replication-message limit, then drains its owner through checkpoint capture, bulk fetch, verification, and successor installation while state-store locks are tracked. Async stream waits and interconnect transport scheduling remain outside Deloxide."
+coverage = "Under scheduling stress: a three-node WASM processor copies two branch saves above the replication-message limit to its disk and a replica, then drains its owner through checkpoint capture, bulk fetch, verification, and successor installation while state-store locks are tracked. Async stream waits and interconnect transport scheduling remain outside Deloxide."
 examples = 1
 feature = "tests/features/runtime/large_wasm_state_replication.feature"
 id = "stress.wasm-large-handoff"
-invariant = "The planned handoff completes after both branches reach a replica-confirmed checkpoint, and the successor restores each branch once without a tracked-lock cycle."
+invariant = "The planned handoff completes after both branches' saves are on disk and on a replica, and the successor restores each branch once without a tracked-lock cycle."
 invocation = "stress-restore-scenarios"
 scenario = "Draining a large-state owner prepares its successor through bulk checkpoint streams"
 selections = ["deloxide-stress-restore"]
@@ -3875,23 +3875,23 @@ scenario = "A stopping ingestor flushes its admitted route before freezing owner
 selections = ["deloxide-stress"]
 
 [[workload]]
-coverage = "One- and three-node capture, interruption, retry and resumed restore of two 40 MiB WASM guest saves. The selected checkpoint and staged file use the existing storage owners; async reservations, the test fault map and stream waits are untracked."
+coverage = "One- and three-node capture from the owners' memory, interruption, retry and resumed restore of two 40 MiB WASM guest saves. The staged file and the stored checkpoints use the existing storage owners; async reservations, the test fault map and stream waits are untracked."
 examples = 2
 feature = "tests/features/cluster/backup_guest_saves.feature"
 id = "scenario.guest-save-backup"
 invariant = "A selected guest save above the bulk budget is staged in bounded chunks, an interrupted capture publishes no archive, and a retry and resumed restore preserve both guest branches byte for byte."
 invocation = "scenarios"
-scenario = "Guest saves above the bulk budget stream, retry and resume on <cluster_size> nodes"
+scenario = "Guest saves above the bulk budget stream, retry and resume on <cluster_size> nodes with <replicas> replicas"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Under scheduling stress: one- and three-node capture, interruption, retry and resumed restore of two 40 MiB guest saves through the tracked storage owners."
+coverage = "Under scheduling stress: one- and three-node capture from the owners' memory, interruption, retry and resumed restore of two 40 MiB guest saves through the tracked storage owners."
 examples = 2
 feature = "tests/features/cluster/backup_guest_saves.feature"
 id = "stress.guest-save-backup"
 invariant = "A selected guest save above the bulk budget is staged in bounded chunks, an interrupted capture publishes no archive, and a retry and resumed restore preserve both guest branches byte for byte."
 invocation = "stress-restore-scenarios"
-scenario = "Guest saves above the bulk budget stream, retry and resume on <cluster_size> nodes"
+scenario = "Guest saves above the bulk budget stream, retry and resume on <cluster_size> nodes with <replicas> replicas"
 selections = ["deloxide-stress-restore"]
 
 [[workload]]

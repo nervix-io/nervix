@@ -892,7 +892,7 @@ counts.
 
 | Signal | What it shows |
 | --- | --- |
-| `DESCRIBE WASM PROCESSOR <name>` | The pinned `resource`, `resource version`, and `file`, the `rejected state policy`, and per unit `state default generation`, the latest reset as `state reset: <PUBLISHING or READY>, <scope>, generation <n>` with its reason, readiness and request, a `rejected state recoveries` summary when any is recorded, the checkpoint counts, and the unit's `published revision`, `persisted revision` and `replica <node> replicated revision` lines |
+| `DESCRIBE WASM PROCESSOR <name>` | The pinned `resource`, `resource version`, and `file`, the `rejected state policy`, and per unit `state default generation`, the latest reset as `state reset: <PUBLISHING or READY>, <scope>, generation <n>` with its reason, readiness and request, a `rejected state recoveries` summary when any is recorded, the checkpoint counts, the unit's `published revision`, `persisted revision` and `replica <node> replicated revision` lines, and its live `guests` with their [`guest bytes`](./wasm-processor-guests.md#guest-memory-on-a-node) |
 | `SHOW WASM PROCESSOR <name> STATE` | The unit facts above and a bounded, resumable read of branch entries with their guest-state descriptions, in text or JSON Lines |
 | Client outcome | `CommandOutcome::state` carries the typed envelope of a state read beside either rendering |
 | `DESCRIBE TRANSACTION` | The planned and actual effect of a transaction's `RESET WASM PROCESSOR` step |
@@ -927,8 +927,11 @@ Reset readiness is `RESETTING` while a fresh guest's first state is not saved in
 `AWAITING_USABLE_EXECUTION` when the selected single scope has that save but the reset is
 still `Publishing`, and `READY` once `Ready` is published; an all-branches reset stays `RESETTING`
 until then, because a sample of the current branches cannot prove every selected branch started.
-Readiness is judged from every current branch of the unit, whatever the read selects. Nervix
-exports no WASM-specific metric.
+Readiness is judged from every current branch of the unit, whatever the read selects.
+
+Nervix exports no metric of its own for guest state. The saves a node holds count in the `state`
+line of its [held memory](./metrics-and-observability.md) and, by processor, in
+`nervix_graph_node_private_state_bytes`.
 
 Checkpoint, recovery and entry counts use the vocabulary's fixed-width 64-bit archive
 adapter, so an interconnect response preserves their complete native magnitude. Decoding refuses a
@@ -1009,7 +1012,7 @@ every write and a replica that declines every offer are harness-only faults.
 
 | Guarantee | Evidence |
 | --- | --- |
-| No message waits for a copy | `wasm_checkpoint_durability.feature`: a replica and a disk that take no copies hold up no answer and catch up afterwards, and losing the only replica refuses no message of a source that cannot send again; `branch_replica_catch_up.feature`: a replica that declines a guest's saves; the external chaos scenario [`wasm-replica-loss`](./cluster-chaos.md): the only replica's container is killed under load, with a strict verdict |
+| No message waits for a copy | `wasm_checkpoint_durability.feature`: a replica and a disk that take no copies hold up no answer and catch up afterwards, and losing the only replica refuses no message of a source that cannot send again; `branch_replica_catch_up.feature`: a replica that declines a guest's saves; the [simulation](./interconnect-simulation.md#whole-node-scenarios) `whole_nodes_count_on_through_a_partition_of_a_guests_replica`: the only replica is partitioned while two branches count; the external chaos scenario [`wasm-replica-loss`](./cluster-chaos.md): the only replica's container is killed under load, with a strict verdict |
 | A failure undoes nothing answered | `wasm_state_qualification.feature`: a guest that traps continues from the state after its last successful callback; `wasm_processor.feature`: failed callbacks, failed saves, guest errors and refused output |
 | Planned operations lose nothing | `wasm_state_qualification.feature`: an orderly restart, `STOP` and `START`, a stopped cut taken while last writes are slow, and a planned move; `backup_guest_saves.feature`: a save the disk has not taken is in the archive; `full_queue_waits.feature`: a `STOP` waits for the memory its last write needs |
 | What a lost owner leaves | `wasm_state_qualification.feature`: a promoted replica continues each branch from the last copy it holds; `process_crash_recovery.feature`: a killed process continues each branch from its last periodic write |
@@ -1020,10 +1023,11 @@ every write and a replica that declines every offer are harness-only faults.
 | Large backup and restore | `backup_guest_saves.feature`: two 40 MiB branch saves on one and three nodes, bounded bulk capture, interrupted capture cleanup, exact restored bytes and the next guest callback |
 | Large saves reach their replicas | `large_wasm_state_replication.feature`: 40 MiB saves of interleaved branches reach the replica on three nodes with one replica; the interconnect check that a bulk response puts one whole bulk receive window in flight before its reader reads, backed by exactly one `bulk_window` reservation |
 
-The [WASM state qualification map](https://github.com/nervix-io/nervix/blob/main/tests/wasm-state-qualification-ledger.md)
-records crash windows, guarantees and their executable evidence.
-[WASM State 11](https://app.clickup.com/t/86bc22g2q) retains the historical validation results,
-audit findings and durable-checkpoint cost measurements, with their commands and tested revision.
+The [WASM state qualification ledger](https://github.com/nervix-io/nervix/blob/main/tests/wasm-state-qualification-ledger.md)
+names the executable evidence for every guarantee and what each failure leaves of a branch's state.
+[State Replication 05](https://app.clickup.com/t/1k5v1m77hg0) retains the results: the tested
+revisions, the commands, the chaos runs and the measurements of what a callback costs with and
+without replicas.
 
 ## Retained State Assignment
 

@@ -147,7 +147,7 @@ credential-renewal  SIGHUP file reloads under load: unchanged files, interconnec
                     node keeps its files, then corrected; judged strictly: no restart, leadership or
                     ownership change, negative acknowledgement or error event (three-node)
 stateful  Interleaved branches through a deduplicator, a window, materialized relay state, a
-          checkpointed WASM processor and a stateful inferencer, held at an observed durability
+          counting WASM processor and a stateful inferencer, held at an observed durability
           milestone, then one fault
           faults: none (default), owner-crash, owner-pause, owner-partition, cluster-restart
           topologies: one-node (--nodes 1: none, cluster-restart), three-node (--nodes 3, default)

@@ -2954,8 +2954,8 @@ saved this way, so the unit's own snapshot, which takes no charge, falls due at 
 The save puts the lifecycle in the node's memory before it writes the store. A unit started again in
 the same process goes on from the lifecycle in memory, so that one must never be older than the
 stored one. The save announces nothing: the unit's periodic snapshot and its paced offers publish
-the lifecycle to the replicas on their own cadence. A snapshot, an offer or a WASM reset's commit
-that stores a lifecycle naming the key settles its claim just as well. A running reset holds the
+the lifecycle to the replicas on their own cadence. A snapshot or an offer that stores a lifecycle
+naming the key settles its claim just as well. A running WASM reset holds the
 save back, as it does the snapshots.
 
 A later history of the same owner can begin while the save waits for its place. The lifecycle the

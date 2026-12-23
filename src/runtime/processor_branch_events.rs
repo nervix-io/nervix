@@ -71,7 +71,8 @@ impl CheckpointsWithoutLiveState {
                 backup_cut: false,
                 ownership_handoff: false,
             },
-            // A checkpoint after a WASM callback already holds its guest state.
+            // A WASM guest saves after every callback, so the newest save holds what each finished
+            // callback did.
             ModelKind::WasmProcessor => Self {
                 backup_cut: true,
                 ownership_handoff: false,

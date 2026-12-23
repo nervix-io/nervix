@@ -158,8 +158,8 @@ impl BranchTemplate {
         nervix_lint,
         nervix::context(
             lifecycle,
-            reason = "state-generation replacement constructs a fresh guest before checkpoint \
-                      publication"
+            reason = "state-generation replacement constructs a fresh guest before the new \
+                      generation is published"
         )
     )]
     pub(super) async fn prepare_fresh_wasm_state(

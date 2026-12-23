@@ -1720,6 +1720,35 @@ mod tests {
     }
 
     fn schedule(runtime: &Runtime, domain: &DomainName, kind: ModelKind, entity: &ModelName) {
+        assign(runtime, domain, kind, entity, None);
+    }
+
+    /// Joins `runtime` to a cluster of its one node and schedules `entity` onto it, which makes the
+    /// state the entity's branches keep in memory this node's own to a cut.
+    async fn schedule_onto_this_node(
+        runtime: &Runtime,
+        domain: &DomainName,
+        kind: ModelKind,
+        entity: &ModelName,
+    ) {
+        let local =
+            nervix_models::ClusterNodeName::parse("capture-node").assured("the node name is valid");
+        super::super::attach_loopback_cluster(runtime, &local).await;
+        let owners = super::super::state_assignment::CheckpointOwners {
+            primary: Some(local.clone()),
+            executors: [local].into_iter().collect(),
+            replicas: Default::default(),
+        };
+        assign(runtime, domain, kind, entity, Some(owners));
+    }
+
+    fn assign(
+        runtime: &Runtime,
+        domain: &DomainName,
+        kind: ModelKind,
+        entity: &ModelName,
+        checkpoint_owners: Option<super::super::state_assignment::CheckpointOwners>,
+    ) {
         runtime.publish_state_assignment(
             nervix_models::DomainNodeRef::node_in(domain.clone(), kind, entity.clone()),
             super::super::ScheduledStateAssignment {
@@ -1729,7 +1758,7 @@ mod tests {
                     schema_fingerprint: SchemaFingerprint::from_digest([4; 32]),
                     wasm_state_generations: Some(nervix_models::WasmStateGenerations::first()),
                 },
-                checkpoint_owners: None,
+                checkpoint_owners,
             },
         );
     }
@@ -2022,28 +2051,10 @@ mod tests {
     async fn a_running_cut_selects_an_inactive_windows_checkpoint_then_its_live_publication() {
         let dir = tempfile::tempdir().assured("state directory opens");
         let runtime = persisted_runtime(dir.path());
-        let local =
-            nervix_models::ClusterNodeName::parse("capture-node").assured("the node name is valid");
-        super::super::attach_loopback_cluster(&runtime, &local).await;
         let domain = DomainName::parse("orders").assured("domain is valid");
         let entity = ModelName::parse("window").assured("processor is valid");
         let kind = ModelKind::WindowProcessor;
-        runtime.publish_state_assignment(
-            nervix_models::DomainNodeRef::node_in(domain.clone(), kind, entity.clone()),
-            super::super::ScheduledStateAssignment {
-                checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
-                identity: super::super::ScheduledStateIdentity {
-                    inferencer_model: None,
-                    schema_fingerprint: SchemaFingerprint::from_digest([4; 32]),
-                    wasm_state_generations: None,
-                },
-                checkpoint_owners: Some(super::super::state_assignment::CheckpointOwners {
-                    primary: Some(local.clone()),
-                    executors: [local].into_iter().collect(),
-                    replicas: Default::default(),
-                }),
-            },
-        );
+        schedule_onto_this_node(&runtime, &domain, kind, &entity).await;
         let lifecycle = lifecycle_of(&domain, kind, &entity);
         let placement = RuntimeStatePlacement {
             checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
@@ -2393,7 +2404,7 @@ mod tests {
             .assured("state store is configured");
         let domain = DomainName::parse("orders").assured("domain is valid");
         let processor = ModelName::parse("accumulator").assured("processor is valid");
-        schedule(&runtime, &domain, ModelKind::WasmProcessor, &processor);
+        schedule_onto_this_node(&runtime, &domain, ModelKind::WasmProcessor, &processor).await;
         let scheduled = primaries([NodeRef::new(ModelKind::WasmProcessor, processor.clone())]);
         let lifecycle = lifecycle_of(&domain, ModelKind::WasmProcessor, &processor);
         store
@@ -2498,6 +2509,7 @@ mod tests {
                 "the staged section has room for the save"
             );
         }
+        runtime.shutdown().await;
     }
 
     #[nervix_primitives::test]

@@ -155,10 +155,10 @@ ownership. State the target contract and name any contradiction and the layer it
   stores a revision before it offers it to another node, and every copy it keeps for another node
   (a replica's checkpoint, a prepared handoff or forced recovery, a Kafka start offer or seed, an
   ingestor layout's projected checkpoint) lives in its state store. A copy crosses the interconnect
-  as a stream of bulk chunks, read from the store or from a save the sender already holds and
-  written to the receiver's store as each chunk arrives, so no side reserves memory for the whole
-  copy; only a node that decodes a copy, to run its unit or to project or apply it, reserves the
-  copy's exact size, once, before it reads the copy. [Cluster
+  as a stream of bulk chunks, read from the sender's store and written to the receiver's store as
+  each chunk arrives, so no side reserves memory for the whole copy; only a node that decodes a
+  copy, to run its unit or to project or apply it, reserves the copy's exact size, once, before it
+  reads the copy. [Cluster
   Interconnect](docs/src/interconnect.md#membership-consensus-and-bulk-transfer) owns the transfer.
 - The registry validates domains, references, schemas, branches, capabilities and execution
   contracts before a graph becomes active.
@@ -629,10 +629,10 @@ own contract.
 - Resource catalog, upload installation and replication, version resolution, binding validation,
   classification, pinning and loading, `REBIND RESOURCE` and HTTPS certificate installation.
   [Resource Versions And Bindings](docs/src/resource-versions.md)
-- Guest save contents, callback-completing checkpoints and held acknowledgements, local and replica
-  durability, generations and what advances them, ownership fencing and forced recovery,
-  coordinated, guest-requested and rejected-state resets, save/restore/reset ABI and rebinding.
-  [WASM State And Recovery](docs/src/wasm-state.md)
+- Guest save contents, the save that completes a callback and the acknowledgements it holds, the
+  save's copies on disk and replicas, generations and what advances them, ownership fencing and
+  forced recovery, coordinated, guest-requested and rejected-state resets, save/restore/reset ABI
+  and rebinding. [WASM State And Recovery](docs/src/wasm-state.md)
 - Per-branch inferencer `STATE` tensors, schema and model identity, publication after admitted
   batches, snapshot frame, cadence and bound, branch-incarnation restore, eviction, replicas,
   planned handoff, forced recovery, archive sections, rebinding and redeclaration, and recovery
@@ -1176,8 +1176,8 @@ apply throughout the transition.
   its archive section, its typed inspection, its external chaos coverage and its qualification
   ledger. [Data-Plane
   Concurrency](docs/src/data-plane-concurrency.md#periodically-snapshotted-branch-state) owns the
-  carrier; WASM guest state keeps the per-callback checkpoint [WASM State And
-  Recovery](docs/src/wasm-state.md) owns.
+  carrier. A WASM guest saves after every callback, and its newest save is such a generation, so no
+  message waits for a copy of it. [WASM State And Recovery](docs/src/wasm-state.md) owns the save.
 
 ### State inspection
 

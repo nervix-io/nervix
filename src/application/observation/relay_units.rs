@@ -2,7 +2,7 @@
 //!
 //! Layer: control plane.
 //!
-//! - **Owns.** Gathering DESCRIBE metrics and WASM checkpoint facts from every partition owner,
+//! - **Owns.** Gathering DESCRIBE metrics and WASM guest-state facts from every partition owner,
 //!   and a materialized relay's state from wherever each of its units is held.
 //! - **Depends on.** The schedule's unit placements, the runtime's local and remote materialized
 //!   reads, and the describe requests its parent module sends.

@@ -7,6 +7,8 @@
 
 #[path = "whole_nodes_turmoil/credential_reload.rs"]
 mod credential_reload;
+#[path = "whole_nodes_turmoil/guest_replica.rs"]
+mod guest_replica;
 #[path = "common/node_detection.rs"]
 mod node_detection;
 #[path = "common/presented_certificate.rs"]
@@ -464,6 +466,23 @@ fn whole_nodes_ignore_a_partitioned_former_owners_higher_checkpoint() {
 }
 
 #[test]
+fn whole_nodes_count_on_through_a_partition_of_a_guests_replica() {
+    Scenario {
+        name: "a WASM processor answers every row while its replica is partitioned",
+        fault_plan: "count rows of two branches in turn on a guest with one replica, partition \
+                     the replica until the schedule names none, repair it and keep counting until \
+                     it is a replica again and holds the newest saves, then crash the owner and \
+                     count on from the promoted replica",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::GuestReplica)
+    });
+}
+
+#[test]
 fn whole_nodes_forward_consumers_both_ways_between_two_full_nodes() {
     Scenario {
         name: "consumers forwarded both ways between two full nodes",
@@ -695,6 +714,7 @@ enum Check {
     ReplicaFreshness,
     RestartedOwnerHistory,
     FormerOwnerHistory,
+    GuestReplica,
     BranchFollowing,
     CredentialReload,
     FilteredStateTable,
@@ -919,6 +939,10 @@ impl Fixture {
             fs::write(resource_dir.join("content.bin"), vec![b'r'; 1024 * 1024])
                 .assured("the resource fixture content is written");
         }
+        if check == Check::GuestReplica {
+            guest_replica::stage_guest(&resource_dir)
+                .assured("the guest is written into its resource directory");
+        }
         if check == Check::Placement {
             self.fault.hold_node_record_announcement(
                 NODES[2].parse().assured("the simulated joiner is named"),
@@ -995,6 +1019,7 @@ impl Fixture {
             | Check::ReplicaFreshness
             | Check::RestartedOwnerHistory
             | Check::FormerOwnerHistory
+            | Check::GuestReplica
             | Check::OneWayLoss(_)
             | Check::Barrier(_)
             | Check::BranchFollowing
@@ -1096,6 +1121,17 @@ impl Fixture {
             settings.runtime.data_plane = nervix_models::DataPlaneSettings::resolve(
                 nervix_models::DataPlaneSettingOverrides {
                     replication_poll: Some(Duration::from_secs(3600)),
+                    ..Default::default()
+                },
+            )
+            .map_err(|report| io::Error::other(report.into_error()))?;
+        }
+        if check == Check::GuestReplica {
+            // The engine's preemption quantum passes in real time. Within the scenario it never
+            // does, so a guest call yields at the same points in both runs of a seed.
+            settings.runtime.data_plane = nervix_models::DataPlaneSettings::resolve(
+                nervix_models::DataPlaneSettingOverrides {
+                    wasm_epoch_tick_interval: Some(Duration::from_secs(3600)),
                     ..Default::default()
                 },
             )
@@ -1238,6 +1274,16 @@ async fn exercise(
         Check::FormerOwnerHistory => {
             return former_owner_history_plan(trace, [&first, &second, &third], &faults, &leader)
                 .await;
+        }
+        Check::GuestReplica => {
+            return guest_replica::guest_replica_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &leader,
+                &resource_dir,
+            )
+            .await;
         }
         Check::OneWayLoss(target) => {
             return one_way_loss_plan(

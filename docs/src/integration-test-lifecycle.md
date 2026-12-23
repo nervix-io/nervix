@@ -901,18 +901,15 @@ waits three seconds, so the relay needs a minute to deliver them. An unacknowled
 same rows finishes within seconds and leaves most of them queued past the console's wait.
 
 The fixture of guest saves above the bulk budget feeds its WASM processor from a Kafka ingestor in
-`MODE ACK SEQUENTIAL`, and every input ends with a 40 MiB guest checkpoint that the processor's
-replica confirms before the ingestor reads the next input. Every wait that follows published input
-covers at least one such checkpoint, and a wait for a sent-message total up to two in sequence. A
-checkpoint has no deadline of its own and waits for its replica for as long as the replica lives, so
-these waits are bounded at 300 seconds: on a loaded runner, two checkpoints outlasted the former
-120-second bound of a sent-message total. A sent total counts the inputs the ingestor sent, not the
-ones the guest has saved, so before its first cut the fixture waits until both branches have
-committed the save of their third input, every replica has confirmed it and no checkpoint has
-failed. No cut then drains an input still on its way. It then holds the next guest checkpoint
-before its save across the source domain's three cuts. A cut that asked a guest to save again would
-stall on that checkpoint, so the fixture shows that every cut archives the saves the branches
-committed.
+`MODE ACK SEQUENTIAL`, and every input ends with a 40 MiB guest save in the owner's memory. The disk
+writes and replica copies of earlier saves share the runner's CPU, memory and disk with the input
+that follows them, so every wait after published input is bounded at 300 seconds. A sent total
+counts the inputs the ingestor sent, not the ones the guest has saved, so before its first cut the
+fixture waits until both branches have published the save of their third input. No cut then drains
+an input still on its way. Runtime snapshots fail to reach stable storage on every node from before
+that third input until the source domain's last cut, so its saves are in the owners' memory alone
+and every cut can take them only from there. After the cuts both branches are still at their third
+revision: a cut that asked a guest to save again would have published another.
 
 The large materialized restore fixture prepares its rows through an acknowledged client producer.
 One round has a 120-second budget and one in-flight batch, including explicit replays of reported

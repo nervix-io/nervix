@@ -51,9 +51,10 @@ BACKUP CLUSTER TO './cluster-config.nvxb' WITHOUT STATE;
 - `WITHOUT RESOURCES` preserves logical resource labels and all catalog metadata, including
   checksums and sizes. It omits the version bytes.
 - `WITHOUT STATE` omits runtime state, retains configuration and labels, and takes no domain mutation lease.
-- `WITHOUT PAUSE` includes published runtime checkpoints without pausing a running domain. Its
-  state and configuration need not be from one quiesced cut, and a window restored from it
-  continues as after a crash, without the rows it confirmed after the copy it had published.
+- `WITHOUT PAUSE` includes the state each branch published last, a WASM guest's newest save
+  included, without pausing a running domain. Its state and configuration need not be from one
+  quiesced cut, and a window restored from it continues as after a crash, without the rows it
+  confirmed after the copy it had published.
 - `TIMEOUT <duration>` bounds each running domain's cut, from the wait for its mutation lease
   through its owners' staging, the cluster's application of the cut's pause included; the resume
   that follows is not bounded. It is valid with the normal quiesced capture, and without it the cut

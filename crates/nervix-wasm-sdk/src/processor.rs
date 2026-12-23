@@ -60,9 +60,10 @@ pub trait Processor: Sized {
     /// envelopes the processor has not emitted, and [`TimeoutHandle`]s belong to the live instance
     /// and mean nothing to one created later.
     ///
-    /// Return an error when the state cannot be serialized: the host reports the failed save and
-    /// keeps the state saved last. As from every callback, [`GuestError::failed`] also latches the
-    /// instance into error state. The default saves the empty state of a stateless processor.
+    /// Return an error when the state cannot be serialized: the host reports the failed save,
+    /// refuses the inputs the callback decided, and starts the branch's next instance from the
+    /// state saved last. As from every callback, [`GuestError::failed`] also latches this instance
+    /// into error state. The default saves the empty state of a stateless processor.
     fn save_state(&self) -> Result<Vec<u8>, GuestError> {
         Ok(Vec::new())
     }

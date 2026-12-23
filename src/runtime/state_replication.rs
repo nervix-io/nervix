@@ -2092,7 +2092,7 @@ impl Runtime {
 
     /// What the live state `state` publishes for `placement` when its revision is after
     /// `after_lsm`, encoded from its current generation. Materialized state travels as a sealed
-    /// stream and guest saves are already held, so neither has one.
+    /// stream and a guest's save is copied as the bytes the guest returned, so neither has one.
     async fn live_state_snapshot(
         &self,
         placement: &RuntimeStatePlacement,
