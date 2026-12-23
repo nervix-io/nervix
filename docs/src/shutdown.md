@@ -1602,8 +1602,8 @@ client as it stops, within that client's own declared deadlines, and a source wh
 answer costs the stop that wait once rather than once for each unit.
 
 Once every domain has stopped, runtime teardown tells the snapshot task of every deduplicator,
-window, stateful inferencer and reorderer branch that is still waiting for its branch, one no domain
-stop ended, to write what that
+window, stateful inferencer, reorderer and WASM processor branch that is still waiting for its
+branch, one no domain stop ended, to write what that
 branch published last, and every checkpoint writer no domain stop told to make its last write, and
 waits for all of them. A snapshot task and a checkpoint writer hold the runtime and its storage,
 so these waits, the domain's and this one, are what keep the node database from being released
@@ -1636,6 +1636,12 @@ Closing a Kafka offset replica task also cancels its pending revision request or
 stream immediately. A partially received or cancelled conversion never publishes a checkpoint or
 acknowledges its revision. Native conversion checks cancellation between entries and before
 publication; the replica's assignment token still fences installation if ownership changed.
+
+A replica task of any other state finishes the round it is in before it ends, so it still takes the
+copies a live owner is sending it. An owner that is gone holds up no stop: once membership drops it,
+every request to it ends, the opening of a copy's stream included, and a task that was told to stop
+does not wait for the owner's return, as [Liveness And
+Deadlines](./interconnect.md#liveness-and-deadlines) describes.
 
 Consensus stops Raft and then waits for its storage to reach an idle barrier, which proves every
 earlier durable write has returned and released the store, before its dedicated database handle is

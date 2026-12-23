@@ -1325,7 +1325,9 @@ ping goes unanswered for a quarter of it, and each node probes every peer's appl
 the same committed policy, as [Application Health And
 Availability](#application-health-and-availability) describes. A connection that closes fails every
 stream it carried. Membership decides that a peer left: a typed request that requires a live target
-ends as `TargetLeft` when its target leaves the published live set, and a departed or replaced owner
+ends as `TargetLeft` when its target leaves the published live set, and so does the opening of a
+stream, whether it still waits for a connection, a stream slot or the peer's answer. A stream that
+opened ends with its connection. A departed or replaced owner
 is replaced by failover, whose route change ends the deliveries and streams that named it, including
 a delivery still asking that owner what became of its batch once this node's own probes cannot reach
 the owner ([Cancellation And Branch Changes](#cancellation-and-branch-changes)). A
@@ -1436,8 +1438,8 @@ peer will take it.
 | The peer sent a GOAWAY, so its connection refuses new requests until it closes | Yes | That connection closing and a new one, which the link announces; until it closes, the retry back-off |
 | A full pool on this node (`ConnectionCapacityExhausted`) or a full queue the peer reports | Yes | Room in the pool or the queue, which nothing announces to the sender: the retry back-off |
 | A peer that has not registered the request's handler yet, or that is stopping (`HandlerNotRegistered`, `MemoryBudgetClosed`, `ExecutionPoolClosed`, or a stream opening it refused with 503) | Yes | The handler's registration, which nothing announces: the retry back-off; a stopping peer's connection then closes, which the link announces |
-| No connection to the member | Not a failure | The request waits for a stream inside the transport until a connection exists |
-| The member left (`TargetLeft`) | No | Membership ends the retries of a request that requires a live target |
+| No connection to the member | Not a failure | The request waits for a stream inside the transport until a connection exists or the member leaves |
+| The member left (`TargetLeft`) | No | Membership ends the retries of a request that requires a live target; a caller that still needs the answer then waits for the member's return, `Transport::target_returned`, and starts them again |
 | A newer run of the member, or a stale route (`PeerProcessChanged`) | No | The run's end, `Transport::peer_run_ended`, ends the retries of a request addressed to that run |
 | This node's transport stopped (`ShuttingDown`) | No | Nothing: the retries end |
 | The deadline the caller named passed (`DeadlinePassed`) | No | Nothing: the caller's deadline ends them |
@@ -2830,7 +2832,10 @@ reads, admits and hashes a large state before it answers costs the replica laten
 round. A selected checkpoint's bulk stream waits for its chunks the same way. A replica's request
 that fails on the way is sent again at once when a new connection to the owner exists, with no
 timer while none does, and after the shared back-off while the connection that carried the failure
-stays; the owner leaving, its run ending or a failure no later send avoids ends it. A
+stays; a failure no later send avoids ends it. A request whose owner leaves the live set is sent
+again once membership lists the owner as live again: an owner that offered nothing meanwhile offers
+nothing when it returns, so nothing else would have the replica ask again. The stop of the replica's
+task ends that wait, and an assignment that names another owner cancels the task. A
 branch-aggregated replica uses the same checkpoint operation, and fetches a checkpoint the owner's
 offer describes whole without describing it first. Replica request diagnostics retain
 the typed transport cause beneath the target and placement context, so a departed owner can be

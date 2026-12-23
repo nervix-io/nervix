@@ -753,6 +753,7 @@ impl Runtime {
         let placement = offsets.placement().clone();
         let runtime = self.clone();
         let mut shutdown_rx = shutdown_tx.subscribe();
+        let stop = shutdown_rx.clone();
         Some(nervix_primitives::task::spawn(async move {
             let offsets = state.read();
             runtime.say_ready_if_declined(&primary_node, &placement);
@@ -781,6 +782,7 @@ impl Runtime {
                     synchronized = runtime
                         .until_owner_answers::<nervix_interconnect::DescribeKafkaOffsets, _, _, _, _>(
                             &primary_node,
+                            &stop,
                             || runtime.sync_kafka_offsets_from(&primary_node, &state, after),
                         ) => synchronized,
                 };
@@ -820,9 +822,9 @@ impl Runtime {
     ///
     /// The task retains the entity's lifecycle handle and owns everything it learns of the
     /// entity's branch checkpoints, so each round asks the owner only what changed since the
-    /// previous one. It runs a round when it starts, when the owner announces a checkpoint, and
-    /// once every replication poll interval, which catches up a checkpoint whose announcement was
-    /// lost.
+    /// previous one. It runs a round when it starts and when the owner offers a checkpoint or what
+    /// changed among the entity's branches. A round whose owner leaves goes on once the owner is
+    /// back, so it still reaches everything the owner holds.
     pub(in crate::runtime) fn spawn_branch_state_replica_poll_task(
         &self,
         shutdown_tx: &watch::Sender<bool>,
@@ -855,7 +857,7 @@ impl Runtime {
                 warn!(error = %format_args!("{error:#}"), "failed to read the stored replicated branch lifecycle");
             }
             runtime.say_ready_if_declined(&primary_node, &branch_lru);
-            let owner = RemoteStateOwner::new(runtime.clone(), primary_node);
+            let owner = RemoteStateOwner::new(runtime.clone(), primary_node, shutdown_rx.clone());
             let mut checkpoints = ReplicaBranchCheckpoints::default();
             let mut initial_sync_pending = true;
             loop {
@@ -919,6 +921,7 @@ impl Runtime {
                 let installed = runtime
                     .until_owner_answers::<nervix_interconnect::StateSyncRequest, _, _, _, _>(
                         &primary_node,
+                        &shutdown_rx,
                         || {
                             runtime.install_materialized_snapshot_from(
                                 &primary_node,
@@ -992,6 +995,7 @@ impl Runtime {
                     Some(offered) if nervix_models::CheckpointRevision::new(offered.lineage, offered.lsm) > after => runtime
                         .until_owner_answers::<nervix_interconnect::StateSyncRequest, _, _, _, _>(
                             &primary_node,
+                            &shutdown_rx,
                             || {
                                 runtime.fetch_state_checkpoint_charged(
                                     &runtime.inner.executor,
@@ -1007,6 +1011,7 @@ impl Runtime {
                     Some(_) | None => runtime
                         .until_owner_answers::<nervix_interconnect::StateSyncRequest, _, _, _, _>(
                             &primary_node,
+                            &shutdown_rx,
                             || {
                                 runtime.request_state_snapshot_with_deadline(
                                     &primary_node,

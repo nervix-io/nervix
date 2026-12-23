@@ -14,8 +14,8 @@
     nervix_lint,
     nervix::context(
         recurring,
-        reason = "a replica task's catch-up round runs every replication poll interval and on \
-                  every announcement that wakes the task"
+        reason = "a replica task's catch-up round runs on every offer of the owner that wakes the \
+                  task"
     )
 )]
 
@@ -72,15 +72,26 @@ pub(in crate::runtime) trait StateOwner: Send + Sync {
     ) -> impl Future<Output = error_stack::Result<OwnerCheckpointListing, StateReplicationError>> + Send;
 }
 
-/// The owner of a replicated state, asked over the interconnect with a deadline for each answer.
+/// The owner of a replicated state on another node, as a replica task asks it over the
+/// interconnect: until it answers, or until the task is told to stop while the owner is away.
 pub(in crate::runtime) struct RemoteStateOwner {
     runtime: Runtime,
     node: ClusterNodeName,
+    /// Turns true once the replica task is told to stop.
+    stop: watch::Receiver<bool>,
 }
 
 impl RemoteStateOwner {
-    pub(in crate::runtime) fn new(runtime: Runtime, node: ClusterNodeName) -> Self {
-        Self { runtime, node }
+    pub(in crate::runtime) fn new(
+        runtime: Runtime,
+        node: ClusterNodeName,
+        stop: watch::Receiver<bool>,
+    ) -> Self {
+        Self {
+            runtime,
+            node,
+            stop,
+        }
     }
 }
 
@@ -97,6 +108,7 @@ impl StateOwner for RemoteStateOwner {
         self.runtime
             .until_owner_answers::<nervix_interconnect::StateSyncRequest, _, _, _, _>(
                 &self.node,
+                &self.stop,
                 || {
                     self.runtime
                         .request_state_sync_with_deadline(&self.node, placement, after, None)
@@ -116,6 +128,7 @@ impl StateOwner for RemoteStateOwner {
         self.runtime
             .until_owner_answers::<nervix_interconnect::StateSyncRequest, _, _, _, _>(
                 &self.node,
+                &self.stop,
                 || {
                     self.runtime
                         .request_state_snapshot_with_deadline(&self.node, placement, after, None)
@@ -143,9 +156,13 @@ impl StateOwner for RemoteStateOwner {
             lifecycle: lifecycle.to_remote(),
             after,
         };
-        let response = dispatcher
-            .retry::<BranchCheckpointListingRequest>(&self.node)
-            .until_answered(|| dispatcher.request(&self.node, request.clone()))
+        let response = self
+            .runtime
+            .until_owner_answers::<BranchCheckpointListingRequest, _, _, _, _>(
+                &self.node,
+                &self.stop,
+                || dispatcher.request(&self.node, request.clone()),
+            )
             .await
             .change_context_lazy(request_failed)?;
         let listing = response.result.map_err(|failure| {

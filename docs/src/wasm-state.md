@@ -419,10 +419,11 @@ memory that backs it.
 
 Lifecycle, catalog and checkpoint requests each wait for the owner's answer, time waiting for
 transport capacity included, for as long as the owner and its connection live, and one that fails on
-the way is sent again when the connection to the owner returns. The replica installs a revision
-newer than the one it holds, synchronizes its storage, and only then reports it; a replica that
-already holds the offered revision or a newer one reports what it holds, so a lost report is
-replaced by the next offer. A node without stable storage reports nothing.
+the way is sent again when the connection to the owner returns. One whose owner leaves the cluster's
+live set is sent again once the owner is back, unless the replica's task stops first. The replica
+installs a revision newer than the one it holds, synchronizes its storage, and only then reports it;
+a replica that already holds the offered revision or a newer one reports what it holds, so a lost
+report is replaced by the next offer. A node without stable storage reports nothing.
 
 A replica compares revisions of one lifetime only. A reset starts a lifetime whose revisions begin
 again at one, so the replica copies the new lifetime's first save, however many saves of the ended

@@ -2229,6 +2229,9 @@ A round runs when the task starts and when the owner offers a checkpoint or what
 entity's branches. It synchronizes the lifecycle, reads the catalog's changes, and looks only at the
 branches that changed, that the lifecycle names for the first time, that the owner announced, or
 whose earlier step failed.
+A request of the round whose owner leaves the live set waits for the owner's return, which
+membership announces, and is sent again, so the round still reaches everything the owner holds. The
+task's stop ends that wait and with it the round.
 
 The owner offers what changed among an entity's branches through one task for the entity, woken by
 every change of its catalog. It offers each replica that takes the entity's offers the newest
