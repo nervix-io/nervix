@@ -315,6 +315,13 @@
           "run": ["stopped-requests", "--nodes", "3"]
         },
         {
+          "id": "stopped-confirmations",
+          "shard": 7,
+          "budget_minutes": 12,
+          "note": "domain STOPs whose deliveries another node acknowledges to the source over a slow link",
+          "run": ["stopped-confirmations", "--nodes", "3"]
+        },
+        {
           "id": "iceberg-commit-drop-1",
           "shard": 15,
           "budget_minutes": 8,
