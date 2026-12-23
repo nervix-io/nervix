@@ -722,9 +722,9 @@ expression-only SQS FIFO groups. A deduplicator Model carries its named key sche
 construction, an inferencer Model its state schema, `INITIALIZE` and `SAVE` records and the
 `INPUTS` bindings that read a state field, and a call of `SUM`, `AVG`, `sum` or `mean` and a
 `JSON_VALUE` or `TRY_JSON_VALUE` read the result type it wrote, if any. The dedicated database
-owns exactly four current keyspaces: `raft_523bf76f0004386d_logs`,
-`raft_523bf76f0004386d_meta`, `raft_523bf76f0004386d_state` and
-`raft_523bf76f0004386d_snapshots`, named by the stored-shape marker `523bf76f0004386d` ([Keyspace
+owns exactly four current keyspaces: `raft_effe5edeec0bb79c_logs`,
+`raft_effe5edeec0bb79c_meta`, `raft_effe5edeec0bb79c_state` and
+`raft_effe5edeec0bb79c_snapshots`, named by the stored-shape marker `effe5edeec0bb79c` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -759,7 +759,8 @@ sets and removes keys, an `ALTER INGESTOR` or `ALTER EMITTER` operation that
 changes one part of its entity's body (`SET RATE LIMIT` and `DROP RATE LIMIT` among them), an envelope clause or the properties, one part of a
 construction where it stands, or a list of error arms, including the typed `payload` expression scope and a
 `RESET WASM PROCESSOR ... STATE` that names its processor and scope and takes its domain from
-the transaction, as the step effect and commit plan step keep it too. The database also stores
+the transaction, as the step effect and commit plan step keep it too. That shape has a form for
+every statement, a `SYNC` included, although no transaction queues one. The database also stores
 committed node records under record-family tag `C`, each with the revision that committed it, its
 incarnation-bound capacity claim, including transport, DNS, database (each database's open-file limit included), consensus, engine, connector
 host, membership, CPU permit, runtime, shutdown, operational (trace export and web console pacing included) and listener capacities, its detected properties and its tags. The boxed node record
