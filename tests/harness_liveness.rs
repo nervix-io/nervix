@@ -3,8 +3,8 @@
 //! Outside the layer order: a harness test crate.
 //!
 //! - **Owns.** Registration of the focused node-liveness, readiness-history, node-startup,
-//!   node-stop, phase-deadline, status-request, port-pool, node-bound address, process-cluster
-//!   convergence, cluster-teardown, scenario-phase, suite-watchdog, Redis-client, HTTP-receiver,
+//!   node-stop, phase-deadline, status-request, port-pool, node-bound address, mock Kafka cluster,
+//!   process-cluster convergence, cluster-teardown, scenario-phase, suite-watchdog, Redis-client, HTTP-receiver,
 //!   Iceberg-catalog-gate, SQS-answer-script, backup phase, snapshot receive memory, materialized-state diagnostic, gRPC-receiver, NATS-observer, runner-lag,
 //!   runner-offload, Syslog TLS sender, server-executable, stallable-TCP-proxy, unaccepted-address,
 //!   process-observation, thread-stack, process-program, process-report, WebSocket close-reply, console-connection and WebSocket peer regressions
@@ -21,7 +21,7 @@
 //!   the step a running scenario publishes, and the run slots each scenario suite takes from the
 //!   CPUs the sizing owner grants it.
 //! - **Depends on.** The node-liveness, node-startup, node-stop, phase-deadline, status-request,
-//!   port-pool, node-bound address, process-cluster convergence, cluster-teardown, scenario-phase,
+//!   port-pool, node-bound address, mock Kafka cluster, process-cluster convergence, cluster-teardown, scenario-phase,
 //!   suite-watchdog, Redis-client, HTTP-receiver, Iceberg-catalog-gate, SQS-answer-script, backup phase, snapshot receive memory, gRPC-receiver,
 //!   NATS-observer, runner-lag, runner-offload, Syslog TLS sender, server-executable, stallable-TCP-proxy,
 //!   unaccepted-address, process-observation, thread-stack, process-program, process-report, WebSocket close-reply,
@@ -74,6 +74,10 @@ mod byte_pace_tests;
 mod paced_connection;
 #[path = "common/cluster/paced_connection_tests.rs"]
 mod paced_connection_tests;
+#[path = "common/cluster/paced_upstream.rs"]
+mod paced_upstream;
+#[path = "common/cluster/paced_upstream_tests.rs"]
+mod paced_upstream_tests;
 
 #[path = "common/backup_phase.rs"]
 mod backup_phase;
@@ -103,6 +107,10 @@ mod http_receiver;
 mod iceberg_catalog_gate;
 #[path = "common/iceberg_catalog_gate_tests.rs"]
 mod iceberg_catalog_gate_tests;
+#[path = "common/kafka_mock_cluster.rs"]
+mod kafka_mock_cluster;
+#[path = "common/kafka_mock_cluster_tests.rs"]
+mod kafka_mock_cluster_tests;
 #[path = "common/materialized_state_diagnostics.rs"]
 mod materialized_state_diagnostics;
 #[path = "common/materialized_state_diagnostics_tests.rs"]
@@ -306,7 +314,8 @@ mod tests {
         },
         phase_deadline::{BeforeDeadline, PhaseDeadline},
         port_pool::{
-            PORT_DRAW_LIMIT, PortPoolError, next_port, next_ports, release_test_ports, reserve,
+            PORT_DRAW_LIMIT, PortClaim, PortPoolError, next_port, next_ports, release_test_ports,
+            reserve,
         },
         process_cluster_convergence::{
             ClusterConvergence, ConvergenceError, Divergence, PeerReachability,
@@ -5311,7 +5320,7 @@ mod tests {
     /// Ports the port-pool regressions draw. Nothing binds them, and they sit below the ephemeral
     /// range, so they cannot collide with the loopback ports the stand-in nodes above take from
     /// the operating system. Each regression draws its own so they can run side by side.
-    const POOL_REGRESSION_PORTS: [u16; 6] = [1_024, 1_025, 1_026, 1_027, 1_028, 1_029];
+    const POOL_REGRESSION_PORTS: [u16; 7] = [1_024, 1_025, 1_026, 1_027, 1_028, 1_029, 1_030];
 
     /// The draw limit as a number of draws a regression counts.
     fn draw_limit() -> usize {
@@ -5434,6 +5443,34 @@ mod tests {
             vec![extra]
         );
         release_test_ports(&[extra]);
+    }
+
+    #[test]
+    fn a_claimed_port_is_held_until_its_claim_is_dropped() {
+        let [_, _, _, _, _, claimed, ..] = POOL_REGRESSION_PORTS;
+        let claim = PortClaim::of(claimed);
+        assert!(claim.is_some(), "a port nothing holds is claimed at once");
+
+        // The refused claim leaves the port with the one that holds it.
+        assert!(PortClaim::of(claimed).is_none());
+        assert!(
+            matches!(
+                reserve(1, || Ok(claimed)),
+                Err(PortPoolError::Exhausted { .. })
+            ),
+            "a claimed port cannot be drawn"
+        );
+
+        drop(claim);
+        assert_eq!(
+            reserve(1, || Ok(claimed)).assured("a port whose claim is gone is drawn again"),
+            vec![claimed]
+        );
+        assert!(
+            PortClaim::of(claimed).is_none(),
+            "a drawn port cannot be claimed"
+        );
+        release_test_ports(&[claimed]);
     }
 
     #[test]

@@ -139,9 +139,11 @@ A panic in a task the client runs for the session, such as its exchange reader, 
 restore's feeder, or a follower that restores subscriptions, consumers, producers or a clock,
 poisons the session. Every call waiting on the session, the events waits included, and every later
 call on it fails with `ClientError::Fatal`, which names the task, and `Client::poisoned_by` reports
-it. The client never ends the process and installs no panic hook; a panic in a call the application
-itself awaits keeps unwinding into the application, as Rust panics do. A fatal failure is never
-expected, because it is a defect in the client: stop the process once one is reported. The [host
+it. A producer refuses a new batch with `ProducerError::Fatal`, which has that failure beneath it,
+and still hands out the outcome of each batch it already held. The client never ends the process and
+installs no panic hook; a panic in a call the application itself awaits keeps unwinding into the
+application, as Rust panics do. A fatal failure is never expected, because it is a defect in the
+client: stop the process once one is reported. The [host
 bindings](./client-host-bindings.md#fatal-client-errors) poison a session the same way.
 
 `ConnectOptions` also owns `retry_backoff` and `retry_max_backoff` (100 ms and 1 s by default),
@@ -591,6 +593,10 @@ waiting to be restored, and the next read tries again. Only `ClientError::Sessio
 stream: the session ended and the client knows no server to open another on, as happens to a
 client built with `Client::from_channel` that has not been redirected.
 
+A read may be dropped at any time, for example when another branch of a `select!` completes first,
+and so may any other call. A session such a call had already opened is still restored completely:
+the client goes on to open every subscription, clock, producer and consumer it holds there.
+
 ## Producers
 
 `Client::open_ingestor(domain, ingestor, expected_fields, limits)` attaches a producer to a
@@ -652,23 +658,29 @@ future never loses the batch or its outcome: `pending_submissions()` lists every
 producer holds with its outcome once it has one, `rejoin` resumes the wait without sending the batch
 again, and `release` lets go of a submission and its credit.
 
-The client sends a batch again only when the server refused it temporarily, as `Suspended` or
-`Busy`, after the ingestor's declared backoff, and it waits while the producer's admission is
-suspended. It never replays a batch that failed or whose outcome is unknown. A batch that was sent
-when the session ended is reported as `OutcomeUnknown` with `SubmissionUncertainty::SessionLost`,
-and one still waiting to be sent as not admitted. `Producer::admission()` tells whether batches are
-admitted now and `Producer::end()` how the producer ended: `Closed`, `Ended` with the server's
-reason, or `ReopenRequired`. The same handle restores an attachment after reconnect only when the
-domain generation, endpoint contract, schema, policy and credit grant still match. `connection()`
-reports active, interrupted, restoring, reopen required or closed. A restoration the session
-refuses for now stays restoring and waits as a subscription's does: for the server's announcement
-when the refusal says one follows, for another of its requests to be answered when the session had
-too many in flight, and otherwise for a declared retry of the restoration backoff; closing the
-producer ends that wait at once. A changed or removed endpoint
-requires the application to open another producer. `close` takes the producer by reference and
-releases its attachment from a task of its own, so a caller that stops waiting still releases it;
-a second close, or a close while the producer waits to be restored, returns at once. Dropping a
-producer closes it without waiting.
+The producer keeps a batch until the server admits it. While admission is suspended the batch waits,
+and one the server refused as `Suspended`, `Busy` or `Draining` is sent again after the ingestor's
+declared backoff. When the attachment ends first, because the session was lost, the ingestor moved
+to another node or its node stopped, the producer sends the batch on its next attachment. The client
+restores the session for such a batch by itself, without another call, and this wait has no limit of
+its own. `NotAdmitted` therefore reports a batch the server cannot take as it is, `InvalidBatch` or
+`CreditExceeded`, or a batch whose producer ended before the server took it, `ProducerEnded`: the
+application closed or dropped the producer, it needs a new open, the client knows no server to
+restore the session on, or a fatal failure of the client ended the session, which the outcome's
+message then names. The client never replays a batch that failed or whose outcome is unknown. A
+batch that was sent when the session ended, also through a fatal failure, is reported as
+`OutcomeUnknown` with `SubmissionUncertainty::SessionLost`. `Producer::admission()` tells whether
+batches are admitted now and `Producer::end()` how the producer ended: `Closed`, `Ended` with the
+server's reason, or `ReopenRequired`. The same handle restores an attachment after reconnect only
+when the domain generation, endpoint contract, schema, policy and credit grant still match.
+`connection()` reports active, interrupted, restoring, reopen required or closed. A restoration the
+session refuses for now stays restoring and waits as a subscription's does: for the server's
+announcement when the refusal says one follows, for another of its requests to be answered when the
+session had too many in flight, and otherwise for a declared retry of the restoration backoff;
+closing the producer ends that wait at once. A changed or removed endpoint requires the application
+to open another producer. `close` takes the producer by reference and releases its attachment from a
+task of its own, so a caller that stops waiting still releases it; a second close, or a close while
+the producer waits to be restored, returns at once. Dropping a producer closes it without waiting.
 
 ## Emitter Consumers
 

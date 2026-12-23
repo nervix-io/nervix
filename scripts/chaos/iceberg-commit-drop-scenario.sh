@@ -160,7 +160,7 @@ iceberg_drop_storage() {
     local command="$2"
     local host="$3"
     "${script_dir}/storage-faults.sh" "${command}" --run-id "${run_id}" \
-        --image "${tool_image_ids[storage]}" --directory "${staging_dir}" --name "${host}" \
+        --image "${tool_image_ids[storage]}" --directory "${storage_dir}" --name "${host}" \
         --output "${case_dir}/storage-${command}.txt"
 }
 

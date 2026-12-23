@@ -549,7 +549,9 @@ takes unscaled words in native byte order, which `nx_decimal_words` writes from 
 A submission owns credit until its outcome is taken with `nx_producer_rejoin` or released with
 `nx_producer_release`. Cancelling a rejoin leaves that submission pending; use its original
 identity to wait again. Inspect Completed, NotAdmitted, ProcessingFailed and OutcomeUnknown as
-different classes, with their typed causes (B-14).
+different classes, with their typed causes (B-14). A submission that was not sent when its session
+ended stays with its producer, which reopens the session for it without another call and sends it
+there.
 
 ```c
 {{#include ../../tests/client_conformance/c/suite/contract.h:pending_rejoin}}

@@ -71,6 +71,8 @@ the same handle again to recover an uncertain, cancelled or expired attempt. Ses
 subscription and clock commands have no durable outcome identity: a repeat can be refused after
 the first took effect, so the application inspects its state or events. Cancelling a producer
 outcome wait leaves its submission with the producer; releasing a delivery never settles it.
+Cancelling a call that has just reopened the session leaves the session's restoration running, so
+every subscription, clock, producer and consumer the session held is opened there again.
 The endpoint distinctions are specified in
 [Client Ingestors And Emitters](client-io-architecture.md#completion-attempts-and-replay).
 
@@ -188,7 +190,7 @@ and the exchange then ends every request waiting on it with the fatal failure.
 | Python | `FatalError`, from any method or getter. |
 | Ruby | `FatalError`, from any method; a panic in work run without the GVL never crosses Ruby's C frames. |
 | JVM | `FatalException`, from any native call; a panic in JNI's own part of a call throws it too. |
-| Rust | `ClientError::Fatal` for every waiting and later call. A panic in a call the application itself awaits keeps unwinding into the application, as Rust panics do. |
+| Rust | `ClientError::Fatal` for every waiting and later call, beneath `ProducerError::Fatal` where a producer is handed a batch. A batch the producer already held gets its outcome: not admitted when it was never sent, unknown when it was sent. A panic in a call the application itself awaits keeps unwinding into the application, as Rust panics do. |
 
 A call on a value that belongs to no session, such as a batch the application built, fails with
 the fatal kind and poisons nothing. Nothing is installed process-wide: no binding sets a panic hook

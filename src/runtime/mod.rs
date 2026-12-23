@@ -806,7 +806,7 @@ use vm_compile::{
     compile_message_error_condition, compile_message_error_set_program,
     compile_processor_output_filter_map_program, compile_reorderer_program,
     compile_scoped_filter_program, compile_wasm_output_filter_map_program,
-    compiled_message_error_sites, evaluate_constant_expression_vm, lower_constant_expression_vm,
+    compiled_message_error_sites, evaluate_constant_expression_vm,
     referenced_materialized_stream_bindings, relay_schema_for_routing, runtime_udf_compile_options,
     runtime_udf_signatures,
 };

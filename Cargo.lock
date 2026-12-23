@@ -7022,6 +7022,7 @@ dependencies = [
  "flatbuffers",
  "h2",
  "http-body",
+ "hyper",
  "hyper-util",
  "indexmap 2.14.2",
  "meticulous",

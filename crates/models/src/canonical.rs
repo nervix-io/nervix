@@ -2862,7 +2862,9 @@ fn inference_mapping_items(
         .iter()
         .map(|mapping| {
             let source = match &mapping.source {
-                InferencerInputSource::Expression(expression) => expression_to_plexus(expression)?,
+                InferencerInputSource::Expression(expression) => {
+                    model_input_expression_to_plexus(expression)?
+                }
                 InferencerInputSource::State(field) => {
                     format!("state.{}", NamePosition::Qualified.spell(field.as_str()))
                 }
@@ -2874,6 +2876,18 @@ fn inference_mapping_items(
             ))
         })
         .collect()
+}
+
+/// An ordinary model input as written. `INPUTS` reads a leading `state.<field>` as the whole value,
+/// so an expression that begins with one keeps parentheses around it.
+fn model_input_expression_to_plexus(
+    expression: &Expression,
+) -> error_stack::Result<String, CanonicalPlexusError> {
+    let text = expression_to_plexus(expression)?;
+    if text.starts_with("state.") {
+        return Ok(format!("({text})"));
+    }
+    Ok(text)
 }
 
 fn inference_output_schema_items(

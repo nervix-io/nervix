@@ -565,8 +565,10 @@ wait.
 {{#include ../../tests/client_conformance/python/suite/cluster/test_producers.py:credit}}
 ```
 
-A batch submitted before its session was lost has an unknown outcome: the session restores the
-producer, never sends the batch again, and leaves the decision to you.
+A batch that was sent and had no outcome when its session was lost has an unknown outcome: the
+session restores the producer, never sends the batch again, and leaves the decision to you. A batch
+that was not sent yet, such as one that waits while admission is suspended, stays with its producer.
+The session reopens for it without another call and sends it there.
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_producers.py:outcome_unknown}}
