@@ -1053,11 +1053,11 @@ runs on a timer, so a node where nothing changes scans nothing. A round runs:
   whatever the outcome, because what nothing retains any more can then lie anywhere in the
   domain's restored namespaces;
 - as a targeted reclamation when the last hold on a checkpoint chunk set is released, as when a
-  receive, a prepared handoff or forced recovery, or a copy offered to another node ends. It removes
-  exactly those chunk sets, each only where it lies in its domain's active namespace, nothing holds
-  it again and no header selects it, rather than sweeping the store. A released chunk set in any
-  other restored namespace stays for the whole sweep that reclaims that namespace once nothing
-  retains it.
+  receive, a prepared handoff or forced recovery, or a copy offered to another node ends. A chunk
+  write that still runs at that end holds the set until it landed. The reclamation removes exactly
+  those chunk sets, each only where it lies in its domain's active namespace, nothing holds it again
+  and no header selects it, rather than sweeping the store. A released chunk set in any other
+  restored namespace stays for the whole sweep that reclaims that namespace once nothing retains it.
 
 Each round also reports as reclaimed the chunk sets a header switch removed when a newer checkpoint
 replaced them. A round that fails is reported, and the next of these inputs runs another; a whole

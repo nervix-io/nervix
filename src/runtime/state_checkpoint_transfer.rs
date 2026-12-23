@@ -143,6 +143,58 @@ impl CheckpointSource {
     }
 }
 
+/// A source read from its start one chunk at a time, each into the same buffer.
+struct ChunkedSource {
+    source: CheckpointSource,
+    length: u64,
+    chunk_bytes: u64,
+    /// Where the next chunk starts.
+    offset: u64,
+    /// The chunk read last.
+    buffer: Vec<u8>,
+}
+
+impl ChunkedSource {
+    /// What the buffer holds at most, which its reader charges before the first chunk.
+    fn charge(&self) -> u64 {
+        self.length.min(self.chunk_bytes).max(1)
+    }
+
+    /// Read the next chunk into the buffer, or answer `None` once every byte was read.
+    async fn advance(
+        self,
+        executor: &Executor,
+    ) -> error_stack::Result<Option<Self>, RuntimePersistenceError> {
+        let Self {
+            source,
+            length,
+            chunk_bytes,
+            offset,
+            mut buffer,
+        } = self;
+        let size = length
+            .checked_sub(offset)
+            .verified("every chunk ends within the copy it reads")
+            .min(chunk_bytes);
+        if size == 0 {
+            return Ok(None);
+        }
+        let size_in_memory = usize::try_from(size).verified("one chunk fits the address space");
+        buffer.clear();
+        buffer.reserve_exact(size_in_memory);
+        let (buffer, source) = source
+            .read_appending(executor, size_in_memory, buffer)
+            .await?;
+        Ok(Some(Self {
+            source,
+            length,
+            chunk_bytes,
+            offset: offset.checked_add(size).assured("chunks end within u64"),
+            buffer,
+        }))
+    }
+}
+
 /// The description of a stored or held copy.
 pub(crate) fn envelope_of(metadata: CheckpointMetadata) -> StateSnapshotEnvelope {
     StateSnapshotEnvelope {
@@ -566,19 +618,12 @@ impl Runtime {
     pub(super) async fn copy_held_source(
         &self,
         store: &Arc<RuntimeStateStore>,
-        mut source: CheckpointSource,
+        source: CheckpointSource,
         into: &RuntimeStatePlacement,
         metadata: CheckpointMetadata,
     ) -> error_stack::Result<CopyReceiver, RuntimePersistenceError> {
-        let length = source.length();
-        let chunk_bytes = self
-            .inner
-            .executor
-            .limits()
-            .bulk_chunk_bytes
-            .as_u64()
-            .max(1);
-        let read_bytes = length.min(chunk_bytes).max(1);
+        let chunks = self.chunks_of(source);
+        let read_bytes = chunks.charge();
         let receiver_bytes = CopyReceiver::chunk_charge(&metadata);
         let charge = self
             .inner
@@ -596,30 +641,55 @@ impl Runtime {
             .change_context(RuntimePersistenceError::StorageAdmission)?;
         let mut receiver =
             RuntimeStateStore::receive_copy_within(store, into, metadata, receiver_charge).await?;
-        let mut buffer = Vec::with_capacity(
-            usize::try_from(read_bytes).verified("one chunk fits the address space"),
-        );
-        let mut offset = 0_u64;
-        while offset < length {
+        let mut unread = chunks;
+        while let Some(read) = unread.advance(&self.inner.executor).await? {
             nervix_primitives::task::consume_budget().await;
-            let size = length
-                .checked_sub(offset)
-                .verified("the copy reads only while its offset is below its length")
-                .min(chunk_bytes);
-            buffer.clear();
-            let (read, next) = source
-                .read_appending(
-                    &self.inner.executor,
-                    usize::try_from(size).verified("one chunk fits the address space"),
-                    buffer,
-                )
-                .await?;
-            receiver.write(&read).await?;
-            buffer = read;
-            source = next;
-            offset = offset.checked_add(size).assured("chunks end within u64");
+            receiver.write(&read.buffer).await?;
+            unread = read;
         }
         Ok(receiver)
+    }
+
+    /// Read the first `length` bytes of `source`, a copy this node holds that is at least as long,
+    /// one chunk at a time, and keep none.
+    pub(super) async fn read_held_source(
+        &self,
+        source: CheckpointSource,
+        length: u64,
+    ) -> error_stack::Result<(), RuntimePersistenceError> {
+        let mut unread = ChunkedSource {
+            length,
+            ..self.chunks_of(source)
+        };
+        let _charge = self
+            .inner
+            .executor
+            .reserve(MemoryClass::Bulk, unread.charge())
+            .await
+            .change_context(RuntimePersistenceError::StorageAdmission)?;
+        while let Some(read) = unread.advance(&self.inner.executor).await? {
+            nervix_primitives::task::consume_budget().await;
+            unread = read;
+        }
+        Ok(())
+    }
+
+    /// `source` from its start, in chunks of this node's bulk chunk size.
+    fn chunks_of(&self, source: CheckpointSource) -> ChunkedSource {
+        let chunk_bytes = self
+            .inner
+            .executor
+            .limits()
+            .bulk_chunk_bytes
+            .as_u64()
+            .max(1);
+        ChunkedSource {
+            length: source.length(),
+            source,
+            chunk_bytes,
+            offset: 0,
+            buffer: Vec::new(),
+        }
     }
 
     /// Receive `source`, what another runtime of this process holds of `placement`, into this
