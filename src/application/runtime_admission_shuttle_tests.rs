@@ -5,7 +5,7 @@
 //! - **Owns.** The invariant that an installation section that took the node's installation turn
 //!   runs to its end whatever happens to the caller that began it, that sections run one at a
 //!   time, that the runtime's stop follows the last of them, and that a stopping node's save lets
-//!   them begin until the node rests and none afterwards.
+//!   them begin until the node rests, and none afterwards, so that it stops all they installed.
 //! - **Depends on.** The production runtime admission's installation turn, the node's save that
 //!   ends it, and the model harness's Shuttle runner.
 //! - **Must not know.** What a section installs, or which caller begins it.
@@ -250,15 +250,19 @@ fn installations_racing_the_save_of_a_stopping_node() {
             let admission = admission.clone();
             let drain_support = drain_support.clone();
             async move {
-                let mut save = runtime.begin_local_save();
+                let save = runtime.begin_local_save();
                 admission
-                    .end_installations_at_rest(&mut save, &drain_support)
+                    .save_ending_installations(save, &drain_support)
                     .await;
                 installations_ended.store(true, Ordering::SeqCst);
                 assert_eq!(
                     moving.load(Ordering::SeqCst),
                     0,
                     "the save ended installations while a record was in motion"
+                );
+                assert!(
+                    runtime.installed_revision_digests().is_empty(),
+                    "the save left a domain running that an installation brought"
                 );
             }
         });

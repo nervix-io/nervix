@@ -194,6 +194,49 @@ impl StopTeardown {
             items: entry.items,
         })
     }
+
+    /// What a teardown of this ending cuts of a domain: every entry of `view`, as the teardown
+    /// reports it, and every payload its ingestors' pause buffers retain. Units of one entity count
+    /// what each holds, so the entity has one count for each kind.
+    pub(in crate::runtime) fn cuts_of(
+        self,
+        view: &StopDrainStatus,
+        retained: &RetainedPayloads,
+    ) -> StopCuts {
+        let mut cuts = StopCuts::default();
+        for entry in &view.entries {
+            if let Some(cut) = self.cut_of(entry) {
+                cuts.add(cut.entity, cut.kind, cut.items);
+            }
+        }
+        for (unit, payloads) in &retained.units {
+            cuts.add(
+                entity_of(&unit.entity),
+                StopCutKind::IngestorPauseBuffer,
+                *payloads,
+            );
+        }
+        cuts
+    }
+}
+
+/// How many payloads the pause buffer of each ingestor unit of a domain retains on this node.
+#[derive(Debug, Default)]
+pub(in crate::runtime) struct RetainedPayloads {
+    units: BTreeMap<DomainNodeUnitRef, u64>,
+}
+
+impl RetainedPayloads {
+    /// Reads every pause buffer `runtime` holds of `domain`. A unit whose buffer ended since an
+    /// earlier reading keeps what that reading found.
+    pub(in crate::runtime) fn read(&mut self, runtime: &Runtime, domain: &DomainName) {
+        for control in runtime.inner.ingestor_quiescence.iter() {
+            if &control.key().entity.domain == domain {
+                let retained = control.value().counters().buffered_records;
+                self.units.insert(control.key().clone(), count(retained));
+            }
+        }
+    }
 }
 
 impl Runtime {
@@ -565,34 +608,16 @@ impl Runtime {
         self.inner.stop_ledgers_changed.notify_waiters();
     }
 
-    /// What the teardown of `domain` is about to cut: every entry of the domain's view as the
-    /// teardown begins, as `teardown` reports it, and every payload an ingestor's quiesce buffer
-    /// still retains. Units of one entity count what each holds, so the entity has one count for
-    /// each kind.
+    /// What the teardown of `domain` is about to cut of what the domain holds as it begins.
     pub(in crate::runtime) fn teardown_cuts(
         &self,
         domain: &DomainName,
         teardown: StopTeardown,
     ) -> StopCuts {
         let view = self.observe_stopping_domain(domain);
-        let mut cuts = StopCuts::default();
-        for entry in &view.entries {
-            if let Some(cut) = teardown.cut_of(entry) {
-                cuts.add(cut.entity, cut.kind, cut.items);
-            }
-        }
-        for control in self.inner.ingestor_quiescence.iter() {
-            if &control.key().entity.domain != domain {
-                continue;
-            }
-            let retained = control.value().counters().buffered_records;
-            cuts.add(
-                entity_of(&control.key().entity),
-                StopCutKind::IngestorPauseBuffer,
-                count(retained),
-            );
-        }
-        cuts
+        let mut retained = RetainedPayloads::default();
+        retained.read(self, domain);
+        teardown.cuts_of(&view, &retained)
     }
 
     /// Records that the teardown of `domain` for the stop `teardown` serves ended: every task

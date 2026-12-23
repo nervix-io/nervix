@@ -31,7 +31,7 @@ use nervix_models::{
     FieldReference, FieldScope, IngestQuiesceMode, IngestorName, ModelKind, ModelName,
     NodeParametrization, ParametrizerName, ParseAsType, ProcessorOutput, ProcessorOutputs,
     RelayName, ResolvedParametrization, RouteParametrization, SchemaField, SchemaFingerprint,
-    SchemaName, StopEnding, Timestamp,
+    SchemaName, Statement, StopEnding, Timestamp,
 };
 use nervix_primitives::{
     sync::{Arc, watch},
@@ -1508,6 +1508,22 @@ pub(super) fn scheduled_model(model: nervix_models::Model) -> NodeSchedule {
             Some(ClusterNodeName::parse("node-1").expect("valid name")),
             vec![ClusterNodeName::parse("node-1").expect("valid name")],
         )
+}
+
+/// The graph node that `statement` creates, scheduled as [`scheduled_model`] schedules its Model.
+/// The statement names no resource.
+pub(super) fn scheduled_statement(statement: &str) -> NodeSchedule {
+    let Statement::Create(created) = nervix_plexus::statement::parse_statement(statement)
+        .assured("the fixture uses complete current statements")
+    else {
+        panic!("the fixture only creates graph Models");
+    };
+    let model: nervix_models::Model = (*created.body)
+        .try_map_resource_versions(|_, _| -> Result<u64, std::convert::Infallible> {
+            unreachable!("these literal statements bind no resources")
+        })
+        .assured("models without resource references need no resolution");
+    scheduled_model(model)
 }
 
 fn assert_unparametrized_schedule_fixture(

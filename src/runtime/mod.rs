@@ -601,8 +601,8 @@ use kafka_offset_state::{
 };
 pub(crate) use local_drain::LocalDomainDrainStatus;
 use local_drain::LocalIntake;
-pub(crate) use local_save::LocalSave;
 use local_save::NodeSave;
+pub(crate) use local_save::{EndedSave, LocalSave, LocalSaveReport};
 use lookup_hash_map::{
     LookupHashMapCall, LookupHashMapCallKey, collect_program_field_refs,
     compile_lookup_hash_map_calls, rewrite_lookup_hash_map_program,

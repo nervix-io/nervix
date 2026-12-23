@@ -14,7 +14,7 @@ use std::{collections::BTreeMap, time::Duration};
 use fjall::Database;
 use nervix_models::{
     ClusterNodeName, CoordinationIdentity, ModelKind, NodeRef, ScheduledDomain, SchemaFingerprint,
-    Statement, Unit,
+    Unit,
 };
 use tempfile::{TempDir, tempdir};
 
@@ -56,17 +56,7 @@ impl SuspendedReaderDomain {
              INSTANCES 3 MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec TO events \
              INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE",
         ] {
-            let Statement::Create(statement) = nervix_plexus::statement::parse_statement(source)
-                .assured("the fixture uses complete current statements")
-            else {
-                panic!("the fixture only creates graph Models");
-            };
-            let model: nervix_models::Model = (*statement.body)
-                .try_map_resource_versions(|_, _| -> Result<u64, std::convert::Infallible> {
-                    unreachable!("these literal statements bind no resources")
-                })
-                .assured("models without resource references need no resolution");
-            nodes.push(scheduled_model(model));
+            nodes.push(scheduled_statement(source));
         }
         let mut schedule = ScheduledDomain::new(domain.clone(), nodes, Vec::new());
         schedule

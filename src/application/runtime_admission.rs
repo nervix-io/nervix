@@ -37,7 +37,9 @@ use crate::{
     registry::{
         InstalledSchedule, Registry, RegistryError, RegistryRevision, RegistryView, ViewPublication,
     },
-    runtime::{CommittedRuntimeFacts, LocalSave, Runtime, RuntimeError},
+    runtime::{
+        CommittedRuntimeFacts, EndedSave, LocalSave, LocalSaveReport, Runtime, RuntimeError,
+    },
 };
 
 /// What this node's runtime applied of the committed schedule.
@@ -307,22 +309,22 @@ impl RuntimeAdmission {
         }
     }
 
-    /// Drains this stopping node for `save` while installations go on, and ends them once
-    /// everything the node runs rests, so that none begins while the save then stops what it runs.
-    /// `shutdown` ends the wait for the turn.
-    pub(in crate::application) async fn end_installations_at_rest(
+    /// Runs `save`, the save of this stopping node, and returns what it cut. Installations go on
+    /// until everything the node runs rests. The save stops all of it under the installation turn,
+    /// and this node then keeps the turn for good, so none begins from there on. `shutdown` ends
+    /// the wait for the turn.
+    pub(in crate::application) async fn save_ending_installations(
         &self,
-        save: &mut LocalSave,
+        save: LocalSave,
         shutdown: &CancellationToken,
-    ) {
-        let turn = save
-            .rest_with_installations_held(|| self.begin_installation(shutdown))
-            .await;
+    ) -> LocalSaveReport {
+        let EndedSave { report, hold } = save.run(|| self.begin_installation(shutdown)).await;
         // Without the turn, `shutdown` came while the node rested, and it ends every wait for the
         // turn, so no installation begins any more either.
-        if let Some(turn) = turn {
+        if let Some(turn) = hold {
             self.end_installations(turn);
         }
+        report
     }
 
     /// Keeps `turn` for good, so that no installation begins on this node any more. An application

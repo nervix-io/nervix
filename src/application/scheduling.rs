@@ -1484,12 +1484,12 @@ impl SessionServiceImpl {
     /// this node's executions, so installations end for good before it stops any; terminal
     /// teardown ends the wait of any application that asks for the turn meanwhile.
     async fn save_local_node_for_shutdown(&self) {
-        let mut save = self.inner.runtime.begin_local_save();
-        self.inner
+        let save = self.inner.runtime.begin_local_save();
+        let report = self
+            .inner
             .runtime_admission
-            .end_installations_at_rest(&mut save, &self.inner.drain_support_shutdown)
+            .save_ending_installations(save, &self.inner.drain_support_shutdown)
             .await;
-        let report = save.finish().await;
         for (domain, cuts) in &report.cuts {
             for cut in cuts.list() {
                 Self::report_shutdown_cut(domain, &cut);

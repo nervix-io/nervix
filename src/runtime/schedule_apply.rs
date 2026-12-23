@@ -617,9 +617,11 @@ impl Runtime {
                 for unit in previous_local_units.difference(&desired_local_units) {
                     let key = DomainNodeUnitRef::new(entity.in_domain(domain), *unit);
                     // A unit whose rows reach a relay the swap holds stopped before the swap held
-                    // any relay, recorded in the journal then.
+                    // any relay, recorded in the journal then, and one whose layout is replaced
+                    // stopped with it. A stopping node's save stops the node's units as well, and
+                    // lets the node go on installing if it then finds work in motion again.
                     let stops_here = !journal.stopped_before_holds(&key)
-                        && (!ingestor_layout_replaced || self.inner.ingestors.contains_key(&key));
+                        && self.inner.ingestors.contains_key(&key);
                     if stops_here {
                         self.stop_ingestor_unit(
                             domain,

@@ -4,7 +4,7 @@
 //!
 //! - **Owns.** A stopping node's save: closing its intake, marking every domain clock it holds as
 //!   running on a saving node, draining each domain it runs until the domain's work in motion
-//!   rests, the look that finds it still at rest once no installation can begin, the cut of the
+//!   rests, the looks that find it still at rest once no installation can begin, the cut of the
 //!   held work that has no saved form yet, and the final writes of stopping each domain's
 //!   execution.
 //! - **Depends on.** The stop's view and cut rules of a stopping domain, the local intake
@@ -32,17 +32,22 @@
 //! wait for an installation: a record whose partition moved asks the partition's next owner only
 //! once this node runs that owner's service or follows it. An application that ends can replace
 //! what a domain ran as it was confirmed, so every domain then drains again. Stopping an execution
-//! while another installation replaces it would leave units running, so the save cuts and stops
-//! only once its caller keeps installations from beginning. What moves again by then can wait for
-//! an installation too, so under that hold the save never waits for work in motion: it looks once,
+//! while another installation replaces it would leave units running, so the save closes, cuts and
+//! stops only once its caller keeps installations from beginning. What moves again by then can wait
+//! for an installation too, so under that hold the save never waits for work in motion: it looks,
 //! and gives the hold back when anything moved or was installed since the domains rested.
 //!
-//! Once every domain rests, the save lets every publish on the wire run to its outcome and every
-//! ingestor finish confirming on its transport the positions its graph acknowledged. Held work
-//! whose kind has no saved form yet is cut, as a completed stop's teardown cuts it, and reported.
-//! Then every domain's execution stops: each emitter finishes what its client holds, and every
-//! placement writes its final checkpoint, so what the node holds is on its storage once the save
-//! ends.
+//! The first look under the hold finds the node at rest, and the save closes its sources: it lets
+//! every ingestor finish confirming on its transport the positions its graph acknowledged, and
+//! stops it. That can take a while, and other nodes send records into this one meanwhile, so the
+//! save looks a second time. From that look until every task of every domain is told to stop it
+//! waits for nothing. No record can arrive in between and be left waiting for an installation, and
+//! no domain runs on, taking in what other nodes send it, while another one ends.
+//!
+//! What the second look shows is held work alone. The part whose kind has no saved form yet is cut,
+//! as a completed stop's teardown cuts it, and reported. Every execution then ends: each emitter
+//! finishes what its client holds, and every placement writes its final checkpoint, so what the
+//! node holds is on its storage once the save ends.
 
 #![cfg_attr(
     nervix_lint,
@@ -61,7 +66,12 @@ use std::collections::BTreeMap;
 use nervix_interconnect::domain_stop::StopDrainStatus;
 use nervix_models::StopCuts;
 
-use super::{domain_drain::DrainRun, domain_stop::StopTeardown, *};
+use super::{
+    domain_drain::DrainRun,
+    domain_stop::{RetainedPayloads, StopTeardown},
+    runtime_lifecycle::ExecutionsStop,
+    *,
+};
 
 /// Whether this node still serves, or saves what it holds to stop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +86,15 @@ pub(in crate::runtime) enum NodeSave {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct LocalSaveReport {
     pub(crate) cuts: BTreeMap<DomainName, StopCuts>,
+}
+
+/// A save that ended: what it cut, and what keeps installations from beginning on the saved node.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct EndedSave<Hold> {
+    pub(crate) report: LocalSaveReport,
+    /// The hold on installations the save ended under, which its owner keeps for good; nothing when
+    /// none could begin any more without one.
+    pub(crate) hold: Option<Hold>,
 }
 
 /// What the save keeps between its passes over its domains: each domain's last logged view, and the
@@ -144,10 +163,7 @@ impl SaveDrain {
 }
 
 /// One save of everything a stopping node holds, from its first drain until every domain's
-/// execution stopped.
-///
-/// Its owner drains it with [`Self::rest_with_installations_held`] and then ends it with
-/// [`Self::finish`], while it still keeps installations from beginning.
+/// execution has ended.
 pub(crate) struct LocalSave {
     runtime: Runtime,
     started: Instant,
@@ -157,31 +173,65 @@ pub(crate) struct LocalSave {
     /// How many applications of a revision had ended on this node when `drains` last began to
     /// drain; none before the save's first look.
     applications: Option<u64>,
+    /// The payloads each domain's ingestors retain in their pause buffers, as the save read them
+    /// last.
+    retained: BTreeMap<DomainName, RetainedPayloads>,
+}
+
+/// A node whose domains all rest behind closed sources, with installations held back.
+struct RestingNode<Hold> {
+    /// What each domain still holds.
+    views: BTreeMap<DomainName, StopDrainStatus>,
+    hold: Option<Hold>,
 }
 
 impl LocalSave {
-    /// Drains every domain this node runs until the work in motion of all of them rests, and
-    /// returns what `hold_installations` gave, with everything still at rest under it.
+    /// Saves everything the node holds: drains every domain it runs until the work in motion of
+    /// all of them rests, cuts the held work that has no saved form yet, and stops every domain's
+    /// execution, which writes its final checkpoints.
     ///
-    /// Installations go on until then. `hold_installations` waits for the one under way and keeps
-    /// any other from beginning, or gives nothing once none can begin any more, which ends the
-    /// drain as well.
-    pub(crate) async fn rest_with_installations_held<Hold, Holding>(
-        &mut self,
+    /// Installations go on until the node rests. `hold_installations` waits for the one under way
+    /// and keeps any other from beginning, or gives nothing once none can begin any more without
+    /// it. The save ends under what it gave, and hands it back.
+    pub(crate) async fn run<Hold, Holding>(
+        mut self,
         mut hold_installations: impl FnMut() -> Holding,
-    ) -> Option<Hold>
+    ) -> EndedSave<Hold>
     where
         Holding: Future<Output = Option<Hold>>,
     {
-        loop {
+        let RestingNode { views, hold } = loop {
             nervix_primitives::task::consume_budget().await;
             self.rest().await;
-            let hold = hold_installations().await?;
-            if self.still_rests() {
-                return Some(hold);
+            // A pass that finds anything in motion ends with this hold, so installations go on
+            // while the next one drains.
+            let hold = hold_installations().await;
+            if let Some(views) = self.close_sources_at_rest().await {
+                break RestingNode { views, hold };
             }
             debug!("work moved or a revision was installed since the node rested; draining on");
-        }
+        };
+        // Nothing waits between the look that gave `views` and the last signal below, so no work
+        // arrives in between and is left waiting for an installation.
+        let ending = self
+            .runtime
+            .tell_executions_to_stop(self.runtime.emitter_finish_deadline());
+        info!(
+            elapsed = ?self.started.elapsed(),
+            "the work in motion on this node rests"
+        );
+        let report = self.report(&views);
+        debug!("the save stops every domain execution, which writes its final checkpoints");
+        Box::pin(
+            self.runtime
+                .finish_stopping_executions(ending, ExecutionsStop::Save),
+        )
+        .await;
+        info!(
+            elapsed = ?self.started.elapsed(),
+            "this node saved what it holds"
+        );
+        EndedSave { report, hold }
     }
 
     /// Drains every domain this node runs until the work in motion of all of them rests at once.
@@ -219,9 +269,40 @@ impl LocalSave {
         }
     }
 
-    /// Whether every domain still rests, by one look that waits for nothing: no application ended
-    /// since the domains came to rest, and no work in motion shows.
-    fn still_rests(&self) -> bool {
+    /// Closes the node's sources while everything rests, and returns what each domain holds once
+    /// they closed, or nothing as soon as a look finds that work moved or an application ended. A
+    /// source that closed in an earlier pass costs this one nothing.
+    async fn close_sources_at_rest(&mut self) -> Option<BTreeMap<DomainName, StopDrainStatus>> {
+        self.resting_views()?;
+        for domain in self.drains.keys() {
+            nervix_primitives::task::consume_budget().await;
+            debug!(
+                domain = %domain,
+                "the save lets the domain's ingestors confirm the positions its graph acknowledged"
+            );
+            Box::pin(self.runtime.finish_transport_confirmations(domain)).await;
+        }
+        // A hold that ends once its ingestor stopped ends the ingestor's pause buffer with it, and
+        // an ingestor can still retain a payload while it stops, so the buffers are read on both
+        // sides of the stop.
+        self.read_retained_payloads();
+        Box::pin(self.runtime.close_execution_sources(ExecutionsStop::Save)).await;
+        self.read_retained_payloads();
+        self.resting_views()
+    }
+
+    fn read_retained_payloads(&mut self) {
+        for domain in self.drains.keys() {
+            self.retained
+                .entry(domain.clone())
+                .or_default()
+                .read(&self.runtime, domain);
+        }
+    }
+
+    /// What each domain holds, if every one of them still rests: no application ended since the
+    /// domains came to rest, and no work in motion shows. It looks once and waits for nothing.
+    fn resting_views(&self) -> Option<BTreeMap<DomainName, StopDrainStatus>> {
         let ended = self
             .runtime
             .inner
@@ -229,69 +310,40 @@ impl LocalSave {
             .borrow()
             .applications();
         if self.applications != Some(ended) {
-            return false;
+            return None;
         }
+        let mut views = BTreeMap::new();
         for (domain, drain) in &self.drains {
             let view = self.runtime.observe_stopping_domain(domain);
             if drain.step(&view) != SaveDrainStep::Rested {
-                return false;
+                return None;
             }
+            views.insert(domain.clone(), view);
         }
-        true
+        Some(views)
     }
 
-    /// Saves what the node holds now that it rests, stops every domain's execution, and returns
-    /// what the save cut.
-    ///
-    /// It lets every publish on the wire run to its outcome, cuts the held work that has no saved
-    /// form yet, and stops every domain's execution, which writes its final checkpoints.
-    pub(crate) async fn finish(self) -> LocalSaveReport {
-        let Self {
-            runtime,
-            started,
-            drains,
-            passes: _,
-            applications: _,
-        } = self;
-        info!(
-            elapsed = ?started.elapsed(),
-            "the work in motion on this node rests"
-        );
+    /// What the save cuts of the held work that `views` shows and of the payloads its ingestors
+    /// retained, whose kinds have no saved form yet.
+    fn report(&self, views: &BTreeMap<DomainName, StopDrainStatus>) -> LocalSaveReport {
         let mut report = LocalSaveReport::default();
-        for domain in drains.keys() {
-            nervix_primitives::task::consume_budget().await;
-            debug!(
-                domain = %domain,
-                "the save lets every publish of the domain on the wire run to its outcome"
-            );
-            Box::pin(runtime.finish_publishes_on_the_wire(domain)).await;
-            debug!(
-                domain = %domain,
-                "the save lets the domain's ingestors confirm the positions its graph acknowledged"
-            );
-            Box::pin(runtime.finish_transport_confirmations(domain)).await;
-            let Some(start_version) = runtime.domain_start_version(domain) else {
+        for (domain, view) in views {
+            let Some(start_version) = self.runtime.domain_start_version(domain) else {
                 continue;
             };
+            let retained = self
+                .retained
+                .get(domain)
+                .verified("the pass that gave these views read the buffers of each of its domains");
             let teardown = StopTeardown {
                 start_version,
                 enforced: false,
             };
-            let cuts = runtime.teardown_cuts(domain, teardown);
+            let cuts = teardown.cuts_of(view, retained);
             if !cuts.is_empty() {
                 report.cuts.insert(domain.clone(), cuts);
             }
         }
-        debug!("the save stops every domain execution, which writes its final checkpoints");
-        Box::pin(runtime.stop_domain_executions(
-            runtime.emitter_finish_deadline(),
-            super::runtime_lifecycle::ExecutionsStop::Save,
-        ))
-        .await;
-        info!(
-            elapsed = ?started.elapsed(),
-            "this node saved what it holds"
-        );
         report
     }
 }
@@ -313,6 +365,7 @@ impl Runtime {
             drains: BTreeMap::new(),
             passes: SavePasses::default(),
             applications: None,
+            retained: BTreeMap::new(),
         }
     }
 
@@ -455,6 +508,7 @@ mod shuttle_tests;
 )]
 mod tests {
     use nervix_interconnect::domain_stop::{StopWaitEntry, StopWaitKind};
+    use nervix_models::{StopCut, StopCutKind};
 
     use super::*;
 
@@ -561,60 +615,116 @@ mod tests {
         assert_eq!(drain, SaveDrain::Rested);
     }
 
+    /// The single unit of the ingestor `source` of `domain`.
+    fn source_unit(domain: &DomainName) -> DomainNodeUnitRef {
+        DomainNodeUnitRef::new(
+            DomainNodeRef::node_in(
+                domain.clone(),
+                ModelKind::Ingestor,
+                named::<IngestorName>("source"),
+            ),
+            Unit::SINGLE,
+        )
+    }
+
+    /// Declares `mode` for every quiesce of the ingestor `source` of `domain`, and returns what
+    /// quiesces it.
+    fn quiesce_source_in(
+        runtime: &Runtime,
+        domain: &DomainName,
+        mode: IngestQuiesceMode,
+    ) -> Arc<IngestorQuiesceControl> {
+        let control =
+            test_ingestor_quiesce_control(runtime, domain, &named::<IngestorName>("source"), mode);
+        runtime
+            .inner
+            .ingestor_quiescence
+            .insert(source_unit(domain), control.clone());
+        control
+    }
+
+    /// Runs the ingestor `source` of `domain`, which takes until `closing` ends to close once it is
+    /// told to stop.
+    fn run_source_closing_with(
+        runtime: &Runtime,
+        domain: &DomainName,
+        closing: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let (shutdown, mut stopping) = watch::channel(false);
+        let source = nervix_primitives::task::spawn(async move {
+            stopping
+                .wait_for(|stopping| *stopping)
+                .await
+                .assured("the ingestor's stop signals its source before it drops the sender");
+            closing.await;
+        });
+        runtime.inner.ingestors.insert(
+            source_unit(domain),
+            IngestorRuntime {
+                shutdown: StdArc::new(shutdown),
+                cut: CancellationToken::new(),
+                parametrized: Vec::new(),
+                tasks: vec![source],
+                endpoint_intake: None,
+                domain_offsets: None,
+            },
+        );
+    }
+
     #[nervix_primitives::test]
     async fn a_node_running_nothing_saves_at_once_with_its_intake_closed() {
         let runtime = Runtime::default();
         let domain = domain("default");
-        let ingestor = named::<IngestorName>("source");
-        let control =
-            test_ingestor_quiesce_control(&runtime, &domain, &ingestor, IngestQuiesceMode::Suspend);
-        runtime.inner.ingestor_quiescence.insert(
-            DomainNodeUnitRef::new(
-                DomainNodeRef::node_in(domain.clone(), ModelKind::Ingestor, ingestor.clone()),
-                Unit::SINGLE,
-            ),
-            control.clone(),
-        );
+        let control = quiesce_source_in(&runtime, &domain, IngestQuiesceMode::Suspend);
 
-        let mut save = runtime.begin_local_save();
-        let held = save
-            .rest_with_installations_held(|| std::future::ready(Some("the turn")))
+        let ended = runtime
+            .begin_local_save()
+            .run(|| std::future::ready(Some("the turn")))
             .await;
-        let report = save.finish().await;
 
-        assert_eq!(held, Some("the turn"));
-        assert_eq!(report, LocalSaveReport::default());
+        assert_eq!(
+            ended,
+            EndedSave {
+                report: LocalSaveReport::default(),
+                hold: Some("the turn"),
+            }
+        );
         assert!(runtime.local_intake_is_closed());
         assert_eq!(control.cause(), Some(IngestorQuiesceCause::Shutdown));
         assert_eq!(*runtime.inner.node_save.borrow(), NodeSave::Saving);
     }
 
-    /// A save under way: its drain runs in a task of its own, and each time the drain asks to hold
-    /// installations back it reports what `at_hold` gave.
-    fn drain_reporting_holds<Reported>(
-        runtime: &Runtime,
-        mut at_hold: impl FnMut() -> Reported + Send + 'static,
-    ) -> (
-        JoinHandle<(LocalSave, Option<()>)>,
-        mpsc::UnboundedReceiver<Reported>,
-    )
-    where
-        Reported: Send + 'static,
-    {
-        let (holds, reported) = mpsc::unbounded_channel();
-        let mut save = runtime.begin_local_save();
-        let draining = nervix_primitives::task::spawn(async move {
-            let held = save
-                .rest_with_installations_held(|| {
-                    holds
-                        .send(at_hold())
-                        .assured("the test keeps the receiver until the drain ended");
-                    std::future::ready(Some(()))
-                })
-                .await;
-            (save, held)
-        });
-        (draining, reported)
+    /// A save that runs in a task of its own.
+    struct SaveUnderWay<Reported> {
+        save: JoinHandle<EndedSave<()>>,
+        /// What the test did each time the save asked to hold installations back.
+        holds: mpsc::UnboundedReceiver<Reported>,
+    }
+
+    impl<Reported: Send + 'static> SaveUnderWay<Reported> {
+        /// Begins the save of `runtime`. Each time it asks to hold installations back, it reports
+        /// what `at_hold` gave.
+        fn begin(
+            runtime: &Runtime,
+            mut at_hold: impl FnMut() -> Reported + Send + 'static,
+        ) -> Self {
+            let (reports, holds) = mpsc::unbounded_channel();
+            let save = runtime.begin_local_save();
+            let save = nervix_primitives::task::spawn(save.run(move || {
+                reports
+                    .send(at_hold())
+                    .assured("the test keeps the receiver until the save ended");
+                std::future::ready(Some(()))
+            }));
+            Self { save, holds }
+        }
+
+        /// Waits until the save ended under the hold it asked for.
+        async fn ended(self) -> LocalSaveReport {
+            let EndedSave { report, hold } = self.save.await.assured("the save does not panic");
+            assert_eq!(hold, Some(()));
+            report
+        }
     }
 
     /// Lets every task run until each waits for something, on the paused clock.
@@ -626,20 +736,25 @@ mod tests {
     async fn a_save_holds_no_installation_back_while_a_record_is_in_motion() {
         let runtime = Runtime::default();
         let record = RecordInMotion::run(&runtime, &domain("default"));
-        let (draining, mut holds) = drain_reporting_holds(&runtime, || ());
+        let mut saving = SaveUnderWay::begin(&runtime, || ());
 
         settle().await;
         assert!(
-            holds.try_recv().is_err(),
+            saving.holds.try_recv().is_err(),
             "the record waits for an installation, so none may be held back"
         );
 
         record.apply(1);
-        let (save, held) = draining.await.assured("the drain does not panic");
-        assert_eq!(held, Some(()));
-        assert!(holds.try_recv().is_ok(), "the save rests with installations held");
-        assert!(holds.try_recv().is_err(), "one look finds the node at rest");
-        save.finish().await;
+        settle().await;
+        assert!(
+            saving.holds.try_recv().is_ok(),
+            "the save rests with installations held"
+        );
+        assert!(
+            saving.holds.try_recv().is_err(),
+            "the node rests from then on, so the save asks once"
+        );
+        saving.ended().await;
         assert!(runtime.inner.executions.is_empty());
     }
 
@@ -654,31 +769,141 @@ mod tests {
         );
         // Another node delivers one batch after the domain came to rest here.
         let mut delivery = Some(counters);
-        let (draining, mut holds) = drain_reporting_holds(&runtime, move || {
+        let mut saving = SaveUnderWay::begin(&runtime, move || {
             let counters = delivery.take()?;
             Some(NodeQuiesceWorkGuard::begin(counters))
         });
 
         settle().await;
-        let arrived = holds
+        let arrived = saving
+            .holds
             .try_recv()
             .assured("the domain rested, so the save asked to hold installations back");
         assert!(arrived.is_some(), "the batch arrived at the first look");
         assert!(
-            !draining.is_finished(),
-            "the save ended its drain with a batch in motion"
+            runtime.inner.executions.contains_key(&domain),
+            "the save stopped the domain with a batch in motion"
         );
         assert!(
-            holds.try_recv().is_err(),
+            saving.holds.try_recv().is_err(),
             "the batch can wait for an installation, so none may be held back"
         );
 
         drop(arrived);
-        let (_save, held) = draining.await.assured("the drain does not panic");
-        assert_eq!(held, Some(()));
+        settle().await;
         assert!(
-            holds.try_recv().assured("the save looked once more").is_none(),
+            saving
+                .holds
+                .try_recv()
+                .assured("the save looked once more")
+                .is_none(),
             "nothing arrived at the second look"
+        );
+        saving.ended().await;
+    }
+
+    #[nervix_primitives::test(start_paused = true)]
+    async fn work_that_arrives_while_the_sources_close_drains_with_installations_going_on() {
+        let runtime = Runtime::default();
+        let domain = domain("default");
+        RecordInMotion::run(&runtime, &domain).apply(1);
+        let counters = runtime.node_quiesce_counters(
+            &domain,
+            NodeRef::new(ModelKind::Junction, named::<ModelName>("route")),
+        );
+        // The source takes a while to close, and another node delivers one batch meanwhile.
+        let (delivered, mut deliveries) = mpsc::unbounded_channel();
+        quiesce_source_in(&runtime, &domain, IngestQuiesceMode::Suspend);
+        run_source_closing_with(&runtime, &domain, async move {
+            delivered
+                .send(NodeQuiesceWorkGuard::begin(counters))
+                .assured("the test keeps the receiver until the save ended");
+            nervix_primitives::time::sleep(Duration::from_secs(1)).await;
+        });
+        let mut saving = SaveUnderWay::begin(&runtime, || ());
+
+        settle().await;
+        let arrived = deliveries
+            .try_recv()
+            .assured("the domain rested, so the save closed its source");
+        assert!(runtime.inner.ingestors.is_empty(), "the source has closed");
+        assert!(
+            runtime.inner.executions.contains_key(&domain),
+            "the save stopped the domain with a batch in motion"
+        );
+        assert!(
+            saving.holds.try_recv().is_ok(),
+            "the source closed with installations held back"
+        );
+        assert!(
+            saving.holds.try_recv().is_err(),
+            "the batch can wait for an installation, so none may be held back"
+        );
+
+        drop(arrived);
+        settle().await;
+        assert!(
+            saving.holds.try_recv().is_ok(),
+            "the save looks again once the batch has left"
+        );
+        saving.ended().await;
+        assert!(runtime.inner.executions.is_empty());
+    }
+
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_retained_payload_is_reported_though_its_pause_ends_while_the_sources_close() {
+        let runtime = Runtime::default();
+        let domain = domain("default");
+        install_unpaced_test_domain(&runtime, &domain);
+        RecordInMotion::run(&runtime, &domain).apply(1);
+        let pause = quiesce_source_in(
+            &runtime,
+            &domain,
+            IngestQuiesceMode::Buffer {
+                max_size: "1MiB".to_string(),
+                overflow: IngestQuiesceOverflow::DropOldest,
+            },
+        );
+        pause.engage(IngestorQuiesceCause::EntityHold);
+        let retained = pause.intake(
+            BufferedIngestPayload::new(
+                b"kept",
+                BufferedIngestMetadata::without_headers(),
+                Timestamp::from_unix_nanos(1),
+            ),
+            false,
+        );
+        assert!(matches!(retained, IngestorQuiesceIntake::Buffered));
+        // The hold that paused the ingestor ends once the ingestor no longer runs here, and ends
+        // the pause with it.
+        let releasing = runtime.clone();
+        let paused = source_unit(&domain);
+        run_source_closing_with(&runtime, &domain, async move {
+            let (_, pause) = releasing
+                .inner
+                .ingestor_quiescence
+                .remove(&paused)
+                .assured("the pause ends here alone");
+            pause.terminate();
+        });
+
+        let ended = runtime
+            .begin_local_save()
+            .run(|| std::future::ready(Some(())))
+            .await;
+
+        let cuts = ended
+            .report
+            .cuts
+            .get(&domain)
+            .assured("the save cut the payload the pause retained");
+        assert_eq!(
+            cuts.list(),
+            [StopCut {
+                entity: NodeRef::new(ModelKind::Ingestor, named::<IngestorName>("source")),
+                kind: StopCutKind::IngestorPauseBuffer,
+                items: 1,
+            }]
         );
     }
 
@@ -696,7 +921,7 @@ mod tests {
             let runtime = Runtime::default();
             let installing = runtime.clone();
             let mut installations = Some(domain("installed"));
-            let (draining, mut holds) = drain_reporting_holds(&runtime, move || {
+            let mut saving = SaveUnderWay::begin(&runtime, move || {
                 let installed = installations.take()?;
                 let record = RecordInMotion::run(&installing, &installed);
                 match ended {
@@ -707,19 +932,18 @@ mod tests {
             });
 
             settle().await;
-            let record = holds
+            let record = saving
+                .holds
                 .try_recv()
                 .assured("a node that runs nothing rests at once")
                 .assured("the first look comes after an application that installs a domain");
             assert!(
-                !draining.is_finished(),
+                runtime.inner.executions.contains_key(&domain("installed")),
                 "the save never drained a domain that an application ({ended:?}) installed"
             );
 
             record.apply(2);
-            let (save, held) = draining.await.assured("the drain does not panic");
-            assert_eq!(held, Some(()));
-            save.finish().await;
+            saving.ended().await;
             assert!(
                 runtime.inner.executions.is_empty(),
                 "the save stops every domain the node runs"
@@ -728,16 +952,17 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn a_drain_ends_at_rest_once_no_installation_can_begin_any_more() {
+    async fn a_save_ends_without_a_hold_once_no_installation_can_begin_any_more() {
         let runtime = Runtime::default();
-        let mut save = runtime.begin_local_save();
+        RecordInMotion::run(&runtime, &domain("default")).apply(1);
 
-        let held = save
-            .rest_with_installations_held(|| std::future::ready(None::<()>))
+        let ended = runtime
+            .begin_local_save()
+            .run(|| std::future::ready(None::<()>))
             .await;
 
-        assert_eq!(held, None);
-        assert_eq!(save.finish().await, LocalSaveReport::default());
+        assert_eq!(ended.hold, None);
+        assert!(runtime.inner.executions.is_empty());
     }
 
     #[nervix_primitives::test(start_paused = true)]
