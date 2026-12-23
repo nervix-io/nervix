@@ -29,7 +29,7 @@ use nervix_model_harness::{
 };
 use nervix_primitives::sync::{Arc, atomic::Ordering};
 
-use super::{AckConfirmationReading, AckRootTracker, AckSet};
+use super::{AckConfirmationReading, AckRootTracker, AckSet, RootCounts};
 use crate::runtime_drain_count::DrainCount;
 
 const CONFIRMED_AFTER_RESOLVED: InvariantId =
@@ -44,7 +44,7 @@ const ANSWERED_BEFORE_LET_GO: InvariantId =
 fn loom_a_reading_never_counts_a_confirmation_without_its_resolution() {
     explore(CONFIRMED_AFTER_RESOLVED, || {
         let tracker = Arc::new(AckRootTracker::default());
-        let (root, completion) = AckSet::confirmed_roots(vec![tracker.clone()]);
+        let (root, completion) = AckSet::confirmed_roots(RootCounts::Domain(tracker.clone()));
         let confirming = spawn(move || {
             root.ack_success();
             drop(completion);
@@ -66,7 +66,7 @@ fn loom_a_reading_never_counts_a_confirmation_without_its_resolution() {
 fn loom_a_reader_that_finds_a_rows_holder_at_rest_finds_the_answer_on_its_way() {
     explore(ANSWERED_BEFORE_LET_GO, || {
         let tracker = Arc::new(AckRootTracker::default());
-        let (root, completion) = AckSet::confirmed_roots(vec![tracker.clone()]);
+        let (root, completion) = AckSet::confirmed_roots(RootCounts::Domain(tracker.clone()));
         let work = Arc::new(DrainCount::default());
         work.add(1);
         let held = work.clone();
