@@ -112,9 +112,9 @@ async fn upgrade_is_refused(
     );
 }
 
-/// Reads the relay subscription until every branch the step lists received its values, each line
-/// naming one branch and its values as `eta: 1 2 3`. A value that arrives twice, out of its branch's
-/// order or for a branch the step does not list fails the step at once.
+/// Reads a parametrized relay's subscription until every branch the step lists received its values,
+/// each line naming one branch and its values as `eta: 1 2 3`. A value that arrives twice, out of its
+/// branch's order or for a branch the step does not list fails the step at once.
 #[then(
     expr = "within {string} the relay subscription receives the {string} values of each {string} \
             exactly once in order"
@@ -163,11 +163,23 @@ async fn branches_arrive_in_order(
             .unwrap_or_else(|| {
                 panic!("the relay subscription received {received:?} within {within:?}")
             });
+        let (key, row) = event
+            .payload
+            .split_once(" payload=")
+            .assured("a parametrized relay's subscription shows a row beside its branch key");
         let row: serde_json::Value =
-            serde_json::from_str(&event.payload).assured("a relay row is a JSON object");
+            serde_json::from_str(row).assured("a relay row is a JSON object");
         let of_branch = row[&branch]
             .as_str()
             .unwrap_or_else(|| panic!("the row names no {branch}: {row}"));
+        assert_eq!(
+            key,
+            format!(
+                "key={}",
+                serde_json::json!({ (branch.as_str()): of_branch })
+            ),
+            "a row travels in the branch it names"
+        );
         let arrived = row[&value]
             .as_i64()
             .unwrap_or_else(|| panic!("the row has no integer {value}: {row}"));
