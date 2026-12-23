@@ -512,8 +512,9 @@ pub(crate) struct DomainDrainStatus {
 }
 
 impl DomainDrainStatus {
-    /// Whether the paused domain's work in flight on this node is gone: no ingestor admits, no
-    /// generator produces, no acknowledgement root is unresolved and no emitter holds a message.
+    /// Whether the paused domain's work in flight on this node is gone: no ingestor admits or has
+    /// rows it took in left to hand on, no generator produces, no acknowledgement root is
+    /// unresolved and no emitter holds a message.
     /// The coordinator judges this from the reading each node announces, and the checks of the
     /// node's question judge it here.
     #[cfg(all(test, feature = "shuttle"))]

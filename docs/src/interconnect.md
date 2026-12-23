@@ -1220,15 +1220,16 @@ withdraws it:
   before it when rows can pass between the cluster nodes the hold covers, because the next phase
   relies on what every one of them handed on.
 - **Paused domain.** Stands. The node announces its part of a paused domain: whether an ingestor
-  admits, a generator produces, an acknowledgement root is unresolved or an emitter holds a message.
-  The coordinator finishes once every node's newest reading shows none of them. The question names
-  the runtime revision whose application paused the domain on the coordinator, and the node
-  announces nothing until it applied that revision itself, so no reading comes from a state older
-  than the pause. It also names the reorderers whose ordering key the change that paused the domain
-  replaces: once the node applied that revision, every branch of theirs it runs releases the rows
-  it holds, in the order of the key that admitted them, and every row that reaches it during the
-  pause at once, so the rows leave while the rest of the domain still carries them on. A node
-  whose domain runs on without the change, as after a drain that ran out, holds its rows again.
+  admits or has rows it took in left to hand on, a generator produces, an acknowledgement root is
+  unresolved or an emitter holds a message. The coordinator finishes once every node's newest
+  reading shows none of them. The question names the runtime revision whose application paused the
+  domain on the coordinator, and the node announces nothing until it applied that revision itself,
+  so no reading comes from a state older than the pause. It also names the reorderers whose ordering
+  key the change that paused the domain replaces: once the node applied that revision, every branch
+  of theirs it runs releases the rows it holds, in the order of the key that admitted them, and
+  every row that reaches it during the pause at once, so the rows leave while the rest of the domain
+  still carries them on. A node whose domain runs on without the change, as after a drain that ran
+  out, holds its rows again.
 - **Backup cut.** One step of a backup cut's drain: the quiet step stands, the confirming
   force-flush generation and the last look settle.
   [Backup And Restore Architecture](./backup-and-restore-architecture.md#the-quiesced-cut) owns the
