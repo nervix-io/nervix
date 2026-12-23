@@ -21,7 +21,7 @@ use nervix_primitives::{
     sync::{
         Notify, StdArc,
         atomic::{AtomicUsize, Ordering},
-        watch,
+        mpsc, watch,
     },
     time::{Instant, timeout, timeout_at},
     unmodeled::sync::OnceLock,
@@ -337,8 +337,8 @@ pub(crate) struct ConnectedTransports {
     executor_a: Executor,
     /// The responder's budgets, so a test can observe what its handlers are holding charged.
     executor_b: Executor,
-    _incoming_a: mpsc::Receiver<ReceivedEnvelope>,
-    pub(crate) incoming_b: mpsc::Receiver<ReceivedEnvelope>,
+    _incoming_a: IncomingEnvelopes,
+    pub(crate) incoming_b: IncomingEnvelopes,
 }
 
 impl ConnectedTransports {
@@ -2358,7 +2358,7 @@ async fn same_epoch_retry_of_admitted_relay_does_not_enqueue_twice() {
 
 /// The next envelope other than admission progress, which the receiver reports while it holds a
 /// reserved admission.
-async fn next_non_progress_envelope(incoming: &mut mpsc::Receiver<ReceivedEnvelope>) -> Envelope {
+async fn next_non_progress_envelope(incoming: &mut IncomingEnvelopes) -> Envelope {
     loop {
         nervix_primitives::task::consume_budget().await;
         let received = timeout(Duration::from_secs(2), incoming.recv())

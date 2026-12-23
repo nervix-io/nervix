@@ -346,7 +346,16 @@ pub(in crate::runtime) struct RuntimeInner {
     pub(in crate::runtime) restored_materialized_stream_states:
         DashMap<RuntimeStatePlacement, Arc<ReplicatedMaterializedRelayState>, RandomState>,
     pub(in crate::runtime) relay_state_epochs: DashMap<DomainName, Arc<AtomicU64>, RandomState>,
-    pub(in crate::runtime) materialized_state_changed: Notify,
+    /// The units of materialized relays other nodes own that this node's parked `REQUIRED WAIT`
+    /// reads wait on, each owner asked once for all of them.
+    pub(in crate::runtime) materialized_unit_watches: super::remote_unit_watch::RemoteUnitWatches<
+        super::materialized_unit_watch::MaterializedUnitQuestion,
+    >,
+    /// The holding units of partition transitions other nodes own that this node's claim steps
+    /// wait on, each owner asked once for all of them.
+    pub(in crate::runtime) partition_holdings_watches: super::remote_unit_watch::RemoteUnitWatches<
+        super::partition_holdings::PartitionHoldingsQuestion,
+    >,
     #[cfg_attr(
         nervix_lint,
         expect(
@@ -405,7 +414,10 @@ pub(in crate::runtime) struct RuntimeInner {
     /// Announces every change of the state assignment this node published for any unit: a
     /// replaced replica, a new owner or an identity it dropped. Each change raises the count.
     pub(in crate::runtime) state_assignment_publications: watch::Sender<u64>,
-    pub(in crate::runtime) state_replication_poll_interval: Duration,
+    /// Announces every branch lifecycle that becomes readable on this node: one its owner
+    /// publishes, a replica installs, a transfer leaves or a replacement's copy stores. A restore
+    /// of handed-over branches whose lifecycle had not arrived waits for it.
+    pub(in crate::runtime) branch_lifecycle_installs: watch::Sender<u64>,
     /// How often a changed runtime state's newest version reaches its replicas.
     pub(in crate::runtime) state_publication_interval:
         nervix_models::Setting<nervix_models::RuntimeStatePublicationInterval>,

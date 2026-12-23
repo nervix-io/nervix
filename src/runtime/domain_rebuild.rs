@@ -162,7 +162,7 @@ impl Runtime {
         for endpoint in plan.endpoints.values() {
             nervix_primitives::task::consume_budget().await;
             if let Some(name) = endpoint.kind.signaling_protocol()
-                && signaling_protocols.compiled(name).is_none()
+                && signaling_protocols.installed(name).is_none()
                 && let Some(planned) = plan.signaling_protocols.get(name)
             {
                 match Box::pin(self.compile_signaling_protocol(domain, planned)).await {

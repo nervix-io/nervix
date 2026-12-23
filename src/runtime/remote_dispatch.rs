@@ -644,6 +644,17 @@ impl RemoteDispatcher {
         self.interconnect.target_returned(node_id).await;
     }
 
+    /// The process epoch of the run of `node_id` the latest connection with it authenticated, if
+    /// a connection did and membership still lists the node.
+    pub(super) fn peer_run(&self, node_id: &ClusterNodeName) -> Option<u64> {
+        self.interconnect.peer_run(node_id)
+    }
+
+    /// Resolves once `node_id`'s run is no longer the one with process epoch `epoch`.
+    pub(super) async fn peer_run_ended(&self, node_id: &ClusterNodeName, epoch: u64) {
+        self.interconnect.peer_run_ended(node_id, epoch).await;
+    }
+
     /// The retries of a request of kind `M` to `node_id`, sent until the node answers it: one that
     /// fails on the way is sent again when a new connection to the node exists, with no timer
     /// while none does, and after the interconnect's shared back-off while the connection that
@@ -656,6 +667,18 @@ impl RemoteDispatcher {
         M: InterconnectRequest,
     {
         self.interconnect.retry::<M>(node_id)
+    }
+
+    /// The retries of a stream request of kind `M` to `node_id`, requested until the node answers
+    /// it with its whole stream, as [`Self::retry`] sends a request again.
+    pub(super) fn retry_stream<'a, M>(
+        &'a self,
+        node_id: &'a ClusterNodeName,
+    ) -> nervix_interconnect::PeerRetry<'a>
+    where
+        M: nervix_interconnect::InterconnectStreamRequest,
+    {
+        self.interconnect.retry_stream::<M>(node_id)
     }
 
     /// Send one typed request that also ends at `deadline`, the deadline its caller names and says
@@ -1574,6 +1597,22 @@ impl Runtime {
         Ok(())
     }
 
+    /// Applies the outcome `resolver` returned for a registration of this node, for the loop that
+    /// applies what peers sent in the order it arrived. The loop takes the next envelope only once
+    /// this returns.
+    pub(crate) async fn apply_remote_ack(
+        &self,
+        resolver: &ClusterNodeName,
+        resolution: RemoteAckResolution,
+    ) {
+        if !resolution.outcome.is_progress() {
+            self.fault_injection()
+                .hold_unapplied_remote_acknowledgement_if_armed(resolver, &resolution.registration)
+                .await;
+        }
+        self.handle_remote_ack_resolution(resolution);
+    }
+
     /// Resolves the admission or record acknowledgement that `resolution` names.
     ///
     /// Only a registration this run of the node handed out is resolved. Receivers can keep
@@ -1671,6 +1710,14 @@ impl Runtime {
                 let terminal = !outcome.is_progress();
                 trace!(domain = domain.as_str(), ack_id = ack.ack_id, target_node = %ack.registrar,
                     terminal, "sending remote ack progress");
+                if terminal {
+                    fault_injection
+                        .hold_unsent_remote_acknowledgement_if_armed(
+                            dispatcher.local_node_id(),
+                            ack,
+                        )
+                        .await;
+                }
                 let fail_first = terminal
                     && fault_injection.fails_remote_acknowledgement_send(
                         dispatcher.local_node_id(),
@@ -1709,6 +1756,9 @@ impl Runtime {
                     }
                 }
                 if terminal {
+                    // The registrar's node took the outcome or left the cluster, so the row's root
+                    // stops counting here.
+                    drop(watch);
                     charge = charge.release_watch();
                 } else {
                     pending.push(wait_remote_ack_progress(watch, &timing));

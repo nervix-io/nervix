@@ -4552,8 +4552,9 @@ client-wire-tls-cost output_dir="target/client-wire-tls-cost": build-web-console
         --retry 0
 
 # Measure runtime-state replication on the owner and on a replica: a Kafka offset commit its one
-# replica acknowledges, and the branch lifecycle check a replica makes before it installs each
-# branch checkpoint, for lifecycles of 16, 128 and 1,024 branches.
+# replica acknowledges, the branch lifecycle check a replica makes before it installs each branch
+# checkpoint, for lifecycles of 16, 128 and 1,024 branches, and a materialized relay unit's update
+# path, for a newer row of a branch it holds and for a branch's first row and its removal.
 bench-state-replication *args: build-web-console
     cargo bench --package nervix-server --bench state_replication --features benchmarks -- {{ args }}
 
@@ -6195,11 +6196,28 @@ test-chaos-paused-endpoint:
 test-chaos-stopped-requests:
     exec bash scripts/chaos/tests/stopped-requests-self-test.sh
 
+# Run the stopped-confirmations option checks, its record generator, when it takes a round's records to
+# rest in the emitter, its reading of statements and positions and its verdict without the other
+# external harness checks.
+test-chaos-stopped-confirmations:
+    exec bash scripts/chaos/tests/stopped-confirmations-self-test.sh
+
 # Run the iceberg-commit-drop option checks, its record generator, its summaries of the endpoint's
 # answers and the drop's answer, its verdict, its Iceberg catalog client against a stub catalog and
 # the argument rules of its storage stall, without the other external harness checks or Docker.
 test-chaos-iceberg-commit-drop:
     exec bash scripts/chaos/tests/iceberg-commit-drop-self-test.sh
+
+# Run the paused-subscriber option checks, its record generator, its client and transcript, the proof
+# that gossip gave the frozen node up and its strict verdict without the other external harness
+# checks.
+test-chaos-paused-subscriber:
+    exec bash scripts/chaos/tests/paused-subscriber-self-test.sh
+
+# Run the kept-connections option checks, its record generator, its statements, its client's
+# connections mode and its verdict without the other external harness checks.
+test-chaos-kept-connections:
+    exec bash scripts/chaos/tests/kept-connections-self-test.sh
 
 # Run the crowded-relays option checks, its record generator, its graph and placement, its readings of
 # the small server and its verdict without the other external harness checks.

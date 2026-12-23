@@ -270,6 +270,34 @@ path = "src/runtime/state_store.rs"
 weakened = ".fetch_sub(1, Ordering::Relaxed)"
 
 [[invariant]]
+claim = "A reading of an acknowledgement tracker never counts a confirmation without the resolution before it: a confirmed root counts its resolution before its owner can confirm it, the confirmation releases the resolution, and the reading takes the confirmed total first and acquires it, so the resolved total it takes next covers every root the confirmed one counts."
+id = "runtime.acknowledgement.confirmed-after-resolved"
+package = "nervix-server"
+test = "runtime_ack::loom_models::loom_a_reading_never_counts_a_confirmation_without_its_resolution"
+
+[[qualification]]
+failure = "a root resolves before its owner confirms it"
+id = "runtime.acknowledgement.relaxed-confirmation"
+invariant = "runtime.acknowledgement.confirmed-after-resolved"
+original = "self.confirmed.hand_on(Ordering::Release);"
+path = "src/runtime_ack.rs"
+weakened = "self.confirmed.hand_on(Ordering::Relaxed);"
+
+[[invariant]]
+claim = "A reader that finds a row's holder at rest finds the row's answer on its way to its source: the holder answers for the row, which counts the root's resolution, before it lets go of the work the row was, and the reader acquires that work count before it reads the tracker."
+id = "runtime.acknowledgement.answered-before-let-go"
+package = "nervix-server"
+test = "runtime_ack::loom_models::loom_a_reader_that_finds_a_rows_holder_at_rest_finds_the_answer_on_its_way"
+
+[[qualification]]
+failure = "a reader found a row's holder at rest and no answer on its way"
+id = "runtime.acknowledgement.relaxed-work-release"
+invariant = "runtime.acknowledgement.answered-before-let-go"
+original = "self.word.fetch_sub(items, Ordering::AcqRel)"
+path = "src/runtime_drain_count.rs"
+weakened = "self.word.fetch_sub(items, Ordering::Relaxed)"
+
+[[invariant]]
 claim = "A client batch whose admission races a quiesce is either counted by the drain that follows the quiesce or refused before anything is dispatched under it: the admission tracks its root by read-modify-write before it reads the quiesce publication, the quiesce publishes before the drain reads the root counts, and the drain reads each count by read-modify-write, so one side observes the other."
 id = "runtime.client-ingestor.admission-fence"
 package = "nervix-server"
@@ -292,7 +320,7 @@ path = "src/runtime_ack.rs"
 weakened = "self.ownership_handoff_outstanding.load(Ordering::Acquire)"
 
 [[invariant]]
-claim = "A client batch whose admission races a stop is either in the work the stop's drain reads or refused before anything is dispatched under it: the admission counts the batch among its ingestor's work by read-modify-write before it reads the quiesce publication, the stop publishes its quiesce before its drain reads the work, and the drain reads it by read-modify-write, so one side observes the other. A stop's drain reads no acknowledgement root, so the work is all that tells it of the batch."
+claim = "A client batch whose admission races a stop is either in the work the stop's drain reads or refused before anything is dispatched under it: the admission counts the batch among its ingestor's work by read-modify-write before it reads the quiesce publication, the stop publishes its quiesce before its drain reads the work, and the drain reads it by read-modify-write, so one side observes the other. A stop's drain waits for no root that has yet to resolve, so the work is all that tells it of the batch."
 id = "runtime.client-ingestor.stop-fence"
 package = "nervix-server"
 test = "runtime::client_ingestor::loom_models::loom_a_client_batch_racing_a_stop_is_work_its_drain_counts_or_refused"

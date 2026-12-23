@@ -196,9 +196,6 @@ Feature: Replica catch-up of branch-keyed state
 
   Scenario: A promoted replica suppresses the duplicates its owner published but never saved
     Given runtime replication is configured with replica count 1 and snapshot interval "1s"
-    And node-1 starts with runtime-replication-poll = 1h
-    And node-2 starts with runtime-replication-poll = 1h
-    And node-3 starts with runtime-replication-poll = 1h
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
     When these Plexus commands are executed through the client on node "node-1"
@@ -319,9 +316,6 @@ Feature: Replica catch-up of branch-keyed state
 
   Scenario: A promoted replica suppresses the duplicates of branches that appeared since the last lifecycle snapshot
     Given runtime replication is configured with replica count 1 and snapshot interval "10m"
-    And node-1 starts with runtime-replication-poll = 1h
-    And node-2 starts with runtime-replication-poll = 1h
-    And node-3 starts with runtime-replication-poll = 1h
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
     When these Plexus commands are executed through the client on node "node-1"

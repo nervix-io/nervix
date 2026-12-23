@@ -23,8 +23,8 @@ use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 
 use nervix_execution::{Executor, MemoryClass};
 use nervix_interconnect::{
-    ConnectionDirection, ControlEnvelope, Envelope, HealthProbeAnswer, PoolClass, ReceivedEnvelope,
-    RelayAdmissionDecision, RelayAdmissionOutcome, RelayAdmissionStatus, RelayDelivery,
+    ConnectionDirection, ControlEnvelope, Envelope, HealthProbeAnswer, IncomingEnvelopes,
+    PoolClass, RelayAdmissionDecision, RelayAdmissionOutcome, RelayAdmissionStatus, RelayDelivery,
     RelayMessagePosition, RelayPayload, RelayPayloadRoute, RoutedReader, RoutedRelayBatch,
     RoutedSessions, Transport, TransportOptions, TransportSnapshot,
 };
@@ -33,7 +33,7 @@ use nervix_models::{
     RemoteAckOutcome, RemoteAckTiming, Unit,
 };
 use nervix_primitives::{
-    sync::{Arc, CancellationToken, StdArc, mpsc},
+    sync::{Arc, CancellationToken, StdArc},
     task::{JoinHandle, spawn},
     time::{Instant, sleep, timeout},
 };
@@ -73,7 +73,7 @@ async fn wait_until(
 /// One run of the receiving node: its transport, and what it receives for its application.
 struct ReceiverRun {
     transport: Transport,
-    received: mpsc::Receiver<ReceivedEnvelope>,
+    received: IncomingEnvelopes,
 }
 
 impl ReceiverRun {

@@ -14,6 +14,9 @@
 //! reader took it, so the slowest reader of a branch is what holds that branch's senders back. A
 //! reader that is gone holds nobody back: its registration ends with the last end of it that
 //! anybody holds, and refuses what it leaves unread.
+//!
+//! A batch that its reader never takes is answered while it still counts as unread. So a stop that
+//! finds it gone from the relay finds the answer on its way.
 
 #![cfg_attr(
     nervix_lint,
@@ -92,6 +95,15 @@ impl StoredBatch {
         let reason = refusal.to_string();
         for acks in &self.batch.acks {
             acks.no_ack(reason.clone());
+        }
+    }
+
+    /// Records that a drop destroys a reader before it took this batch. Says whether the drop
+    /// destroys the relay too, which then reports what it held itself.
+    fn record_departure(&self) -> bool {
+        match &self.batch.relay_hold {
+            Some(hold) => hold.record_departure(),
+            None => false,
         }
     }
 
@@ -177,6 +189,14 @@ struct UnreadShare {
     counted: Option<BacklogEntry>,
 }
 
+/// What a reader's share of a batch tells its records' sources when the reader never takes the
+/// batch.
+#[derive(Debug, Clone, Copy)]
+enum ShareAnswer<'a> {
+    Done,
+    NotProcessed(&'a RelayRefusal),
+}
+
 impl UnreadShare {
     /// Takes the batch out of the relay's place and counts, in that order: whoever reads the counts
     /// finds the batch there for as long as it holds its place.
@@ -185,6 +205,26 @@ impl UnreadShare {
         drop(self.place);
         drop(self.counted);
         batch
+    }
+
+    /// Gives the share up without a reader. The records hear `answer` first, and then the batch
+    /// leaves its place and the counts as [`Self::release`] takes it out of them. The records wait
+    /// for no detached reader, so its share answers nothing.
+    fn settle(self, answer: ShareAnswer<'_>) {
+        let Self {
+            stored,
+            mode,
+            place,
+            counted,
+        } = self;
+        match (mode, answer) {
+            (AckMode::Attached, ShareAnswer::Done) => stored.batch.ack_success(),
+            (AckMode::Attached, ShareAnswer::NotProcessed(refusal)) => stored.refuse_share(refusal),
+            (AckMode::Detached, _) => {}
+        }
+        drop(stored);
+        drop(place);
+        drop(counted);
     }
 }
 
@@ -206,46 +246,33 @@ impl UnreadBatch {
     /// answer as done. A relay that the same drop destroys reports what it held itself, so its
     /// batch is answered here and nothing is left to report.
     pub(super) fn depart(self) -> Option<RelayRecordBatch> {
-        let mut batch = self.share().release();
-        if let Some(hold) = batch.relay_hold.take()
-            && hold.record_departure()
-        {
-            batch.ack_success();
+        let share = self.share();
+        if share.stored.record_departure() {
+            share.settle(ShareAnswer::Done);
             return None;
         }
-        Some(batch)
+        Some(share.release().leave_relay())
     }
 
     /// Answers the reader's share as done, because a drop destroyed the reader and nobody reports
     /// the batch for it.
     pub(super) fn release_as_done(self) {
-        if let Some(batch) = self.depart() {
-            batch.ack_success();
-        }
+        let share = self.share();
+        share.stored.record_departure();
+        share.settle(ShareAnswer::Done);
     }
 
     /// Answers the reader's share as not processed, because `refusal` keeps the reader from ever
     /// taking the batch.
     pub(super) fn refuse(self, refusal: &RelayRefusal) {
-        let batch = self.take();
-        let reason = refusal.to_string();
-        for acks in &batch.acks {
-            acks.no_ack(reason.clone());
-        }
+        self.share().settle(ShareAnswer::NotProcessed(refusal));
     }
 }
 
 impl Drop for UnreadBatch {
     fn drop(&mut self) {
-        let Some(share) = self.0.take() else {
-            return;
-        };
-        let mode = share.mode;
-        let batch = share.release();
-        if mode == AckMode::Attached {
-            for acks in &batch.acks {
-                acks.no_ack(RelayRefusal::ReaderEnded.to_string());
-            }
+        if let Some(share) = self.0.take() {
+            share.settle(ShareAnswer::NotProcessed(&RelayRefusal::ReaderEnded));
         }
     }
 }

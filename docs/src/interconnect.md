@@ -471,15 +471,16 @@ stop's drain, and the node's reading is its view of the stopping domain, entity 
 motion (an ingestor still admitting or [finishing the read it was
 in](./data-plane-concurrency.md#when-an-ingestor-has-stopped-admitting), a generator still
 producing, work a node holds or a flush releases, batches a relay delivers, records an emitter's
-next flush publishes, a publish on the wire, a relay admitting during the view) and held work the
-stop does not wait for (`REQUIRED WAIT` messages, records an emitter holds for a retry, rows a
-reorderer or correlator holds), the force-flush obligations of participants that still take work,
-and the node's count of relay admissions, which the owner compares across its confirming round. A
-node that has not applied the stopping record still runs its intake and reports its ingestors as
-admitting. A stop report question names the domain and the start version the stop ended it at; the
-answer is what the node's teardown cut, with one count of an entity for each kind, work in motion
-under the state it was in, or that the node holds no report for that stop because it restarted or
-never ran the domain.
+next flush publishes, a publish on the wire, a relay admitting during the view, and, for the whole
+domain, acknowledgements on their way to their source) and held work the stop does not wait for
+(`REQUIRED WAIT` messages, records an emitter holds for a retry, rows a reorderer or correlator
+holds), the force-flush obligations of participants that still take work, and the node's motion: how
+many batches its relays admitted and how many acknowledgements set out from it, which the owner
+compares across its confirming round. A node that has not applied the stopping record still runs its
+intake and reports its ingestors as admitting. A stop report question names the domain and the start
+version the stop ended it at; the answer is what the node's teardown cut, with one count of an
+entity for each kind, work in motion under the state it was in, or that the node holds no report for
+that stop because it restarted or never ran the domain.
 
 A change that drops entities collects what every node discarded with one management-pool request
 from the leader that committed it, `entity_drop_report`, carrying the coordinator's identity, which
@@ -678,7 +679,12 @@ the opening of a client consumer stream with the largest delivery chunk its serv
 It also covers the held memory observation: the `describe_held_memory` request and the report
 that answers it, a node's total and its line for each kind of holder, and the
 `client_endpoints_awaited` request with the client endpoints it names and the answer that names
-those executing ([Awaited Client Endpoints](#awaited-client-endpoints)).
+those executing ([Awaited Client Endpoints](#awaited-client-endpoints)). It covers the
+`materialized_units_awaited` request with the materialized relay units it names, what the asking
+node learned of each unit's branches and the answer that names the units that changed
+([Awaited Materialized Units](#awaited-materialized-units)), and the `partition_holdings_awaited`
+request with the holding units it names, what the asking node learned of each unit's holdings and
+its answer ([Awaited Partition Holdings](#awaited-partition-holdings)).
 
 The fingerprint also fences typed PBKDF2-HMAC-SHA-512 credentials in consensus commands and the persisted uniform verification-work count in snapshot metadata. Cost validation occurs during decoding before any authentication work is admitted.
 
@@ -711,7 +717,8 @@ The current fingerprint also covers materialized inspection page requests and th
 descriptors, so checkpoint identity and inspection operations advance as one wire contract. It also
 covers processor state pages whose sections name every one of their bounded bodies, the drain
 exchange's questions with their progress and answers, among them the drop report's revision bounds
-and its answers with the kinds of discarded work, the recorded
+and its answers with the kinds of discarded work, and a stopping node's view with its
+acknowledgements on their way, the recorded
 runtime publication of each transaction drop step, and the drop report and the stop report a
 command's replicated result carries, the stop report with one count of an entity for each kind a
 node's teardown cut, the replicated command that calls off or forces through a waiting
@@ -893,9 +900,13 @@ Apart from the two commands named below, a command waits only for commands furth
 never for one of its own kind or above it. Their waits therefore cannot form a circle, however many
 placements are in motion. The order is what rules a circle out, not the number of slots. If
 placements shared their slots with what an owner tells its followers, two nodes that place many
-branches at once could stop each other for good: every slot in both directions would hold a placement
-that waits for an owner, and every owner would wait for a slot to tell its followers. A new command
-that sends another command before it answers joins this table above everything it waits for.
+branches at once could stop each other for good: every slot in both directions would hold a
+placement that waits for an owner, and every owner would wait for a slot to tell its followers. A
+new command that sends another command before it answers joins this table above everything it waits
+for. The held questions of [Awaited Materialized Units](#awaited-materialized-units) and [Awaited
+Partition Holdings](#awaited-partition-holdings) send no command before they answer: their owners
+wait only for what their own node announces. So they take shared slots, at most one each per pair of
+nodes, and need no row of their own.
 
 Two commands wait for more than that:
 
@@ -1277,7 +1288,9 @@ withdraws it:
   for a hostname that passes to another domain settles after the hostname passed.
 - **Stop drain.** One step of a domain's stop drain: the release step stands, the confirming
   force-flush generation settles at once, and the settling step settles once that generation
-  completed on the node, or as soon as the node holds work in motion again. [A Domain's
+  completed on the node, or as soon as the node holds work in motion again. The settling step reads
+  the domain only after the application [applied what had
+  arrived](#waiting-until-received-envelopes-are-applied). [A Domain's
   Stop](./shutdown.md#a-domains-stop) owns the steps.
 - **Stop report.** Settles once the node's teardown of the stopped domain ended, with what it cut,
   or at once when the node holds no report for that stop.
@@ -1631,6 +1644,28 @@ batch's terminal outcome reach the sender's application without its delivery ret
 receiver, and verifies that the channel's next relay grant takes its position with the queue item
 and terminal capacity the first batch held.
 
+### Waiting Until Received Envelopes Are Applied
+
+A node answers for an envelope, such as a record's terminal acknowledgement, once the envelope has a
+place in the application's incoming queue. The application applies it later, so for a moment the
+sender is done and nothing on the receiving node shows the outcome yet. Whoever reads the receiving
+node's state to conclude that nothing is on its way, as the settling step of a domain's stop does,
+first calls `Transport::wait_until_incoming_applied`.
+
+The call puts a mark into the same queue, behind everything that had arrived. The application's end
+of the queue takes the mark itself, never handing it to the application, and does so only when the
+application comes back for its next envelope, which is after it applied the ones before the mark.
+The call then ends. A mark waits for a place while the queue is full, like an envelope, and holds up
+nothing else: envelopes that arrive behind it are applied as they always are. The call has no
+deadline of its own. It ends too when the application's end of the queue is gone, because nothing is
+applied from then on. An envelope pays nothing for it.
+
+The unit tests of `crates/interconnect/src/connection/incoming.rs` cover the order, a mark behind and
+in front of envelopes and the end of the queue. The Shuttle checks
+`shuttle_a_wait_ends_only_after_everything_that_had_arrived_was_applied` and
+`shuttle_a_wait_ends_when_the_applications_end_goes` explore them against senders and an application
+that run at the same time.
+
 ### Acknowledgement Registrations
 
 The sender correlates the runtime admission of a delivery and every attached record acknowledgement
@@ -1949,6 +1984,11 @@ and the fan-out goes on to the next interested node. The publication puts each i
 before it announces it, and the owner marks the announcements it saw before it reads the index, so
 no withdrawal is missed; the production-owner Shuttle check
 `shuttle_a_withdrawal_racing_a_relay_owners_wait_is_never_missed` races a withdrawal with that wait.
+A subscriber node that falls silent is not taken off that list by gossip alone. It is held for until
+it answers or has failed this node's probes for `NODE_UNAVAILABILITY_TIMEOUT`, so a node that is only
+frozen or overloaded for less than that loses no row. The owner cannot tell it from a crashed node
+meanwhile: a crash of a subscriber's node therefore holds the relay, and with it every other reader
+of the relay, until the node is found unavailable.
 
 Storing a delivery's record acknowledgements waits for room in the sender's own relay budget: it
 reads the budget every 10 milliseconds, registers for no release notification, and never queues in
@@ -2359,7 +2399,8 @@ stop carrying requests; application probes provide the separate signal that even
 work eligible for failover.
 
 Chitchat wakes the node's membership task whenever any live member's state changes, including every
-key a member publishes. The task republishes subscription interest, prerequisites and routes from
+key a member publishes. The node's own probes wake it as well, when another set of member runs is
+present than before: subscription interest, described below, follows them too. The task republishes subscription interest, prerequisites and routes from
 each value it receives, and compares the value's live set with the one it saw before. It keeps that
 set as its own state, keyed by node name with the highest incarnation listed live for it, so an old
 and a new incarnation that are briefly both live count as one member. Only a node that joined, left,
@@ -2414,17 +2455,40 @@ the path first cancels destination workers and their queued or in-flight request
 itself stopping cannot hold teardown until an exchange deadline.
 
 Session subscription interest also propagates through gossip. The key encoding is private to the
-cluster layer: whenever the live-node state watcher changes, each node rebuilds an immutable index
-from domain and relay to the interested node incarnations and advertisement versions and publishes
-it through `ArcSwap`. A relay owner loads that snapshot and performs borrowed domain and relay
+cluster layer: whenever the live-node state watcher changes, or the runs that this node's own probes
+find present, each node rebuilds an immutable index from domain and relay to the interested node
+incarnations and advertisement versions and publishes it through `ArcSwap`. An index that equals the
+published one is not announced again. A relay owner loads that snapshot and performs borrowed domain and relay
 lookups, so per-batch remote fan-out neither formats a gossip key nor waits on the gossip mutex.
 Subscription creation waits for the exact subscriber incarnation and at least the current interest
-key's gossip version to appear in every live node's published index before it reports success.
+key's gossip version to appear in the published index of every node that may own the relay before it
+reports success: every node gossip calls live, and every node that is
+[present](#application-health-and-availability) though gossip lost it. It therefore also waits for a node that
+has just crashed, until that node is found unavailable.
 The creating subscription holds its lease while capturing that version and waiting for visibility.
 After withdrawal and reopening, an
 advertisement from before the withdrawal cannot satisfy this handshake, even when the subscriber
 node has not restarted. A withdrawal disappears from fan-out when the next gossip state snapshot is
 published.
+
+The index lists the interests of every node gossip calls live. It also lists those of a run gossip
+no longer calls live while this node's probes find it present: peer health observed it, or it is a
+member's recorded run that answered this node before, and its probes have since not failed for the
+whole `NODE_UNAVAILABILITY_TIMEOUT`. Such a run is listed by what it last advertised, which Chitchat
+retains. Gossip gives a silent run up within a few seconds, sooner than the cluster finds it
+unavailable, and may lose one that still answers every probe. Leaving its interests out would make
+relay owners skip its subscribers, with nobody told. Three rules bound this:
+
+- A run gossip hears replaces every earlier run of its node, whether or not it subscribed again.
+- A run that advertised it is terminating is listed only while gossip hears it. A planned stop
+  withdraws the node's interests as its sessions end, so nothing is held back for a node that left.
+- A withdrawal made while gossip does not hear its node takes effect once gossip hears it again.
+  Until then the node receives batches it has no subscription for, and discards them.
+
+The process identities published beside the index, which acknowledgement watchers read, stay those
+gossip calls live. The production-owner Shuttle check
+`shuttle_an_answer_racing_the_membership_tasks_wait_is_never_missed` races a run's first answer,
+reported by either kind of probe, with the membership task's wait for it.
 
 A node advertises interest in a relay exactly while at least one of its session subscriptions
 holds a lease on it. Every subscription takes one lease before it attaches and releases it exactly
@@ -3245,6 +3309,49 @@ rather than waiting for nothing, and the request is not sent again until the set
 Turmoil scenario `transport::client_endpoints::an_awaited_client_endpoint_is_answered_once_it_executes_across_a_broken_link`
 holds the request across a partition that liveness closes the connection under, sends it again once
 the link returns, and requires the answer to name exactly the awaited endpoint that started.
+
+## Awaited Materialized Units
+
+A message that `REQUIRED WAIT` parks for a row of a materialized relay unit another node owns waits
+for that node to answer one typed `materialized_units_awaited` request, in the commands class and
+its shared subquota ([Materialized relay
+entries](./data-plane-concurrency.md#materialized-relay-entries)). The request names every such unit
+the asking node's parked messages wait on at that node, by its domain, relay and unit, each once
+with what the asking node last learned of the branches that hold a row in it: nothing yet, no state
+of the unit on that node, or the state's instance there and how many changes of its branches that
+node counted, both of that node's current run. The owner finds each unit's state from its own
+assignment of the unit, as it stands on each pass, and answers as soon as what it holds for a named
+unit differs from what the request names, at once when it differs now, naming exactly the units that
+changed. It subscribes to the unit's installed states, to the branches of the state it reads and to
+its own state assignment publications before it reads them, so a change while it reads still answers
+the request. An owner that stops answers with no unit, and the asking node then asks its next run.
+
+The request has no deadline of its own. It is held on the owner's live connection for as long as no
+named unit changes, and ends with its answer, with the asking node that withdraws it, or when
+liveness or membership end the peer. The asking node sends it with `Transport::retry`, so a link that
+breaks under it sends it again once a connection returns; it asks the next run of an owner afresh,
+and an owner that left again only once it returns. Losing the owner wakes no parked message: the
+routing revision that names the unit's next owner does. The asking node keeps at most one such
+request outstanding to each owner, whatever the number of its parked messages, so the waits occupy
+at most one shared command slot per pair of nodes. It sends the request again when a unit joins or
+leaves the set it waits for, and after every answer with what it learned; the waits of an answered
+unit read the unit again. A unit leaves the set once its last waiting message is released or its
+task stops, so a stopped waiter leaves nothing with the owner.
+
+## Awaited Partition Holdings
+
+A claim step whose holding unit refused it as not ready or unknown, or that found indistinguishable
+copies of a key among holders, waits for what those holders publish about the partition transition
+to change ([Partition transitions and key claims](./data-plane-concurrency.md#partition-transitions-and-key-claims)).
+Its node learns it from the node that owns a holder with one typed `partition_holdings_awaited`
+request, in the commands class and its shared subquota. The request names every holding unit the
+node's claim steps wait on at that node, each once with what the node last learned of its holdings:
+nothing yet, no holdings published, or the revision of the holdings published there, which every
+registration and publication of a unit's holdings advances. The owner answers as soon as what a
+named unit publishes differs from what the request names, at once when it differs now, and answers
+with no unit when it stops. The request has the lifetime, the retries and the one-per-pair bound of
+[Awaited Materialized Units](#awaited-materialized-units); a holder this node owns is waited for on
+its own registry, without a request.
 
 ## Domain Clock Progress
 

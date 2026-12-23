@@ -131,6 +131,18 @@ pub(super) enum Reached {
     SomeAreMissing,
 }
 
+/// A batch that is in its part.
+///
+/// Whoever brought the batch holds one share of its records and answers it once the batch is in. It
+/// lets go of this only afterwards, unless something else of this node counts it until then: a stop
+/// that finds the batch gone from the relay finds that answer on its way.
+#[derive(Debug)]
+#[must_use = "the relay counts the batch until this is dropped, for the answer of its sender"]
+pub(super) struct Entered {
+    pub(super) reached: Reached,
+    _transit: Arc<RelayTransitStay>,
+}
+
 /// A batch's turn in a part, with the permits of every gate it passes.
 pub(super) struct Entry<'part> {
     place: Reserved,
@@ -144,7 +156,7 @@ impl<'part> Entrance<'part, '_> {
     pub(super) async fn pass(
         &self,
         services: &RelayBoundaryServices,
-    ) -> Result<Reached, NotEntered> {
+    ) -> Result<Entered, NotEntered> {
         let entry = self.enter().await?;
         self.store(services, entry)
     }
@@ -237,7 +249,7 @@ impl<'part> Entrance<'part, '_> {
         &self,
         services: &RelayBoundaryServices,
         entry: Entry<'part>,
-    ) -> Result<Reached, NotEntered> {
+    ) -> Result<Entered, NotEntered> {
         let unit = self.part.unit();
         let reached = self.who_gets_it()?;
         let held_messages = unit.relay().held_messages();
@@ -257,6 +269,10 @@ impl<'part> Entrance<'part, '_> {
         // A drain that reads the relay after the sender heard that the relay took the batch finds
         // it counted, here or in what counts it next.
         let transit = Arc::new(RelayTransitStay::begin(unit.transit().clone()));
+        let entered = Entered {
+            reached,
+            _transit: transit.clone(),
+        };
         let runs = match self.entering {
             Entering::Relay { .. } => {
                 let subscribers = services.subscribed_nodes(self.domain, self.relay);
@@ -290,7 +306,7 @@ impl<'part> Entrance<'part, '_> {
                 .fault_injection
                 .mark_owner_relay_fanout_complete(self.domain);
         }
-        Ok(reached)
+        Ok(entered)
     }
 
     /// Whether the batch reaches everyone its records wait for. It is asked under the permits, so no
@@ -396,6 +412,7 @@ impl RelayBoundaryServices {
                 sender: Sender::Producer(sending.producer),
             };
             let refusal = match entrance.pass(self).await {
+                // The producer counts the batch among its own work until it answered its share.
                 Ok(_) | Err(NotEntered::RelayEnded(RelayEnd::Dropped)) => return Ok(()),
                 Err(NotEntered::RouteChanged) => continue,
                 Err(NotEntered::SenderGone) => RelayRefusal::ProducerLifetimeEnded,

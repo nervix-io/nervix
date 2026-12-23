@@ -216,6 +216,14 @@ message in memory, keeps its acknowledgement open, and applies backpressure. Whe
 resolution restarts at the first declaration. Whole-branch eviction drops both state and suspended
 work.
 
+A retained message is released when the row it waits for arrives, whether the relay's unit runs on
+the processor's node or on another, with no polling interval. Its node learns of a row on another
+node from that node, which it asks once for all the units its retained messages wait on there.
+Until each branch keeps its own row, a key's first row in a relay unit also lets the messages
+retained for the unit's other keys read their own rows again; they stay retained while theirs are
+missing. A newer row of a key that already has one, or any row of another relay, wakes no retained
+message.
+
 `REQUIRED SKIP` and `REQUIRED WAIT` gate a node's input. Dependencies resolve once per batch, and
 every output route of that batch reads the same resolved values, including the constants bound by
 `DEFAULT`. Routes never observe a partially resolved or per-route view of state.

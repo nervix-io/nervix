@@ -34,20 +34,17 @@ use nervix_interconnect::{
 use nervix_models::{
     DomainName, DomainNodeRef, DomainNodeUnitRef, NodeRef, PartitionEpochNumber, Unit,
 };
-use nervix_primitives::{
-    sync::{Arc, CancellationToken, DropGuard, StdArc, mpsc, oneshot},
-    time::Instant,
-};
+use nervix_primitives::sync::{Arc, CancellationToken, DropGuard, StdArc, mpsc, oneshot};
 use nervix_recovery::NoReceiver as _;
-use tracing::{debug, warn};
+use tracing::error;
 
 use super::{
     BranchKey, BranchScope, MaterializedRelayStateOriginator, MaterializedRelayStateRead,
     NodeQuiesceWorkGuard, RelayInteractionCommand, RelayRecordBatch, Runtime,
     materialized_state::PublishedMaterializedRow,
     partition_claims::{
-        CatalogResolution, CatalogedKey, ClaimAdmission, ClaimRetries, ClaimStart,
-        PartitionClaimError, PartitionClaimant, ReadCatalog, RetryStep, UnitPartitionTransition,
+        CatalogResolution, CatalogedKey, ClaimAdmission, ClaimStart, PartitionClaimError,
+        PartitionClaimant, ReadCatalog, UnitPartitionTransition,
     },
     partition_holdings::HoldingsTracker,
 };
@@ -210,7 +207,6 @@ pub(super) struct MaterializedPartitionMoves {
     /// How many claims may be in flight at once.
     claims_bound: usize,
     holdings: HoldingsTracker,
-    retries: ClaimRetries,
     unpersisted: Vec<UnpersistedClaim>,
     /// The state task's own command channel, which claim tasks report their progress through.
     commands: mpsc::Sender<RelayStateCommand>,
@@ -260,7 +256,6 @@ impl MaterializedPartitionMoves {
             queued: std::collections::VecDeque::new(),
             claims_bound: capacity.max(1),
             holdings,
-            retries: ClaimRetries::new(),
             unpersisted: Vec::new(),
             commands,
             releases,
@@ -288,11 +283,6 @@ impl MaterializedPartitionMoves {
     /// Whether the unit holds as many parked batches as its bound allows, so it takes no more.
     pub(super) fn is_full(&self) -> bool {
         self.claimant.is_full()
-    }
-
-    /// When the unit next has a failed step to try again or claimed rows to check for persistence.
-    pub(super) fn next_wake(&self) -> Option<Instant> {
-        self.retries.next_due()
     }
 
     fn publish(&self) {
@@ -366,10 +356,16 @@ impl MaterializedPartitionMoves {
         let entity = self.entity.clone();
         let transition = self.transition.clone();
         let commands = self.commands.clone();
+        let ended = self.releases.clone();
         nervix_primitives::task::spawn(async move {
-            let result = runtime
-                .locate_partition_key(&domain, &entity, &transition, &key)
-                .await;
+            let Some(result) = runtime
+                .until_partition_step(&domain, &entity, &ended, || {
+                    runtime.locate_partition_key(&domain, &entity, &transition, &key)
+                })
+                .await
+            else {
+                return;
+            };
             commands
                 .send(RelayStateCommand::PartitionClaim(
                     RowClaimProgress::Located { key, result },
@@ -385,10 +381,16 @@ impl MaterializedPartitionMoves {
         let entity = self.entity.clone();
         let transition = self.transition.clone();
         let commands = self.commands.clone();
+        let ended = self.releases.clone();
         nervix_primitives::task::spawn(async move {
-            let result = runtime
-                .read_partition_catalog(&domain, &entity, &transition)
-                .await;
+            let Some(result) = runtime
+                .until_partition_step(&domain, &entity, &ended, || {
+                    runtime.read_partition_catalog(&domain, &entity, &transition)
+                })
+                .await
+            else {
+                return;
+            };
             commands
                 .send(RelayStateCommand::PartitionClaim(
                     RowClaimProgress::CatalogRead(result),
@@ -403,8 +405,16 @@ impl MaterializedPartitionMoves {
         let subject = self.subject(holder);
         let schema = self.schema.clone();
         let commands = self.commands.clone();
+        let ended = self.releases.clone();
         nervix_primitives::task::spawn(async move {
-            let result = runtime.claim_materialized_row(&subject, schema, &key).await;
+            let Some(result) = runtime
+                .until_partition_step(&subject.domain, &subject.entity, &ended, || {
+                    runtime.claim_materialized_row(&subject, schema.clone(), &key)
+                })
+                .await
+            else {
+                return;
+            };
             commands
                 .send(RelayStateCommand::PartitionClaim(
                     RowClaimProgress::Claimed {
@@ -422,11 +432,17 @@ impl MaterializedPartitionMoves {
         let runtime = runtime.clone();
         let subject = self.subject(holder);
         let commands = self.commands.clone();
+        let ended = self.releases.clone();
         nervix_primitives::task::spawn(async move {
-            let result = runtime
-                .request_partition_step(&subject, &key, PartitionClaimStep::Forget)
+            let Some(result) = runtime
+                .until_partition_step(&subject.domain, &subject.entity, &ended, || {
+                    runtime.request_partition_step(&subject, &key, PartitionClaimStep::Forget)
+                })
                 .await
-                .map(|_| ());
+            else {
+                return;
+            };
+            let result = result.map(|_| ());
             commands
                 .send(RelayStateCommand::PartitionClaim(
                     RowClaimProgress::Forgotten {
@@ -438,23 +454,6 @@ impl MaterializedPartitionMoves {
                 .await
                 .means_shutdown("materialized relay unit awaiting a row forget");
         });
-    }
-
-    /// Tries every failed step whose time came again.
-    pub(super) fn wake(&mut self, runtime: &Runtime) {
-        let now = Instant::now();
-        for step in self.retries.take_due(now) {
-            match step {
-                RetryStep::Locate { key } => self.spawn_locate(runtime, key),
-                RetryStep::CatalogRead => {
-                    if self.claimant.start_catalog_read() {
-                        self.spawn_catalog_read(runtime);
-                    }
-                }
-                RetryStep::Claim { key, holder } => self.spawn_claim(runtime, key, holder),
-                RetryStep::Forget { key, holder } => self.spawn_forget(runtime, key, holder),
-            }
-        }
     }
 
     /// Whether a claimed row waits for its revision to be persisted here before its holder is asked
@@ -532,8 +531,15 @@ impl MaterializedPartitionMoves {
                 key,
                 result: Err(error),
             } => {
-                warn!(domain = self.domain.as_str(), relay = self.entity.identifier.as_str(), error = %format_args!("{error:#}"), "demanded materialized key lookup failed");
-                self.retries.later(RetryStep::Locate { key });
+                // Nothing announces the end of the failure: the key's batches stay parked.
+                error!(
+                    domain = self.domain.as_str(),
+                    relay = self.entity.identifier.as_str(),
+                    branch = %BranchScope::from(&Some(key)),
+                    error = %format_args!("{error:#}"),
+                    "demanded materialized key lookup failed for good; the key's batches stay \
+                     parked"
+                );
             }
             RowClaimProgress::CatalogRead(Ok(catalog)) => {
                 for resolution in self.claimant.catalog_read(catalog.holders()) {
@@ -551,14 +557,13 @@ impl MaterializedPartitionMoves {
                 self.publish();
             }
             RowClaimProgress::CatalogRead(Err(error)) => {
-                warn!(
+                error!(
                     domain = self.domain.as_str(),
                     relay = self.entity.identifier.as_str(),
                     error = %format_args!("{error:#}"),
-                    "partition catalog read failed; parked batches wait for the next attempt"
+                    "partition catalog read failed for good; the batches it parked stay parked"
                 );
                 self.claimant.catalog_failed();
-                self.retries.later(RetryStep::CatalogRead);
             }
             RowClaimProgress::Claimed {
                 key,
@@ -582,16 +587,14 @@ impl MaterializedPartitionMoves {
                 holder,
                 result: Err(error),
             } => {
-                warn!(
+                error!(
                     domain = self.domain.as_str(),
                     relay = self.entity.identifier.as_str(),
+                    branch = %BranchScope::from(&Some(key)),
+                    holder = ?holder,
                     error = %format_args!("{error:#}"),
-                    "row claim failed; the key's batches wait for the next attempt"
+                    "row claim failed for good; the key's batches stay parked"
                 );
-                // A claim that already settled has nothing waiting for it.
-                if self.claimant.claim_holder(&key).is_some() {
-                    self.retries.later(RetryStep::Claim { key, holder });
-                }
             }
             RowClaimProgress::Forgotten { result: Ok(()), .. } => {}
             RowClaimProgress::Forgotten {
@@ -599,13 +602,14 @@ impl MaterializedPartitionMoves {
                 holder,
                 result: Err(error),
             } => {
-                debug!(
+                error!(
                     domain = self.domain.as_str(),
                     relay = self.entity.identifier.as_str(),
+                    branch = %BranchScope::from(&Some(key)),
+                    holder = ?holder,
                     error = %format_args!("{error:#}"),
-                    "row forget failed; it is tried again"
+                    "row forget failed for good; the holder keeps its copy of the row"
                 );
-                self.retries.later(RetryStep::Forget { key, holder });
             }
         }
         settled

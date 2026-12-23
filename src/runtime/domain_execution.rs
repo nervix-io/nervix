@@ -1747,7 +1747,7 @@ mod tests {
         assert!(
             execution
                 .signaling_protocols
-                .compiled(&named("handshake"))
+                .installed(&named("handshake"))
                 .is_some()
         );
         assert_eq!(

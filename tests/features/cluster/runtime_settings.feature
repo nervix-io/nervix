@@ -5,9 +5,8 @@ Feature: Declared data-plane runtime settings
   validated group, while local capacities are resolved before the node starts.
 
   @deloxide_stress
-  Scenario Outline: Relay and replica rechecks have independent defaults on <cluster_size> nodes
-    Given node-1 starts with runtime-replication-poll = 5s
-    And a <cluster_size> node nervix cluster is started
+  Scenario Outline: Relay and replica cadences keep their defaults beside a changed delivery deadline on <cluster_size> nodes
+    Given a <cluster_size> node nervix cluster is started
     When these Plexus statements are executed on the leader node
       """
       ALTER CLUSTER SET REMOTE_RELAY_TOTAL_TIMEOUT = 1m;
@@ -15,7 +14,7 @@ Feature: Declared data-plane runtime settings
       """
     Then the last command output contains
       """
-      runtime-replication-poll=5s runtime-relay-memory-recheck=10ms runtime-state-publication-interval=1s
+      runtime-branch-expiration-scan=30s runtime-relay-memory-recheck=10ms runtime-state-publication-interval=1s
       """
 
     Examples:

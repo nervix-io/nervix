@@ -29,7 +29,7 @@ use nervix_relay_channel::Places;
 use super::{
     relay_part::{PartUse, RelayEnd},
     relay_readers::{SessionInbox, StoredBatch},
-    relay_sending::{Entering, Entrance, NotEntered, Reached, Sender},
+    relay_sending::{Entered, Entering, Entrance, NotEntered, Reached, Sender},
     relay_unit::OwnerRoute,
     remote_dispatch::{
         RemoteAckWatch, RemoteRelayDecodeError, RemoteRelayTarget, trace_relay_admission_step,
@@ -86,6 +86,24 @@ impl Arrival {
             };
         }
         Entering::Relay { route }
+    }
+}
+
+/// How a delivered batch became this node's.
+enum TakenIn {
+    /// It is in its branch's part of the relay.
+    Entered(Entered),
+    /// A drop destroyed the relay and released what the relay held as done, and the batch goes the
+    /// same way.
+    Released,
+}
+
+impl TakenIn {
+    fn reached(&self) -> Reached {
+        match self {
+            Self::Entered(entered) => entered.reached,
+            Self::Released => Reached::All,
+        }
     }
 }
 
@@ -269,13 +287,12 @@ impl<'a> HeldDelivery<'a> {
         arrival: &Arrival,
         mut target: RemoteRelayTarget,
         routing: &mut DomainRoutingCache,
-    ) -> error_stack::Result<Option<Reached>, RuntimeError> {
+    ) -> error_stack::Result<Option<TakenIn>, RuntimeError> {
         loop {
             nervix_primitives::task::consume_budget().await;
-            // The drop released what the relay held as done, and this batch goes the same way.
             if target.services.is_dropped() {
                 if self.sender.admit() {
-                    return Ok(Some(Reached::All));
+                    return Ok(Some(TakenIn::Released));
                 }
                 return Ok(None);
             }
@@ -307,7 +324,7 @@ impl<'a> HeldDelivery<'a> {
                         Err(NotEntered::RouteChanged)
                     };
                     let refusal = match passed {
-                        Ok(reached) => return Ok(Some(reached)),
+                        Ok(entered) => return Ok(Some(TakenIn::Entered(entered))),
                         Err(NotEntered::SenderGone) => return Ok(None),
                         // The next look finds where the unit is now. A drop marks the relay before
                         // it ends the parts, so it finds a dropped relay too.
@@ -488,12 +505,12 @@ impl Runtime {
         }
         let arrival = self.decode_arrival(&mut remote, &target).await?;
         self.pause_before_admission(&remote, &arrival.batch).await;
-        let entered = trace_relay_admission_step(
+        let taken_in = trace_relay_admission_step(
             "relay entry",
             held.enter(&remote, &arrival, target, routing),
         )
         .await?;
-        let Some(reached) = entered else {
+        let Some(taken_in) = taken_in else {
             debug!(target: "nervix_relay_admission", "relay delivery cancelled before admission");
             return Ok(());
         };
@@ -520,7 +537,7 @@ impl Runtime {
             .await;
         // The delivery's own share of each row goes last, so that no row completes before its
         // sender heard that this node has it.
-        match reached {
+        match taken_in.reached() {
             Reached::All => {
                 for acks in &batch.acks {
                     acks.ack_success();
@@ -540,6 +557,8 @@ impl Runtime {
                 }
             }
         }
+        // The relay counted the batch until here, so a stop that finds it gone finds these answers.
+        drop(taken_in);
         Ok(())
     }
 
@@ -581,8 +600,10 @@ impl Runtime {
                 acks.push(AckSet::empty());
                 continue;
             };
+            // The row is finished for a stop only once the node that forwarded it took its outcome,
+            // so its root stays counted here until the watch that sends the outcome ends.
             let (record_acks, completion) =
-                AckSet::tracked_root(target.services.domain_ack_tracker.clone());
+                AckSet::confirmed_roots(vec![target.services.domain_ack_tracker.clone()]);
             watches.push(RemoteAckWatch::new(
                 completion,
                 registration,

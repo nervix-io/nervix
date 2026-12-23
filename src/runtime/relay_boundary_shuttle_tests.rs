@@ -958,7 +958,7 @@ fn shuttle_a_batch_is_inside_before_its_relay_changes_the_owner_or_never_enters_
                         .services
                         .bind_part(&None, None)
                         .assured("an unparametrized relay has one part for every batch");
-                    Entrance {
+                    let entered = Entrance {
                         runtime: &relay.runtime,
                         domain: &relay.domain,
                         relay: &relay.relay,
@@ -968,7 +968,8 @@ fn shuttle_a_batch_is_inside_before_its_relay_changes_the_owner_or_never_enters_
                         sender: Sender::Producer(None),
                     }
                     .pass(&relay.services)
-                    .await
+                    .await?;
+                    Ok::<_, NotEntered>(entered.reached)
                 }
             });
             let changing = spawn({
