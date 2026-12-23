@@ -96,11 +96,11 @@ impl Runtime {
                 ends.push(RecordEnd::GivenAway);
                 continue;
             }
-            if held.same_record(selected) {
-                if let Err(error) = state.remove_key(selected.branch()) {
-                    outcome = Err(error);
-                    break;
-                }
+            if held.same_record(selected)
+                && let Err(error) = state.remove_key(selected.branch())
+            {
+                outcome = Err(error);
+                break;
             }
             ends.push(RecordEnd::Dropped);
         }
