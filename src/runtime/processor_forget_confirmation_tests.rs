@@ -19,12 +19,11 @@
 
 use nervix_interconnect::{
     PartitionCatalogKey, PartitionClaimOutcome, PartitionClaimSubject, PartitionTransitionAnswer,
-    PartitionTransitionRequest, RemoteOperationFailure, RemoteOperationSubject,
+    PartitionTransitionRequest, RemoteOperationFailure,
 };
 
 use super::*;
 use crate::runtime::{
-    partition_claims::PartitionClaimError,
     partition_holdings::HolderReply,
     processor_partition_moves::{
         HolderKeyRequest, HolderStep, HolderStepStart, begin_holder_step, finish_forget,
@@ -523,7 +522,14 @@ async fn a_holder_frozen_by_a_planned_move_forgets_no_key_until_the_move_is_give
     assert_eq!(holder.unit.stored_revision(), stored);
     assert_eq!(holder.unit.counts(), holding(2));
 
+    // What the holder holds has not changed, and a refused claimant waits for what it publishes.
+    let mut published = holder.unit.runtime.inner.partition_holdings.subscribe();
     planned_move.give_up();
+    timeout(WAIT, published.changed())
+        .await
+        .expect("the holder publishes once it takes the refused forgets again")
+        .expect("the node keeps its registry of holdings while it runs units");
+    assert_eq!(holder.unit.counts(), holding(2));
     assert_eq!(
         answer_of(holder.forget(&[&beta, &zeta])).await,
         Ok(PartitionTransitionAnswer::Forgotten)
@@ -531,36 +537,4 @@ async fn a_holder_frozen_by_a_planned_move_forgets_no_key_until_the_move_is_give
     assert_eq!(holder.unit.stored(), named_branches(&[&gamma]));
     assert_eq!(holder.unit.counts(), holding(0));
     holder.processor.stop().await;
-}
-
-/// A holder that a planned move had frozen says nothing once the move is given up: what it holds
-/// did not change. So a claimant whose forget was refused asks again by itself.
-#[nervix_primitives::test]
-async fn a_claimant_asks_again_by_itself_after_its_holder_was_not_ready_to_forget() {
-    let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
-    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
-    let beta = tenant("beta");
-    let entity = unit.fixture.template.owner.node.clone();
-    let refusal = RemoteOperationFailure::not_ready(RemoteOperationSubject::Entity {
-        domain: unit.domain.clone(),
-        entity: entity.clone(),
-    });
-    claims.progress(ClaimProgress::Forgotten {
-        page: ForgetPage::of(&beta, HOLDER),
-        result: Err(Report::new(PartitionClaimError::Refused {
-            entity,
-            unit: HOLDER,
-            failure: refusal,
-        })),
-    });
-
-    let next_attempt = claims
-        .moves
-        .next_retry()
-        .expect("the claimant tries the refused forget again");
-    nervix_primitives::time::sleep_until(next_attempt).await;
-    claims
-        .moves
-        .retry_due(&unit.runtime, &unit.domain, &claims.template);
-    claims.asked_to_forget(&beta).await;
 }

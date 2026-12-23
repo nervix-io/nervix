@@ -35,21 +35,17 @@ use nervix_interconnect::{
 use nervix_models::{
     DomainName, DomainNodeRef, DomainNodeUnitRef, NodeRef, PartitionEpochNumber, Unit,
 };
-use nervix_primitives::{
-    sync::{Arc, CancellationToken, DropGuard, StdArc, mpsc},
-    time::Instant,
-};
+use nervix_primitives::sync::{Arc, CancellationToken, DropGuard, StdArc, mpsc};
 use nervix_recovery::NoReceiver as _;
-use tracing::{debug, warn};
+use tracing::error;
 
 use super::{
     BranchKey, BranchScope, MaterializedRelayStateOriginator, MaterializedRelayStateRead,
     NodeQuiesceWorkGuard, RelayInteractionCommand, RelayRecordBatch, Runtime,
     materialized_state::PublishedMaterializedRow,
     partition_claims::{
-        CatalogResolution, CatalogedKey, ClaimAdmission, ClaimRetries, ClaimStart, ForgetPage,
-        ForgetPages, PartitionClaimError, PartitionClaimant, ReadCatalog, RetryStep,
-        UnitPartitionTransition,
+        CatalogResolution, CatalogedKey, ClaimAdmission, ClaimStart, ForgetPage, ForgetPages,
+        PartitionClaimError, PartitionClaimant, ReadCatalog, UnitPartitionTransition,
     },
     partition_holdings::{ForgetAdmission, HolderReply, HoldingsTracker, ask_holder},
     stored_revision::{StoredRevision, StoredRevisions},
@@ -213,7 +209,6 @@ pub(super) struct MaterializedPartitionMoves {
     holdings: HoldingsTracker,
     /// Refuses the forgets that come while a planned move has the unit frozen.
     forgets: ForgetAdmission,
-    retries: ClaimRetries,
     /// The rows claimed into this unit, in the order they were installed, while this node has not
     /// persisted them.
     unpersisted: Vec<UnpersistedClaim>,
@@ -269,7 +264,6 @@ impl MaterializedPartitionMoves {
             claims_bound: capacity.max(1),
             holdings,
             forgets,
-            retries: ClaimRetries::new(),
             unpersisted: Vec::new(),
             stored: StoredRevisions::new(),
             commands,
@@ -298,11 +292,6 @@ impl MaterializedPartitionMoves {
     /// Whether the unit holds as many parked batches as its bound allows, so it takes no more.
     pub(super) fn is_full(&self) -> bool {
         self.claimant.is_full()
-    }
-
-    /// When the unit next has a failed step to try again or claimed rows to check for persistence.
-    pub(super) fn next_wake(&self) -> Option<Instant> {
-        self.retries.next_due()
     }
 
     fn publish(&self) {
@@ -376,10 +365,16 @@ impl MaterializedPartitionMoves {
         let entity = self.entity.clone();
         let transition = self.transition.clone();
         let commands = self.commands.clone();
+        let ended = self.releases.clone();
         nervix_primitives::task::spawn(async move {
-            let result = runtime
-                .locate_partition_key(&domain, &entity, &transition, &key)
-                .await;
+            let Some(result) = runtime
+                .until_partition_step(&domain, &entity, &ended, || {
+                    runtime.locate_partition_key(&domain, &entity, &transition, &key)
+                })
+                .await
+            else {
+                return;
+            };
             commands
                 .send(RelayStateCommand::PartitionClaim(
                     RowClaimProgress::Located { key, result },
@@ -395,10 +390,16 @@ impl MaterializedPartitionMoves {
         let entity = self.entity.clone();
         let transition = self.transition.clone();
         let commands = self.commands.clone();
+        let ended = self.releases.clone();
         nervix_primitives::task::spawn(async move {
-            let result = runtime
-                .read_partition_catalog(&domain, &entity, &transition)
-                .await;
+            let Some(result) = runtime
+                .until_partition_step(&domain, &entity, &ended, || {
+                    runtime.read_partition_catalog(&domain, &entity, &transition)
+                })
+                .await
+            else {
+                return;
+            };
             commands
                 .send(RelayStateCommand::PartitionClaim(
                     RowClaimProgress::CatalogRead(result),
@@ -413,8 +414,16 @@ impl MaterializedPartitionMoves {
         let subject = self.subject(holder);
         let schema = self.schema.clone();
         let commands = self.commands.clone();
+        let ended = self.releases.clone();
         nervix_primitives::task::spawn(async move {
-            let result = runtime.claim_materialized_row(&subject, schema, &key).await;
+            let Some(result) = runtime
+                .until_partition_step(&subject.domain, &subject.entity, &ended, || {
+                    runtime.claim_materialized_row(&subject, schema.clone(), &key)
+                })
+                .await
+            else {
+                return;
+            };
             commands
                 .send(RelayStateCommand::PartitionClaim(
                     RowClaimProgress::Claimed {
@@ -432,8 +441,16 @@ impl MaterializedPartitionMoves {
         let runtime = runtime.clone();
         let subject = self.subject(page.holder);
         let commands = self.commands.clone();
+        let ended = self.releases.clone();
         nervix_primitives::task::spawn(async move {
-            let result = runtime.request_partition_forget(&subject, &page).await;
+            let Some(result) = runtime
+                .until_partition_step(&subject.domain, &subject.entity, &ended, || {
+                    runtime.request_partition_forget(&subject, &page)
+                })
+                .await
+            else {
+                return;
+            };
             commands
                 .send(RelayStateCommand::PartitionClaim(
                     RowClaimProgress::Forgotten { page, result },
@@ -443,20 +460,11 @@ impl MaterializedPartitionMoves {
         });
     }
 
-    /// Tries every failed step whose time came again.
-    pub(super) fn wake(&mut self, runtime: &Runtime) {
-        let now = Instant::now();
-        for step in self.retries.take_due(now) {
-            match step {
-                RetryStep::Locate { key } => self.spawn_locate(runtime, key),
-                RetryStep::CatalogRead => {
-                    if self.claimant.start_catalog_read() {
-                        self.spawn_catalog_read(runtime);
-                    }
-                }
-                RetryStep::Claim { key, holder } => self.spawn_claim(runtime, key, holder),
-                RetryStep::Forget { page } => self.spawn_forget(runtime, page),
-            }
+    /// Publishes the unit's holdings again once it takes the forgets that a planned move, since
+    /// given up, had it refuse: that publication is what their claimants wait for.
+    pub(super) fn observe_freeze(&mut self, frozen: bool) {
+        if self.forgets.reopened(frozen) {
+            self.publish();
         }
     }
 
@@ -557,8 +565,15 @@ impl MaterializedPartitionMoves {
                 key,
                 result: Err(error),
             } => {
-                warn!(domain = self.domain.as_str(), relay = self.entity.identifier.as_str(), error = %format_args!("{error:#}"), "demanded materialized key lookup failed");
-                self.retries.later(RetryStep::Locate { key });
+                // Nothing announces the end of the failure: the key's batches stay parked.
+                error!(
+                    domain = self.domain.as_str(),
+                    relay = self.entity.identifier.as_str(),
+                    branch = %BranchScope::from(&Some(key)),
+                    error = %format_args!("{error:#}"),
+                    "demanded materialized key lookup failed for good; the key's batches stay \
+                     parked"
+                );
             }
             RowClaimProgress::CatalogRead(Ok(catalog)) => {
                 for resolution in self.claimant.catalog_read(catalog.holders()) {
@@ -576,14 +591,13 @@ impl MaterializedPartitionMoves {
                 self.publish();
             }
             RowClaimProgress::CatalogRead(Err(error)) => {
-                warn!(
+                error!(
                     domain = self.domain.as_str(),
                     relay = self.entity.identifier.as_str(),
                     error = %format_args!("{error:#}"),
-                    "partition catalog read failed; parked batches wait for the next attempt"
+                    "partition catalog read failed for good; the batches it parked stay parked"
                 );
                 self.claimant.catalog_failed();
-                self.retries.later(RetryStep::CatalogRead);
             }
             RowClaimProgress::Claimed {
                 key,
@@ -602,29 +616,27 @@ impl MaterializedPartitionMoves {
                 holder,
                 result: Err(error),
             } => {
-                warn!(
+                error!(
                     domain = self.domain.as_str(),
                     relay = self.entity.identifier.as_str(),
+                    branch = %BranchScope::from(&Some(key)),
+                    holder = ?holder,
                     error = %format_args!("{error:#}"),
-                    "row claim failed; the key's batches wait for the next attempt"
+                    "row claim failed for good; the key's batches stay parked"
                 );
-                // A claim that already settled has nothing waiting for it.
-                if self.claimant.claim_holder(&key).is_some() {
-                    self.retries.later(RetryStep::Claim { key, holder });
-                }
             }
             RowClaimProgress::Forgotten { result: Ok(()), .. } => {}
             RowClaimProgress::Forgotten {
                 page,
                 result: Err(error),
             } => {
-                debug!(
+                error!(
                     domain = self.domain.as_str(),
                     relay = self.entity.identifier.as_str(),
+                    page = %page,
                     error = %format_args!("{error:#}"),
-                    "row forget failed; it is tried again"
+                    "row forget failed for good; the holder keeps its copies of the rows"
                 );
-                self.retries.later(RetryStep::Forget { page });
             }
         }
         settled
@@ -1229,58 +1241,6 @@ mod tests {
             "no claimant may forget a key of the holder's own unit"
         );
         assert!(holder.state.read().record(&beta).is_some());
-    }
-
-    /// A holder that a planned move had frozen says nothing once the move is given up: what it
-    /// holds did not change. So a claimant whose forget was refused asks again by itself.
-    #[nervix_primitives::test]
-    async fn a_claimant_asks_again_by_itself_after_its_holder_was_not_ready_to_forget() {
-        let runtime = Runtime::default();
-        let (commands, mut reports) = mpsc::channel(1);
-        let holder = transition().unit;
-        let moving = MovingRelayUnit {
-            domain: DomainName::parse("payments").assured("the test domain is valid"),
-            entity: entity(),
-            schema: row("ready", 7).arrow_schema(),
-            transition: UnitPartitionTransition {
-                unit: Unit::partition(5),
-                ..transition()
-            },
-        };
-        let mut claimant =
-            MaterializedPartitionMoves::begin(&runtime, moving, std::iter::empty(), commands, 4);
-        let Some(RelayStateCommand::PartitionClaim(RowClaimProgress::CatalogRead(_))) =
-            reports.recv().await
-        else {
-            panic!("a unit of the current count first reads the catalogs of the others");
-        };
-
-        let beta = string_branch_key("tenant", "beta").assured("the test key has a field");
-        let asked = ForgetPage::of(&beta, holder);
-        let refusal = Report::new(PartitionClaimError::Refused {
-            entity: entity(),
-            unit: holder,
-            failure: RemoteOperationFailure::not_ready(claimant.operation()),
-        });
-        claimant.progress(
-            &runtime,
-            RowClaimProgress::Forgotten {
-                page: asked.clone(),
-                result: Err(refusal),
-            },
-        );
-
-        let next_attempt = claimant
-            .next_wake()
-            .assured("the claimant tries the refused forget again");
-        nervix_primitives::time::sleep_until(next_attempt).await;
-        claimant.wake(&runtime);
-        let Some(RelayStateCommand::PartitionClaim(RowClaimProgress::Forgotten { page, .. })) =
-            reports.recv().await
-        else {
-            panic!("the claimant asks its holder once more");
-        };
-        assert_eq!(page, asked, "the holder is asked to forget the same rows");
     }
 
     #[nervix_primitives::test]

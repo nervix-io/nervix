@@ -35,9 +35,10 @@
 use imbl::{GenericOrdMap, shared_ptr::DefaultSharedPtr};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_interconnect::{
-    PartitionCatalogKey, PartitionCatalogShard, PartitionClaimSubject, PartitionTransitionAnswer,
-    PartitionTransitionDrainStatus, PartitionTransitionRequest, RemoteOperationFailure,
-    RemoteOperationSubject, UnitPartitionHoldings,
+    AwaitedUnitHoldings, ChangedUnitHoldings, PartitionCatalogKey, PartitionCatalogShard,
+    PartitionClaimSubject, PartitionHoldingsAwaitedRequest, PartitionHoldingsAwaitedResponse,
+    PartitionTransitionAnswer, PartitionTransitionDrainStatus, PartitionTransitionRequest,
+    RemoteOperationFailure, RemoteOperationSubject, UnitHoldingsRevision, UnitPartitionHoldings,
 };
 use nervix_models::{
     BranchKeyFingerprint, DomainName, DomainNodeUnitRef, ModelKind, NodeUnitRef, ParametrizerName,
@@ -46,7 +47,11 @@ use nervix_models::{
 use nervix_primitives::{
     collections::DashMap,
     publication::ArcSwap,
-    sync::{Arc, StdArc, mpsc, oneshot, watch},
+    sync::{
+        Arc, StdArc,
+        atomic::{AtomicU64, Ordering},
+        mpsc, oneshot, watch,
+    },
 };
 use nervix_recovery::NoReceiver as _;
 use tracing::debug;
@@ -54,10 +59,12 @@ use tracing::debug;
 use super::{
     BranchKey, NodeQuiesceCounters, NodeQuiesceWorkGuard, OwnershipHandoffFreezeWatch,
     ProcessorNodeCommand, RelayUnitRef, Runtime, WeakRuntime,
+    local_save::NodeSave,
     materialized_partition_moves::{RelayStateCommand, RowHolderRequest, RowHolderStep},
     parametrizer_partition::PartitionClaimStep,
     partition_claims::{KeyPartitionTarget, UnitPartitionTransition},
     processor_partition_moves::{HolderKeyRequest, HolderStep},
+    remote_unit_watch::{RemoteUnitQuestion, RemoteUnitWatches},
 };
 
 #[cfg(all(test, feature = "shuttle"))]
@@ -97,6 +104,10 @@ pub(super) struct UnitHoldings {
     pub(super) claiming: u64,
     /// The keys whose input the unit parks while it finds or claims them.
     pub(super) waiting: u64,
+    /// What the registry stamped this publication with: every registration and publication of a
+    /// unit's holdings on this node takes a newer revision, so a claimant waiting for a holder's
+    /// part of the transition can name what it last learned.
+    pub(super) revision: u64,
 }
 
 impl UnitHoldings {
@@ -128,6 +139,8 @@ pub(in crate::runtime) struct PartitionHoldingsRegistry {
     /// Advances after every registration, publication and withdrawal. A question that waits for
     /// what units publish marks it seen before it reads them, so a change after that read wakes it.
     changes: watch::Sender<()>,
+    /// The revision the last registration or publication took.
+    revisions: AtomicU64,
 }
 
 impl Default for PartitionHoldingsRegistry {
@@ -136,6 +149,7 @@ impl Default for PartitionHoldingsRegistry {
         Self {
             units: DashMap::default(),
             changes,
+            revisions: AtomicU64::new(0),
         }
     }
 }
@@ -146,8 +160,9 @@ impl PartitionHoldingsRegistry {
     fn register(
         &self,
         unit: DomainNodeUnitRef,
-        holdings: UnitHoldings,
+        mut holdings: UnitHoldings,
     ) -> Arc<ArcSwap<UnitHoldings>> {
+        holdings.revision = self.next_revision();
         let published = Arc::new(ArcSwap::from_pointee(holdings));
         self.units.insert(unit, published.clone());
         self.changes.send_replace(());
@@ -155,9 +170,35 @@ impl PartitionHoldingsRegistry {
     }
 
     /// Replaces what `published`, a unit's registration, publishes with `holdings`.
-    fn publish(&self, published: &ArcSwap<UnitHoldings>, holdings: UnitHoldings) {
+    fn publish(&self, published: &ArcSwap<UnitHoldings>, mut holdings: UnitHoldings) {
+        holdings.revision = self.next_revision();
         published.store(StdArc::new(holdings));
         self.changes.send_replace(());
+    }
+
+    /// A revision newer than every one a publication took before.
+    fn next_revision(&self) -> u64 {
+        self.revisions
+            .fetch_add(1, Ordering::Relaxed)
+            .checked_add(1)
+            .assured("a node publishes fewer than 2^64 unit holdings")
+    }
+
+    /// What `unit` publishes on this node, as one value that changes with every registration,
+    /// publication and withdrawal of its holdings.
+    pub(super) fn revision_of(&self, unit: &DomainNodeUnitRef) -> UnitHoldingsRevision {
+        match self.get(unit) {
+            Some(holdings) => UnitHoldingsRevision::Published {
+                revision: holdings.revision,
+            },
+            None => UnitHoldingsRevision::Unpublished,
+        }
+    }
+
+    /// The announcements of every change to what this node's units publish. A waiter marks them
+    /// seen before it reads what it waits for.
+    pub(super) fn subscribe(&self) -> watch::Receiver<()> {
+        self.changes.subscribe()
     }
 
     /// Withdraws `published` from `unit`, unless a successor owner of the unit replaced it.
@@ -502,6 +543,7 @@ impl HoldingsTracker {
                 claimed: 0,
                 claiming: 0,
                 waiting: 0,
+                revision: 0,
             },
         );
         Self {
@@ -605,6 +647,7 @@ impl HoldingsTracker {
             claimed: self.claimed,
             claiming,
             waiting,
+            revision: 0,
         });
     }
 }
@@ -932,6 +975,9 @@ pub(super) struct ForgetAdmission {
     freeze: OwnershipHandoffFreezeWatch,
     /// The unit's work, which a move waits for before it captures the state.
     work: Arc<NodeQuiesceCounters>,
+    /// Whether a freeze refused a forget whose claimant has not been told since that the unit
+    /// takes forgets again.
+    refused: bool,
 }
 
 impl ForgetAdmission {
@@ -942,14 +988,29 @@ impl ForgetAdmission {
         Self {
             freeze: OwnershipHandoffFreezeWatch::for_unit(runtime, unit),
             work,
+            refused: false,
         }
     }
 
     /// Counts a forget as work of the unit while the unit drops the keys, so a move captures its
     /// state only once they are gone. Absent while the unit is frozen: the forget is refused as not
     /// ready, and the claimant asks whichever node owns the unit once the move is over.
-    pub(super) fn begin(&self) -> Option<NodeQuiesceWorkGuard> {
-        self.freeze.begin_own_work(&self.work)
+    pub(super) fn begin(&mut self) -> Option<NodeQuiesceWorkGuard> {
+        let work = self.freeze.begin_own_work(&self.work);
+        if work.is_none() {
+            self.refused = true;
+        }
+        work
+    }
+
+    /// Whether the unit, which its loop found `frozen` or not, takes the forgets again that a freeze
+    /// refused, reported once per such freeze. A refused claimant waits for the unit's next
+    /// publication, and a move that is given up changes nothing the unit would publish by itself.
+    pub(super) fn reopened(&mut self, frozen: bool) -> bool {
+        if frozen {
+            return false;
+        }
+        std::mem::take(&mut self.refused)
     }
 }
 
@@ -960,6 +1021,109 @@ fn claimed_key(
 ) -> Result<Option<BranchKey>, RemoteOperationFailure> {
     BranchKey::from_remote_key(key)
         .map_err(|error| RemoteOperationFailure::failed(subject.operation(), format!("{error:#}")))
+}
+
+/// The question a claimant's node asks the owner of a holding unit whose part of a partition
+/// transition a claim step waits for: what the unit publishes about it there.
+pub(in crate::runtime) struct PartitionHoldingsQuestion;
+
+impl RemoteUnitQuestion for PartitionHoldingsQuestion {
+    type Answer = UnitHoldingsRevision;
+    type Named = DomainNodeUnitRef;
+    type Request = PartitionHoldingsAwaitedRequest;
+
+    const ABOUT: &'static str = "the holdings of partition transition units";
+
+    fn request(units: Vec<(Self::Named, Option<Self::Answer>)>) -> Self::Request {
+        PartitionHoldingsAwaitedRequest {
+            units: units
+                .into_iter()
+                .map(|(unit, known)| AwaitedUnitHoldings {
+                    domain: unit.entity.domain,
+                    entity: unit.entity.node,
+                    unit: unit.unit,
+                    known,
+                })
+                .collect(),
+        }
+    }
+
+    fn changed(
+        response: PartitionHoldingsAwaitedResponse,
+    ) -> Vec<(DomainNodeUnitRef, Self::Answer)> {
+        response
+            .changed
+            .into_iter()
+            .map(|change| {
+                (
+                    DomainNodeUnitRef::new(change.entity.in_domain(&change.domain), change.unit),
+                    change.holdings,
+                )
+            })
+            .collect()
+    }
+
+    fn watches(runtime: &Runtime) -> &RemoteUnitWatches<Self> {
+        &runtime.inner.partition_holdings_watches
+    }
+}
+
+impl Runtime {
+    /// Answers another node's `partition_holdings_awaited` request: once what one of its units
+    /// publishes here differs from what it names, at once when it does now. A request answered
+    /// while this node stops names no unit, so the asking node asks this node's next run instead.
+    pub(crate) async fn partition_holdings_changed(
+        &self,
+        request: PartitionHoldingsAwaitedRequest,
+    ) -> PartitionHoldingsAwaitedResponse {
+        let registry = &self.inner.partition_holdings;
+        let mut changes = registry.subscribe();
+        let mut saves = self.inner.node_save.subscribe();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            // Marked seen before the units are read, so a change after the read wakes the wait.
+            changes.mark_unchanged();
+            if *saves.borrow_and_update() != NodeSave::Serving {
+                return PartitionHoldingsAwaitedResponse {
+                    changed: Vec::new(),
+                };
+            }
+            let changed = request
+                .units
+                .iter()
+                .filter_map(|awaited| {
+                    let unit = DomainNodeUnitRef::new(
+                        awaited.entity.clone().in_domain(&awaited.domain),
+                        awaited.unit,
+                    );
+                    let holdings = registry.revision_of(&unit);
+                    (awaited.known != Some(holdings)).then(|| ChangedUnitHoldings {
+                        domain: awaited.domain.clone(),
+                        entity: awaited.entity.clone(),
+                        unit: awaited.unit,
+                        holdings,
+                    })
+                })
+                .collect::<Vec<_>>();
+            if !changed.is_empty() {
+                return PartitionHoldingsAwaitedResponse { changed };
+            }
+            nervix_primitives::select! {
+                biased;
+                change = changes.changed() => change.verified(
+                    "the waiting question borrows the registry, which keeps the sender it \
+                     subscribed to",
+                ),
+                save = saves.changed() => {
+                    if save.is_err() {
+                        // The runtime that announces is gone with its node, whose stop ends the
+                        // request that waits here.
+                        std::future::pending::<()>().await;
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(all(test, not(any(feature = "shuttle", feature = "turmoil"))))]
@@ -997,6 +1161,7 @@ mod tests {
                 claimed: 0,
                 claiming: 1,
                 waiting: 0,
+                revision: 0,
             },
         );
         drop(runtime);

@@ -45,8 +45,8 @@ use crate::{
         ScheduledStateAssignment, ScheduledStateIdentity,
         test_fixtures::{
             domain, install_test_domain_revision, install_unpaced_test_domain,
-            junction_branch_template, named, scheduled_unit_without_reads, string_branch_key,
-            test_execution_revision, test_schema,
+            junction_branch_template, named, place_test_units, scheduled_unit_without_reads,
+            string_branch_key, test_execution_revision, test_schema,
         },
     },
     runtime_ack::AckSet,
@@ -94,6 +94,21 @@ impl MovingUnit {
         let mut template = junction_branch_template("route_orders", "orders");
         template.owner = NodeUnitRef::new(template.owner.node.clone(), unit);
         template.partition_transition = Some(transition.clone());
+        // Every unit of the junction runs on this node, so each claim task finds the owner of the
+        // unit it asks; with no interconnect in the model, its request then fails at once.
+        let mut revision = test_execution_revision(&domain, Vec::new());
+        place_test_units(
+            &mut revision,
+            &template.owner.node,
+            (0..8).map(Unit::partition),
+            &named("node-1"),
+        );
+        install_test_domain_revision(
+            &runtime,
+            &domain,
+            revision,
+            DomainRoutingSnapshot::default(),
+        );
         let moving = Self {
             context: ProcessorRuntimeContext::new(runtime, domain),
             template: Arc::new(template),
@@ -385,17 +400,11 @@ impl HoldingUnit {
         let moving = MovingUnit::new(HOLDER);
         let runtime = &moving.context.runtime_handle;
         let domain = &moving.context.domain;
-        install_test_domain_revision(
-            runtime,
-            domain,
-            test_execution_revision(domain, Vec::new()),
-            DomainRoutingSnapshot::default(),
-        );
         runtime
             .inner
             .executions
             .get_mut(domain)
-            .assured("the model installed the domain's execution above")
+            .assured("the model installed the domain's execution with the unit")
             .node_tasks
             .insert(
                 moving.template.owner.clone(),

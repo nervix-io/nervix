@@ -678,7 +678,12 @@ the opening of a client consumer stream with the largest delivery chunk its serv
 It also covers the held memory observation: the `describe_held_memory` request and the report
 that answers it, a node's total and its line for each kind of holder, and the
 `client_endpoints_awaited` request with the client endpoints it names and the answer that names
-those executing ([Awaited Client Endpoints](#awaited-client-endpoints)).
+those executing ([Awaited Client Endpoints](#awaited-client-endpoints)). It covers the
+`materialized_units_awaited` request with the materialized relay units it names, what the asking
+node learned of each unit's branches and the answer that names the units that changed
+([Awaited Materialized Units](#awaited-materialized-units)), and the `partition_holdings_awaited`
+request with the holding units it names, what the asking node learned of each unit's holdings and
+its answer ([Awaited Partition Holdings](#awaited-partition-holdings)).
 
 The fingerprint also fences typed PBKDF2-HMAC-SHA-512 credentials in consensus commands and the persisted uniform verification-work count in snapshot metadata. Cost validation occurs during decoding before any authentication work is admitted.
 
@@ -899,7 +904,10 @@ number of slots. If placements shared their slots with what an owner tells its f
 that place many branches at once could stop each other for good: every slot in both directions would
 hold a placement that waits for an owner, and every owner would wait for a slot to tell its
 followers. A new command that sends another command before it answers joins this table above
-everything it waits for.
+everything it waits for. The held questions of [Awaited Materialized
+Units](#awaited-materialized-units) and [Awaited Partition Holdings](#awaited-partition-holdings)
+send no command before they answer: their owners wait only for what their own node announces. So
+they take shared slots, at most one each per pair of nodes, and need no row of their own.
 
 Two commands wait for more than that:
 
@@ -3249,6 +3257,49 @@ rather than waiting for nothing, and the request is not sent again until the set
 Turmoil scenario `transport::client_endpoints::an_awaited_client_endpoint_is_answered_once_it_executes_across_a_broken_link`
 holds the request across a partition that liveness closes the connection under, sends it again once
 the link returns, and requires the answer to name exactly the awaited endpoint that started.
+
+## Awaited Materialized Units
+
+A message that `REQUIRED WAIT` parks for a row of a materialized relay unit another node owns waits
+for that node to answer one typed `materialized_units_awaited` request, in the commands class and
+its shared subquota ([Materialized relay
+entries](./data-plane-concurrency.md#materialized-relay-entries)). The request names every such unit
+the asking node's parked messages wait on at that node, by its domain, relay and unit, each once
+with what the asking node last learned of the branches that hold a row in it: nothing yet, no state
+of the unit on that node, or the state's instance there and how many changes of its branches that
+node counted, both of that node's current run. The owner finds each unit's state from its own
+assignment of the unit, as it stands on each pass, and answers as soon as what it holds for a named
+unit differs from what the request names, at once when it differs now, naming exactly the units that
+changed. It subscribes to the unit's installed states, to the branches of the state it reads and to
+its own state assignment publications before it reads them, so a change while it reads still answers
+the request. An owner that stops answers with no unit, and the asking node then asks its next run.
+
+The request has no deadline of its own. It is held on the owner's live connection for as long as no
+named unit changes, and ends with its answer, with the asking node that withdraws it, or when
+liveness or membership end the peer. The asking node sends it with `Transport::retry`, so a link that
+breaks under it sends it again once a connection returns; it asks the next run of an owner afresh,
+and an owner that left again only once it returns. Losing the owner wakes no parked message: the
+routing revision that names the unit's next owner does. The asking node keeps at most one such
+request outstanding to each owner, whatever the number of its parked messages, so the waits occupy
+at most one shared command slot per pair of nodes. It sends the request again when a unit joins or
+leaves the set it waits for, and after every answer with what it learned; the waits of an answered
+unit read the unit again. A unit leaves the set once its last waiting message is released or its
+task stops, so a stopped waiter leaves nothing with the owner.
+
+## Awaited Partition Holdings
+
+A claim step whose holding unit refused it as not ready or unknown, or that found indistinguishable
+copies of a key among holders, waits for what those holders publish about the partition transition
+to change ([Partition transitions and key claims](./data-plane-concurrency.md#partition-transitions-and-key-claims)).
+Its node learns it from the node that owns a holder with one typed `partition_holdings_awaited`
+request, in the commands class and its shared subquota. The request names every holding unit the
+node's claim steps wait on at that node, each once with what the node last learned of its holdings:
+nothing yet, no holdings published, or the revision of the holdings published there, which every
+registration and publication of a unit's holdings advances. The owner answers as soon as what a
+named unit publishes differs from what the request names, at once when it differs now, and answers
+with no unit when it stops. The request has the lifetime, the retries and the one-per-pair bound of
+[Awaited Materialized Units](#awaited-materialized-units); a holder this node owns is waited for on
+its own registry, without a request.
 
 ## Domain Clock Progress
 

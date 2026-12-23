@@ -36,7 +36,10 @@ use crate::runtime::{
     partition_claims::{CatalogedKey, ForgetPage, ReadCatalog, UnitPartitionTransition},
     processor_branch_task::ProcessorBranchInput,
     processor_partition_moves::{ClaimProgressOutcome, ProcessorBranchSlot},
-    test_fixtures::{install_test_domain_revision, small_bulk_executor},
+    test_fixtures::{
+        install_test_domain_revision, place_test_units, small_bulk_executor,
+        test_execution_revision,
+    },
 };
 
 #[cfg_attr(
@@ -163,6 +166,21 @@ impl RepartitionedUnit {
             .expect("the runtime opens its state store");
         let domain = domain("restarted");
         install_unpaced_test_domain(&runtime, &domain);
+        // Every unit of the processor runs on this node, so each claim step finds the owner of the
+        // unit it asks; with no interconnect here, the step then fails at once and reports it.
+        let mut revision = test_execution_revision(&domain, Vec::new());
+        place_test_units(
+            &mut revision,
+            &fixture.template.owner.node,
+            (0..u32::from(PARTITIONS.get())).map(Unit::partition),
+            &named("node-1"),
+        );
+        install_test_domain_revision(
+            &runtime,
+            &domain,
+            revision,
+            DomainRoutingSnapshot::default(),
+        );
         runtime.publish_unit_state_assignment(
             DomainNodeUnitRef::new(
                 DomainNodeRef::node_in(
@@ -315,7 +333,7 @@ impl RepartitionedUnit {
                 key_schema.clone(),
                 ResolvedParametrizerPartitions::Direct(partitions),
             )))
-            .placed_on(Some(node.clone()), vec![node]);
+            .placed_on(Some(node.clone()), vec![node.clone()]);
         let mut epochs = BTreeMap::new();
         if let Some(epoch) = epoch {
             epochs.insert(parametrizer, epoch);
@@ -329,11 +347,21 @@ impl RepartitionedUnit {
             Vec::new(),
         )
         .with_partition_epochs(epochs);
+        let mut revision = ExecutionRevision::from_scheduled(&scheduled)
+            .expect("the schedule of the parametrizer is complete");
+        // The processor's units run where its parametrizer's do, on this node, so each claim step
+        // finds the owner of the unit it asks. With no interconnect here, the step then fails at
+        // once and reports it.
+        place_test_units(
+            &mut revision,
+            &self.fixture.template.owner.node,
+            (0..u32::from(PARTITIONS.get())).map(Unit::partition),
+            &node,
+        );
         install_test_domain_revision(
             &self.runtime,
             &self.domain,
-            ExecutionRevision::from_scheduled(&scheduled)
-                .expect("the schedule of the parametrizer is complete"),
+            revision,
             DomainRoutingSnapshot::default(),
         );
     }
@@ -847,7 +875,6 @@ async fn a_claim_whose_save_failed_waits_for_the_units_own_snapshot() {
     assert!(claims.admit(&beta, 20).is_none());
     claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))));
     claims.install(&beta, 4).await;
-    let next_step = claims.moves.next_retry();
     claims.store_owed();
     assert!(claims.save.runs());
     // The save ends before it has begun to write, and the unit learns that it failed.
@@ -862,11 +889,6 @@ async fn a_claim_whose_save_failed_waits_for_the_units_own_snapshot() {
     assert!(!snapshot_due, "the unit's snapshot comes in its own time");
     claims.store_owed();
     assert!(!claims.save.runs(), "the failed save is not repeated");
-    assert_eq!(
-        claims.moves.next_retry(),
-        next_step,
-        "nothing wakes the unit for the failed save"
-    );
     claims.assert_unsettled().await;
     assert_eq!(unit.stored(), None);
 
@@ -899,7 +921,8 @@ async fn a_restored_unit_tells_the_holders_that_still_name_its_keys_to_forget_th
     partition.replace(1, [(beta.clone(), 4)]);
     let instances = unit.restored_branches(&[(&beta, 4)]).await;
     let mut claims = DrivenClaims::begin(&unit, instances);
-    // No holder answers on this node, so the read the unit started itself reports its failure.
+    // This node has no interconnect, so the read the unit started itself fails at once and reports
+    // it.
     claims.failed_catalog_read().await;
 
     let outcome = claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta, &zeta]))));
@@ -934,30 +957,6 @@ async fn a_restored_unit_tells_the_holders_that_still_name_its_keys_to_forget_th
             claimed: 0,
         })
     );
-}
-
-/// A restored unit reads its catalog to learn which holders it owes a forget, and no input waits
-/// for that read. So when the read fails, the unit reads the catalog again by itself.
-#[nervix_primitives::test]
-async fn a_restored_unit_reads_its_catalog_again_after_a_failed_read() {
-    let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
-    let beta = tenant("beta");
-    let partition = unit.follow_partition();
-    partition.replace(1, [(beta.clone(), 4)]);
-    let instances = unit.restored_branches(&[(&beta, 4)]).await;
-    let mut claims = DrivenClaims::begin(&unit, instances);
-
-    let failed = claims.failed_catalog_read().await;
-    claims.progress(failed);
-    let next_attempt = claims
-        .moves
-        .next_retry()
-        .expect("the unit tries the failed read again");
-    nervix_primitives::time::sleep_until(next_attempt).await;
-    claims
-        .moves
-        .retry_due(&unit.runtime, &unit.domain, &claims.template);
-    claims.failed_catalog_read().await;
 }
 
 /// A crash can bring back a copy of a key that had moved away before it, and a later partition

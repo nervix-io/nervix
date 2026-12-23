@@ -176,7 +176,7 @@ impl StoredHolder {
 
     /// Waits until the holder's rows are as `done` asks.
     async fn until(&self, done: impl Fn(&MaterializedRelayStateRead) -> bool) {
-        until_rows(&self.runtime, || done(&self.read)).await;
+        until_rows(&self.read, || done(&self.read)).await;
     }
 
     /// How many keys the holder publishes as held outside their partition.
@@ -241,20 +241,20 @@ async fn a_materialized_holder_confirms_its_forgets_once_a_save_they_share_left_
         .until(|rows| !rows.holds_row(&tenant("beta")) && !rows.holds_row(&tenant("zeta")))
         .await;
 
+    // The first row of a tenant that belongs in this unit before the change and after it.
+    let first_row = RelayRecordBatch::single(
+        holder.schema.clone(),
+        tenant("gimel"),
+        relay_row(73, 2),
+        AckSet::empty(),
+    )
+    .assured("the new tenant's row builds");
     holder
         .input
-        .broadcast(gamma_batch(&holder.schema))
+        .broadcast(first_row)
         .await
         .assured("the holder takes input while its save waits");
-    holder
-        .until(|rows| {
-            let gamma = rows
-                .record(&tenant("gamma"))
-                .assured("the holder keeps the row that stays");
-            gamma.row.value("value").assured("the row has its schema")
-                == Some(RuntimeValue::I64(73))
-        })
-        .await;
+    holder.until(|rows| rows.holds_row(&tenant("gimel"))).await;
     let absent = PartitionTransitionRequest::Release {
         subject: holder.subject.clone(),
         key: BranchKey::to_remote_key(&tenant("lambda")),
@@ -292,7 +292,7 @@ async fn a_materialized_holder_confirms_its_forgets_once_a_save_they_share_left_
             Ok(PartitionTransitionAnswer::Forgotten)
         );
     }
-    assert_eq!(holder.stored_rows().await, rows_of(&["gamma"]));
+    assert_eq!(holder.stored_rows().await, rows_of(&["gamma", "gimel"]));
     assert_eq!(
         holder.held(),
         0,
@@ -429,7 +429,14 @@ async fn a_holder_frozen_by_a_planned_move_forgets_no_row_until_the_move_is_give
     );
     assert_eq!(holder.held(), 2);
 
+    // What the holder holds has not changed, and a refused claimant waits for what it publishes.
+    let mut published = holder.runtime.inner.partition_holdings.subscribe();
     planned_move.give_up();
+    timeout(AT_ONCE, published.changed())
+        .await
+        .assured("the holder publishes once it takes the refused forgets again")
+        .assured("the node keeps its registry of holdings while it runs units");
+    assert_eq!(holder.held(), 2);
     assert_eq!(
         answer_of(holder.forget(&["beta"])).await,
         Ok(PartitionTransitionAnswer::Forgotten)

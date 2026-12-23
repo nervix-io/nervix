@@ -7,7 +7,8 @@
 //!   whenever its node stores the rows it has left, a forget is confirmed, and its row leaves the
 //!   published holdings, only once the stored rows lack it; and every forget is confirmed.
 //!   Whenever a planned move captures the unit, the captured rows lack the row of every forget the
-//!   unit confirmed, and stay the unit's newest while the move holds it.
+//!   unit confirmed, and stay the unit's newest while the move holds it. A claimant the move had
+//!   the unit refuse learns from what the unit publishes that it may ask again.
 //! - **Depends on.** The holding relay unit of the state task tests, the production state task,
 //!   partition moves, published holdings and requested saves, the node's answer to a claimant's
 //!   requests, the freeze of a planned move, and the server Shuttle runner.
@@ -29,7 +30,7 @@ use nervix_interconnect::{
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_models::{BranchKeyFingerprint, CheckpointRevision};
 use nervix_primitives::{
-    sync::{Notify, blocking::Mutex},
+    sync::{Notify, blocking::Mutex, oneshot},
     task::AbortOnDropHandle,
 };
 
@@ -328,8 +329,8 @@ fn forgets_racing_the_saves_of_their_rows(database: fjall::Database) {
 /// A planned move captures the holder at any moment relative to a forget of several rows, and the
 /// unit's next owner starts from the captured rows. So the holder deletes them all before the
 /// capture or refuses the forget, and its rows stay as they were captured while the move holds it.
-/// A claimant that was refused asks again, and the holder takes the forget once the move is given
-/// up.
+/// A claimant that was refused asks again once the holder publishes, which it does when the move is
+/// given up, and the holder takes the forget then.
 fn a_forget_racing_the_capture_of_a_planned_move(database: fjall::Database) {
     shuttle::future::block_on(async {
         let [_, others @ ..] = &FORGOTTEN_TOGETHER;
@@ -338,16 +339,35 @@ fn a_forget_racing_the_capture_of_a_planned_move(database: fjall::Database) {
             let node = Arc::clone(&holder.node);
             async move { node.capture_for_a_move() }
         });
+        let (answered, first_answer) = oneshot::channel();
         let asking = spawn({
             let node = Arc::clone(&holder.node);
-            async move { node.answer_forget(&FORGOTTEN_TOGETHER).await }
+            async move {
+                // Subscribed before it asks, as a claimant's step is.
+                let mut published = node.runtime.inner.partition_holdings.subscribe();
+                let confirmed = match node.answer_forget(&FORGOTTEN_TOGETHER).await {
+                    Ok(PartitionTransitionAnswer::Forgotten) => true,
+                    Err(RemoteOperationFailure::NotReady { .. }) => false,
+                    answer => {
+                        panic!("a holder confirms a forget or is not ready for it: {answer:?}")
+                    }
+                };
+                answered
+                    .send(confirmed)
+                    .assured("the model waits for the first answer");
+                if !confirmed {
+                    published
+                        .changed()
+                        .await
+                        .assured("the node keeps its registry of holdings while it runs units");
+                    node.forget(&FORGOTTEN_TOGETHER).await;
+                }
+            }
         });
 
-        let confirmed = match asking.await.assured(MODEL_TASK_JOINS) {
-            Ok(PartitionTransitionAnswer::Forgotten) => true,
-            Err(RemoteOperationFailure::NotReady { .. }) => false,
-            answer => panic!("a holder confirms a forget or is not ready for it: {answer:?}"),
-        };
+        let confirmed = first_answer
+            .await
+            .assured("the claimant reports the first answer it gets");
         let captured = capturing.await.assured(MODEL_TASK_JOINS);
         if let Some(CapturedUnit { planned_move, rows }) = captured {
             let mut asked_for = BTreeSet::new();
@@ -369,9 +389,9 @@ fn a_forget_racing_the_capture_of_a_planned_move(database: fjall::Database) {
             );
             planned_move.give_up();
         }
-        if !confirmed {
-            holder.node.forget(&FORGOTTEN_TOGETHER).await;
-        }
+        // A refused claimant that never learns of the end of the move leaves this waiting, which
+        // Shuttle reports as a deadlock.
+        asking.await.assured(MODEL_TASK_JOINS);
         holder.end().await;
     });
 }
