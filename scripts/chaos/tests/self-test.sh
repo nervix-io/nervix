@@ -1082,6 +1082,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/paused-endpoint-self-test.sh"
 "${script_dir}/stopped-requests-self-test.sh"
 "${script_dir}/iceberg-commit-drop-self-test.sh"
+"${script_dir}/crowded-relays-self-test.sh"
 "${script_dir}/backup-fault-self-test.sh"
 "${script_dir}/restore-self-test.sh"
 "${script_dir}/backup-state-self-test.sh"
