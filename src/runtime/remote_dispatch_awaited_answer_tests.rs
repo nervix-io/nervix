@@ -22,8 +22,8 @@ use super::{
 };
 use crate::{
     runtime::test_fixtures::{
-        counted_branch, domain, install_test_domain_execution, named, quiesce_test_batch,
-        string_branch_key, tenant_parametrizer_schedule, test_parametrization,
+        counted_branch, domain, install_test_domain_execution, install_unpaced_test_domain, named,
+        quiesce_test_batch, string_branch_key, tenant_parametrizer_schedule, test_parametrization,
         test_relay_boundary_services, test_schema,
     },
     runtime_ack::{AckCompletion, AckOutcome, AckRootTracker, AckSet},
@@ -174,6 +174,8 @@ impl AnsweringNode {
         let relay = named::<RelayName>("orders");
         let parametrizer = named::<ParametrizerName>("test_branch");
         let key = Self::key();
+        // Its clock dates when the branch finished a row, which the branch counts until then.
+        install_unpaced_test_domain(runtime, &domain);
         runtime.install_test_branch_partition(
             &domain,
             &parametrizer,
