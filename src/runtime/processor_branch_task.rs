@@ -285,9 +285,11 @@ impl OwedActivityReport {
         match (&mut self.0).await {
             Ok(record) => record,
             Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-            Err(_) => BranchActivityRecord::Refused(Report::new(
-                ProcessorBranchTaskError::ActivityReportEnded { branch: scope },
-            )),
+            Err(error) => {
+                BranchActivityRecord::Refused(Report::new(error).change_context(
+                    ProcessorBranchTaskError::ActivityReportEnded { branch: scope },
+                ))
+            }
         }
     }
 }
