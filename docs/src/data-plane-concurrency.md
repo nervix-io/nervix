@@ -3423,8 +3423,9 @@ the next owner has fetched it, and the move would fail. So the unit counts a for
 until its keys are dropped, and the move captures the unit only after that. For a processor the
 count ends once the branch's stop runs, because the capture waits for every step of the unit that
 still runs. A unit that is frozen already changes nothing and refuses the forget as not ready. The
-claimant asks again on its own backoff and reaches whichever node owns the unit by then, or the same
-one if the move was given up.
+claimant asks again once the move is over: the unit's next owner, or the same one if the move was
+given up. No timer tells it that. It follows the domain's next installed revision and the holdings
+the unit's owner publishes next.
 
 A forgotten key thus stays gone when the holder's server crashes and starts again on the same node.
 Two other failures can still bring an outdated copy back:

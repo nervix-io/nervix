@@ -198,8 +198,7 @@ impl RunningHolder {
         // No partition removes a branch in the model, so the unit follows none.
         spec.parametrizer = None;
         // The change leaves one partition, so this unit goes and takes no key over. A unit that
-        // stays reads the other units' catalogs and retries that on a timer. The node runs no other
-        // unit, and a timer never waits in a model, so the unit would keep every other task out.
+        // stays would read the catalogs of the other units, and the model's node runs none.
         let change = spec
             .transition
             .as_mut()
