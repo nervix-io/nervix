@@ -5411,7 +5411,7 @@ Docker.
 ```bash
 just chaos run crowded-sender --image nervix:al2023
 just chaos run crowded-sender --image <image of the base revision> \
-    --expect-failure missing-records,negative-acknowledgements
+    --expect-failure missing-records
 ```
 
 This is the chaos reproduction of [Node Memory 37](https://app.clickup.com/t/1k5v1m797ez). A small
