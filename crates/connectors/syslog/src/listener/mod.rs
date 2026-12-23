@@ -873,7 +873,7 @@ enum FrameProgress {
 /// The bytes before the cursor are discarded once, when the next read needs room, so the bytes
 /// a read delivers are moved at most once however many frames they hold. Delimiters are found
 /// with `memchr`, from where the previous search of the same frame stopped.
-struct StreamFrameDecoder {
+pub(crate) struct StreamFrameDecoder {
     read_chunk_bytes: usize,
     /// Framed bytes before `cursor`, then the bytes of the frames not yet complete.
     buffer: Vec<u8>,
@@ -887,7 +887,7 @@ struct StreamFrameDecoder {
 }
 
 impl StreamFrameDecoder {
-    fn new(
+    pub(crate) fn new(
         max_message_size: NonZeroUsize,
         framing: Option<SyslogFraming>,
         read_chunk_bytes: usize,
@@ -908,7 +908,9 @@ impl StreamFrameDecoder {
 
     /// Discards the framed bytes and returns the buffer the next read appends to, limited to what
     /// the frame bound still admits and to one read chunk.
-    fn read_buffer(&mut self) -> error_stack::Result<Limit<&mut Vec<u8>>, SyslogFrameError> {
+    pub(crate) fn read_buffer(
+        &mut self,
+    ) -> error_stack::Result<Limit<&mut Vec<u8>>, SyslogFrameError> {
         let cap = self
             .max_message_size
             .get()
@@ -936,7 +938,7 @@ impl StreamFrameDecoder {
         Ok((&mut self.buffer).limit(limit))
     }
 
-    fn next_frame(&mut self) -> error_stack::Result<Option<Vec<u8>>, SyslogFrameError> {
+    pub(crate) fn next_frame(&mut self) -> error_stack::Result<Option<Vec<u8>>, SyslogFrameError> {
         let Some(first) = self.buffer.get(self.cursor).copied() else {
             return Ok(None);
         };
