@@ -55,6 +55,7 @@ Usage:
   just chaos run stopped-requests --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run iceberg-commit-drop --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run crowded-relays --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run hostname-handover --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run mixed-instability --image IMAGE [--seed N] [--duration 30m] [--policy POLICY]
       [--coverage LIST] [--plan FILE] [--max-memory-bytes N] [--max-recovery-backlog N] [--max-pending N]
   just chaos replay RUN_DIRECTORY [--artifacts DIR] [--run-id ID] [--timeout SECONDS]
@@ -285,6 +286,11 @@ iceberg-commit-drop  Drops an Iceberg emitter while the filesystem of its stagin
 crowded-relays  A small server that owns sixteen relays takes a burst for all of them at once from an
                 acknowledged and an unacknowledged Kafka source on two other nodes, judged strictly:
                 every record exactly once and no negative acknowledgement (three-node)
+hostname-handover  Two hostnames pass to another domain while one node is cut off, which then
+                   catches up on the release and the claim at once with every path under traffic,
+                   judged strictly: the whole set of the former owner up to one instant and the
+                   whole set of the new one after it, with no gap, and every record answered 200
+                   delivered exactly once by the domain that owned its path (three-node)
 EOF
 }
 
@@ -334,6 +340,9 @@ case "${command_name}" in
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
             stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | replaced-owner | observed-handoff | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | iceberg-commit-drop | acknowledgements | inferencer-errors | crowded-relays)
+                exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
+                ;;
+            hostname-handover)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal \

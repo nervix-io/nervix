@@ -61,11 +61,11 @@ impl OwnedUnit {
         let runtime = Runtime::new();
         let domain = domain("saved");
         install_unpaced_test_domain(&runtime, &domain);
-        let schedule = PlannedClusterRevision::between(
-            None,
-            &ClusterSchedule::from_iter([scheduled_single_partition(&domain, OWNER)]),
-        )
-        .expect("the schedule of the parametrizer is complete");
+        let schedule =
+            PlannedClusterRevision::of(&ClusterSchedule::from_iter([scheduled_single_partition(
+                &domain, OWNER,
+            )]))
+            .expect("the schedule of the parametrizer is complete");
         let unit = DomainNodeUnitRef::new(
             DomainNodeRef::node_in(
                 domain.clone(),

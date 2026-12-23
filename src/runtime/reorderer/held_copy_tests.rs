@@ -195,7 +195,7 @@ impl ReordererNode {
     /// Makes the node learn that `history` of the reorderer's unit began at another node. The first
     /// history a node learns is also the one its own run of the unit forms its state in.
     fn learn_history(&self, history: CheckpointLineage) {
-        let elsewhere = PlannedClusterRevision::between(None, &ClusterSchedule::default())
+        let elsewhere = PlannedClusterRevision::of(&ClusterSchedule::default())
             .assured("a schedule without a domain is complete");
         let unit = DomainNodeUnitRef::new(
             DomainNodeRef::node_in(self.domain.clone(), ModelKind::Reorderer, by_rank()),

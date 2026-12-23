@@ -191,6 +191,13 @@
           "run": ["alteration-handover", "--nodes", "3"]
         },
         {
+          "id": "hostname-handover",
+          "shard": 8,
+          "budget_minutes": 12,
+          "note": "a node that was cut off installs a hostname's release and its claim together, with every route under traffic",
+          "run": ["hostname-handover", "--nodes", "3"]
+        },
+        {
           "id": "alteration-handover-error-arm",
           "shard": 17,
           "budget_minutes": 12,

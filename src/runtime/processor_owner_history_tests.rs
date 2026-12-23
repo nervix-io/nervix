@@ -133,9 +133,8 @@ impl OwnedUnit {
         ]);
         nodes.push(window);
         let scheduled = ScheduledDomain::new(self.domain.clone(), nodes, Vec::new());
-        let schedule =
-            PlannedClusterRevision::between(None, &ClusterSchedule::from_iter([scheduled]))
-                .expect("the schedule of the fixture's window is complete");
+        let schedule = PlannedClusterRevision::of(&ClusterSchedule::from_iter([scheduled]))
+            .expect("the schedule of the fixture's window is complete");
         self.runtime.install_checkpoint_lineages(
             &BTreeMap::from([(self.unit(), history)]),
             &schedule,

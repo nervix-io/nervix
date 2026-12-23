@@ -2461,7 +2461,7 @@ impl OwnedEntrypoint {
     }
 
     fn learn(&self, schedule: &nervix_models::ClusterSchedule) {
-        let schedule = crate::registry::PlannedClusterRevision::between(None, schedule)
+        let schedule = crate::registry::PlannedClusterRevision::of(schedule)
             .expect("the schedule of the entry point is complete");
         self.runtime.install_checkpoint_lineages(
             &std::collections::BTreeMap::from([(Self::unit(&self.domain), Self::LATER_HISTORY)]),

@@ -106,9 +106,8 @@ impl OwnedPartition {
         scheduled: ScheduledDomain,
         history: CheckpointLineage,
     ) -> PlannedClusterRevision {
-        let schedule =
-            PlannedClusterRevision::between(None, &ClusterSchedule::from_iter([scheduled]))
-                .expect("the schedule of the parametrizer is complete");
+        let schedule = PlannedClusterRevision::of(&ClusterSchedule::from_iter([scheduled]))
+            .expect("the schedule of the parametrizer is complete");
         self.runtime.install_checkpoint_lineages(
             &BTreeMap::from([(self.unit(), history)]),
             &schedule,

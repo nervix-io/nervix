@@ -7,6 +7,8 @@
 
 #[path = "whole_nodes_turmoil/credential_reload.rs"]
 mod credential_reload;
+#[path = "whole_nodes_turmoil/hostname_handover.rs"]
+mod hostname_handover;
 #[path = "common/node_detection.rs"]
 mod node_detection;
 #[path = "common/presented_certificate.rs"]
@@ -27,6 +29,7 @@ use std::{
 };
 
 use arrow_array::{Int64Array, RecordBatch, StringArray};
+use hostname_handover::HandoverFault;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_core::{
     Client, CommandOutcome, ConnectOptions, DomainClockEvent, EmitterConsumer, Producer,
@@ -126,6 +129,36 @@ fn whole_nodes_answer_a_returning_node_from_one_committed_revision_after_snapsho
             .assured("the simulation provisions node directories and certificates")
             .run(run, Check::Registry(RegistryFault::SnapshotCatchUp))
     });
+}
+
+#[test]
+fn whole_nodes_hand_a_hostname_over_whole_on_a_node_that_returns() {
+    for (name, fault, fault_plan) in [
+        (
+            "a returning node hands a hostname over whole behind late progress reports",
+            HandoverFault::LateProgress,
+            "cut a follower off, move a hostname from one domain to another, hold every progress \
+             report and reply of the other follower, heal the partition, and release the reports \
+             once the follower waited behind them",
+        ),
+        (
+            "a returning node hands a hostname over whole while leadership moves",
+            HandoverFault::LeaderChange,
+            "the same, with leadership moved to the other follower before its reports are \
+             released, so that the new leader's own progress ends the wait",
+        ),
+    ] {
+        Scenario {
+            name,
+            fault_plan,
+            seeds: &[41],
+        }
+        .check(configuration, |run| {
+            Fixture::new()
+                .assured("the simulation provisions node directories and certificates")
+                .run(run, Check::Handover(fault))
+        });
+    }
 }
 
 #[test]
@@ -703,6 +736,7 @@ enum Check {
     Listener(ListenerFault),
     ClockAttachment(AttachmentFault),
     Registry(RegistryFault),
+    Handover(HandoverFault),
 }
 
 /// How a follower that crashed catches up again while a read through it waits.
@@ -1004,7 +1038,8 @@ impl Fixture {
             | Check::UnreplicatedState
             | Check::Listener(_)
             | Check::ClockAttachment(_)
-            | Check::Registry(_) => run.simulate_with_control(setup, move |simulation| {
+            | Check::Registry(_)
+            | Check::Handover(_) => run.simulate_with_control(setup, move |simulation| {
                 if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
                     fault.apply(simulation, &controls);
                     applied
@@ -1303,6 +1338,10 @@ async fn exercise(
         }
         Check::Registry(fault) => {
             return registry_admission_plan(trace, faults, pauses, leader, fault).await;
+        }
+        Check::Handover(fault) => {
+            return hostname_handover::hostname_handover_plan(trace, faults, pauses, leader, fault)
+                .await;
         }
         Check::ClockAttachment(fault) => {
             return clock_attachment_plan(
