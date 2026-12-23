@@ -5,8 +5,8 @@
 //! - **Owns.** Opening a producer on the session's current exchange, the window the server granted
 //!   it and the order batches wait for it in, asking for credit for each batch before sending it,
 //!   every submission from the moment it waits for the window until the application observes its
-//!   terminal outcome, retrying a batch the server refused only temporarily, the producer's
-//!   admission state and end, and closing it.
+//!   terminal outcome, sending a batch the server holds nothing of until it is admitted, on this
+//!   attachment or a later one, the producer's admission state and end, and closing it.
 //! - **Depends on.** The exchange's request identities and reply routing, the wire contract's
 //!   producer operations, and the client producer vocabulary.
 //! - **Must not know.** How the server admits a batch, which node executes the ingestor, or Arrow,
@@ -14,8 +14,15 @@
 //!
 //! A producer keeps its desired endpoint across session exchanges. Each attachment and every
 //! submission attempt remains bound to the exchange that carried it. Restoration only installs a
-//! fresh attachment after its generation and endpoint contract match the producer's first open;
-//! it never resends a submission whose outcome is missing.
+//! fresh attachment after its generation and endpoint contract match the producer's first open.
+//!
+//! A batch the server certainly holds nothing of belongs to the producer rather than to one
+//! attachment. It was never sent, or the server refused it for a reason that is not the batch's:
+//! admission is suspended, the node is busy, or the attachment ends. Such a batch waits until the
+//! attachment admits it, or for the next attachment, and while it waits the client restores the
+//! session without another call. It ends not admitted only when the producer itself ends, or when
+//! the client knows no server to restore the session on. A batch that was sent and whose outcome
+//! is missing may have been admitted, so it is never sent again.
 //!
 //! A submission keeps its share of the window until the application observes its outcome through
 //! [`Producer::send`] or [`Producer::rejoin`], or releases it. Cancelling a wait therefore never
@@ -63,8 +70,8 @@ mod slots;
 
 use slots::SubmissionSlots;
 
-/// The identity of one submission within its producer. It stays the same when a batch the server
-/// refused temporarily is sent again.
+/// The identity of one submission within its producer. It stays the same when the producer sends
+/// again a batch the server holds nothing of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SubmissionId(NonZeroU64);
 
@@ -111,8 +118,13 @@ impl From<ClientOutcomeUncertainty> for SubmissionUncertainty {
 /// The terminal outcome of one submitted batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProducerOutcome {
-    /// No row of the batch entered the graph. A batch refused only temporarily is sent again
-    /// before this is reported, so a refusal reported here is final for this attempt.
+    /// No row of the batch entered the graph, and the producer no longer sends it.
+    ///
+    /// The refusal says why. [`ClientSubmissionRefusal::InvalidBatch`] and
+    /// [`ClientSubmissionRefusal::CreditExceeded`] are the server's answer to the batch as it was
+    /// sent. [`ClientSubmissionRefusal::ProducerEnded`] is a batch the producer still held when it
+    /// was closed, dropped or needed a new open, or when the client knew no server to restore its
+    /// session on. The producer reports no other refusal: it keeps the batch and sends it again.
     NotAdmitted {
         refusal: ClientSubmissionRefusal,
         message: String,
@@ -148,7 +160,7 @@ impl ProducerOutcome {
         }
     }
 
-    /// A batch that never left the client.
+    /// A batch the server holds nothing of and the producer no longer sends.
     fn not_sent(message: String) -> Self {
         Self::NotAdmitted {
             refusal: ClientSubmissionRefusal::ProducerEnded,
@@ -251,7 +263,8 @@ impl ProducerBatch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingSubmission {
     pub id: SubmissionId,
-    /// `None` while the batch waits to be sent or for its outcome.
+    /// `None` while the batch waits to be sent, for its producer's restoration included, or for
+    /// its outcome.
     pub outcome: Option<ProducerOutcome>,
 }
 
@@ -500,13 +513,45 @@ enum ProducerPhase {
     Closed,
 }
 
+/// Where a producer that does not wait for its restoration stands.
+enum Settled {
+    Attached(Arc<ProducerAttachment>),
+    Ended(ProducerEnd),
+}
+
+/// What became of a batch on one attachment.
+enum Delivery {
+    Resolved(ProducerOutcome),
+    /// The attachment ended, and the server holds nothing of the batch.
+    Unsent,
+}
+
 /// What became of one attempt to send a batch.
 enum Attempt {
     Answered(ProducerOutcome),
-    /// The exchange ended before the batch was sent.
-    NotSent,
+    /// The server holds nothing of the batch, and may admit it on this attachment later.
+    Refused,
+    /// The server holds nothing of the batch, and the attachment is ending.
+    Ending,
     /// The exchange ended after the batch was sent and before its outcome arrived.
     Lost,
+}
+
+impl Attempt {
+    /// What the server's answer to a sent batch means for it.
+    fn answered(answer: WireSubmissionOutcome) -> Self {
+        if let ClientSubmissionOutcome::NotAdmitted(refusal) = &answer.outcome {
+            match refusal {
+                ClientSubmissionRefusal::Suspended
+                | ClientSubmissionRefusal::Busy
+                | ClientSubmissionRefusal::Draining => return Self::Refused,
+                ClientSubmissionRefusal::ProducerEnded => return Self::Ending,
+                ClientSubmissionRefusal::InvalidBatch(_)
+                | ClientSubmissionRefusal::CreditExceeded => {}
+            }
+        }
+        Self::Answered(ProducerOutcome::from_wire(answer))
+    }
 }
 
 /// What became of a request for credit to send one batch.
@@ -515,8 +560,9 @@ enum CreditAnswer {
     Granted(ProducerCreditId),
     /// Nothing is held, and the batch has this terminal outcome without being sent.
     Refused(ProducerOutcome),
-    /// The exchange ended before the credit was granted, so the batch was never sent.
-    NotSent,
+    /// Nothing is held, and the attachment is ending: it grants nothing more, or its exchange
+    /// ended.
+    Ending,
 }
 
 impl Client {
@@ -1004,19 +1050,106 @@ impl ProducerInner {
         Ok(false)
     }
 
+    /// Where the producer stands, or `None` while it waits for its restoration.
+    fn settlement(&self) -> Option<Settled> {
+        if let Some(attachment) = self.current() {
+            let Some(end) = attachment.end() else {
+                return Some(Settled::Attached(attachment));
+            };
+            // The end reaches the attachment's signals before it reaches the handle.
+            self.attachment_ended(&attachment.generation, attachment.id, end);
+        }
+        self.end().map(Settled::Ended)
+    }
+
+    /// Waits until the producer is attached or ended for good.
+    async fn settled(&self) -> Settled {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let mut changed = self.lifecycle.changed.subscribe();
+            if let Some(settled) = self.settlement() {
+                return settled;
+            }
+            changed
+                .changed()
+                .await
+                .discarded("the producer still holds its restoration notifier");
+        }
+    }
+
+    fn is_interrupted(&self) -> bool {
+        matches!(self.connection(), ProducerConnection::Interrupted)
+    }
+
+    /// Restores the producer each time it is interrupted, without a limit of its own: whoever
+    /// needs the restoration stops waiting for it once the producer settled or ended. Returns only
+    /// when the client knows no server to restore the session on.
+    async fn keep_restoring(&self) {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let mut changed = self.lifecycle.changed.subscribe();
+            if !self.is_interrupted() {
+                changed
+                    .changed()
+                    .await
+                    .discarded("the producer still holds its restoration notifier");
+                continue;
+            }
+            match self.client.restore_in_turn(|| self.is_interrupted()).await {
+                Ok(SessionRecovery::Ready) => {}
+                Ok(SessionRecovery::Unavailable) => return,
+                Err(error) => debug!(
+                    domain = self.domain.as_str(),
+                    ingestor = self.ingestor.as_str(),
+                    error = %format_args!("{error:#}"),
+                    "a session with an unsent batch could not be restored yet"
+                ),
+            }
+        }
+    }
+
+    /// The attachment that follows one that ended, or the outcome of a batch no attachment will
+    /// carry.
+    async fn next_attachment(&self) -> Result<Arc<ProducerAttachment>, ProducerOutcome> {
+        nervix_primitives::select! {
+            biased;
+            settled = self.settled() => match settled {
+                Settled::Attached(attachment) => Ok(attachment),
+                Settled::Ended(end) => Err(ProducerOutcome::not_sent(format!(
+                    "the producer ended: {end:?}"
+                ))),
+            },
+            () = self.keep_restoring() => Err(ProducerOutcome::not_sent(
+                "the session ended, and the client knows no server to restore the producer on"
+                    .to_string(),
+            )),
+        }
+    }
+
+    /// Sends a batch until it has an outcome: on `attachment`, and on each one after it for as long
+    /// as the server holds nothing of the batch.
+    async fn deliver(&self, attachment: Arc<ProducerAttachment>, batch: Bytes) -> ProducerOutcome {
+        let mut attachment = attachment;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if let Delivery::Resolved(outcome) = attachment.deliver(&batch).await {
+                return outcome;
+            }
+            attachment = match self.next_attachment().await {
+                Ok(next) => next,
+                Err(outcome) => return outcome,
+            };
+        }
+    }
+
     async fn attachment(&self) -> error_stack::Result<Arc<ProducerAttachment>, ProducerError> {
         loop {
             nervix_primitives::task::consume_budget().await;
             let mut changed = self.lifecycle.changed.subscribe();
-            if let Some(attachment) = self.current() {
-                if let Some(end) = attachment.end() {
-                    self.attachment_ended(&attachment.generation, attachment.id, end);
-                    continue;
-                }
-                return Ok(attachment);
-            }
-            if let Some(end) = self.end() {
-                return Err(Report::new(ProducerError::Ended(end)));
+            match self.settlement() {
+                Some(Settled::Attached(attachment)) => return Ok(attachment),
+                Some(Settled::Ended(end)) => return Err(Report::new(ProducerError::Ended(end))),
+                None => {}
             }
             let recovered = self
                 .client
@@ -1112,6 +1245,21 @@ impl ProducerAttachment {
         self.signals.end.borrow().clone()
     }
 
+    /// Waits until the attachment ended.
+    async fn ended(&self) {
+        if let ProducerEndWatch::Running(mut end) = self.signals.watch_end() {
+            end.changed()
+                .await
+                .assured("the attachment holds the sender of its end");
+        }
+    }
+
+    /// Ends the exchange once it takes no more frames, as any request that finds it so does. Its
+    /// reader then ends every attachment it carried.
+    fn exchange_stopped(&self) {
+        self.exchange.pending.lock().close();
+    }
+
     /// Waits until the producer's batches are admitted, or until it ends.
     async fn admitting(&self) -> Result<(), ProducerEnd> {
         let mut admission = self.signals.admission.subscribe();
@@ -1141,7 +1289,8 @@ impl ProducerAttachment {
             bytes,
         });
         let Some(mut registered) = self.exchange.register_for(&request) else {
-            return CreditAnswer::NotSent;
+            self.exchange_stopped();
+            return CreditAnswer::Ending;
         };
         let credit = ProducerCreditId::requested_by(registered.request_id);
         let message = ClientMessage {
@@ -1159,13 +1308,14 @@ impl ProducerAttachment {
             }
         };
         if self.exchange.frames.send(frame).await.is_err() {
-            return CreditAnswer::NotSent;
+            self.exchange_stopped();
+            return CreditAnswer::Ending;
         }
         match registered.receive().await {
             Some(ReplyBody::ProducerCredit(outcome)) => match outcome.disposition {
                 ProducerCreditDisposition::Granted => CreditAnswer::Granted(credit),
                 ProducerCreditDisposition::NotGranted(ProducerCreditRefusal::ProducerEnded) => {
-                    CreditAnswer::Refused(ProducerOutcome::not_sent(outcome.message))
+                    CreditAnswer::Ending
                 }
                 ProducerCreditDisposition::NotGranted(ProducerCreditRefusal::BatchTooLarge) => {
                     CreditAnswer::Refused(ProducerOutcome::NotAdmitted {
@@ -1180,8 +1330,7 @@ impl ProducerAttachment {
             Some(_) => CreditAnswer::Refused(ProducerOutcome::not_sent(
                 "the server answered the credit request with a reply of another kind".to_string(),
             )),
-            // The session ended before the credit was granted, so the batch was never sent.
-            None => CreditAnswer::NotSent,
+            None => CreditAnswer::Ending,
         }
     }
 
@@ -1190,7 +1339,7 @@ impl ProducerAttachment {
         let credit = match self.credit(batch).await {
             CreditAnswer::Granted(credit) => credit,
             CreditAnswer::Refused(outcome) => return Attempt::Answered(outcome),
-            CreditAnswer::NotSent => return Attempt::NotSent,
+            CreditAnswer::Ending => return Attempt::Ending,
         };
         let request = ClientRequest::SubmitBatch(SubmitBatchRequest {
             producer: self.id,
@@ -1198,7 +1347,8 @@ impl ProducerAttachment {
             batch: batch.clone(),
         });
         let Some(mut registered) = self.exchange.register_for(&request) else {
-            return Attempt::NotSent;
+            self.exchange_stopped();
+            return Attempt::Ending;
         };
         let message = ClientMessage {
             request_id: registered.request_id,
@@ -1215,12 +1365,11 @@ impl ProducerAttachment {
             }
         };
         if self.exchange.frames.send(frame).await.is_err() {
-            return Attempt::NotSent;
+            self.exchange_stopped();
+            return Attempt::Ending;
         }
         match registered.receive().await {
-            Some(ReplyBody::Submission(outcome)) => {
-                Attempt::Answered(ProducerOutcome::from_wire(outcome))
-            }
+            Some(ReplyBody::Submission(answer)) => Attempt::answered(answer),
             Some(ReplyBody::Rejected(rejected)) => {
                 Attempt::Answered(ProducerOutcome::not_sent(rejected.message))
             }
@@ -1231,43 +1380,34 @@ impl ProducerAttachment {
         }
     }
 
-    /// Sends a batch until it has an outcome that is not a temporary refusal, waiting for
-    /// admission before every attempt and for the declared backoff after a temporary refusal.
-    async fn deliver(&self, batch: Bytes) -> ProducerOutcome {
+    /// Sends a batch until it has an outcome or the attachment ended without the server holding
+    /// anything of it, waiting for admission before every attempt and for the declared backoff
+    /// after a refusal that may pass.
+    async fn deliver(&self, batch: &Bytes) -> Delivery {
         let policy = self.description.policy;
         let mut backoff = policy.retry_backoff;
         loop {
             nervix_primitives::task::consume_budget().await;
-            if let Err(ended) = self.admitting().await {
-                return ProducerOutcome::not_sent(format!("the producer ended: {ended:?}"));
+            if self.admitting().await.is_err() {
+                return Delivery::Unsent;
             }
-            let outcome = match self.attempt(&batch).await {
-                Attempt::Answered(outcome) => outcome,
-                Attempt::NotSent => {
-                    return ProducerOutcome::not_sent(
-                        "the session ended before the batch was sent".to_string(),
-                    );
+            match self.attempt(batch).await {
+                Attempt::Answered(outcome) => return Delivery::Resolved(outcome),
+                Attempt::Refused => {}
+                Attempt::Ending => {
+                    self.ended().await;
+                    return Delivery::Unsent;
                 }
                 Attempt::Lost => {
-                    return ProducerOutcome::OutcomeUnknown {
+                    return Delivery::Resolved(ProducerOutcome::OutcomeUnknown {
                         cause: SubmissionUncertainty::SessionLost,
                         message: "the session ended before the batch's outcome arrived".to_string(),
-                    };
+                    });
                 }
-            };
-            let ProducerOutcome::NotAdmitted { refusal, .. } = &outcome else {
-                return outcome;
-            };
-            if !refusal.is_temporary() {
-                return outcome;
-            }
-            let mut end = self.signals.end.subscribe();
-            if end.borrow_and_update().is_some() {
-                return outcome;
             }
             nervix_primitives::select! {
-                () = nervix_primitives::declare_timer!(pacing, "Re-sends a batch refused as Suspended or Busy", nervix_primitives::time::sleep(backoff)) => {}
-                _ = end.changed() => return outcome,
+                () = nervix_primitives::declare_timer!(pacing, "Re-sends a batch the server did not admit for now", nervix_primitives::time::sleep(backoff)) => {}
+                () = self.ended() => return Delivery::Unsent,
             }
             backoff = next_backoff(backoff, policy.retry_max_backoff);
         }
@@ -1332,10 +1472,11 @@ impl Producer {
 
     /// Waits for credit, submits one batch, and returns its terminal outcome.
     ///
-    /// A batch the server refuses only temporarily, because admission is suspended or the node is
-    /// busy, is sent again after the declared backoff. Cancelling the wait leaves the submission
-    /// with the producer, which [`Producer::pending_submissions`] lists and
-    /// [`Producer::rejoin`] resumes.
+    /// The producer keeps a batch the server holds nothing of. It sends the batch again after the
+    /// declared backoff when admission is suspended or the node is busy, and on its next attachment
+    /// when the one it submitted the batch on ended first; it restores that attachment by itself.
+    /// The wait has no limit of its own. Cancelling it leaves the submission with the producer,
+    /// which [`Producer::pending_submissions`] lists and [`Producer::rejoin`] resumes.
     pub async fn send(
         &self,
         batch: ProducerBatch,
@@ -1395,10 +1536,10 @@ impl Producer {
                 continue;
             };
             let id = self.inner.slots.hold();
-            let slots = self.inner.clone();
+            let inner = self.inner.clone();
             nervix_primitives::task::spawn(async move {
-                let outcome = attachment.deliver(ipc).await;
-                slots.slots.resolve(id, outcome, credit);
+                let outcome = inner.deliver(attachment, ipc).await;
+                inner.slots.resolve(id, outcome, credit);
             });
             return Ok(id);
         }
@@ -1428,7 +1569,8 @@ impl Producer {
     }
 
     /// Stops admission for the producer and waits until the server released it. Every batch the
-    /// producer sent has its outcome by then.
+    /// producer sent has its outcome by then, and a batch the server holds nothing of ends as not
+    /// admitted.
     ///
     /// Only the first close releases the attachment; a later one, or one while the producer waits
     /// to be restored, finds nothing attached and returns at once. A caller that stops waiting

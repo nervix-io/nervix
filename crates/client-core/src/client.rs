@@ -55,9 +55,10 @@ use crate::{
     events::{ServerEvent, SubscriptionEvent, SubscriptionRequest},
     exchange::{
         DescribeRecordObserver, EventQueueError, Exchange, ExchangeRequests, RequestObservers,
-        RequestSilence, SessionEvents, WaitObserver, WasmRecordObserver,
+        RequestSilence, SessionEvents, Takeover, WaitObserver, WasmRecordObserver,
     },
     outcome::{CommandOutcome, Routing},
+    recovery_turns::RecoveryTurns,
     restoration::Restoration,
     subscriptions::{
         Cancellation, DeleteAttempt, DeletionResolution, DeletionTarget, DesiredSubscriptionEvent,
@@ -232,6 +233,8 @@ pub(crate) enum RecoveryMode {
 pub(crate) enum RecoveryDeadline {
     /// The client's retry budget, counted from when the recovery starts to reconnect.
     RetryBudget,
+    /// One attempt on every known server, within the client's retry budget.
+    OneRound,
     /// The deadline of the call the recovery serves, which every redirect and reconnect of that
     /// call shares.
     Call(Instant),
@@ -241,7 +244,7 @@ impl RecoveryDeadline {
     /// The instant a recovery that starts to reconnect now gives up at.
     pub(crate) fn gives_up_at(self, connector: &GrpcConnector) -> Instant {
         match self {
-            Self::RetryBudget => Instant::now() + connector.retry_timeout(),
+            Self::RetryBudget | Self::OneRound => Instant::now() + connector.retry_timeout(),
             Self::Call(deadline) => deadline,
         }
     }
@@ -388,6 +391,8 @@ pub(crate) struct ClientInner {
     pub(crate) connector: GrpcConnector,
     pub(crate) exchange: Mutex<Exchange>,
     pub(crate) reconnect_lock: Mutex<()>,
+    /// The turns of the recoveries no call waits for.
+    recovery_turns: RecoveryTurns,
     pub(crate) command_lock: Mutex<()>,
     /// Identified previews keyed by target transaction and accepted-operation position. A newer
     /// position replaces an older one; a stale refusal never updates this cache.
@@ -493,6 +498,7 @@ impl Client {
         domain: Option<DomainName>,
         servers: ServerDirectory,
     ) -> Self {
+        let recovery_turns = RecoveryTurns::new(connector.capabilities());
         Self {
             inner: SharedClientArc::new(ClientInner {
                 domain: Mutex::new(domain),
@@ -500,6 +506,7 @@ impl Client {
                 connector,
                 exchange: Mutex::new(exchange),
                 reconnect_lock: Mutex::new(()),
+                recovery_turns,
                 command_lock: Mutex::new(()),
                 previews: Mutex::new(BTreeMap::new()),
                 events,
@@ -1493,6 +1500,47 @@ impl Client {
         }
     }
 
+    /// The current exchange, once everything the client restores on it was sent. Whatever may give
+    /// the session a transaction is sent only then: a session that holds one refuses to open
+    /// anything else.
+    async fn restored_exchange(&self) -> Arc<ExchangeRequests> {
+        let exchange = self.inner.exchange.lock().await.requests();
+        if !matches!(exchange.pending.lock().takeover(), Takeover::Restoring) {
+            return exchange;
+        }
+        // Whoever restores it holds the reconnect lock until it sent everything.
+        let _restored = self.inner.reconnect_lock.lock().await;
+        self.inner.exchange.lock().await.requests()
+    }
+
+    /// The exchange to send a request on whose answer depends on the client's transaction, or that
+    /// may begin one.
+    ///
+    /// A session opened in place of a lost one holds the transaction only once it attached it. A
+    /// recovery that serves a call attaches it at once; any other leaves it to the first such
+    /// request, whose caller then learns when the transaction is gone.
+    async fn exchange_with_transaction(
+        &self,
+        cancellation: CallCancellation<'_>,
+    ) -> error_stack::Result<Arc<ExchangeRequests>, ClientError> {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let exchange = {
+                let mut restored = std::pin::pin!(self.restored_exchange());
+                cancellation.unless_requested(restored.as_mut()).await?
+            };
+            let takeover = exchange.pending.lock().takeover();
+            if matches!(takeover, Takeover::Complete)
+                || self.active_transaction_status().await.is_none()
+            {
+                return Ok(exchange);
+            }
+            // Attaching sends requests of its own, so its future is boxed.
+            let mut attaching = Box::pin(self.restore_transaction_binding());
+            cancellation.unless_requested(attaching.as_mut()).await??;
+        }
+    }
+
     /// Sends a request and waits for the reply that names it. A captured exchange keeps a
     /// subscription attempt on its registered generation. Read-only requests on the current
     /// exchange may reopen a lost session and be replayed within one deadline.
@@ -1565,11 +1613,19 @@ impl Client {
         let progress = ProgressInterval::within(reported_wait);
         loop {
             nervix_primitives::task::consume_budget().await;
-            let exchange = match &captured {
-                Some(exchange) => exchange.clone(),
-                None => self.inner.exchange.lock().await.requests(),
-            };
             let sent = async {
+                let exchange = match (&captured, kind) {
+                    (Some(exchange), _) => exchange.clone(),
+                    (None, RequestKind::AttachTransaction) => self.restored_exchange().await,
+                    (
+                        None,
+                        RequestKind::Command
+                        | RequestKind::Suggest
+                        | RequestKind::Choice
+                        | RequestKind::InspectTransaction,
+                    ) => self.exchange_with_transaction(cancellation).await?,
+                    (None, _) => self.inner.exchange.lock().await.requests(),
+                };
                 // Register before sending so a prompt reply always finds its waiter.
                 let Some(mut registered) = exchange.register_observed(&request, observers.clone())
                 else {
@@ -1624,7 +1680,10 @@ impl Client {
                     return Err(Report::new(ClientError::RequestDeadline { request: kind }));
                 };
                 match reply {
-                    Some(body) => Ok(body),
+                    Some(body) => {
+                        exchange.pending.lock().observe_transaction(&body);
+                        Ok(body)
+                    }
                     None => match exchange.pending.lock().failure() {
                         ClientError::SessionClosed => {
                             Err(Report::new(ClientError::RequestInterrupted {
@@ -2121,9 +2180,13 @@ impl Client {
     /// Makes `exchange` the client's exchange, restores on it what the client holds, and ends
     /// the exchange it replaces.
     ///
-    /// Every restoration request is sent before this returns, so a transaction the caller
-    /// attaches afterwards follows them: a session that holds a transaction refuses both.
+    /// The caller holds the reconnect lock, and every restoration request is sent before this
+    /// returns. What may give the session a transaction waits until then, because a session that
+    /// holds one refuses them. The exchange owes the client's transaction until a reply on it
+    /// shows that its session holds it.
     pub(crate) async fn install(&self, exchange: Exchange) {
+        let requests = exchange.requests();
+        requests.pending.lock().take_over();
         let mut restoration = Restoration::new(&exchange, self.inner.connector.capabilities());
         restoration.attach_followed_clocks().await;
         let previous = std::mem::replace(&mut *self.inner.exchange.lock().await, exchange);
@@ -2133,6 +2196,7 @@ impl Client {
         restoration.open_subscriptions().await;
         restoration.open_producers().await;
         restoration.open_consumers().await;
+        requests.pending.lock().restoration_sent();
         restoration.follow();
     }
 
@@ -2148,6 +2212,46 @@ impl Client {
         restoration.open_producers().await;
         restoration.open_consumers().await;
         restoration.follow();
+    }
+
+    /// Restores a lost session, and the producers and consumers that wait for one, when it is the
+    /// caller's turn and it is still `wanted`. This serves what the client holds and no call acts
+    /// for, such as a batch that was never sent.
+    pub(crate) async fn restore_in_turn(
+        &self,
+        wanted: impl Fn() -> bool,
+    ) -> error_stack::Result<SessionRecovery, ClientError> {
+        let Some(turn) = self.inner.recovery_turns.next(wanted).await else {
+            return Ok(SessionRecovery::Ready);
+        };
+        let client = self.clone();
+        // The attempt runs to its end even when nobody waits for it any more: stopped while it
+        // installs a session, it would leave what the client holds only partly restored there.
+        let attempt = nervix_primitives::task::spawn(async move {
+            let restored = client.restore_once().await;
+            drop(turn);
+            restored
+        });
+        match attempt.await {
+            Ok(restored) => restored,
+            Err(_) => Err(Report::new(ClientError::SessionClosed)),
+        }
+    }
+
+    /// Tries every known server once for a session in place of a lost one, and restores there the
+    /// producers and consumers that wait for one. The client's transaction is left to the next
+    /// request that depends on it: only a call can report that the transaction is gone.
+    async fn restore_once(&self) -> error_stack::Result<SessionRecovery, ClientError> {
+        let recovered = self
+            .recover_session(
+                RecoveryMode::TransportOnlyIfClosed,
+                RecoveryDeadline::OneRound,
+            )
+            .await?;
+        if let SessionRecovery::Ready = recovered {
+            self.restore_interrupted_endpoints().await;
+        }
+        Ok(recovered)
     }
 
     /// Reconnects a lost session and attaches its transaction again. Reconnecting gives up at
@@ -2169,6 +2273,7 @@ impl Client {
             {
                 self.inner.servers.lock().await.remember(&endpoint);
             }
+            let one_round = matches!(deadline, RecoveryDeadline::OneRound);
             let deadline = deadline.gives_up_at(&self.inner.connector);
             let mut delay = self.inner.connector.capabilities().retry_backoff();
             let mut last_error = None;
@@ -2199,7 +2304,7 @@ impl Client {
                     }
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
+                if one_round || remaining.is_zero() {
                     return Err(
                         last_error.unwrap_or_else(|| Report::new(ClientError::RetryDeadline))
                     );

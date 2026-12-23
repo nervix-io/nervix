@@ -641,11 +641,17 @@ future never loses the batch or its outcome: `pending_submissions()` lists every
 producer holds with its outcome once it has one, `rejoin` resumes the wait without sending the batch
 again, and `release` lets go of a submission and its credit.
 
-The client sends a batch again only when the server refused it temporarily, as `Suspended` or
-`Busy`, after the ingestor's declared backoff, and it waits while the producer's admission is
-suspended. It never replays a batch that failed or whose outcome is unknown. A batch that was sent
-when the session ended is reported as `OutcomeUnknown` with `SubmissionUncertainty::SessionLost`,
-and one still waiting to be sent as not admitted. `Producer::admission()` tells whether batches are
+The producer keeps a batch until the server admits it. While admission is suspended the batch waits,
+and one the server refused as `Suspended`, `Busy` or `Draining` is sent again after the ingestor's
+declared backoff. When the attachment ends first, because the session was lost, the ingestor moved
+to another node or its node stopped, the producer sends the batch on its next attachment. The client
+restores the session for such a batch by itself, without another call, and this wait has no limit
+of its own. `NotAdmitted` therefore reports a batch the server cannot take as it is, `InvalidBatch`
+or `CreditExceeded`, or a batch whose producer ended before the server took it, `ProducerEnded`: the
+application closed or dropped the producer, it needs a new open, or the client knows no server to
+restore the session on. The client never replays a batch that failed or whose outcome is unknown. A
+batch that was sent when the session ended is reported as `OutcomeUnknown` with
+`SubmissionUncertainty::SessionLost`. `Producer::admission()` tells whether batches are
 admitted now and `Producer::end()` how the producer ended: `Closed`, `Ended` with the server's
 reason, or `ReopenRequired`. The same handle restores an attachment after reconnect only when the
 domain generation, endpoint contract, schema, policy and credit grant still match. `connection()`

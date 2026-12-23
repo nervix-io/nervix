@@ -3,9 +3,10 @@
 //!
 //! Test harness outside the product layer order.
 //! - **Owns.** Assertions that an open is answered with an attached producer or a typed refusal,
-//!   that only a temporary refusal is sent again, that a cancelled wait keeps its submission and
-//!   credit until the outcome is taken, and that a lost exchange leaves sent batches unknown and
-//!   ends the producer.
+//!   that a batch refused for now is sent again, that a cancelled wait keeps its submission and
+//!   credit until the outcome is taken, that a lost exchange leaves sent batches unknown and
+//!   restores the producer, and that a batch the server holds nothing of follows the producer to
+//!   its next attachment, where it is sent once, or ends not admitted with the producer itself.
 //! - **Depends on.** The client's producer operations and the loopback exchange of the parent
 //!   tests.
 //! - **Must not know.** A server; nothing here reaches a network.
@@ -19,34 +20,36 @@ use bytes::Bytes;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::{
     ClientRequest, OpenIngestorDisposition, OpenIngestorOutcome, ProducerAdmissionChanged,
-    ProducerCreditDisposition, ProducerCreditId, ProducerCreditOutcome, ProducerId, ProducerOpened,
-    ReplyBody, RequestId, SubmissionOutcome, SubmitBatchRequest,
+    ProducerCreditDisposition, ProducerCreditId, ProducerCreditOutcome, ProducerCreditRefusal,
+    ProducerEnded, ProducerId, ProducerOpened, ReplyBody, RequestId, SubmissionOutcome,
+    SubmitBatchRequest,
 };
 use nervix_models::{
     AckWindow, ClientAttachmentId, ClientEndpointContract, ClientProducerAdmission,
-    ClientProducerDescription, ClientProducerGrant, ClientProducerLimits, ClientProducerPolicy,
-    ClientProducerRefusal, ClientSubmissionOutcome, ClientSubmissionRefusal, IngestorName,
+    ClientProducerDescription, ClientProducerEndReason, ClientProducerGrant, ClientProducerLimits,
+    ClientProducerPolicy, ClientProducerRefusal, ClientSubmissionOutcome, ClientSubmissionRefusal,
+    IngestorName,
 };
-use nervix_primitives::sync::StdArc;
+use nervix_primitives::sync::{Arc, StdArc, mpsc};
 
-use super::{DEADLINE, Loopback, domain, field};
+use super::{DEADLINE, Loopback, detached_exchange, domain, field, open_transaction};
 use crate::{
     ClientError, Producer, ProducerBatch, ProducerConnection, ProducerEnd, ProducerOutcome,
-    ProducerReopenReason, SubmissionUncertainty,
+    ProducerReopenReason, SubmissionId, SubmissionUncertainty,
 };
 
-fn ingestor() -> IngestorName {
+pub(super) fn ingestor() -> IngestorName {
     IngestorName::parse("orders_in").assured("a literal ingestor name")
 }
 
-fn limits(batches: u32) -> ClientProducerLimits {
+pub(super) fn limits(batches: u32) -> ClientProducerLimits {
     ClientProducerLimits {
         batches: NonZeroU32::new(batches).assured("a literal non-zero count"),
         bytes: NonZeroU64::new(4_096).assured("a literal non-zero size"),
     }
 }
 
-fn description(batches: u32) -> ClientProducerDescription {
+pub(super) fn description(batches: u32) -> ClientProducerDescription {
     ClientProducerDescription {
         attachment: ClientAttachmentId::from_u128(7),
         fields: vec![field("id", nervix_models::ParseAsType::String)],
@@ -79,9 +82,18 @@ fn outcome(outcome: ClientSubmissionOutcome) -> ReplyBody {
     })
 }
 
-/// Opens a producer granted `batches` batches, answering its open the way the exchange's reader
-/// does: the producer is followed before its waiter completes.
+/// Opens a producer granted `batches` batches.
 async fn open(loopback: &mut Loopback, batches: u32) -> Producer {
+    open_described(loopback, description(batches)).await
+}
+
+/// Opens a producer the server describes as `description`, answering its open the way the
+/// exchange's reader does: the producer is followed before its waiter completes.
+async fn open_described(
+    loopback: &mut Loopback,
+    description: ClientProducerDescription,
+) -> Producer {
+    let batches = description.grant.batches.get();
     let client = loopback.client.clone();
     let opening = nervix_primitives::task::spawn(async move {
         client
@@ -116,7 +128,7 @@ async fn open(loopback: &mut Loopback, batches: u32) -> Producer {
         disposition: OpenIngestorDisposition::Opened(Box::new(ProducerOpened {
             domain: domain("tenant"),
             ingestor: ingestor(),
-            description: description(batches),
+            description,
         })),
         message: "producer attached".to_string(),
     };
@@ -159,6 +171,123 @@ async fn next_batch(loopback: &mut Loopback) -> (RequestId, SubmitBatchRequest) 
         "the credit asks for exactly the batch's bytes"
     );
     (request.request_id, submit)
+}
+
+/// The generation of the exchange the client runs on now.
+async fn generation(loopback: &Loopback) -> Arc<()> {
+    loopback
+        .client
+        .inner
+        .exchange
+        .lock()
+        .await
+        .generation
+        .clone()
+}
+
+/// Answers the open that restores the producer on the client's current exchange with
+/// `description`, the way the exchange's reader does.
+async fn restore(loopback: &mut Loopback, description: ClientProducerDescription) {
+    let request = loopback.next_request().await;
+    let ClientRequest::OpenIngestor(open) = request.request else {
+        panic!(
+            "an interrupted producer is opened again: {:?}",
+            request.request
+        );
+    };
+    assert_eq!(open.domain, domain("tenant"));
+    assert_eq!(open.ingestor, ingestor());
+    let generation = generation(loopback).await;
+    loopback.client.inner.events.emitters.producers.opened(
+        &generation,
+        ProducerId::opened_by(request.request_id),
+        ClientProducerAdmission::Open,
+    );
+    let opened = OpenIngestorOutcome {
+        disposition: OpenIngestorDisposition::Opened(Box::new(ProducerOpened {
+            domain: domain("tenant"),
+            ingestor: ingestor(),
+            description,
+        })),
+        message: "producer attached".to_string(),
+    };
+    loopback
+        .answer(request.request_id, ReplyBody::OpenIngestor(opened))
+        .await;
+}
+
+/// Suspends the producer's admission, as the server does while it alters the ingestor.
+async fn suspend(loopback: &Loopback, producer: &Producer) {
+    announce(loopback, producer, ClientProducerAdmission::Suspended).await;
+}
+
+/// Announces the producer's admission on the client's current exchange, as the server does.
+async fn announce(loopback: &Loopback, producer: &Producer, admission: ClientProducerAdmission) {
+    let generation = generation(loopback).await;
+    loopback.client.inner.events.emitters.producers.admission(
+        &generation,
+        ProducerAdmissionChanged {
+            producer: producer.id(),
+            admission,
+        },
+    );
+}
+
+/// Ends the producer's attachment on the client's current exchange, as the server does.
+async fn end(loopback: &Loopback, producer: &Producer, reason: ClientProducerEndReason) {
+    let generation = generation(loopback).await;
+    loopback.client.inner.events.emitters.producers.ended(
+        &generation,
+        ProducerEnded {
+            producer: producer.id(),
+            reason,
+            message: "the endpoint moved on".to_string(),
+        },
+    );
+}
+
+/// The outcome of a submission, which arrives within the deadline.
+async fn settled(producer: &Producer, id: SubmissionId) -> ProducerOutcome {
+    nervix_primitives::time::timeout(DEADLINE, producer.rejoin(id))
+        .await
+        .assured("the submission has its outcome within the deadline")
+        .assured("the producer holds the submission")
+}
+
+/// Completes the batch `id`, which the producer sends next: `body`, once, on the attachment the
+/// producer has now.
+async fn complete_next(
+    loopback: &mut Loopback,
+    producer: &Producer,
+    id: SubmissionId,
+    body: &'static [u8],
+) {
+    let (request, sent) = next_batch(loopback).await;
+    assert_eq!(sent.batch, Bytes::from_static(body));
+    assert_eq!(
+        sent.producer,
+        producer.id(),
+        "the batch is sent on the producer's current attachment"
+    );
+    loopback
+        .answer(request, outcome(ClientSubmissionOutcome::Completed))
+        .await;
+    assert_eq!(settled(producer, id).await, ProducerOutcome::Completed);
+    assert!(
+        loopback.requests.try_recv().is_err(),
+        "the batch is sent once"
+    );
+}
+
+/// Whether the outcome says that the batch was never sent and its producer ended.
+fn ended_unsent(outcome: &ProducerOutcome) -> bool {
+    matches!(
+        outcome,
+        ProducerOutcome::NotAdmitted {
+            refusal: ClientSubmissionRefusal::ProducerEnded,
+            ..
+        }
+    )
 }
 
 #[nervix_primitives::test]
@@ -470,46 +599,296 @@ async fn a_lost_exchange_leaves_sent_batches_unknown_and_restores_the_producer()
 }
 
 #[nervix_primitives::test]
-async fn a_batch_waiting_for_admission_when_the_session_ends_is_definitely_unsent() {
+async fn a_batch_waiting_for_admission_follows_its_producer_to_the_next_session() {
     let mut loopback = Loopback::new(Some(domain("tenant")));
     let producer = open(&mut loopback, 2).await;
-    let generation = loopback
-        .client
-        .inner
-        .exchange
-        .lock()
-        .await
-        .generation
-        .clone();
-    loopback.client.inner.events.emitters.producers.admission(
-        &generation,
-        ProducerAdmissionChanged {
-            producer: producer.id(),
-            admission: ClientProducerAdmission::Suspended,
-        },
-    );
+    suspend(&loopback, &producer).await;
     let id = producer
         .submit(batch(b"waiting"))
         .await
-        .assured("a waiting submission still obtains client credit");
+        .assured("a suspended producer with room in its window takes the batch");
     loopback.replace_exchange().await;
-    let result = producer
-        .rejoin(id)
+    restore(&mut loopback, description(2)).await;
+    complete_next(&mut loopback, &producer, id, b"waiting").await;
+}
+
+#[nervix_primitives::test]
+async fn a_batch_waiting_for_credit_follows_its_producer_to_the_next_session() {
+    let mut loopback = Loopback::new(Some(domain("tenant")));
+    let producer = open(&mut loopback, 2).await;
+    let id = producer
+        .submit(batch(b"waiting"))
         .await
-        .assured("the unsent batch has a terminal outcome");
-    assert!(matches!(
-        result,
-        ProducerOutcome::NotAdmitted {
-            refusal: ClientSubmissionRefusal::ProducerEnded,
-            ..
-        }
-    ));
-    let restore = loopback.next_request().await;
-    assert!(matches!(restore.request, ClientRequest::OpenIngestor(_)));
-    assert!(
-        loopback.requests.try_recv().is_err(),
-        "the waiting batch was not replayed"
+        .assured("an open producer takes the batch");
+    let asked = loopback.next_request().await;
+    assert!(matches!(asked.request, ClientRequest::ProducerCredit(_)));
+    loopback.replace_exchange().await;
+    restore(&mut loopback, description(2)).await;
+    complete_next(&mut loopback, &producer, id, b"waiting").await;
+}
+
+#[nervix_primitives::test]
+async fn a_batch_refused_credit_by_an_ending_attachment_is_sent_on_the_next_one() {
+    for reason in [
+        ClientProducerEndReason::Relocated,
+        ClientProducerEndReason::ShuttingDown,
+        ClientProducerEndReason::OwnerLost,
+    ] {
+        let mut loopback = Loopback::new(Some(domain("tenant")));
+        let producer = open(&mut loopback, 2).await;
+        let first = producer.id();
+        let id = producer
+            .submit(batch(b"waiting"))
+            .await
+            .assured("an open producer takes the batch");
+        let asked = loopback.next_request().await;
+        assert!(matches!(asked.request, ClientRequest::ProducerCredit(_)));
+        // The server answers the credit it still owes before it announces the end.
+        let refused = ProducerCreditOutcome {
+            disposition: ProducerCreditDisposition::NotGranted(
+                ProducerCreditRefusal::ProducerEnded,
+            ),
+            message: "the producer ends".to_string(),
+        };
+        loopback
+            .answer(asked.request_id, ReplyBody::ProducerCredit(refused))
+            .await;
+        end(&loopback, &producer, reason).await;
+        restore(&mut loopback, description(2)).await;
+        complete_next(&mut loopback, &producer, id, b"waiting").await;
+        assert_ne!(
+            producer.id(),
+            first,
+            "the producer continues on a new attachment after {reason:?}"
+        );
+    }
+}
+
+#[nervix_primitives::test]
+async fn a_sent_batch_its_ending_attachment_refused_is_sent_on_the_next_one() {
+    for refusal in [
+        ClientSubmissionRefusal::ProducerEnded,
+        ClientSubmissionRefusal::Draining,
+    ] {
+        let mut loopback = Loopback::new(Some(domain("tenant")));
+        let producer = open(&mut loopback, 2).await;
+        let id = producer
+            .submit(batch(b"refused"))
+            .await
+            .assured("an open producer takes the batch");
+        let (attempt, _) = next_batch(&mut loopback).await;
+        // The server stops admission, refuses what still arrives and then ends the attachment.
+        suspend(&loopback, &producer).await;
+        loopback
+            .answer(
+                attempt,
+                outcome(ClientSubmissionOutcome::NotAdmitted(refusal)),
+            )
+            .await;
+        end(&loopback, &producer, ClientProducerEndReason::Relocated).await;
+        restore(&mut loopback, description(2)).await;
+        complete_next(&mut loopback, &producer, id, b"refused").await;
+    }
+}
+
+#[nervix_primitives::test]
+async fn a_batch_refused_by_a_move_that_is_called_off_is_sent_again_where_it_was() {
+    let mut loopback = Loopback::new(Some(domain("tenant")));
+    let producer = open(&mut loopback, 2).await;
+    let attached = producer.id();
+    let id = producer
+        .submit(batch(b"refused"))
+        .await
+        .assured("an open producer takes the batch");
+    let (attempt, _) = next_batch(&mut loopback).await;
+    suspend(&loopback, &producer).await;
+    loopback
+        .answer(
+            attempt,
+            outcome(ClientSubmissionOutcome::NotAdmitted(
+                ClientSubmissionRefusal::Draining,
+            )),
+        )
+        .await;
+    announce(&loopback, &producer, ClientProducerAdmission::Open).await;
+    complete_next(&mut loopback, &producer, id, b"refused").await;
+    assert_eq!(producer.id(), attached, "nothing ended the attachment");
+}
+
+#[nervix_primitives::test]
+async fn a_batch_refused_for_now_does_not_wait_out_its_backoff_on_an_ended_session() {
+    for refusal in [
+        ClientSubmissionRefusal::Suspended,
+        ClientSubmissionRefusal::Busy,
+    ] {
+        let mut described = description(2);
+        described.policy.retry_backoff = Duration::from_secs(3_600);
+        described.policy.retry_max_backoff = Duration::from_secs(3_600);
+        let mut loopback = Loopback::new(Some(domain("tenant")));
+        let producer = open_described(&mut loopback, described.clone()).await;
+        let id = producer
+            .submit(batch(b"refused"))
+            .await
+            .assured("an open producer takes the batch");
+        let (attempt, _) = next_batch(&mut loopback).await;
+        loopback
+            .answer(
+                attempt,
+                outcome(ClientSubmissionOutcome::NotAdmitted(refusal)),
+            )
+            .await;
+        loopback.replace_exchange().await;
+        restore(&mut loopback, described).await;
+        complete_next(&mut loopback, &producer, id, b"refused").await;
+    }
+}
+
+#[nervix_primitives::test]
+async fn an_unsent_batch_ends_not_admitted_once_its_producer_needs_a_new_open() {
+    // The attachment ends for good while the batch waits for admission.
+    for reason in [
+        ClientProducerEndReason::EndpointChanged,
+        ClientProducerEndReason::EndpointRemoved,
+        ClientProducerEndReason::DomainStopped,
+    ] {
+        let mut loopback = Loopback::new(Some(domain("tenant")));
+        let producer = open(&mut loopback, 2).await;
+        suspend(&loopback, &producer).await;
+        let id = producer
+            .submit(batch(b"waiting"))
+            .await
+            .assured("a suspended producer with room in its window takes the batch");
+        end(&loopback, &producer, reason).await;
+        let ended = settled(&producer, id).await;
+        assert!(ended_unsent(&ended), "after {reason:?}: {ended:?}");
+        assert_eq!(producer.connection(), ProducerConnection::ReopenRequired);
+        assert!(
+            loopback.requests.try_recv().is_err(),
+            "nothing is opened for a producer that needs a new open"
+        );
+    }
+
+    // The next session offers another generation than the producer was opened in.
+    let mut loopback = Loopback::new(Some(domain("tenant")));
+    let producer = open(&mut loopback, 2).await;
+    suspend(&loopback, &producer).await;
+    let id = producer
+        .submit(batch(b"waiting"))
+        .await
+        .assured("a suspended producer with room in its window takes the batch");
+    loopback.replace_exchange().await;
+    let mut started_again = description(2);
+    started_again.generation += 1;
+    restore(&mut loopback, started_again).await;
+    let ended = settled(&producer, id).await;
+    assert!(ended_unsent(&ended), "{ended:?}");
+    assert_eq!(
+        producer.end(),
+        Some(ProducerEnd::ReopenRequired(
+            ProducerReopenReason::GenerationChanged
+        ))
     );
+    let close = loopback.next_request().await;
+    assert!(
+        matches!(close.request, ClientRequest::CloseIngestor(_)),
+        "the attachment of the other generation is released: {:?}",
+        close.request
+    );
+}
+
+#[nervix_primitives::test]
+async fn closing_a_producer_ends_the_batch_that_waits_for_its_restoration() {
+    let mut loopback = Loopback::new(Some(domain("tenant")));
+    let producer = open(&mut loopback, 2).await;
+    suspend(&loopback, &producer).await;
+    let id = producer
+        .submit(batch(b"waiting"))
+        .await
+        .assured("a suspended producer with room in its window takes the batch");
+    loopback.replace_exchange().await;
+    let restoring = loopback.next_request().await;
+    assert!(matches!(restoring.request, ClientRequest::OpenIngestor(_)));
+    producer
+        .close()
+        .await
+        .assured("closing a restoring producer succeeds");
+    let ended = settled(&producer, id).await;
+    assert!(ended_unsent(&ended), "{ended:?}");
+}
+
+#[nervix_primitives::test]
+async fn an_unsent_batch_ends_not_admitted_when_no_server_can_restore_its_session() {
+    let mut loopback = Loopback::new(Some(domain("tenant")));
+    let producer = open(&mut loopback, 2).await;
+    suspend(&loopback, &producer).await;
+    let id = producer
+        .submit(batch(b"waiting"))
+        .await
+        .assured("a suspended producer with room in its window takes the batch");
+    loopback.pending.lock().close();
+    let ended = settled(&producer, id).await;
+    assert!(ended_unsent(&ended), "{ended:?}");
+}
+
+/// What a statement that starts while the next session is still being installed sends there first.
+/// Checks that the client's producers were opened before it: a session that holds a transaction
+/// refuses every open for good.
+async fn sent_after_every_open(loopback: &mut Loopback, statement: &'static str) -> ClientRequest {
+    // The paused clock moves only while every task waits.
+    let settled = Duration::from_millis(1);
+    let mut producers = Vec::new();
+    for _ in 0..3 {
+        producers.push(open(loopback, 1).await);
+    }
+
+    // The next session takes one frame at a time, so it is still being installed when the
+    // statement starts.
+    let client = loopback.client.clone();
+    let (frames, requests) = mpsc::channel(1);
+    let next = detached_exchange(frames, client.inner.events.emitters.clone());
+    loopback.requests = requests;
+    loopback.pending = next.requests.pending.clone();
+    let recovering = client.clone();
+    let installed = nervix_primitives::task::spawn(async move {
+        let _recovery = recovering.inner.reconnect_lock.lock().await;
+        recovering.install(next).await;
+    });
+    nervix_primitives::time::sleep(settled).await;
+    let executing = nervix_primitives::task::spawn(async move { client.execute(statement).await });
+    nervix_primitives::time::sleep(settled).await;
+
+    for _ in &producers {
+        let request = loopback.next_request().await;
+        assert!(
+            matches!(request.request, ClientRequest::OpenIngestor(_)),
+            "the session opens every producer first: {:?}",
+            request.request
+        );
+    }
+    let request = loopback.next_request().await;
+    installed
+        .await
+        .assured("the installation completes once its requests were read");
+    executing.abort();
+    request.request
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn a_statement_attaches_its_transaction_after_its_session_opened_every_producer() {
+    let mut loopback = Loopback::reopenable(Some(domain("tenant")));
+    loopback
+        .client
+        .adopt_transaction_status(open_transaction("tx", 0))
+        .await;
+    let sent = sent_after_every_open(&mut loopback, "CREATE SCHEMA record (id I64);").await;
+    assert!(matches!(sent, ClientRequest::AttachTransaction(_)), "{sent:?}");
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn a_transaction_begins_after_its_session_opened_every_producer() {
+    let mut loopback = Loopback::reopenable(Some(domain("tenant")));
+    let sent = sent_after_every_open(&mut loopback, "BEGIN TRANSACTION;").await;
+    assert!(matches!(sent, ClientRequest::Command(_)), "{sent:?}");
 }
 
 #[nervix_primitives::test]

@@ -490,10 +490,14 @@ reset. A genuine reset failure arrives as `RequestFailed` and follows the failur
   answer remains diagnostic evidence rather than a completed outcome.
 - **D-5.** After it loses a session, a client that restores session state MUST, in this order: open
   a new session; attach the domain clocks it follows; open the subscriptions it keeps again, each as
-  a new generation, reporting the gap; attach its transaction; and only then repeat outstanding
-  commands under their original references. It MUST have sent every clock attach and subscription
-  of the new session before it sends the transaction attach, because a session that holds a
-  transaction refuses both.
+  a new generation, reporting the gap; open its producers and consumers again; attach its
+  transaction; and only then repeat outstanding commands under their original references. It MUST
+  have sent all of these attaches and opens before it sends the transaction attach, or any command
+  that may begin a transaction, because a session that holds a transaction refuses them. A client
+  that opens the new session without a call that waits for it, as for a batch it still holds (P-8),
+  SHOULD leave the transaction attach to the first request that depends on the transaction, because
+  only a call can report that the transaction is gone. It MUST NOT send such a request before the
+  attach is answered.
 - **D-6.** A client MUST end the exchange on `SessionEnding`, transport loss, or a protocol
   violation. Each outstanding request without a terminal reply loses that exchange. A durable
   command that may have been admitted is uncertain and is recovered under its original reference.
@@ -765,10 +769,10 @@ remain the schema the ingestor declares; a payload field cannot replace the auth
   credit carries one batch of at most its bytes. A credit reply may take as long as the server's
   memory stays short, so a client MUST keep reading frames and serving its other requests while one
   waits, and MAY ask ahead for the batches it holds. `ProducerCreditNotGranted` holds nothing, and
-  the batch is never sent: a client MUST report it as not admitted with `ProducerEnded` when the
-  refusal is `ProducerEnded`, because the producer is not open, and with `InvalidBatch(TooLarge)`
-  when the refusal is `BatchTooLarge`, because the batch is larger than `max_batch_bytes`; the
-  producer then stays open. A client MUST track the window its producer holds: each credit request
+  the batch is not sent. When the refusal is `ProducerEnded`, the attachment is closed or ending, and
+  P-8 says what becomes of the batch. When it is `BatchTooLarge`, because the batch is larger than
+  `max_batch_bytes`, a client MUST report the batch as not admitted with `InvalidBatch(TooLarge)`;
+  the producer then stays open. A client MUST track the window its producer holds: each credit request
   takes one of the granted batches and its bytes of the granted bytes from the moment it is sent,
   and keeps them through its batch until the batch's outcome is read, or until the credit is not
   granted. It MUST NOT ask for credit beyond the window, or send a batch without granted credit or
@@ -777,13 +781,16 @@ remain the schema the ingestor declares; a payload field cannot replace the auth
   `ProtocolViolated`.
 - **P-5.** A client MUST expect exactly one `SubmissionOutcome` per batch and MUST NOT report
   completion before `Completed` arrives; transport receipt is not an outcome. It MAY send a batch
-  again only when its outcome is `NotAdmitted` with `Suspended` or `Busy`, only while admission is
-  open, and only after the ingestor's declared backoff, which starts at `retry_backoff` and doubles
-  up to `retry_max_backoff`; that outcome released the batch's credit, so it MUST ask for credit
-  again before it sends the batch again. It MUST NOT send again, by itself, a batch whose outcome is
-  `ProcessingFailed` or `OutcomeUnknown`, or one refused for any other reason. A batch sent again
-  follows every batch sent since, so a client that needs submission order MUST NOT have more than
-  one batch outstanding.
+  again only when its outcome is `NotAdmitted` with `Suspended`, `Busy`, `Draining` or
+  `ProducerEnded`, which refuse the batch for the attachment's sake and not for its own. After
+  `Suspended`, `Busy` or `Draining` it sends the batch again on the same attachment only while
+  admission is open, and only after the ingestor's declared backoff, which starts at `retry_backoff`
+  and doubles up to `retry_max_backoff`. After `ProducerEnded`, and whenever the attachment ends
+  first, it sends the batch only on the producer's next attachment (P-8). The refusal released the
+  batch's credit, so a client MUST ask for credit again before it sends the batch again. It MUST NOT
+  send again, by itself, a batch whose outcome is `ProcessingFailed` or `OutcomeUnknown`, or one
+  refused as `InvalidBatch` or `CreditExceeded`. A batch sent again follows every batch sent since,
+  so a client that needs submission order MUST NOT have more than one batch outstanding.
 - **P-6.** A client MUST stop sending new batches while the newest `ProducerAdmissionChanged` says
   `Suspended`. Admission changes are coalesced, so it MUST NOT expect every intermediate state. It
   MUST treat `ProducerEnded` as the last frame about the producer, every batch of which has already
@@ -804,7 +811,18 @@ remain the schema the ingestor declares; a payload field cannot replace the auth
   producer MAY open a new attachment on a new exchange only after its `START` generation, endpoint
   contract, fields, policy and grant match the original description. The new open uses a fresh
   request identity. A changed contract or generation, a removed or stopped endpoint, or a schema
-  mismatch requires an explicit new producer. A temporary capacity or owner refusal MAY be sent
+  mismatch requires an explicit new producer.
+
+  The server holds nothing of a batch the client never sent, of one whose credit was not granted, and
+  of one refused as `Suspended`, `Busy`, `Draining` or `ProducerEnded`. When the attachment of such a
+  batch ends, a client that retains the producer MUST keep the batch with it, ask for credit for it
+  on the next attachment and send it there. It MUST restore the producer for that batch without
+  waiting for another call of the application, and MUST pace its attempts. It MUST report the batch
+  as not admitted with `ProducerEnded` once the producer itself ended, because it was closed or
+  dropped or requires an explicit new producer, or when it knows no server to open a session on. A
+  client that does not retain its producers MUST report it so when the attachment ends.
+
+  A temporary capacity or owner refusal of an open MAY be sent
   again on the same session once its wait ends ([Refused Opens](#refused-opens)).
   `EndpointUnavailable` while the serving node establishes its process-start catch-up proof, or
   while the node executing the ingestor has not installed it again after a restart, is such a
@@ -1349,8 +1367,10 @@ stateDiagram-v2
     Open --> Closing: CloseIngestorRequest sent
     Suspended --> Closing: CloseIngestorRequest sent
     Closing --> Closed: every outcome, then the close reply
-    Open --> Ended: every outcome, then ProducerEnded
-    Suspended --> Ended: every outcome, then ProducerEnded
+    Open --> Ended: every outcome, then ProducerEnded for good
+    Suspended --> Ended: every outcome, then ProducerEnded for good
+    Open --> Interrupted: relocated, shutting down or owner lost
+    Suspended --> Interrupted: relocated, shutting down or owner lost
     Open --> Interrupted: session lost; sent batches unknown
     Suspended --> Interrupted: session lost; sent batches unknown
     Interrupted --> Restoring: new exchange, fresh open
@@ -1372,9 +1392,14 @@ stateDiagram-v2
     [*] --> AwaitingWindow
     AwaitingWindow --> AwaitingCredit: window share taken, ProducerCreditRequest sent
     AwaitingCredit --> Sent: ProducerCreditGranted, frame written naming the credit
-    AwaitingCredit --> Resolved: ProducerCreditNotGranted, or session lost; the batch was not sent
-    Sent --> Retrying: NotAdmitted Suspended or Busy
+    AwaitingCredit --> Resolved: ProducerCreditNotGranted as BatchTooLarge; the batch was not sent
+    AwaitingCredit --> Kept: attachment ended; the batch was not sent
+    Sent --> Retrying: NotAdmitted Suspended, Busy or Draining
+    Sent --> Kept: NotAdmitted ProducerEnded
     Retrying --> AwaitingCredit: backoff elapsed, admission open, credit asked again
+    Retrying --> Kept: attachment ended
+    Kept --> AwaitingCredit: producer attached again, credit asked there
+    Kept --> Resolved: producer ended; not admitted
     Sent --> Resolved: any other outcome
     Sent --> Unknown: session lost
     Resolved --> [*]: outcome read, window share returned
@@ -1423,7 +1448,7 @@ beside the probes and the representation properties.
 | S-7, S-8 | In `client_wire_failures.feature`: `A reconnected native client restores acknowledged subscriptions`, `A native client deletes a subscription its lost session held and opens the name again`, `A native client ends the restoration of a subscription whose relay was <change> while it was disconnected`, `A native client opens again a subscription whose restoration the server refused for now`, and `A native client keeps a subscription active while it receives a row that fills most of a frame`; `Subscription restoration and typed transaction inspection survive the same leader loss` in `client_wire_qualification.feature`; `The CLI reports the end of a subscription whose relay was dropped while it reconnected` in `cli_session.feature`; `Web console restores a relay tab after its transaction finished while it reconnected`, `Web console restores a relay tab before it attaches its open transaction again`, and `Web console bounds a busy relay tab and keeps its REPL responsive` in `plexus_repl.feature`; `deleting_while_creation_is_in_flight_drains_its_late_success_before_name_reuse`, `cancelling_an_in_flight_restore_cleans_up_its_late_success`, `a_refused_restoration_is_repeated_after_a_growing_delay`, `deleting_a_subscription_whose_restoration_was_refused_needs_no_server`, `a_restoration_expects_the_schema_its_replaced_generation_announced`, `a_restoration_refused_because_its_relay_is_gone_ends_the_subscription_as_removed`, `a_restoration_refused_because_its_relay_changed_ends_the_subscription_as_changed`, `a_restore_attempt_requests_the_schema_its_replaced_generation_announced`, `a_restoration_refused_for_good_ends_the_subscription_once_after_its_gap`, `a_restoration_its_caller_deleted_ends_nothing`, the Shuttle check `shuttle_a_restoration_ended_for_good_racing_a_deletion_releases_the_name`, `a_subscription_requested_on_a_closed_session_opens_on_a_new_session`, `one_subscription_overflow_preserves_other_subscription_events`, `each_subscription_retains_a_frame_of_the_frame_limit_and_overflows_alone_past_it`, `a_subscription_past_the_exchange_allowance_overflows_without_evicting_full_subscriptions`, and `a_row_frame_filled_to_the_frame_limit_reaches_an_active_subscription`; `a_subscription_is_refused_by_what_the_committed_state_lacks_once_its_node_caught_up` and `a_restoration_expecting_another_schema_than_its_relay_announces_is_refused_as_changed` in the session service; the `client_subscribe_restoring.nxcm` and `server_subscription_refused.nxsm` conformance frames |
 | R-1 to R-5 | `A <runtime> client round-trips an operation, typed rows, an error and a closure` in `client_conformance.feature` for every runtime; `a_batch_round_trips_every_cell_kind_at_its_bounds`, `cells_must_follow_their_fields`, `branch_identity_must_match_the_schema`, and `lists_must_follow_their_element_type_and_length`; `a_batch_that_does_not_conform_to_its_schema_is_a_protocol_failure` in the binding |
 | K-1 to K-5 | `A domain clock attachment reply precedes its frames, a detach reply follows them, and a transaction refuses both` in `session_protocol.feature`; the state, tick, and client pacing outlines in `domain_clock_attachment.feature`; the owner-loss case in `domain_clock_contract.feature`; `The CLI follows a domain clock across a cluster restart` in `cli_session.feature`; `A <runtime> client reads the running domain clock it attached to before its ticks and keeps its generations apart` in `client_conformance.feature` for every binding host; `an_attach_answers_once_its_node_has_installed_the_committed_domains`, `an_ended_exchange_interrupts_its_attachments_until_a_new_exchange_attaches_them`, `an_attached_clock_is_attached_again_on_a_new_session_and_reports_its_clock`, `a_refused_clock_restoration_is_repeated_on_the_same_session`, `a_clock_restoration_answered_already_attached_follows_the_new_session`, `a_clock_restoration_that_reaches_no_server_is_tried_again_by_the_next_read`, `an_attachment_moved_before_its_old_session_ends_keeps_the_tick_it_reported`, `a_detach_sent_while_a_refused_restoration_waits_releases_the_clock_for_good`, `a_detach_the_old_session_answers_during_a_reconnect_stays_released_on_the_new_session`, `a_restoration_left_unanswered_past_the_request_timeout_wakes_the_waiting_reader`, `a_detach_refused_during_a_reconnect_leaves_the_clock_restored_on_the_new_session`, `a_clock_attached_while_a_reconnect_opens_its_exchange_is_attached_again_on_it`, `an_attachment_moved_while_its_exchange_holds_it_keeps_the_tick_of_an_unchanged_clock`, `a_detach_waits_for_the_attaches_decided_before_it_and_holds_off_later_ones`, `ticks_coalesce_per_domain_and_follow_their_generations_state`, `a_read_returns_an_unread_interruption_before_it_restores`, the Shuttle checks `shuttle_a_detach_racing_a_restoration_leaves_no_attachment_of_its_clock` and `shuttle_a_reader_racing_the_end_of_its_session_reads_the_interruption_before_restoring`, and the `server_domain_clock_ticked.nxsm` and `server_domain_clock_attach_refused.nxsm` conformance frames |
-| P-1 to P-8 | Every scenario of `client_ingestors.feature` and of `client_ingestor_process_faults.feature`, including the socket loss, full restart, relocation, and forwarding node death cases retaining one producer; `a_lost_exchange_leaves_sent_batches_unknown_and_restores_the_producer`, `a_batch_waiting_for_admission_when_the_session_ends_is_definitely_unsent`, `a_new_domain_generation_requires_a_new_producer_open`, and `closing_a_producer_during_restoration_releases_its_late_open` in `nervix-client-core`; `every_open_refusal_round_trips`, `every_submission_outcome_round_trips`, `producer_events_round_trip_and_name_no_request`, and `the_largest_submitted_batch_fits_a_frame_and_one_byte_more_does_not` in `nervix-client-wire`; the `client_open_ingestor.nxcm`, `client_submit_batch.nxcm`, `server_ingestor_opened.nxsm`, `server_submission_*.nxsm`, and `server_producer_*.nxsm` conformance frames |
+| P-1 to P-8 | Every scenario of `client_ingestors.feature` and of `client_ingestor_process_faults.feature`, including the socket loss, full restart, relocation, and forwarding node death cases retaining one producer; `a_lost_exchange_leaves_sent_batches_unknown_and_restores_the_producer`, `a_batch_waiting_for_admission_follows_its_producer_to_the_next_session`, `a_batch_waiting_for_credit_follows_its_producer_to_the_next_session`, `a_sent_batch_its_ending_attachment_refused_is_sent_on_the_next_one`, `an_unsent_batch_ends_not_admitted_once_its_producer_needs_a_new_open`, `an_unsent_batch_waits_for_a_server_that_is_gone_for_a_while`, `a_new_domain_generation_requires_a_new_producer_open`, and `closing_a_producer_during_restoration_releases_its_late_open` in `nervix-client-core`; `every_open_refusal_round_trips`, `every_submission_outcome_round_trips`, `producer_events_round_trip_and_name_no_request`, and `the_largest_submitted_batch_fits_a_frame_and_one_byte_more_does_not` in `nervix-client-wire`; the `client_open_ingestor.nxcm`, `client_submit_batch.nxcm`, `server_ingestor_opened.nxsm`, `server_submission_*.nxsm`, and `server_producer_*.nxsm` conformance frames |
 | E-1 to E-6 (emitter consumers) | The saturated producer and concurrent consumer and clock restart, generation change, and emitter relocation cases in `client_emitters.feature`; `a_consumer_reports_a_gap_then_reads_through_a_fresh_attachment`, `an_ended_consumer_attachment_reopens_when_its_contract_is_unchanged`, `a_changed_consumer_contract_or_generation_requires_a_new_open`, `temporary_consumer_capacity_refusal_retries_the_same_desired_contract`, `a_delivery_from_a_lost_exchange_cannot_ack_a_replacement`, `a_settlement_sent_before_the_session_lost_its_answer_is_unknown`, `a_read_whose_caller_stopped_waiting_is_taken_over_by_the_next_read`, `a_close_whose_caller_stopped_waiting_still_releases_the_attachment`, and `closing_during_restoration_releases_the_late_attachment` in `nervix-client-core`; `consumer_replies_round_trip_with_retained_arrow_body` and the `server_emitter_opened.nxsm` conformance frame in `nervix-client-wire` |
 | RO-1 to RO-5 | In `client_restoration_announcements.feature`: `A consumer refused while its emitter is installed again reads again soon after the emitter runs on <cluster_size> nodes`, `A producer refused while its ingestor is installed again sends again soon after the ingestor runs on <cluster_size> nodes`, `A subscription whose serving node stops is active again on another node soon after` and `A subscription refused while its client's transaction is open is active again soon after the transaction ends on <cluster_size> nodes`; the client core's `an_announced_refusal_is_sent_again_only_when_the_server_announces_it`, `announcements_between_the_refusal_and_the_wait_cost_one_more_attempt`, `a_restoration_refused_in_a_transaction_is_sent_again_when_the_transaction_ends`, `a_restoration_rejected_for_too_many_requests_is_sent_again_once_one_is_answered`, `deleting_a_subscription_whose_restoration_waits_for_an_announcement_leaves_no_waiter`, `a_declared_retry_ends_at_once_when_the_subscription_is_deleted`, `a_restoration_waiting_for_an_announcement_stops_when_its_exchange_ends`, `a_clock_restoration_refused_in_a_transaction_attaches_again_when_it_ends`, the announced, early-announcement, closed-handle and too-many-requests producer and consumer cases, and the mapping tests of `restoration.rs`; the Shuttle checks `shuttle_an_announcement_racing_the_refusal_ends_the_restorations_wait`, `shuttle_a_burst_of_announcements_costs_one_more_attempt` and `shuttle_deleting_a_subscription_whose_restoration_waits_leaves_no_waiter`; the `server_refused_open_available.nxsm`, `server_emitter_refused.nxsm`, `server_ingestor_refused.nxsm` and `server_subscription_refused.nxsm` conformance frames; every host suite's restoration cases, which read the typed wait |
 | U-1 to U-6 | `An upload stream the protocol does not allow is refused with a typed failure and admits nothing` in `session_protocol.feature`; in `resource_describe.feature`, `An incomplete upload does not admit content or consume its identity`, `Upload retry reports one assigned version`, `An upload whose installing call loses its reply reports its one assigned version`, `Upload retry after leader change reports the assigned version`, `A leader resumes an upload whose publication it refused from its own installed copy`, and `An uncertain upload completes once across installation and leader change`; `A <runtime> client distinguishes an upload identity conflict from its completed retry` in `client_conformance.feature` and the `upload_*.nxum` and `upload_*.nxur` corpus frames; the host suites' cluster-tier upload tests, Python's `test_an_upload_completes_again_under_its_identity_and_refuses_another_archive`, the JVM suite's `anUploadCompletesAgainUnderItsIdentityAndRefusesAnotherArchive`, Ruby's `test_upload_identity_conflicts_are_typed_outcome_fields` and the C11 and C++17 suites' `test_b1_an_upload_completes_again_under_its_identity_and_refuses_another_archive`, each on one and three nodes; in `cli_session.feature`, `An uncertain CLI upload is recovered by repeating it under its upload identity` and `The CLI REPL refuses an upload inside a transaction and recovers an uncertain upload by running it again`; `a_lost_upload_reply_retries_with_the_same_identity_and_archive`, `an_upload_redirect_keeps_its_identity_and_archive`, `malformed_upload_replies_are_rejected_by_their_correlations`, `a_handle_sends_the_identities_an_earlier_run_reported`, `a_cancelled_upload_the_server_received_is_uncertain_under_its_identity` and `an_upload_is_refused_while_the_session_holds_a_transaction` |

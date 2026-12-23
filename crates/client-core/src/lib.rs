@@ -38,6 +38,7 @@ mod exchange;
 mod leader_retry;
 mod outcome;
 mod producer;
+mod recovery_turns;
 mod refused_opens;
 mod restoration;
 mod restore;

@@ -1362,11 +1362,14 @@ published to its error relay, and a row that is rethrown or that no arm handles 
 acknowledged, so its batch fails processing as `rejected`. The other rows of the batch are processed
 either way.
 
-Only `suspended` and `busy` are temporary: sending the same batch again on the same producer may
-succeed, and the Rust client does so on the declared backoff. Every other outcome is final for that
-attempt. Nervix never replays a batch that failed or whose outcome is unknown; replaying it is the
-application's decision, and it may duplicate the batch's effects. The application therefore keeps
-its replayable source data until a batch completes.
+`suspended`, `busy`, `draining` and `producer ended` refuse a batch for the producer's sake, not for
+its own, so sending the same batch again can succeed and repeats nothing. The client libraries do it
+themselves: on the declared backoff while the producer stays attached, and otherwise once it is
+attached again, for which they reopen a lost session. An application sees `producer ended` only when
+its producer itself ended. `invalid batch` and `credit exceeded` are final for the batch. Nervix never
+replays a batch that failed or whose outcome is unknown; replaying it is the application's decision,
+and it may duplicate the batch's effects. The application therefore keeps its replayable source data
+until a batch completes.
 
 ### Producers
 
@@ -1411,8 +1414,8 @@ An ended producer's queued batches are refused as `producer ended`, and its admi
 acknowledgement is unresolved have an unknown outcome. That holds when the node that executes the
 ingestor dies or stops answering, too: the node that forwards a producer's batches to it clears each
 batch before it may be admitted, so after the loss it refuses every batch it never cleared as
-`producer ended`, and only the cleared ones have an unknown outcome with cause `owner_lost`. A new
-producer can be opened as soon as the ingestor runs again. An alteration that keeps the contract, such as one that changes only a route's
+`producer ended`, and only the cleared ones have an unknown outcome with cause `owner_lost`. A
+producer can be attached again as soon as the ingestor runs again. An alteration that keeps the contract, such as one that changes only a route's
 `FLUSH`, suspends admission for its hold and reopens it afterwards with every producer attached. A
 planned ownership handoff stops intake for good on the former owner: batches that arrive are
 refused as `draining`, admitted ones complete there, and its producers end as `relocated` once the
