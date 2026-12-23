@@ -30,17 +30,15 @@ impl Runtime {
     /// Apply a changed share before a scheduled owner resumes. A new owner has no local view yet;
     /// an existing owner publishes its removals after the registry has been persisted.
     ///
-    /// A resting owner evicts nothing: the partition's next owner starts from a copy that names
-    /// every branch here. If the move is given up, the next maintenance pass trims to the new
-    /// share.
+    /// An owner that rests for a move evicts nothing, also when it was built again meanwhile: the
+    /// partition's next owner starts from a copy that names every branch here. If the move is given
+    /// up, the next maintenance pass trims to the new share.
     fn enforce_installed_partition_limit(
         &self,
         owner: &mut ParametrizerPartition,
         service: Option<&Arc<ParametrizerPartitionService>>,
     ) -> error_stack::Result<(), BranchOwnershipError> {
-        if let Some(service) = service
-            && service.freeze.is_copied()
-        {
+        if OwnershipHandoffFreezeState::of_unit(self, partition_key(&owner.subject)).is_copied() {
             return Ok(());
         }
         let Some(publication) = owner.trim_to_limit(None) else {

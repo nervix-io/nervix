@@ -400,11 +400,31 @@ impl PlannedMove {
             .await
     }
 
-    /// Holds the moving partition and copies its registry, as the leader of the move asks this node
-    /// to. Returns what `node-2` will start from.
-    async fn copy(&self) -> Registry {
-        let unit = NodeUnitRef::new(self.entity(), self.moving);
-        let targets = EntityGateTargets::Units(vec![unit.clone()]);
+    /// Installs a revision that lowers the branch limit of `by_tenant` to one and moves nothing.
+    async fn lower_the_limit(&self) {
+        let lowered = Declaration {
+            max_branches: NonZeroU64::MIN,
+            ..self.declaration
+        };
+        self.runtime
+            .install_parametrizer_partitions(
+                &domain("default"),
+                &ExecutionRevision::from_scheduled(&lowered.schedule(None))
+                    .expect("the lowered limit forms a complete revision"),
+                &named("node-1"),
+            )
+            .await
+            .expect("the node installs the lowered limit");
+    }
+
+    /// The unit the move takes.
+    fn unit(&self) -> NodeUnitRef {
+        NodeUnitRef::new(self.entity(), self.moving)
+    }
+
+    /// Holds the moving partition, as the leader of the move asks this node to first.
+    async fn hold(&self) {
+        let targets = EntityGateTargets::Units(vec![self.unit()]);
         self.runtime
             .engage_entity_gate_operation(
                 &self.coordination,
@@ -432,9 +452,15 @@ impl PlannedMove {
                 .is_drained(),
             "no relay feeds a parametrizer, so its hold has nothing to wait for"
         );
+    }
+
+    /// Holds the moving partition and copies its registry, as the leader of the move asks this node
+    /// to. Returns what `node-2` will start from.
+    async fn copy(&self) -> Registry {
+        self.hold().await;
         let base = OwnershipFingerprints::of(&self.declaration.schedule(None))
             .expect("the installed schedule has ownership fingerprints")
-            .base(&unit);
+            .base(&self.unit());
         self.runtime
             .capture_selected_ownership_handoff_state(
                 &self.coordination,
@@ -1157,6 +1183,100 @@ async fn a_claim_changes_nothing_at_an_owner_that_was_replaced_while_it_waited()
     );
 }
 
+/// The copy can wait for the owner's lock as well, while the node builds the domain again. The
+/// owner it then reaches does not know what the one in its place decided, so the move fails.
+#[nervix_primitives::test]
+async fn a_move_copies_no_owner_that_was_replaced_while_the_copy_waited() {
+    let planned = PlannedMove::of(Declaration::of(Partitions::One), Unit::SINGLE).await;
+    let replaced = planned.partition(planned.moving);
+    planned.hold().await;
+
+    let default = domain("default");
+    let entity = planned.entity();
+    let deciding = replaced.service.owner.lock().await;
+    let mut copying = pin!(planned.runtime.copy_parametrizer_partition_for_move(
+        &planned.coordination,
+        &default,
+        &entity,
+        planned.moving,
+    ));
+    assert!(
+        poll!(copying.as_mut()).is_pending(),
+        "the copy waits for the owner"
+    );
+    let next = ParametrizerPartitionService::new(
+        planned.subject(planned.moving),
+        Some(ParametrizerPartition::new(
+            planned.subject(planned.moving),
+            nonzero_capacity(1),
+            WAIT,
+            Vec::new(),
+            BranchRegistry::new(),
+        )),
+        named("node-1"),
+        replaced.service.partitioning,
+        planned.runtime.next_branch_place_request(),
+        replaced.service.freeze.clone(),
+    );
+    planned.runtime.install_partition_service(&next);
+    drop(deciding);
+
+    let refused = timeout(WAIT, copying)
+        .await
+        .expect("the copy is answered once it has the owner")
+        .expect_err("a move starts from no owner that this node replaced");
+    assert!(
+        matches!(refused.current_context(), BranchOwnershipError::Unavailable),
+        "the move fails and can be tried again: {refused:#}"
+    );
+    assert!(
+        !next.freeze.is_copied(),
+        "the owner in its place goes on deciding"
+    );
+}
+
+/// A node that cannot install a revision piece by piece builds the domain again. An owner that was
+/// built again during a move rests like the one before it, and a lower share of the branch limit
+/// evicts nothing.
+#[nervix_primitives::test]
+async fn an_owner_that_was_built_again_rests_until_the_move_ends() {
+    let planned = PlannedMove::of(Declaration::of(Partitions::One), Unit::SINGLE).await;
+    for (name, accepted_at) in [("warm", at(1)), ("acme", at(2))] {
+        planned
+            .place(&tenant(name), accepted_at)
+            .await
+            .expect("the owner places a key before the move");
+    }
+    let copied = planned.copy().await;
+    planned
+        .runtime
+        .stop_parametrizer_partition_services(&domain("default"))
+        .await;
+    planned.lower_the_limit().await;
+
+    let rebuilt = planned.partition(planned.moving);
+    let globex = tenant("globex");
+    let mut placing = pin!(planned.place(&globex, at(3)));
+    let answered = poll!(placing.as_mut());
+    assert_eq!(
+        Registry::of(&rebuilt).await,
+        copied,
+        "an owner that was built again decides nothing while the move goes on"
+    );
+    assert!(answered.is_pending(), "the key waits until the move ends");
+
+    planned.give_up().await;
+    timeout(WAIT, placing)
+        .await
+        .expect("the end of the move wakes the waiting key")
+        .expect("the owner that stays places the key");
+    let decided = Registry::of(&rebuilt).await;
+    assert!(
+        decided.names(&globex) && decided.branches.len() == 1,
+        "the owner that stays enforces its lowered share: {decided:?}"
+    );
+}
+
 /// The next owner would bring an expired branch back without its state, so a branch that becomes
 /// idle after the copy stays until the move ends.
 #[nervix_primitives::test]
@@ -1222,8 +1342,7 @@ async fn a_partition_expires_no_branch_once_its_registry_was_copied_for_a_move()
 /// lower share of the branch limit evicts nothing until the move ends.
 #[nervix_primitives::test]
 async fn a_partition_evicts_no_branch_once_its_registry_was_copied_for_a_move() {
-    let declaration = Declaration::of(Partitions::One);
-    let planned = PlannedMove::of(declaration, Unit::SINGLE).await;
+    let planned = PlannedMove::of(Declaration::of(Partitions::One), Unit::SINGLE).await;
     let partition = planned.partition(planned.moving);
     for (name, accepted_at) in [("warm", at(1)), ("acme", at(2))] {
         planned
@@ -1233,20 +1352,7 @@ async fn a_partition_evicts_no_branch_once_its_registry_was_copied_for_a_move() 
     }
     let copied = planned.copy().await;
 
-    let lowered = Declaration {
-        max_branches: NonZeroU64::MIN,
-        ..declaration
-    };
-    planned
-        .runtime
-        .install_parametrizer_partitions(
-            &domain("default"),
-            &ExecutionRevision::from_scheduled(&lowered.schedule(None))
-                .expect("the lowered limit forms a complete revision"),
-            &named("node-1"),
-        )
-        .await
-        .expect("the node installs the lowered limit");
+    planned.lower_the_limit().await;
     assert_eq!(
         Registry::of(&partition).await,
         copied,

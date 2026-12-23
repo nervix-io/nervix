@@ -2053,10 +2053,13 @@ the owner exactly as it was.
 The rest begins with the copy. The copy is taken under the owner's lock, so it names every decision
 made before it, one in progress included, and in the same step it marks the unit as copied in the
 freeze the hold put on it. The release of the hold lifts the freeze and that mark with it, so the
-rest needs no end of its own, and a copy that is asked for twice changes nothing. Every decision
-locks the owner first and learns there whether the owner decides, rests, or was replaced while the
-question waited. An owner that was replaced decides nothing either: nobody would ask for its answer
-again.
+rest needs no end of its own, and a copy that is asked for twice changes nothing. The freeze
+outlives the owner, so an owner that the node builds again during the move rests as well.
+
+Every decision locks the owner first and learns there whether the owner decides, rests, or was
+replaced while the question waited. An owner that was replaced decides nothing either, because
+nobody would ask for its answer again. No move copies it, because it does not know what the owner in
+its place decided.
 
 A resting owner answers a question with `NotReady`, naming the unit that moves and the node that
 runs it. Whoever asked keeps what it holds and asks again once the move ended:

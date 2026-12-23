@@ -34,33 +34,34 @@ use super::*;
 pub(super) enum OwnerReadiness<'service> {
     /// The owner decides. Until it is dropped nothing else is decided about the partition, and no
     /// move copies its registry.
-    Decides(DecidingOwner<'service>),
+    Decides(InstalledOwner<'service>),
     /// A move copied the registry and has not ended, so the owner rests.
     Rests,
     /// This node holds no owner of the partition, or replaced the one the question came for.
     NotOwner,
 }
 
-/// A partition's owner for as long as it decides.
-pub(super) struct DecidingOwner<'service> {
+/// The owner that this node's service of a partition has. While this is held nobody else reaches
+/// it.
+pub(super) struct InstalledOwner<'service> {
     owner: MutexGuard<'service, Option<ParametrizerPartition>>,
 }
 
-impl Deref for DecidingOwner<'_> {
+impl Deref for InstalledOwner<'_> {
     type Target = ParametrizerPartition;
 
     fn deref(&self) -> &ParametrizerPartition {
         self.owner
             .as_ref()
-            .verified("only an owner that is present decides")
+            .verified("only a service that has an owner hands it out")
     }
 }
 
-impl DerefMut for DecidingOwner<'_> {
+impl DerefMut for InstalledOwner<'_> {
     fn deref_mut(&mut self) -> &mut ParametrizerPartition {
         self.owner
             .as_mut()
-            .verified("only an owner that is present decides")
+            .verified("only a service that has an owner hands it out")
     }
 }
 
@@ -166,8 +167,9 @@ impl ParametrizerPartitionService {
 }
 
 impl Runtime {
-    /// Waits for the decisions and the copy that came first, then says what a question that came
-    /// through `service` meets.
+    /// Waits for the decisions and the copy that came first, then returns the owner `service` has,
+    /// unless this node put another service in its place meanwhile. Nobody would ask for what a
+    /// replaced owner decides, and it does not know what the one in its place decided.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -176,28 +178,38 @@ impl Runtime {
                       owner of its partition"
         )
     )]
-    pub(super) async fn partition_owner_readiness<'service>(
+    async fn installed_partition_owner<'service>(
         &self,
         service: &'service ParametrizerPartitionService,
-    ) -> OwnerReadiness<'service> {
+    ) -> Option<InstalledOwner<'service>> {
         let owner = nervix_primitives::expect_lint!(
             nervix::sync_acquisition,
             "one partition owner lock puts every decision about its branches and the copy for a \
              move in one order",
             service.owner.lock().await,
         );
-        // While the question waited, a schedule may have given the partition to another owner. What
-        // the one it came for decided now, nobody would ask for again.
         let installed = self
             .branch_partition_service(&service.subject)
             .is_ok_and(|installed| std::ptr::eq(&*installed, service));
         if owner.is_none() || !installed {
-            return OwnerReadiness::NotOwner;
+            return None;
         }
+        Some(InstalledOwner { owner })
+    }
+
+    /// What a question that came through `service` meets once the decisions and the copy that came
+    /// first are done.
+    pub(super) async fn partition_owner_readiness<'service>(
+        &self,
+        service: &'service ParametrizerPartitionService,
+    ) -> OwnerReadiness<'service> {
+        let Some(owner) = self.installed_partition_owner(service).await else {
+            return OwnerReadiness::NotOwner;
+        };
         if service.freeze.is_copied() {
             return OwnerReadiness::Rests;
         }
-        OwnerReadiness::Decides(DecidingOwner { owner })
+        OwnerReadiness::Decides(owner)
     }
 
     /// The owner that answers a place or a report that came through `service`, or why this node
@@ -205,7 +217,7 @@ impl Runtime {
     pub(super) async fn partition_owner_for_request<'service>(
         &self,
         service: &'service ParametrizerPartitionService,
-    ) -> Result<DecidingOwner<'service>, RemoteOperationFailure> {
+    ) -> Result<InstalledOwner<'service>, RemoteOperationFailure> {
         match self.partition_owner_readiness(service).await {
             OwnerReadiness::Decides(owner) => Ok(owner),
             OwnerReadiness::Rests => Err(service.resting_refusal()),
@@ -237,14 +249,13 @@ impl Runtime {
             Some(service) => service.value().clone(),
             None => return Err(Report::new(BranchOwnershipError::Unavailable)),
         };
-        let owner = service.owner.lock().await;
-        let Some(owner) = owner.as_ref() else {
+        let Some(owner) = self.installed_partition_owner(&service).await else {
             return Err(Report::new(BranchOwnershipError::Unavailable));
         };
         if !service.freeze.mark_copied(coordination) {
             return Err(Report::new(BranchOwnershipError::MoveEnded));
         }
-        self.checkpoint_partition_registry(&key, owner)
+        self.checkpoint_partition_registry(&key, &owner)
     }
 
     /// Says how an asker stands to the move that kept the owner of a partition from deciding, or
@@ -337,6 +348,11 @@ impl Runtime {
     /// Puts one question to the owner of a partition through `ask`, and again after each move that
     /// kept the owner from deciding. The asker holds what it asks for until then, and gets back a
     /// refusal that has another reason than a move.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller passes its own place or activity report, which \
+                                   goes to the partition's owner again after each move")
+    )]
     pub(super) async fn ask_partition_owner<Answer, Asking>(
         &self,
         ask: impl Fn() -> Asking,
