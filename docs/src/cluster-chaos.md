@@ -84,7 +84,7 @@ Bolero obligation, and none of those discharges a suite.
 | `scripts/chaos/*-scenario.sh` | Each scenario's faults, observations and verdicts |
 | `label-probe.sh` | The [label probe](#the-label-probe) of the restart, recovery and follower-partition scenarios: its owners, edits, reads through every node and verdict |
 | `node-faults.sh`, `network-faults.sh`, `link-degradation.sh`, `link-ping-helper.sh`, `link-rate-helper.sh` | The fault primitives: process faults through Pumba and Docker, and one netem effect on a container's egress toward chosen addresses; partition plans, rules, effect matrices, preflight and healing; link degradation and its ICMP and transfer probes |
-| `storage-faults.sh` | The [storage stall](#storage-stalls): a filesystem of its own for each node's temporary files, its freeze and thaw with their proofs, the preflight that proves the stall on the worker, and its healing and release |
+| `storage-faults.sh` | The [storage stall](#storage-stalls): a filesystem of its own for each node's temporary files or node database, its freeze and thaw with their proofs, the preflight that proves the stall on the worker, and its healing and release |
 | `mixed-plan.sh`, `mixed-plan.jq` | Seeded plan generation, plan validation and default coverage |
 | `verify-*.sh` | The external verifiers: ledgers, the strict delivery verdict, load pacing, Docker events, and crash, pause, partition, degraded-link, recovery, restart, drain, state, repartition, state inspection, clock, mixed, endpoint, lifetimes, graceful-stop, correlator-comparison, database-failure, outward TLS, node-settings and diagnostic evidence |
 | `cluster-status-units.jq`, `ingestor-units.jq` | The units `SHOW CLUSTER STATUS` reports, with their owners, replicas and ownership transitions, and the units `DESCRIBE INGESTOR` reports, with their nodes, readiness and transient errors, as the [repartition](#repartition) scenario and its verifier read them |
@@ -105,9 +105,10 @@ Bolero obligation, and none of those discharges a suite.
 | `suite.sh`, `suites.json`, `suite-report.jq` | The suites: catalog, shard budgets, runs, verdict records, summaries and suite cleanup |
 | `compose.yaml`, `compose.diagnostic.yaml`, `compose.outward-tls.yaml`, `compose.node-settings.yaml`, `compose.database-failure.yaml`, `compose.consensus-failure.yaml`, `compose.iceberg-commit-drop.yaml` | The deployment, its diagnostic overlay, the outward TLS overlay of a three-node leader crash, the [node-settings](#node-setting-changes) overlay, the two [database-failure](#database-failure) overlays, and the [iceberg-commit-drop](#iceberg-commit-drop) overlay, which gives each node a staging filesystem of its own and starts the Iceberg destination |
 | `compose.acknowledgements.yaml`, `compose.crowded-relays.yaml` | The overlays that make one node small: node-2 for [acknowledgements](#acknowledgements), and node-3 for [crowded-relays](#crowded-relays) |
+| `compose.slow-replica.yaml` | The [slow-replica](#slow-replica) overlay, which gives each node's node database a filesystem of its own and keeps its consensus database and resource store on ordinary volumes |
 | `node-launch.sh` | The launcher a node-settings run starts every node through, which applies the settings the controller chose for that node's next process |
 | `compose.fresh-cluster.yaml`, `compose.fresh-cluster.diagnostic.yaml` | The second cluster that a [fresh-cluster restore](#restore-into-a-fresh-cluster) starts, and its diagnostic overlay |
-| `fixtures/` | The Plexus graphs, record generators, the WASM guest, the ONNX model and an explicit mixed plan |
+| `fixtures/` | The Plexus graphs, record generators, the WASM guests, the ONNX model and an explicit mixed plan |
 | `tests/` | The runner's self-tests |
 | `.github/workflows/chaos.yaml`; the `chaos-*` and `build-diagnostic` jobs of `.github/workflows/docker-build.yaml` | CI |
 
@@ -253,9 +254,11 @@ reference to one repository digest before shards start. A run builds and install
 | `fixtures/observed-handoff.plexus`, `fixtures/generate-observed-handoff.jq` | The [observed-handoff](#observed-handoff) domain's graph and its burst records: a Kafka reader with one instance for each of its topic's 32 partitions, and one record for every partition in each burst |
 | `fixtures/traded-keys.plexus`, `fixtures/generate-traded-keys.jq` | The graph and the burst readings of [traded-keys](#traded-keys) and [new-keys](#new-keys): a window over two readings of each customer under a parametrizer of four partitions, an emitter that delivers each reading to the topic partition numbered like the parametrizer partition its key lies in, and 192 customers for each source whose keys take every way between four and six partitions and lie evenly in twelve, a quarter of them early and the others late |
 | `fixtures/state-defaults.plexus`, `state-defaults-expected.jq` | The [state-defaults](#state-defaults) domain's graph, whose two junctions take the defaults of a materialized state no record reaches, and the two results each accepted reading must make |
+| `fixtures/slow-replica.plexus`, `slow-replica-expected.jq` | The [slow-replica](#slow-replica) domain's graph with the rules that place it and its one replica, and the result each accepted record must make. The records are those of `fixtures/generate-stateful.jq` |
 | `fixtures/crowded-relays.plexus`, `fixtures/generate-crowded-relays.jq` | The [crowded-relays](#crowded-relays) domain's graph and its burst records: sixteen relays that two Kafka sources write to and one emitter reads, and eight records of each source for every relay |
 | `fixtures/hostname-handover.plexus`, `fixtures/generate-hostname-handover.jq` | The graph each [hostname-handover](#hostname-handover) domain installs with its own hostnames, path, node and output topic, and the records of one client, which take turns over its routes and each name the node, the hostname and the path they are posted to |
 | `fixtures/wasm/processors/branch-counter.wat` | The stateful scenario's prebuilt WASM guest, in WebAssembly text |
+| `fixtures/wasm/processors/row-holder.wat` | The [slow-replica](#slow-replica) scenario's prebuilt WASM guest, in WebAssembly text |
 | `fixtures/restore-state.plexus` | The restore scenarios' padded guest: a Kafka ingestor with domain-owned offsets and a detached, parametrized WASM processor |
 | `fixtures/wasm/padded-state-wat.sh` | Writes the padded guest in WebAssembly text for a save size: each branch saves exactly that many pseudo-random bytes, restores only a save of that size, and emits nothing |
 | `fixtures/mixed-burst-loss-leader-peer.json` | An explicit one-step mixed-instability plan the soak suite runs |
@@ -269,13 +272,15 @@ The baseline graph has three parts:
 - the attached Kafka emitter `chaos_emitter`, which writes `chaos_output` with
   `MODE ACK PARALLEL MAX 16`
 
-The packaged server loads the guest's WebAssembly text directly, so a run needs no guest toolchain.
-The run uploads exactly that file with the packaged CLI's `UPLOAD RESOURCE` and records its SHA-256
-and size under `fixtures.wasm`. `just chaos-wasm-fixture` regenerates the module from the current
-guest ABI. The `nervix-wasm` package's `chaos_branch_counter` test, part of `just test` and run alone
-by `just test-chaos-wasm-fixture`, fails while the checked-in module differs from what the generator
-writes. The same test drives the module
-through the host to prove its per-branch counts and its restore from saved state.
+The packaged server loads a guest's WebAssembly text directly, so a run needs no guest toolchain.
+The run uploads exactly its scenario's file with the packaged CLI's `UPLOAD RESOURCE` and records its
+SHA-256 and size under `fixtures.wasm`. `just chaos-wasm-fixture` regenerates both modules from the
+current guest ABI. The `nervix-wasm` package's `chaos_branch_counter` and `chaos_row_holder` tests,
+part of `just test` and run alone by `just test-chaos-wasm-fixture`, fail while a checked-in module
+differs from what its generator writes. The same tests drive the modules through the host. They prove
+the counter's per-branch counts and its restore from saved state. They prove that the row holder
+decides nothing in the callback that hands it a row, and lets each row go once, in order, in its
+timeout callback or when it is flushed.
 
 The inferencer's model is a checked-in ONNX file, written by `scripts/train_simple_onnx.py`. The
 run uploads exactly that file as resource `chaos_running_model` and records its SHA-256 and size
@@ -319,9 +324,9 @@ A run needs a Linux Docker host with the following.
   `baseline`, `backup`, `backup-cycles`, `restore-fresh-cluster`, `restore-volume`,
   `stopped-intake`, `stopped-poll`, `alteration-handover`, `key-failures`,
   `correlator-comparison`, `window-result`, `paused-endpoint`, `stopped-requests`,
-  `crowded-relays`, `parameter-live`, `acknowledgements`, `inferencer-errors`, `state-defaults`
-  and `credential-renewal` mounts it into Pumba's container, after checking Pumba's version and
-  its access with a dry run.
+  `crowded-relays`, `parameter-live`, `acknowledgements`, `inferencer-errors`, `state-defaults`,
+  `slow-replica` and `credential-renewal` mounts it into Pumba's container, after checking Pumba's
+  version and its access with a dry run.
 - **Network fault support.** The partition, degraded-link, former-owner, backup-fault,
   restore-fault, graceful-stop, observed-handoff and hostname-handover scenarios, the
   `owner-partition` and `voter-partition` faults and mixed instability need a kernel that offers the
@@ -331,7 +336,8 @@ A run needs a Linux Docker host with the following.
     `sch_netem`. The repository's CI shards run on them, and their job loads those modules before it
     pulls the image and stops the shard there when the kernel cannot provide one.
 - **Storage fault support.** The [iceberg-commit-drop](#iceberg-commit-drop) scenario keeps each
-  node's temporary files on a filesystem of its own, an ext4 image in the run directory that a
+  node's temporary files on a filesystem of its own, and the [slow-replica](#slow-replica) scenario
+  each node's node database. The filesystem is an ext4 image in the run directory that a
   privileged container mounts through a loop device. It needs loop devices, privileged containers
   and shared mount propagation on the filesystem that holds the run directory, so the mount appears
   on the host and in the node that binds it. Each run proves the stall on the worker before it
@@ -503,7 +509,7 @@ take. Besides the scenarios the table names for it, [held-rows](#held-rows) take
 | `--max-backlog N`, `--min-throughput-pct N` | `degraded-links` | 1 to 1,000, default 200; 1 to 100, default 50 |
 | `--max-recovery-backlog N`, `--max-memory-bytes N`, `--max-pending N` | `degraded-links`, `mixed-instability` | 0 to `--max-backlog`, default 20; at least 1 MiB, default 1 GiB; at least 1, default 128 |
 | `--seed N`, `--duration D`, `--policy POLICY`, `--coverage LIST`, `--plan FILE` | `mixed-instability` | See [Mixed Instability](#mixed-instability) |
-| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `stopped-intake`, `stopped-poll`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `inferencer-errors`, `window-result`, `window-terminal`, `returning-branch`, `moved-branch`, `relocated-chain`, `observed-handoff`, `traded-keys`, `new-keys`, `paused-endpoint`, `stopped-requests`, `iceberg-commit-drop`, `state-defaults` and `crowded-relays` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
+| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `stopped-intake`, `stopped-poll`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `inferencer-errors`, `window-result`, `window-terminal`, `returning-branch`, `moved-branch`, `relocated-chain`, `observed-handoff`, `traded-keys`, `new-keys`, `paused-endpoint`, `stopped-requests`, `iceberg-commit-drop`, `state-defaults`, `slow-replica` and `crowded-relays` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
 
 `hostname-handover` takes `--expect-failure` as well; [its section](#hostname-handover) shows the
 command.
@@ -553,6 +559,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-new-keys` | The option rules of [new-keys](#new-keys), the partitions its late customers lie in, how it reads from the cluster status which partitions a drain moved, the order of its steps and where they end, and its verdict on new customers who wait for good |
 | `just test-chaos-iceberg-commit-drop` | The option rules of [iceberg-commit-drop](#iceberg-commit-drop), its record generator, where it places the emitter, its summaries of the endpoint's answers and of the drop's answer, when a run caught the commit, and its verdict on posts that were all answered 200 and on refused, unanswered, unrecorded and unexpected posts, missing and repeated records, a refused drop and a drop that discarded records. Also its catalog client against a stub catalog, and the argument rules of the storage stall, without Docker |
 | `just test-chaos-state-defaults` | The option rules of [state-defaults](#state-defaults), the results it expects from accepted readings, and its verdict on an exact ledger, on a graph that refused every batch or only those of one default, on a default that lost its number and on a result delivered twice |
+| `just test-chaos-slow-replica` | The option rules of [slow-replica](#slow-replica), its overlay, its graph and where each part runs, the results it expects, its readings of the checkpoints and of the hold, when a run held them as it means to, when the output has settled, and its verdict on an exact ledger and on rows the source sent again. Also the size rule of the storage stall |
 | `just test-chaos-crowded-relays` | The option rules of [crowded-relays](#crowded-relays), its record generator, its graph and where each part runs, its readings of the small server, when the output has settled, and its verdict on an exact delivery, on lost records with failed acknowledgements and on a record delivered twice |
 | `just test-chaos-hostname-handover` | The option rules of [hostname-handover](#hostname-handover), the graphs, plan, routes and records it derives, its client's routes mode against a stub endpoint, the revisions it reads from node logs, the runs that count as exercised, and its verdict on one clean switch, posts under way at the switch, a path of either owner outside its time, a gap, a release a connected node did not install, a record another domain took, a record lost, repeated or delivered although it was refused, an unanswered post and a refused statement |
 | `just verify-chaos-clock ARGS` | The clock verifier over retained observer transcripts |
@@ -1003,17 +1010,26 @@ node's writes inside the kernel, and a [full volume](#full-volumes) refuses them
 
 #### Storage Stalls
 
-A storage stall holds every write to one node's temporary files inside the kernel. It touches
-neither the node's process nor its image. `storage-faults.sh` owns it, and the
-[iceberg-commit-drop](#iceberg-commit-drop) scenario uses it.
+A storage stall holds every write to a part of one node's storage inside the kernel. It touches
+neither the node's process nor its image. `storage-faults.sh` owns it. The
+[iceberg-commit-drop](#iceberg-commit-drop) scenario stalls a node's temporary files, and the
+[slow-replica](#slow-replica) scenario a node's node database.
 
-**The filesystem.** Before the nodes start, each node gets a filesystem of its own, a 64 MiB ext4
-image in the run directory's `storage/`. A privileged helper of the pinned Ubuntu image mounts it
+**The filesystem.** Before the nodes start, each node gets a filesystem of its own, an ext4 image in
+the run directory's `storage/`. It holds 64 MiB unless the scenario asks for another size with
+`--size-mib`; slow-replica asks for 256. A privileged helper of the pinned Ubuntu image mounts it
 through a loop device with `noatime`. The helper binds `storage/` with shared propagation, so the
-mount appears on the host. The node binds the filesystem's `node` directory as its temporary
-directory, `--node-temp-directory`, where an Iceberg emitter stages its rows. The run reads the
-image's own user and gives it the `node` directory. The `probe` directory beside it belongs to the
-runner.
+mount appears on the host. The scenario's overlay decides what the node keeps in the filesystem's
+`node` directory:
+
+- its temporary directory, `--node-temp-directory`, where an Iceberg emitter stages its rows;
+- the directory of its node database, where a replica stores the checkpoints it receives. The
+  consensus database and the resource store lie below that directory, and the overlay keeps both on
+  ordinary volumes. While the filesystem is frozen, the node therefore still votes, answers and
+  serves resources, and only its node database stands still.
+
+The run reads the image's own user and gives it the `node` directory. The `probe` directory beside it
+belongs to the runner.
 
 **Freeze and thaw.** The helper freezes a node's filesystem with `fsfreeze`. From then on every
 write to it, a file's removal included, waits in the kernel, while reads go on. The freeze is
@@ -1137,6 +1153,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `stopped-requests` | 1 or 3 | None; twelve `STOP`s of the domain of an HTTP endpoint, each while every node decodes a request whose sender waits for its outcome, with a `START` after each but the last | 1 s, and one HTTP request after another from each of three senders | 1,000, 1,200 s |
 | `iceberg-commit-drop` | 1 or 3 | A [storage stall](#storage-stalls) of the Iceberg emitter's node, during which the catalog applies the commit of every record and `DROP EMITTER` follows | 1 s, and eight HTTP posts at once, each sent once and waiting for the table | 300, 1,200 s |
 | `state-defaults` | 3 | None; two junctions whose materialized-state defaults fill a `U8` and an `F32` field and leave a null, while no record of that state arrives | 1 s, and one burst load per source | 1,000, 1,200 s |
+| `slow-replica` | 3 | A [storage stall](#storage-stalls) of the node database of the node that keeps the one replica of a WASM processor's state, for 45 seconds, three times the `ACK TIMEOUT` of the source | 1 s, and three bursts of one source: before, during and after the stall | 1,000, 1,200 s |
 | `crowded-relays` | 3 | None; a server with 1 GiB of memory owns sixteen relays, and two sources on the other nodes send to all of them at once, while it has room for three deliveries at a time | 1 s, and one burst load of an acknowledged and an unacknowledged source | 180, 1,200 s |
 | `hostname-handover` | 3 | A follower isolated from the other nodes while two hostnames pass from one domain to another, one release and one claim each, and healed once both claims are answered | 1 s, and HTTP posts at up to 240 a second to the isolated node and 160 a second to the other two, each sent once | 1,000, 1,800 s |
 
@@ -5075,6 +5092,67 @@ observations, the counters before and after the run, the observers' transcripts 
 `results/state-defaults-progress.json` summarizes them. `just test-chaos-state-defaults` checks the
 option rules, the expected results and the verdict without Docker.
 
+### Slow Replica
+
+```bash
+just chaos run slow-replica --image nervix:al2023
+just chaos run slow-replica --image <image of the base revision> \
+    --expect-failure duplicate-records,changed-records,negative-acknowledgements
+```
+
+This is the chaos reproduction of [WASM State
+2](https://app.clickup.com/t/1k5v1m7969m), which [Conversions
+04](https://app.clickup.com/t/1k5v1m78hhd) repairs. A guest may keep a row for a while before it
+decides about it. The callback that handed it the row still ends with a
+[checkpoint](wasm-state.md#the-checkpoint), and the guest runs its next callback only once every
+replica has stored that checkpoint. So a replica that is slow to store it also keeps the guest from
+deciding. A branch used to report only the rows its guest had decided about. A row the guest still
+held stayed silent, its source's `ACK TIMEOUT` ran out and the source sent it again. The guest counted
+the row once more, and it arrived twice.
+
+**The graph.** `fixtures/slow-replica.plexus` runs in its own domain, `chaos_slow_replica`: a Kafka
+source in `MODE ACK PARALLEL` with an `ACK TIMEOUT` of 15 seconds, a relay, the WASM processor
+`chaos_slow_holder` and a Kafka emitter, all acknowledged. Two placement rules put every part on
+node-1 and the one replica of the processor's state on node-3. The guest,
+`fixtures/wasm/processors/row-holder.wat`, decides nothing about a row in the callback that hands it
+the row. It keeps the row, asks for a timeout after 200 milliseconds and lets the row go in that
+callback, with the number of rows its branch has let go so far.
+
+**The frozen node runs nothing.** Before the freeze the run moves the baseline's emitter from node-3
+to node-2 and waits until it runs there. A node saves the state of what it runs from the threads that
+serve its network, so a node that runs part of a graph falls silent while its database hangs, and the
+cluster loses it. [Node Memory 2: Save the list of branches and the running
+totals](https://app.clickup.com/t/1k5v1m7989v) records that defect. This scenario judges another one,
+so its frozen node only keeps copies.
+
+**The sequence.** The records of two branches alternate. Each branch first receives one row, and the
+run waits until both arrived and both checkpoints are complete. It then
+[freezes](#storage-stalls) the node database of node-3 and sends one more row to each branch. Both
+rows wait in the guest while their checkpoints wait for the replica. The run reads the checkpoints
+about every five seconds for 45 seconds. It then thaws the database, sends the remaining 20 rows
+and waits, for at most 180 seconds, until the source has confirmed every record and the output has
+stood still for three observations at least five seconds apart.
+
+**When a run judges something.** Every look at the hold must find both checkpoints stored by their
+owner, not confirmed by the replica and at the same revisions, with nothing delivered since the
+freeze. The looks must span the whole 45 seconds. The owner and the replica must be the same before
+and after, every node must count every other as a live member while the database is frozen, and
+node-3 must answer on all its listeners. A run that misses any of this ends as an observation
+failure and says nothing about the product.
+
+**The verdict.** `slow-replica-expected.jq` makes the one result each accepted record owes: the record
+with its own place in its branch as the count. A row that was sent twice raises the count of every
+later row, so a resend shows even where its duplicate does not. The [strict
+verdict](#the-strict-verdict) requires each result exactly once and no increase of a negative-outcome
+counter.
+
+**Evidence.** `slow-replica/` keeps where every part ran before and after, the checkpoints and the
+looks at the hold in `held.ndjson`, what each node said about the cluster in `members.ndjson`, the
+proofs of the freeze and the thaw, `exercise.json` with what the run did to the replica, the accepted,
+expected and observed records, the counters and `verdict.json`. `results/slow-replica-progress.json`
+summarizes them. `just test-chaos-slow-replica` checks the scenario without a cluster; it needs the
+Docker CLI's Compose plugin to render the overlay.
+
 ### Burst Loads
 
 `burst-load.sh` produces a backlog: every line of a fixture as one Kafka message, with one kcat
@@ -5277,7 +5355,7 @@ Two kinds of violation are handled differently:
   to one file per family of scenarios:
   - partitions: `results/partition-findings.ndjson`
   - the recovery, backup-fault, fresh-cluster restore, stateful, domain-time, mixed, graceful-stop,
-    stopped-intake, stopped-poll, stopped-requests, observed-handoff, state-defaults,
+    stopped-intake, stopped-poll, stopped-requests, observed-handoff, state-defaults, slow-replica,
     crowded-relays and node-settings scenarios:
     `results/recovery-findings.ndjson`
   - the hostname-handover scenario: `results/recovery-findings.ndjson` too
@@ -5378,12 +5456,12 @@ Each run writes bounded evidence under `ARTIFACTS/RUN_ID/`, by default `target/c
 | `traffic/` | Accepted input, observed output, every Kafka end-offset read, the output-boundary polls, consumer groups, load timestamps and producer results |
 | `results/` | The verdicts: the scenario's result and progress, the ledger, the output boundary, load pacing, container images, a diagnostic run's evidence verdict, `finding.json`, and the symptoms of a scenario whose verdict names them, `symptoms.json`. Also the verifier self-check's output, `verifier-self-test.txt`, and in a run of a suite the record it adopted, `verifier-self-check.json` |
 | `diagnostics/` | The live event recording and its bounds, container inspection, Compose logs (a fresh-cluster restore adds `fresh-compose-ps.json` and `fresh-compose.log` for its second project), the image-package and startup-status records, preflight and healing records, cleanup output. Also `verifier-self-test/`, the evidence of a [verifier self-check](#the-verifier-self-check) that did not pass or left something behind |
-| `backup/`, `backup-cycles/`, `backup-fault/`, `restore-fresh/`, `restore-fault/`, `restore-volume/`, `restarts/`, `crash/`, `pauses/`, `partitions/`, `degraded/`, `stale/`, `former-owner/`, `restart/`, `capability-roll/`, `parameter-return/`, `parameter-live/`, `prerequisite-refusal/`, `credential-renewal/`, `stateful/`, `domain-time/`, `graceful-stop/`, `stopped-intake/`, `stopped-poll/`, `observed-handoff/`, `traded-keys/`, `new-keys/`, `stopped-requests/`, `iceberg-commit-drop/`, `state-defaults/`, `crowded-relays/`, `mixed/` | Each scenario's own evidence, in catalog order: `restarts/` belongs to rolling restarts and `restart/` to cluster restarts |
+| `backup/`, `backup-cycles/`, `backup-fault/`, `restore-fresh/`, `restore-fault/`, `restore-volume/`, `restarts/`, `crash/`, `pauses/`, `partitions/`, `degraded/`, `stale/`, `former-owner/`, `restart/`, `capability-roll/`, `parameter-return/`, `parameter-live/`, `prerequisite-refusal/`, `credential-renewal/`, `stateful/`, `domain-time/`, `graceful-stop/`, `stopped-intake/`, `stopped-poll/`, `observed-handoff/`, `traded-keys/`, `new-keys/`, `stopped-requests/`, `iceberg-commit-drop/`, `state-defaults/`, `slow-replica/`, `crowded-relays/`, `mixed/` | Each scenario's own evidence, in catalog order: `restarts/` belongs to rolling restarts and `restart/` to cluster restarts |
 | `node-launch/` | A node-settings run's launch settings: each node's `settings.env` and every change to them in `changes.ndjson` |
 | `hostname-handover/` | A [hostname-handover](#hostname-handover) run's plan, routes, posts, answers, installed revisions and verdict |
 | `deadlock/` | A diagnostic run's per-node evidence files, their inspections and qualifications, in `node-N/` for the run's nodes and `fresh-N/` for a fresh-cluster restore's |
 | `tls/` | The run's certificates. The private keys are removed when the run ends |
-| `storage/` | The staging filesystems of an [iceberg-commit-drop](#iceberg-commit-drop) run, which cleanup unmounts and removes |
+| `storage/` | The nodes' own filesystems of an [iceberg-commit-drop](#iceberg-commit-drop) or [slow-replica](#slow-replica) run, which cleanup unmounts and removes |
 
 The manifest's `artifact_limits` record the bounds that keep a run directory small:
 
@@ -5611,7 +5689,7 @@ shards:
 | 8 | `stateful-1` 20; `stateful-1-cluster-restart` 22; `stateful-3` 20; `stateful-3-owner-crash` 20; `stopped-intake-3` 12; `hostname-handover` 12 |
 | 9 | `stateful-3-owner-pause` 20; `stateful-3-owner-partition` 25; `stateful-3-cluster-restart` 22; `domain-time-3-voter-partition` 25; `crowded-relays` 12 |
 | 10 | `backup-cycles-1` 10; `backup-cycles-3` 12; `restore-into-fresh-cluster` 12; `backup-under-owner-crash` 14; `restore-under-leader-crash` 12; `restore-under-owner-crash` 11; `restore-staging-volume` 11; `traded-keys` 12; `stopped-requests-3` 12 |
-| 11 | `backup-under-leader-crash` 14; `backup-under-partition` 15; `rolling-restart-during-backup-stream` 20; `restore-under-leader-partition` 20; `restore-reclamation-under-owner-crash` 19; `iceberg-commit-drop-3` 8 |
+| 11 | `backup-under-leader-crash` 14; `backup-under-partition` 15; `rolling-restart-during-backup-stream` 20; `restore-under-leader-partition` 20; `restore-reclamation-under-owner-crash` 19; `iceberg-commit-drop-3` 8; `slow-replica` 12 |
 | 12 | `endpoints-1` 10; `endpoints-1-cluster-restart` 12; `endpoints-3` 10; `endpoints-3-owner-crash`, `endpoints-3-owner-partition`, `endpoints-3-cluster-restart` 12 each; `repartition-group-claimant-crash` (`--partitioning inherited-group --fault claimant-crash`) 21; `database-failure-consensus-volume` (`--fault consensus-volume`) 20 |
 | 13 | `lifetimes-1` 20; `lifetimes-1-cluster-restart` 22; `lifetimes-3` 22; `repartition-inherited-holder-crash` (`--partitioning inherited --fault holder-crash`) 20; `returning-branch` 15 |
 | 14 | `lifetimes-3-owner-crash`, `lifetimes-3-owner-partition`, `lifetimes-3-cluster-restart` 25 each; `repartition-sequential-group-holder-crash` (`--partitioning inherited-group --growth sequential --fault holder-crash`) 23; `credential-renewal` 8 |
@@ -5726,6 +5804,12 @@ A few soak entries need explanation:
   every entry. The run against the image of the base revision took just over five, about three and a
   half of them the wait for sources that never settle there, so the budget holds either image. The
   first runs on the CI worker against the image of the fix measure it again.
+- **`slow-replica`.** The chaos reproduction of [WASM State
+  2](https://app.clickup.com/t/1k5v1m7969m), so a source that sends a row again while a WASM guest
+  still holds it cannot return unnoticed. It joins shard 11 with 12 minutes. On a developer worker
+  shared with other builds, the run against the image of the base revision took about three and a half
+  minutes without the verifier self-check, which a suite runs once for every entry. The first runs on
+  the CI worker against the image of the fix measure it again.
 - **`crowded-relays`.** The chaos reproduction of [Branch Ownership
   15](https://app.clickup.com/t/1k5v1m794td), so a small server whose deliveries wait for each other
   for good cannot return unnoticed. It joins shard 9, one of the lightest, with 12 minutes. On a
