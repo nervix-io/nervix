@@ -33,6 +33,20 @@ impl ParametrizerPartitionService {
         self.shows_table_of(owner) && owner.followers_are_current(news)
     }
 
+    /// Whether every step of a claim that `owner` took is settled, so that the other partition may
+    /// rely on it: it is stored, and this node's view and every follower `news` reaches know it.
+    ///
+    /// No view shows a step that is not stored, which [`Self::publish_table`] sees to, with one
+    /// exception: an owner whose registry a later owner's keeps out of the store goes on telling its
+    /// followers what it decides.
+    pub(super) fn claim_steps_are_settled(
+        &self,
+        owner: &ParametrizerPartition,
+        news: &impl FollowerNews,
+    ) -> bool {
+        owner.last_save == RegistrySave::Stored && self.table_is_current(owner, news)
+    }
+
     /// Bring this node's view, and every follower `news` reaches, to the table of `owner`. `change`
     /// is the decision the caller just took, or nothing when it only repairs what somebody missed.
     ///

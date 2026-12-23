@@ -418,13 +418,18 @@ async fn a_replaced_partition_answers_no_claim_of_its_keys() {
     {
         let mut owner = service.owner.lock().await;
         let owner = owner.as_mut().expect("the node owns the partition");
-        owner.transition = Some(UnitPartitionTransition {
-            parametrizer: service.subject.parametrizer.clone(),
-            epoch: service.subject.epoch,
-            current,
-            previous: RelayPartitioning::Whole,
-            unit: Unit::SINGLE,
-        });
+        owner.transition = Some(OwnerTransition::begin(
+            &partition.runtime,
+            &service.subject,
+            UnitPartitionTransition {
+                parametrizer: service.subject.parametrizer.clone(),
+                epoch: service.subject.epoch,
+                current,
+                previous: RelayPartitioning::Whole,
+                unit: Unit::SINGLE,
+            },
+            &owner.registry,
+        ));
     }
     let answer = |step| {
         let key = Some(key.clone());
@@ -442,11 +447,23 @@ async fn a_replaced_partition_answers_no_claim_of_its_keys() {
 
     partition.learn_owner(OTHER, LATER_HISTORY);
     partition.keep_new_owners_registry(&["alpha", "beta"]);
-    let forgotten = answer(PartitionClaimStep::Forget).await;
-    assert!(
-        matches!(forgotten, Err(RemoteOperationFailure::NotReady { .. })),
-        "the claimant asks the key's present owner, found {forgotten:?}"
-    );
+    for _ in 0..2 {
+        let forgotten = answer(PartitionClaimStep::Forget).await;
+        assert!(
+            matches!(forgotten, Err(RemoteOperationFailure::NotReady { .. })),
+            "the claimant asks the key's present owner, found {forgotten:?}"
+        );
+        // The nodes that still follow the replaced owner learn that it forgot the key, which
+        // settles nothing for a claimant that asks again.
+        let mut owner = service.owner.lock().await;
+        let owner = owner
+            .as_mut()
+            .expect("the replaced owner still decides here");
+        service
+            .publish_table(owner, None, &partition.runtime)
+            .await
+            .expect("the replaced owner tells its followers what it decided");
+    }
     assert_eq!(
         partition.stored(),
         naming(LATER_HISTORY, &["alpha", "beta"])
