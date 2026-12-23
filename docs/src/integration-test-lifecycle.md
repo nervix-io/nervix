@@ -2617,10 +2617,10 @@ start at the acknowledged boundary, including when ticks arrived while the clien
 
 ### Leadership Moves
 
-A scenario moves leadership with `leadership is transferred from node … to node …`, with `leadership
-is transferred to node …`, which starts from the running leader, with the moves a scenario arms
-under a held command, and when a restore coordinator yields leadership in a multi-node cluster. A
-node asks for a transfer on its own in one case only: when it leads [without
+A scenario moves leadership with `leadership is transferred from node … to node …`, with
+`leadership is transferred to node …`, which starts from the running leader, with the moves a
+scenario arms under a held command, and when a restore coordinator yields leadership in a multi-node
+cluster. A node asks for a transfer on its own in one case only: when it leads [without
 graphs](control-plane.md#a-node-that-runs-no-graph). It does not ask for one when it stops. Every
 move ends only when its target reports itself the leader, within the 40-second status wait budget,
 so the step that follows starts from the leadership the scenario named. A move to a node without

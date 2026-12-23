@@ -281,14 +281,21 @@ Feature: A server that cannot load the committed graphs
       CREATE SYSLOG CLIENT forwarders
         CONFIG { 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514' };
       """
-    And node "node-3" is started
+    Given application progress reports from node "node-1" pause before sending
+    And application progress reports from node "node-2" pause before sending
+    When node "node-3" is started
     Then within "60s" the cluster status of node "node-3" names no loaded graph and refuses domain "{{base}}_logs" because
       """
       missing client config key 'max_connections' in INGESTOR, required by SYSLOG LISTENER ingestor
       """
     When leadership is transferred to node "node-3"
-    Then node "node-1" eventually reports a leader other than "node-3"
-    When within "30s" client "operator" executes these Plexus commands
+    Then within "30s" the application progress report pause on node "node-1" is reached
+    And within "30s" the application progress report pause on node "node-2" is reached
+    And node "node-3" eventually reports leader "node-3"
+    When application progress reports from node "node-1" are released
+    Then node "node-3" eventually reports a leader other than "node-3"
+    When application progress reports from node "node-2" are released
+    And within "30s" client "operator" executes these Plexus commands
       """
       CREATE RELAY audited SCHEMA order_event UNPARAMETRIZED;
       """
