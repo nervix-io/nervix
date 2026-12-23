@@ -2751,3 +2751,6 @@ async fn an_open_ingest_group_reports_what_its_builder_holds_until_it_closes() {
         "the builder reported exactly what its batch carries"
     );
 }
+
+#[path = "entrypoint_owner_history_tests.rs"]
+mod owner_history;

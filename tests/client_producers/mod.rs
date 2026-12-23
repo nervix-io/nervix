@@ -1162,6 +1162,30 @@ async fn when_producer_submits_rows(
     submit_rows(world, producer, batch, step, CreditUse::Exact).await;
 }
 
+/// Submits the rows of the step's table `count` times, each time once the batch before it
+/// completed, so whatever takes the rows takes every batch on its own.
+#[when(expr = "producer {string} completes {int} batches one after another, each with rows")]
+async fn when_producer_completes_batches_one_after_another(
+    world: &mut ScenarioWorld,
+    producer: String,
+    count: usize,
+    #[step] step: &Step,
+) {
+    for position in 1..=count {
+        nervix_primitives::task::consume_budget().await;
+        let batch = format!("{producer} {position} of {count}");
+        submit_rows(
+            world,
+            producer.clone(),
+            batch.clone(),
+            step,
+            CreditUse::Exact,
+        )
+        .await;
+        assert_outcome(world, batch, "completed", "").await;
+    }
+}
+
 #[when(expr = "producer {string} submits batch {string} naming no granted credit with rows")]
 async fn when_producer_submits_rows_naming_no_granted_credit(
     world: &mut ScenarioWorld,

@@ -216,6 +216,7 @@ impl Runtime {
             std::time::Duration::from_secs(3600),
             Vec::new(),
             BranchRegistry::new(),
+            nervix_models::CheckpointLineage::new(1).into(),
         );
         let service = ParametrizerPartitionService::new(
             subject.clone(),

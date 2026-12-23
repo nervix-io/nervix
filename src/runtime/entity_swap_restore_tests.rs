@@ -335,7 +335,7 @@ async fn a_failed_swap_keeps_the_state_its_previous_deduplicator_reads() {
     let (runtime, domain) = running_mixed_domain().await;
     let deduplicator = entity(ModelKind::Deduplicator, "dedupe");
     let placement = runtime
-        .state_placement_for_unit(
+        .owner_state_placement_for_unit(
             &domain,
             RuntimeStateKind::Deduplicator,
             ModelKind::Deduplicator,

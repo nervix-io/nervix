@@ -487,7 +487,7 @@ async fn a_partition_handoff_hides_only_its_materialized_dependency_until_the_fe
             },
         );
         let placement = runtime
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 &domain,
                 RuntimeStateKind::MaterializedRelay,
                 ModelKind::Relay,

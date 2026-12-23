@@ -128,7 +128,7 @@ impl DeduplicatorUnit {
 
     fn placement(&self, key: &Option<BranchKey>) -> RuntimeStatePlacement {
         self.runtime()
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 &self.context.domain,
                 RuntimeStateKind::Deduplicator,
                 ModelKind::Deduplicator,

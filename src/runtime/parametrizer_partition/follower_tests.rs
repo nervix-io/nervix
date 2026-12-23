@@ -342,6 +342,7 @@ impl OwnerAndFollower {
             ttl,
             vec![following()],
             BranchRegistry::new(),
+            nervix_models::CheckpointLineage::new(1).into(),
         );
         for BranchSnapshotEntry {
             key,

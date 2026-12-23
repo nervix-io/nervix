@@ -472,7 +472,7 @@ impl Runtime {
             processor: processor.clone(),
         };
         let placement = self
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 domain,
                 RuntimeStateKind::WasmProcessor,
                 ModelKind::WasmProcessor,
