@@ -1,4 +1,5 @@
-"""The external endpoint client of the endpoints, paused-endpoint and kept-connections scenarios.
+"""The external endpoint client of the endpoints, paused-endpoint, stopped-requests and kept-connections
+scenarios.
 
 Runs inside the pinned Python tool image and uses only the standard library. Four modes share one
 ledger format, one NDJSON object per line on standard output, flushed as it is written, so the
@@ -16,8 +17,8 @@ websocket    Opens one WebSocket connection, sends its records as text frames, w
 posts        Posts every record of the input file once to an HTTP endpoint route, from several
              workers, each due one record per interval on the monotonic clock, through the nodes in
              turn. Nothing is attempted again: the one answer a post gets is the endpoint's verdict
-             on its record. Every post is one ledger line, with its status and retry delay or the
-             error that ended it.
+             on its record. Every post is one ledger line, with its status, retry delay and the
+             length of its body, or the error that ended it.
 connections  Sends every record of the input file once, from five workers per node, each due one
              record per interval on the monotonic clock. Four send WebSocket text frames. One keeps
              a connection to the endpoint that answers every frame and waits for each answer. One
@@ -118,7 +119,9 @@ def parse_target(target: str) -> tuple[str, int]:
 
 
 def post_once(target: str, host_header: str, path: str, body: bytes, timeout: float) -> dict:
-    """One HTTP attempt. Returns the attempt's status, retry delay and outcome object, or its error."""
+    """One HTTP attempt. Returns the attempt's status, retry delay, body length and outcome object,
+    or its error. The outcome is None both without a body and with one that holds no object, so the
+    length tells the two apart."""
     address, port = parse_target(target)
     connection = http.client.HTTPConnection(address, port, timeout=timeout)
     try:
@@ -137,7 +140,8 @@ def post_once(target: str, host_header: str, path: str, body: bytes, timeout: fl
             decoded = None
         if isinstance(decoded, dict):
             outcome = decoded
-        return {"status": response.status, "retry_after": retry_after, "outcome": outcome}
+        return {"status": response.status, "retry_after": retry_after, "body_bytes": len(payload),
+                "outcome": outcome}
     except OSError as error:
         return {"status": None, "error": f"{type(error).__name__}: {error}"}
     except http.client.HTTPException as error:

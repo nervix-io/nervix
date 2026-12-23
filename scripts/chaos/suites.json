@@ -287,15 +287,29 @@
           "run": ["paused-endpoint", "--nodes", "3"]
         },
         {
-          "id": "kept-connections-1",
+          "id": "stopped-requests-1",
           "shard": 18,
+          "budget_minutes": 12,
+          "note": "domain STOPs while the node has acknowledged HTTP requests in hand",
+          "run": ["stopped-requests", "--nodes", "1"]
+        },
+        {
+          "id": "stopped-requests-3",
+          "shard": 10,
+          "budget_minutes": 12,
+          "note": "domain STOPs while every node has an acknowledged HTTP request in hand",
+          "run": ["stopped-requests", "--nodes", "3"]
+        },
+        {
+          "id": "kept-connections-1",
+          "shard": 11,
           "budget_minutes": 12,
           "note": "WebSocket and HTTP clients while statements rebuild their domain and drop its ingestors",
           "run": ["kept-connections", "--nodes", "1"]
         },
         {
           "id": "kept-connections-3",
-          "shard": 10,
+          "shard": 15,
           "budget_minutes": 15,
           "note": "WebSocket and HTTP clients while alterations outlast the pause of their ingestors and statements rebuild their domain and drop its ingestors",
           "run": ["kept-connections", "--nodes", "3"]

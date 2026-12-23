@@ -6132,6 +6132,11 @@ test-chaos-observed-handoff:
 test-chaos-paused-endpoint:
     exec bash scripts/chaos/tests/paused-endpoint-self-test.sh
 
+# Run the stopped-requests option checks, its record generator, its reading of a run's answers and its
+# verdict without the other external harness checks.
+test-chaos-stopped-requests:
+    exec bash scripts/chaos/tests/stopped-requests-self-test.sh
+
 # Run the kept-connections option checks, its record generator, its statements, its client's
 # connections mode and its verdict without the other external harness checks.
 test-chaos-kept-connections:

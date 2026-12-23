@@ -3,10 +3,11 @@
 //! Layer: data plane.
 //! - **Owns.** Whether a request goes in live, waits or is kept in the pause buffer, or is
 //!   refused with the delay the mode declares, for a running copy of the ingestor and for the
-//!   stand-in that has its seat while none runs; and the availability a route checks before it
+//!   stand-in that has its seat while none runs; that a request let in live counts among its
+//!   ingestor's work from before that decision; and the availability a route checks before it
 //!   reads a body.
-//! - **Depends on.** The ingestor's quiesce control, its pause buffer and the endpoint's pause
-//!   replies.
+//! - **Depends on.** The ingestor's quiesce control, its pause buffer, its work counts and the
+//!   endpoint's pause replies.
 //! - **Must not know.** Transports, routes, decoding, or how a kept request is delivered.
 
 #![cfg_attr(
@@ -17,16 +18,19 @@
 use super::*;
 
 /// Whether an endpoint request a quiesce takes can be let in live while the quiesce is open.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EndpointRetention {
-    /// A running copy of the ingestor took it, so it goes in live when nothing waits ahead of it.
-    LiveWhenOpen,
+#[derive(Debug, Clone, Copy)]
+enum EndpointRetention<'a> {
+    /// A running copy of the ingestor took it, so it goes in live when nothing waits ahead of it,
+    /// counted among the ingestor's `work`.
+    LiveWhenOpen { work: &'a Arc<NodeQuiesceCounters> },
     /// A stand-in took it, so it waits in the pause buffer for the ingestor's next copy.
     ForNextCopy,
 }
 
 pub(in crate::runtime) enum EndpointPauseIntake<'a> {
-    Live,
+    /// The request goes in live. It counts among its ingestor's work until its holder drops the
+    /// guard, once the request's rows are in the graph.
+    Live(NodeQuiesceWorkGuard),
     Buffered,
     Waiting(EndpointPauseWait<'a>),
     Refused {
@@ -56,39 +60,74 @@ impl IngestorQuiesceEnd {
 }
 
 impl IngestorQuiesceControl {
-    /// Decides admission for a complete request. The live path only reads the pause publication
-    /// and the retained count. Retention rechecks its decision under the queue lock so a request
+    /// Decides admission for a complete request, which counts among its ingestor's `work` when it
+    /// goes in live. The live path only reads the pause publication and the retained count, and
+    /// counts the request. Retention rechecks its decision under the queue lock so a request
     /// arriving during replay cannot jump over the queue. A `frame` whose connection reads ahead
     /// is delivered only while the connection has not called it off.
     pub(in crate::runtime) fn pause_endpoint(
         &self,
+        work: &Arc<NodeQuiesceCounters>,
         payload: &[u8],
         metadata: IngestMetadataRow<'_>,
         observed_at: Timestamp,
         deadline: Option<nervix_primitives::time::Instant>,
         frame: Option<&EndpointFramePause>,
     ) -> EndpointPauseIntake<'_> {
-        match self.decision() {
-            IngestorQuiesceDecision::Open if self.buffered_records.load(Ordering::SeqCst) == 0 => {
-                return EndpointPauseIntake::Live;
-            }
-            IngestorQuiesceDecision::Quiesced { handling, .. }
-                if !matches!(handling, IngestorQuiesceHandling::EndpointBuffer { .. }) =>
-            {
-                self.record_rejected(1);
-                return EndpointPauseIntake::Refused {
-                    cause: EndpointAdmissionRefusal::Suspended,
-                    retry_after: handling.retry_after(),
-                };
-            }
-            _ => {}
+        let mut decision = self.decision();
+        if self.buffered_records.load(Ordering::SeqCst) == 0
+            && let Some(admitted) = self.let_in_live(work, &mut decision)
+        {
+            return EndpointPauseIntake::Live(admitted);
+        }
+        if let IngestorQuiesceDecision::Quiesced { handling, .. } = decision
+            && !matches!(handling, IngestorQuiesceHandling::EndpointBuffer { .. })
+        {
+            self.record_rejected(1);
+            return EndpointPauseIntake::Refused {
+                cause: EndpointAdmissionRefusal::Suspended,
+                retry_after: handling.retry_after(),
+            };
         }
         let payload = BufferedIngestPayload::new(
             payload,
             BufferedIngestMetadata::retain(&metadata),
             observed_at,
         );
-        self.retain_endpoint(payload, deadline, frame, EndpointRetention::LiveWhenOpen)
+        self.retain_endpoint(
+            payload,
+            deadline,
+            frame,
+            EndpointRetention::LiveWhenOpen { work },
+        )
+    }
+
+    /// Counts a request that nothing waits ahead of among its ingestor's `work` when `decision`
+    /// lets it in live, and reads the decision again: the fence against a quiesce that engaged
+    /// since `decision` was read. `decision` leaves as the last one read, which keeps the request
+    /// out when the answer is `None`.
+    ///
+    /// The request counts before the deciding read, so either the drain that follows a quiesce
+    /// counts the request and waits until its rows are in the graph, or that read observes the
+    /// quiesce and the request follows the mode. The request counts itself with a
+    /// read-modify-write, and a drain reaches the count with one after the quiesce, so whichever
+    /// comes second observes the first, as [`NodeQuiesceCounters::admitted_work_after_quiesce`]
+    /// explains. A request the first look already keeps out never counts: refusing or keeping it
+    /// moves no work, so it wakes no drain.
+    fn let_in_live(
+        &self,
+        work: &Arc<NodeQuiesceCounters>,
+        decision: &mut IngestorQuiesceDecision,
+    ) -> Option<NodeQuiesceWorkGuard> {
+        let IngestorQuiesceDecision::Open = decision else {
+            return None;
+        };
+        let admitted = NodeQuiesceWorkGuard::begin(work.clone());
+        *decision = self.decision();
+        match decision {
+            IngestorQuiesceDecision::Open => Some(admitted),
+            IngestorQuiesceDecision::Quiesced { .. } => None,
+        }
     }
 
     /// Decides a complete request that reached this ingestor through the stand-in that has its seat
@@ -140,7 +179,7 @@ impl IngestorQuiesceControl {
         payload: BufferedIngestPayload,
         deadline: Option<nervix_primitives::time::Instant>,
         frame: Option<&EndpointFramePause>,
-        retention: EndpointRetention,
+        retention: EndpointRetention<'_>,
     ) -> EndpointPauseIntake<'_> {
         let mut buffer = self.buffer.lock();
         if let Some(end) = buffer.endpoint().ended {
@@ -149,11 +188,15 @@ impl IngestorQuiesceControl {
                 retry_after: None,
             };
         }
-        let (max_size, response) = match self.decision() {
+        let mut decision = self.decision();
+        if let EndpointRetention::LiveWhenOpen { work } = retention
+            && buffer.retained_records() == 0
+            && let Some(admitted) = self.let_in_live(work, &mut decision)
+        {
+            return EndpointPauseIntake::Live(admitted);
+        }
+        let (max_size, response) = match decision {
             IngestorQuiesceDecision::Open => {
-                if buffer.retained_records() == 0 && retention == EndpointRetention::LiveWhenOpen {
-                    return EndpointPauseIntake::Live;
-                }
                 let budget = if buffer.retained_records() == 0 {
                     // Nothing waits, so this is a request a stand-in keeps for the ingestor's next
                     // copy, under the bound the ingestor declares.

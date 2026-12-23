@@ -33,6 +33,10 @@ pub(super) enum ScheduledIngestorStart {
 /// One running ingestor: the tasks its source runs in and the branch runtimes its routes feed.
 pub(super) struct IngestorRuntime {
     pub(super) shutdown: StdArc<watch::Sender<bool>>,
+    /// Ends at once what the source still has in hand, such as a row that waits for a data-path
+    /// permit. Only the enforced stop of the domain gives it: every other stop, the node's terminal
+    /// teardown included, lets the source finish that work.
+    pub(super) cut: CancellationToken,
     pub(super) parametrized: Vec<Arc<IngestorRouteRuntime>>,
     pub(super) tasks: Vec<JoinHandle<()>>,
     /// The exact bound intake whose active handoffs finish before the unit's routes stop.
@@ -404,6 +408,7 @@ impl Runtime {
         // The unit is no longer running, so no later rebind hands it another originator.
         let IngestorRuntime {
             shutdown,
+            cut,
             parametrized,
             tasks,
             endpoint_intake,
@@ -421,12 +426,19 @@ impl Runtime {
                 "ingestor shutdown signal had no receiver"
             );
         }
+        // The cut follows the stop, so a source whose work it ends finds the stop behind it.
+        let enforced = self
+            .stop_teardown(domain)
+            .is_some_and(|teardown| teardown.enforced);
+        if enforced {
+            cut.cancel();
+        }
         // Every source's tasks end by closing it, so an endpoint source has unbound its routes by
         // the time they have been awaited. They are waited for with no limit of their own, also
-        // when an enforced stop ends the unit's routes at once: a source closes its client, which
-        // its own declared deadlines bound, and confirms there what its routes already settled,
-        // such as an offset commit. Ending it before that would repeat records nothing cut. Only
-        // the limit of the node's termination ends one sooner.
+        // when an enforced stop cut what the source had in hand and ends the unit's routes at once:
+        // a source closes its client, which its own declared deadlines bound, and confirms there
+        // what its routes already settled, such as an offset commit. Ending it before that would
+        // repeat records nothing cut. Only the limit of the node's termination ends one sooner.
         for task in tasks {
             nervix_primitives::task::consume_budget().await;
             Self::await_shutdown_task(task, source_wait, domain, Some(ingestor), "ingestor").await;

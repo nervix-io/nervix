@@ -33,7 +33,7 @@ use super::*;
 use crate::{
     metrics::RuntimeMetrics,
     runtime::{
-        HttpRouteKey, RoutedEndpoint,
+        HttpRouteKey, NodeQuiesceCounters, RoutedEndpoint,
         endpoint::{EndpointDispatchOutcome, EndpointShare, dispatch_endpoint_bindings},
         endpoint_acknowledgement::{EndpointReplies, EndpointRequestReply},
         endpoint_route_table::{EndpointHandoff, EndpointIntakeRoute, EndpointIntakeRoutes},
@@ -82,6 +82,7 @@ fn ending_races_resume(ending: ClientEnding) {
         let client = spawn(async move {
             let metadata = IngestMetadataRow::headers(&NoIngestHeaders, &NoIngestMetadata(4));
             let EndpointPauseIntake::Waiting(wait) = client_control.pause_endpoint(
+                &Arc::new(NodeQuiesceCounters::default()),
                 b"held",
                 metadata,
                 Timestamp::from_unix_nanos(1),
@@ -177,6 +178,7 @@ fn disconnect_races_returning_the_body() {
         let client_control = control.clone();
         let client = spawn(async move {
             let EndpointPauseIntake::Waiting(wait) = client_control.pause_endpoint(
+                &Arc::new(NodeQuiesceCounters::default()),
                 b"held",
                 IngestMetadataRow::headers(&NoIngestHeaders, &NoIngestMetadata(4)),
                 Timestamp::from_unix_nanos(1),
@@ -268,9 +270,10 @@ fn admitted_request_races_a_pause() {
             })
         };
         let metadata = IngestMetadataRow::headers(&NoIngestHeaders, &NoIngestMetadata(8));
+        let work = Arc::new(NodeQuiesceCounters::default());
         let arrived = Timestamp::from_unix_nanos(1);
-        match control.pause_endpoint(b"admitted", metadata, arrived, None, None) {
-            EndpointPauseIntake::Live => {
+        match control.pause_endpoint(&work, b"admitted", metadata, arrived, None, None) {
+            EndpointPauseIntake::Live(_admitted) => {
                 lifecycle.ingestion_time(&domain, &ingestor).assured(
                     "a request let in before the quiesce takes its ingestion time wherever the \
                      pause lands",
@@ -353,15 +356,19 @@ async fn send_frame(
     let measured = NoIngestMetadata(frame.len());
     let metadata = IngestMetadataRow::headers(&NoIngestHeaders, &measured);
     let arrived = Timestamp::from_unix_nanos(1);
+    let work = Arc::new(NodeQuiesceCounters::default());
     let intake = match lease.intake() {
-        ConnectionIntake::Copy => control.pause_endpoint(frame, metadata, arrived, None, None),
+        ConnectionIntake::Copy => {
+            control.pause_endpoint(&work, frame, metadata, arrived, None, None)
+        }
         ConnectionIntake::StandIn => control.hold_endpoint(frame, metadata, arrived, None, None),
     };
     match intake {
-        EndpointPauseIntake::Live => {
+        EndpointPauseIntake::Live(admitted) => {
             // The copy decodes the frame before it hands the records over, and its stop waits.
             yield_now().await;
             delivered.lock().push(frame.to_vec());
+            drop(admitted);
             drop(token);
         }
         EndpointPauseIntake::Buffered => {}
@@ -543,8 +550,9 @@ async fn answered_share(
     let measured = NoIngestMetadata(frame.len());
     let metadata = IngestMetadataRow::headers(&NoIngestHeaders, &measured);
     let arrived = Timestamp::from_unix_nanos(1);
-    let outcome = match control.pause_endpoint(frame, metadata, arrived, None, pause) {
-        EndpointPauseIntake::Live => {
+    let work = Arc::new(NodeQuiesceCounters::default());
+    let outcome = match control.pause_endpoint(&work, frame, metadata, arrived, None, pause) {
+        EndpointPauseIntake::Live(_admitted) => {
             delivered.lock().push(frame.to_vec());
             EndpointRequestOutcome::Completed
         }

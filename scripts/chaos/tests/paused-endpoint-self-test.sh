@@ -90,7 +90,8 @@ EOF
 # --- The client's posts mode ---------------------------------------------------------------------
 
 # The stub endpoint answers a record whose sequence 7 divides with 404 and one 5 divides with 503,
-# naming a retry delay, takes every other one with 202, and counts every request it receives.
+# naming a retry delay, takes every other one with 202, and counts every request it receives. Only
+# the 503 of an even sequence has a body, one that is no outcome.
 cat >"${tmp_dir}/stub.py" <<'EOF'
 import http.server
 import json
@@ -101,6 +102,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
         record = json.loads(body)
+        answer = b""
         with open(sys.argv[2], "a", encoding="utf-8") as received:
             received.write(json.dumps({"sequence": record["sequence"], "host": self.headers["Host"],
                                        "path": self.path}) + "\n")
@@ -109,10 +111,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif record["sequence"] % 5 == 0:
             self.send_response(503)
             self.send_header("Retry-After", "1")
+            if record["sequence"] % 2 == 0:
+                answer = b"busy"
         else:
             self.send_response(202)
-        self.send_header("Content-Length", "0")
+        self.send_header("Content-Length", str(len(answer)))
         self.end_headers()
+        self.wfile.write(answer)
 
     def log_message(self, *arguments):
         pass
@@ -145,6 +150,8 @@ jq -e -s '
       and all($posts[]; .status == (if .sequence % 7 == 0 then 404
                                     elif .sequence % 5 == 0 then 503 else 202 end))
       and all($posts[] | select(.status == 503); .retry_after == "1")
+      and all($posts[]; .outcome == null
+                        and .body_bytes == (if .status == 503 and .sequence % 2 == 0 then 4 else 0 end))
       and all($posts[]; .target != null and .started_ms <= .at_ms)
       and ([.[] | select(.kind == "posts_finished") | .posted] | sort) == [20, 20]
 ' "${tmp_dir}/posts.ndjson" >/dev/null || fail 'the posts mode did not post every record exactly once with its answer'

@@ -1904,3 +1904,7 @@ pub(super) mod tests {
 #[cfg(test)]
 #[path = "endpoint_websocket_tests.rs"]
 mod websocket_tests;
+
+#[cfg(all(test, feature = "shuttle"))]
+#[path = "endpoint_shuttle_tests.rs"]
+mod shuttle_tests;

@@ -35,6 +35,8 @@ pub(in crate::runtime) mod connector;
 mod connector_host;
 mod domain_offsets;
 pub(in crate::runtime) mod endpoint;
+#[cfg(all(test, feature = "shuttle"))]
+mod enforced_stop_shuttle_tests;
 pub(in crate::runtime) mod http;
 pub(in crate::runtime) mod kafka;
 pub(in crate::runtime) mod mqtt;
@@ -367,6 +369,7 @@ impl Runtime {
                 ingestor.runtime_key(),
                 IngestorRuntime {
                     shutdown: StdArc::new(shutdown),
+                    cut: CancellationToken::new(),
                     parametrized: Vec::new(),
                     tasks: Vec::new(),
                     endpoint_intake: None,
