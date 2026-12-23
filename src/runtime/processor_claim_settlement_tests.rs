@@ -35,7 +35,7 @@ use crate::runtime::{
     partition_claims::{CatalogedKey, ReadCatalog, UnitPartitionTransition},
     processor_branch_task::ProcessorBranchInput,
     processor_partition_moves::{ClaimProgressOutcome, ProcessorBranchSlot},
-    test_fixtures::{install_test_domain_revision, small_bulk_executor},
+    test_fixtures::{install_test_domain_revision, place_test_units, small_bulk_executor},
 };
 
 /// The unit whose claims the tests follow.
@@ -316,7 +316,7 @@ impl RepartitionedUnit {
                 key_schema.clone(),
                 ResolvedParametrizerPartitions::Direct(partitions),
             )))
-            .placed_on(Some(node.clone()), vec![node]);
+            .placed_on(Some(node.clone()), vec![node.clone()]);
         let mut epochs = BTreeMap::new();
         if let Some(epoch) = epoch {
             epochs.insert(parametrizer, epoch);
@@ -330,11 +330,21 @@ impl RepartitionedUnit {
             Vec::new(),
         )
         .with_partition_epochs(epochs);
+        let mut revision = ExecutionRevision::from_scheduled(&scheduled)
+            .expect("the schedule of the parametrizer is complete");
+        // The processor's units run where its parametrizer's do, on this node, so each claim step
+        // finds the owner of the unit it asks. With no interconnect here, the step then fails at
+        // once and reports it.
+        place_test_units(
+            &mut revision,
+            &self.fixture.template.owner.node,
+            (0..u32::from(PARTITIONS.get())).map(Unit::partition),
+            &node,
+        );
         install_test_domain_revision(
             &self.runtime,
             &self.domain,
-            ExecutionRevision::from_scheduled(&scheduled)
-                .expect("the schedule of the parametrizer is complete"),
+            revision,
             DomainRoutingSnapshot::default(),
         );
     }

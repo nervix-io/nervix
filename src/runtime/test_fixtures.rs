@@ -1562,6 +1562,47 @@ pub(super) fn test_execution_revision(
         .assured("the test fixture schedules a complete domain revision")
 }
 
+/// Adds `entity` to `revision`, a revision built here and not yet installed, with each of `units`
+/// running on `node`. A partition claim step that asks one of those units then finds its owner.
+pub(super) fn place_test_units(
+    revision: &mut Arc<ExecutionRevision>,
+    entity: &NodeRef,
+    units: impl IntoIterator<Item = Unit>,
+    node: &ClusterNodeName,
+) {
+    let units = units
+        .into_iter()
+        .map(|unit| {
+            let placement = crate::registry::ExecutionUnit {
+                primary_node: Some(node.clone()),
+                assigned_nodes: vec![node.clone()],
+                ownership_transition: None,
+                wasm_state_generations: None,
+                wasm_state_reset: None,
+            };
+            (unit, placement)
+        })
+        .collect();
+    let placed = crate::registry::ExecutionNode {
+        identifier: entity.identifier.clone(),
+        identity: entity.clone(),
+        resolved_parametrization: None,
+        schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
+        inferencer_model: None,
+        units,
+        materialized_relay: false,
+        parametrizer: None,
+        ownership_state_components: Vec::new(),
+        gate_relays: Vec::new(),
+        executes_on_every_cluster_node: false,
+        partition_transition: None,
+    };
+    Arc::get_mut(revision)
+        .assured("the revision was built here and is not shared yet")
+        .nodes
+        .insert(entity.clone(), placed);
+}
+
 pub(super) fn junction_branch_template(
     processor: &str,
     input_relay: &str,
