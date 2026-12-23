@@ -251,12 +251,19 @@ impl DecimalValue {
     /// The value decimal text names, in `digits`.
     ///
     /// The text is read by bigdecimal's reader, which takes an optional sign, digits with an
-    /// optional point and an optional exponent, such as `19.99`, `-0.05` or `1.5e3`. The number is
-    /// read exactly: one with a digit after the point that `digits` does not hold is refused rather
-    /// than rounded, as is one with more digits than `digits` holds. Zeros after the last digit are
-    /// no lost digit, so `19.900` reads as `19.90` with two digits after the point. The work done
-    /// is bounded by the length of the text and the 76 digits, whatever exponent it writes.
+    /// optional point and an optional exponent, such as `19.99`, `-0.05` or `1.5e3`. A sign stands
+    /// only before the number and before its exponent, so `-.5` is a number and `.-5` is none. The
+    /// number is read exactly: one with a digit after the point that `digits` does not hold is
+    /// refused rather than rounded, as is one with more digits than `digits` holds. Zeros after the
+    /// last digit are no lost digit, so `19.900` reads as `19.90` with two digits after the point.
+    /// The work done is bounded by the length of the text and the 76 digits, whatever exponent it
+    /// writes.
     pub fn read(text: &str, digits: DecimalDigits) -> Result<Self, TextRefusal> {
+        // bigdecimal joins the digits around the point and reads them as one whole number, so with
+        // nothing before the point it would take a sign after it for the number's own.
+        if text.starts_with(".-") || text.starts_with(".+") {
+            return Err(TextRefusal::Unreadable);
+        }
         let Ok(number) = BigDecimal::from_str(text) else {
             return Err(TextRefusal::Unreadable);
         };

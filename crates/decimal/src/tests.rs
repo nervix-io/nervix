@@ -216,6 +216,26 @@ fn text_is_read_exactly() {
 }
 
 #[test]
+fn a_sign_right_after_the_point_makes_text_no_number() {
+    let price = digits(10, 2);
+    let read = |text| (text, DecimalValue::read(text, price));
+    let refused = |text| (text, Err(TextRefusal::Unreadable));
+    // Compared as one table, so a failure shows every text that is read as a number.
+    let misplaced = [".-5", ".+5", ".-0e3", ".-5e1", ".+55", "1.-5", "-.-5"];
+    assert_eq!(misplaced.map(read), misplaced.map(refused));
+    // A sign before a leading point is the number's own, and one in the exponent is the exponent's.
+    assert_eq!(
+        [".5", "-.5", "+.5", ".5e-1"].map(read),
+        [
+            (".5", Ok(value(50, 10, 2))),
+            ("-.5", Ok(value(-50, 10, 2))),
+            ("+.5", Ok(value(50, 10, 2))),
+            (".5e-1", Ok(value(5, 10, 2))),
+        ]
+    );
+}
+
+#[test]
 fn values_of_any_digits_compare_by_their_numbers() {
     assert_eq!(
         value(1990, 10, 2).compare(&value(199_000, 40, 4)),

@@ -207,6 +207,13 @@ Feature: Decimal values
       key={"price":"19.90"} payload={"desk":"c","id":"t9","price":"19.90","size":"0.0000"}
       key={"price":"19.90"} payload={"desk":"c","id":"t6","price":"19.90","size":"3.0000"}
       """
+    # Text that is no decimal number names no branch. A sign right after the point is refused as a
+    # comma is, not taken for the number's own sign or for a digit the field would lose.
+    When each of these Plexus statements is refused with its diagnostic
+      | statement                                     | diagnostic                       |
+      | DESCRIBE RELAY trades WHERE (price = '1,5');  | the text is not a decimal number |
+      | DESCRIBE RELAY trades WHERE (price = '.-5');  | the text is not a decimal number |
+      | DESCRIBE RELAY trades WHERE (price = '.+55'); | the text is not a decimal number |
 
     Examples:
       | cluster_size |
