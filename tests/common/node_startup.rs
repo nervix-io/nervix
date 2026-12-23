@@ -359,7 +359,7 @@ impl AttemptFailure {
             // remain the node task's terminal ending.
             NodeTaskTerminalOutcome::CleanApplicationExit
             | NodeTaskTerminalOutcome::Panic(_)
-            | NodeTaskTerminalOutcome::Cancellation(_) => StartupRetry::Terminal,
+            | NodeTaskTerminalOutcome::Cancellation => StartupRetry::Terminal,
         }
     }
 

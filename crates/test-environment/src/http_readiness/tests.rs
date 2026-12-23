@@ -104,11 +104,10 @@ async fn an_unavailable_namespace_retains_its_last_status_at_the_deadline() {
         .await
         .expect_err("a missing namespace must reach its deadline");
     server.abort();
-    assert!(
-        server
-            .await
-            .expect_err("the fixture owner has aborted the server")
-            .is_cancelled()
+    assert_eq!(
+        server.await.err(),
+        Some(nervix_primitives::task::Cancelled),
+        "the fixture owner has aborted the server"
     );
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     let message = error.to_string();

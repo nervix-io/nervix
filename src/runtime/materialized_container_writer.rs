@@ -43,6 +43,8 @@ pub(in crate::runtime) struct ContainerPlan {
     /// The length of the column section an empty batch of the generation's schema encodes to.
     framing: u64,
     groups: Vec<Range<usize>>,
+    /// The most bytes the groups take, each section behind its frame.
+    groups_bound: u64,
     /// The most bytes the whole container takes.
     bound: u64,
 }
@@ -51,6 +53,11 @@ impl ContainerPlan {
     /// The most bytes the container takes, which is the room its file needs.
     pub(in crate::runtime) fn bound(&self) -> u64 {
         self.bound
+    }
+
+    /// The most bytes the groups add to a container that takes them behind other groups.
+    pub(in crate::runtime) fn groups_bound(&self) -> u64 {
+        self.groups_bound
     }
 
     fn group_count(&self) -> Result<u32, Report<MaterializedSnapshotError>> {
@@ -74,6 +81,7 @@ impl MaterializedGeneration {
         Ok(ContainerPlan {
             framing,
             groups: grouped.groups,
+            groups_bound: grouped.framed,
             bound,
         })
     }
@@ -332,6 +340,11 @@ pub(in crate::runtime) struct SealedContainer {
 }
 
 impl SealedContainer {
+    /// What a container takes before it holds a group.
+    pub(in crate::runtime) fn header_bytes() -> u64 {
+        framed_header_bytes()
+    }
+
     /// Starts a container behind what `output` holds so far.
     pub(in crate::runtime) fn start<D: StagedDestination>(
         output: &mut StagedSnapshotWriter<D>,
@@ -395,7 +408,9 @@ impl SealedContainer {
         }
         if !generation.is_one_group(executor, &columns) {
             let plan = generation.plan(executor)?;
-            return self.append_planned(output, executor, generation, plan).await;
+            return self
+                .append_planned(output, executor, generation, plan)
+                .await;
         }
         let identities = generation.seal_identities(executor, &(0..records)).await?;
         let columns = SealedSection {

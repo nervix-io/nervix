@@ -280,7 +280,8 @@ struct BranchDispatchCompletion {
     key: Option<BranchKey>,
     admission: BranchAdmission,
     acks: Vec<AckSet>,
-    result: Result<Option<Timestamp>, nervix_primitives::task::JoinError>,
+    /// What the dispatch task returned, or its cancellation. Its panic ends the process.
+    result: Result<Option<Timestamp>, nervix_primitives::task::Cancelled>,
 }
 
 type PendingBranchDispatch = BoxFuture<'static, BranchDispatchCompletion>;
@@ -608,6 +609,7 @@ impl BranchRuntime {
             }
             processor.evict_deduplicator_state();
             processor.evict_inferencer_state();
+            processor.evict_reorderer_state();
         }
     }
 
@@ -792,12 +794,50 @@ impl BranchRuntime {
     /// Whether `processor_id` takes the domain's next force flush: always while its unit is not
     /// frozen by a planned move, and, while it is, only once it holds no output it has not
     /// published, since it then has nothing to release and answers the flush at once.
+    ///
+    /// Under a key that ended, `held`, the flush releases the rows a reorderer holds, so a branch
+    /// that may not pass them on yet takes the flush once it may.
     pub(super) fn processor_takes_force_flush(
         &self,
         processor_id: &ModelName,
         ownership_frozen: bool,
+        held: HeldRowOrdering,
     ) -> bool {
-        !ownership_frozen || !self.processor_holds_unpublished_output(processor_id)
+        if ownership_frozen {
+            return !self.processor_holds_unpublished_output(processor_id);
+        }
+        match held {
+            HeldRowOrdering::Continues => true,
+            HeldRowOrdering::Ends => self
+                .processors
+                .get(processor_id)
+                .is_none_or(RelayProcessorNode::may_release_held_rows),
+        }
+    }
+
+    /// The signal that lets `processor_id` pass on the rows it holds, while it waits for it.
+    pub(super) fn awaited_listing(
+        &self,
+        processor_id: &ModelName,
+    ) -> Option<branch_listing::BranchListing> {
+        self.processors
+            .get(processor_id)
+            .and_then(RelayProcessorNode::awaited_listing)
+    }
+
+    /// The partition lists this branch: `processor_id` may pass on the rows it holds.
+    pub(super) fn open_held_rows(&mut self, processor_id: &ModelName) {
+        if let Some(processor) = self.processors.get_mut(processor_id) {
+            processor.open_held_rows();
+        }
+    }
+
+    /// The unit is not frozen for a planned move: `processor_id` publishes the rows it holds again
+    /// if it had handed them over for one.
+    pub(super) fn take_back_held_rows(&mut self, processor_id: &ModelName) {
+        if let Some(processor) = self.processors.get_mut(processor_id) {
+            processor.take_back_held_rows();
+        }
     }
 
     /// Whether `processor_id` still holds output it accepted and has not published: input its
@@ -2392,21 +2432,14 @@ impl BranchExecutionRuntime {
         let Some(task) = task else {
             return;
         };
+        // A task's panic ends the process; its join only ever ends in a cancellation.
         match task.await {
             Ok(()) => {}
-            Err(error) if error.is_cancelled() => {
+            Err(nervix_primitives::task::Cancelled) => {
                 warn!(
                     domain = self.domain.as_str(),
                     ingestor = self.ingestor.as_str(),
                     "parametrized ingestor task was cancelled"
-                );
-            }
-            Err(error) => {
-                warn!(
-                    domain = self.domain.as_str(),
-                    ingestor = self.ingestor.as_str(),
-                    error = %error,
-                    "parametrized ingestor task join failed"
                 );
             }
         }

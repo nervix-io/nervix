@@ -58,24 +58,24 @@ pub(crate) struct Grant {
 impl Grant {
     /// How many batches may be outstanding at once.
     #[getter]
-    fn batches(&self) -> u32 {
-        self.batches
+    fn batches(&self) -> PyResult<u32> {
+        crate::errors::guarded_value(None, || self.batches)
     }
 
     /// How many bytes may be outstanding at once.
     #[getter]
-    fn bytes(&self) -> u64 {
-        self.bytes
+    fn bytes(&self) -> PyResult<u64> {
+        crate::errors::guarded_value(None, || self.bytes)
     }
 
     #[getter]
-    fn max_batch_rows(&self) -> u32 {
-        self.max_batch_rows
+    fn max_batch_rows(&self) -> PyResult<u32> {
+        crate::errors::guarded_value(None, || self.max_batch_rows)
     }
 
     #[getter]
-    fn max_batch_bytes(&self) -> u64 {
-        self.max_batch_bytes
+    fn max_batch_bytes(&self) -> PyResult<u64> {
+        crate::errors::guarded_value(None, || self.max_batch_bytes)
     }
 }
 
@@ -111,29 +111,29 @@ impl Policy {
 #[pymethods]
 impl Policy {
     #[getter]
-    fn window(&self) -> WindowKind {
-        self.window
+    fn window(&self) -> PyResult<WindowKind> {
+        crate::errors::guarded_value(None, || self.window)
     }
 
     /// How many acknowledgements may be outstanding at once: one for a sequential window.
     #[getter]
-    fn outstanding(&self) -> u64 {
-        self.outstanding
+    fn outstanding(&self) -> PyResult<u64> {
+        crate::errors::guarded_value(None, || self.outstanding)
     }
 
     #[getter]
-    fn ack_timeout_nanos(&self) -> u64 {
-        self.ack_timeout_nanos
+    fn ack_timeout_nanos(&self) -> PyResult<u64> {
+        crate::errors::guarded_value(None, || self.ack_timeout_nanos)
     }
 
     #[getter]
-    fn retry_backoff_nanos(&self) -> u64 {
-        self.retry_backoff_nanos
+    fn retry_backoff_nanos(&self) -> PyResult<u64> {
+        crate::errors::guarded_value(None, || self.retry_backoff_nanos)
     }
 
     #[getter]
-    fn retry_max_backoff_nanos(&self) -> u64 {
-        self.retry_max_backoff_nanos
+    fn retry_max_backoff_nanos(&self) -> PyResult<u64> {
+        crate::errors::guarded_value(None, || self.retry_max_backoff_nanos)
     }
 }
 
@@ -158,13 +158,13 @@ impl Reopen {
 #[pymethods]
 impl Reopen {
     #[getter]
-    fn reason(&self) -> ReopenReason {
-        self.reason
+    fn reason(&self) -> PyResult<ReopenReason> {
+        crate::errors::guarded_value(None, || self.reason)
     }
 
     #[getter]
-    fn refusal(&self) -> Option<OpenRefusal> {
-        self.refusal
+    fn refusal(&self) -> PyResult<Option<OpenRefusal>> {
+        crate::errors::guarded_value(None, || self.refusal)
     }
 }
 
@@ -179,13 +179,13 @@ pub(crate) struct PendingSubmission {
 #[pymethods]
 impl PendingSubmission {
     #[getter]
-    fn id(&self) -> u64 {
-        self.id
+    fn id(&self) -> PyResult<u64> {
+        crate::errors::guarded_value(None, || self.id)
     }
 
     #[getter]
-    fn resolved(&self) -> bool {
-        self.resolved
+    fn resolved(&self) -> PyResult<bool> {
+        crate::errors::guarded_value(None, || self.resolved)
     }
 }
 
@@ -207,50 +207,50 @@ pub(crate) struct SubmissionOutcome {
 #[pymethods]
 impl SubmissionOutcome {
     #[getter]
-    fn result(&self) -> SubmissionResult {
-        SubmissionResult::from(self.outcome.result())
+    fn result(&self) -> PyResult<SubmissionResult> {
+        crate::errors::guarded_value(None, || SubmissionResult::from(self.outcome.result()))
     }
 
     /// The server's message, empty for a completed batch.
     #[getter]
-    fn message(&self) -> &str {
-        self.outcome.message()
+    fn message(&self) -> PyResult<&str> {
+        crate::errors::guarded_value(None, || self.outcome.message())
     }
 
     /// Why a batch that was not admitted was refused.
     #[getter]
     fn refusal(&self, py: Python<'_>) -> PyResult<SubmissionRefusal> {
-        match self.outcome.refusal() {
+        crate::errors::guarded(None, || match self.outcome.refusal() {
             Ok(refusal) => Ok(SubmissionRefusal::from(refusal)),
             Err(failure) => Err(errors::raise(py, failure)),
-        }
+        })
     }
 
     /// What made a batch refused as invalid invalid.
     #[getter]
     fn defect(&self, py: Python<'_>) -> PyResult<BatchDefect> {
-        match self.outcome.defect() {
+        crate::errors::guarded(None, || match self.outcome.defect() {
             Ok(defect) => Ok(BatchDefect::from(defect)),
             Err(failure) => Err(errors::raise(py, failure)),
-        }
+        })
     }
 
     /// Why an admitted batch's acknowledgement failed.
     #[getter]
     fn failure(&self, py: Python<'_>) -> PyResult<ProcessingFailure> {
-        match self.outcome.failure() {
+        crate::errors::guarded(None, || match self.outcome.failure() {
             Ok(failure) => Ok(ProcessingFailure::from(failure)),
             Err(failure) => Err(errors::raise(py, failure)),
-        }
+        })
     }
 
     /// Why no terminal result could be established for the batch.
     #[getter]
     fn uncertainty(&self, py: Python<'_>) -> PyResult<Uncertainty> {
-        match self.outcome.uncertainty() {
+        crate::errors::guarded(None, || match self.outcome.uncertainty() {
             Ok(uncertainty) => Ok(Uncertainty::from(uncertainty)),
             Err(failure) => Err(errors::raise(py, failure)),
-        }
+        })
     }
 }
 
@@ -262,6 +262,20 @@ pub(crate) struct Producer {
 }
 
 impl Producer {
+    /// The session a call on the producer is made on, until its `with` block releases it.
+    fn boundary(&self) -> Option<host::SessionBoundary> {
+        self.producer.as_deref().map(host::Producer::boundary)
+    }
+
+    /// The session a call on the producer is made on, while no other call holds it mutably; that
+    /// call reports the conflict itself.
+    fn boundary_of(slf: &Bound<'_, Self>) -> Option<host::SessionBoundary> {
+        match slf.try_borrow() {
+            Ok(held) => held.boundary(),
+            Err(_held_mutably) => None,
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "opening takes the session, the endpoint, its fields, its credit and a token"
@@ -353,8 +367,10 @@ impl Submitted<'_> {
 impl Producer {
     /// The producer itself, which leaving the block releases.
     fn __enter__(slf: Bound<'_, Self>) -> PyResult<Bound<'_, Self>> {
-        Self::shared(&slf)?;
-        Ok(slf)
+        crate::errors::guarded(Self::boundary_of(&slf), || {
+            Self::shared(&slf)?;
+            Ok(slf)
+        })
     }
 
     /// Releases the producer, closing it without waiting when it is still open, as collecting it
@@ -364,71 +380,89 @@ impl Producer {
         _exception_type: &Bound<'_, PyAny>,
         _exception: &Bound<'_, PyAny>,
         _traceback: &Bound<'_, PyAny>,
-    ) -> bool {
-        self.producer = None;
-        false
+    ) -> PyResult<bool> {
+        crate::errors::guarded_value(self.boundary(), || {
+            self.producer = None;
+            false
+        })
     }
 
     /// The schema of the producer's batches.
     #[getter]
     fn schema(&self, py: Python<'_>) -> PyResult<Schema> {
-        Ok(Schema::new(self.held(py)?.schema().clone()))
+        crate::errors::guarded(self.boundary(), || {
+            Ok(Schema::new(self.held(py)?.schema().clone()))
+        })
     }
 
     #[getter]
     fn state(&self, py: Python<'_>) -> PyResult<EndpointState> {
-        Ok(EndpointState::from(self.held(py)?.state()))
+        crate::errors::guarded(self.boundary(), || {
+            Ok(EndpointState::from(self.held(py)?.state()))
+        })
     }
 
     #[getter]
     fn admission(&self, py: Python<'_>) -> PyResult<Admission> {
-        Ok(Admission::from(self.held(py)?.admission()))
+        crate::errors::guarded(self.boundary(), || {
+            Ok(Admission::from(self.held(py)?.admission()))
+        })
     }
 
     #[getter]
     fn generation(&self, py: Python<'_>) -> PyResult<u64> {
-        Ok(self.held(py)?.description().generation)
+        crate::errors::guarded(self.boundary(), || {
+            Ok(self.held(py)?.description().generation)
+        })
     }
 
     /// The digest of the contract the producer was opened under.
     #[getter]
     fn contract<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        let producer = self.held(py)?;
-        Ok(PyBytes::new(
-            py,
-            producer.description().contract.as_digest(),
-        ))
+        crate::errors::guarded(self.boundary(), || {
+            let producer = self.held(py)?;
+            Ok(PyBytes::new(
+                py,
+                producer.description().contract.as_digest(),
+            ))
+        })
     }
 
     #[getter]
     fn grant(&self, py: Python<'_>) -> PyResult<Grant> {
-        let grant = self.held(py)?.description().grant;
-        Ok(Grant {
-            batches: grant.batches.get(),
-            bytes: grant.bytes.get(),
-            max_batch_rows: grant.max_batch_rows.get(),
-            max_batch_bytes: grant.max_batch_bytes.get(),
+        crate::errors::guarded(self.boundary(), || {
+            let grant = self.held(py)?.description().grant;
+            Ok(Grant {
+                batches: grant.batches.get(),
+                bytes: grant.bytes.get(),
+                max_batch_rows: grant.max_batch_rows.get(),
+                max_batch_bytes: grant.max_batch_bytes.get(),
+            })
         })
     }
 
     #[getter]
     fn policy(&self, py: Python<'_>) -> PyResult<Policy> {
-        let policy = self.held(py)?.description().policy;
-        Ok(Policy::of(
-            policy.window,
-            policy.ack_timeout,
-            policy.retry_backoff,
-            policy.retry_max_backoff,
-        ))
+        crate::errors::guarded(self.boundary(), || {
+            let policy = self.held(py)?.description().policy;
+            Ok(Policy::of(
+                policy.window,
+                policy.ack_timeout,
+                policy.retry_backoff,
+                policy.retry_max_backoff,
+            ))
+        })
     }
 
     /// Why the producer has to be opened again, or `None` while it does not.
     #[getter]
     fn reopen(&self, py: Python<'_>) -> PyResult<Option<Reopen>> {
-        let Some(reopen) = self.held(py)?.reopen() else {
-            return Ok(None);
-        };
-        Ok(Some(Reopen::of(reopen)))
+        crate::errors::guarded(self.boundary(), || {
+            let Some(reopen) = self.held(py)?.reopen() else {
+                return Ok(None);
+            };
+            Ok(Some(Reopen::of(reopen)))
+        })
     }
 
     /// Submits a batch, waiting for credit, and returns its submission id. `data` is a batch a
@@ -440,12 +474,14 @@ impl Producer {
         data: &Bound<'_, PyAny>,
         cancel: Option<PyRef<'_, Cancel>>,
     ) -> PyResult<u64> {
-        let py = slf.py();
-        let producer = Self::shared(slf)?;
-        let submitted = submitted(py, &producer, data)?;
-        let cancel = token(cancel.as_ref());
-        let sent = py.detach(|| submitted.send(&producer, cancel));
-        sent.map_err(|failure| errors::raise(py, failure))
+        crate::errors::guarded(None, || {
+            let py = slf.py();
+            let producer = Self::shared(slf)?;
+            let submitted = submitted(py, &producer, data)?;
+            let cancel = token(cancel.as_ref());
+            let sent = py.detach(|| submitted.send(&producer, cancel));
+            sent.map_err(|failure| errors::raise(py, failure))
+        })
     }
 
     /// Waits for the outcome of `submission` and takes it.
@@ -455,39 +491,47 @@ impl Producer {
         submission: u64,
         cancel: Option<PyRef<'_, Cancel>>,
     ) -> PyResult<SubmissionOutcome> {
-        let py = slf.py();
-        let producer = Self::shared(slf)?;
-        let cancel = token(cancel.as_ref());
-        let rejoined = py.detach(|| producer.rejoin(submission, cancel));
-        match rejoined {
-            Ok(outcome) => Ok(SubmissionOutcome { outcome }),
-            Err(failure) => Err(errors::raise(py, failure)),
-        }
+        crate::errors::guarded(None, || {
+            let py = slf.py();
+            let producer = Self::shared(slf)?;
+            let cancel = token(cancel.as_ref());
+            let rejoined = py.detach(|| producer.rejoin(submission, cancel));
+            match rejoined {
+                Ok(outcome) => Ok(SubmissionOutcome { outcome }),
+                Err(failure) => Err(errors::raise(py, failure)),
+            }
+        })
     }
 
     /// Lets `submission` go, returning its outcome when it is already known.
     fn release(&self, py: Python<'_>, submission: u64) -> PyResult<Option<SubmissionOutcome>> {
-        match self.held(py)?.release(submission) {
-            Ok(Some(outcome)) => Ok(Some(SubmissionOutcome { outcome })),
-            Ok(None) => Ok(None),
-            Err(failure) => Err(errors::raise(py, failure)),
-        }
+        crate::errors::guarded(self.boundary(), || {
+            match self.held(py)?.release(submission) {
+                Ok(Some(outcome)) => Ok(Some(SubmissionOutcome { outcome })),
+                Ok(None) => Ok(None),
+                Err(failure) => Err(errors::raise(py, failure)),
+            }
+        })
     }
 
     /// The submissions the producer holds, in submission order.
     fn pending(&self, py: Python<'_>) -> PyResult<Vec<PendingSubmission>> {
-        let held = self.held(py)?.pending_submissions();
-        Ok(held.iter().map(PendingSubmission::of).collect())
+        crate::errors::guarded(self.boundary(), || {
+            let held = self.held(py)?.pending_submissions();
+            Ok(held.iter().map(PendingSubmission::of).collect())
+        })
     }
 
     /// Closes the producer, waiting until the server has.
     #[pyo3(signature = (*, cancel = None))]
     fn close(slf: &Bound<'_, Self>, cancel: Option<PyRef<'_, Cancel>>) -> PyResult<()> {
-        let py = slf.py();
-        let producer = Self::shared(slf)?;
-        let cancel = token(cancel.as_ref());
-        let closed = py.detach(|| producer.close(cancel));
-        closed.map_err(|failure| errors::raise(py, failure))
+        crate::errors::guarded(Self::boundary_of(slf), || {
+            let py = slf.py();
+            let producer = Self::shared(slf)?;
+            let cancel = token(cancel.as_ref());
+            let closed = py.detach(|| producer.close(cancel));
+            closed.map_err(|failure| errors::raise(py, failure))
+        })
     }
 }
 
@@ -499,6 +543,20 @@ pub(crate) struct Consumer {
 }
 
 impl Consumer {
+    /// The session a call on the consumer is made on, until its `with` block releases it.
+    fn boundary(&self) -> Option<host::SessionBoundary> {
+        self.consumer.as_deref().map(host::Consumer::boundary)
+    }
+
+    /// The session a call on the consumer is made on, while no other call holds it mutably; that
+    /// call reports the conflict itself.
+    fn boundary_of(slf: &Bound<'_, Self>) -> Option<host::SessionBoundary> {
+        match slf.try_borrow() {
+            Ok(held) => held.boundary(),
+            Err(_held_mutably) => None,
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "opening takes the session, the endpoint, its fields, its credit and a token"
@@ -552,8 +610,10 @@ impl Consumer {
 impl Consumer {
     /// The consumer itself, which leaving the block releases.
     fn __enter__(slf: Bound<'_, Self>) -> PyResult<Bound<'_, Self>> {
-        Self::shared(&slf)?;
-        Ok(slf)
+        crate::errors::guarded(Self::boundary_of(&slf), || {
+            Self::shared(&slf)?;
+            Ok(slf)
+        })
     }
 
     /// Releases the consumer, closing it without waiting when it is still open, as collecting it
@@ -564,91 +624,111 @@ impl Consumer {
         _exception_type: &Bound<'_, PyAny>,
         _exception: &Bound<'_, PyAny>,
         _traceback: &Bound<'_, PyAny>,
-    ) -> bool {
-        self.consumer = None;
-        false
+    ) -> PyResult<bool> {
+        crate::errors::guarded_value(self.boundary(), || {
+            self.consumer = None;
+            false
+        })
     }
 
     /// The schema of the consumer's batches.
     #[getter]
     fn schema(&self, py: Python<'_>) -> PyResult<Schema> {
-        Ok(Schema::new(self.held(py)?.schema().clone()))
+        crate::errors::guarded(self.boundary(), || {
+            Ok(Schema::new(self.held(py)?.schema().clone()))
+        })
     }
 
     #[getter]
     fn state(&self, py: Python<'_>) -> PyResult<EndpointState> {
-        Ok(EndpointState::from(self.held(py)?.state()))
+        crate::errors::guarded(self.boundary(), || {
+            Ok(EndpointState::from(self.held(py)?.state()))
+        })
     }
 
     #[getter]
     fn generation(&self, py: Python<'_>) -> PyResult<u64> {
-        Ok(self.held(py)?.description().generation)
+        crate::errors::guarded(self.boundary(), || {
+            Ok(self.held(py)?.description().generation)
+        })
     }
 
     /// The digest of the contract the consumer was opened under.
     #[getter]
     fn contract<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        let consumer = self.held(py)?;
-        Ok(PyBytes::new(
-            py,
-            consumer.description().contract.as_digest(),
-        ))
+        crate::errors::guarded(self.boundary(), || {
+            let consumer = self.held(py)?;
+            Ok(PyBytes::new(
+                py,
+                consumer.description().contract.as_digest(),
+            ))
+        })
     }
 
     #[getter]
     fn grant(&self, py: Python<'_>) -> PyResult<Grant> {
-        let description = self.held(py)?.description();
-        Ok(Grant {
-            batches: description.granted.batches.get(),
-            bytes: description.granted.bytes.get(),
-            max_batch_rows: description.max_batch_rows,
-            max_batch_bytes: description.max_batch_bytes,
+        crate::errors::guarded(self.boundary(), || {
+            let description = self.held(py)?.description();
+            Ok(Grant {
+                batches: description.granted.batches.get(),
+                bytes: description.granted.bytes.get(),
+                max_batch_rows: description.max_batch_rows,
+                max_batch_bytes: description.max_batch_bytes,
+            })
         })
     }
 
     #[getter]
     fn policy(&self, py: Python<'_>) -> PyResult<Policy> {
-        let description = self.held(py)?.description();
-        Ok(Policy::of(
-            description.window,
-            description.ack_timeout,
-            description.retry_backoff,
-            description.retry_max_backoff,
-        ))
+        crate::errors::guarded(self.boundary(), || {
+            let description = self.held(py)?.description();
+            Ok(Policy::of(
+                description.window,
+                description.ack_timeout,
+                description.retry_backoff,
+                description.retry_max_backoff,
+            ))
+        })
     }
 
     /// Why the consumer has to be opened again, or `None` while it does not.
     #[getter]
     fn reopen(&self, py: Python<'_>) -> PyResult<Option<Reopen>> {
-        let Some(reopen) = self.held(py)?.reopen() else {
-            return Ok(None);
-        };
-        Ok(Some(Reopen::of(reopen)))
+        crate::errors::guarded(self.boundary(), || {
+            let Some(reopen) = self.held(py)?.reopen() else {
+                return Ok(None);
+            };
+            Ok(Some(Reopen::of(reopen)))
+        })
     }
 
     /// Waits for the next delivery.
     #[pyo3(signature = (*, cancel = None))]
     fn next(slf: &Bound<'_, Self>, cancel: Option<PyRef<'_, Cancel>>) -> PyResult<Delivery> {
-        let py = slf.py();
-        let consumer = Self::shared(slf)?;
-        let cancel = token(cancel.as_ref());
-        let read = py.detach(|| consumer.next(cancel));
-        match read {
-            Ok(delivery) => Ok(Delivery {
-                delivery: Some(Arc::new(delivery)),
-            }),
-            Err(failure) => Err(errors::raise(py, failure)),
-        }
+        crate::errors::guarded(Self::boundary_of(slf), || {
+            let py = slf.py();
+            let consumer = Self::shared(slf)?;
+            let cancel = token(cancel.as_ref());
+            let read = py.detach(|| consumer.next(cancel));
+            match read {
+                Ok(delivery) => Ok(Delivery {
+                    delivery: Some(Arc::new(delivery)),
+                }),
+                Err(failure) => Err(errors::raise(py, failure)),
+            }
+        })
     }
 
     /// Closes the consumer, waiting until the server has.
     #[pyo3(signature = (*, cancel = None))]
     fn close(slf: &Bound<'_, Self>, cancel: Option<PyRef<'_, Cancel>>) -> PyResult<()> {
-        let py = slf.py();
-        let consumer = Self::shared(slf)?;
-        let cancel = token(cancel.as_ref());
-        let closed = py.detach(|| consumer.close(cancel));
-        closed.map_err(|failure| errors::raise(py, failure))
+        crate::errors::guarded(Self::boundary_of(slf), || {
+            let py = slf.py();
+            let consumer = Self::shared(slf)?;
+            let cancel = token(cancel.as_ref());
+            let closed = py.detach(|| consumer.close(cancel));
+            closed.map_err(|failure| errors::raise(py, failure))
+        })
     }
 }
 
@@ -665,6 +745,20 @@ pub(crate) struct Delivery {
 }
 
 impl Delivery {
+    /// The session a call on the delivery is made on, until its `with` block releases it.
+    fn boundary(&self) -> Option<host::SessionBoundary> {
+        self.delivery.as_deref().map(host::Delivery::boundary)
+    }
+
+    /// The session a call on the delivery is made on, while no other call holds it mutably; that
+    /// call reports the conflict itself.
+    fn boundary_of(slf: &Bound<'_, Self>) -> Option<host::SessionBoundary> {
+        match slf.try_borrow() {
+            Ok(held) => held.boundary(),
+            Err(_held_mutably) => None,
+        }
+    }
+
     /// The delivery a call that does not wait reads.
     fn held(&self, py: Python<'_>) -> PyResult<&host::Delivery> {
         match &self.delivery {
@@ -688,8 +782,10 @@ impl Delivery {
 impl Delivery {
     /// The delivery itself, which leaving the block releases.
     fn __enter__(slf: Bound<'_, Self>) -> PyResult<Bound<'_, Self>> {
-        Self::shared(&slf)?;
-        Ok(slf)
+        crate::errors::guarded(Self::boundary_of(&slf), || {
+            Self::shared(&slf)?;
+            Ok(slf)
+        })
     }
 
     /// Releases the delivery, settling nothing, as collecting it does. A view of its stream keeps
@@ -700,56 +796,64 @@ impl Delivery {
         _exception_type: &Bound<'_, PyAny>,
         _exception: &Bound<'_, PyAny>,
         _traceback: &Bound<'_, PyAny>,
-    ) -> bool {
-        self.delivery = None;
-        false
+    ) -> PyResult<bool> {
+        crate::errors::guarded_value(self.boundary(), || {
+            self.delivery = None;
+            false
+        })
     }
 
     /// The identity every attempt of the same output keeps.
     #[getter]
     fn identity<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        Ok(PyBytes::new(py, self.held(py)?.identity()))
+        crate::errors::guarded(self.boundary(), || {
+            Ok(PyBytes::new(py, self.held(py)?.identity()))
+        })
     }
 
     /// The reference this attempt is settled by.
     #[getter]
     fn reference<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        Ok(PyBytes::new(py, self.held(py)?.reference()))
+        crate::errors::guarded(self.boundary(), || {
+            Ok(PyBytes::new(py, self.held(py)?.reference()))
+        })
     }
 
     #[getter]
     fn source_relay(&self, py: Python<'_>) -> PyResult<&str> {
-        Ok(self.held(py)?.source_relay())
+        crate::errors::guarded(self.boundary(), || Ok(self.held(py)?.source_relay()))
     }
 
     /// The fingerprint of the branch the output came from, or `None` when it is
     /// unparametrized.
     #[getter]
     fn branch_fingerprint<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyBytes>>> {
-        let Some(fingerprint) = self.held(py)?.branch_fingerprint() else {
-            return Ok(None);
-        };
-        Ok(Some(PyBytes::new(py, fingerprint)))
+        crate::errors::guarded(self.boundary(), || {
+            let Some(fingerprint) = self.held(py)?.branch_fingerprint() else {
+                return Ok(None);
+            };
+            Ok(Some(PyBytes::new(py, fingerprint)))
+        })
     }
 
     /// The rows the delivery carries.
     #[getter]
     fn members(&self, py: Python<'_>) -> PyResult<u32> {
-        Ok(self.held(py)?.members())
+        crate::errors::guarded(self.boundary(), || Ok(self.held(py)?.members()))
     }
 
     /// The domain's logical time when the output was produced, in nanoseconds since the Unix
     /// epoch.
     #[getter]
     fn execution_now(&self, py: Python<'_>) -> PyResult<i64> {
-        Ok(self.held(py)?.execution_now())
+        crate::errors::guarded(self.boundary(), || Ok(self.held(py)?.execution_now()))
     }
 
     /// The delivery's canonical Arrow IPC stream, borrowed without a copy. The view keeps the
     /// delivery alive.
     #[getter]
     fn ipc<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyMemoryView>> {
-        PyMemoryView::from(slf.as_any())
+        crate::errors::guarded(Self::boundary_of(slf), || PyMemoryView::from(slf.as_any()))
     }
 
     unsafe fn __getbuffer__(
@@ -757,68 +861,79 @@ impl Delivery {
         view: *mut ffi::Py_buffer,
         flags: c_int,
     ) -> PyResult<()> {
-        let delivery = Self::shared(&slf)?;
-        // SAFETY: Python passes a view to fill; the stream is owned by the delivery whose
-        // reference the view holds below until it is released.
-        unsafe { values::export_bytes(slf.as_any(), delivery.ipc(), view, flags)? };
-        // The view keeps its own reference to the delivery, so a `with` block that releases the
-        // object leaves the stream the view borrows valid until `__releasebuffer__`.
-        //
-        // SAFETY: `view` is the view Python asked this object to fill, `export_bytes` filled it,
-        // and its `internal` slot belongs to the exporter.
-        unsafe {
-            (*view).internal = Arc::into_raw(delivery).cast_mut().cast();
-        }
-        Ok(())
+        crate::errors::guarded(None, || {
+            let delivery = Self::shared(&slf)?;
+            // SAFETY: Python passes a view to fill; the stream is owned by the delivery whose
+            // reference the view holds below until it is released.
+            unsafe { values::export_bytes(slf.as_any(), delivery.ipc(), view, flags)? };
+            // The view keeps its own reference to the delivery, so a `with` block that releases the
+            // object leaves the stream the view borrows valid until `__releasebuffer__`.
+            //
+            // SAFETY: `view` is the view Python asked this object to fill, `export_bytes` filled it,
+            // and its `internal` slot belongs to the exporter.
+            unsafe {
+                (*view).internal = Arc::into_raw(delivery).cast_mut().cast();
+            }
+            Ok(())
+        })
     }
 
     unsafe fn __releasebuffer__(slf: Bound<'_, Self>, view: *mut ffi::Py_buffer) {
-        drop(slf);
-        // SAFETY: Python passes the view this object filled, once, when the view is released, and
-        // `__getbuffer__` left in its `internal` slot the reference it took.
-        let internal = unsafe { (*view).internal };
-        if internal.is_null() {
-            return;
-        }
-        // SAFETY: `internal` is the pointer `Arc::into_raw` returned for this view's reference,
-        // which nothing else reclaims.
-        drop(unsafe { Arc::from_raw(internal.cast::<host::Delivery>().cast_const()) });
+        // Python cannot be told of a failure here: a panic poisons the delivery's session, whose
+        // next call raises `FatalError`.
+        let session = Self::boundary_of(&slf);
+        nervix_client_host::enter_infallible(session.as_ref(), crate::errors::CALL, (), || {
+            drop(slf);
+            // SAFETY: Python passes the view this object filled, once, when the view is released, and
+            // `__getbuffer__` left in its `internal` slot the reference it took.
+            let internal = unsafe { (*view).internal };
+            if internal.is_null() {
+                return;
+            }
+            // SAFETY: `internal` is the pointer `Arc::into_raw` returned for this view's reference,
+            // which nothing else reclaims.
+            drop(unsafe { Arc::from_raw(internal.cast::<host::Delivery>().cast_const()) });
+        })
     }
 
     /// The batch the delivery carries, decoded the first time it is read and held to the
     /// consumer's schema and the delivery's row count.
     #[getter]
     fn batch(&self, py: Python<'_>) -> PyResult<Batch> {
-        match self.held(py)?.batch() {
+        crate::errors::guarded(self.boundary(), || match self.held(py)?.batch() {
             Ok(batch) => Ok(Batch::new(batch.clone())),
             Err(failure) => Err(errors::raise(py, failure)),
-        }
+        })
     }
 
     /// Acknowledges the delivery.
     #[pyo3(signature = (*, cancel = None))]
     fn ack(slf: &Bound<'_, Self>, cancel: Option<PyRef<'_, Cancel>>) -> PyResult<Settlement> {
-        let py = slf.py();
-        let delivery = Self::shared(slf)?;
-        let cancel = token(cancel.as_ref());
-        let settled = py.detach(|| delivery.ack(cancel));
-        match settled {
-            Ok(settlement) => Ok(Settlement::from(settlement)),
-            Err(failure) => Err(errors::raise(py, failure)),
-        }
+        crate::errors::guarded(Self::boundary_of(slf), || {
+            let py = slf.py();
+            let delivery = Self::shared(slf)?;
+            let cancel = token(cancel.as_ref());
+            let settled = py.detach(|| delivery.ack(cancel));
+            match settled {
+                Ok(settlement) => Ok(Settlement::from(settlement)),
+                Err(failure) => Err(errors::raise(py, failure)),
+            }
+        })
     }
 
     /// Asks for the delivery again, after the emitter's retry backoff.
     #[pyo3(signature = (*, cancel = None))]
     fn retry(slf: &Bound<'_, Self>, cancel: Option<PyRef<'_, Cancel>>) -> PyResult<Settlement> {
-        let py = slf.py();
-        let delivery = Self::shared(slf)?;
-        let cancel = token(cancel.as_ref());
-        let settled = py.detach(|| delivery.retry(cancel));
-        match settled {
-            Ok(settlement) => Ok(Settlement::from(settlement)),
-            Err(failure) => Err(errors::raise(py, failure)),
-        }
+        crate::errors::guarded(Self::boundary_of(slf), || {
+            let py = slf.py();
+            let delivery = Self::shared(slf)?;
+            let cancel = token(cancel.as_ref());
+            let settled = py.detach(|| delivery.retry(cancel));
+            match settled {
+                Ok(settlement) => Ok(Settlement::from(settlement)),
+                Err(failure) => Err(errors::raise(py, failure)),
+            }
+        })
     }
 
     /// Rejects the delivery for `reason`, which the emitter's error arms handle.
@@ -828,14 +943,16 @@ impl Delivery {
         reason: &str,
         cancel: Option<PyRef<'_, Cancel>>,
     ) -> PyResult<Settlement> {
-        let py = slf.py();
-        let delivery = Self::shared(slf)?;
-        let cancel = token(cancel.as_ref());
-        let settled = py.detach(|| delivery.reject(reason, cancel));
-        match settled {
-            Ok(settlement) => Ok(Settlement::from(settlement)),
-            Err(failure) => Err(errors::raise(py, failure)),
-        }
+        crate::errors::guarded(None, || {
+            let py = slf.py();
+            let delivery = Self::shared(slf)?;
+            let cancel = token(cancel.as_ref());
+            let settled = py.detach(|| delivery.reject(reason, cancel));
+            match settled {
+                Ok(settlement) => Ok(Settlement::from(settlement)),
+                Err(failure) => Err(errors::raise(py, failure)),
+            }
+        })
     }
 }
 

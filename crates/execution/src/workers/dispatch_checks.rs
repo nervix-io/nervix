@@ -82,52 +82,6 @@ async fn an_interrupted_worker_closes_its_waiting_jobs_and_returns_the_class() {
 }
 
 #[nervix_primitives::test]
-async fn a_panicking_job_reports_its_own_failure_and_the_worker_drains_its_successor() {
-    let pool = test_pool(NonZeroUsize::MIN);
-    let executor = Executor::default();
-    let held = HeldWorker::new(&pool);
-    let charge = executor
-        .try_reserve(MemoryClass::Management, 1)
-        .assured("one byte fits in the management budget");
-    let mut panicking = Box::pin(pool.run(None, charge, |_, _| {
-        panic!("the callback's deliberate panic")
-    }));
-    assert!(
-        std::future::poll_fn(|cx| Poll::Ready(panicking.as_mut().poll(cx)))
-            .await
-            .is_pending()
-    );
-    let charge = executor
-        .try_reserve(MemoryClass::Management, 1)
-        .assured("a second byte fits in the management budget");
-    let mut succeeding = Box::pin(pool.run(None, charge, |_, _| 7));
-    assert!(
-        std::future::poll_fn(|cx| Poll::Ready(succeeding.as_mut().poll(cx)))
-            .await
-            .is_pending()
-    );
-    drop(held);
-    let failure = panicking
-        .await
-        .expect_err("the deliberate panic is reported");
-    assert!(matches!(
-        failure.current_context(),
-        ExecutionError::JobPanicked { class: LANE }
-    ));
-    assert_eq!(
-        succeeding
-            .await
-            .assured("the worker survives the first callback's panic"),
-        7
-    );
-    let drained = pool.snapshot();
-    assert_eq!(drained.completed, 2);
-    assert_eq!(drained.running, 0);
-    assert_eq!(drained.waiting, 0);
-    assert_eq!(executor.snapshot().management_memory.reserved_bytes, 0);
-}
-
-#[nervix_primitives::test]
 async fn a_single_worker_drains_its_backlog_without_polling_submitters_again() {
     let pool = test_pool(NonZeroUsize::MIN);
     let executor = Executor::default();

@@ -30,11 +30,13 @@ pub unsafe extern "C" fn nx_domain_clock_domain(
     domain: *mut *const u8,
     domain_len: *mut usize,
 ) {
-    // SAFETY: the header requires a live clock and writable out-parameters.
-    unsafe {
-        let clock = abi::accessor(clock);
-        abi::write_bytes(domain, domain_len, clock.domain().as_str().as_bytes());
-    }
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires a live clock and writable out-parameters.
+        unsafe {
+            let clock = abi::accessor(clock);
+            abi::write_bytes(domain, domain_len, clock.domain().as_str().as_bytes());
+        }
+    })
 }
 
 /// # Safety
@@ -42,8 +44,10 @@ pub unsafe extern "C" fn nx_domain_clock_domain(
 /// `clock` is a live clock this library returned.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_domain_clock_generation(clock: *const DomainClock) -> u64 {
-    // SAFETY: the header requires a live clock.
-    unsafe { abi::accessor(clock) }.generation()
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires a live clock.
+        unsafe { abi::accessor(clock) }.generation()
+    })
 }
 
 /// # Safety
@@ -51,8 +55,10 @@ pub unsafe extern "C" fn nx_domain_clock_generation(clock: *const DomainClock) -
 /// `clock` is a live clock this library returned.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_domain_clock_state(clock: *const DomainClock) -> ClockState {
-    // SAFETY: the header requires a live clock.
-    unsafe { abi::accessor(clock) }.state()
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires a live clock.
+        unsafe { abi::accessor(clock) }.state()
+    })
 }
 
 /// # Safety
@@ -67,16 +73,18 @@ pub unsafe extern "C" fn nx_domain_clock_paced(
     utc_anchor: *mut i64,
     time_rate: *mut f64,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe {
-        write_paced(
-            clock,
-            period_nanos,
-            skew_nanos,
-            logical_origin,
-            utc_anchor,
-            time_rate,
-        )
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe {
+            write_paced(
+                clock,
+                period_nanos,
+                skew_nanos,
+                logical_origin,
+                utc_anchor,
+                time_rate,
+            )
+        })
     })
 }
 
@@ -115,19 +123,21 @@ pub unsafe extern "C" fn nx_domain_clock_tick(
     authority_utc: *mut i64,
     serving_logical: *mut i64,
 ) -> bool {
-    // SAFETY: the header requires a live clock.
-    let clock = unsafe { abi::accessor(clock) };
-    let Some(tick) = clock.tick() else {
-        return false;
-    };
-    // SAFETY: the header requires writable out-parameters.
-    unsafe {
-        abi::write(tick_id, tick.tick_id);
-        abi::write(logical_boundary, tick.logical_boundary.unix_nanos());
-        abi::write(authority_utc, tick.authority_utc.unix_nanos());
-        abi::write(serving_logical, tick.serving_logical.unix_nanos());
-    }
-    true
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires a live clock.
+        let clock = unsafe { abi::accessor(clock) };
+        let Some(tick) = clock.tick() else {
+            return false;
+        };
+        // SAFETY: the header requires writable out-parameters.
+        unsafe {
+            abi::write(tick_id, tick.tick_id);
+            abi::write(logical_boundary, tick.logical_boundary.unix_nanos());
+            abi::write(authority_utc, tick.authority_utc.unix_nanos());
+            abi::write(serving_logical, tick.serving_logical.unix_nanos());
+        }
+        true
+    })
 }
 
 /// # Safety
@@ -139,8 +149,10 @@ pub unsafe extern "C" fn nx_domain_clock_logical_time_at(
     utc: i64,
     logical: *mut i64,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_logical_time_at(clock, utc, logical) })
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_logical_time_at(clock, utc, logical) })
+    })
 }
 
 /// # Safety
@@ -170,8 +182,10 @@ pub unsafe extern "C" fn nx_domain_clock_wall_duration_until(
     target: i64,
     wait_nanos: *mut u64,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_wall_duration_until(clock, utc, target, wait_nanos) })
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_wall_duration_until(clock, utc, target, wait_nanos) })
+    })
 }
 
 /// # Safety
@@ -206,9 +220,11 @@ pub unsafe extern "C" fn nx_domain_clock_admission_window(
     earliest_center: *mut i64,
     latest_center: *mut i64,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe {
-        write_admission_window(clock, utc, has_window, earliest_center, latest_center)
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe {
+            write_admission_window(clock, utc, has_window, earliest_center, latest_center)
+        })
     })
 }
 
@@ -251,8 +267,10 @@ pub unsafe extern "C" fn nx_domain_clock_admits(
     event: i64,
     admitted: *mut bool,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_admits(clock, utc, event, admitted) })
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_admits(clock, utc, event, admitted) })
+    })
 }
 
 /// # Safety
@@ -281,10 +299,12 @@ unsafe fn write_admits(
 /// `clock` is a live reference to a clock this library returned.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_domain_clock_retain(clock: *mut DomainClock) -> *mut DomainClock {
-    // SAFETY: the header requires a live reference, which `into_shared` or this function made
-    // from an `Arc`. Wrapping it in `ManuallyDrop` leaves the caller's reference in place.
-    let shared = ManuallyDrop::new(unsafe { Arc::from_raw(clock.cast_const()) });
-    Arc::into_raw(Arc::clone(&shared)).cast_mut()
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires a live reference, which `into_shared` or this function made
+        // from an `Arc`. Wrapping it in `ManuallyDrop` leaves the caller's reference in place.
+        let shared = ManuallyDrop::new(unsafe { Arc::from_raw(clock.cast_const()) });
+        Arc::into_raw(Arc::clone(&shared)).cast_mut()
+    })
 }
 
 /// # Safety
@@ -292,10 +312,12 @@ pub unsafe extern "C" fn nx_domain_clock_retain(clock: *mut DomainClock) -> *mut
 /// A non-null `clock` is a reference this library returned that has not been released.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_domain_clock_release(clock: *mut DomainClock) {
-    if clock.is_null() {
-        return;
-    }
-    // SAFETY: the header requires an unreleased reference, which `into_shared` or
-    // `nx_domain_clock_retain` made from an `Arc`.
-    drop(unsafe { Arc::from_raw(clock.cast_const()) });
+    abi::guarded_value(None, || {
+        if clock.is_null() {
+            return;
+        }
+        // SAFETY: the header requires an unreleased reference, which `into_shared` or
+        // `nx_domain_clock_retain` made from an `Arc`.
+        drop(unsafe { Arc::from_raw(clock.cast_const()) });
+    })
 }

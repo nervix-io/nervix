@@ -108,6 +108,8 @@ pub enum StagingRoomRefusal {
     NotLeader,
     #[error("{asked_bytes} bytes are more than its whole staging area of {area_bytes} bytes")]
     LargerThanArea { asked_bytes: u64, area_bytes: u64 },
+    #[error("the asking node has released what it reserves the room for")]
+    Released,
 }
 
 /// A node's complete admitted-work view during the backup's domain drain.
@@ -279,10 +281,7 @@ pub struct InstallRestoredStateRequest {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub enum InstallRestoredStateAction {
     Publish { inventory: RestoreStateInventory },
-    Chunk {
-        offset: u64,
-        payload: Vec<u8>,
-    },
+    Chunk { offset: u64, payload: Vec<u8> },
     Finish,
 }
 
@@ -403,6 +402,7 @@ mod wire_properties {
                         },
                         RuntimeState::WindowProcessor { schema },
                         RuntimeState::BranchLru { schema },
+                        RuntimeState::Reorderer { schema },
                     ];
                     let mut uploads = Vec::new();
                     for state in states {
@@ -417,6 +417,7 @@ mod wire_properties {
                             RuntimeState::WasmProcessor { .. } => ModelKind::WasmProcessor,
                             RuntimeState::WindowProcessor { .. } => ModelKind::WindowProcessor,
                             RuntimeState::Inferencer { .. } => ModelKind::Inferencer,
+                            RuntimeState::Reorderer { .. } => ModelKind::Reorderer,
                         };
                         for scope in 0..3 {
                             let fields = vec![RemoteRuntimeField {

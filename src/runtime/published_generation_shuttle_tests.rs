@@ -5,7 +5,8 @@
 //! - **Owns.** The ordering invariant of the branch's dirty mark and its wake: a snapshot task that
 //!   registers for the wake before it reads the mark never waits while the branch's live state is
 //!   dirty, whether the branch marks it before, during or after the task's read, and a publication
-//!   that cleared the mark leaves a later change to wake the task again.
+//!   that cleared the mark leaves a later change to wake the task again. The same holds for a save
+//!   another node wants: the task never waits while one is owed.
 //! - **Depends on.** The production published generations and the Shuttle runner of the model
 //!   harness.
 //! - **Must not know.** What a generation holds, how it is persisted, or the interconnect.
@@ -108,4 +109,56 @@ fn a_branch_change_racing_the_snapshot_task_wait() {
 #[test]
 fn shuttle_a_branch_change_racing_the_snapshot_task_wait_is_never_missed() {
     check_interleavings(a_branch_change_racing_the_snapshot_task_wait);
+}
+
+/// The snapshot task's loop for a state whose saves another node may want: register for the wake,
+/// read whether a save is wanted, and save what is published while one is, until the generation at
+/// `expected` is saved.
+async fn saving_task(generations: StdArc<PublishedGenerations<u64>>, expected: u64) {
+    loop {
+        let mut changed = pin!(generations.changed().notified());
+        changed.as_mut().enable();
+        if generations.is_persistence_wanted() {
+            let published = generations.load();
+            // The write itself, during which the branch goes on publishing.
+            nervix_primitives::task::yield_now().await;
+            generations.record_persisted(published.revision);
+            continue;
+        }
+        if generations.last_persisted_lsm() >= expected {
+            return;
+        }
+        changed.await;
+    }
+}
+
+/// Another node wants the newest of two publications saved, each time while the snapshot task may be
+/// registering, reading what is wanted, saving or waiting. The snapshot task ends having saved the
+/// last one: a missed wake would leave it waiting with a save owed, which Shuttle reports as a
+/// deadlock.
+fn a_wanted_save_racing_the_snapshot_task_wait() {
+    shuttle::future::block_on(async {
+        let generations = StdArc::new(PublishedGenerations::restored(0, 0_u64));
+        let wanting = generations.clone();
+        let requests = nervix_primitives::task::spawn(async move {
+            for value in 1..=2 {
+                let revision = wanting.publish(value);
+                nervix_primitives::task::yield_now().await;
+                wanting.want_persisted(revision);
+                nervix_primitives::task::yield_now().await;
+            }
+        });
+        saving_task(generations.clone(), 2).await;
+        requests.await.assured(MODEL_TASK_JOINS);
+        assert_eq!(generations.last_persisted_lsm(), 2);
+        assert!(
+            !generations.is_persistence_wanted(),
+            "a save is still owed after the newest generation was saved"
+        );
+    });
+}
+
+#[test]
+fn shuttle_a_save_another_node_wants_is_never_left_waiting() {
+    check_interleavings(a_wanted_save_racing_the_snapshot_task_wait);
 }

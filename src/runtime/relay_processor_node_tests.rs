@@ -39,7 +39,10 @@ impl OneProcessorBranch {
             .get_mut(&node)
             .assured("the fixture declares its one processor");
         shape(processor);
-        if processor.kind == ModelKind::Deduplicator {
+        if matches!(
+            processor.kind,
+            ModelKind::Deduplicator | ModelKind::Reorderer
+        ) {
             publish_state_identity(
                 &runtime,
                 &domain,
@@ -450,6 +453,7 @@ async fn a_row_whose_order_key_fails_is_refused_alone_and_never_held() {
                     compiled_program: None,
                 }],
             },
+            held_schemas: Arc::new(HeldRowSchemas::new(keyed_row_schema(), &order_by)),
             order_by,
             max_time: Duration::from_secs(3600),
             compiled_program: Some(program),
@@ -586,6 +590,10 @@ async fn rows_held_under_an_ending_key_are_released_by_the_finalizing_flush() {
             output_routes: RelayProcessorOutputsTemplate {
                 routes: vec![route],
             },
+            held_schemas: Arc::new(HeldRowSchemas::new(
+                test_schema(&[("value", ParseAsType::I64)]),
+                &order_by,
+            )),
             order_by,
             max_time: Duration::from_secs(3600),
             compiled_program: Some(program),
@@ -644,6 +652,10 @@ async fn reorderer_deadline_failure_removes_the_rows_whose_acks_it_answers() {
             output_routes: RelayProcessorOutputsTemplate {
                 routes: vec![route],
             },
+            held_schemas: Arc::new(HeldRowSchemas::new(
+                test_schema(&[("value", ParseAsType::I64)]),
+                &order_by,
+            )),
             order_by,
             max_time: Duration::from_secs(3600),
             compiled_program: Some(program),
@@ -740,9 +752,14 @@ async fn an_input_filter_without_its_program_fails_the_batch_as_an_internal_erro
 async fn a_reorderer_without_its_by_program_fails_the_batch_as_an_internal_error() {
     let (message, outcome) = report_of_one_batch(|processor| {
         processor.kind = ModelKind::Reorderer;
+        let order_by = test_inherited_key_plan("value", ParseAsType::I64);
         processor.operation = RelayProcessorOperationTemplate::Reorderer {
             output_routes: RelayProcessorOutputsTemplate { routes: Vec::new() },
-            order_by: test_inherited_key_plan("value", ParseAsType::I64),
+            held_schemas: Arc::new(HeldRowSchemas::new(
+                test_schema(&[("value", ParseAsType::I64)]),
+                &order_by,
+            )),
+            order_by,
             max_time: Duration::from_secs(60),
             compiled_program: None,
         };

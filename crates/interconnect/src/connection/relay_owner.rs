@@ -729,12 +729,14 @@ impl RelayPeerOwner {
             RelayPeerProtocol::holds_attempt(attempts, channel)
         });
         // Terminal outcomes whose replies were lost remain available throughout reconciliation: an
-        // attempt is kept for its own delivery's retention after its last progress.
+        // attempt is kept for its own delivery's retention after its last progress. The sweep's
+        // instant was read before it took this state, so an attempt, inbound or outbound, that
+        // recorded progress since is not idle.
         let mut expired = Vec::new();
         for record in state.attempts.values() {
-            let idle = now
-                .checked_duration_since(record.last_progress())
-                .assured("a relay sweep follows the attempt's progress");
+            let Some(idle) = now.checked_duration_since(record.last_progress()) else {
+                continue;
+            };
             if idle >= record.retention().duration() {
                 expired.push(StdArc::clone(record));
             }
@@ -745,9 +747,9 @@ impl RelayPeerOwner {
         }
         let mut expired_outbound = Vec::new();
         for (key, attempt) in &state.outbound_attempts {
-            let idle = now
-                .checked_duration_since(attempt.last_progress)
-                .assured("a relay sweep follows outbound progress");
+            let Some(idle) = now.checked_duration_since(attempt.last_progress) else {
+                continue;
+            };
             if idle >= attempt.retention.duration() {
                 expired_outbound.push(key.clone());
             }

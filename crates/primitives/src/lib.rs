@@ -264,6 +264,11 @@ pub mod deadlock;
 mod lint;
 #[cfg(feature = "native")]
 pub mod net;
+#[cfg(all(
+    feature = "native",
+    not(any(feature = "loom", feature = "shuttle", feature = "turmoil"))
+))]
+pub mod panic_endpoint;
 #[cfg(feature = "native")]
 pub mod publication;
 #[cfg(feature = "native")]

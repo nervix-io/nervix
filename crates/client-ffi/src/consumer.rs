@@ -33,20 +33,24 @@ pub unsafe extern "C" fn nx_session_subscribe_emitter(
     cancel: *const Cancel,
     out: *mut *mut Consumer,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe {
-        write_opened(
-            session,
-            domain,
-            domain_len,
-            emitter,
-            emitter_len,
-            fields,
-            batches,
-            bytes,
-            cancel,
-            out,
-        )
+    // SAFETY: the header requires `session` to be live or null, as the call itself does.
+    let boundary = unsafe { abi::boundary_of(session) };
+    abi::guarded(boundary, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe {
+            write_opened(
+                session,
+                domain,
+                domain_len,
+                emitter,
+                emitter_len,
+                fields,
+                batches,
+                bytes,
+                cancel,
+                out,
+            )
+        })
     })
 }
 
@@ -97,8 +101,12 @@ pub unsafe extern "C" fn nx_consumer_schema(
     consumer: *const Consumer,
     out: *mut *mut Schema,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_schema(consumer, out) })
+    // SAFETY: the header requires `consumer` to be live or null, as the call itself does.
+    let boundary = unsafe { abi::boundary_of(consumer) };
+    abi::guarded(boundary, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_schema(consumer, out) })
+    })
 }
 
 /// # Safety
@@ -120,8 +128,12 @@ unsafe fn write_schema(consumer: *const Consumer, out: *mut *mut Schema) -> Resu
 /// `consumer` is a live consumer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_consumer_generation(consumer: *const Consumer) -> u64 {
-    // SAFETY: the header requires a live consumer.
-    unsafe { abi::accessor(consumer) }.description().generation
+    // SAFETY: the header requires `consumer` to be live or null, as the call itself does.
+    let boundary = unsafe { abi::boundary_of(consumer) };
+    abi::guarded_value(boundary, || {
+        // SAFETY: the header requires a live consumer.
+        unsafe { abi::accessor(consumer) }.description().generation
+    })
 }
 
 /// # Safety
@@ -133,11 +145,15 @@ pub unsafe extern "C" fn nx_consumer_contract(
     digest: *mut *const u8,
     digest_len: *mut usize,
 ) {
-    // SAFETY: the header requires a live consumer and writable out-parameters.
-    unsafe {
-        let contract = abi::accessor(consumer).description().contract.as_digest();
-        abi::write_bytes(digest, digest_len, contract);
-    }
+    // SAFETY: the header requires `consumer` to be live or null, as the call itself does.
+    let boundary = unsafe { abi::boundary_of(consumer) };
+    abi::guarded_value(boundary, || {
+        // SAFETY: the header requires a live consumer and writable out-parameters.
+        unsafe {
+            let contract = abi::accessor(consumer).description().contract.as_digest();
+            abi::write_bytes(digest, digest_len, contract);
+        }
+    })
 }
 
 /// # Safety
@@ -151,14 +167,18 @@ pub unsafe extern "C" fn nx_consumer_grant(
     max_batch_rows: *mut u32,
     max_batch_bytes: *mut u64,
 ) {
-    // SAFETY: the header requires a live consumer and writable out-parameters.
-    unsafe {
-        let description = abi::accessor(consumer).description();
-        abi::write(batches, description.granted.batches.get());
-        abi::write(bytes, description.granted.bytes.get());
-        abi::write(max_batch_rows, description.max_batch_rows);
-        abi::write(max_batch_bytes, description.max_batch_bytes);
-    }
+    // SAFETY: the header requires `consumer` to be live or null, as the call itself does.
+    let boundary = unsafe { abi::boundary_of(consumer) };
+    abi::guarded_value(boundary, || {
+        // SAFETY: the header requires a live consumer and writable out-parameters.
+        unsafe {
+            let description = abi::accessor(consumer).description();
+            abi::write(batches, description.granted.batches.get());
+            abi::write(bytes, description.granted.bytes.get());
+            abi::write(max_batch_rows, description.max_batch_rows);
+            abi::write(max_batch_bytes, description.max_batch_bytes);
+        }
+    })
 }
 
 /// # Safety
@@ -173,19 +193,23 @@ pub unsafe extern "C" fn nx_consumer_policy(
     retry_backoff_nanos: *mut u64,
     retry_max_backoff_nanos: *mut u64,
 ) {
-    // SAFETY: the header requires a live consumer and writable out-parameters.
-    unsafe {
-        let description = abi::accessor(consumer).description();
-        let acknowledged = Window::from(description.window);
-        abi::write(window, acknowledged.kind);
-        abi::write(outstanding, acknowledged.outstanding);
-        abi::write(ack_timeout_nanos, nanos(description.ack_timeout));
-        abi::write(retry_backoff_nanos, nanos(description.retry_backoff));
-        abi::write(
-            retry_max_backoff_nanos,
-            nanos(description.retry_max_backoff),
-        );
-    }
+    // SAFETY: the header requires `consumer` to be live or null, as the call itself does.
+    let boundary = unsafe { abi::boundary_of(consumer) };
+    abi::guarded_value(boundary, || {
+        // SAFETY: the header requires a live consumer and writable out-parameters.
+        unsafe {
+            let description = abi::accessor(consumer).description();
+            let acknowledged = Window::from(description.window);
+            abi::write(window, acknowledged.kind);
+            abi::write(outstanding, acknowledged.outstanding);
+            abi::write(ack_timeout_nanos, nanos(description.ack_timeout));
+            abi::write(retry_backoff_nanos, nanos(description.retry_backoff));
+            abi::write(
+                retry_max_backoff_nanos,
+                nanos(description.retry_max_backoff),
+            );
+        }
+    })
 }
 
 /// # Safety
@@ -193,8 +217,12 @@ pub unsafe extern "C" fn nx_consumer_policy(
 /// `consumer` is a live consumer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_consumer_state(consumer: *const Consumer) -> EndpointState {
-    // SAFETY: the header requires a live consumer.
-    unsafe { abi::accessor(consumer) }.state()
+    // SAFETY: the header requires `consumer` to be live or null, as the call itself does.
+    let boundary = unsafe { abi::boundary_of(consumer) };
+    abi::guarded_value(boundary, || {
+        // SAFETY: the header requires a live consumer.
+        unsafe { abi::accessor(consumer) }.state()
+    })
 }
 
 /// # Safety
@@ -206,18 +234,22 @@ pub unsafe extern "C" fn nx_consumer_reopen_reason(
     reason: *mut ReopenReason,
     refusal: *mut OpenRefusal,
 ) -> bool {
-    // SAFETY: the header requires a live consumer.
-    let Some(reopen) = unsafe { abi::accessor(consumer) }.reopen() else {
-        return false;
-    };
-    // SAFETY: the header requires writable out-parameters.
-    unsafe {
-        abi::write(reason, reopen.reason());
-        if let Some(refused) = reopen.refusal() {
-            abi::write(refusal, refused);
+    // SAFETY: the header requires `consumer` to be live or null, as the call itself does.
+    let boundary = unsafe { abi::boundary_of(consumer) };
+    abi::guarded_value(boundary, || {
+        // SAFETY: the header requires a live consumer.
+        let Some(reopen) = unsafe { abi::accessor(consumer) }.reopen() else {
+            return false;
+        };
+        // SAFETY: the header requires writable out-parameters.
+        unsafe {
+            abi::write(reason, reopen.reason());
+            if let Some(refused) = reopen.refusal() {
+                abi::write(refusal, refused);
+            }
         }
-    }
-    true
+        true
+    })
 }
 
 /// # Safety
@@ -229,8 +261,12 @@ pub unsafe extern "C" fn nx_consumer_next(
     cancel: *const Cancel,
     out: *mut *mut Delivery,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_next(consumer, cancel, out) })
+    // SAFETY: the header requires `consumer` to be live or null, as the call itself does.
+    let boundary = unsafe { abi::boundary_of(consumer) };
+    abi::guarded(boundary, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_next(consumer, cancel, out) })
+    })
 }
 
 /// # Safety
@@ -258,8 +294,12 @@ pub unsafe extern "C" fn nx_consumer_close(
     consumer: *const Consumer,
     cancel: *const Cancel,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { closed(consumer, cancel) })
+    // SAFETY: the header requires `consumer` to be live or null, as the call itself does.
+    let boundary = unsafe { abi::boundary_of(consumer) };
+    abi::guarded(boundary, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { closed(consumer, cancel) })
+    })
 }
 
 /// # Safety
@@ -277,7 +317,9 @@ unsafe fn closed(consumer: *const Consumer, cancel: *const Cancel) -> Result<(),
 /// other thread is using it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_consumer_free(consumer: *mut Consumer) {
-    // SAFETY: the header requires an unreleased consumer no other thread uses, or null. Dropping
-    // it releases it inside its session's runtime.
-    unsafe { abi::release(consumer) };
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires an unreleased consumer no other thread uses, or null. Dropping
+        // it releases it inside its session's runtime.
+        unsafe { abi::release(consumer) };
+    })
 }

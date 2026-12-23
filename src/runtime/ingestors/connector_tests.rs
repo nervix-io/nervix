@@ -381,8 +381,8 @@ impl PacedIngestorLoopServices for FakeHost {
         })
     }
 
-    fn should_skip_poll(&self) -> bool {
-        self.suspend_intake
+    fn begin_poll(&mut self) -> bool {
+        !self.suspend_intake
     }
 
     fn record_poll_error(&self, reason: String, hint: Option<nervix_connector::BackoffHint>) {
@@ -520,8 +520,9 @@ pub(super) fn empty_ingestor(observations: Arc<Mutex<IngestorLoopObservations>>)
 
 struct FailedCadence;
 
-struct SingleOccurrenceCadence {
-    occurrence: Option<Timestamp>,
+/// A cadence with one beat, after which none is ever due.
+pub(super) struct SingleOccurrenceCadence {
+    pub(super) occurrence: Option<Timestamp>,
 }
 
 #[async_trait]
@@ -2290,12 +2291,12 @@ fn broker_read_observation_follows_each_typed_answer_once() {
         let mut host = FakeHost::running(Arc::new(Mutex::new(IngestorLoopObservations::default())));
         host.expected_oversized = expected_oversized;
         let events = host.read_observations.clone();
-        let host = IngestorLoopHost::new(host);
+        let mut host = IngestorLoopHost::new(host);
         let _outcome = read::BrokerRead {
             batch: case.result,
             end: read::ReadEnd::Stopping,
         }
-        .into_outcome(&host);
+        .into_outcome(&mut host);
         assert_eq!(events.lock().reads, [case.expected]);
         assert_eq!(events.lock().oversized, expected_oversized);
     }

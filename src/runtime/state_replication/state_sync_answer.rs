@@ -74,6 +74,11 @@ impl Runtime {
         let Some(store) = self.inner.state_store.as_ref() else {
             return Ok(None);
         };
+        if let Some(state) = request.state.as_ref()
+            && let ReplicatedState::Reorderer(state) = state.as_ref()
+        {
+            return self.answer_held_rows_request(state, store, after).await;
+        }
         // A placement with live state is answered with that state's revision only, never with
         // another revision the store happens to hold; the revision is stored first when the store
         // does not hold it yet.

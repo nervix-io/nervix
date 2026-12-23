@@ -918,8 +918,8 @@ mod tests {
         drop(never_running);
     }
 
-    /// A probe whose own call reports a cancellation, or whose job fails, answers with that
-    /// failure, and a probe whose start ended before every probe ran answers nothing.
+    /// A probe whose own call reports a cancellation answers with that failure, and a probe whose
+    /// start ended before every probe ran answers nothing.
     #[nervix_primitives::test]
     async fn a_probe_answers_its_failure_and_nothing_once_its_start_ended() {
         let executor = Executor::default();
@@ -942,29 +942,6 @@ mod tests {
                 failure.current_context(),
                 ProbeError::Cancelled {
                     probe: HostProbe::OnnxRuntime
-                }
-            ),
-            "{failure:#}"
-        );
-
-        let mut start = ProbeStart::new();
-        let panicked = HostDetection::probe(
-            &executor,
-            HostProbe::Gpu,
-            admission(&executor).await,
-            start.ticket(),
-            |_, _| -> Result<(), Cancelled> { panic!("the probe's library aborted its call") },
-        );
-        let (panicked, ()) =
-            futures_util::future::join(panicked, start.once_every_probe_runs()).await;
-        let failure = panicked
-            .expect("the probe began")
-            .expect_err("the probe's job panicked");
-        assert!(
-            matches!(
-                failure.current_context(),
-                ProbeError::Execution {
-                    probe: HostProbe::Gpu
                 }
             ),
             "{failure:#}"

@@ -115,7 +115,7 @@ pub(super) async fn report_immediate_failure() {
     super::process_exit::fatal::inject_generator_failure();
 }
 
-fn block_log_sink() {
+pub(super) fn block_log_sink() {
     let (reader, writer) = pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK)
         .assured("the isolated process can create a diagnostic pipe");
     fill_pipe(&writer);

@@ -27,7 +27,7 @@ use super::{
 /// names.
 fn runtime_state(arbitrary: &mut Arbitrary<'_>) -> RuntimeState {
     let schema = arbitrary.schema_fingerprint();
-    match arbitrary.entropy().byte() % 9 {
+    match arbitrary.entropy().byte() % 10 {
         0 => RuntimeState::BranchAggregated,
         1 => RuntimeState::Correlator { schema },
         2 => RuntimeState::Deduplicator { schema },
@@ -45,6 +45,7 @@ fn runtime_state(arbitrary: &mut Arbitrary<'_>) -> RuntimeState {
                 arbitrary.entropy().byte()
             })),
         },
+        8 => RuntimeState::Reorderer { schema },
         _ => RuntimeState::BranchLru { schema },
     }
 }

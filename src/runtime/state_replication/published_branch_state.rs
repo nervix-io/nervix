@@ -1,5 +1,6 @@
 //! Layer: data plane.
-//! Owns: selecting the typed published state of a deduplicator, inferencer or window branch.
+//! Owns: selecting the typed published state of a deduplicator, inferencer, reorderer or window
+//! branch.
 //! May depend on: the shared replicated branch-state owner, the state store, and snapshot requests.
 //! Must not know: how a branch task changes its live state, control-plane transactions, or edge
 //! protocols.
@@ -17,6 +18,7 @@ use super::*;
 pub(in crate::runtime) enum PublishedBranchState {
     Deduplicator(Arc<ReplicatedDeduplicatorState>),
     Inferencer(Arc<ReplicatedInferencerState>),
+    Reorderer(Arc<ReplicatedReordererState>),
     WindowProcessor(Arc<ReplicatedWindowProcessorState>),
 }
 
@@ -25,6 +27,7 @@ impl PublishedBranchState {
         match self {
             Self::Deduplicator(state) => &state.placement,
             Self::Inferencer(state) => &state.placement,
+            Self::Reorderer(state) => &state.placement,
             Self::WindowProcessor(state) => &state.placement,
         }
     }
@@ -33,16 +36,18 @@ impl PublishedBranchState {
         match self {
             Self::Deduplicator(state) => state.replication(),
             Self::Inferencer(state) => state.replication(),
+            Self::Reorderer(state) => state.replication(),
             Self::WindowProcessor(state) => state.replication(),
         }
     }
 
-    /// Signals the first change of the branch's live state after each publication, and every
-    /// publication.
+    /// Signals the first change of the branch's live state after each publication, every
+    /// publication, and every save another node wants.
     pub(super) fn changed(&self) -> &Notify {
         match self {
             Self::Deduplicator(state) => state.generations.changed(),
             Self::Inferencer(state) => state.generations.changed(),
+            Self::Reorderer(state) => state.generations.changed(),
             Self::WindowProcessor(state) => state.generations.changed(),
         }
     }
@@ -52,6 +57,7 @@ impl PublishedBranchState {
         match self {
             Self::Deduplicator(state) => state.generations.is_live_dirty(),
             Self::Inferencer(state) => state.generations.is_live_dirty(),
+            Self::Reorderer(state) => state.generations.is_live_dirty(),
             Self::WindowProcessor(state) => state.generations.is_live_dirty(),
         }
     }
@@ -61,6 +67,7 @@ impl PublishedBranchState {
         match self {
             Self::Deduplicator(state) => state.generations.holds_unsaved_publication(),
             Self::Inferencer(state) => state.generations.holds_unsaved_publication(),
+            Self::Reorderer(state) => state.generations.holds_unsaved_publication(),
             Self::WindowProcessor(state) => state.generations.holds_unsaved_publication(),
         }
     }
@@ -70,6 +77,7 @@ impl PublishedBranchState {
         match self {
             Self::Deduplicator(state) => state.generations.load().revision,
             Self::Inferencer(state) => state.generations.load().revision,
+            Self::Reorderer(state) => state.generations.load().revision,
             Self::WindowProcessor(state) => state.generations.load().revision,
         }
     }
@@ -80,20 +88,23 @@ impl PublishedBranchState {
         match self {
             Self::Deduplicator(state) => state.withdraw_keys(),
             Self::Inferencer(state) => state.withdraw_tensors(),
+            Self::Reorderer(state) => state.withdraw_rows(),
             Self::WindowProcessor(state) => state.withdraw_window(),
         }
     }
 
-    /// Ask the selected state owner to publish its branch task's changed live state.
     /// Whether the state published last asks to be persisted at the snapshot task's next poll
-    /// rather than on its interval: a window's first running copy after a final one.
+    /// rather than on its interval: a window's first running copy after a final one, and held rows a
+    /// replica asked for while this node had no staging room to save them.
     pub(super) fn persists_promptly(&self) -> bool {
         match self {
             Self::Deduplicator(_) | Self::Inferencer(_) => false,
+            Self::Reorderer(state) => state.generations.is_persistence_wanted(),
             Self::WindowProcessor(state) => state.persists_promptly(),
         }
     }
 
+    /// Ask the selected state owner to publish its branch task's changed live state.
     pub(super) async fn request_publication(
         &self,
         snapshot_requests: &mpsc::Sender<ProcessorSnapshotRequest>,
@@ -101,6 +112,7 @@ impl PublishedBranchState {
         match self {
             Self::Deduplicator(state) => state.request_publication(snapshot_requests).await,
             Self::Inferencer(state) => state.request_publication(snapshot_requests).await,
+            Self::Reorderer(state) => state.request_publication(snapshot_requests).await,
             Self::WindowProcessor(state) => state.request_publication(snapshot_requests).await,
         }
     }
@@ -116,13 +128,24 @@ impl PublishedBranchState {
     ) -> RuntimeStateResult<StagingAttempt<Option<u64>>> {
         match self {
             Self::Deduplicator(state) => {
-                state.persist_published(store, executor, staging, room).await
+                state
+                    .persist_published(store, executor, staging, room)
+                    .await
             }
             Self::Inferencer(state) => {
-                state.persist_published(store, executor, staging, room).await
+                state
+                    .persist_published(store, executor, staging, room)
+                    .await
+            }
+            Self::Reorderer(state) => {
+                state
+                    .persist_published(store, executor, staging, room)
+                    .await
             }
             Self::WindowProcessor(state) => {
-                state.persist_published(store, executor, staging, room).await
+                state
+                    .persist_published(store, executor, staging, room)
+                    .await
             }
         }
     }

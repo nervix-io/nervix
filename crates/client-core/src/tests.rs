@@ -21,6 +21,7 @@ mod host_stack;
 #[cfg(not(feature = "shuttle"))]
 mod leader_routing;
 mod outcomes;
+mod poison;
 #[cfg(not(feature = "shuttle"))]
 mod progress;
 #[cfg(not(feature = "shuttle"))]
@@ -317,11 +318,14 @@ fn detached_exchange(
         nervix_client_wire::SessionLimits::DEFAULT,
     );
     let leadership_announcements = reader.leadership_announcements.clone();
+    let poison = emitters.poison.clone();
+    let poison_watch = Exchange::end_when_poisoned(&poison, &pending);
     Exchange {
         requests: Arc::new(ExchangeRequests {
             limits: nervix_client_wire::SessionLimits::DEFAULT,
             frames,
             pending,
+            poison,
         }),
         reader: Some(nervix_primitives::task::spawn(
             reader.run(nervix_primitives::stream::pending()),
@@ -331,6 +335,7 @@ fn detached_exchange(
         channel: Channel::from_static("http://127.0.0.1:9").connect_lazy(),
         leadership_announcements,
         ending,
+        _poison_watch: poison_watch,
     }
 }
 
@@ -554,6 +559,7 @@ fn reader_fixture(capacity: usize) -> ReaderFixture {
         producers: crate::producer::ProducerRegistry::default(),
         consumers: crate::consumer::DesiredConsumers::default(),
         transaction: watch::channel(None).0,
+        poison: crate::poison::Poison::default(),
     };
     let generation = emitters
         .begin_generation(&nervix_client_wire::SessionLimits::DEFAULT)
@@ -1061,6 +1067,7 @@ async fn event_queue_counts_retained_bytes_as_well_as_records() {
         producers: crate::producer::ProducerRegistry::default(),
         consumers: crate::consumer::DesiredConsumers::default(),
         transaction: watch::channel(None).0,
+        poison: crate::poison::Poison::default(),
     };
     let generation = emitters
         .begin_generation(&nervix_client_wire::SessionLimits::DEFAULT)
@@ -1090,6 +1097,7 @@ async fn closing_a_failed_exchange_preserves_its_grpc_status_for_waiters() {
         limits: nervix_client_wire::SessionLimits::DEFAULT,
         frames,
         pending: fixture.pending.clone(),
+        poison: crate::poison::Poison::default(),
     };
     let mut request = exchange
         .register_for(&ClientRequest::ListDomains)

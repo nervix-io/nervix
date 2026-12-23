@@ -135,10 +135,12 @@ impl Completed {
 struct Node {
     /// The command streams this node opens to the other.
     to_peer: CommandStreams,
-    /// The owner of the partition the other node's records are placed in.
+    /// The turn of this node's partition to claim keys from the other one. Whoever has it waits for
+    /// the other partition's owner, and leaves this partition's own free meanwhile.
+    claims: Mutex<()>,
+    /// The owner of this node's partition, which the other node's records are placed in. It counts
+    /// what it decided, for a placement or for a step of the other partition's claim.
     owner: Mutex<Completed>,
-    /// The owner of the partition that held those records' keys under the previous count.
-    previous_owner: Mutex<Completed>,
     /// A processor unit, which runs one batch or answers one claim at a time.
     processor: Mutex<Completed>,
 }
@@ -147,8 +149,8 @@ impl Node {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             to_peer: CommandStreams::with_one_of_every_kind(),
+            claims: Mutex::new(()),
             owner: Mutex::new(Completed::default()),
-            previous_owner: Mutex::new(Completed::default()),
             processor: Mutex::new(Completed::default()),
         })
     }
@@ -162,22 +164,34 @@ impl Node {
         }
     }
 
-    /// Asks the owner on `owning` for the branch of a new key. An owner whose partition count
-    /// changed first claims the key from the partition that held it, here the one on this node.
+    /// The owner on this node decides about one key, and tells `follower` before it answers.
+    async fn decide(&self, follower: &Node) {
+        let mut owner = self.owner.lock().await;
+        self.publish_to(follower).await;
+        owner.one_more();
+    }
+
+    /// This node's partition asks the one on `holding` for one step of a claim.
+    async fn claim_step_from(&self, holding: &Node) {
+        let _claim = self.to_peer.open::<BranchClaimRequest>().await;
+        holding.decide(self).await;
+    }
+
+    /// Asks the owner on `owning` for the branch of a new key. A partition whose count changed takes
+    /// its turn, and claims the key from the partition that held it, here the one on this node,
+    /// which may be claiming another key from it. That partition releases the key, and forgets it
+    /// once the claimant has it.
     async fn place_at(&self, owning: &Node, key: NewKey) {
         let _placement = self.to_peer.open::<BranchOwnershipRequest>().await;
-        let mut owner = owning.owner.lock().await;
         match key {
-            NewKey::NeverSeen => {}
+            NewKey::NeverSeen => owning.decide(self).await,
             NewKey::HeldElsewhere => {
-                let _claim = owning.to_peer.open::<BranchClaimRequest>().await;
-                let mut previous_owner = self.previous_owner.lock().await;
-                self.publish_to(owning).await;
-                previous_owner.one_more();
+                let _turn = owning.claims.lock().await;
+                owning.claim_step_from(self).await;
+                owning.decide(self).await;
+                owning.claim_step_from(self).await;
             }
         }
-        owning.publish_to(self).await;
-        owner.one_more();
     }
 
     /// Runs one batch of this node's processor, which reports the branch's activity to its owner
@@ -202,6 +216,17 @@ impl Node {
 enum NewKey {
     NeverSeen,
     HeldElsewhere,
+}
+
+impl NewKey {
+    /// What each owner decides when both nodes place one such key with each other: the placement,
+    /// and the release and the forget of the key it held for the other partition.
+    const fn decisions_of_each_owner(self) -> usize {
+        match self {
+            Self::NeverSeen => 1,
+            Self::HeldElsewhere => 3,
+        }
+    }
 }
 
 /// The two nodes of one check and the exchanges running between them.
@@ -251,8 +276,9 @@ impl TwoNodes {
 }
 
 /// Both nodes place new keys with each other's owner at once, and the placements hold every shared
-/// command stream in both directions. Each owner still tells the other node what it decided, so
-/// every placement is answered.
+/// command stream in both directions. Each owner still tells the other node what it decided, and
+/// answers the claims of the other partition while its own partition claims from that one, so every
+/// placement is answered.
 fn two_owners_publish_while_placements_hold_every_shared_stream(key: NewKey) {
     shuttle::future::block_on(async move {
         let mut nodes = TwoNodes::new();
@@ -264,8 +290,8 @@ fn two_owners_publish_while_placements_hold_every_shared_stream(key: NewKey) {
             nervix_primitives::task::consume_budget().await;
             assert_eq!(
                 node.owner.lock().await.0,
-                EXCHANGES_PER_NODE,
-                "the owner answers every placement the other node asked for"
+                EXCHANGES_PER_NODE * key.decisions_of_each_owner(),
+                "the owner answers every placement and every claim the other node asked for"
             );
         }
     });
@@ -286,9 +312,10 @@ fn shuttle_two_owners_claim_keys_from_each_other_while_placements_hold_every_sha
 }
 
 /// Processors on both nodes claim moved keys from each other while each runs batches whose activity
-/// it reports to an owner on the other node, and new keys wait for the same owners. A claim waits
-/// for a processor that waits for its report, and the report waits for an owner that claims a key
-/// and tells its followers, so every kind of exchange waits for the next one down to a table page.
+/// it reports to an owner on the other node, and new keys wait for the same owners. A claim on a
+/// processor waits for its report, and the report for an owner that tells its followers. A new key
+/// waits for a claim on the other partition, whose owner tells its followers too. So every kind of
+/// exchange waits only for those below it, down to a table page.
 #[test]
 fn shuttle_two_processors_claim_keys_from_each_other_while_they_report_activity() {
     check_random_and_pct(|| {

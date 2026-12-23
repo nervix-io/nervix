@@ -28,10 +28,10 @@ async fn cancelling_an_archive_write_releases_its_writer() {
         .assured("the production archive writer has begun writing its header");
 
     writing.abort();
-    let ended = writing.await.expect_err("the archive write was cancelled");
-    assert!(
-        ended.is_cancelled(),
-        "cancellation must stay cancellation: {ended}"
+    assert_eq!(
+        writing.await.err(),
+        Some(nervix_primitives::task::Cancelled),
+        "cancellation must stay cancellation"
     );
     let mut remainder = Vec::new();
     reader

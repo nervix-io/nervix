@@ -589,8 +589,7 @@ impl InferenceSession {
     /// One admitted job over `chunk`, starting from the carried state `carried`. The branch's use of
     /// its session moves into the job and returns with its outcome; a job withdrawn before it runs
     /// hands it straight back, so the branch keeps it however long the job waits for a data-path
-    /// permit. A job that panicked loses the branch's use, and the next batch binds the session
-    /// again.
+    /// permit. A job's panic ends the process, so no batch runs on without the branch's use.
     async fn run_chunk(
         &mut self,
         executor: &Executor,

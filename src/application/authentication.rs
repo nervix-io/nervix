@@ -188,8 +188,6 @@ pub(in crate::application) enum PasswordHashError {
     ExceedsBudget,
     #[error("the caller stopped waiting for the password hash before it started")]
     Cancelled,
-    #[error("password hash task failed")]
-    Task,
     #[error("the FIPS module did not approve the password calculation")]
     NotApproved,
 }
@@ -232,7 +230,6 @@ impl PasswordHashError {
     fn from_execution(error: Report<ExecutionError>) -> Report<Self> {
         let failure = match error.current_context() {
             ExecutionError::PoolClosed { .. } => Self::Busy,
-            ExecutionError::JobPanicked { .. } => Self::Task,
         };
         error.change_context(failure)
     }

@@ -372,7 +372,7 @@ async fn wait_for_rotation_reconciliation(
     }
 }
 
-fn report_attempt(completed: Option<Result<RequestAttempt, nervix_primitives::task::JoinError>>) {
+fn report_attempt(completed: Option<Result<RequestAttempt, nervix_primitives::task::Cancelled>>) {
     match completed {
         Some(Ok(RequestAttempt {
             result: Err(error), ..
@@ -384,8 +384,10 @@ fn report_attempt(completed: Option<Result<RequestAttempt, nervix_primitives::ta
                 tracing::warn!(error = %format_args!("{error:#}"), "licensing refresh failed");
             }
         }
-        Some(Err(error)) => {
-            tracing::warn!(error = %error, "licensing refresh task ended unexpectedly")
+        // The attempt's task was cancelled, as the coordinator's stop asks; its panic would have
+        // ended the process.
+        Some(Err(nervix_primitives::task::Cancelled)) => {
+            tracing::debug!("licensing refresh attempt was cancelled before it finished")
         }
         Some(Ok(RequestAttempt { result: Ok(()), .. })) | None => {}
     }
@@ -404,7 +406,7 @@ fn activation_id(mode: &nervix_consensus::LicensingMode) -> Option<Uuid> {
 }
 
 fn restore_failed_hint(
-    completed: &Option<Result<RequestAttempt, nervix_primitives::task::JoinError>>,
+    completed: &Option<Result<RequestAttempt, nervix_primitives::task::Cancelled>>,
     notification_due: &mut Option<RefreshHint>,
     current_binding: impl FnOnce() -> Option<Uuid>,
 ) {

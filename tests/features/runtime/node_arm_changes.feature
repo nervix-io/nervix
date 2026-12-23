@@ -271,11 +271,28 @@ Feature: A change finishes when a node's own error arm writes into a relay the c
       """
       {"k":"r-1","v":0}
       """
-    And http payload is accepted within "30s" by node "{{swap_owner}}" with host "http-{{test_id}}-node-arm.example.com" path "/in"
+    # A retry holds relay incoming from before it stops the upstream reingestor until its swap ends,
+    # so a row posted while this failing retry waits at its pause stays upstream, and once the retry
+    # fails it reaches the reingestor the retry put back.
+    Given the entity swap in domain "{{domain}}" on node "{{swap_owner}}" pauses while replacing reingestor "<down>"
+    Then the entity swap in domain "{{domain}}" on node "{{swap_owner}}" reaches its replacement pause
+    When http payload is accepted within "30s" by node "{{swap_owner}}" with host "http-{{test_id}}-node-arm.example.com" path "/in"
       """
       {"k":"r-2","v":0}
       """
-    And entity swaps in domain "{{domain}}" on node "{{swap_owner}}" stop failing
+    And the entity swap in domain "{{domain}}" on node "{{swap_owner}}" is released from its replacement pause
+    # The endpoint answers a post before its row reaches the reingestor. A row still upstream when
+    # the retry that replaces the reingestor takes that hold goes to the replacement and rests in
+    # the replacement's own one-hour collection. A reingestor counts a row as received when the row
+    # leaves its collection, so the fault clears only once the old one has handed over both rows.
+    Then node "{{swap_owner}}" observability metric "nervix_messages_total" with labels eventually equals 2
+      """
+      target_kind="REINGESTOR"
+      target="<up>"
+      direction="received"
+      relay="incoming"
+      """
+    When entity swaps in domain "{{domain}}" on node "{{swap_owner}}" stop failing
     Then within "90s" the relay subscription receives payloads
       """
       "k":"r-1"

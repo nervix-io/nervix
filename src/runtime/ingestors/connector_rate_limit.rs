@@ -136,6 +136,10 @@ impl RuntimeIngestorHost {
     /// it holds back again, and counts the hold. The open ingest group is flushed whenever its
     /// cadence falls due meanwhile, and at once when the unit is quiesced. A stop ends the hold and
     /// the intake: nothing the host had not yet taken in is dispatched.
+    ///
+    /// No operation that suspends the ingestor waits for the allowance, so the loop's read is not
+    /// underway while the hold lasts. It is again once the allowance has room, because what the hold
+    /// kept back then enters the graph.
     pub(super) async fn hold_intake(
         &mut self,
         until: Instant,
@@ -151,6 +155,7 @@ impl RuntimeIngestorHost {
         if let Some(allowance) = &self.allowance {
             allowance.record_hold_started();
         }
+        self.loop_read.end();
         let mut retry = self.retry.clone();
         let mut retry_after = None;
         // Observed before the group's flush is read, so a quiesce that makes it due wakes the hold.
@@ -230,6 +235,9 @@ impl RuntimeIngestorHost {
         };
         if let Some(allowance) = &self.allowance {
             allowance.record_hold_ended(started.elapsed());
+        }
+        if ended.is_ok() {
+            self.loop_read.count();
         }
         ended
     }

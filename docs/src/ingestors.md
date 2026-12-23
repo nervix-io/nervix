@@ -322,8 +322,10 @@ ingestor take nothing more from its transport, which keeps what the allowance ca
 - `ACK TIMEOUT` starts when a payload is admitted, so no hold times an acknowledgement out.
 - A quiesce change or a stop ends a hold before a read at once. A stop that meets a payload waiting
   for the allowance leaves its position unconfirmed, so its transport presents it again by its own
-  redelivery contract. A payload that `BUFFER` retains was admitted when it arrived, so replaying it
-  charges nothing again.
+  redelivery contract. A `RABBITMQ QUEUE` in `MODE NO ACK` has none: the broker counts the payload
+  as delivered, and the stop loses it. [Deliver a record that a rate limit holds back when a STOP, a
+  move or an alteration begins](https://app.clickup.com/t/1k5v1m796xp) records this. A payload that
+  `BUFFER` retains was admitted when it arrived, so replaying it charges nothing again.
 - A `CLIENT PRODUCER` batch waits for the allowance in the ingestor's request intake. Later batches
   wait in the endpoint's queue, and the endpoint reports admission as open. A batch no allowance
   can ever admit is answered `processing_failed` with cause `rejected`.

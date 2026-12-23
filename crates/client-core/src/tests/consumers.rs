@@ -552,12 +552,10 @@ async fn a_read_whose_caller_stopped_waiting_is_taken_over_by_the_next_read() {
     let read = loopback.next_request().await;
     assert!(matches!(read.request, ClientRequest::ReadEmitterBatch(_)));
     abandoned.abort();
-    assert!(
-        abandoned
-            .await
-            .err()
-            .assured("the aborted read ends cancelled")
-            .is_cancelled()
+    assert_eq!(
+        abandoned.await.err(),
+        Some(nervix_primitives::task::Cancelled),
+        "the aborted read ends cancelled"
     );
     // The server assigns an attempt to the read nobody waits for any more.
     loopback.answer(read.request_id, received()).await;
@@ -584,12 +582,10 @@ async fn a_close_whose_caller_stopped_waiting_still_releases_the_attachment() {
     let close = loopback.next_request().await;
     assert!(matches!(close.request, ClientRequest::CloseEmitter(_)));
     closing.abort();
-    assert!(
-        closing
-            .await
-            .err()
-            .assured("the aborted close ends cancelled")
-            .is_cancelled()
+    assert_eq!(
+        closing.await.err(),
+        Some(nervix_primitives::task::Cancelled),
+        "the aborted close ends cancelled"
     );
     assert_eq!(consumer.connection(), ConsumerConnection::Closed);
     // The release goes on without its caller, and a second close finds nothing attached.

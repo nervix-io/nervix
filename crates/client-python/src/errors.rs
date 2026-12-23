@@ -8,7 +8,7 @@
 //! - **Must not know.** How a failure is classified; the host session runtime decides that, by the
 //!   report's context and never by its text.
 
-use nervix_client_host::{Failure, FailureKind as HostKind};
+use nervix_client_host::{Failure, FailureKind as HostKind, SessionBoundary};
 use pyo3::{create_exception, exceptions::PyException, prelude::*};
 
 use crate::enums::{FailureKind, OpenRefusal};
@@ -98,6 +98,42 @@ create_exception!(
     ClientError,
     "The endpoint changed and has to be opened again."
 );
+create_exception!(
+    nervix_client,
+    FatalError,
+    ClientError,
+    "A defect in the Nervix client, never an outcome of the call. It poisoned the session the \
+     call was made on, so every later call on that session, and on what was opened on it, raises \
+     it too; other sessions keep working. The client never ends the interpreter, but the program \
+     should stop once it is raised."
+);
+
+/// What a panic in a call names in the fatal failure.
+pub(crate) const CALL: &str = "a call of the Python binding";
+
+/// Runs one exported call under the client boundary: a call on a poisoned session raises
+/// `FatalError`, and so does a panic in the call, which poisons `session` when the call has one.
+/// A panic never reaches the interpreter.
+pub(crate) fn guarded<T>(
+    session: Option<SessionBoundary>,
+    call: impl FnOnce() -> PyResult<T>,
+) -> PyResult<T> {
+    nervix_client_host::enter(
+        session.as_ref(),
+        CALL,
+        |fatal| Python::attach(|py| raise(py, fatal)),
+        call,
+    )
+}
+
+/// Runs one exported call that has no failure of its own under the client boundary, as
+/// [`guarded`] does.
+pub(crate) fn guarded_value<T>(
+    session: Option<SessionBoundary>,
+    call: impl FnOnce() -> T,
+) -> PyResult<T> {
+    guarded(session, || Ok(call()))
+}
 
 /// Adds every exception class to the module.
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -125,6 +161,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
         py.get_type::<ConsumerInterruptedError>(),
     )?;
     module.add("ReopenRequiredError", py.get_type::<ReopenRequiredError>())?;
+    module.add("FatalError", py.get_type::<FatalError>())?;
     Ok(())
 }
 
@@ -146,6 +183,7 @@ pub(crate) fn raise(py: Python<'_>, failure: Failure) -> PyErr {
         HostKind::Closed => ClosedError::new_err(message),
         HostKind::Interrupted => ConsumerInterruptedError::new_err(message),
         HostKind::ReopenRequired => ReopenRequiredError::new_err(message),
+        HostKind::Fatal => FatalError::new_err(message),
     };
     match annotate(py, &error, &failure) {
         Ok(()) => error,

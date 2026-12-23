@@ -234,10 +234,10 @@ async fn an_idle_sweeper_wakes_for_a_new_cohort_and_releases_its_charge() {
     assert!(!owners.holds_ack(id));
     assert_eq!(owners.executor.memory(MemoryClass::Relay).reserved_bytes, 0);
     task.abort();
-    assert!(
-        task.await
-            .expect_err("the idle sweep task was cancelled")
-            .is_cancelled()
+    assert_eq!(
+        task.await.err(),
+        Some(nervix_primitives::task::Cancelled),
+        "the idle sweep task was cancelled"
     );
 }
 
@@ -264,9 +264,9 @@ async fn departed_admission_waiters_are_reaped_without_any_record_deliveries() {
         .assured("the idle sweeper reclaims departed admission waiters");
     drop(replacement);
     task.abort();
-    assert!(
-        task.await
-            .expect_err("the sweep task was cancelled")
-            .is_cancelled()
+    assert_eq!(
+        task.await.err(),
+        Some(nervix_primitives::task::Cancelled),
+        "the sweep task was cancelled"
     );
 }

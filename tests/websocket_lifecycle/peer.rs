@@ -21,7 +21,7 @@ use nervix_primitives::{
         mpsc::{self, error::TrySendError},
         oneshot,
     },
-    task::{AbortOnDropHandle, JoinError},
+    task::{AbortOnDropHandle, Cancelled},
     time::{Instant, timeout},
 };
 use tokio::io::AsyncReadExt as _;
@@ -559,7 +559,7 @@ impl WebsocketPeer {
             .assured("the peer waits for its payload to be released");
     }
 
-    pub(super) async fn join(self) -> Result<io::Result<()>, JoinError> {
+    pub(super) async fn join(self) -> Result<io::Result<()>, Cancelled> {
         self.task.await
     }
 
@@ -569,8 +569,7 @@ impl WebsocketPeer {
             .await
             .assured("the peer task observes cancellation")
         {
-            Err(error) if error.is_cancelled() => {}
-            Ok(Ok(())) => {}
+            Err(Cancelled) | Ok(Ok(())) => {}
             outcome => panic!("the WebSocket fixture failed: {outcome:?}"),
         }
     }

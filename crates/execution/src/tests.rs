@@ -1543,26 +1543,32 @@ mod simulation_checks {
     }
 }
 
+/// A driver's panic is never the outcome of its connector call. A process's panic endpoint ends it
+/// first; where none is installed, as in this test, the caller's join re-raises the panic with its
+/// payload, and the test catches it.
 #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
 #[nervix_primitives::test]
-async fn a_panicking_connector_call_returns_its_permit_and_charge() {
+async fn a_panicking_connector_call_re_raises_in_its_caller() {
+    use futures_util::FutureExt as _;
+
     let executor = small_executor();
     let charge = executor
         .reserve(MemoryClass::Commands, 64)
         .await
         .expect("the test job fits its budget");
-    let failure = executor
-        .connector_blocking_permit()
-        .await
-        .run::<()>(charge, |_, _| panic!("the test simulates a driver panic"))
-        .await
-        .expect_err("the caller receives a typed failure");
-    assert!(matches!(
-        failure.current_context(),
-        crate::ExecutionError::JobPanicked { .. }
-    ));
-    assert_eq!(executor.connector_blocking().available, 1);
-    assert_eq!(executor.memory(MemoryClass::Commands).reserved_bytes, 0);
+    let permit = executor.connector_blocking_permit().await;
+    let outcome = std::panic::AssertUnwindSafe(permit.run::<()>(charge, |_, _| {
+        std::panic::panic_any("the test simulates a driver panic")
+    }))
+    .catch_unwind()
+    .await;
+    let Err(payload) = outcome else {
+        panic!("a driver's panic never becomes the call's outcome");
+    };
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"the test simulates a driver panic")
+    );
 }
 
 #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]

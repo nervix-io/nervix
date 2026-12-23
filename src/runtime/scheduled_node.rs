@@ -6,7 +6,8 @@ pub(super) enum ScheduledNodeHandoffError {
     CommandUnavailable,
     #[error("scheduled node task dropped its handoff response")]
     ResponseDropped,
-    #[error("scheduled node task failed while stopping for handoff")]
+    /// The task was cancelled before it ended. Its panic ends the process.
+    #[error("scheduled node task was cancelled while stopping for handoff")]
     TaskJoin,
 }
 

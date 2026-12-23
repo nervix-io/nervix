@@ -45,11 +45,15 @@ pub(super) struct PublishedGenerations<T> {
     /// Allocates the revision each published generation is stamped with.
     revisions: LsmSequence,
     last_persisted_lsm: AtomicU64,
+    /// The newest revision another node asked for while this node could not save it. It is saved
+    /// ahead of the snapshot interval, and nothing is wanted once the persisted revision is there.
+    wanted_lsm: AtomicU64,
     /// Whether the owning task changed its live state after its last publication.
     live_dirty: AtomicBool,
     /// Signals the task that keeps the state current for replicas and on disk: once when the live
-    /// state turns dirty after a publication, and at every publication. One that arrives while that
-    /// task is busy is kept as its permit.
+    /// state turns dirty after a publication, at every publication, and when another node wants a
+    /// save this node has yet to make. One that arrives while that task is busy is kept as its
+    /// permit.
     changed: Notify,
 }
 
@@ -73,6 +77,7 @@ impl<T> PublishedGenerations<T> {
             })),
             revisions: LsmSequence::restored(revision),
             last_persisted_lsm: AtomicU64::new(revision),
+            wanted_lsm: AtomicU64::new(revision),
             live_dirty: AtomicBool::new(false),
             changed: Notify::new(),
         }
@@ -92,9 +97,9 @@ impl<T> PublishedGenerations<T> {
         self.changed.notify_one();
     }
 
-    /// Signals the first change of the live state after each publication, and every publication.
-    /// A waiter registers for the next signal before it reads the state, so a change in between
-    /// is not missed.
+    /// Signals the first change of the live state after each publication, every publication, and
+    /// every save another node wants. A waiter registers for the next signal before it reads the
+    /// state, so a change in between is not missed.
     pub(super) fn changed(&self) -> &Notify {
         &self.changed
     }
@@ -184,6 +189,18 @@ impl<T> PublishedGenerations<T> {
     /// never moves this back.
     pub(super) fn record_persisted(&self, lsm: u64) {
         self.last_persisted_lsm.fetch_max(lsm, Ordering::SeqCst);
+    }
+
+    /// Ask the task that saves this state to save the generation at `lsm`, which another node wants
+    /// and could not be given, as soon as it can rather than on its interval.
+    pub(super) fn want_persisted(&self, lsm: u64) {
+        self.wanted_lsm.fetch_max(lsm, Ordering::SeqCst);
+        self.changed.notify_one();
+    }
+
+    /// Whether another node wants a generation that is not persisted yet.
+    pub(super) fn is_persistence_wanted(&self) -> bool {
+        self.wanted_lsm.load(Ordering::SeqCst) > self.last_persisted_lsm()
     }
 }
 

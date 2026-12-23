@@ -840,6 +840,16 @@ pub trait IngestorLoopServices: Send + 'static {
     /// answers with the present instant, because what quiesced it waits for the group's rows.
     fn next_flush(&self) -> Option<Instant>;
     fn should_suspend_intake(&self) -> bool;
+    /// Begins the loop's next read and answers whether the loop may ask its transport. The loop
+    /// calls it right before each read, because whoever suspends the ingestor waits for every read
+    /// that began before, and none begins after.
+    fn begin_read(&mut self) -> bool {
+        !self.should_suspend_intake()
+    }
+    /// Ends the read that [began](Self::begin_read), once the host took in everything it returned,
+    /// or at once when it returned nothing to take in. Whoever suspended the ingestor waits until
+    /// then, so the loop ends a read before it waits for anything else.
+    fn end_read(&mut self) {}
     async fn wait_for_quiesce_change(&mut self);
     async fn wait_until_not_suspended(&mut self);
     async fn wait_until_active(&mut self) -> bool;
@@ -966,6 +976,14 @@ impl IngestorLoopHost {
 
     pub fn should_suspend_intake(&self) -> bool {
         self.services.should_suspend_intake()
+    }
+
+    pub fn begin_read(&mut self) -> bool {
+        self.services.begin_read()
+    }
+
+    pub fn end_read(&mut self) {
+        self.services.end_read();
     }
 
     pub async fn wait_for_quiesce_change(&mut self) {

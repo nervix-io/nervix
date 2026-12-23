@@ -44,7 +44,7 @@ use nervix_primitives::{
         blocking::Mutex as SyncMutex,
         mpsc, oneshot, watch,
     },
-    task::JoinHandle,
+    task::{AbortOnDropHandle, JoinHandle},
     time::Instant,
 };
 use nervix_recovery::{Discarded as _, NoReceiver as _, Reported as _};
@@ -57,6 +57,7 @@ use crate::{
     error::{ClientError, RequestKind},
     events::{ServerEvent, SubscriptionEvent, SubscriptionRowsEvent},
     leader_retry::{LeaderRetry, LeadershipAnnouncements},
+    poison::Poison,
     producer::ProducerRegistry,
     refused_opens::RefusedOpenWaiters,
     subscriptions::DesiredSubscriptions,
@@ -491,6 +492,9 @@ pub(crate) struct EventTargets {
     /// changes, so a restoration the session refused while it holds a transaction can wait for
     /// the transaction to end.
     pub(crate) transaction: watch::Sender<Option<TransactionStatus>>,
+    /// Whether a panic in the client's own code poisoned the session, which every task of the
+    /// session poisons as it unwinds and every request and wait of the session reads.
+    pub(crate) poison: Poison,
 }
 
 impl EventTargets {
@@ -555,6 +559,7 @@ impl SessionEvents {
                 producers: ProducerRegistry::default(),
                 consumers: crate::consumer::DesiredConsumers::default(),
                 transaction: watch::channel(None).0,
+                poison: Poison::default(),
             },
             leadership: observed_leadership,
             domains: Mutex::new(observed_domains),
@@ -574,6 +579,9 @@ pub(crate) struct Exchange {
     pub(crate) leadership_announcements: LeadershipAnnouncements,
     /// The registry drops this watch's only sender when the exchange ends.
     pub(crate) ending: watch::Receiver<()>,
+    /// Ends every request of the exchange with the fatal failure once the session is poisoned,
+    /// whichever task's panic poisoned it. Dropping the exchange ends it.
+    pub(crate) _poison_watch: AbortOnDropHandle<()>,
 }
 
 /// What a request needs of the exchange it is sent on.
@@ -583,6 +591,8 @@ pub(crate) struct ExchangeRequests {
     /// The waiters of the exchange's requests. The exchange's reader shares the registry: it
     /// completes each waiter as its reply arrives and closes the registry when the exchange ends.
     pub(crate) pending: Arc<SyncMutex<PendingReplies>>,
+    /// The session's poison, which the tasks the exchange's requests start report to.
+    pub(crate) poison: Poison,
 }
 
 impl ExchangeRequests {
@@ -789,6 +799,8 @@ impl Exchange {
         connector: &GrpcConnector,
         emitters: EventTargets,
     ) -> error_stack::Result<Self, ClientError> {
+        // A poisoned session opens no exchange, so it never reconnects past its defect.
+        emitters.poison.check()?;
         let mut opening_channel = channel.clone();
         // Request frames queued for the exchange before a sender waits for the transport.
         let (frames, outbound) =
@@ -828,12 +840,15 @@ impl Exchange {
             limits,
         );
         let leadership_announcements = reader.leadership_announcements.clone();
-        let reader = nervix_primitives::task::spawn(reader.run(opened.frames));
+        let poison = emitters.poison.clone();
+        let reader = poison.spawn("the session's reader", reader.run(opened.frames));
+        let poison_watch = Self::end_when_poisoned(&poison, &pending);
         Ok(Self {
             requests: Arc::new(ExchangeRequests {
                 frames,
                 pending,
                 limits,
+                poison,
             }),
             reader: Some(reader),
             emitters,
@@ -841,7 +856,22 @@ impl Exchange {
             channel,
             leadership_announcements,
             ending,
+            _poison_watch: poison_watch,
         })
+    }
+
+    /// Ends every request of the exchange, `pending`, with the fatal failure once `poison` poisons
+    /// its session, whichever task's panic poisoned it.
+    pub(crate) fn end_when_poisoned(
+        poison: &Poison,
+        pending: &Arc<SyncMutex<PendingReplies>>,
+    ) -> AbortOnDropHandle<()> {
+        let poison = poison.clone();
+        let pending = pending.clone();
+        AbortOnDropHandle::new(nervix_primitives::task::spawn(async move {
+            let work = poison.wait().await;
+            pending.lock().end(ExchangeEnd::Poisoned { work });
+        }))
     }
 
     pub(crate) fn observe_leader_retry(&self) -> LeaderRetry {
@@ -1088,6 +1118,10 @@ pub(crate) enum ExchangeEnd {
         request: ClientRequestKind,
         reply: ReplyBodyKind,
     },
+    /// A panic in the client's own code, in `work`, poisoned the session.
+    Poisoned {
+        work: &'static str,
+    },
 }
 
 /// A request registered with its exchange, before its frame is sent.
@@ -1302,6 +1336,7 @@ impl PendingReplies {
                     received: received.clone(),
                 }
             }
+            Self::Closed(ExchangeEnd::Poisoned { work }) => ClientError::Fatal { work },
             Self::Closed(ExchangeEnd::ReplyKindMismatch { request, reply }) => {
                 ClientError::ReplyKindMismatch {
                     request: RequestKind::from(*request),

@@ -240,9 +240,11 @@ after the freeze ends. The leader's backup coordinator runs it in this order:
    cluster's own revision budget allows.
 5. **Drain.** The coordinator asks every live node and every node the schedule assigns the domain's
    work to, all at once, for each of three steps.
-   A node reads the admitted work it still holds: admitting ingestors and generators, outstanding
-   ingestor acknowledgement roots, relays that admitted a batch while the node read its view, relay
-   and node buffers, and emitter buffers and publishes. That is the view the shutdown drain uses.
+   A node reads the admitted work it still holds: ingestors still admitting or [finishing the read
+   they were in](./data-plane-concurrency.md#when-an-ingestor-has-stopped-admitting), admitting
+   generators, outstanding ingestor acknowledgement roots, relays that admitted a batch while the
+   node read its view, relay and node buffers, and emitter buffers and publishes. That is the view
+   the shutdown drain uses.
    The node registers with the owners of that work before it reads it, and reads again whenever one
    of them announces that work left, so it answers within one read of the moment it reaches the
    step, and a slow node delays only its own answer. A question installs no runtime state: the
@@ -346,7 +348,11 @@ stored as a second source of truth.
 The coordinator sends one capture request, naming the domain, the cut revision and whether the cut
 is quiesced, to every node the committed schedule names as the primary of a placement whose state
 the archive captures: a WASM guest save, Kafka domain offsets, the branch lifecycle of an ingestor,
-a reingestor or a processor, a materialized relay, a deduplicator keyspace or a window. A live cut
+a reingestor or a processor, a materialized relay, a deduplicator keyspace or a window. The rows a
+reorderer holds are the one state of a branch task that is replicated and not captured: after a
+restore their source sends again every row it was not answered for, so an archived row would come
+out twice. [Graceful Lifecycle 05](https://app.clickup.com/t/86bd1jrzn) archives them together with
+their acknowledgements. A live cut
 holds no lease, so the schedule can move a placement while it runs; it sends the request to every
 other live node as well, and each owner stages what its own applied schedule assigns it. A cut
 whose scheduled state owner the cluster does not report live fails, naming the domain, the entity

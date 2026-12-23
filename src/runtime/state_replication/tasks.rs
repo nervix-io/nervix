@@ -135,7 +135,7 @@ impl StateSnapshotTasks {
             .or_insert_with(closed_domain_tracker);
         let task = domain_tasks.track_future(task);
         drop(domain_tasks);
-        self.tracker.spawn(task)
+        nervix_primitives::task::spawn(self.tracker.track_future(task))
     }
 
     /// Start `writer`, the checkpoint writer of a placement of `domain`, with the signal that tells
@@ -351,10 +351,11 @@ impl Runtime {
     /// The task wakes when the branch task's live state turns dirty after a publication and when
     /// the branch task publishes. It asks the branch task to publish a changed state at most once
     /// every publication interval, so replicas follow the branch without anything reading its live
-    /// state. A publication the state has not saved yet is saved once per snapshot interval, and a
-    /// window's first running copy after a final one at once. A clean branch whose publication is
-    /// saved holds no timer. When the branch stops, the task saves what was published last,
-    /// including when the branch task is gone and can no longer publish.
+    /// state. A publication the state has not saved yet is saved once per snapshot interval, and at
+    /// once where the state asks for it: a window's first running copy after a final one, and held
+    /// rows a replica asked for while this node could not save them. A clean branch whose
+    /// publication is saved holds no timer. When the branch stops, the task saves what was
+    /// published last, including when the branch task is gone and can no longer publish.
     ///
     /// A save the staging area has no room for waits beside everything else the task does, so the
     /// branch goes on publishing to its replicas meanwhile. The room then takes what the branch
@@ -877,8 +878,8 @@ impl Runtime {
     }
 
     /// Spawn the replica task that keeps one branch-keyed entity current on this node: the
-    /// entity's branch lifecycle and, for a deduplicator, window or WASM processor, the state of
-    /// each of its branches.
+    /// entity's branch lifecycle and, for a deduplicator, window, reorderer or WASM processor or
+    /// an inferencer that declares state, the state of each of its branches.
     ///
     /// The task retains the entity's lifecycle handle and owns everything it learns of the
     /// entity's branch checkpoints, so each round asks the owner only what changed since the
@@ -1650,6 +1651,7 @@ impl Runtime {
             | RuntimeStateKind::WasmProcessor
             | RuntimeStateKind::WindowProcessor
             | RuntimeStateKind::Inferencer
+            | RuntimeStateKind::Reorderer
             | RuntimeStateKind::BranchLru => {
                 let node = DomainNodeUnitRef::new(
                     DomainNodeRef::node_in(domain.clone(), kind, identifier.clone()),

@@ -337,6 +337,11 @@ impl Runtime {
                     payload,
                 })
             }
+            RuntimeStateKind::Reorderer => {
+                ReplicatedReordererState::empty_snapshot(placement, &self.inner.executor)
+                    .await
+                    .change_context(OwnershipHandoffError::Persistence)
+            }
             RuntimeStateKind::WasmProcessor => Ok(PersistedRuntimeStateEntry {
                 lineage: placement.checkpoint_lineage.current(),
                 lsm: 0,

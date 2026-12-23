@@ -8,7 +8,6 @@
 
 use std::{
     future::{Future, poll_fn},
-    panic::resume_unwind,
     pin::Pin,
     task::Poll,
     time::Duration,
@@ -100,14 +99,8 @@ where
 {
     let task = AbortOnDropHandle::new(nervix_primitives::task::spawn(observation));
     async move {
-        match task.await {
-            Ok(output) => output,
-            Err(failure) => {
-                let panic = failure.try_into_panic().assured(
-                    "the step owns the observation's only handle, so nothing cancelled it",
-                );
-                resume_unwind(panic)
-            }
-        }
+        // The join re-raises the observation's panic in the step, with its own message.
+        task.await
+            .assured("the step owns the observation's only handle, so nothing cancelled it")
     }
 }

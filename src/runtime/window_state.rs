@@ -341,9 +341,7 @@ fn unaddressable() -> Report<WindowSnapshotError> {
 }
 
 /// What `parts` of a checkpoint take together.
-fn total_bytes(
-    parts: impl IntoIterator<Item = u64>,
-) -> Result<u64, Report<WindowSnapshotError>> {
+fn total_bytes(parts: impl IntoIterator<Item = u64>) -> Result<u64, Report<WindowSnapshotError>> {
     let mut total = 0_u64;
     for part in parts {
         total = total.checked_add(part).ok_or_else(unaddressable)?;
@@ -1416,7 +1414,7 @@ mod restore_tests;
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
-mod tests {
+pub(super) mod tests {
     use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
     use meticulous::ResultExt as _;
     use nervix_models::{ParseAsType, SettingDefinition as _};
@@ -2025,7 +2023,10 @@ mod tests {
 
     /// `payload` damaged once at a generated position: a flipped bit, a cut, appended bytes, or a
     /// four-byte little-endian length overwritten with a boundary value.
-    fn damaged(arbitrary: &mut nervix_arbitrary::Arbitrary<'_>, mut payload: Vec<u8>) -> Vec<u8> {
+    pub(in crate::runtime) fn damaged(
+        arbitrary: &mut nervix_arbitrary::Arbitrary<'_>,
+        mut payload: Vec<u8>,
+    ) -> Vec<u8> {
         use meticulous::{OptionExt as _, ResultExt as _};
 
         let length = u64::try_from(payload.len()).assured("a payload length fits in u64");
@@ -2361,8 +2362,7 @@ mod tests {
         };
         let state = ReplicatedWindowProcessorState::new(placement, None);
         assert!(
-            persisted(state.persistence_after(0, &executor, &staging, None).await)
-                .is_none(),
+            persisted(state.persistence_after(0, &executor, &staging, None).await).is_none(),
             "an unpublished window needs no persistence"
         );
         let small_revision = state

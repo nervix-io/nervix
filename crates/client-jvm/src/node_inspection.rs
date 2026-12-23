@@ -26,10 +26,15 @@ fn outcome_node_inspection<'local>(
     _class: JClass<'local>,
     handle: jlong,
 ) -> Result<jlong, Error> {
-    match value!(handle).outcome()?.node_inspection() {
-        Some(inspection) => Ok(Value::NodeInspection(Arc::new(inspection)).into_handle()),
-        None => Ok(0),
-    }
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || match value!(handle).outcome()?.node_inspection() {
+            Some(inspection) => Ok(Value::NodeInspection(Arc::new(inspection)).into_handle()),
+            None => Ok(0),
+        },
+    )
 }
 
 native!(node_inspection_json(handle: long) -> JString);
@@ -38,7 +43,12 @@ fn node_inspection_json<'local>(
     _class: JClass<'local>,
     handle: jlong,
 ) -> Result<JString<'local>, Error> {
-    Ok(env.new_string(value!(handle).node_inspection()?.json())?)
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || Ok(env.new_string(value!(handle).node_inspection()?.json())?),
+    )
 }
 
 native!(node_inspection_names(handle: long) -> [JObject]);
@@ -47,14 +57,21 @@ fn node_inspection_names<'local>(
     _class: JClass<'local>,
     handle: jlong,
 ) -> Result<JObjectArray<'local>, Error> {
-    let value = value!(handle);
-    let nodes = value.node_inspection()?.nodes();
-    marshal::count(nodes.len())?;
-    let names = JObjectArray::<JObject>::new(env, nodes.len(), JObject::null())?;
-    for (index, node) in nodes.iter().enumerate() {
-        let name = Auto::new(env.new_string(node.name.as_str())?);
-        let name: &JObject<'_> = name.as_ref();
-        names.set_element(env, index, name)?;
-    }
-    Ok(names)
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let value = value!(handle);
+            let nodes = value.node_inspection()?.nodes();
+            marshal::count(nodes.len())?;
+            let names = JObjectArray::<JObject>::new(env, nodes.len(), JObject::null())?;
+            for (index, node) in nodes.iter().enumerate() {
+                let name = Auto::new(env.new_string(node.name.as_str())?);
+                let name: &JObject<'_> = name.as_ref();
+                names.set_element(env, index, name)?;
+            }
+            Ok(names)
+        },
+    )
 }

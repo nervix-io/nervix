@@ -2,7 +2,8 @@
 //!
 //! Layer: control plane.
 //! - **Owns.** Checking scheduled guest generations before opening stored payloads, admitting one
-//!   save's conversion, and staging its raw bytes and descriptor from the same checkpoint read.
+//!   save's conversion, and writing its raw bytes and descriptor into the node's share from the same
+//!   checkpoint read.
 //! - **Depends on.** Typed runtime checkpoints, the archive format, the executor's memory classes,
 //!   and vocabulary identities.
 //! - **Must not know.** The runtime's stored key encoding or how the archive reaches a client.
@@ -26,13 +27,13 @@ use nervix_interconnect::{
 use nervix_models::{ClusterNodeName, DomainName, NodeRef, PlacedNode, ScheduledDomain};
 
 use super::{
-    CaptureSectionKey, CapturedSection,
+    captured_sections::SectionCapture,
     interconnect::{CaptureDomainStateRequest, failure_context},
 };
 use crate::{
     application::session_service::SessionServiceImpl,
     runtime::{
-        CapturedGuestSave, RESTORE_STATE_CHUNK_BYTES, SnapshotStagingError, StagedArtifact,
+        CapturedGuestSave, EncodedPart, RESTORE_STATE_CHUNK_BYTES, SnapshotStagingError,
         StagedSnapshotWriter,
     },
 };
@@ -56,12 +57,12 @@ impl SessionServiceImpl {
     pub(super) async fn stage_guest_state_sections(
         &self,
         executor: &Executor,
+        capture: &mut SectionCapture<'_>,
         captured: Vec<CapturedGuestSave>,
         scheduled: Option<&ScheduledDomain>,
         request: &CaptureDomainStateRequest,
-    ) -> Result<Vec<CapturedSection>, Report<RemoteOperationFailure>> {
+    ) -> Result<(), Report<RemoteOperationFailure>> {
         let local_node = self.inner.consensus.local_node_id();
-        let mut staged = Vec::new();
         for save in captured {
             nervix_primitives::task::consume_budget().await;
             let Some(node) = archived_node(&save.placement, scheduled, local_node) else {
@@ -81,8 +82,8 @@ impl SessionServiceImpl {
             }
             let placement = save.placement.clone();
             let branch_fingerprint = save.branch_fingerprint;
-            let (blob, revision) = self
-                .stage_guest_blob(executor, save, &request.domain)
+            let blob = self
+                .stage_guest_blob(executor, capture, save, &request.domain)
                 .await?;
             let descriptor = WasmStateDescriptor {
                 domain: placement.domain.clone(),
@@ -92,7 +93,7 @@ impl SessionServiceImpl {
                 branch_fingerprint,
                 branch: placement.branch_key.map_fields(StateField::from_remote),
                 generation,
-                revision,
+                revision: blob.result,
             };
             let descriptor_path = SectionPath::wasm_state_descriptor(
                 &placement.domain,
@@ -109,8 +110,13 @@ impl SessionServiceImpl {
                     ),
                 ))
             })?;
-            let descriptor_artifact = self
-                .stage_captured_section(executor, descriptor_bytes, &request.domain)
+            capture
+                .record(
+                    executor,
+                    descriptor_path,
+                    WasmStateDescriptor::KIND,
+                    descriptor_bytes,
+                )
                 .await
                 .map_err(|error| {
                     error.change_context(failure_context(
@@ -121,40 +127,25 @@ impl SessionServiceImpl {
                         ),
                     ))
                 })?;
-            staged.push(CapturedSection {
-                key: CaptureSectionKey {
-                    coordination: request.coordination.clone(),
-                    domain: request.domain.clone(),
-                    path: descriptor_path.as_str().to_string(),
-                },
-                content: SectionContent::Record(WasmStateDescriptor::KIND),
-                artifact: descriptor_artifact,
-            });
             let blob_path = SectionPath::wasm_guest_blob(
                 &placement.domain,
                 &placement.identifier,
                 placement.unit,
                 branch_fingerprint.as_ref(),
             );
-            staged.push(CapturedSection {
-                key: CaptureSectionKey {
-                    coordination: request.coordination.clone(),
-                    domain: request.domain.clone(),
-                    path: blob_path.as_str().to_string(),
-                },
-                content: SectionContent::WasmGuestBlob,
-                artifact: blob,
-            });
+            capture.add(blob_path, SectionContent::WasmGuestBlob, blob.part);
         }
-        Ok(staged)
+        Ok(())
     }
 
+    /// Writes one guest's saved bytes into the share, and answers the revision they were read at.
     async fn stage_guest_blob(
         &self,
         executor: &Executor,
+        capture: &mut SectionCapture<'_>,
         save: CapturedGuestSave,
         domain: &DomainName,
-    ) -> Result<(StagedArtifact, u64), Report<RemoteOperationFailure>> {
+    ) -> Result<EncodedPart<u64>, Report<RemoteOperationFailure>> {
         let executor = executor.clone();
         let entity = save.placement.identifier.clone();
         let (stored_bytes, conversion_bytes) =
@@ -182,23 +173,13 @@ impl SessionServiceImpl {
                     &format!("guest save of '{}' could not be admitted", entity.as_str()),
                 ))
             })?;
-        let writer = self
-            .inner
-            .runtime
-            .try_stage_artifact(stored_bytes)
-            .await
-            .map_err(|error| {
-                error.change_context(failure_context(
-                    domain,
-                    &format!("guest save of '{}' could not be staged", entity.as_str()),
-                ))
-            })?;
         let interruption = self
             .inner
             .runtime
             .guest_save_capture_interruption(domain, &save.placement.identifier);
-        writer
-            .encode_artifact_with_result(working, move |output, cancellation| {
+        capture
+            .volume()
+            .encode(stored_bytes, working, move |output, cancellation| {
                 let _conversion = conversion;
                 save.write(output, cancellation, interruption)
                     .change_context(SnapshotStagingError::Encode)

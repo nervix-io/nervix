@@ -17,7 +17,7 @@
 //! closes the channel and wakes every waiting receiver, as in Tokio.
 
 use std::{
-    fmt, mem, ops, panic,
+    fmt, mem, ops,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -312,17 +312,11 @@ impl<T> Receiver<T> {
                 let current = self.shared.state.load().version();
                 let has_changed = self.seen != current;
                 self.seen = current;
-                if !closed || has_changed {
-                    let checked =
-                        panic::catch_unwind(panic::AssertUnwindSafe(|| condition(&inner)));
-                    match checked {
-                        Ok(true) => return Ok(Ref { inner, has_changed }),
-                        Ok(false) => {}
-                        Err(panicked) => {
-                            drop(inner);
-                            panic::resume_unwind(panicked);
-                        }
-                    }
+                // A condition that panics unwinds through the lock it reads under. Shuttle ends the
+                // execution at the first panic, and a later read takes the value a poisoned lock
+                // still holds.
+                if (!closed || has_changed) && condition(&inner) {
+                    return Ok(Ref { inner, has_changed });
                 }
             }
             if closed {
@@ -391,14 +385,9 @@ impl<T> Sender<T> {
     {
         {
             let mut value = self.shared.write();
-            let modified = panic::catch_unwind(panic::AssertUnwindSafe(|| modify(&mut value)));
-            match modified {
-                Ok(true) => {}
-                Ok(false) => return false,
-                Err(panicked) => {
-                    drop(value);
-                    panic::resume_unwind(panicked);
-                }
+            // A `modify` that panics unwinds through the lock it writes under, as above.
+            if !modify(&mut value) {
+                return false;
             }
             // Advanced while the value is locked, so a receiver holding the lock reads the version
             // of the value it borrowed.

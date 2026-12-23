@@ -426,8 +426,9 @@ impl InstallationTurn {
     /// The section is the installation or activation this turn began. A caller that goes away only
     /// stops waiting: the section still ends, and both the next turn and
     /// [`RuntimeAdmission::finish_installations`] wait for it. `None` means the section's task
-    /// ended without an outcome, which only the async runtime's own shutdown does. A section that
-    /// panics panics the caller that waits for it, as a section run inline would.
+    /// ended without an outcome, which only the async runtime's own shutdown does. A section's panic
+    /// re-raises in the caller that waits for it, as a section run inline would, where no panic
+    /// endpoint ended the process first.
     pub(in crate::application) async fn run<Section>(
         self,
         section: Section,
@@ -442,13 +443,8 @@ impl InstallationTurn {
             drop(turn);
             outcome
         });
-        match task.await {
-            Ok(outcome) => Some(outcome),
-            Err(ended) => match ended.try_into_panic() {
-                Ok(panic) => std::panic::resume_unwind(panic),
-                Err(_cancelled) => None,
-            },
-        }
+        // A cancelled section has no outcome; a panic in it re-raises in this join.
+        task.await.ok()
     }
 }
 
@@ -760,9 +756,10 @@ mod tests {
         assert_eq!(applied.revision, Some(2));
     }
 
-    /// A section runs in a task of its own, where a panic would end only that task. The caller
-    /// that waits for it panics with the section's own payload, as it did when the section ran
-    /// inline, and the section gives the turn back as it unwinds, so the next one can begin.
+    /// A section runs in a task of its own, where the runtime would contain a panic. Where no panic
+    /// endpoint ends the process first, the caller that waits for it panics with the section's own
+    /// payload, as it did when the section ran inline, and the section gives the turn back as it
+    /// unwinds, so the next one can begin. The catch below is the test's own.
     #[nervix_primitives::test]
     async fn a_section_that_panics_panics_its_caller_and_gives_the_turn_back() {
         let admission = RuntimeAdmission::new(
@@ -782,13 +779,11 @@ mod tests {
         let caller = nervix_primitives::task::spawn(turn.run(async {
             std::panic::panic_any("the section's own panic");
         }));
-        let Err(ended) = caller.await else {
+        let rejoined =
+            futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(caller)).await;
+        let Err(payload) = rejoined else {
             panic!("the caller returned although the section it waited for panicked");
         };
-        let payload = ended.try_into_panic().assured(
-            "nothing aborts the caller's task and the runtime outlives it, so it ended by \
-             panicking",
-        );
         assert_eq!(
             payload.downcast_ref::<&str>(),
             Some(&"the section's own panic"),

@@ -31,52 +31,56 @@ impl Inspection {
             owner: Arc::new(inspection),
         }
     }
-    fn domain(&self) -> Option<&str> {
-        self.owner.domain()
+    fn domain(&self) -> Result<Option<&str>, Error> {
+        crate::errors::guarded_value(None, || self.owner.domain())
     }
-    fn entity_kind(&self) -> &str {
-        self.owner.entity_kind()
+    fn entity_kind(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.owner.entity_kind())
     }
-    fn entity_name(&self) -> Option<&str> {
-        self.owner.entity_name()
+    fn entity_name(&self) -> Result<Option<&str>, Error> {
+        crate::errors::guarded_value(None, || self.owner.entity_name())
     }
-    fn json(&self) -> &str {
-        self.owner.json()
+    fn json(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.owner.json())
     }
-    fn rejection(&self) -> Option<i32> {
-        self.owner.rejection().map(enums::InspectionRejection::code)
-    }
-    fn rejection_detail(&self) -> Option<&str> {
-        self.owner.rejection_detail()
-    }
-    fn table(&self) -> Option<InspectionTable> {
-        self.owner.table().map(|_| InspectionTable {
-            owner: self.owner.clone(),
+    fn rejection(&self) -> Result<Option<i32>, Error> {
+        crate::errors::guarded_value(None, || {
+            self.owner.rejection().map(enums::InspectionRejection::code)
         })
     }
-    fn counts(&self) -> Option<InspectionCounts> {
-        self.owner
-            .counts()
-            .map(|counts| InspectionCounts { counts })
+    fn rejection_detail(&self) -> Result<Option<&str>, Error> {
+        crate::errors::guarded_value(None, || self.owner.rejection_detail())
     }
-    fn unit_count(&self) -> Option<u64> {
-        self.owner.unit_count()
+    fn table(&self) -> Result<Option<InspectionTable>, Error> {
+        crate::errors::guarded_value(None, || {
+            self.owner.table().map(|_| InspectionTable {
+                owner: self.owner.clone(),
+            })
+        })
     }
-    fn continuation(&self) -> Option<&str> {
-        self.owner.continuation()
-    }
-    fn units(&self) -> RArray {
-        let ruby = Ruby::get().assured("a native Ruby accessor holds the GVL");
-        ruby.ary_from_iter(
+    fn counts(&self) -> Result<Option<InspectionCounts>, Error> {
+        crate::errors::guarded_value(None, || {
             self.owner
-                .units()
-                .iter()
-                .enumerate()
-                .map(|(unit, _)| InspectionUnit {
+                .counts()
+                .map(|counts| InspectionCounts { counts })
+        })
+    }
+    fn unit_count(&self) -> Result<Option<u64>, Error> {
+        crate::errors::guarded_value(None, || self.owner.unit_count())
+    }
+    fn continuation(&self) -> Result<Option<&str>, Error> {
+        crate::errors::guarded_value(None, || self.owner.continuation())
+    }
+    fn units(&self) -> Result<RArray, Error> {
+        crate::errors::guarded_value(None, || {
+            let ruby = Ruby::get().assured("a native Ruby accessor holds the GVL");
+            ruby.ary_from_iter(self.owner.units().iter().enumerate().map(|(unit, _)| {
+                InspectionUnit {
                     owner: self.owner.clone(),
                     unit,
-                }),
-        )
+                }
+            }))
+        })
     }
 }
 
@@ -87,24 +91,28 @@ struct InspectionCounts {
 }
 
 impl InspectionCounts {
-    fn branches(&self) -> u64 {
-        self.counts.branches
+    fn branches(&self) -> Result<u64, Error> {
+        crate::errors::guarded_value(None, || self.counts.branches)
     }
-    fn rows(&self) -> u64 {
-        self.counts.rows
+    fn rows(&self) -> Result<u64, Error> {
+        crate::errors::guarded_value(None, || self.counts.rows)
     }
-    fn bytes(&self) -> u64 {
-        self.counts.bytes
+    fn bytes(&self) -> Result<u64, Error> {
+        crate::errors::guarded_value(None, || self.counts.bytes)
     }
-    fn private_state_bytes(&self) -> Option<u64> {
-        self.counts
-            .resident_memory
-            .map(|memory| memory.private_bytes)
+    fn private_state_bytes(&self) -> Result<Option<u64>, Error> {
+        crate::errors::guarded_value(None, || {
+            self.counts
+                .resident_memory
+                .map(|memory| memory.private_bytes)
+        })
     }
-    fn shared_state_input_bytes(&self) -> Option<u64> {
-        self.counts
-            .resident_memory
-            .map(|memory| memory.shared_input_bytes)
+    fn shared_state_input_bytes(&self) -> Result<Option<u64>, Error> {
+        crate::errors::guarded_value(None, || {
+            self.counts
+                .resident_memory
+                .map(|memory| memory.shared_input_bytes)
+        })
     }
 }
 
@@ -121,62 +129,74 @@ impl InspectionUnit {
             .unit(self.unit)
             .assured("the view enumerated this immutable inspection's units")
     }
-    fn kind(&self) -> i32 {
-        enums::InspectionUnitKind::code(
+    fn kind(&self) -> Result<i32, Error> {
+        crate::errors::guarded_value(None, || {
+            enums::InspectionUnitKind::code(
+                self.owner
+                    .unit_kind(self.unit)
+                    .assured("the view's unit exists"),
+            )
+        })
+    }
+    fn index(&self) -> Result<Option<u64>, Error> {
+        crate::errors::guarded_value(None, || {
             self.owner
-                .unit_kind(self.unit)
-                .assured("the view's unit exists"),
-        )
+                .unit_index(self.unit)
+                .assured("the view's unit exists")
+        })
     }
-    fn index(&self) -> Option<u64> {
-        self.owner
-            .unit_index(self.unit)
-            .assured("the view's unit exists")
+    fn owner(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.data().owner.as_str())
     }
-    fn owner(&self) -> &str {
-        self.data().owner.as_str()
+    fn replicas(&self) -> Result<Vec<String>, Error> {
+        crate::errors::guarded_value(None, || {
+            self.data()
+                .replicas
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        })
     }
-    fn replicas(&self) -> Vec<String> {
-        self.data()
-            .replicas
-            .iter()
-            .map(ToString::to_string)
-            .collect()
+    fn origin_node(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.data().origin.node.node_id().as_str())
     }
-    fn origin_node(&self) -> &str {
-        self.data().origin.node.node_id().as_str()
+    fn origin_incarnation(&self) -> Result<u64, Error> {
+        crate::errors::guarded_value(None, || self.data().origin.node.incarnation().get())
     }
-    fn origin_incarnation(&self) -> u64 {
-        self.data().origin.node.incarnation().get()
+    fn origin_fingerprint(&self) -> Result<RString, Error> {
+        crate::errors::guarded_value(None, || {
+            Ruby::get()
+                .assured("a native Ruby accessor holds the GVL")
+                .str_from_slice(&self.data().origin.fingerprint)
+        })
     }
-    fn origin_fingerprint(&self) -> RString {
-        Ruby::get()
-            .assured("a native Ruby accessor holds the GVL")
-            .str_from_slice(&self.data().origin.fingerprint)
+    fn origin_generation(&self) -> Result<u64, Error> {
+        crate::errors::guarded_value(None, || self.data().origin.generation)
     }
-    fn origin_generation(&self) -> u64 {
-        self.data().origin.generation
+    fn origin_revision(&self) -> Result<u64, Error> {
+        crate::errors::guarded_value(None, || self.data().origin.revision)
     }
-    fn origin_revision(&self) -> u64 {
-        self.data().origin.revision
+    fn origin_stage(&self) -> Result<i32, Error> {
+        crate::errors::guarded_value(None, || {
+            enums::InspectionStage::code(self.data().origin.stage)
+        })
     }
-    fn origin_stage(&self) -> i32 {
-        enums::InspectionStage::code(self.data().origin.stage)
-    }
-    fn counts(&self) -> InspectionCounts {
-        InspectionCounts {
+    fn counts(&self) -> Result<InspectionCounts, Error> {
+        crate::errors::guarded_value(None, || InspectionCounts {
             counts: self.data().counts,
-        }
+        })
     }
-    fn sections(&self) -> RArray {
-        let ruby = Ruby::get().assured("a native Ruby accessor holds the GVL");
-        ruby.ary_from_iter(self.data().sections.iter().enumerate().map(|(section, _)| {
-            InspectionSection {
-                owner: self.owner.clone(),
-                unit: self.unit,
-                section,
-            }
-        }))
+    fn sections(&self) -> Result<RArray, Error> {
+        crate::errors::guarded_value(None, || {
+            let ruby = Ruby::get().assured("a native Ruby accessor holds the GVL");
+            ruby.ary_from_iter(self.data().sections.iter().enumerate().map(|(section, _)| {
+                InspectionSection {
+                    owner: self.owner.clone(),
+                    unit: self.unit,
+                    section,
+                }
+            }))
+        })
     }
 }
 
@@ -194,36 +214,40 @@ impl InspectionSection {
             .section(self.unit, self.section)
             .assured("the view enumerated this immutable unit's sections")
     }
-    fn name(&self) -> &str {
-        &self.data().name
+    fn name(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.data().name.as_str())
     }
-    fn omitted_rows(&self) -> u64 {
-        self.data().omitted_rows
+    fn omitted_rows(&self) -> Result<u64, Error> {
+        crate::errors::guarded_value(None, || self.data().omitted_rows)
     }
-    fn watermark_low(&self) -> Option<u32> {
-        self.data().watermarks.map(|columns| columns.low)
+    fn watermark_low(&self) -> Result<Option<u32>, Error> {
+        crate::errors::guarded_value(None, || self.data().watermarks.map(|columns| columns.low))
     }
-    fn watermark_high(&self) -> Option<u32> {
-        self.data().watermarks.map(|columns| columns.high)
+    fn watermark_high(&self) -> Result<Option<u32>, Error> {
+        crate::errors::guarded_value(None, || self.data().watermarks.map(|columns| columns.high))
     }
-    fn schema(&self) -> Schema {
-        Schema::new(
-            self.owner
-                .schema(self.unit, self.section)
-                .assured("the view's section exists"),
-        )
+    fn schema(&self) -> Result<Schema, Error> {
+        crate::errors::guarded_value(None, || {
+            Schema::new(
+                self.owner
+                    .schema(self.unit, self.section)
+                    .assured("the view's section exists"),
+            )
+        })
     }
     fn frames(&self) -> Result<RArray, Error> {
-        let ruby = Ruby::get().assured("a native Ruby accessor holds the GVL");
-        let frames = ruby.ary_new_capa(self.data().frames.len());
-        for index in 0..self.data().frames.len() {
-            let frame = self
-                .owner
-                .row_frame(self.unit, self.section, index)
-                .map_err(errors::raise)?;
-            frames.push(InspectionFrame { frame })?;
-        }
-        Ok(frames)
+        crate::errors::guarded(None, || {
+            let ruby = Ruby::get().assured("a native Ruby accessor holds the GVL");
+            let frames = ruby.ary_new_capa(self.data().frames.len());
+            for index in 0..self.data().frames.len() {
+                let frame = self
+                    .owner
+                    .row_frame(self.unit, self.section, index)
+                    .map_err(errors::raise)?;
+                frames.push(InspectionFrame { frame })?;
+            }
+            Ok(frames)
+        })
     }
 }
 
@@ -234,16 +258,18 @@ struct InspectionFrame {
 }
 
 impl InspectionFrame {
-    fn row_count(&self) -> u64 {
-        self.frame.row_count()
+    fn row_count(&self) -> Result<u64, Error> {
+        crate::errors::guarded_value(None, || self.frame.row_count())
     }
-    fn schema(&self) -> Schema {
-        Schema::new(self.frame.schema())
+    fn schema(&self) -> Result<Schema, Error> {
+        crate::errors::guarded_value(None, || Schema::new(self.frame.schema()))
     }
     fn frame(this: Obj<Self>) -> Result<Value, Error> {
-        // SAFETY: this immutable Ruby object owns the exact verified frame. The read-only buffer
-        // keeps it alive, including while derived slices survive their parent inspection.
-        unsafe { values::buffer(this.as_value(), this.frame.bytes()) }
+        crate::errors::guarded(None, || {
+            // SAFETY: this immutable Ruby object owns the exact verified frame. The read-only buffer
+            // keeps it alive, including while derived slices survive their parent inspection.
+            unsafe { values::buffer(this.as_value(), this.frame.bytes()) }
+        })
     }
 }
 
@@ -259,39 +285,45 @@ impl InspectionTable {
             .table()
             .assured("the view was constructed from an immutable flat state table")
     }
-    fn name(&self) -> &str {
-        self.data().table.as_str()
+    fn name(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.data().table.as_str())
     }
-    fn rows(&self) -> u64 {
-        self.data().rows
+    fn rows(&self) -> Result<u64, Error> {
+        crate::errors::guarded_value(None, || self.data().rows)
     }
-    fn continuation(&self) -> Option<&str> {
-        self.data().continuation.as_deref()
+    fn continuation(&self) -> Result<Option<&str>, Error> {
+        crate::errors::guarded_value(None, || self.data().continuation.as_deref())
     }
-    fn columns(&self) -> RArray {
-        let ruby = Ruby::get().assured("a native Ruby accessor holds the GVL");
-        ruby.ary_from_iter(self.data().columns.iter().enumerate().map(|(column, _)| {
-            InspectionColumn {
-                owner: self.owner.clone(),
-                column,
-            }
-        }))
+    fn columns(&self) -> Result<RArray, Error> {
+        crate::errors::guarded_value(None, || {
+            let ruby = Ruby::get().assured("a native Ruby accessor holds the GVL");
+            ruby.ary_from_iter(self.data().columns.iter().enumerate().map(|(column, _)| {
+                InspectionColumn {
+                    owner: self.owner.clone(),
+                    column,
+                }
+            }))
+        })
     }
-    fn schema(&self) -> Schema {
-        Schema::new(
-            self.owner
-                .table_schema()
-                .assured("the view's flat state table has a schema"),
-        )
+    fn schema(&self) -> Result<Schema, Error> {
+        crate::errors::guarded_value(None, || {
+            Schema::new(
+                self.owner
+                    .table_schema()
+                    .assured("the view's flat state table has a schema"),
+            )
+        })
     }
     fn frames(&self) -> Result<RArray, Error> {
-        let ruby = Ruby::get().assured("a native Ruby accessor holds the GVL");
-        let frames = ruby.ary_new_capa(self.data().frames.len());
-        for index in 0..self.data().frames.len() {
-            let frame = self.owner.table_row_frame(index).map_err(errors::raise)?;
-            frames.push(InspectionFrame { frame })?;
-        }
-        Ok(frames)
+        crate::errors::guarded(None, || {
+            let ruby = Ruby::get().assured("a native Ruby accessor holds the GVL");
+            let frames = ruby.ary_new_capa(self.data().frames.len());
+            for index in 0..self.data().frames.len() {
+                let frame = self.owner.table_row_frame(index).map_err(errors::raise)?;
+                frames.push(InspectionFrame { frame })?;
+            }
+            Ok(frames)
+        })
     }
 }
 
@@ -309,14 +341,16 @@ impl InspectionColumn {
             .get(self.column)
             .assured("the view enumerated this immutable state table's columns")
     }
-    fn scope(&self) -> i32 {
-        enums::InspectionColumnScope::code(self.data().scope)
+    fn scope(&self) -> Result<i32, Error> {
+        crate::errors::guarded_value(None, || {
+            enums::InspectionColumnScope::code(self.data().scope)
+        })
     }
-    fn name(&self) -> &str {
-        self.data().field.name.as_str()
+    fn name(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.data().field.name.as_str())
     }
-    fn display_name(&self) -> String {
-        self.data().display_name()
+    fn display_name(&self) -> Result<String, Error> {
+        crate::errors::guarded_value(None, || self.data().display_name())
     }
 }
 

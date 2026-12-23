@@ -8,7 +8,7 @@
 //! - **Depends on.** Execution charges and cancellation, and the primitive boundary's mechanisms.
 //! - **Must not know.** What a job computes or which graph, domain or peer submitted it.
 
-use std::{collections::BTreeMap, fmt, num::NonZeroUsize, panic::AssertUnwindSafe, time::Duration};
+use std::{collections::BTreeMap, fmt, num::NonZeroUsize, time::Duration};
 
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
@@ -41,13 +41,12 @@ const LANE: &str = "ordered consensus I/O";
 ///
 /// A busy worker is not among the reasons: a job that finds the lane busy waits for it, the lane
 /// takes waiting jobs in the order they asked, and nothing bounds how many jobs wait. The caller bounds its job's wait
-/// by dropping the future, which withdraws the job and returns its charge.
+/// by dropping the future, which withdraws the job and returns its charge. A job's panic is not
+/// among them either: it ends the process before the job's caller hears of it.
 #[derive(Debug, Error)]
 pub enum ExecutionError {
     #[error("the {class} executor was shut down")]
     PoolClosed { class: &'static str },
-    #[error("the {class} job panicked")]
-    JobPanicked { class: &'static str },
 }
 
 /// What the ordered lane is currently doing, and how much it has done.
@@ -360,7 +359,8 @@ impl PoolShared {
         #[cfg(test)]
         self.dispatches.fetch_add(1, Ordering::Relaxed);
         let handle = self.runtime.dispatch(move || worker.run_next());
-        // Each callback catches its own panic and completes its own result; the worker is detached.
+        // Each callback completes its own result, and a callback's panic ends the process; the
+        // worker is detached.
         drop(handle);
     }
 }
@@ -441,11 +441,9 @@ where
             result,
         } = *self;
         let started_at = Instant::now();
-        let outcome =
-            match std::panic::catch_unwind(AssertUnwindSafe(|| job(reservation, &cancellation))) {
-                Ok(value) => Ok(value),
-                Err(_panic) => Err(Report::new(ExecutionError::JobPanicked { class: LANE })),
-            };
+        // A panic in the job ends the process through its executable's panic endpoint, before
+        // anything here can report it.
+        let outcome = Ok(job(reservation, &cancellation));
         worker
             .pool
             .worked_nanos

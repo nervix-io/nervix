@@ -318,7 +318,7 @@ public final class VocabularyTests {
         assertEquals(2, Nervix.CompletionKind.LOCAL_DIRECTORY_LOOKUP.code());
 
         assertArrayEquals(new Nervix.FailureKind[] {
-            Nervix.FailureKind.INVALID_ARGUMENT, Nervix.FailureKind.CONNECT, Nervix.FailureKind.TRANSPORT, Nervix.FailureKind.UNCERTAIN, Nervix.FailureKind.REJECTED, Nervix.FailureKind.DEADLINE, Nervix.FailureKind.CANCELLED, Nervix.FailureKind.OVERFLOW, Nervix.FailureKind.PROTOCOL, Nervix.FailureKind.TYPE, Nervix.FailureKind.CLOSED, Nervix.FailureKind.INTERRUPTED, Nervix.FailureKind.REOPEN_REQUIRED
+            Nervix.FailureKind.INVALID_ARGUMENT, Nervix.FailureKind.CONNECT, Nervix.FailureKind.TRANSPORT, Nervix.FailureKind.UNCERTAIN, Nervix.FailureKind.REJECTED, Nervix.FailureKind.DEADLINE, Nervix.FailureKind.CANCELLED, Nervix.FailureKind.OVERFLOW, Nervix.FailureKind.PROTOCOL, Nervix.FailureKind.TYPE, Nervix.FailureKind.CLOSED, Nervix.FailureKind.INTERRUPTED, Nervix.FailureKind.REOPEN_REQUIRED, Nervix.FailureKind.FATAL
         }, Nervix.FailureKind.values());
         assertEquals(1, Nervix.FailureKind.INVALID_ARGUMENT.code());
         assertEquals(2, Nervix.FailureKind.CONNECT.code());
@@ -333,6 +333,7 @@ public final class VocabularyTests {
         assertEquals(11, Nervix.FailureKind.CLOSED.code());
         assertEquals(12, Nervix.FailureKind.INTERRUPTED.code());
         assertEquals(13, Nervix.FailureKind.REOPEN_REQUIRED.code());
+        assertEquals(14, Nervix.FailureKind.FATAL.code());
 
     }
 
@@ -520,6 +521,13 @@ public final class VocabularyTests {
         {
             Nervix.ClientException failure = new Nervix.ReopenRequiredException("cause", "execution", Nervix.OpenRefusal.DOMAIN_STOPPED.code());
             assertEquals(Nervix.FailureKind.REOPEN_REQUIRED, failure.kind());
+            assertEquals("cause", failure.getMessage());
+            assertEquals("execution", failure.executionReference());
+            assertEquals(Nervix.OpenRefusal.DOMAIN_STOPPED, failure.openRefusal());
+        }
+        {
+            Nervix.ClientException failure = new Nervix.FatalException("cause", "execution", Nervix.OpenRefusal.DOMAIN_STOPPED.code());
+            assertEquals(Nervix.FailureKind.FATAL, failure.kind());
             assertEquals("cause", failure.getMessage());
             assertEquals("execution", failure.executionReference());
             assertEquals(Nervix.OpenRefusal.DOMAIN_STOPPED, failure.openRefusal());

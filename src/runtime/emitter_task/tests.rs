@@ -1565,6 +1565,73 @@ async fn a_failed_batch_missing_its_kept_source_rows_is_reported_and_refused() {
     }));
 }
 
+/// A drop releases as done what a failed batch still holds, a batch that can no longer name its rows
+/// included: the dropped emitter hands none of them to its error arms, refuses none and reports no
+/// failure.
+#[nervix_primitives::test]
+async fn a_dropped_emitter_releases_a_failed_batch_missing_its_kept_source_rows() {
+    let context = emitter_context();
+    let routing = DomainRouting::new(DomainRoutingSnapshot::default());
+    let mut routing = DomainRoutingCache::new(routing.shared());
+    let output_metrics = output_metrics(&context);
+    let node = ModelName::from(&context.emitter);
+    let source_filters = HashMap::default();
+    let requested = CancellationToken::new();
+    requested.cancel();
+    let mut batch_context = EmitterBatchContext {
+        error_arms_read_rows: true,
+        node_drop: NodeDrop::new(requested, DiscardedWorkKind::UndeliveredRecords),
+        ..batch_context(
+            &context,
+            &mut routing,
+            &output_metrics,
+            &node,
+            &source_filters,
+            &[],
+        )
+    };
+    let mut events = context.runtime.subscribe_events();
+    let (acks, completion) = AckSet::root();
+    let source = input_batch();
+    // The kept inputs name a source row the source batch does not have.
+    let batch = EmitterPublishBatch::from_batch(
+        input_batch_with(1, 0, acks),
+        Timestamp::from_unix_nanos(100),
+    )
+    .with_error_route_inputs(ErrorRouteInputs::new(
+        Some(RouteSourceRows::new(SourceRecords::of(&source), vec![4])),
+        HashMap::default(),
+    ))
+    .assured("the inputs name one source row for the one published row");
+
+    batch_context
+        .handle_publish_error_batches(
+            vec![batch],
+            "terminal publish refusal".to_owned(),
+            EmitterBatchFailure::REFUSED,
+        )
+        .await;
+
+    assert_eq!(
+        completion.wait().await,
+        AckOutcome::Ack,
+        "the drop releases the row as done"
+    );
+    let mut released = entity_drop::DiscardedWorkCounts::default();
+    released.add(DiscardedWorkKind::UndeliveredRecords, 1);
+    assert_eq!(
+        batch_context.node_drop.released(),
+        &released,
+        "the drop counts the row once"
+    );
+    // Read outside the cooperative budget, which would read an event that arrived as none.
+    let mut reported = std::pin::pin!(nervix_primitives::task::unconstrained(events.recv()));
+    assert!(
+        futures_util::poll!(reported.as_mut()).is_pending(),
+        "a dropped emitter reports no failure"
+    );
+}
+
 /// One message of a batch its emitter fails: what counts it while it is unresolved, its completion,
 /// and the share of a second holder of the same message, which has not answered yet.
 #[derive(Debug)]

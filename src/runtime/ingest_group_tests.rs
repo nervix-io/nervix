@@ -37,8 +37,8 @@ use crate::{
     },
     runtime_ack::{AckOutcome, AckProgress, AckRootTracker, AckSet},
     runtime_schema::{
-        CodecContractError, DecodingStopped, RECORD_BUILDER_SETS_OPENED, RECORD_COLUMN_SETS_BUILT,
-        RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeValue, compile_codec, test_runtime_row,
+        DecodingStopped, RECORD_BUILDER_SETS_OPENED, RECORD_COLUMN_SETS_BUILT, RuntimeRecordBatch,
+        RuntimeRecordMetadata, RuntimeValue, compile_codec, test_runtime_row,
     },
 };
 
@@ -2642,34 +2642,16 @@ async fn an_unfolding_payload_runs_behind_the_data_path_semaphore() {
 }
 
 #[test]
-fn an_unfolding_that_panicked_fails_its_payload_and_a_refused_one_judges_nothing() {
-    let codec = unfolding_event_codec(".[]");
-
-    let panicked = stopped_decoding(
-        &codec,
-        DecodingStopped::Execution(Report::new(ExecutionError::JobPanicked {
-            class: "data_path",
-        })),
-    )
-    .expect("a panicked unfolding judged its payload");
+fn a_refused_unfolding_judges_nothing() {
+    let refused = stopped_decoding(DecodingStopped::Execution(Report::new(
+        ExecutionError::PoolClosed { class: "data_path" },
+    )));
     assert!(
         matches!(
-            panicked.downcast_ref::<CodecContractError>(),
-            Some(CodecContractError::UnfoldingPanicked)
+            refused.current_context(),
+            crate::runtime::ingest_decoding::UnfoldingNotAdmitted
         ),
-        "{panicked:?}"
-    );
-    assert!(panicked.contains::<ExecutionError>(), "{panicked:?}");
-
-    let refused = stopped_decoding(
-        &codec,
-        DecodingStopped::Execution(Report::new(ExecutionError::PoolClosed {
-            class: "data_path",
-        })),
-    );
-    assert!(
-        refused.is_err(),
-        "an unfolding the stopping node no longer admits must not be judged: {refused:?}"
+        "an unfolding the stopping node no longer admits is never judged: {refused:?}"
     );
 }
 

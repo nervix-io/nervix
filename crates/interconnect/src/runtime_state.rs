@@ -69,6 +69,7 @@ declare_runtime_state_kinds! {
     Inferencer = 6,
     WindowProcessor = 8,
     BranchLru = 7,
+    Reorderer = 9,
 }
 
 impl RuntimeStateKind {
@@ -84,8 +85,8 @@ impl RuntimeStateKind {
             OwnershipStateComponent::WasmProcessor => Self::WasmProcessor,
             OwnershipStateComponent::WindowProcessor => Self::WindowProcessor,
             OwnershipStateComponent::Inferencer => Self::Inferencer,
-            OwnershipStateComponent::ReordererRows
-            | OwnershipStateComponent::CorrelatorRecords
+            OwnershipStateComponent::ReordererRows => Self::Reorderer,
+            OwnershipStateComponent::CorrelatorRecords
             | OwnershipStateComponent::RequiredWaitMessages
             | OwnershipStateComponent::EmitterUncommittedRecords
             | OwnershipStateComponent::IcebergStagedRows
@@ -104,6 +105,7 @@ impl RuntimeStateKind {
                 | Self::WasmProcessor
                 | Self::WindowProcessor
                 | Self::Inferencer
+                | Self::Reorderer
         )
     }
 }
@@ -142,6 +144,9 @@ pub enum RuntimeState {
     BranchLru {
         schema: SchemaFingerprint,
     },
+    Reorderer {
+        schema: SchemaFingerprint,
+    },
 }
 
 /// Whether one runtime state's encoding depends on the schemas of its entity.
@@ -166,6 +171,7 @@ impl RuntimeState {
             Self::WasmProcessor { .. } => RuntimeStateKind::WasmProcessor,
             Self::WindowProcessor { .. } => RuntimeStateKind::WindowProcessor,
             Self::BranchLru { .. } => RuntimeStateKind::BranchLru,
+            Self::Reorderer { .. } => RuntimeStateKind::Reorderer,
         }
     }
 
@@ -179,7 +185,8 @@ impl RuntimeState {
             | Self::MaterializedRelay { schema }
             | Self::WasmProcessor { schema, .. }
             | Self::WindowProcessor { schema }
-            | Self::BranchLru { schema } => StateSchema::Fingerprinted(schema),
+            | Self::BranchLru { schema }
+            | Self::Reorderer { schema } => StateSchema::Fingerprinted(schema),
         }
     }
 }

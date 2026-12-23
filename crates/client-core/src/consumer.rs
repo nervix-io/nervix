@@ -202,7 +202,8 @@ impl Client {
                     let (answer, answered) = oneshot::channel();
                     let request = request.clone();
                     let client = self.clone();
-                    nervix_primitives::task::spawn(async move {
+                    let poison = self.inner.events.emitters.poison.clone();
+                    poison.spawn("an emitter consumer's open", async move {
                         let result = async {
                             let reply = request_on_exchange(
                                 &exchange,
@@ -829,59 +830,64 @@ impl EmitterConsumer {
     /// A caller that stops waiting leaves the read with the consumer, and the next read of the
     /// same attachment receives its reply, so no attempt the server assigned is stranded.
     pub async fn next_batch(&self) -> error_stack::Result<Option<EmitterDelivery>, ClientError> {
-        let attachment = match self.inner.lifecycle.read_start() {
-            ReadStart::Gap => return Err(Report::new(ClientError::ConsumerInterrupted)),
-            ReadStart::Closed => return Ok(None),
-            ReadStart::ReopenRequired(reason) => {
-                return Err(Report::new(ClientError::ConsumerReopenRequired(reason)));
-            }
-            ReadStart::Attached(attachment) => attachment,
-            ReadStart::Unattached => self.inner.attachment().await?,
-        };
-        if self.inner.lifecycle.take_interruption() {
-            return Err(Report::new(ClientError::ConsumerInterrupted));
-        }
-        let reply = self.inner.read(&attachment).await;
-        let reply = match reply {
-            Ok(reply) => reply,
-            Err(report) if report.current_context().retryable_session_failure() => {
-                self.inner
-                    .lifecycle
-                    .exchange_ended_by_read(&attachment.generation);
-                return Err(Report::new(ClientError::ConsumerInterrupted));
-            }
-            Err(report) => return Err(report),
-        };
-        let ReplyBody::ReadEmitterBatch(outcome) = reply.body else {
-            return Err(Report::new(ClientError::unexpected_reply(
-                RequestKind::ReadEmitterBatch,
-                reply.body,
-            )));
-        };
-        if self.inner.lifecycle.reply_after_gap(&attachment) {
-            return Err(Report::new(ClientError::ConsumerInterrupted));
-        }
-        match outcome.disposition {
-            ReadEmitterDisposition::Ended => {
-                // The wire end does not distinguish relocation from a removed endpoint. A fresh
-                // open checks the pinned contract and generation, and its refusal supplies the
-                // terminal reason when the endpoint really disappeared.
-                self.inner
-                    .lifecycle
-                    .exchange_ended_by_read(&attachment.generation);
-                Err(Report::new(ClientError::ConsumerInterrupted))
-            }
-            ReadEmitterDisposition::Batch(batch) => Ok(Some(EmitterDelivery {
-                inner: attachment,
-                identity: batch.identity,
-                reference: batch.reference,
-                source_relay: batch.source_relay,
-                branch_fingerprint: batch.branch_fingerprint,
-                batch: batch.batch,
-                members: batch.members,
-                execution_now: batch.execution_now,
-            })),
-        }
+        self.inner
+            .client
+            .unless_poisoned(async {
+                let attachment = match self.inner.lifecycle.read_start() {
+                    ReadStart::Gap => return Err(Report::new(ClientError::ConsumerInterrupted)),
+                    ReadStart::Closed => return Ok(None),
+                    ReadStart::ReopenRequired(reason) => {
+                        return Err(Report::new(ClientError::ConsumerReopenRequired(reason)));
+                    }
+                    ReadStart::Attached(attachment) => attachment,
+                    ReadStart::Unattached => self.inner.attachment().await?,
+                };
+                if self.inner.lifecycle.take_interruption() {
+                    return Err(Report::new(ClientError::ConsumerInterrupted));
+                }
+                let reply = self.inner.read(&attachment).await;
+                let reply = match reply {
+                    Ok(reply) => reply,
+                    Err(report) if report.current_context().retryable_session_failure() => {
+                        self.inner
+                            .lifecycle
+                            .exchange_ended_by_read(&attachment.generation);
+                        return Err(Report::new(ClientError::ConsumerInterrupted));
+                    }
+                    Err(report) => return Err(report),
+                };
+                let ReplyBody::ReadEmitterBatch(outcome) = reply.body else {
+                    return Err(Report::new(ClientError::unexpected_reply(
+                        RequestKind::ReadEmitterBatch,
+                        reply.body,
+                    )));
+                };
+                if self.inner.lifecycle.reply_after_gap(&attachment) {
+                    return Err(Report::new(ClientError::ConsumerInterrupted));
+                }
+                match outcome.disposition {
+                    ReadEmitterDisposition::Ended => {
+                        // The wire end does not distinguish relocation from a removed endpoint. A fresh
+                        // open checks the pinned contract and generation, and its refusal supplies the
+                        // terminal reason when the endpoint really disappeared.
+                        self.inner
+                            .lifecycle
+                            .exchange_ended_by_read(&attachment.generation);
+                        Err(Report::new(ClientError::ConsumerInterrupted))
+                    }
+                    ReadEmitterDisposition::Batch(batch) => Ok(Some(EmitterDelivery {
+                        inner: attachment,
+                        identity: batch.identity,
+                        reference: batch.reference,
+                        source_relay: batch.source_relay,
+                        branch_fingerprint: batch.branch_fingerprint,
+                        batch: batch.batch,
+                        members: batch.members,
+                        execution_now: batch.execution_now,
+                    })),
+                }
+            })
+            .await
     }
 
     /// Closes the desired consumer and releases its current attachment.
@@ -895,7 +901,8 @@ impl EmitterConsumer {
         };
         let deadline = self.inner.client.inner.connector.request_timeout();
         let (answer, answered) = oneshot::channel();
-        nervix_primitives::task::spawn(async move {
+        let poison = attachment.exchange.poison.clone();
+        poison.spawn("an emitter consumer's close", async move {
             let closed = close_consumer(attachment.exchange.clone(), attachment.id, deadline).await;
             answer
                 .send(closed)
@@ -903,7 +910,12 @@ impl EmitterConsumer {
         });
         match answered.await {
             Ok(closed) => closed,
-            Err(_) => Err(Report::new(ClientError::SessionClosed)),
+            // The close's task ended without an answer: its panic poisoned the session, or the
+            // session closed.
+            Err(_) => {
+                poison.check()?;
+                Err(Report::new(ClientError::SessionClosed))
+            }
         }
     }
 }
@@ -915,7 +927,8 @@ impl Drop for EmitterConsumer {
         };
         let deadline = self.inner.client.inner.connector.request_timeout();
         if let Ok(runtime) = nervix_primitives::runtime::Handle::try_current() {
-            runtime.spawn(async move {
+            let poison = attachment.exchange.poison.clone();
+            poison.spawn_detached_on(&runtime, "an emitter consumer's release", async move {
                 close_consumer(attachment.exchange.clone(), attachment.id, deadline)
                     .await
                     .discarded("consumer Drop cannot report a close error to its former caller");
@@ -1023,6 +1036,7 @@ mod shuttle_tests {
                 limits: nervix_client_wire::SessionLimits::DEFAULT,
                 frames,
                 pending: Arc::new(SyncMutex::new(PendingReplies::new())),
+                poison: crate::poison::Poison::default(),
             }),
             generation: generation.clone(),
             closed: AtomicBool::new(false),

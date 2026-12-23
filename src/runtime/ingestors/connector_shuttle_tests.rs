@@ -253,8 +253,8 @@ impl PacedIngestorLoopServices for ChannelHost {
         })
     }
 
-    fn should_skip_poll(&self) -> bool {
-        self.quiesce.should_skip_poll()
+    fn begin_poll(&mut self) -> bool {
+        !self.quiesce.should_skip_poll()
     }
 
     fn record_poll_error(&self, reason: String, _hint: Option<nervix_connector::BackoffHint>) {

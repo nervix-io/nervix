@@ -401,6 +401,40 @@ pub struct Client {
 }
 
 impl Client {
+    /// Runs `wait` on the session unless a panic in the client's own code poisoned it, and ends
+    /// it with the fatal failure once the session is poisoned while it waits.
+    pub(crate) async fn unless_poisoned<T>(
+        &self,
+        wait: impl Future<Output = error_stack::Result<T, ClientError>>,
+    ) -> error_stack::Result<T, ClientError> {
+        let poison = &self.inner.events.emitters.poison;
+        poison.check()?;
+        nervix_primitives::select! {
+            biased;
+            report = poison.poisoned() => Err(report),
+            result = wait => result,
+        }
+    }
+
+    /// The work whose panic poisoned this client's session, if one did. Every call on a poisoned
+    /// session fails with [`ClientError::Fatal`].
+    pub fn poisoned_by(&self) -> Option<&'static str> {
+        self.inner.events.emitters.poison.poisoned_by()
+    }
+
+    /// Poisons this client's session because a panic in `work`, code that serves the session from
+    /// outside the client, such as a host binding's, passed through it.
+    pub fn poison(&self, work: &'static str) {
+        self.inner.events.emitters.poison.poison(work);
+    }
+
+    /// Resolves once the session is poisoned, with the failure every call on it then ends with.
+    pub async fn poisoned(&self) -> error_stack::Report<ClientError> {
+        self.inner.events.emitters.poison.poisoned().await
+    }
+}
+
+impl Client {
     pub async fn connect(
         server: impl AsRef<str>,
         domain: Option<DomainName>,
@@ -1201,11 +1235,13 @@ impl Client {
                 let statement = statement.clone();
                 let offset = *offset;
                 // The creation completes even when the caller stops waiting for it.
-                let creating = std::pin::pin!(nervix_primitives::task::spawn(async move {
-                    client
-                        .create_subscription(attempt, requests, statement, offset)
-                        .await
-                }));
+                let poison = self.inner.events.emitters.poison.clone();
+                let creating =
+                    std::pin::pin!(poison.spawn("a subscription's creation", async move {
+                        client
+                            .create_subscription(attempt, requests, statement, offset)
+                            .await
+                    }));
                 cancellation
                     .unless_requested(creating)
                     .await?
@@ -1239,9 +1275,11 @@ impl Client {
                 };
                 let client = self.clone();
                 // The deletion completes even when the caller stops waiting for it.
-                let deleting = std::pin::pin!(nervix_primitives::task::spawn(async move {
-                    client.delete_subscription(attempt, requests).await
-                }));
+                let poison = self.inner.events.emitters.poison.clone();
+                let deleting =
+                    std::pin::pin!(poison.spawn("a subscription's deletion", async move {
+                        client.delete_subscription(attempt, requests).await
+                    }));
                 cancellation
                     .unless_requested(deleting)
                     .await?
@@ -1707,77 +1745,80 @@ impl Client {
     /// call tries again; [`ClientError::SessionClosed`] means the session ended and the client
     /// knows no server to open another on.
     pub async fn next_subscription(&self) -> error_stack::Result<SubscriptionEvent, ClientError> {
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let mut desired_changed =
-                match self.inner.events.emitters.desired.next_event_or_changes() {
-                    DesiredSubscriptionEvent::Event(event) => return Ok(event),
-                    DesiredSubscriptionEvent::Waiting(changes) => changes,
+        self.unless_poisoned(async {
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                let mut desired_changed =
+                    match self.inner.events.emitters.desired.next_event_or_changes() {
+                        DesiredSubscriptionEvent::Event(event) => return Ok(event),
+                        DesiredSubscriptionEvent::Waiting(changes) => changes,
+                    };
+                let result = nervix_primitives::select! {
+                    result = self.inner.events.emitters.subscriptions.next() => result,
+                    changed = desired_changed.changed() => {
+                        changed.assured(
+                            "the client holds the sender of its own subscription notifications",
+                        );
+                        continue;
+                    }
                 };
-            let result = nervix_primitives::select! {
-                result = self.inner.events.emitters.subscriptions.next() => result,
-                changed = desired_changed.changed() => {
-                    changed.assured(
-                        "the client holds the sender of its own subscription notifications",
-                    );
-                    continue;
-                }
-            };
-            match result {
-                Ok(event) => {
-                    let generation = self.inner.exchange.lock().await.generation.clone();
-                    if self
-                        .inner
-                        .events
-                        .emitters
-                        .desired
-                        .admit(&event, &generation)
-                    {
-                        return Ok(event);
-                    }
-                }
-                Err(report) if *report.current_context() == EventQueueError::Overflow => {
-                    return Err(report.change_context(ClientError::EventOverflow {
-                        stream: EventStreamKind::Subscription,
-                    }));
-                }
-                Err(report) => {
-                    if let Some(event) = self.inner.events.emitters.desired.take_event() {
-                        return Ok(event);
-                    }
-                    if self
-                        .inner
-                        .events
-                        .emitters
-                        .desired
-                        .has_acknowledged_desired()
-                    {
-                        match self
-                            .recover_session(RecoveryMode::IfClosed, RecoveryDeadline::RetryBudget)
-                            .await?
+                match result {
+                    Ok(event) => {
+                        let generation = self.inner.exchange.lock().await.generation.clone();
+                        if self
+                            .inner
+                            .events
+                            .emitters
+                            .desired
+                            .admit(&event, &generation)
                         {
-                            SessionRecovery::Ready => continue,
-                            SessionRecovery::Unavailable => {
-                                return Err(report.change_context(ClientError::SessionClosed));
-                            }
+                            return Ok(event);
                         }
                     }
-                    // Nothing waits to be restored, so the stream follows whichever session the
-                    // client opens next.
-                    if !self.can_reconnect().await {
-                        return Err(report.change_context(ClientError::SessionClosed));
+                    Err(report) if *report.current_context() == EventQueueError::Overflow => {
+                        return Err(report.change_context(ClientError::EventOverflow {
+                            stream: EventStreamKind::Subscription,
+                        }));
                     }
-                    nervix_primitives::select! {
-                        () = self.inner.events.emitters.subscriptions.resumed() => {}
-                        changed = desired_changed.changed() => {
-                            changed.assured(
-                                "the client holds the sender of its own subscription notifications",
-                            );
+                    Err(report) => {
+                        if let Some(event) = self.inner.events.emitters.desired.take_event() {
+                            return Ok(event);
+                        }
+                        if self
+                            .inner
+                            .events
+                            .emitters
+                            .desired
+                            .has_acknowledged_desired()
+                        {
+                            match self
+                                .recover_session(RecoveryMode::IfClosed, RecoveryDeadline::RetryBudget)
+                                .await?
+                            {
+                                SessionRecovery::Ready => continue,
+                                SessionRecovery::Unavailable => {
+                                    return Err(report.change_context(ClientError::SessionClosed));
+                                }
+                            }
+                        }
+                        // Nothing waits to be restored, so the stream follows whichever session the
+                        // client opens next.
+                        if !self.can_reconnect().await {
+                            return Err(report.change_context(ClientError::SessionClosed));
+                        }
+                        nervix_primitives::select! {
+                            () = self.inner.events.emitters.subscriptions.resumed() => {}
+                            changed = desired_changed.changed() => {
+                                changed.assured(
+                                    "the client holds the sender of its own subscription notifications",
+                                );
+                            }
                         }
                     }
                 }
             }
-        }
+        })
+        .await
     }
 
     /// Waits for the next server notice.
@@ -1790,23 +1831,26 @@ impl Client {
     /// that gap. [`ClientError::SessionClosed`] means the session ended and the client knows no
     /// server to open another on.
     pub async fn next_server_event(&self) -> error_stack::Result<ServerEvent, ClientError> {
-        let notices = &self.inner.events.emitters.notices;
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            match notices.next().await {
-                Ok(event) => return Ok(event),
-                Err(report) if *report.current_context() == EventQueueError::Overflow => {
-                    return Err(report.change_context(ClientError::EventOverflow {
-                        stream: EventStreamKind::ServerNotice,
-                    }));
+        self.unless_poisoned(async {
+            let notices = &self.inner.events.emitters.notices;
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                match notices.next().await {
+                    Ok(event) => return Ok(event),
+                    Err(report) if *report.current_context() == EventQueueError::Overflow => {
+                        return Err(report.change_context(ClientError::EventOverflow {
+                            stream: EventStreamKind::ServerNotice,
+                        }));
+                    }
+                    Err(_) => {}
                 }
-                Err(_) => {}
+                if !self.can_reconnect().await {
+                    return Err(Report::new(ClientError::SessionClosed));
+                }
+                notices.resumed().await;
             }
-            if !self.can_reconnect().await {
-                return Err(Report::new(ClientError::SessionClosed));
-            }
-            notices.resumed().await;
-        }
+        })
+        .await
     }
 
     /// Whether the client knows a server to open a new session on.
@@ -1870,32 +1914,38 @@ impl Client {
     pub async fn next_domain_clock_event(
         &self,
     ) -> error_stack::Result<DomainClockEvent, ClientError> {
-        let clocks = &self.inner.events.emitters.clocks;
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let mut changed = clocks.watch();
-            match clocks.read_step() {
-                ClockReadStep::Report(event) => return Ok(event),
-                ClockReadStep::Restore => {
-                    let exchange = self.inner.exchange.lock().await.requests();
-                    let open = exchange.pending.lock().is_open();
-                    if !open {
-                        let recovered = self
-                            .recover_session(RecoveryMode::IfClosed, RecoveryDeadline::RetryBudget)
-                            .await?;
-                        if let SessionRecovery::Unavailable = recovered {
-                            return Err(Report::new(ClientError::SessionClosed));
+        self.unless_poisoned(async {
+            let clocks = &self.inner.events.emitters.clocks;
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                let mut changed = clocks.watch();
+                match clocks.read_step() {
+                    ClockReadStep::Report(event) => return Ok(event),
+                    ClockReadStep::Restore => {
+                        let exchange = self.inner.exchange.lock().await.requests();
+                        let open = exchange.pending.lock().is_open();
+                        if !open {
+                            let recovered = self
+                                .recover_session(
+                                    RecoveryMode::IfClosed,
+                                    RecoveryDeadline::RetryBudget,
+                                )
+                                .await?;
+                            if let SessionRecovery::Unavailable = recovered {
+                                return Err(Report::new(ClientError::SessionClosed));
+                            }
+                            continue;
                         }
-                        continue;
                     }
+                    ClockReadStep::Wait => {}
                 }
-                ClockReadStep::Wait => {}
+                changed
+                    .changed()
+                    .await
+                    .assured("the client holds the sender of its own clock notifications");
             }
-            changed
-                .changed()
-                .await
-                .assured("the client holds the sender of its own clock notifications");
-        }
+        })
+        .await
     }
 
     /// Sends a domain clock request, reopening a lost session and sending the request again
@@ -1965,17 +2015,20 @@ impl Client {
     /// Waits for the next complete domain list the server observes. Only the latest list is kept,
     /// so a caller that reads late gets the current list rather than every list in between.
     pub async fn next_domain_list(&self) -> error_stack::Result<Vec<DomainInfo>, ClientError> {
-        let mut observed = self.inner.events.domains.lock().await;
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            if observed.changed().await.is_err() {
-                return Err(Report::new(ClientError::SessionClosed));
+        self.unless_poisoned(async {
+            let mut observed = self.inner.events.domains.lock().await;
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                if observed.changed().await.is_err() {
+                    return Err(Report::new(ClientError::SessionClosed));
+                }
+                let latest = Option::clone(&observed.borrow_and_update());
+                if let Some(domains) = latest {
+                    return Ok(domains);
+                }
             }
-            let latest = Option::clone(&observed.borrow_and_update());
-            if let Some(domains) = latest {
-                return Ok(domains);
-            }
-        }
+        })
+        .await
     }
 
     #[cfg(feature = "autocomplete")]

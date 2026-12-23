@@ -2648,13 +2648,14 @@ occupies a slot of its existing response window while it waits. A client departu
 the buffer delivers its oldest request first and keeps later live intake behind it.
 
 At the start of a graceful stop, the host closes intake on the stopping node before the control
-plane moves scheduled ingestors or emitters. The shutdown quiesce suspends broker polling and listener
-admission regardless of the ingestor's declared `ON QUIESCE` mode; already admitted payloads and
-ACK roots continue through the graph. The connector does not choose the move or finish its own
-acknowledgements early. A batch's work stays outstanding until its ingestor has confirmed the
-batch's positions on the transport, so both the move and the in-place drain wait for that
-confirmation; see [Confirmed acknowledgements](#confirmed-acknowledgements). An ingestor started on
-the destination node after handoff uses that node's open intake.
+plane moves scheduled ingestors or emitters. The shutdown quiesce suspends broker polling and
+listener admission regardless of the ingestor's declared `ON QUIESCE` mode; what a [read already
+underway](#interrupted-reads) returns, already admitted payloads and ACK roots continue through the
+graph. The connector does not choose the move or finish its own acknowledgements early. A batch's
+work stays outstanding until its ingestor has confirmed the batch's positions on the transport, so
+both the move and the in-place drain wait for that confirmation; see [Confirmed
+acknowledgements](#confirmed-acknowledgements). An ingestor started on the destination node after
+handoff uses that node's open intake.
 
 Every other payload an ingestor hands over waits for a permit too, whatever its delivery mode: a
 live batch read in `MODE NO ACK`, a paced poll, and an acknowledged batch, which is never rejected
@@ -2790,7 +2791,8 @@ starts with the hold, so the hold's own end neither advances nor resets the loop
 
 A paced ingestor's polls keep their `EVERY` beats: a failed poll is followed by the next beat, or by
 the instant of a [back-off hint](#back-off-hints). A misconfigured poll follows the same growing
-wait from `BACKOFF` to `MAX`, and the beats missed meanwhile coalesce.
+wait from `BACKOFF` to `MAX`, and the beats missed meanwhile coalesce. So do the beats that fall due
+while a pause suspends the ingestor: it polls for the newest of them once the pause ends.
 `IngestorResume::Waiting` is no failure, and no timer ends it. The connector waits for something
 only its host can tell it, such as the partitions the cluster commits for a unit, so it answers
 with the `HostAnnouncement` it registered with its host before it read what it waits for. The host
@@ -2904,10 +2906,14 @@ payload that does not fit yet. Admission happens inside `intake_unacknowledged` 
 `intake_acknowledged`, so an acknowledged batch's `ACK TIMEOUT` starts only once its last payload
 was admitted. A payload no allowance can ever admit, or whose measure fails, is consumed as a
 `rate_limit` rejection, like a decode rejection. A quiesce that meets an intake hold flushes the
-open ingest group at once and leaves the payload held. A stop that meets an intake hold ends the intake
-with `IngestorIntakeError::Stopped`: nothing the host had not yet taken in was dispatched, and the
-loop leaves the batch's positions unconfirmed, records them as an unconfirmed stop and ends, so the
-transport presents them again by its own redelivery contract.
+open ingest group at once and leaves the payload held. No drain waits for the allowance: the read
+that returned the payload does not count as [underway](#interrupted-reads) while the hold lasts. A
+stop that meets an intake hold ends the intake with `IngestorIntakeError::Stopped`: nothing the host
+had not yet taken in was dispatched, and the loop leaves the batch's positions unconfirmed, records
+them as an unconfirmed stop and ends, so the transport presents them again by its own redelivery
+contract. RabbitMQ counts a payload of `MODE NO ACK` as delivered and presents it to nobody again,
+so a stop loses it. [Deliver a record that a rate limit holds back when a STOP, a move or an
+alteration begins](https://app.clickup.com/t/1k5v1m796xp) records that loss.
 
 ### Interrupted reads
 
@@ -2935,8 +2941,12 @@ takes in the messages it returned.
 
 A taken-in batch follows the same intake as any other: under a quiesce that passes intake through
 the quiesce control, the control decides on each of its messages, and under a shutdown or an
-ownership handoff a payload already received still dispatches. Each ingestor meets the cancellation
-in one of these ways:
+ownership handoff a payload already received still dispatches. Whatever suspends the ingestor waits
+for the interrupted read and for the intake of what it returned before it takes the [ingestor for
+stopped](./data-plane-concurrency.md#when-an-ingestor-has-stopped-admitting). A read that answers
+its cancellation late therefore holds up every stop, move and suspending pause of its ingestor by as
+much. The host drops the poll of a paced ingestor instead of waiting for it. Each ingestor meets the
+cancellation in one of these ways:
 
 | Entities | A cancelled read |
 | --- | --- |

@@ -44,7 +44,7 @@ impl<'a> Listings<'a> {
         let schema = SchemaFingerprint::from_digest(std::array::from_fn(|_| {
             self.arbitrary.entropy().byte()
         }));
-        match self.arbitrary.entropy().byte() % 8 {
+        match self.arbitrary.entropy().byte() % 10 {
             0 => RuntimeState::BranchAggregated,
             1 => RuntimeState::Correlator { schema },
             2 => RuntimeState::Deduplicator { schema },
@@ -58,7 +58,14 @@ impl<'a> Listings<'a> {
                 .assured("a generated generation is nonzero"),
             },
             6 => RuntimeState::WindowProcessor { schema },
-            _ => RuntimeState::BranchLru { schema },
+            7 => RuntimeState::BranchLru { schema },
+            8 => RuntimeState::Inferencer {
+                schema,
+                model: nervix_models::InferencerModelFingerprint::from_digest(std::array::from_fn(
+                    |_| self.arbitrary.entropy().byte(),
+                )),
+            },
+            _ => RuntimeState::Reorderer { schema },
         }
     }
 

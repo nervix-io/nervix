@@ -151,10 +151,11 @@ impl CaptureWireCase {
     }
 
     /// Every answer to a reservation.
-    fn reservations(&self) -> [Result<(), StagingRoomRefusal>; 3] {
+    fn reservations(&self) -> [Result<(), StagingRoomRefusal>; 4] {
         [
             Ok(()),
             Err(StagingRoomRefusal::NotLeader),
+            Err(StagingRoomRefusal::Released),
             Err(StagingRoomRefusal::LargerThanArea {
                 asked_bytes: self.length,
                 area_bytes: self.fence,

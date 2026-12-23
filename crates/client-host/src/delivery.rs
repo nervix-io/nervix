@@ -52,6 +52,11 @@ pub struct Delivery {
 }
 
 impl Delivery {
+    /// The session this was opened on, as the client boundary of a host's call on it poisons it.
+    pub fn boundary(&self) -> crate::SessionBoundary {
+        crate::SessionBoundary::of(&self.session)
+    }
+
     pub(crate) fn new(
         delivery: EmitterDelivery,
         schema: Schema,
