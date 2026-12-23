@@ -18,10 +18,14 @@
 )]
 
 use error_stack::ResultExt as _;
+use nervix_branches::EpochLifetimes;
 
 use super::{
+    parametrizer_partition::copy_home::{HeldCopy, UsedBranch},
+    partition_claims::UnitPartitionTransition,
     state_snapshot_exchange::MaterializedSnapshotExchangeError,
-    state_snapshot_transfer::SealedSnapshotEnvelope, *,
+    state_snapshot_transfer::SealedSnapshotEnvelope,
+    *,
 };
 
 #[cfg(test)]
@@ -840,9 +844,29 @@ impl Runtime {
         self.materialized_unit_values(&read, unit, unit).await
     }
 
+    /// The installed transition matching the relay's read routes, if this is an inherited read.
+    fn materialized_read_transition(
+        &self,
+        routing: &DomainRoutingSnapshot,
+        domain: &DomainName,
+        relay: &RelayName,
+        current: RelayPartitioning,
+        unit: Unit,
+    ) -> Option<UnitPartitionTransition> {
+        if !current.is_inherited() {
+            return None;
+        }
+        let previous = routing.relay_previous_partitioning(relay)?;
+        let execution = self.inner.executions.get(domain)?;
+        let relay = NodeRef::new(ModelKind::Relay, relay);
+        let transition = UnitPartitionTransition::of(execution.revision.nodes.get(&relay)?, unit)?;
+        (transition.current == current && transition.previous == previous).then_some(transition)
+    }
+
     /// An external publisher supplies no field-hash contract. Cold lookups and transition reads
-    /// inspect the already bound unit publications and select the newest admitted origin. A key that
-    /// two partitions have since the same change reads the row of its own partition.
+    /// inspect the already bound unit publications. When the tables identify which branch a
+    /// row belongs to, the reader's branch takes precedence over copies of other branches.
+    /// The newest admitted origin still orders copies of the same branch.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(
@@ -861,6 +885,8 @@ impl Runtime {
         /// decide.
         #[derive(PartialEq, Eq, PartialOrd, Ord)]
         struct Fit {
+            /// The partition tables identify this row as belonging to the reader's branch.
+            reader_branch: bool,
             /// The epoch whose record last showed where the row's branch goes on.
             epoch: Option<nervix_models::PartitionEpochNumber>,
             /// Whether the row lies in the unit of the reader's own partition. Older records of a key
@@ -876,9 +902,35 @@ impl Runtime {
         }
         let partitioning = routing.relay_partitioning(relay);
         let current = partitioning.unit_of(key).ok();
+        let mut transition = current.and_then(|unit| {
+            self.materialized_read_transition(routing, domain, relay, partitioning, unit)
+        });
+        let continuing_branch =
+            transition
+                .as_ref()
+                .zip(key.as_ref())
+                .is_some_and(|(transition, key)| {
+                    self.transition_branch_incarnation(domain, transition, key)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|incarnation| {
+                            !EpochLifetimes::of(transition.epoch).include(incarnation)
+                                && self.goes_on(
+                                    domain,
+                                    transition,
+                                    key,
+                                    UsedBranch {
+                                        unit: transition.unit,
+                                        incarnation,
+                                    },
+                                )
+                        })
+                });
         let units = routing.materialized_units(relay);
         let mut selected = None::<Candidate>;
         let mut ambiguous = false;
+        let mut several_rows = false;
+        let mut another_branch = false;
         for unit in units {
             nervix_primitives::task::consume_budget().await;
             if routing
@@ -913,7 +965,21 @@ impl Runtime {
                 return Ok(Some(record));
             }
             let origin = record.branch.as_ref().and_then(BranchKey::inherited_origin);
+            let home =
+                transition
+                    .as_mut()
+                    .zip(record.branch.as_ref())
+                    .and_then(|(transition, stored)| {
+                        transition.unit = unit;
+                        let copy = HeldCopy::under(stored, transition);
+                        self.partition_using(domain, transition, stored, copy)
+                            .map(|placed| placed.unit)
+                    });
+            let reader_branch = home.is_some_and(|home| Some(home) == current);
+            another_branch |= home.is_some_and(|home| Some(home) != current);
+            several_rows |= selected.is_some();
             let fit = Fit {
+                reader_branch,
                 epoch: origin.map(|origin| origin.epoch),
                 in_readers_unit: current == Some(unit),
                 own_unit: partitioning.unit_of(&record.branch).ok() == Some(unit),
@@ -927,7 +993,16 @@ impl Runtime {
                 }
             }
         }
-        if ambiguous {
+        // After successive expansions a row can outlive the table entry that named where its
+        // branch moved. When a continued branch has several rows to choose from, the row of
+        // another known branch provides no evidence of what the reader's own row contains.
+        let continues_without_a_match = continuing_branch
+            && several_rows
+            && another_branch
+            && selected
+                .as_ref()
+                .is_some_and(|candidate| !candidate.fit.reader_branch);
+        if ambiguous || continues_without_a_match {
             return Err(Report::new(MaterializedReadError::AmbiguousCopies {
                 domain: domain.clone(),
                 relay: relay.clone(),

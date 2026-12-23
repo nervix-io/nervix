@@ -26,7 +26,7 @@
 
 use meticulous::OptionExt as _;
 use nervix_interconnect::PartitionKeyOfferEnd;
-use nervix_models::{DomainName, NodeRef, PartitionEpochNumber, Unit};
+use nervix_models::{DomainName, NodeRef};
 use nervix_primitives::sync::{CancellationToken, oneshot};
 use nervix_recovery::NoReceiver as _;
 use tracing::debug;
@@ -37,20 +37,9 @@ use super::{
         entity_gate::NodeQuiesceWorkGuard, partition_claims::PartitionClaimError,
         state_replication::TakenOver,
     },
-    ClaimProgress, ClaimedKey, InstallSettlement, KeyClaim, OwnCopy, ProcessorBranchSlot,
-    ProcessorBranches, ProcessorPartitionMoves, is_installed,
+    ClaimProgress, ClaimedKey, InstallSettlement, KeyClaim, OfferedKey, OwnCopy,
+    ProcessorBranchSlot, ProcessorBranches, ProcessorPartitionMoves, is_installed,
 };
-
-/// A key that its holder offers the unit it belongs to now, because the key is in use and no record
-/// of it reaches that unit.
-pub(in crate::runtime) struct OfferedKey {
-    /// The epoch the holder offers in.
-    pub(in crate::runtime) epoch: PartitionEpochNumber,
-    pub(in crate::runtime) key: BranchKey,
-    pub(in crate::runtime) holder: Unit,
-    /// Told what the holder does with its copy. Dropped when the unit takes no key now.
-    pub(in crate::runtime) end: oneshot::Sender<PartitionKeyOfferEnd>,
-}
 
 /// An offer this unit took. It travels with the claim it began, whose holder waits until the claim
 /// installed the key or was given up.

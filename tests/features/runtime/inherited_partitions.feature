@@ -777,6 +777,96 @@ Feature: Parametrizers inherit their external producers' partitions
       "tenant":"beta" | "seq":1
       """
 
+  Scenario Outline: A growing Kafka topology moves a saved relay row with no new write on <cluster_size> nodes
+    Given Kafka is running
+    And runtime replication is configured with replica count <replicas> and snapshot interval "100ms"
+    And branch expiration scan interval is configured as "100ms"
+    And the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "saved_profile_{{test_id}}" exists with 12 partitions
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY profiles SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR inherited_reader
+        FROM broker TOPIC 'saved_profile_{{test_id}}'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE JUNCTION profile_updates FROM events FILTER WHERE input.seq = 1 PARAMETRIZED BY by_tenant
+        TO profiles INHERIT ALL FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION seen TO events;
+      START;
+      """
+    Then within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
+    When Kafka message is published to topic "saved_profile_{{test_id}}" partition 7
+      """
+      {"tenant":"acme","seq":1}
+      """
+    And Kafka message is published to topic "saved_profile_{{test_id}}" partition 8
+      """
+      {"tenant":"beta","seq":1}
+      """
+    Then within "30s" the relay subscription receives payloads keeping the order of each key
+      """
+      "tenant":"acme" | "seq":1
+      "tenant":"beta" | "seq":1
+      """
+    And within "30s" node "node-1" eventually reports materialized state for relay "profiles" containing
+      """
+      {"branch":{"tenant":"acme"},"fields":{"tenant":"acme","seq":1}}
+      """
+    When Kafka topic "saved_profile_{{test_id}}" partition count is changed to 16
+    Then within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" contains
+      """
+      external partitions: 16
+      partition epoch: 2
+      previous partitions: 12
+      """
+    And within "30s" node "node-1" eventually reports materialized state for relay "profiles" containing
+      """
+      {"branch":{"tenant":"acme"},"fields":{"tenant":"acme","seq":1}}
+      """
+    When Kafka message is published to topic "saved_profile_{{test_id}}" partition 13
+      """
+      {"tenant":"acme","seq":2}
+      """
+    And Kafka message is published to topic "saved_profile_{{test_id}}" partition 8
+      """
+      {"tenant":"beta","seq":2}
+      """
+    Then within "30s" the relay subscription receives payloads keeping the order of each key
+      """
+      "tenant":"acme" | "seq":2
+      "tenant":"beta" | "seq":2
+      """
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
+    And within "30s" node "node-1" eventually reports materialized state for relay "profiles" containing
+      """
+      {"branch":{"tenant":"acme"},"fields":{"tenant":"acme","seq":1}}
+      """
+    And within "30s" node "node-1" eventually reports materialized state for relay "profiles" containing
+      """
+      {"branch":{"tenant":"beta"},"fields":{"tenant":"beta","seq":1}}
+      """
+
+    Examples:
+      | cluster_size | replicas |
+      | 1            | 0        |
+      | 3            | 1        |
+
   # After the topic grew, a producer writes the newer orders of "alpha" to a new shard while older ones
   # still wait in the former shard. The junction holds a short order back until its batch is full and
   # passes a long one on at once. So the older order reaches the deduplicator first here, although the
@@ -1088,6 +1178,55 @@ Feature: Parametrizers inherit their external producers' partitions
     Then within "30s" the relay subscription receives payloads keeping the order of each key
       """
       "tenant":"alpha" | "seq":4,"status":"silver"
+      """
+
+    # Confirm the two branches one at a time. While the gold row still has its old
+    # origin, the newer origin of the silver row must not replace it in a read.
+    When Kafka topic "kept_row_input_{{test_id}}" partition count is changed to 16
+    Then within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{topology_reader}}" contains
+      """
+      external partitions: 16
+      partition epoch: 3
+      previous partitions: 8
+      """
+    And within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
+    When Kafka message is published to topic "kept_row_input_{{test_id}}" partition <update_partition>
+      """
+      {"tenant":"alpha","seq":5,"status":"an order"}
+      """
+    Then within "30s" the relay subscription receives payloads keeping the order of each key
+      """
+      "tenant":"alpha" | "seq":5,"status":"silver"
+      """
+    # The gold branch and its saved row are both still pending.
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{topology_reader}}" contains
+      """
+      keys pending: 2
+      """
+    When Kafka message is published to topic "kept_row_input_{{test_id}}" partition <order_partition>
+      """
+      {"tenant":"alpha","seq":6,"status":"an order"}
+      """
+    Then within "30s" the relay subscription receives payloads keeping the order of each key
+      """
+      "tenant":"alpha" | "seq":6,"status":"gold"
+      """
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{topology_reader}}" reports no partition transition
+    When Kafka message is published to topic "kept_row_input_{{test_id}}" partition <update_partition>
+      """
+      {"tenant":"alpha","seq":7,"status":"an order"}
+      """
+    Then within "30s" the relay subscription receives payloads keeping the order of each key
+      """
+      "tenant":"alpha" | "seq":7,"status":"silver"
+      """
+    When Kafka message is published to topic "kept_row_input_{{test_id}}" partition <order_partition>
+      """
+      {"tenant":"alpha","seq":8,"status":"an order"}
+      """
+    Then within "30s" the relay subscription receives payloads keeping the order of each key
+      """
+      "tenant":"alpha" | "seq":8,"status":"gold"
       """
 
     Examples:
