@@ -431,14 +431,17 @@ configured_settings() {
 }
 
 # Records the Docker identity of every run-owned node volume to OUTPUT: its name, creation time and
-# mount point. A volume recreated under the same name would show another creation time.
+# mount point. A volume recreated under the same name would show another creation time. A run owns
+# one volume per node, and a database-failure run also the volumes its deployment isolates a
+# database on, which run_volume_count counts.
 record_node_volumes() {
     local output="$1"
+    local expected_volumes="${run_volume_count:-${node_count}}"
     local volumes=()
     mapfile -t volumes < <(run_bounded 20 docker volume ls --quiet \
         --filter "label=io.nervix.chaos.run=${run_id}")
-    ((${#volumes[@]} == node_count)) \
-        || recovery_fail controller "expected ${node_count} run-owned node volumes, found ${#volumes[@]}"
+    ((${#volumes[@]} == expected_volumes)) \
+        || recovery_fail controller "expected ${expected_volumes} run-owned node volumes, found ${#volumes[@]}"
     run_bounded 20 docker volume inspect "${volumes[@]}" \
         | jq '[.[] | {name: .Name, created_at: .CreatedAt, mountpoint: .Mountpoint}] | sort_by(.name)' \
         >"${output}"

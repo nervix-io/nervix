@@ -84,8 +84,9 @@ pub(crate) struct CheckpointSource(Held);
 
 enum Held {
     /// A checkpoint this node's store selects or holds, read through one database view that keeps
-    /// it readable whatever is selected later.
-    Stored(SelectedCopy),
+    /// it readable whatever is selected later. Boxed: its reader holds that view, its chunk cursor
+    /// and the store's failure report, far more than the guest save beside it.
+    Stored(Box<SelectedCopy>),
     /// A guest save the WASM state holds in memory, already on this node's stable storage.
     Saved {
         save: StdArc<WasmGuestState>,
@@ -101,7 +102,7 @@ impl CheckpointSource {
         }
     }
     pub(super) fn stored(copy: SelectedCopy) -> Self {
-        Self(Held::Stored(copy))
+        Self(Held::Stored(Box::new(copy)))
     }
 
     pub(super) fn saved(
@@ -163,7 +164,7 @@ impl CheckpointSource {
                     )
                     .await
                     .change_context(RuntimePersistenceError::StorageExecution)??;
-                Ok((buffer, Self::stored(copy)))
+                Ok((buffer, Self(Held::Stored(copy))))
             }
             Held::Saved { save, lineage } => {
                 let start = usize::try_from(offset).verified("a guest save offset fits usize");

@@ -61,7 +61,8 @@ Options:
                          cluster-restart; endpoints and lifetimes fault: none, owner-crash,
                          owner-partition or cluster-restart; repartition fault: none,
                          holder-crash, claimant-crash, or leader-crash with --growth
-                         sequential; binding-endpoints: none, owner-crash,
+                         sequential; database-failure: node-volume (default) or
+                         consensus-volume; binding-endpoints: none, owner-crash,
                          owner-stop or cluster-restart; domain-time fault: none,
                          voter-crash, voter-pause, voter-partition, voter-stop or
                          cluster-restart. One node supports none and cluster-restart (default:
@@ -171,6 +172,8 @@ declare -A scenario_verdict_symptoms=(
         duplicate-records drop-refused committed-records-discarded'
     [inferencer-errors]='inferencer-scores inferencer-audit inferencer-error-duplicates
         inferencer-error-records negative-acknowledgements emitter-failures'
+    [database-failure]='node-kept-running durable-progress-stalled acknowledged-after-failure
+        fatal-exit-unreported'
     [credential-renewal]='reload-outcome-missing reload-outcome-repeated unchanged-reload-changed
         renewal-presented-early renewal-not-applied renewal-not-presented refused-reload-not-reported
         refusal-changed-certificate output-stalled node-restarted cluster-not-whole ownership-moved
@@ -288,7 +291,8 @@ while [[ "$#" -gt 0 ]]; do
             elif [[ "${scenario}" == restore-fault || "${scenario}" == restore-volume ]]; then
                 record_count=1000
                 overall_timeout=2400
-            elif [[ "${scenario}" == stateful || "${scenario}" == domain-time || "${scenario}" == repartition ]]; then
+            elif [[ "${scenario}" == stateful || "${scenario}" == domain-time || "${scenario}" == repartition \
+                || "${scenario}" == database-failure ]]; then
                 record_count=1000
                 overall_timeout=2700
             elif [[ "${scenario}" == endpoints || "${scenario}" == binding-endpoints ]]; then
@@ -617,7 +621,7 @@ fi
 case "${scenario}" in
     baseline | rolling-restart | leader-crash | follower-crash | ingestor-owner-crash | ingestor-instances-owner-crash | emitter-owner-crash | pause-resume | partition-recovery | degraded-links | backup | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | graceful-stop | stopped-intake | alteration-handover | key-failures) ;;
     correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | relay-holds | paused-endpoint | stopped-requests | iceberg-commit-drop | acknowledgements | inferencer-errors) ;;
-    capability-roll | parameter-return | parameter-live | prerequisite-refusal | repartition | credential-renewal) ;;
+    capability-roll | parameter-return | parameter-live | prerequisite-refusal | repartition | database-failure | credential-renewal) ;;
     *) setup_error "unknown scenario: ${scenario}" ;;
 esac
 # The node-settings scenarios start every node through node-launch.sh, which applies the settings
@@ -700,7 +704,7 @@ esac
 case "${scenario}" in
     stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | alteration-handover | key-failures) recovery_scenario=true ;;
     correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | relay-holds | paused-endpoint | stopped-requests | iceberg-commit-drop | acknowledgements | inferencer-errors) recovery_scenario=true ;;
-    repartition | credential-renewal) recovery_scenario=true ;;
+    repartition | database-failure | credential-renewal) recovery_scenario=true ;;
 esac
 if [[ "${node_settings_scenario}" == true ]]; then
     recovery_scenario=true
@@ -736,7 +740,17 @@ esac
 if [[ "${scenario}" != baseline && "${scenario}" != backup && "${scenario}" != backup-cycles && "${scenario}" != rolling-restart && "${scenario}" != leader-crash && "${scenario}" != cluster-restart && "${scenario}" != stateful && "${scenario}" != endpoints && "${scenario}" != binding-endpoints && "${scenario}" != lifetimes && "${scenario}" != domain-time && "${scenario}" != stopped-intake && "${scenario}" != alteration-handover && "${scenario}" != correlator-comparison && "${scenario}" != returning-branch && "${scenario}" != moved-branch && "${scenario}" != paused-endpoint && "${scenario}" != stopped-requests && "${scenario}" != iceberg-commit-drop && "${node_count}" != 3 ]]; then
     setup_error "${scenario} requires --nodes 3"
 fi
+# A database-failure run fills a database volume; without --fault it fills the node database's.
+if [[ "${scenario}" == database-failure && "${fault_option_set}" != true ]]; then
+    fault='node-volume'
+fi
 case "${scenario}" in
+    database-failure)
+        case "${fault}" in
+            node-volume | consensus-volume) ;;
+            *) setup_error "--fault for database-failure must be node-volume or consensus-volume, not ${fault}" ;;
+        esac
+        ;;
     stateful)
         case "${fault}" in
             owner-restart-then-crash)
@@ -786,7 +800,7 @@ case "${scenario}" in
         ;;
     *)
         [[ "${fault_option_set}" != true ]] \
-            || setup_error '--fault applies only to stateful, repartition, endpoints, binding-endpoints, lifetimes, domain-time, backup-fault and restore-fault'
+            || setup_error '--fault applies only to stateful, repartition, database-failure, endpoints, binding-endpoints, lifetimes, domain-time, backup-fault and restore-fault'
         ;;
 esac
 if [[ "${node_count}" == 1 && "${fault}" != none && "${fault}" != cluster-restart ]]; then
@@ -801,6 +815,16 @@ if [[ -n "${fault_node}" ]]; then
         || setup_error '--fault-node requires a three-node stateful or lifetimes run'
     [[ "${fault}" == owner-crash || "${fault}" == owner-partition ]] \
         || setup_error '--fault-node requires an owner-crash or owner-partition fault'
+fi
+# The database-failure deployment isolates nervix-3's database on its own volume, so the stateful
+# work goes there, and the volume's holder and its other volumes are run-owned volumes too.
+run_volume_count="${node_count}"
+if [[ "${scenario}" == database-failure ]]; then
+    fault_node='node-3'
+    case "${fault}" in
+        node-volume) run_volume_count=$((node_count + 3)) ;;
+        consensus-volume) run_volume_count=$((node_count + 2)) ;;
+    esac
 fi
 # Without state replicas a repartition run loses the state of the units its fault kills, which only
 # the holders of a declared change are judged for.
@@ -1058,7 +1082,7 @@ case "${scenario}" in
         # One record every two seconds keeps the bounded fixture flowing through all four cases.
         load_interval_ms=2000
         ;;
-    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | repartition | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | relay-holds | paused-endpoint | stopped-requests | iceberg-commit-drop | inferencer-errors | capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal)
+    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | relay-holds | paused-endpoint | stopped-requests | iceberg-commit-drop | inferencer-errors | capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal)
         # One record a second keeps the bounded fixture flowing through the slowest case.
         load_interval_ms=1000
         ;;
@@ -1078,7 +1102,14 @@ if [[ "${scenario}" == stale-follower ]]; then
     export CHAOS_RAFT_SNAPSHOT_ENTRY_THRESHOLD=64
     export CHAOS_RAFT_COVERED_LOG_ENTRIES_RETAINED=16
 fi
-if [[ "${scenario}" == stateful || "${scenario}" == lifetimes ]]; then
+if [[ "${scenario}" == database-failure ]]; then
+    # The size of the tmpfs volume that holds nervix-3's filled database, small enough to fill
+    # cheaply, and the resource quotas the bootstrapping node seeds so that the node database's
+    # volume holds them, as every node's must.
+    export CHAOS_DATABASE_VOLUME_BYTES=256m
+    export CHAOS_DATABASE_RESOURCE_QUOTA=64MiB
+fi
+if [[ "${scenario}" == stateful || "${scenario}" == lifetimes || "${scenario}" == database-failure ]]; then
     # Ordinary state options: a one-second snapshot interval publishes runtime checkpoints several
     # times inside a held milestone, and on three nodes one state replica lets the loss of an owner
     # promote its replicated state instead of resetting it.
@@ -1347,7 +1378,7 @@ fi
 if [[ "${scenario}" != "baseline" ]]; then
     compose_args+=(--profile rolling)
 fi
-if [[ "${scenario}" == stateful || "${scenario}" == repartition ]]; then
+if [[ "${scenario}" == stateful || "${scenario}" == repartition || "${scenario}" == database-failure ]]; then
     compose_args+=(--profile stateful)
 elif [[ "${scenario}" == endpoints ]]; then
     compose_args+=(--profile endpoints)
@@ -1378,6 +1409,12 @@ if [[ "${node_settings_scenario}" == true ]]; then
 fi
 if [[ "${scenario}" == acknowledgements ]]; then
     compose_args+=(--file "${script_dir}/compose.acknowledgements.yaml")
+fi
+# A database-failure run isolates one of nervix-3's databases on a held, size-limited volume.
+if [[ "${scenario}" == database-failure && "${fault}" == node-volume ]]; then
+    compose_args+=(--file "${script_dir}/compose.database-failure.yaml")
+elif [[ "${scenario}" == database-failure ]]; then
+    compose_args+=(--file "${script_dir}/compose.consensus-failure.yaml")
 fi
 # A three-node leader crash also qualifies the committed outward TLS policy through its failover.
 if [[ "${scenario}" == leader-crash && "${node_count}" == "3" ]]; then
@@ -1816,6 +1853,21 @@ finish() {
                 >"${artifact_dir}/diagnostics/partition-restart-heal.txt" 2>&1
         fi
     fi
+    # A database-failure run can end while its database volume is full. Empty it before any stopped
+    # node starts again, so neither retained resources nor diagnostics keep the storage fault.
+    if [[ "${scenario}" == database-failure ]]; then
+        local storage_holder
+        storage_holder="$(timeout --foreground --kill-after=5s 20s docker container ls --quiet --no-trunc \
+            --filter "label=io.nervix.chaos.run=${run_id}" --filter label=io.nervix.chaos.role=volume-holder \
+            2>/dev/null)" || storage_holder=""
+        if [[ -n "${storage_holder}" ]]; then
+            timeout --foreground --kill-after=5s 30s docker exec "${storage_holder}" \
+                rm -f /held/database/.chaos-fill /held/consensus/.chaos-fill \
+                >"${artifact_dir}/diagnostics/storage-heal.txt" 2>&1 \
+                || printf 'storage fault healing on exit reported a failure\n' \
+                    >>"${artifact_dir}/diagnostics/storage-heal.txt"
+        fi
+    fi
     # A node-settings case can hold a node stopped with settings it chose for one process, such as a
     # heartbeat its peers refuse; every node starts again with the deployment's own.
     if [[ -n "${node_launch_dir}" ]]; then
@@ -1977,6 +2029,17 @@ finish() {
             fi
             if [[ "${inspect_state}" == true ]]; then
                 reproducer+=' --inspect-state'
+            fi
+        elif [[ "${scenario}" == database-failure ]]; then
+            # The deployment fixes the node and its volume; an expected failure is part of the
+            # reproduction of a red run.
+            reproducer="$(printf 'just chaos run %q --image %q --fault %q --records %q' \
+                "${scenario}" "${reproducer_image}" "${fault}" "${record_count}")"
+            if [[ "${outage_option_set}" == true ]]; then
+                reproducer+="$(printf ' --outage-seconds %q' "${outage_seconds}")"
+            fi
+            if ((${#expected_failure_symptoms[@]} > 0)); then
+                reproducer+="$(printf ' --expect-failure %q' "$(IFS=,; printf '%s' "${expected_failure_symptoms[*]}")")"
             fi
         elif [[ "${scenario}" == repartition ]]; then
             reproducer="$(printf 'just chaos run %q --image %q --fault %q --partitioning %q --state-replicas %q --records %q' \
@@ -2177,7 +2240,7 @@ finish() {
                 fi
             done
             local case_directory
-            for case_directory in stale former-owner restart stateful repartition endpoints lifetimes domain-time mixed graceful-stop \
+            for case_directory in stale former-owner restart stateful stateful/database-failure repartition endpoints lifetimes domain-time mixed graceful-stop \
                 stopped-intake alteration-handover key-failures correlator-comparison window-result window-terminal returning-branch moved-branch observed-handoff relocated-chain relay-holds paused-endpoint stopped-requests iceberg-commit-drop inferencer-errors capability-roll parameter-return \
                 parameter-live prerequisite-refusal credential-renewal; do
                 [[ -d "${artifact_dir}/${case_directory}" ]] || continue
@@ -2858,7 +2921,7 @@ fi
 if [[ "${scenario}" != baseline ]]; then
     manifest_load load chaos_input "${load_interval_ms}"
 fi
-if [[ "${scenario}" == stateful || "${scenario}" == repartition ]]; then
+if [[ "${scenario}" == stateful || "${scenario}" == repartition || "${scenario}" == database-failure ]]; then
     manifest_load state-load chaos_state_input "${CHAOS_STATE_LOAD_INTERVAL_MS}"
 elif [[ "${scenario}" == lifetimes ]]; then
     manifest_load life-load chaos_life_input "${CHAOS_LIFE_LOAD_INTERVAL_MS}"
@@ -2888,6 +2951,14 @@ elif [[ "${scenario}" == stateful || "${scenario}" == repartition || "${scenario
     update_manifest '.fault = $fault | .deployment = {replica_count: ($replicas | tonumber), state_snapshot_interval: $interval}' \
         --arg fault "${fault}" --arg replicas "${CHAOS_REPLICA_COUNT:-0}" \
         --arg interval "${CHAOS_STATE_SNAPSHOT_INTERVAL:-30s}"
+elif [[ "${scenario}" == database-failure ]]; then
+    # The dollars in this jq filter are jq variables, not shell expansion.
+    # shellcheck disable=SC2016
+    update_manifest '.fault = $fault | .deployment = {replica_count: ($replicas | tonumber), state_snapshot_interval: $interval,
+        database_failure: {node: "node-3", volume_bytes: $volume, resource_quota_seeds: $quota}}' \
+        --arg fault "${fault}" --arg replicas "${CHAOS_REPLICA_COUNT:-0}" \
+        --arg interval "${CHAOS_STATE_SNAPSHOT_INTERVAL:-30s}" \
+        --arg volume "${CHAOS_DATABASE_VOLUME_BYTES}" --arg quota "${CHAOS_DATABASE_RESOURCE_QUOTA}"
 elif [[ -n "${restore_guest_bytes}" ]]; then
     # The dollars in this jq filter are jq variables, not shell expansion.
     # shellcheck disable=SC2016
@@ -2996,7 +3067,7 @@ broker_admin /opt/kafka/bin/kafka-topics.sh \
 scenario_topics=()
 # A topic created with more than one partition; every other topic has one.
 declare -A scenario_topic_partitions=()
-if [[ "${scenario}" == stateful ]]; then
+if [[ "${scenario}" == stateful || "${scenario}" == database-failure ]]; then
     scenario_topics=(chaos_state_input chaos_profile_input chaos_unique_output chaos_window_output
         chaos_enriched_output chaos_counted_output chaos_inferred_output)
     if [[ "${inspect_state}" == true ]]; then
@@ -3153,7 +3224,7 @@ if [[ "${backup_graph}" == true ]]; then
 fi
 cli_command 'CREATE UNPACED DOMAIN chaos_baseline;' \
     >"${artifact_dir}/public/create-domain.txt" 2>&1
-if [[ "${scenario}" == stateful || "${scenario}" == repartition ]]; then
+if [[ "${scenario}" == stateful || "${scenario}" == repartition || "${scenario}" == database-failure ]]; then
     # The WASM guest is a prebuilt module in WebAssembly text, which the packaged server loads
     # directly; the run uploads exactly that file and records its identity.
     mkdir -p "${artifact_dir}/fixtures/wasm/processors"
@@ -3212,7 +3283,7 @@ if [[ "${scenario}" == stateful || "${scenario}" == repartition ]]; then
 fi
 domain_cli_command "${plexus_fixture}" \
     >"${artifact_dir}/public/configure-plexus.txt" 2>&1
-if [[ "${scenario}" == stateful ]]; then
+if [[ "${scenario}" == stateful || "${scenario}" == database-failure ]]; then
     domain_cli_command "CREATE PARAMETRIZER chaos_state_branch SCHEMA chaos_branch_key TTL 5m PARTITIONS ${stateful_partitions} MAX BRANCHES 16 EVICT LRU;" \
         >"${artifact_dir}/public/configure-stateful-branch.txt" 2>&1
     update_manifest '.fixtures.stateful_partitions = $count' --argjson count "${stateful_partitions}"
@@ -3455,6 +3526,12 @@ if [[ "${scenario}" != "baseline" ]]; then
             current_phase="complete"
             exit 0
         fi
+    elif [[ "${scenario}" == database-failure ]]; then
+        # shellcheck source=stateful-scenario.sh
+        source "${script_dir}/stateful-scenario.sh"
+        # shellcheck source=database-failure-scenario.sh
+        source "${script_dir}/database-failure-scenario.sh"
+        run_stateful
     elif [[ "${scenario}" == repartition ]]; then
         # shellcheck source=repartition-scenario.sh
         source "${script_dir}/repartition-scenario.sh"

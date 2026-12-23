@@ -404,13 +404,16 @@ impl ScheduleRecords {
         Ok(())
     }
 
-    pub(crate) fn load(sm: &Keyspace) -> io::Result<Self> {
+    pub(crate) fn load(
+        sm: &Keyspace,
+        failures: &nervix_models::LocalDatabaseFailures,
+    ) -> io::Result<Self> {
         let mut records = Self {
-            models: Records::load(MODELS_TAG, sm)?,
+            models: Records::load(MODELS_TAG, sm, failures)?,
             units: Records::default(),
-            session_retirements: Records::load(SESSION_RETIREMENTS_TAG, sm)?,
+            session_retirements: Records::load(SESSION_RETIREMENTS_TAG, sm, failures)?,
         };
-        let units: Records<DomainNodeUnitRef, UnitRecord> = Records::load(UNIT_TAG, sm)?;
+        let units: Records<DomainNodeUnitRef, UnitRecord> = Records::load(UNIT_TAG, sm, failures)?;
         for (key, record) in units.iter() {
             let unit = NodeUnitRef::new(key.entity.node.clone(), key.unit);
             records.put_unit(&key.entity.domain, unit, record.clone());
