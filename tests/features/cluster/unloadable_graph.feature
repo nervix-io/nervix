@@ -355,6 +355,126 @@ Feature: A server that cannot load the committed graphs
       | only took records in before | node-1 | node-3 |
       | ran the whole graph before  | node-3 | node-1 |
 
+  Scenario: A dropped ingestor ends while its record waits for a server that loads no graph to place its branch
+    Given runtime replication is configured with replica count 0 and snapshot interval "10m"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And the active domain is saved as placeholder "base"
+    # node-3 is back well inside this time, so its work moves because of what node-3 reports.
+    And the leader node is configured with these Plexus commands
+      """
+      ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 2m;
+      CREATE UNPACED DOMAIN {{base}};
+      CREATE UNPACED DOMAIN {{base}}_logs;
+      """
+    When leadership is transferred to node "node-1"
+    Given the active domain is "{{base}}_logs"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE SCHEMA syslog_event (
+        facility U8,
+        severity U8,
+        timestamp DATETIME OPTIONAL,
+        hostname STRING OPTIONAL,
+        app_name STRING OPTIONAL,
+        proc_id STRING OPTIONAL,
+        msg_id STRING OPTIONAL,
+        structured_data STRING OPTIONAL,
+        message STRING
+      );
+      CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_event;
+      CREATE RELAY syslog_events SCHEMA syslog_event UNPARAMETRIZED;
+      CREATE SYSLOG CLIENT forwarders
+        CONFIG { 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514' }
+        INGESTOR { 'max_connections' = '16' };
+      CREATE SYSLOG LISTENER INGESTOR forwarded_logs
+        FROM forwarders MODE NO ACK
+        ON QUIESCE SUSPEND
+        DECODE USING syslog_codec
+        TO syslog_events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE;
+      """
+    Given the active domain is "{{base}}"
+    # node-3 runs the parametrized graph, so it decides which branches there are. Beside it, node-1
+    # alone may.
+    When these Plexus commands are executed on the leader node
+      """
+      CORDON NODE node-1;
+      CORDON NODE node-2;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA order_event ( tenant STRING, sequence U64 );
+      CREATE WIRE JSON SCHEMA order_wire MODE STRICT ( tenant string, sequence integer );
+      CREATE WIRE JSON CODEC order_codec FROM WIRE SCHEMA order_wire TO SCHEMA order_event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 64 EVICT LRU;
+      CREATE RELAY orders SCHEMA order_event PARAMETRIZED BY by_tenant;
+      CREATE VHOST shop http-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT order_intake ON shop PATH '/orders';
+      CREATE HTTP ENDPOINT INGESTOR order_ingestor
+        FROM order_intake MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING order_codec
+        TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      UNCORDON NODE node-1;
+      START;
+      CREATE SUBSCRIPTION orders_seen TO orders;
+      """
+    Then within "30s" node "node-1" eventually reports scheduled "relay" "orders" owner "node-3"
+    And node "node-1" eventually accepts http traffic for host "http-{{test_id}}.example.com" path "/orders"
+      """
+      {"tenant":"acme","sequence":1}
+      """
+    And within "30s" the relay subscription receives a payload
+      """
+      "sequence":1
+      """
+    Given client "operator" is connected to node "node-1"
+    When node "node-3" is stopped
+    And the data of stopped node "node-3" defines these in domain "{{base}}_logs" instead
+      """
+      CREATE SYSLOG CLIENT forwarders
+        CONFIG { 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514' };
+      """
+    Given application progress reports from node "node-3" pause before sending
+    When node "node-3" is started
+    Then within "60s" the cluster status of node "node-3" names no loaded graph and refuses domain "{{base}}_logs" because
+      """
+      missing client config key 'max_connections' in INGESTOR, required by SYSLOG LISTENER ingestor
+      """
+    # Nobody else has heard of that yet, so node-1 asks node-3 to place the branch of this record.
+    When http payload is accepted within "60s" by node "node-1" with host "http-{{test_id}}.example.com" path "/orders"
+      """
+      {"tenant":"globex","sequence":2}
+      """
+    And client "operator" begins executing these Plexus commands in the background
+      """
+      DROP INGESTOR order_ingestor;
+      """
+    Then the background Plexus execution is still running after "5s"
+    # node-1 cannot learn who places branches after node-3 before it has ended the ingestor, so the
+    # record may not wait for node-3 any longer.
+    When application progress reports from node "node-3" are released
+    Then within "60s" the background Plexus execution reaches a successful outcome
+    When within "60s" client "operator" executes these Plexus commands
+      """
+      CREATE HTTP ENDPOINT INGESTOR order_ingestor
+        FROM order_intake MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING order_codec
+        TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      """
+    And http payload is accepted within "60s" by node "node-1" with host "http-{{test_id}}.example.com" path "/orders"
+      """
+      {"tenant":"initech","sequence":3}
+      """
+    Then within "60s" the relay subscription receives a payload
+      """
+      "sequence":3
+      """
+    And node "node-3" observability path "/readyz" eventually responds with 503 and contains "SHOW CLUSTER STATUS"
+
   Scenario: A record held by a server that loads no graph goes once to the server that takes its work over
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
     And the production sticky scheduler is configured
