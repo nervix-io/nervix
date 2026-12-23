@@ -594,7 +594,7 @@ use ingest_rate_limit::{
 };
 pub(in crate::runtime) use ingestor_quiesce::{
     BufferedIngestMetadata, BufferedIngestPayload, IngestorQuiesceCause, IngestorQuiesceControl,
-    IngestorQuiesceIntake, MemoryPressurePause,
+    IngestorQuiesceEnd, IngestorQuiesceIntake, MemoryPressurePause,
 };
 use ingestor_quiesce::{
     IngestorInstanceReadiness, IngestorRetryStatus, IngestorStatus, RuntimeReconnectStatus,

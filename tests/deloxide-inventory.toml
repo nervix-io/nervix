@@ -6268,6 +6268,15 @@ workloads = [
   "stress.endpoint-pause-websocket",
 ]
 
+[[owner]]
+path = "src/runtime/endpoint_route_table.rs"
+workloads = [
+  "scenario.endpoint-pause-websocket",
+  "stress.endpoint-pause-websocket",
+  "scenario.endpoint-metadata-buffer",
+  "stress.endpoint-metadata-buffer",
+]
+
 [[workload]]
 coverage = "One- and three-node WebSocket clients reach the tracked locks for frame wait observation, removal and ordered replay. The response race, connection I/O and elapsed time are outside detector evidence."
 examples = 2

@@ -6201,6 +6201,11 @@ test-chaos-stopped-requests:
 test-chaos-iceberg-commit-drop:
     exec bash scripts/chaos/tests/iceberg-commit-drop-self-test.sh
 
+# Run the kept-connections option checks, its record generator, its statements, its client's
+# connections mode and its verdict without the other external harness checks.
+test-chaos-kept-connections:
+    exec bash scripts/chaos/tests/kept-connections-self-test.sh
+
 # Run the crowded-relays option checks, its record generator, its graph and placement, its readings of
 # the small server and its verdict without the other external harness checks.
 test-chaos-crowded-relays:

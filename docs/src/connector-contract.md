@@ -2613,7 +2613,10 @@ Retirement is final, so late polling or teardown cannot mark a replacement ready
 Readiness, transient status, ACK roots and quiesce controls are registered under `DomainNodeUnitRef`.
 Every host retains one scalar readiness handle and one intake buffer. Whole-entity operations
 select every current unit; ownership handoffs select only the units they transfer. Retiring a
-handle or buffer cannot modify a successor's lifetime.
+handle or buffer cannot modify a successor's lifetime. A quiesce control belongs to the connector and
+entity it was made for, since the metadata a retained payload keeps is that entity's. An ingestor
+created as another entity under a dropped one's name therefore gets a control of its own, and what
+the former control still retained is dropped and counted.
 
 The host runs three ingestor loop families, with an external transport listener using the broker
 loop:
@@ -2693,6 +2696,11 @@ to the control as input that arrived under that decision: `BUFFER` retains it, `
 counts it, and a suspension lets it dispatch, so it waits on. An ingestor whose input bypasses the
 control waits on whatever the decision. A wait ends in a refusal only once the node's executor
 admits no more work, which the host treats as the ingestor's stop.
+
+A payload the pause buffer kept races them only until its first messages are decoded, and the
+buffer has it back when it loses. Then it leaves the buffer and nothing else holds it, so neither the
+stop nor a new decision ends it: the stop waits until the host has delivered all of it, in however
+many pieces the codec decodes it.
 
 An enforced stop of the domain ends more than that wait, because the operator no longer lets the
 work finish. Right after the stop signal the host ends whatever its loop has under way for a
@@ -5754,23 +5762,28 @@ scheduled, so a capped hint reads shorter there.
 - **Server endpoint intake.** `HTTP ENDPOINT` and `WEBSOCKETS ENDPOINT` ingestors share one
   server-owned intake; each head names the protocol its endpoint serves, and the registry refuses an
   endpoint of another `TYPE` before activation. The endpoint ingestor binds one prepared intake
-  lifetime to all of its configured routes before reporting readiness. Domain definitions and bound
-  lifetimes share one immutable publication. An installed revision publishes the definitions of
-  every domain in one step. A hostname that the revision gives to another domain keeps the
-  definitions and lifetimes of its previous owner until the next owner's ingestors are bound, and
-  then changes whole, as [Hostnames That Pass Between
+  lifetime to its seat on each of its configured routes before reporting readiness. Domain
+  definitions and seats share one immutable publication. An installed revision publishes the
+  definitions of every domain in one step. A hostname that the revision gives to another domain
+  keeps the definitions and seats of its previous owner until the next owner's ingestors are bound,
+  and then changes whole, as [Hostnames That Pass Between
   Domains](./execution-plans.md#hostnames-that-pass-between-domains) describes. A lifetime bound for
   the next owner is on no route of the hostname before that, and one of the previous owner is on none
-  after it. HTTP resolves the publication once per request; a WebSocket retains its route and
-  signaling protocol for the connection, including data accepted during signaling. Close or drop
-  ends that exact lifetime before withdrawing it, so a retained route cannot attach to a replacement
-  ingestor. A request already holding an intake may finish. Configured routes without a live intake
-  reject with HTTP 503, and after signaling an established WebSocket closes with 1013 on its next
-  refused payload. A lifetime that ends inside its ingestor's quiesce, as the rebuild of a paused
-  domain ends it, leaves a stand-in that admits only into that quiesce: a request on the route, or
-  one still holding the ended intake, follows `ON QUIESCE`, and the ingestor's next lifetime delivers
-  what the quiesce kept. Once the quiesce has ended, an HTTP request the stand-in takes waits there
-  for that next lifetime, and an established WebSocket closes with 1013 on its next payload.
+  after it. HTTP resolves the publication once per request; a WebSocket retains its route, the seats
+  on it and its signaling protocol for the connection, including data accepted during signaling. The
+  lifetimes of one ingestor take its seat in turn, so a connection goes on with the next one. A
+  lifetime that stops leaves a stand-in in its seat until the ingestor's next one starts. The
+  stand-in admits only into the ingestor's quiesce, which outlives both: a request on the route, a
+  connection's next frame, or whatever still holds the ended intake follows `ON QUIESCE`, during a
+  pause and outside one, and the next lifetime delivers what the quiesce kept. The seat ends with the
+  ingestor, when a statement drops it or replaces it with another entity, when its node no longer
+  runs it, or when its domain stops, so a retained route cannot attach to a replacement ingestor. A
+  request already holding an intake may finish. Configured routes without a live intake reject with
+  HTTP 503, and an established WebSocket closes with 1013 on its next payload that no ingestor takes
+  and no acknowledgement reports, during signaling too. Where other ingestors of the endpoint are
+  left, they alone decide what the client is told. An ingestor whose next lifetime replies to frames
+  otherwise, or whose route changed its signaling protocol, takes another seat, and the connections
+  of the first close the same way, as do those that lose their last ingestor in `MODE ACK`.
   Domain teardown removes only that domain's definitions and ends its bound lifetimes, preserving
   other domains publishing the same host and path. The host continues to own quiesce, buffering,
   decoding, routing, flush cadence, and error reporting.
@@ -5784,9 +5797,10 @@ scheduled, so a capped hint reads shorter there.
   `MODE ACK MAX <n> ACK TIMEOUT <duration>` gives each node's intake an explicit 1–65,535-response
   window. Immediate permit admission holds one response through the payload's existing ACK root;
   codec or local route refusal yields HTTP 400, successful graph completion 200, and downstream
-  NACK, timeout, full capacity or intake ending 503 with the declared `RETRY AFTER`. ACK requires
-  reject-only quiesce. Intake stop observes the quiesce owner's publication; exact ingestor ending
-  cancels the lifetime before publishing absence. A resumable quiesce preserves admitted work.
+  NACK, timeout, full capacity or intake ending 503 with the declared `RETRY AFTER`. ACK requires a
+  quiesce that rejects or that buffers and responds after resume. Intake stop observes the quiesce
+  owner's publication; exact ingestor ending cancels the lifetime before vacating its seat. A
+  resumable quiesce preserves admitted work.
   The host projects only the existing client outcome class and cause into the public object;
   diagnostics retain their ordinary error owner. WebSocket ACK requires an explicit signaling
   protocol whose outbound encoder can represent every fixed outcome. Its optional data-emitter reply
