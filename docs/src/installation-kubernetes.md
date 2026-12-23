@@ -344,7 +344,7 @@ and [Reading DESCRIBE CLUSTER During A Roll](sizing.md#reading-describe-cluster-
   [forced rollback](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#forced-rollback).
 - **Graphs.** A new image can hold a stricter rule than the running one, and then refuse a graph the
   cluster already committed. The first restarted pod joins its peers but loads no graph, because a
-  node loads the graphs of every domain together. It never becomes ready, so the roll stops there
+  node loads the graphs of every domain together. It does not become ready, so the roll stops there
   while the other pods keep running their graphs. Kubernetes sends no client of the Service to that
   pod, so ask the pod itself; the CLI prompts for the password:
 

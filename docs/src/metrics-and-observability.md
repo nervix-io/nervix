@@ -34,11 +34,12 @@ curl http://127.0.0.1:<observability-port>/metrics
 | It knows a Raft leader | `leader unknown` |
 | It has loaded the committed graphs once since it started | `no graph loaded; SHOW CLUSTER STATUS on this node says why` |
 
-A node that starts from a graph its own version refuses therefore never becomes ready, so a rolling
-update stops at it. Once a node has loaded the graphs, only losing its leader makes it unready: a
-later revision it cannot load leaves its graphs running, and leaves it ready. [The Registry
-View](control-plane.md#the-registry-view) says when a node loads the graphs. The answer names no
-domain and gives no reason, because the endpoint asks for no credentials.
+A node that starts from a graph its own version refuses therefore stays unready until every
+committed graph builds on it, so a rolling update stops at it. Once a node has loaded the graphs,
+only losing its leader makes it unready: a later revision it cannot load leaves its graphs running,
+and leaves it ready. [The Registry View](control-plane.md#the-registry-view) says when a node loads
+the graphs. The answer names no domain and gives no reason, because the endpoint asks for no
+credentials.
 
 Prometheus metrics are intentionally branch-aggregated. They aggregate across concrete relay
 branches and do not include a branch key label. This keeps Prometheus cardinality bounded when a
