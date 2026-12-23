@@ -19032,9 +19032,9 @@ fn scenario_domain_teardown(
     (crate::common::cluster::node_name(&node_id), domain)
 }
 
-/// Holds the next rebuild of the domain that the node begins once the rebuild has stopped the
-/// domain's ingestors and taken its execution out of the node, before it ends the execution's
-/// tasks.
+/// Holds the next teardown of the domain that the node begins, by a rebuild or by its own stop, once
+/// it has stopped the domain's ingestors and taken its execution out of the node, before it ends the
+/// execution's tasks.
 #[given(expr = "the teardown of domain {string} on node {string} holds")]
 #[when(expr = "the teardown of domain {string} on node {string} holds")]
 async fn given_domain_teardown_hold_on_node(
@@ -19062,7 +19062,7 @@ async fn then_domain_teardown_hold_is_reached_on_node(
     .await;
     assert!(
         reached.is_ok(),
-        "the rebuild of domain {domain} on node {node} did not reach its armed teardown hold \
+        "the teardown of domain {domain} on node {node} did not reach its armed teardown hold \
          within sixty seconds"
     );
 }

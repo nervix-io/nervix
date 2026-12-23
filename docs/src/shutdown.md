@@ -788,6 +788,21 @@ does. A task still stopping after the node's `--runtime-stop-report-after` (two 
 is reported once at `warn`, as `... is still finishing the work it holds; waiting for it`, and
 waited for further; the setting decides only when that report is written and never ends a stop.
 
+A processor or a parametrized route that still holds input when the domain's plan has left the node
+can no longer ask the owner of a branch's partition about that input, and it waits for no answer.
+The branch table the node holds of the partition decides instead: input of a branch the table names
+is processed, and any other input is refused, so its source sends it again. The node keeps those
+tables until every processor and route of the domain has ended. [Branch-Owned
+Runtime](branch-owned-runtime.md) describes the rule.
+
+A processor finds input in that state only when its domain is taken down without a completed drain,
+as after a save the shutdown timeout ended. The relay behind the processor ends in the same
+teardown, so it can refuse what the processor still delivers. The source sends such a record again,
+as it does one whose acknowledgement no longer reached it, so a record can arrive twice. A
+deduplicator that already [remembers the
+record](data-plane-concurrency.md#pass-through-and-terminal-nodes) drops the repeated copy, and the
+record is then lost.
+
 An enforced stop ends every task at once instead: a delivery a parametrized route still holds is
 cut, a processor task ends together with every branch task it holds, and what an ingestor's source
 has in hand is cut wherever it is on its way to the ingestor's routes. An emitter or an ingestor's
@@ -1470,23 +1485,26 @@ emitter once the stop ends its task: the domain drain timeout from that moment, 
 domain. It then publishes the domain's stop to its processors, emitters, generators, reingestors,
 and the placement tasks that replicate state at once, and then waits for the domain's tasks kind by
 kind: relay owners and materialized relay state, each of which is told to stop when its turn comes,
-then processors, emitters, generators, reingestors, and the placement tasks that replicate state. No
-task has a stop limit of its own: each is waited for until it has finished the work in its hands and
-ended, and one still stopping after the node's `--runtime-stop-report-after` is reported once at
-`warn`, as `stopping task is still finishing the work it holds; waiting for it` with the domain, the
-task's kind and its name, or with the relay owner, relay state or processor branch wording for those
-tasks, and waited for further. Here, in terminal teardown, the node's termination limits that wait:
-a task still running once the shutdown timeout has passed is ended at once and reported, as [Saving
-What The Node Holds](#saving-what-the-node-holds) describes for an execution no save stopped. An
-emitter finishes its emitter by the deadline its domain's stop gave it, so its own wait ends there,
-and the node's termination limits that wait too. Once the domain's tasks have ended, its stop tells
-the checkpoint writer of each placement's state to make its last write, and waits for those writes
-and for the last write of each of its deduplicator, window and stateful inferencer branches, which a
-branch ended at once left to its snapshot task, before teardown moves to the next domain.
+then processors, emitters, generators, reingestors with their routes, and the placement tasks that
+replicate state. No task has a stop limit of its own: each is waited for until it has finished the
+work in its hands and ended, and one still stopping after the node's `--runtime-stop-report-after`
+is reported once at `warn`, as `stopping task is still finishing the work it holds; waiting for it`
+with the domain, the task's kind and its name, or with the relay owner, relay state or processor
+branch wording for those tasks, and waited for further. Here, in terminal teardown, the node's
+termination limits that wait: a task still running once the shutdown timeout has passed is ended at
+once and reported, as [Saving What The Node Holds](#saving-what-the-node-holds) describes for an
+execution no save stopped. An emitter finishes its emitter by the deadline its domain's stop gave
+it, so its own wait ends there, and the node's termination limits that wait too. Once the domain's
+tasks have ended, its stop tells the checkpoint writer of each placement's state to make its last
+write, and waits for those writes and for the last write of each of its deduplicator, window and
+stateful inferencer branches, which a branch ended at once left to its snapshot task, before
+teardown moves to the next domain.
 
 The routes of an ingestor or a reingestor that divide rows into branches have no limit of their
 own either. A domain's stop ends an ingestor's routes when it stops the ingestor, before the domain's
-other tasks, and a reingestor's routes once the domain's other tasks have ended. Each route takes
+other tasks, and a reingestor's routes once the reingestor's own tasks have ended. A route that
+waits for the owner of a branch's partition takes no more input, which holds up the tasks that feed
+it, so the stop tells every route how it ends before it waits for those tasks. Each route takes
 the input it was handed, waits for every branch's delivery in hand and every one queued behind it,
 writes its final branch snapshot and removes its branches, however long those deliveries wait. A
 delivery that waits on a peer ends at that peer's request deadline, or when failure detection judges

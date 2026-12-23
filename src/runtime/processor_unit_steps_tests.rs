@@ -3,8 +3,8 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Focused tests and Shuttle checks of a unit's two step lanes, of the input of a
-//!   branch a step is changing, and of the branches an expiry or an eviction selects or passes
-//!   over.
+//!   branch a step is changing, of the branches an expiry or an eviction selects or passes over,
+//!   and of a stop that finds the unit asking about the branch of a batch.
 //! - **Depends on.** The production step owner, the processor dispatch path and the runtime's test
 //!   fixtures.
 //! - **Must not know.** Production control-plane orchestration or external connector behavior.
@@ -140,6 +140,16 @@ fn batch_for(
     key: &Option<BranchKey>,
 ) -> ProcessorBranchInput {
     let (acks, _completion) = AckSet::root();
+    acknowledged_batch_for(runtime, domain, key, acks)
+}
+
+/// [`batch_for`] with `acks`, through which its source learns what became of it.
+fn acknowledged_batch_for(
+    runtime: &Runtime,
+    domain: &DomainName,
+    key: &Option<BranchKey>,
+    acks: AckSet,
+) -> ProcessorBranchInput {
     let batch = RelayRecordBatch::single(
         test_schema(&[("value", ParseAsType::I64)]),
         key.clone(),
@@ -300,6 +310,7 @@ async fn a_branch_an_expiry_stops_holds_its_input_while_its_sibling_takes_input(
         .assured("the step tells alpha to stop at once")
         .assured("alpha reports being told to stop");
 
+    let (_domain, stop) = watch::channel(false);
     let dispatch = ProcessorNodeDispatchContext {
         runtime_handle: &runtime,
         domain: &domain,
@@ -307,6 +318,7 @@ async fn a_branch_an_expiry_stops_holds_its_input_while_its_sibling_takes_input(
         domain_clock: &domain_clock,
         held_rows: &continuing_held_rows(),
         saves: &UnitSaves::default(),
+        stop: &stop,
     };
     let input = batch_for(&runtime, &domain, &beta);
     let dispatched = dispatch_processor_node_input_beside_builds(
@@ -863,6 +875,7 @@ async fn a_holder_forgets_a_running_key_once_its_branch_has_stopped() {
 #[cfg(feature = "shuttle")]
 mod shuttle_checks {
     use super::*;
+    use crate::{runtime::test_fixtures::schedule_parametrizer, runtime_ack::AckOutcome};
 
     /// The loop hands a branch an expiry stops to the expiry's step and goes on dispatching input
     /// while the step stops that branch. Whenever the branch ends relative to that input, it takes
@@ -924,6 +937,7 @@ mod shuttle_checks {
                         .means_peer_left("a stopped test branch that already ended");
                 });
 
+                let (_domain, stop) = watch::channel(false);
                 let dispatch = ProcessorNodeDispatchContext {
                     runtime_handle: &runtime,
                     domain: &domain,
@@ -931,6 +945,7 @@ mod shuttle_checks {
                     domain_clock: &domain_clock,
                     held_rows: &continuing_held_rows(),
                     saves: &UnitSaves::default(),
+                    stop: &stop,
                 };
                 let input = batch_for(&runtime, &domain, &beta);
                 let dispatched = dispatch_processor_node_input_beside_builds(
@@ -982,6 +997,117 @@ mod shuttle_checks {
                 assert_eq!(held.batch.key, alpha, "the held batch is alpha's own");
             });
         });
+    }
+
+    /// A teardown takes the domain's plan from the node and then tells the unit to stop, while the
+    /// unit asks who owns the branch of a batch. Every question fails in this model, which has no
+    /// owner to ask, and the pause before the next one ends at once, so a unit that missed the stop
+    /// would ask without end, which the check's step limit reports. Wherever the stop finds the
+    /// question, the unit runs a batch whose branch its node's table names and refuses one whose
+    /// branch it does not name.
+    #[test]
+    fn shuttle_a_stop_ends_a_units_question_about_a_branch_wherever_it_waits() {
+        use nervix_model_harness::shuttle::{check_pct, check_random};
+
+        const PCT_DEPTH: usize = 3;
+        const PCT_ITERATIONS: usize = 1_000;
+        const RANDOM_ITERATIONS: usize = 1_000;
+
+        for tenant in ["acme", "globex"] {
+            // The raced teardown starts after a random number of turns, which a depth-first search
+            // refuses, so random and PCT schedules explore the race.
+            let race =
+                move || shuttle::future::block_on(a_teardown_racing_a_units_question(tenant));
+            check_random(race, RANDOM_ITERATIONS);
+            check_pct(race, PCT_ITERATIONS, PCT_DEPTH);
+        }
+    }
+
+    async fn a_teardown_racing_a_units_question(tenant: &str) {
+        let runtime = Runtime::default();
+        let domain = domain("default");
+        install_unpaced_test_domain(&runtime, &domain);
+        schedule_parametrizer(&runtime, &domain);
+        let domain_clock = runtime
+            .bind_domain_clock(&domain)
+            .assured("the fixture installs a running unpaced clock");
+        let acme = string_branch_key("tenant", "acme");
+        let _partition = runtime.install_test_branch_partition(
+            &domain,
+            &named("by_tenant"),
+            Unit::SINGLE,
+            named("node-1"),
+            acme.clone().map(|key| (key, 1)),
+        );
+        let template = Arc::new(BranchTemplate {
+            parametrizer: Some(named("by_tenant")),
+            ..junction_branch_template("route_orders", "orders")
+        });
+        let HeldBranch {
+            task,
+            mut took,
+            told_to_stop: _told_to_stop,
+            may_end: _may_end,
+        } = held_branch();
+        let mut instances = ProcessorBranches::new();
+        drop(instances.insert_restored(
+            acme.clone(),
+            just_now(),
+            1,
+            ProcessorBranchSlot::Live(task),
+        ));
+
+        let (stopping, stop) = watch::channel(false);
+        let teardown = nervix_primitives::task::spawn({
+            let runtime = runtime.clone();
+            let domain = domain.clone();
+            async move {
+                crate::runtime::test_fixtures::let_the_raced_work_go_on().await;
+                drop(runtime.inner.executions.remove(&domain));
+                stopping.send_replace(true);
+                // A teardown keeps its signal until the units it waits for have ended.
+                stopping
+            }
+        });
+        let key = string_branch_key("tenant", tenant);
+        let (acks, completion) = AckSet::root();
+        let input = acknowledged_batch_for(&runtime, &domain, &key, acks);
+        let dispatched = dispatch_processor_node_input_beside_builds(
+            &ProcessorNodeDispatchContext {
+                runtime_handle: &runtime,
+                domain: &domain,
+                template: &template,
+                domain_clock: &domain_clock,
+                held_rows: &continuing_held_rows(),
+                saves: &UnitSaves::default(),
+                stop: &stop,
+            },
+            &mut instances,
+            input.relay,
+            input.batch,
+            input.work,
+        )
+        .await;
+
+        assert!(
+            matches!(dispatched, DispatchedInput::Done),
+            "the unit is done with the batch once it was told to stop"
+        );
+        let _stopping = teardown
+            .await
+            .assured("a panicking check task fails its Shuttle execution");
+        if key == acme {
+            let batch = took
+                .recv()
+                .await
+                .assured("the branch the node's table names takes its batch");
+            assert_eq!(batch.key, key, "the branch takes its own batch");
+        } else {
+            assert!(
+                matches!(completion.wait().await, AckOutcome::NoAck(_)),
+                "the source of a batch whose branch the table does not name sends it again"
+            );
+        }
     }
 
     /// The supervisor waits for its steps in a select beside its other events, and drops that wait
