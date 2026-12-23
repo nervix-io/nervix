@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     BranchKeyFingerprint, ClusterNodeIdentity, DomainNodeRef, FieldName, ModelKind, NodeRef,
-    RelayName, SchemaField, Unit,
+    RelayName, SchemaField,
 };
 
 /// The single state table name offered by every materialized relay.

@@ -13,10 +13,11 @@
 //! it was a read of. The position of a state table read is made of values, those of a branch key
 //! among them, which nobody but a node of the cluster can read. The read a token belongs to (the
 //! statement, the domain, the inspected entity and what the read selects) is the seal's associated
-//! data, so the token opens for that read alone. Each node seals under a key it derives from the cluster's continuation secret, its
-//! name, a random identity of its start and a key generation, with AES-256-GCM and a nonce the
-//! module generates, so no two nodes or starts share a key. The token names the issuer, its start,
-//! the secret and key generations and the nonce, so any node derives the key that opens it.
+//! data, so the token opens for that read alone. Each node seals under a key it derives from the
+//! cluster's continuation secret, its name, a random identity of its start and a key generation,
+//! with AES-256-GCM and a nonce the module generates, so no two nodes or starts share a key. The
+//! token names the issuer, its start, the secret and key generations and the nonce, so any node
+//! derives the key that opens it.
 
 #![cfg_attr(
     nervix_lint,
