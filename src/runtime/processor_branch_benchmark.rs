@@ -325,11 +325,12 @@ impl ProcessorBranchFixture {
         );
         if matches!(kind, ModelKind::Deduplicator | ModelKind::Reorderer) {
             // Schedule application publishes the identity a stateful branch's replicated state is
-            // keyed by before any branch binds it; a fixture branch needs the same.
+            // keyed by before any branch binds it; a fixture branch needs the same. A build outside
+            // the tests refuses a state whose owner run no schedule committed, so the run is not 0.
             runtime.publish_state_assignment(
                 DomainNodeRef::node_in(domain.clone(), kind, processor.clone()),
                 ScheduledStateAssignment {
-                    checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
+                    checkpoint_lineage: nervix_models::CheckpointLineage::new(1),
                     identity: ScheduledStateIdentity {
                         schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
                         inferencer_model: None,

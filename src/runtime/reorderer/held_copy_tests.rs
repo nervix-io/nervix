@@ -18,14 +18,19 @@ use nervix_models::{
 use super::*;
 use crate::{
     runtime::{
-        BranchTemplate, HeldRowOrdering, ProcessorCheckpointPurpose, RelayProcessorNode,
-        RelayProcessorOperationNode, RelayProcessorOperationTemplate, RelayProcessorOutputTemplate,
-        RelayProcessorOutputsTemplate, RetainedStateOpening, RuntimeFlushPolicy,
+        BranchTemplate, HeldRowOrdering, ProcessorCheckpointPurpose, ProcessorRuntimeContext,
+        RelayProcessorNode, RelayProcessorOperationNode, RelayProcessorOperationTemplate,
+        RelayProcessorOutputTemplate, RelayProcessorOutputsTemplate, RetainedStateOpening,
+        RuntimeFlushPolicy,
+        branch_listing::ContinuedCopy,
         checked_add_duration_to_timestamp, compile_reorderer_program, domain,
         install_unpaced_test_domain, junction_branch_template, named,
-        processors::ReordererOutputBuffer, publish_state_identity,
-        published_generation::Generation, string_branch_key, test_inherited_key_plan, test_schema,
-        unpaced_domain_state,
+        processor_branch_task::{PreparedProcessorBranch, ProcessorBranchLifetime},
+        processor_state_inspection::{BranchStateRead, read_branch_state},
+        processors::ReordererOutputBuffer,
+        publish_state_identity,
+        published_generation::Generation,
+        string_branch_key, test_inherited_key_plan, test_schema, unpaced_domain_state,
     },
     runtime_schema::{CompiledSchema, RuntimeValue},
 };
@@ -132,6 +137,7 @@ impl ReordererNode {
             });
         }
         let mut template = junction_branch_template(by_rank().as_str(), "incoming");
+        template.owner.node.kind = ModelKind::Reorderer;
         let processor = template
             .processors
             .get_mut(&by_rank())
@@ -576,6 +582,62 @@ async fn a_listed_branch_releases_its_rows_to_the_end_of_their_key_at_once() {
     listing.confirm();
     next.flush(HeldRowOrdering::Ends).await;
     assert_eq!(next.held_ids(), [Vec::<i64>::new()]);
+}
+
+/// The key of a restored branch's rows can end before its unit has found the branch in its
+/// partition's list. The branch still passes on none of them, and all of them once the list names
+/// it, although nothing else asks for them then.
+#[nervix_primitives::test]
+async fn rows_whose_key_ended_leave_once_their_partition_lists_the_branch() {
+    let key = string_branch_key("tenant", "acme");
+    let node = ReordererNode::new(&[LATE]);
+    let mut branch = node.appeared(&key, LIFETIME).await;
+    branch.hand(&Row::numbered(0, &[2, 1])).await;
+    branch.publish();
+    drop(branch);
+
+    let (unit, held_rows) = watch::channel(HeldRowOrdering::Continues);
+    let mut context = ProcessorRuntimeContext::new(node.runtime.clone(), node.domain.clone());
+    context.held_rows = held_rows;
+    let next = PreparedProcessorBranch::prepare(
+        context,
+        &node.template,
+        key,
+        ProcessorBranchLifetime::Restored,
+        LIFETIME,
+        &RetainedStateOpening::OnNodeExecutor,
+    )
+    .await
+    .assured("the branch restores on the test domain")
+    .start(VecDeque::new());
+    let Some(ContinuedCopy::HeldRows(listing)) = &next.continued_copy else {
+        panic!("the branch continued with rows and awaits its listing");
+    };
+    let held = async || {
+        let every_row = BranchStateRead {
+            skip: 0,
+            max_rows: usize::MAX,
+            max_bytes: u64::MAX,
+        };
+        read_branch_state(&next, every_row)
+            .await
+            .assured("the running branch answers its unit")
+            .held
+            .rows
+    };
+
+    HeldRowOrdering::end(&unit);
+    // The branch takes the end up between its two answers.
+    assert_eq!(held().await, 2);
+    assert_eq!(held().await, 2);
+    listing.confirm();
+    nervix_primitives::time::timeout(Duration::from_secs(10), async {
+        while held().await > 0 {
+            nervix_primitives::task::yield_now().await;
+        }
+    })
+    .await
+    .assured("the rows leave as soon as the list names their branch");
 }
 
 /// A domain can start again at an earlier time than it stopped at. A row restored from the later
