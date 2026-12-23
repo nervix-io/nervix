@@ -92,11 +92,11 @@ if [[ -n "${volumes_output}" ]]; then
 fi
 
 status=0
-# The iceberg-commit-drop scenario keeps each node's temporary files on a filesystem of the run's
-# own (storage-faults.sh), mounted on the host as <artifact root>/<run id>/storage/<host>. Every
-# such filesystem the host's mount table holds is thawed before any container is removed, since a
-# frozen filesystem holds every process that writes to it, and is unmounted and removed once the
-# run's containers are gone.
+# The iceberg-commit-drop scenario keeps each node's temporary files, and the slow-replica scenario
+# each node's database, on a filesystem of the run's own (storage-faults.sh), mounted on the host as
+# <artifact root>/<run id>/storage/<host>. Every such filesystem the host's mount table holds is
+# thawed before any container is removed, since a frozen filesystem holds every process that writes
+# to it, and is unmounted and removed once the run's containers are gone.
 cleanup_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=tool-images.sh
 source "${cleanup_dir}/tool-images.sh"

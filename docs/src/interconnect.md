@@ -1254,7 +1254,7 @@ peers.
 
 A coordinator that waits for nodes to reach a state asks each node once, and asks them all at
 once, over the drain exchange: an ordered duplex stream it keeps to each peer while it has a
-question outstanding there. The exchange carries eight kinds of question, each with its own
+question outstanding there. The exchange carries nine kinds of question, each with its own
 coordination identity. A question either settles, and the node answers it once it reaches the
 asked state, or stands, and the node acts on it and announces each new reading until the coordinator
 withdraws it:
@@ -1308,6 +1308,27 @@ withdraws it:
   that waits until an ingestor's records are finished. The coordinator reads what is left from the
   ingestor's own node, as [Planned Ownership Handoffs And
   Failover](./control-plane.md#planned-ownership-handoffs-and-failover) describes.
+- **Publication rehearsal.** One step of going through a partition topology publication that failed,
+  while every ingestor keeps running. Every step settles, and the node carries none out before it
+  applied the runtime revision the question names. The records step settles once every planned move
+  that held one of the graph nodes it names on the node let go of it, every record their ingestors on
+  the node had read is finished wherever its rows went, and the batches, the buffered rows and the
+  failed publishes those graph nodes held on the node have left. What reaches them later holds it
+  up nowhere. The copy step stands in for one capture of the publication's handoff. It settles once
+  the node read what it saved for one unit and had the named share of every checkpoint, the whole or
+  an empty one, on stable storage before it read the next. Three steps go through the takeover of
+  one unit. The reading step settles once the node read one share of what it saved for each unit
+  named, as the named recipient gets them: the units side by side for the node itself, and otherwise
+  as many checkpoints at a time as one node can fetch from another. The merging step settles once
+  the node wrote as many checkpoints as the unit it would take over has, each on stable storage
+  before the next, and the recording step once it wrote its record of that unit. A handoff's
+  captures each wait for a stream slot, which a rehearsal's questions do not, so the leader has no
+  more copy steps under way on another node than the handoff could have captures. The answer carries
+  no reading: the leader measures how long the steps took, because no node can tell from its own
+  part whether all of them fit one deadline. A rehearsal has no operation ceiling. The leader
+  withdraws its questions once an input of the publication changed or its leadership ended. [A
+  Publication That Fails](./partitioned-branches.md#a-publication-that-fails) describes when it
+  rehearses.
 
 The node holds each question registered with the owners of what it reads before it reads them, so
 the state changing between its read and its wait still wakes it, and it streams each new reading as
@@ -1315,9 +1336,10 @@ progress. While it holds a paused domain's question, a cut's quiet step or a sto
 drives the force flushes that release the work it holds, including work another node's flush sends
 it after its own part drained; a standing question is how the coordinator keeps every node doing so
 until the last one drains. A record delivery question drives flushes of the graph nodes it names
-alone. The node takes a backup cut's, a drop report's, a stop's, a partition transition's or a record
-delivery's question only from a coordinator it sees leading, and holds the question until it
-does. Answering never installs runtime state.
+alone, and a rehearsal's records step asks each of their units for one. The node takes a backup
+cut's, a drop report's, a stop's, a partition transition's, a record delivery's or a publication
+rehearsal's question only from a coordinator it sees leading, and holds the question until it does.
+Answering never installs runtime state.
 
 The exchange uses one of the management connection's eight progress slots per peer for all of a
 coordinator's questions to that peer, leaving the liveness subquota to probes. Cancelling or
@@ -1326,11 +1348,11 @@ at most one unsent progress update per question, and a newer update replaces an 
 Connection loss moves outstanding questions to the replacement connection with the same identities,
 so a node that restarted is asked the same question in its new run; a run still starting refuses
 the exchange until it registered its handler, and the coordinator opens it again as [a refused
-request is sent again](#sending-a-request-again). The coordinator's operation
-ceiling ends every question it asked. A question that ended without an answer is asked again, under
-a new identity, once its node can answer: once it is live again when it left, and once the run the
-question reached ended and the node is live after any other failure. Nothing is asked again on a
-timer.
+request is sent again](#sending-a-request-again). The coordinator's operation ceiling, where its
+operation has one, ends every question it asked. A question that ended without an answer is asked
+again, under a new identity, once its node can answer: once it is live again when it left, and once
+the run the question reached ended and the node is live after any other failure. Nothing is asked
+again on a timer.
 
 ## Liveness And Deadlines
 
@@ -1433,7 +1455,10 @@ says which. A joining node's clock probe, a subscription's interest check and a 
 progress delivery are sent again this way, and `Transport::retry_duplex` opens a duplex stream again
 the same way, as the [drain exchange](#drain-exchange) does. A stream opening carries no typed
 failure, so a peer answers exactly the refusals a later send may avoid with 503 Service Unavailable,
-and its opener reads that status, never the refusal's text.
+and its opener reads that status, never the refusal's text. A connection whose stream places are all
+taken resets the opening with `REFUSED_STREAM` before it reads any of it, so that opening goes again
+as well. When a stream ends while its opener or a sender of frames still writes, the failure names
+what ended it, the peer's answer, its reset or the lost connection, because that decides what follows.
 
 An envelope another node needs and that has no answer, a record acknowledgement, a progress report,
 a relay admission outcome or a replica's acknowledgement of a checkpoint, is sent again the same way
@@ -1450,6 +1475,7 @@ peer will take it.
 | The connection under the request failed, closed or was reset (`RequestError::Transport` over a transient transport error) | Yes | A connection to the member that can carry the request, which the link announces; while the connection that failed stays, the retry back-off |
 | The peer sent a GOAWAY, so its connection refuses new requests until it closes | Yes | That connection closing and a new one, which the link announces; until it closes, the retry back-off |
 | A full pool on this node (`ConnectionCapacityExhausted`) or a full queue the peer reports | Yes | Room in the pool or the queue, which nothing announces to the sender: the retry back-off |
+| A stream opening that a connection without a free stream place refused (`REFUSED_STREAM`) | Yes | A free place on the connection, which nothing announces to the sender: the retry back-off |
 | A peer that has not registered the request's handler yet, or that is stopping (`HandlerNotRegistered`, `MemoryBudgetClosed`, `ExecutionPoolClosed`, or a stream opening it refused with 503) | Yes | The handler's registration, which nothing announces: the retry back-off; a stopping peer's connection then closes, which the link announces |
 | No connection to the member | Not a failure | The request waits for a stream inside the transport until a connection exists |
 | The member left (`TargetLeft`) | No | Membership ends the retries of a request that requires a live target |
@@ -1987,6 +2013,11 @@ and the fan-out goes on to the next interested node. The publication puts each i
 before it announces it, and the owner marks the announcements it saw before it reads the index, so
 no withdrawal is missed; the production-owner Shuttle check
 `shuttle_a_withdrawal_racing_a_relay_owners_wait_is_never_missed` races a withdrawal with that wait.
+A subscriber node that falls silent is not taken off that list by gossip alone. It is held for until
+it answers or has failed this node's probes for `NODE_UNAVAILABILITY_TIMEOUT`, so a node that is only
+frozen or overloaded for less than that loses no row. The owner cannot tell it from a crashed node
+meanwhile: a crash of a subscriber's node therefore holds the relay, and with it every other reader
+of the relay, until the node is found unavailable.
 
 Storing a delivery's record acknowledgements waits for room in the sender's own relay budget: it
 reads the budget every 10 milliseconds, registers for no release notification, and never queues in
@@ -2397,7 +2428,8 @@ stop carrying requests; application probes provide the separate signal that even
 work eligible for failover.
 
 Chitchat wakes the node's membership task whenever any live member's state changes, including every
-key a member publishes. The task republishes subscription interest, prerequisites and routes from
+key a member publishes. The node's own probes wake it as well, when another set of member runs is
+present than before: subscription interest, described below, follows them too. The task republishes subscription interest, prerequisites and routes from
 each value it receives, and compares the value's live set with the one it saw before. It keeps that
 set as its own state, keyed by node name with the highest incarnation listed live for it, so an old
 and a new incarnation that are briefly both live count as one member. Only a node that joined, left,
@@ -2452,17 +2484,40 @@ the path first cancels destination workers and their queued or in-flight request
 itself stopping cannot hold teardown until an exchange deadline.
 
 Session subscription interest also propagates through gossip. The key encoding is private to the
-cluster layer: whenever the live-node state watcher changes, each node rebuilds an immutable index
-from domain and relay to the interested node incarnations and advertisement versions and publishes
-it through `ArcSwap`. A relay owner loads that snapshot and performs borrowed domain and relay
+cluster layer: whenever the live-node state watcher changes, or the runs that this node's own probes
+find present, each node rebuilds an immutable index from domain and relay to the interested node
+incarnations and advertisement versions and publishes it through `ArcSwap`. An index that equals the
+published one is not announced again. A relay owner loads that snapshot and performs borrowed domain and relay
 lookups, so per-batch remote fan-out neither formats a gossip key nor waits on the gossip mutex.
 Subscription creation waits for the exact subscriber incarnation and at least the current interest
-key's gossip version to appear in every live node's published index before it reports success.
+key's gossip version to appear in the published index of every node that may own the relay before it
+reports success: every node gossip calls live, and every node that is
+[present](#application-health-and-availability) though gossip lost it. It therefore also waits for a node that
+has just crashed, until that node is found unavailable.
 The creating subscription holds its lease while capturing that version and waiting for visibility.
 After withdrawal and reopening, an
 advertisement from before the withdrawal cannot satisfy this handshake, even when the subscriber
 node has not restarted. A withdrawal disappears from fan-out when the next gossip state snapshot is
 published.
+
+The index lists the interests of every node gossip calls live. It also lists those of a run gossip
+no longer calls live while this node's probes find it present: peer health observed it, or it is a
+member's recorded run that answered this node before, and its probes have since not failed for the
+whole `NODE_UNAVAILABILITY_TIMEOUT`. Such a run is listed by what it last advertised, which Chitchat
+retains. Gossip gives a silent run up within a few seconds, sooner than the cluster finds it
+unavailable, and may lose one that still answers every probe. Leaving its interests out would make
+relay owners skip its subscribers, with nobody told. Three rules bound this:
+
+- A run gossip hears replaces every earlier run of its node, whether or not it subscribed again.
+- A run that advertised it is terminating is listed only while gossip hears it. A planned stop
+  withdraws the node's interests as its sessions end, so nothing is held back for a node that left.
+- A withdrawal made while gossip does not hear its node takes effect once gossip hears it again.
+  Until then the node receives batches it has no subscription for, and discards them.
+
+The process identities published beside the index, which acknowledgement watchers read, stay those
+gossip calls live. The production-owner Shuttle check
+`shuttle_an_answer_racing_the_membership_tasks_wait_is_never_missed` races a run's first answer,
+reported by either kind of probe, with the membership task's wait for it.
 
 A node advertises interest in a relay exactly while at least one of its session subscriptions
 holds a lease on it. Every subscription takes one lease before it attaches and releases it exactly

@@ -661,8 +661,8 @@ of Plexus.
 
 Supported expression surface:
 
-- [literals](filter-map-functions.md#literals): `I64` integers, `F64` floats, `BOOL`, `STRING`,
-  `DURATION`, and `NULL`
+- [literals](filter-map-functions.md#literals): integers and floats, which take their type from
+  their place, `BOOL`, `STRING`, `DURATION`, and `NULL`
 - identifiers: field references from the current row
 - arithmetic: `+`, `-`, `*`, `/`, `%`
 - [equality](filter-map-functions.md#comparison-and-equality): `=`, `!=`, `IS DISTINCT FROM`,
@@ -680,9 +680,7 @@ Supported expression surface:
 - [JSON extraction](filter-map-functions.md#json-documents) from `STRING` values holding JSON:
   `JSON_VALUE(doc, '$.path')`, which fails a message whose document or value does not read as its
   type, `TRY_JSON_VALUE(doc, '$.path')`, which yields a typed null for it instead, and
-  `JSON_EXISTS(doc, '$.path')`. As for a conversion, the type comes from the field the read is
-  assigned to, or is written as `JSON_VALUE::<TYPE>(doc, '$.path')`, and may be a scalar,
-  `VEC<...>`, or `ARRAY<..., n>` type
+  `JSON_EXISTS(doc, '$.path')`. It reads a scalar, `VEC<...>`, or `ARRAY<..., n>` type
 
 [Expression Functions](filter-map-functions.md) owns the semantics of every form above, including
 conditional typing, the [reserved words](filter-map-functions.md#reserved-words), and the rules for
@@ -697,10 +695,11 @@ Expression types match the full Nervix internal schema type set:
   type](schemas-and-codecs.md#decimals)
 - lists: `ARRAY<...>` and `VEC<...>`
 
-A conversion that is the whole value assigned to a declared field can use the field's type. For
-example, `SET code = PARSE(input.code_text)` reads a value of the type declared for `code`.
-Elsewhere, write a type in the function's type argument, as in `PARSE::<U8>(input.code_text)`.
-[Conversions](filter-map-functions.md#conversions) lists the accepted spellings and pairs.
+A conversion or a JSON read that is the whole value assigned to a declared field takes the field's
+type. For example, `SET code = PARSE(input.code_text)` reads a value of the type declared for
+`code`. Elsewhere, write the type after the function's name, as in `PARSE::<U8>(input.code_text)`.
+[Conversions](filter-map-functions.md#conversions) owns the rule and lists the accepted spellings
+and pairs.
 The duration functions below convert a duration to or from counts of its units.
 
 Supported built-ins include string, null-handling, numeric, regex, and contextual functions such as:

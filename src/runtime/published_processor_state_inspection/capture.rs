@@ -196,7 +196,7 @@ impl Runtime {
             _ => return Err(Report::new(ProcessorStatePageError::Columns)),
         };
         let expected = self
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 domain,
                 state_kind,
                 processor.kind,

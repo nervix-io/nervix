@@ -79,12 +79,14 @@ Feature: Client producers across real node process faults
     Then server process node "{{owner}}" is terminated by SIGKILL
     And batch "first" has an unknown outcome because "owner_lost"
     And batch "second" has an unknown outcome because "owner_lost"
-    And batch "third" is not admitted because "producer ended"
-    And batch "fourth" is not admitted because "producer ended"
+    # The lost owner admitted neither of the queued batches, so the producer kept them. It sends
+    # them to the node the ingestor moved to.
     When HTTP receiver "emitter" releases its held responses with "respond 200"
+    Then batch "third" completes
+    And batch "fourth" completes
     # The restart ends once every node reaches the restarted process, so the leader the relocation
     # reaches already counts the owner as a live voter.
-    And server process node "{{owner}}" restarts from its existing database
+    When server process node "{{owner}}" restarts from its existing database
     And these Plexus commands are executed on the server process cluster
       """
       RELOCATE INGESTOR orders_in ONTO NODE {{owner}} IGNORE PREFERENCES;
@@ -107,10 +109,20 @@ Feature: Client producers across real node process faults
       """
       POST /orders
 
+      {"region": "us", "order_id": "o-3"}
+      """
+    And HTTP receiver "emitter" captured one request that is
+      """
+      POST /orders
+
+      {"region": "us", "order_id": "o-4"}
+      """
+    And HTTP receiver "emitter" captured one request that is
+      """
+      POST /orders
+
       {"region": "us", "order_id": "o-5"}
       """
-    And HTTP receiver "emitter" captured no request whose body contains "o-3"
-    And HTTP receiver "emitter" captured no request whose body contains "o-4"
 
   Scenario: Killing a forwarding node leaves its batches uncertain while the producer restores
     Given HTTP receiver "emitter" is running
@@ -291,12 +303,13 @@ Feature: Client producers across real node process faults
     When server process node "{{owner}}" receives SIGSTOP
     Then batch "first" has an unknown outcome because "owner_lost"
     And batch "second" has an unknown outcome because "owner_lost"
-    And batch "third" is not admitted because "producer ended"
     When server process node "{{owner}}" receives SIGCONT
     And HTTP receiver "emitter" releases its held responses with "respond 200"
-    Then within "60s" the server process cluster describes ingestor "orders_in" with
+    # The frozen owner never admitted the queued batch, so the producer kept it and sends it on its
+    # next attachment. The resumed owner drops its own copy.
+    Then batch "third" completes
+    And within "60s" the server process cluster describes ingestor "orders_in" with
       """
-      producers: 0
       admitted batches: 0
       """
     When producer "orders" submits batch "fourth" with rows
@@ -307,6 +320,11 @@ Feature: Client producers across real node process faults
       """
       POST /orders
 
+      {"region": "us", "order_id": "o-3"}
+      """
+    And HTTP receiver "emitter" captured one request that is
+      """
+      POST /orders
+
       {"region": "us", "order_id": "o-4"}
       """
-    And HTTP receiver "emitter" captured no request whose body contains "o-3"
