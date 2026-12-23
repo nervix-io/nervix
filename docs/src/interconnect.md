@@ -141,7 +141,8 @@ Raft member removal uses the newest observed live or dead identity to fence the 
 dead identities alone never make a peer eligible for membership admission. Runtime availability can
 retain an already established health target while gossip liveness lapses, as described below.
 Placement reads neither: it counts on a member until the leader records its run lost, as
-[Judging A Run Lost](#judging-a-run-lost) describes.
+[Judging A Run Lost](#judging-a-run-lost) describes, or the member reports that it
+[runs no graph](./control-plane.md#a-node-that-runs-no-graph).
 Explicit member removal is checked against the mutation owner's effective availability, including
 that retained health target. Gossip absence can precede effective unavailability. Removal
 qualification establishes the target on both surviving voters and observes effective unavailability
@@ -3444,7 +3445,8 @@ that peer. Revision progress requests remain bound to the reported incarnation.
 Application progress is one record per process incarnation: the authoritative revision it applied,
 the runtime revisions it prepared and made ready, the runtime revision through which its
 domain clocks match the committed ones, the newest runtime revision it failed to prepare with
-the reason it rendered, and the latest installation of its HTTPS listener. A phase is absent until
+the reason it rendered, the latest installation of its HTTPS listener, and, until it prepares its
+first revision, the newest runtime revision whose graphs it could not build. A phase is absent until
 the incarnation reaches a revision in it and only advances, and a new incarnation starts with every
 phase absent and no installation. A failure holds until the incarnation prepares that revision or a
 later one, and a failure of an earlier revision never replaces a later one. An installation of a

@@ -2580,7 +2580,10 @@ installation publishes the registry view of one admitted revision; a revision wh
 build into a graph fails that installation as `RuntimeError::InstallRegistryView`, naming the
 runtime revision, with `RegistryError::CommittedDomain`, naming the domain, and the validation
 failure beneath it. The node keeps no view of a revision it could not build and tries again when
-the next change commits, so the failure never leaves a partly built view behind.
+the next change commits, so the failure never leaves a partly built view behind. It logs the failure
+when the domain or the reason changes, at `error` while it runs no graph and at `warn` while it keeps
+an earlier view, and `SHOW CLUSTER STATUS` on that node shows both. Every other failed installation
+is tried again after `--control-plane-runtime-state-retry-interval`, and logged when its text changes.
 
 Emitter inspection reads its Model and referenced codec from one registry view, the view of one
 admitted revision; a missing codec is `MissingReference`. Inspection never substitutes a default

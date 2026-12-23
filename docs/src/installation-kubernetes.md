@@ -302,8 +302,9 @@ for immediate exit, or omit the field to use the server default. An update to th
 the node pods. `DESCRIBE CLUSTER` reports the resolved value after they start. The 600-second
 planned move timeout and 720-second termination grace period cover planned stops.
 
-Note that `/readyz` reports whether the node has finished initializing and currently knows a Raft
-leader; it does not turn negative when a node begins terminating. A stopping node is therefore not
+Note that `/readyz` reports whether the node has finished initializing, has loaded the committed
+graphs since it started and currently knows a Raft leader; it does not turn negative when a node
+begins terminating. A stopping node is therefore not
 removed from Service endpoints by readiness alone. It stops accepting new client connections itself
 in the first shutdown phase, and then takes part in nothing but saving and moving its own work.
 
@@ -318,8 +319,9 @@ the save keeps and cuts, and what each ending preserves.
 A change to `spec.image`, `spec.resources` or the effective node tags changes the pod template.
 Kubernetes rolls the StatefulSet by restarting one pod at a time, from the highest ordinal, and
 waits for each restarted pod to be ready before the next. A pod is ready when its `/readyz` answers
-200, once its node has installed the cluster's committed parameters and knows a leader, so the
-roll moves on only after the restarted node has rejoined. See [Rolling Changes](sizing.md#rolling-changes)
+200, once its node has installed the cluster's committed parameters, has loaded the committed graphs
+and knows a leader, so the roll moves on only after the restarted node has rejoined and can run what
+the cluster gives it. See [Rolling Changes](sizing.md#rolling-changes)
 and [Reading DESCRIBE CLUSTER During A Roll](sizing.md#reading-describe-cluster-during-a-roll).
 
 - **Cluster parameters.** The pods carry no option that seeds a parameter, so a roll changes no
@@ -340,6 +342,20 @@ and [Reading DESCRIBE CLUSTER During A Roll](sizing.md#reading-describe-cluster-
   Revert `spec.image`, then delete that pod so the StatefulSet recreates it from the reverted
   template, as Kubernetes describes for a
   [forced rollback](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#forced-rollback).
+- **Graphs.** A new image can hold a stricter rule than the running one, and then refuse a graph the
+  cluster already committed. The first restarted pod joins its peers but loads no graph, because a
+  node loads the graphs of every domain together. It never becomes ready, so the roll stops there
+  while the other pods keep running their graphs. Kubernetes sends no client of the Service to that
+  pod, so ask the pod itself; the CLI prompts for the password:
+
+  ```bash
+  kubectl --namespace nervix exec -it <pod> -c nervix -- nervix-cli --command "SHOW CLUSTER STATUS;"
+  ```
+
+  Its `[warnings]` name the domain and the reason
+  ([The Registry View](control-plane.md#the-registry-view)). Revert `spec.image` and delete that pod,
+  as above; the reverted pod loads every graph again. Change the graph on the running version so that
+  the new one accepts it too, then start the roll again.
 
 ## Production Considerations
 

@@ -146,6 +146,16 @@ impl Outcome {
             .map(crate::StopReport::new)
     }
 
+    /// What a cluster status says of the node that answered it, retained independently of this
+    /// outcome. `None` for every other command.
+    pub fn cluster_status(&self) -> Option<crate::ClusterStatus> {
+        self.outcome
+            .cluster_status
+            .as_deref()
+            .cloned()
+            .map(crate::ClusterStatus::new)
+    }
+
     pub fn command(&self) -> &CommandOutcome {
         &self.outcome
     }

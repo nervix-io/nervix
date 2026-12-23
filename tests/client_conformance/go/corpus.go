@@ -265,6 +265,13 @@ func commandLines(head string, outcome *session.CommandOutcome) ([]string, error
 		}
 		lines = append(lines, stopped...)
 	}
+	if status := outcome.ClusterStatus(nil); status != nil {
+		answered, err := clusterStatusLines(status)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, answered...)
+	}
 	if state := outcome.State(nil); state != nil {
 		inspected, err := stateInspectionLines(state)
 		if err != nil {
@@ -392,6 +399,29 @@ func entityText(entity *session.NodeRef) (string, error) {
 		return "", errors.New("an entity reference lacks its kind")
 	}
 	return fmt.Sprintf("%s/%s", session.EnumNamesModelKind[*entity.Kind()], entity.Name()), nil
+}
+
+// clusterStatusLines renders the node that answered a cluster status and the graphs it loaded.
+func clusterStatusLines(status *session.ClusterStatus) ([]string, error) {
+	graphs := status.Graphs(nil)
+	if graphs == nil {
+		return nil, errors.New("a cluster status lacks the graphs of its node")
+	}
+	loaded := "none"
+	if revision := graphs.LoadedRevision(); revision != nil {
+		loaded = fmt.Sprintf("%d", *revision)
+	}
+	lines := []string{fmt.Sprintf("CLUSTER_STATUS node=%s loaded_revision=%s", status.Node(), loaded)}
+	refused := graphs.Refused(nil)
+	if refused == nil {
+		return lines, nil
+	}
+	revision := refused.Revision()
+	if revision == nil {
+		return nil, errors.New("refused graphs lack their revision")
+	}
+	return append(lines, fmt.Sprintf("REFUSED_GRAPHS revision=%d domain=%s reason=%s",
+		*revision, refused.Domain(), text(refused.Reason()))), nil
 }
 
 // dropReportLines renders what dropping entities discarded, by entity and kind.

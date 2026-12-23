@@ -75,6 +75,7 @@ macro_rules! cancel {
 
 mod batches;
 mod clocks;
+mod cluster_status;
 mod command_reports;
 mod completion;
 mod endpoints;

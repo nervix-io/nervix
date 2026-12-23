@@ -377,13 +377,23 @@ impl SessionServiceImpl {
         );
         // The registry view is the whole admitted revision, built before any of it runs: every
         // graph decision this node makes from now on reads this revision or a newer one.
-        inner
+        if let Err(refused) = inner
             .runtime_admission
             .install_registry_view(&state, &parameters)
             .await
-            .change_context(crate::runtime::RuntimeError::InstallRegistryView {
-                revision: state.revision,
-            })?;
+        {
+            // A node that has loaded no graph yet has nothing to change for this revision. The
+            // others go on without it, as they do without a node that is down.
+            if !inner.runtime_admission.has_loaded_graphs() {
+                runtime.pass_over_runtime_revision(state.revision);
+                inner.application_progress.refuse_graphs(state.revision);
+            }
+            return Err(refused.change_context(
+                crate::runtime::RuntimeError::InstallRegistryView {
+                    revision: state.revision,
+                },
+            ));
+        }
         let runtime_application = inner
             .runtime_admission
             .apply_planned_cluster_state(runtime, local_node_id, &state)

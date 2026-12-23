@@ -23,7 +23,10 @@ use jni::{
 };
 use nervix_client_host::{DroppedEntity, StopCut, StopNode};
 
-use crate::{error::Error, marshal};
+use crate::{
+    error::Error,
+    marshal::{self, objects, put},
+};
 
 native!(outcome_drop_report(handle: long) -> [JObject]);
 fn outcome_drop_report<'local>(
@@ -143,23 +146,6 @@ fn stop_cut<'local>(env: &mut Env<'local>, cut: &StopCut) -> Result<JObjectArray
     put(env, &fields, 1, entity.as_ref())?;
     put(env, &fields, 2, numbers.as_ref())?;
     Ok(fields)
-}
-
-/// Puts `value` at `index` of `array`.
-fn put<'local>(
-    env: &mut Env<'local>,
-    array: &JObjectArray<'local>,
-    index: usize,
-    value: &JObject<'_>,
-) -> Result<(), Error> {
-    array.set_element(env, index, value)?;
-    Ok(())
-}
-
-/// An array of `length` null references.
-fn objects<'local>(env: &mut Env<'local>, length: usize) -> Result<JObjectArray<'local>, Error> {
-    marshal::count(length)?;
-    Ok(JObjectArray::<JObject>::new(env, length, JObject::null())?)
 }
 
 #[cfg(all(test, feature = "jvm-tests"))]

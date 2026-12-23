@@ -310,7 +310,7 @@ where
 }
 
 /// The bytes a record of the family `tag` is stored under for `key`.
-fn encode_key<K: Serialize>(tag: u8, key: &K) -> io::Result<Vec<u8>> {
+pub(crate) fn encode_key<K: Serialize>(tag: u8, key: &K) -> io::Result<Vec<u8>> {
     let mut encoded = vec![tag];
     encoded.extend(storekey::serialize(key).map_err(io::Error::other)?);
     Ok(encoded)

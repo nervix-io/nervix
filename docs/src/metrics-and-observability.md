@@ -17,7 +17,7 @@ reported and its sensitivity and log-level rules. This chapter defines metric su
 The observability listener exposes:
 
 - `/livez`: process liveness
-- `/readyz`: readiness once a leader is known
+- `/readyz`: readiness, described below
 - `/metrics`: Prometheus text output for graph, connector, command history, interconnection and allocator metrics
 
 Use the node's observability address, not the data-plane HTTP listener:
@@ -25,6 +25,20 @@ Use the node's observability address, not the data-plane HTTP listener:
 ```bash
 curl http://127.0.0.1:<observability-port>/metrics
 ```
+
+`/readyz` answers 200 with `ready` once all of these hold, and 503 with the first one that does not:
+
+| What the node needs | The body of its 503 answer |
+| --- | --- |
+| It has installed the cluster's committed parameters and finished initializing | `waiting for live cluster parameters` |
+| It knows a Raft leader | `leader unknown` |
+| It has loaded the committed graphs once since it started | `no graph loaded; SHOW CLUSTER STATUS on this node says why` |
+
+A node that starts from a graph its own version refuses therefore never becomes ready, so a rolling
+update stops at it. Once a node has loaded the graphs, only losing its leader makes it unready: a
+later revision it cannot load leaves its graphs running, and leaves it ready.
+[The Registry View](control-plane.md#the-registry-view) says when a node loads the graphs. The answer
+names no domain and gives no reason, because the endpoint asks for no credentials.
 
 Prometheus metrics are intentionally branch-aggregated. They aggregate across concrete relay
 branches and do not include a branch key label. This keeps Prometheus cardinality bounded when a

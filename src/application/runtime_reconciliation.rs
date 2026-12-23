@@ -2,8 +2,8 @@
 //!
 //! Layer: control plane.
 //!
-//! - **Owns.** One background installation attempt, its committed-update wakeups, failure retry,
-//!   and cancellation of the wait between attempts.
+//! - **Owns.** One background installation attempt, its committed-update wakeups, which failures it
+//!   tries again before the next commit, and cancellation of the wait between attempts.
 //! - **Depends on.** Governed watch channels, time and cancellation, and typed runtime reports.
 //! - **Must not know.** Graph construction, connectors, scheduling policy, or persisted Models.
 
@@ -66,6 +66,15 @@ impl<'a> RetryInputs<'a> {
     }
 }
 
+/// Whether trying the same committed revision again can end differently than `cause` did.
+///
+/// A revision whose graphs do not build is refused again however often this node tries it, because
+/// the build reads only what the revision committed. Only a newer revision changes that, and it
+/// wakes the supervisor itself.
+fn can_clear_without_a_commit(cause: &RuntimeError) -> bool {
+    !matches!(cause, RuntimeError::InstallRegistryView { .. })
+}
+
 /// The single node-local supervisor of committed runtime installation.
 pub(in crate::application) struct RuntimeReconciliation {
     retry_interval: Duration,
@@ -94,7 +103,10 @@ impl RuntimeReconciliation {
 
     /// Applies current admitted state initially and after a schedule, domain or placement change.
     /// The caller reads committed inputs afresh and owns cancellation during an installation. Each
-    /// attempt takes and returns its local observation state, including after a refusal.
+    /// attempt takes and returns its local observation state, including after a refusal. A failure
+    /// is tried again after the retry interval and logged when it differs from the one before it.
+    /// A revision whose graphs do not build waits for the next one instead, and the runtime
+    /// admission logs why it does not.
     pub(in crate::application) async fn run<State, Apply, Applying>(
         mut self,
         inputs: Option<(&Observer, &ClusterHandle)>,
@@ -104,6 +116,8 @@ impl RuntimeReconciliation {
         Apply: FnMut(State) -> Applying,
         Applying: Future<Output = (State, error_stack::Result<(), RuntimeError>)>,
     {
+        // The failure logged last, until an attempt succeeds.
+        let mut logged: Option<String> = None;
         loop {
             nervix_primitives::task::consume_budget().await;
             if self.shutdown.is_cancelled() {
@@ -123,11 +137,21 @@ impl RuntimeReconciliation {
             let (updated_state, outcome) = apply(state).await;
             state = updated_state;
             let refusal = outcome.err();
-            if let Some(error) = &refusal {
-                warn!(
-                    error = format!("{error:#}"),
-                    "failed to install committed runtime state; retrying"
-                );
+            let mut retries = false;
+            match &refusal {
+                Some(error) if can_clear_without_a_commit(error.current_context()) => {
+                    retries = true;
+                    let failure = format!("{error:#}");
+                    if logged.as_ref() != Some(&failure) {
+                        warn!(
+                            error = %failure,
+                            "failed to install committed runtime state; retrying"
+                        );
+                        logged = Some(failure);
+                    }
+                }
+                Some(_) => {}
+                None => logged = None,
             }
             nervix_primitives::select! {
                 biased;
@@ -157,7 +181,7 @@ impl RuntimeReconciliation {
                         return;
                     }
                 }
-                _ = nervix_primitives::declare_timer!(retry, "Retry a failed local installation; peer preparation still uses the existing retry until it publishes progress", setting = "control-plane-runtime-state-retry-interval" => nervix_primitives::time::sleep(self.retry_interval)), if refusal.is_some() => {}
+                _ = nervix_primitives::declare_timer!(retry, "Retry a failed local installation; peer preparation still uses the existing retry until it publishes progress", setting = "control-plane-runtime-state-retry-interval" => nervix_primitives::time::sleep(self.retry_interval)), if retries => {}
             }
         }
     }
@@ -236,6 +260,59 @@ mod tests {
         advance(Duration::from_secs(10)).await;
         nervix_primitives::task::yield_now().await;
         assert!(observed.try_recv().is_err());
+        shutdown.cancel();
+        task.await
+            .assured("the controlled callbacks only use channel endpoints retained by this test");
+    }
+
+    /// The build of a revision's graphs reads only what the revision committed, so a revision that
+    /// does not build is tried once and then waits, however long, for the next commit.
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_revision_that_does_not_build_is_tried_again_only_after_the_next_commit() {
+        let (schedules, schedule_rx) = watch::channel(0);
+        let (_domains, domain_rx) = watch::channel(0);
+        let (_placements, placement_rx) = watch::channel(0);
+        let shutdown = CancellationToken::new();
+        let task_shutdown = shutdown.clone();
+        let (attempts, mut observed) = mpsc::channel(4);
+        let task = nervix_primitives::task::spawn(async move {
+            RuntimeReconciliation::new(
+                schedule_rx,
+                domain_rx,
+                placement_rx,
+                task_shutdown,
+                nervix_models::NodeOperationalCapabilities::default()
+                    .control_plane
+                    .runtime_state_retry_interval(),
+            )
+            .run(None, (), move |()| {
+                let attempts = attempts.clone();
+                async move {
+                    attempts.send(()).await.assured(
+                        "the test retains the observation receiver until the supervisor joins",
+                    );
+                    (
+                        (),
+                        Err(Report::new(RuntimeError::InstallRegistryView {
+                            revision: 1,
+                        })),
+                    )
+                }
+            })
+            .await;
+        });
+
+        assert_eq!(observed.recv().await, Some(()));
+        advance(Duration::from_secs(60)).await;
+        nervix_primitives::task::yield_now().await;
+        assert!(
+            observed.try_recv().is_err(),
+            "the supervisor tried a revision that does not build again without a commit"
+        );
+        schedules
+            .send(1)
+            .assured("the supervisor retains its schedule receiver until shutdown");
+        assert_eq!(observed.recv().await, Some(()));
         shutdown.cancel();
         task.await
             .assured("the controlled callbacks only use channel endpoints retained by this test");

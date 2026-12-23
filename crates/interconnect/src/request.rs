@@ -463,6 +463,10 @@ pub struct ApplicationProgress {
     /// The latest installation of the incarnation's HTTPS listener, absent until the incarnation
     /// attempted one.
     pub https_listener: Option<HttpsListenerInstallation>,
+    /// The newest runtime revision whose graphs the incarnation could not build, while it has
+    /// prepared no revision since it started. Such an incarnation runs no graph, and building the
+    /// same revision again fails again. Absent once it prepared a revision, for good.
+    pub refused_graphs: Option<u64>,
 }
 
 /// A runtime revision one process incarnation failed to prepare, and why.
@@ -495,6 +499,7 @@ impl ApplicationProgress {
             domain_clock_installed: None,
             runtime_failure: None,
             https_listener: None,
+            refused_graphs: None,
         }
     }
 
@@ -523,14 +528,50 @@ impl ApplicationProgress {
             return false;
         }
         *reached = Some(revision);
-        if let ApplicationProgressPhase::RuntimePrepared = phase
-            && let Some(failure) = &self.runtime_failure
-            && failure.revision <= revision
-        {
-            // Preparing the failed revision, or a later one, ends that failure.
-            self.runtime_failure = None;
+        if let ApplicationProgressPhase::RuntimePrepared = phase {
+            if let Some(failure) = &self.runtime_failure
+                && failure.revision <= revision
+            {
+                // Preparing the failed revision, or a later one, ends that failure.
+                self.runtime_failure = None;
+            }
+            // From its first prepared revision on, the incarnation runs the graphs it built last,
+            // whatever later revision it refuses.
+            self.refused_graphs = None;
         }
         true
+    }
+
+    /// Records that the incarnation could not build the graphs of runtime revision `revision`, and
+    /// answers whether that changed the progress. An incarnation that prepared a revision keeps the
+    /// graphs it built, so its refusal changes nothing, as one of an earlier revision than the one
+    /// already recorded does.
+    pub fn refuse_graphs(&mut self, revision: u64) -> bool {
+        if self.runtime_prepared.is_some() {
+            return false;
+        }
+        if let Some(refused) = self.refused_graphs
+            && refused >= revision
+        {
+            return false;
+        }
+        self.refused_graphs = Some(revision);
+        true
+    }
+
+    /// Whether the incarnation runs no graph because it could not build the committed ones.
+    pub const fn runs_no_graph(&self) -> bool {
+        self.refused_graphs.is_some()
+    }
+
+    /// Whether runtime revision `revision` gives the incarnation nothing to prepare: it could not
+    /// build the graphs of that revision, or of a later one, and runs none. It never runs that
+    /// revision: the first one it can run is later.
+    pub fn runs_nothing_of(&self, revision: u64) -> bool {
+        match self.refused_graphs {
+            Some(refused) => refused >= revision,
+            None => false,
+        }
     }
 
     /// Records that the incarnation failed to prepare runtime revision `revision` for `reason`,
@@ -618,8 +659,9 @@ impl ApplicationProgress {
     }
 
     /// Takes every phase `report`, a later report of the same incarnation, reached beyond this
-    /// progress, its newer runtime failure and its newer HTTPS listener installation, and answers
-    /// whether anything advanced. A report that arrives late moves nothing back.
+    /// progress, its newer runtime failure, its newer HTTPS listener installation and its newer
+    /// refusal of the committed graphs, and answers whether anything advanced. A report that arrives
+    /// late moves nothing back.
     pub fn absorb(&mut self, report: &Self) -> bool {
         let mut advanced = false;
         for phase in [
@@ -645,6 +687,11 @@ impl ApplicationProgress {
         {
             advanced = true;
         }
+        if let Some(refused) = report.refused_graphs
+            && self.refuse_graphs(refused)
+        {
+            advanced = true;
+        }
         advanced
     }
 }
@@ -653,9 +700,9 @@ impl ApplicationProgress {
 /// that record differs from the one the asker holds.
 ///
 /// The node answers at once when its record already differs from `held`, and otherwise holds the
-/// request until its record changes: a phase advances, or a runtime failure or an HTTPS listener
-/// installation is recorded. An asker follows an incarnation by asking again after every answer,
-/// naming the record it was answered.
+/// request until its record changes: a phase advances, or a runtime failure, an HTTPS listener
+/// installation or a refusal of the committed graphs is recorded. An asker follows an incarnation
+/// by asking again after every answer, naming the record it was answered.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ApplicationRevisionRequest {
     /// The record the asker holds for the incarnation the node runs, absent when it holds none.
@@ -2720,6 +2767,7 @@ mod tests {
             domain_clock_installed: Some(2),
             runtime_failure: None,
             https_listener: None,
+            refused_graphs: None,
         };
         assert!(progress.absorb(&late));
         assert_eq!(
@@ -2732,6 +2780,7 @@ mod tests {
                 domain_clock_installed: Some(2),
                 runtime_failure: None,
                 https_listener: None,
+                refused_graphs: None,
             },
             "a report takes every phase it reached further and keeps every phase it reached less"
         );
@@ -2849,6 +2898,54 @@ mod tests {
             held.runtime_failure(),
             None,
             "a later report that prepared the revision ends the failure it held"
+        );
+    }
+
+    #[test]
+    fn an_incarnation_that_refused_the_committed_graphs_runs_none_until_it_prepares_a_revision() {
+        let identity = ClusterNodeIdentity::new(
+            ClusterNodeName::parse("node-c")
+                .assured("the test node name follows the public node-name grammar"),
+            nervix_models::ClusterNodeIncarnation::new(2),
+        );
+        let mut progress = ApplicationProgress::new(identity.clone());
+        assert!(
+            !progress.runs_no_graph() && !progress.runs_nothing_of(0),
+            "an incarnation that has built no revision yet may still build the current one"
+        );
+        assert!(progress.refuse_graphs(5));
+        assert!(
+            !progress.refuse_graphs(5),
+            "refusing the same revision again changes nothing"
+        );
+        assert!(
+            !progress.refuse_graphs(4),
+            "an earlier revision's refusal never replaces a later one"
+        );
+        assert!(progress.runs_no_graph());
+        assert!(progress.runs_nothing_of(4) && progress.runs_nothing_of(5));
+        assert!(
+            !progress.runs_nothing_of(6),
+            "a revision the incarnation has not refused may give it graphs to run"
+        );
+        let refusal = progress.clone();
+
+        let mut held = ApplicationProgress::new(identity);
+        assert!(held.absorb(&refusal), "a held report takes the refusal");
+        assert!(held.runs_nothing_of(5));
+
+        assert!(progress.advance(ApplicationProgressPhase::RuntimePrepared, 6));
+        assert!(!progress.runs_no_graph());
+        assert!(
+            !progress.refuse_graphs(7) && !progress.runs_no_graph(),
+            "an incarnation that built graphs keeps running them when it refuses a later revision"
+        );
+        assert!(held.absorb(&progress));
+        assert!(!held.runs_no_graph());
+        assert!(
+            !held.absorb(&refusal) && !held.runs_no_graph(),
+            "a late report of the refusal does not take back the graphs the incarnation built \
+             since"
         );
     }
 

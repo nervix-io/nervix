@@ -241,6 +241,17 @@ impl ServerProcessCluster {
         Ok(self.member(node)?.resource_store_root())
     }
 
+    /// The consensus database of member `node`, whose exit an earlier step observed.
+    pub(crate) fn exited_consensus_database(&self, node: &str) -> io::Result<std::path::PathBuf> {
+        let member = self.member(node)?;
+        if !member.has_exited() {
+            return Err(io::Error::other(format!(
+                "server process '{node}' holds its database open until it exits"
+            )));
+        }
+        Ok(member.consensus_database())
+    }
+
     pub(crate) fn is_running(&mut self, node: &str) -> io::Result<bool> {
         self.member_mut(node)?.is_running()
     }

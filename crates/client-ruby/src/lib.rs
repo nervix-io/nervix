@@ -22,6 +22,7 @@
 
 mod batches;
 mod clocks;
+mod cluster_status;
 mod command_reports;
 mod endpoints;
 mod entity_labels;
@@ -52,6 +53,7 @@ pub fn register(ruby: &Ruby) -> Result<(), Error> {
     entity_labels::register(ruby, client)?;
     node_inspection::register(ruby, client)?;
     command_reports::register(ruby, client)?;
+    cluster_status::register(ruby, client)?;
     subscriptions::register(ruby, client)?;
     clocks::register(ruby, client)?;
     notices::register(ruby, client)?;

@@ -316,6 +316,8 @@ pub(in crate::application) struct CommandResult {
     pub(in crate::application) drop_report: Option<Box<DropReport>>,
     /// How the stop the command requested ended and what it cut.
     pub(in crate::application) stop_report: Option<Box<StopReport>>,
+    /// What a cluster status says of this node.
+    pub(in crate::application) cluster_status: Option<Box<nervix_models::ClusterStatus>>,
 }
 
 impl CommandResult {
@@ -337,6 +339,7 @@ impl CommandResult {
             restore: None,
             drop_report: None,
             stop_report: None,
+            cluster_status: None,
         }
     }
 

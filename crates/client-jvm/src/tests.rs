@@ -15,6 +15,7 @@ static VM: OnceLock<JavaVM> = OnceLock::new();
 #[path = "../../../tests/common/native_inspection.rs"]
 mod inspection_fixture;
 
+mod cluster_status;
 mod command_reports;
 
 fn inspection_object<'local>(
@@ -165,6 +166,7 @@ fn vm() -> &'static JavaVM {
                 crate::METHODS,
                 crate::batches::METHODS,
                 crate::clocks::METHODS,
+                crate::cluster_status::METHODS,
                 crate::command_reports::METHODS,
                 crate::completion::METHODS,
                 crate::endpoints::METHODS,

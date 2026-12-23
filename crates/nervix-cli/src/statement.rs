@@ -1002,6 +1002,7 @@ mod tests {
             restore: None,
             drop_report: None,
             stop_report: None,
+            cluster_status: None,
         };
         let runner = StatementRunner::for_arguments(Repetition::default());
         assert_eq!(

@@ -239,6 +239,12 @@ revision prepared, so the runtime applicator records the installation in the sam
 revision prepared, or as the failure to prepare it, and one report carries both. An installation of
 a later revision replaces the one held, and a new incarnation starts with none.
 
+Until the incarnation prepares its first revision, the record also keeps the newest runtime revision
+whose graphs it could not build. Such an incarnation
+[runs no graph](./control-plane.md#a-node-that-runs-no-graph). The runtime applicator records it when
+the build is refused. An incarnation that has prepared a revision keeps running its graphs when it
+refuses a later one, so its record never says this again.
+
 The local owner publishes advances through a watch. A node pushes its newest record to its
 observed leader, which retains reports by full incarnation and merges late reports monotonically.
 A barrier combines its own record, the reports its leader received and authenticated revision-query
@@ -298,6 +304,13 @@ An authoritative barrier reads no runtime failure. The HTTPS listener barrier of
 each incarnation's latest listener installation instead: one made for the barrier's revision, or a
 later one, completes the incarnation when it installed and ends the barrier at once with that node
 and its reason when it failed, and an earlier one, or none, leaves the incarnation pending.
+
+A required incarnation that runs no graph, because it could not build the graphs of the barrier's
+runtime revision or of a later one, has nothing to do for that revision, and never runs it. It
+completes a prepared, a ready and an HTTPS listener barrier, so it holds up no change of the nodes
+that run graphs. A revision it has not refused may give it graphs, so a barrier of a later revision
+waits for it until it prepares that revision or refuses it. It applies the authoritative revision
+like any other node, and an authoritative barrier waits for that.
 
 A subscription refused for incomplete runtime readiness uses the same barrier to watch for
 readiness of the revision it checked. A reported failure keeps that node pending until it reaches

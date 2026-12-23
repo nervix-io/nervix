@@ -2082,10 +2082,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/request/__fuzz__/request__progress_properties__bolero_application_progress_messages_round_trip/corpus"
-domain_version = 32
+domain_version = 33
 features = []
 id = "application-progress-wire"
-invariant = "Every current application progress query with the record its asker holds and its answer, progress report with its addressed leader and term, report receipt, and completion-peers query with the term it addresses and the view its follower holds and its answer with its held progress, every record with its HTTPS listener installation, survives the production typed-request payload encoder and decoder."
+invariant = "Every current application progress query with the record its asker holds and its answer, progress report with its addressed leader and term, report receipt, and completion-peers query with the term it addresses and the view its follower holds and its answer with its held progress, every record with its HTTPS listener installation and its refusal of the committed graphs, survives the production typed-request payload encoder and decoder."
 manifest = "Cargo.toml"
 max_input_bytes = 512
 package = "nervix-interconnect"
@@ -2727,10 +2727,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/tests/properties/__fuzz__/tests__properties__replies__bolero_replies_keep_complete_values/corpus"
-domain_version = 56
+domain_version = 57
 features = []
 id = "client-replies"
-invariant = "Every current reply family decodes to the complete original typed value, including dispositions, typed subscribe and clock attach refusals, every producer, consumer and subscription open refusal with each refusal recovery, diagnostics, metadata, typed label owners, drop and stop reports of every kind, every DESCRIBE record with each unit result and its optional resident memory, owner, lines and parametrizer movement totals, every WASM state record with complete checkpoint, reset, recovery and guest-state description facts, continuation and pinned binding, and client I/O, a producer's credit granted or not granted with its typed refusal included."
+invariant = "Every current reply family decodes to the complete original typed value, including dispositions, typed subscribe and clock attach refusals, every producer, consumer and subscription open refusal with each refusal recovery, diagnostics, metadata, typed label owners, drop and stop reports of every kind, the loaded and refused graphs of a cluster status, every DESCRIBE record with each unit result and its optional resident memory, owner, lines and parametrizer movement totals, every WASM state record with complete checkpoint, reset, recovery and guest-state description facts, continuation and pinned binding, and client I/O, a producer's credit granted or not granted with its typed refusal included."
 manifest = "Cargo.toml"
 max_input_bytes = 4096
 package = "nervix-client-wire"
@@ -2757,7 +2757,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/tests/properties/__fuzz__/tests__properties__streams__bolero_stream_frames_keep_values_and_chunk_ownership/corpus"
-domain_version = 36
+domain_version = 37
 features = []
 id = "client-streams"
 invariant = "Every upload, restore and backup stream root preserves complete typed values and retained chunk ownership."
@@ -7567,6 +7567,21 @@ package = "nervix-client-wire"
 random_iterations = 256
 source = "crates/client-wire/src/command_reports/tests.rs"
 test = "command_reports::tests::bolero_command_reports_keep_every_entity_kind_count_node_and_request"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/client-wire/src/cluster_status/__fuzz__/cluster_status__tests__bolero_a_cluster_status_keeps_every_revision_domain_and_reason/corpus"
+domain_version = 1
+features = []
+id = "client-wire-cluster-status"
+invariant = "A typed command outcome preserves the node a cluster status describes, its loaded revision with every bit or its absence, and a refusal's revision, domain and reason text or its absence, beside each other or alone."
+manifest = "Cargo.toml"
+max_input_bytes = 512
+package = "nervix-client-wire"
+random_iterations = 256
+source = "crates/client-wire/src/cluster_status/tests.rs"
+test = "cluster_status::tests::bolero_a_cluster_status_keeps_every_revision_domain_and_reason"
 test_target = "lib"
 
 [[target]]

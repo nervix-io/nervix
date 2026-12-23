@@ -210,6 +210,7 @@ checks = [
   "application::backup::retained::shuttle_tests::shuttle_a_lost_client_releases_its_hold_exactly_once",
   "application::backup::retained::shuttle_tests::shuttle_concurrent_downloads_collect_an_archive_exactly_once",
   "application::completion::progress::shuttle_tests::shuttle_a_barrier_that_observes_before_it_reads_sees_every_racing_report_and_advance",
+  "application::completion::progress::shuttle_tests::shuttle_a_late_refusal_never_hides_the_graphs_an_incarnation_prepared_since",
   "application::completion::progress::shuttle_tests::shuttle_racing_reports_of_one_incarnation_keep_its_newest_progress",
   "application::completion::progress::shuttle_tests::shuttle_a_held_record_answer_sees_an_advance_that_races_it",
   "application::completion::progress::shuttle_tests::shuttle_an_owed_report_reaches_the_leader_once_after_its_link_returns",

@@ -410,6 +410,15 @@ public final class VocabularyTests {
         assertEquals(Nervix.StopEnding.ENFORCED_BY_OPERATOR, stop.ending());
         assertEquals("reference", stop.enforcingRequest());
         assertEquals(List.of(stopped, missing), stop.nodes());
+        var refused = new Nervix.RefusedGraphs(43, "orders", "relay 'paid' names no schema");
+        assertEquals(43, refused.revision());
+        assertEquals("orders", refused.domain());
+        assertEquals("relay 'paid' names no schema", refused.reason());
+        var status = new Nervix.ClusterStatus("node-3", null, refused, "{}");
+        assertEquals("node-3", status.node());
+        assertNull(status.loadedRevision());
+        assertEquals(refused, status.refused());
+        assertEquals("{}", status.json());
         var mapping = new Nervix.PacedClock(1, 100, 10, 1000, 2000, 2.0);
         assertEquals(1, mapping.generation());
         assertEquals(100, mapping.periodNanos());

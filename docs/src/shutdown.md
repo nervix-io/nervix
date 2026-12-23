@@ -2125,7 +2125,8 @@ their roots resolved to. See
 [Metrics And Observability](./metrics-and-observability.md).
 
 The health endpoints do not describe shutdown. `/livez` answers while the process is alive, and
-`/readyz` reports whether the node currently knows a leader. Neither turns negative when the node
+`/readyz` reports whether the node has loaded the committed graphs since it started and currently
+knows a leader. Neither turns negative when the node
 starts terminating, so an orchestrator that removes endpoints on readiness failure will not remove a
 stopping node on that signal alone. Closing the public listeners in the stop-admission phase is what
 ends client traffic.

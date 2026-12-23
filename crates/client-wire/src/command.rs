@@ -356,6 +356,8 @@ pub struct CommandOutcome {
     pub drop_report: Option<Box<DropReport>>,
     /// How the stop a STOP requested ended and what it cut.
     pub stop_report: Option<Box<StopReport>>,
+    /// What `SHOW CLUSTER STATUS` says of the node that answered it.
+    pub cluster_status: Option<Box<nervix_models::ClusterStatus>>,
 }
 
 impl CommandOutcome {
@@ -434,6 +436,10 @@ impl CommandOutcome {
             None => None,
         };
         let reports = encode_command_reports(encoder, self)?;
+        let cluster_status = match &self.cluster_status {
+            Some(status) => Some(crate::cluster_status::encode(status, encoder)?),
+            None => None,
+        };
         Ok(wire::CommandOutcome::create(
             encoder.fbb(),
             &wire::CommandOutcomeArgs {
@@ -455,6 +461,7 @@ impl CommandOutcome {
                 restore,
                 drop_report: reports.drop_report,
                 stop_report: reports.stop_report,
+                cluster_status,
             },
         ))
     }
@@ -534,6 +541,10 @@ impl CommandOutcome {
             None => None,
         };
         let reports = decode_command_reports(decoder, outcome)?;
+        let cluster_status = match outcome.cluster_status() {
+            Some(status) => Some(Box::new(crate::cluster_status::decode(decoder, status)?)),
+            None => None,
+        };
         Ok(Self {
             execution_reference,
             origin,
@@ -552,6 +563,7 @@ impl CommandOutcome {
             restore,
             drop_report: reports.drop_report,
             stop_report: reports.stop_report,
+            cluster_status,
         })
     }
 }

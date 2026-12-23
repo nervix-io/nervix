@@ -28,6 +28,10 @@ use crate::cluster::RunEvidence;
 /// A member counts until its recorded run is recorded lost and this node's latest probe of it
 /// failed too. A verdict this node's probes do not bear out, such as one a new leader finds, moves
 /// nothing: it is withdrawn, or the probes come to bear it out.
+///
+/// A member whose run could not build the committed graphs, and so runs none, does not count either
+/// while another voter does: it answers and votes, and runs none of the work it owns. When no voter
+/// runs graphs, nothing could take that work, so every member keeps its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::application) struct MemberRuns {
     runs: BTreeMap<ClusterNodeName, MemberRun>,
@@ -66,6 +70,20 @@ impl MemberRuns {
         topology: &ScheduleTopologyInputs,
         evidence: &RunEvidence,
     ) -> Self {
+        let mut runs = Self::answering(topology, evidence);
+        let another_voter_runs_graphs = runs
+            .runs
+            .values()
+            .any(|run| run.voter && !evidence.runs_no_graph(&run.identity));
+        if another_voter_runs_graphs {
+            runs.runs
+                .retain(|_, run| !evidence.runs_no_graph(&run.identity));
+        }
+        runs
+    }
+
+    /// The members that are not lost, whether or not they run graphs.
+    fn answering(topology: &ScheduleTopologyInputs, evidence: &RunEvidence) -> Self {
         let voters = topology.voters().iter().collect::<BTreeSet<_>>();
         let cordoned = topology.cordoned().iter().collect::<BTreeSet<_>>();
         let lost = topology
@@ -219,12 +237,36 @@ impl MemberRuns {
 }
 
 impl SessionServiceImpl {
-    /// The member runs placement counts on now, as this node's applied state and its own probes
-    /// have them.
+    /// The member runs placement counts on now, as this node's applied state, its own probes and
+    /// the progress the runs reported to it have them.
     pub(in crate::application) async fn member_runs(&self) -> MemberRuns {
         let topology = self.inner.consensus.schedule_topology();
-        let evidence = self.inner.cluster.run_evidence().await;
+        let evidence = self.run_evidence().await;
         MemberRuns::of(&topology, &evidence)
+    }
+
+    /// What this node knows first-hand of the members' runs, with the ones that run no graph.
+    pub(in crate::application) async fn run_evidence(&self) -> RunEvidence {
+        let without_graphs = self.incarnations_without_graphs();
+        self.inner
+            .cluster
+            .run_evidence()
+            .await
+            .with_runs_without_graphs(without_graphs)
+    }
+
+    /// The incarnations that run no graph because they could not build the committed ones, as this
+    /// node knows while it leads. A node that does not lead knows of itself alone.
+    pub(in crate::application) fn incarnations_without_graphs(
+        &self,
+    ) -> BTreeSet<ClusterNodeIdentity> {
+        let term = match self.inner.consensus.current_leader_tenure() {
+            Some(tenure) => tenure.term(),
+            None => return BTreeSet::new(),
+        };
+        self.inner
+            .application_progress
+            .incarnations_without_graphs(term)
     }
 }
 
@@ -375,6 +417,54 @@ mod tests {
                 "a run recorded lost takes no new work: {answers:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_run_without_graphs_counts_only_while_no_other_voter_runs_any() {
+        let topology = topology();
+        let answering = evidence(&topology, &[answered("node-2", 1), answered("node-3", 1)]);
+        let refusing = answering
+            .clone()
+            .with_runs_without_graphs(BTreeSet::from([run("node-3", 1)]));
+        let runs = MemberRuns::of(&topology, &refusing);
+        assert_eq!(names(runs.members()), ["node-1", "node-2"]);
+        assert_eq!(names(runs.voters()), ["node-1", "node-2"]);
+        assert_eq!(names(runs.candidates()), ["node-1", "node-2"]);
+        assert!(
+            !runs
+                .current_records(&topology)
+                .contains_key(&node("node-3"))
+        );
+
+        let earlier_run = answering
+            .clone()
+            .with_runs_without_graphs(BTreeSet::from([run("node-3", 0)]));
+        assert_eq!(
+            MemberRuns::of(&topology, &earlier_run),
+            MemberRuns::of(&topology, &answering),
+            "an earlier run's refusal says nothing about the run that answers now"
+        );
+
+        let every_run = ["node-1", "node-2", "node-3"].map(|name| run(name, 1));
+        let nobody = answering
+            .clone()
+            .with_runs_without_graphs(BTreeSet::from(every_run));
+        assert_eq!(
+            MemberRuns::of(&topology, &nobody),
+            MemberRuns::of(&topology, &answering),
+            "work no other voter could take stays with its owners"
+        );
+
+        let with_learner = topology.with_learner(node("node-4"));
+        let only_a_learner_runs_graphs = evidence(&with_learner, &[answered("node-4", 5)])
+            .with_runs_without_graphs(BTreeSet::from(
+                ["node-1", "node-2", "node-3"].map(|name| run(name, 1)),
+            ));
+        assert_eq!(
+            names(MemberRuns::of(&with_learner, &only_a_learner_runs_graphs).voters()),
+            ["node-1", "node-2", "node-3"],
+            "a learner takes no work, so it does not take over a voter's"
+        );
     }
 
     #[test]

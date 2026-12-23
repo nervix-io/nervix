@@ -2445,6 +2445,42 @@ impl crate::ConsensusTestProbe {
         path: &std::path::Path,
         edit: impl FnOnce(&mut crate::LicensingRecord),
     ) -> io::Result<()> {
+        Self::rewrite_stopped_state(path, |state| {
+            let mut record = read_key::<crate::LicensingRecord>(state, KEY_LICENSING)?
+                .ok_or_else(|| io::Error::other("current licensing singleton is absent"))?;
+            edit(&mut record);
+            Self::put_stopped_record(state, KEY_LICENSING, &record)
+        })
+    }
+
+    /// Edit the committed Models of `domain` only while the scenario owns a stopped database, as
+    /// a server with other validation rules would have committed them. The record keeps its
+    /// generation, so the node differs from its peers in nothing but the edited Models. The harness
+    /// calls this from its bounded off-runner inspection owner.
+    pub fn rewrite_stopped_domain_models(
+        path: &std::path::Path,
+        domain: &nervix_models::DomainName,
+        edit: impl FnOnce(&mut nervix_models::DomainSchedule),
+    ) -> io::Result<()> {
+        Self::rewrite_stopped_state(path, |state| {
+            let key = ScheduleRecords::stored_models_key(domain)?;
+            let mut record = read_key::<crate::schedule_records::ModelsRecord>(state, &key)?
+                .ok_or_else(|| io::Error::other("the domain never had committed Models"))?;
+            let schedule = record
+                .schedule
+                .as_mut()
+                .ok_or_else(|| io::Error::other("the domain has no committed Models"))?;
+            edit(schedule);
+            Self::put_stopped_record(state, &key, &record)
+        })
+    }
+
+    /// Opens the state machine of a stopped node's database for `rewrite`, and synchronizes what
+    /// it wrote.
+    fn rewrite_stopped_state(
+        path: &std::path::Path,
+        rewrite: impl FnOnce(&Keyspace) -> io::Result<()>,
+    ) -> io::Result<()> {
         let database = Database::builder(path).open().map_err(io::Error::other)?;
         if !database
             .list_keyspace_names()
@@ -2458,20 +2494,23 @@ impl crate::ConsensusTestProbe {
         let state = database
             .keyspace(KEYSPACE_STATE_MACHINE, KeyspaceCreateOptions::default)
             .map_err(io::Error::other)?;
-        let mut record = read_key::<crate::LicensingRecord>(&state, KEY_LICENSING)?
-            .ok_or_else(|| io::Error::other("current licensing singleton is absent"))?;
-        edit(&mut record);
+        rewrite(&state)?;
+        database
+            .persist(fjall::PersistMode::SyncAll)
+            .map_err(io::Error::other)
+    }
+
+    fn put_stopped_record(
+        state: &Keyspace,
+        key: &[u8],
+        record: &impl crate::durable_batch::StorageEncode,
+    ) -> io::Result<()> {
         let encoded = DurableBatch::encode(
-            &record,
+            record,
             nervix_execution::OperationLimits::default()
                 .command_bytes
                 .as_u64(),
         )?;
-        state
-            .insert(KEY_LICENSING, encoded)
-            .map_err(io::Error::other)?;
-        database
-            .persist(fjall::PersistMode::SyncAll)
-            .map_err(io::Error::other)
+        state.insert(key, encoded).map_err(io::Error::other)
     }
 }

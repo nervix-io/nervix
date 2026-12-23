@@ -706,6 +706,13 @@ impl Outcome {
     }
 
     #[getter]
+    fn cluster_status(&self) -> Option<crate::cluster_status::ClusterStatus> {
+        self.outcome
+            .cluster_status()
+            .map(crate::cluster_status::ClusterStatus::new)
+    }
+
+    #[getter]
     fn entity_labels(&self) -> Option<crate::entity_labels::EntityLabelsInspection> {
         self.outcome
             .entity_labels()

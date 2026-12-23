@@ -2124,8 +2124,8 @@ record against consensus as it catches up.
 Public session and observability listeners start before live-policy discovery. `SHOW CLUSTER
 STATUS` and `DESCRIBE CLUSTER` remain available while an isolated returning node waits; status
 reports `node.initialization=initializing` until initialization completes, then `ready`. Liveness
-and metrics remain available, while `/readyz` returns 503 until initialization finishes and a
-leader is known. Policy-dependent commands, session attachments, resource transfers and configured
+and metrics remain available, while `/readyz` returns 503 until initialization finishes, a
+leader is known and the node has [loaded the committed graphs](control-plane.md#the-registry-view). Policy-dependent commands, session attachments, resource transfers and configured
 HTTP intake refuse work until the live publication is known, the local committed record has caught
 up, and initialization has registered its owners. No stale local record supplies startup policy. A durable command retains its execution reference and receives a nonterminal `OutcomeUnknown(NotYetAuthoritative)` during this wait, so reconnecting cannot turn an earlier committed result into a failure.
 Discovery waits for a live publication or the first stop request, including a typed join refusal;

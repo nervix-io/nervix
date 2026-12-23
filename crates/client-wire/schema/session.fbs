@@ -1972,6 +1972,26 @@ table NodeInspectionRow {
 }
 table NodeInspection { nodes: [NodeInspectionRow] (required); }
 
+/// A committed runtime revision whose graphs a node could not load.
+table RefusedGraphs {
+  revision: ulong = null;
+  /// The first domain, in name order, whose entities do not build into a graph on the node.
+  domain: string (required);
+  /// Why they do not, as the node describes it. Display text only.
+  reason: string (required);
+}
+/// The committed graphs a node loaded since it started.
+table NodeGraphs {
+  /// The runtime revision whose graphs the node loaded last. Absent until it loads its first
+  /// ones: the node runs no graph.
+  loaded_revision: ulong = null;
+  /// The newest revision whose graphs the node could not load. Absent once it loaded the graphs of
+  /// that revision or of a later one.
+  refused: RefusedGraphs;
+}
+/// What a cluster status says of the node that answered it.
+table ClusterStatus { node: string (required); graphs: NodeGraphs (required); }
+
 // An exact metadata read under its captured committed acceptance policy.
 table LabelEntry { key: string (required); value: string (required); }
 table EntityLabelLimits { count: ulong; key_bytes: ulong; value_bytes: ulong; bytes: ulong; }
@@ -2177,6 +2197,8 @@ table CommandOutcome {
   drop_report: DropReport;
   /// Present when the command was a STOP whose stop ended. The message renders it too.
   stop_report: StopReport;
+  /// Present when the command was SHOW CLUSTER STATUS. The message renders it too.
+  cluster_status: ClusterStatus;
 }
 
 table TransactionAttached {

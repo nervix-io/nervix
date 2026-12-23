@@ -33,6 +33,8 @@ use generated::nervix::session as wire;
 
 mod backup;
 mod choice;
+mod cluster_status;
+pub use cluster_status::cluster_status_json;
 mod codec;
 mod command;
 mod command_reports;

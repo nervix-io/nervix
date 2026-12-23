@@ -131,6 +131,19 @@ node, each live node's held memory and the committed record data. Close the hand
 {{#include ../../tests/client_conformance/java/suite/cluster/InspectionTests.java:node_inspection}}
 ```
 
+### Read The Cluster Status
+
+`outcome.clusterStatus()` returns a `ClusterStatus` record after `SHOW CLUSTER STATUS`, and `null`
+otherwise. It describes the `node()` that answered. `loadedRevision()` is `null` while that node has
+loaded no committed graph since it started and runs none. `refused()` is a `RefusedGraphs` record
+while a newer revision does not build on the node, with its `revision()`, the `domain()` and the
+`reason()`. `json()` is one lossless document of the same facts. The records are copies, so they
+outlive the outcome, and a revision keeps unsigned bits.
+
+```java
+{{#include ../../tests/client_conformance/java/suite/cluster/InspectionTests.java:cluster_status}}
+```
+
 ### Read Drop And Stop Reports
 
 `outcome.dropReport()` returns a `DropReport` record after a `DROP`, or the `COMMIT` of a transaction,

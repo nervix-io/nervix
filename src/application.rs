@@ -112,7 +112,7 @@ use nervix_primitives::{
     time::sleep,
 };
 use node_loss::NodeLossJudge;
-use observability_http::serve_observability_http;
+use observability_http::{ObservedNode, serve_observability_http};
 use partition_topology::run_partition_topology_watchers;
 use public_listener::PublicListener;
 use session::grpc::SessionGrpcService;
@@ -951,7 +951,6 @@ impl Application {
         #[cfg(feature = "testing")]
         let scheduler_mode = runtime.scheduler_mode();
 
-        let cluster_for_reconcile = cluster.clone();
         #[cfg(feature = "testing")]
         let fault_injection_for_reconcile = fault_injection.clone();
         let consensus_for_reconcile = consensus.proposer();
@@ -1271,9 +1270,12 @@ impl Application {
             listener_shutdown.clone(),
         );
         let observability_server = serve_observability_http(
-            consensus.observer(),
-            service.inner.initialization.clone(),
-            runtime.clone(),
+            ObservedNode {
+                consensus: consensus.observer(),
+                initialization: service.inner.initialization.clone(),
+                runtime_admission: service.inner.runtime_admission.clone(),
+                runtime: runtime.clone(),
+            },
             observability_listener,
             listener_shutdown.clone(),
         );
@@ -1567,14 +1569,19 @@ impl Application {
                             .map(|transaction| transaction.domain)
                             .collect::<HashSet<_>>();
                         let topology = automatic_schedule_input.topology();
-                        let run_evidence = cluster_for_reconcile.run_evidence().await;
+                        let run_evidence = service_for_reconcile.run_evidence().await;
                         let member_runs = MemberRuns::of(topology, &run_evidence);
                         #[cfg(feature = "testing")]
                         {
                             fault_injection_for_reconcile
                                 .pause_relayed_voter_scheduling_if_armed(
                                     consensus_for_reconcile.local_node_id(),
-                                    &cluster_for_reconcile.gossip_state().await.dead_node_ids,
+                                    &service_for_reconcile
+                                        .inner
+                                        .cluster
+                                        .gossip_state()
+                                        .await
+                                        .dead_node_ids,
                                 )
                                 .await;
                             if MemberRuns::every_voter_is_judged(topology, &run_evidence) {
