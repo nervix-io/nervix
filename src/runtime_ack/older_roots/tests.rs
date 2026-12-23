@@ -136,7 +136,7 @@ async fn an_older_root_counts_until_its_source_confirmed_it() {
     older.ack_success();
     let (newer, mut newer_confirming) = ingestor.begin_confirmed();
     newer.ack_success();
-    assert_eq!(ingestor.roots.confirming(), 2);
+    assert_eq!(ingestor.roots.confirmations().confirming, 2);
     assert_eq!(
         newer_confirming.wait_for_progress().await,
         crate::runtime_ack::AckProgress::Complete(AckOutcome::Ack)
@@ -153,7 +153,7 @@ async fn an_older_root_counts_until_its_source_confirmed_it() {
     );
     drop(confirming);
     wait.await;
-    assert_eq!(ingestor.roots.confirming(), 0);
+    assert_eq!(ingestor.roots.confirmations().confirming, 0);
     ingestor.assert_counts(0, 0);
 }
 

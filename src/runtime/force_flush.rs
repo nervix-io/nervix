@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use nervix_primitives::sync::{Arc, atomic::AtomicU8, blocking::Mutex, watch};
 
 use super::*;
-use crate::runtime_ack::{RootCounts, older_roots::OlderRootsWaits};
+use crate::runtime_ack::older_roots::OlderRootsWaits;
 
 #[derive(Debug)]
 struct ForceFlushParticipantState {

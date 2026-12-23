@@ -85,8 +85,9 @@ enum TrackerRelease {
     /// As the root resolves.
     AtResolution,
     /// Once the completion that observed the resolution drops, so that the root's owner confirms
-    /// the outcome outside the tree, such as a source whose transport answers an acknowledgement,
-    /// before drains and ownership handoffs stop waiting for the root.
+    /// the outcome outside the tree, such as a source whose transport answers an acknowledgement
+    /// or a received row whose outcome the node that forwarded it takes, before drains and
+    /// ownership handoffs stop waiting for the root.
     AfterConfirmation,
 }
 
@@ -95,7 +96,7 @@ enum TrackerRelease {
 /// it resolved, until this drops.
 #[derive(Debug)]
 struct AckConfirmation {
-    counts: RootCounts,
+    root: AckHandle,
     /// Whether the root still held an active share, which ownership handoffs wait for, as it
     /// resolved. A root that resolved while all its pending shares were parked held none.
     ownership_handoff: bool,
@@ -129,9 +130,8 @@ pub struct AckRootTracker {
     outstanding: DrainCount,
     ownership_handoff_outstanding: DrainCount,
     /// The confirmed roots among `outstanding` that resolved and wait for their owner to confirm
-    /// the outcome outside the tree, such as a source's transport answering an acknowledgement. A
-    /// saving node registers with it to wake as the last confirmation ends.
-    confirming: DrainCount,
+    /// the outcome outside the tree.
+    confirmations: AckConfirmations,
     /// Where a wait for the roots counted at one moment registers. The tasks of the ingestor that
     /// begins the roots keep a reference of their own beside this tracker's.
     older_roots: Arc<OlderRootsWaits>,
@@ -140,7 +140,7 @@ pub struct AckRootTracker {
 /// Where one root counts from its beginning until it is released.
 ///
 /// Every record begins a root, so a root holds its trackers in place, with no allocation for them.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) enum RootCounts {
     /// Nothing but the root's completion waits for it.
     Untracked,
@@ -157,6 +157,26 @@ pub(crate) enum RootCounts {
         domain: Arc<AckRootTracker>,
         ingestor: Arc<JoinedRoots>,
     },
+}
+
+/// How many confirmed roots of one tracker resolved, and how many of those their owner confirmed.
+///
+/// Both totals only rise, so a reading tells more than how many confirmations are under way: two
+/// readings that count the same resolutions had no root resolve between them.
+#[derive(Debug, Default)]
+struct AckConfirmations {
+    resolved: AtomicU64,
+    /// A stopping domain and a saving node register with it to wake as a confirmation ends.
+    confirmed: DrainCount,
+}
+
+/// What one reading of a tracker's confirmed roots found.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AckConfirmationReading {
+    /// The roots that resolved and whose owner had yet to confirm the outcome.
+    pub(crate) confirming: u64,
+    /// Every root that ever resolved under the tracker and waited for its owner.
+    pub(crate) resolved: u64,
 }
 
 /// Parks the acknowledgement shares of some sets for as long as it lives.
@@ -406,6 +426,34 @@ impl AckHandoffTracking {
 // it would read back as a completed root.
 const _: () = assert!(AckHandoffTracking::MAX_ACTIVE_SHARES < AckHandoffTracking::COMPLETE);
 
+impl AckConfirmations {
+    /// Counts a root that resolves, before its owner can observe the resolution.
+    fn resolve(&self) {
+        self.resolved.fetch_add(1, Ordering::Release);
+    }
+
+    /// Counts the end of one confirmation, which releases the resolution before it to the reader
+    /// that counts this end.
+    fn confirm(&self) {
+        self.confirmed.hand_on(Ordering::Release);
+    }
+
+    /// Reads both totals, the confirmed one first. A root confirmed after that read still counts
+    /// as confirming, and the resolution of one confirmed before it shows in the read that follows.
+    fn read(&self) -> AckConfirmationReading {
+        let confirmed = self.confirmed.load_sequence(Ordering::Acquire);
+        let resolved = self.resolved.load(Ordering::Acquire);
+        let confirming = resolved.checked_sub(confirmed).verified(
+            "a root resolves before its owner confirms it, and the confirmed total is read first, \
+             so the resolved total read after it covers every root it counts",
+        );
+        AckConfirmationReading {
+            confirming,
+            resolved,
+        }
+    }
+}
+
 impl AckRootTracker {
     /// The roots this tracker still waits for, read by read-modify-write.
     ///
@@ -433,18 +481,22 @@ impl AckRootTracker {
             &self.outstanding
         }
     }
-    /// The confirmed roots that resolved and whose owner is still confirming the outcome, read by
-    /// read-modify-write for the reason [`Self::outstanding`] gives. A root counts here from the
-    /// moment it resolves, before its owner observes the resolution, until the owner drops its
-    /// completion, so a reader never misses a confirmation that its root's resolution started.
-    pub fn confirming(&self) -> usize {
-        self.confirming.read()
+
+    /// The confirmed roots that resolved and whose owner is still confirming the outcome, and how
+    /// many ever resolved.
+    ///
+    /// A root counts as confirming from the moment it resolves, before its owner observes the
+    /// resolution, until the owner drops its completion. Whatever holds a root's last share counts
+    /// it as work until it answered it, and lets go of that count by read-modify-write, so a
+    /// reader that found that holder at rest before this reading finds the resolution in it.
+    pub(crate) fn confirmations(&self) -> AckConfirmationReading {
+        self.confirmations.read()
     }
 
-    /// The count of [`Self::confirming`], which a saving node registers with to wake when a
-    /// confirmation ends.
-    pub(crate) fn confirming_count(&self) -> &DrainCount {
-        &self.confirming
+    /// The count that rises as a confirmation ends, which whoever waits for the confirmations
+    /// registers with.
+    pub(crate) fn confirmed_count(&self) -> &DrainCount {
+        &self.confirmations.confirmed
     }
 
     /// Where a wait for the roots this tracker counts registers, for the tasks that begin them.
@@ -473,12 +525,13 @@ impl AckRootTracker {
         self.release_from(&self.outstanding);
     }
 
+    /// Counts a root that resolved and waits for its owner to confirm the outcome.
     fn begin_confirming(&self) {
-        self.confirming.add(1);
+        self.confirmations.resolve();
     }
 
     fn end_confirming(&self) {
-        self.confirming.subtract(1);
+        self.confirmations.confirm();
     }
 
     /// Takes one root off `count`, one of this tracker's, and wakes the drains that observe it and
@@ -786,7 +839,7 @@ impl AckHandle {
             TrackerRelease::AfterConfirmation => {
                 self.0.counts.begin_confirming();
                 Some(AckConfirmation {
-                    counts: self.0.counts.clone(),
+                    root: self.clone(),
                     ownership_handoff: held_for_ownership_handoff,
                 })
             }
@@ -932,11 +985,12 @@ impl AckHandle {
 
 impl Drop for AckConfirmation {
     fn drop(&mut self) {
-        self.counts.end_confirming();
+        let counts = &self.root.0.counts;
+        counts.end_confirming();
         if self.ownership_handoff {
-            self.counts.idle();
+            counts.idle();
         }
-        self.counts.finish();
+        counts.finish();
     }
 }
 
@@ -1231,7 +1285,7 @@ mod tests {
 
         for tracker in [&domain, &ingestor] {
             assert_eq!(
-                tracker.confirming(),
+                tracker.confirmations().confirming,
                 0,
                 "an unresolved root confirms nothing yet"
             );
@@ -1240,7 +1294,7 @@ mod tests {
         attached.ack_success();
         for tracker in [&domain, &ingestor] {
             assert_eq!(
-                tracker.confirming(),
+                tracker.confirmations().confirming,
                 1,
                 "a root counts as confirming as it resolves, before its owner observes it"
             );
@@ -1252,14 +1306,14 @@ mod tests {
         for tracker in [&domain, &ingestor] {
             assert_eq!(tracker.outstanding(), 1);
             assert_eq!(tracker.outstanding_for_ownership_handoff(), 1);
-            assert_eq!(tracker.confirming(), 1);
+            assert_eq!(tracker.confirmations().confirming, 1);
         }
 
         drop(completion);
         for tracker in [&domain, &ingestor] {
             assert_eq!(tracker.outstanding(), 0);
             assert_eq!(tracker.outstanding_for_ownership_handoff(), 0);
-            assert_eq!(tracker.confirming(), 0);
+            assert_eq!(tracker.confirmations().confirming, 0);
         }
     }
 
@@ -1274,7 +1328,7 @@ mod tests {
 
         assert_eq!(tracker.outstanding(), 0);
         assert_eq!(tracker.outstanding_for_ownership_handoff(), 0);
-        assert_eq!(tracker.confirming(), 0);
+        assert_eq!(tracker.confirmations().confirming, 0);
     }
 
     #[nervix_primitives::test]
@@ -1499,6 +1553,9 @@ mod tests {
         assert_eq!(completion.wait_for_progress().await, AckProgress::Alive);
     }
 }
+
+#[cfg(all(test, feature = "loom"))]
+mod loom_models;
 
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_tests {
@@ -2180,7 +2237,7 @@ mod shuttle_tests {
                                     "a resolved root its owner has not confirmed stays counted"
                                 );
                                 assert_eq!(
-                                    domain.confirming(),
+                                    domain.confirmations().confirming,
                                     1,
                                     "a resolved root its owner has not confirmed is confirming"
                                 );
@@ -2201,7 +2258,7 @@ mod shuttle_tests {
                 for tracker in [&domain, &ingestor] {
                     assert_eq!(tracker.outstanding(), 0);
                     assert_eq!(tracker.outstanding_for_ownership_handoff(), 0);
-                    assert_eq!(tracker.confirming(), 0);
+                    assert_eq!(tracker.confirmations().confirming, 0);
                 }
             },
             None,
