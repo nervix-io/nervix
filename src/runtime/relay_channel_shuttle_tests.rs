@@ -392,13 +392,9 @@ fn canceled_dispatch_releases_its_fence_permit(deadline: Instant) {
 
         nervix_primitives::task::yield_now().await;
         dispatcher.abort();
-        let Err(cancellation) = dispatcher.await else {
+        let Err(nervix_primitives::task::Cancelled) = dispatcher.await else {
             panic!("a dispatch that holds its permit forever completes only by cancellation");
         };
-        assert!(
-            cancellation.is_cancelled(),
-            "the aborted dispatch ends by cancellation"
-        );
         fence
             .await
             .assured("a check task that panics fails the execution before its join returns");

@@ -1368,7 +1368,9 @@ fn a_timer_racing_the_freeze_leaves_no_batch_at_a_frozen_junction(deadline: Inst
             "the second junction froze before it took in what the timer released"
         );
         reader.abort();
-        drop(reader.await);
+        match reader.await {
+            Ok(_) | Err(nervix_primitives::task::Cancelled) => {}
+        }
     });
 }
 

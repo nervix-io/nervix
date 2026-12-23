@@ -44,7 +44,9 @@ use super::{
 /// Why a materialized relay unit's state task did not stop cleanly.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub(super) enum RelayStateTaskStopError {
-    #[error("relay state task failed")]
+    /// The task was cancelled before it ended. Its panic is never a stop's outcome: it ends the
+    /// process.
+    #[error("relay state task was cancelled before it ended")]
     Join,
     #[error(
         "relay state task was still finishing the work it holds when the limit of its stop \
@@ -115,7 +117,9 @@ impl RelayStateTask {
                 return Err(Report::new(RelayStateTaskStopError::LimitPassed));
             }
         };
-        joined.map_err(|error| Report::new(error).change_context(RelayStateTaskStopError::Join))
+        joined.map_err(|cancelled| {
+            Report::new(cancelled).change_context(RelayStateTaskStopError::Join)
+        })
     }
 }
 

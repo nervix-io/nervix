@@ -258,8 +258,6 @@ pub(in crate::application) enum TransactionCommitError {
     RecoverQuiescence { id: String },
     #[error("transaction '{id}' planning inputs changed: {reason}")]
     PlanningInputsChanged { id: String, reason: String },
-    #[error("transaction '{id}' commit task failed")]
-    TaskJoin { id: String },
     #[error("failed to prepare the complete commit plan for transaction '{id}'")]
     PreparePlan { id: String },
     #[error("failed to archive the complete commit report for transaction '{id}'")]
@@ -1720,13 +1718,15 @@ impl SessionServiceImpl {
                         }
                     })
                     .await;
+                // The node began turning off before the commit task finished, or its runtime
+                // ended the task as it shut down. The task's panic ends the process.
                 match commit {
                     Ok(Some(result)) => result,
-                    Ok(None) => Err(Report::new(TransactionCommitError::ShutdownCancelled {
-                        id: id.clone(),
-                    })),
-                    Err(error) => Err(Report::new(error)
-                        .change_context(TransactionCommitError::TaskJoin { id: id.clone() })),
+                    Ok(None) | Err(nervix_primitives::task::Cancelled) => {
+                        Err(Report::new(TransactionCommitError::ShutdownCancelled {
+                            id: id.clone(),
+                        }))
+                    }
                 }
             }
         };
@@ -2535,8 +2535,7 @@ impl SessionServiceImpl {
                         error!(
                             transaction_id = id,
                             error = %format_args!("{error:#}"),
-                            "failed to expire inactive Plexus transaction; not retried until a \
-                             later tenure or a restart"
+                            "failed to expire inactive Plexus transaction"
                         );
                     } else {
                         warn!(
@@ -2572,8 +2571,7 @@ impl SessionServiceImpl {
                 if failure.is_fatal() {
                     error!(
                         error = %format_args!("{error:#}"),
-                        "failed to remove expired transaction tombstones; not retried until a \
-                         later tenure or a restart"
+                        "failed to remove expired transaction tombstones"
                     );
                 } else {
                     warn!(error = %format_args!("{error:#}"), "failed to remove expired transaction tombstones");
@@ -2647,8 +2645,7 @@ impl SessionServiceImpl {
                     error!(
                         transaction_id = id,
                         error = %format_args!("{error:#}"),
-                        "failed to resume replicated Plexus commit; not retried until a later \
-                         tenure or a restart"
+                        "failed to resume replicated Plexus commit"
                     );
                 } else {
                     warn!(

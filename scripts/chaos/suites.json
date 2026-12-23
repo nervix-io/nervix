@@ -236,7 +236,7 @@
         },
         {
           "id": "relay-holds",
-          "shard": 6,
+          "shard": 4,
           "budget_minutes": 20,
           "note": "the chaos reproduction of batches refused in front of a relay a planned operation held",
           "run": ["relay-holds", "--nodes", "3"]
@@ -813,6 +813,20 @@
           "budget_minutes": 12,
           "note": "the chaos reproduction of records lost by a STOP while their ingestor held them",
           "run": ["stopped-intake", "--nodes", "3"]
+        },
+        {
+          "id": "stopped-poll-1",
+          "shard": 6,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of samples lost by a STOP while their ingestor still read them",
+          "run": ["stopped-poll", "--nodes", "1"]
+        },
+        {
+          "id": "stopped-poll-3",
+          "shard": 7,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of samples lost by a STOP while their ingestor still read them",
+          "run": ["stopped-poll", "--nodes", "3"]
         },
         {
           "id": "correlator-comparison",

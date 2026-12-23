@@ -114,19 +114,21 @@ async fn a_state_task_still_finishing_when_its_stop_limit_passes_is_ended_and_re
 }
 
 #[nervix_primitives::test]
-async fn a_state_task_that_failed_fails_its_stop_with_the_cause() {
+async fn a_state_task_cancelled_before_it_ended_fails_its_stop_with_the_cause() {
     let (state, _commands) = state_task(|_| {
-        nervix_primitives::task::spawn(async { panic!("the fixture's state task fails") })
+        let task = nervix_primitives::task::spawn(std::future::pending());
+        task.abort();
+        task
     });
     let error = state
         .stop(TaskStopWait::Finish {
             report_after: Duration::from_secs(1),
         })
         .await
-        .expect_err("a panicked state task must fail its stop");
+        .expect_err("a cancelled state task must fail its stop");
     assert!(matches!(
         error.current_context(),
         RelayStateTaskStopError::Join
     ));
-    assert!(error.contains::<nervix_primitives::task::JoinError>());
+    assert!(error.contains::<nervix_primitives::task::Cancelled>());
 }

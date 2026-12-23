@@ -1670,6 +1670,46 @@ fn a_forgotten_channel_is_answered_retired_and_never_admitted_again() {
     fixture.assert_watermarks_charged();
 }
 
+/// A sweep reads its instant before it takes the owner's state, so an attempt can record progress
+/// after that instant. An inbound attempt registered after it is not idle: the sweep keeps it.
+#[test]
+fn a_sweep_keeps_an_attempt_registered_after_its_instant() {
+    let fixture = PeerFixture::new(2);
+    // The sweep read its instant when the owner was created; the attempt registers later.
+    let instant = fixture.owner.created_at;
+    fixture.register(1, 1);
+    fixture.sweep(instant);
+    assert_eq!(fixture.owner.snapshot().attempts, 1);
+}
+
+/// An outgoing delivery that records progress after a sweep read its instant is not idle: the
+/// sweep keeps its correlation.
+#[test]
+fn a_sweep_keeps_an_outbound_attempt_that_progressed_after_its_instant() {
+    let fixture = PeerFixture::new(2);
+    let record = fixture.register(1, 1);
+    let key = OutboundRelayKey {
+        peer_node_id: record.admission_key.peer_node_id.clone(),
+        delivery: record.attempt.delivery(),
+    };
+    fixture
+        .owner
+        .register_outbound(
+            &key,
+            101,
+            &record.admission_key,
+            nervix_models::RemoteAckTiming::default(),
+        )
+        .assured("the fixture has outbound room");
+    // The sweep reads its instant, then the delivery records progress before the sweep takes
+    // the owner's state.
+    let instant = Instant::now();
+    assert_eq!(fixture.owner.outbound_epoch(&key), Some(101));
+    fixture.sweep(instant);
+    assert_eq!(fixture.owner.snapshot().attempts, 1);
+    assert_eq!(fixture.owner.outbound_epoch(&key), Some(101));
+}
+
 /// Each watermark keeps the longest retention among the deliveries it recorded. The sweep forgets
 /// one recorded under a short total admission budget once that budget's retention has passed, keeps
 /// one recorded under the default budget, and reports the shortest retention it still retains; a

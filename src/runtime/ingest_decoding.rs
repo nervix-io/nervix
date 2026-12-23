@@ -21,7 +21,7 @@ use std::collections::VecDeque;
 
 use bytes::{Buf as _, Bytes, BytesMut};
 use error_stack::Report;
-use nervix_execution::{ExecutionError, Executor};
+use nervix_execution::Executor;
 
 use super::*;
 use crate::runtime_schema::{
@@ -287,11 +287,6 @@ impl<'p> BatchDecoding<'p> {
             .current
             .as_mut()
             .verified("the caller advances only a payload in progress");
-        // A job that stops judged the value it started at, whose end nothing tells.
-        let job_value = match current.decoding.as_ref() {
-            Some(decoding) => decoding.next_value(),
-            None => ValueBytes::WHOLE,
-        };
         let next = PayloadDecoding::next_set(
             runtime.executor(),
             &mut current.decoding,
@@ -301,20 +296,7 @@ impl<'p> BatchDecoding<'p> {
         .await;
         let ChargedSet { mut set, charge } = match next {
             Ok(charged) => charged,
-            Err(stopped) => {
-                let report = stopped_decoding(&self.codec, stopped)?;
-                let payload = current.payload;
-                let ran = current.ran;
-                let bytes = current.bytes.refused(self.refused_bytes, job_value);
-                self.finish_payload();
-                self.events.push_back(DecodeEvent::Failed {
-                    payload,
-                    ran,
-                    report,
-                    bytes,
-                });
-                return Ok(());
-            }
+            Err(stopped) => return Err(stopped_decoding(stopped)),
         };
         let (messages, failed) = if set.is_whole() {
             match collector.append_whole_set(&self.codec, &mut set) {
@@ -550,8 +532,6 @@ impl ArrivingDecoding {
                 messages: room,
                 before_position: None,
             };
-            // A job that stops judged the value it started at, whose end nothing tells.
-            let job_value = decoding.next_value();
             let next = PayloadDecoding::next_set(
                 runtime.executor(),
                 &mut self.decoding,
@@ -561,14 +541,7 @@ impl ArrivingDecoding {
             .await;
             let ChargedSet { mut set, charge } = match next {
                 Ok(charged) => charged,
-                Err(stopped) => {
-                    let report = stopped_decoding(&self.codec, stopped)?;
-                    self.decoding = None;
-                    let bytes = self.refused(job_value);
-                    self.events
-                        .push_back(ArrivingEvent::Failed { report, bytes });
-                    continue;
-                }
+                Err(stopped) => return Err(stopped_decoding(stopped)),
             };
             let (messages, failed) = if set.is_whole() {
                 match collector.append_whole_set(&self.codec, &mut set) {
@@ -632,22 +605,15 @@ impl ArrivingDecoding {
     }
 }
 
-/// What a payload's decoding that produced no set means: a job that panicked judged the payload,
-/// which fails at the codec, and anything else is the node's bounded execution admitting no more
-/// work, which judged nothing.
+/// What a payload's decoding that produced no set means: the node's bounded execution admitted no
+/// more work, which judged nothing. A job's panic is not among the reasons: it ends the process.
 pub(in crate::runtime) fn stopped_decoding(
-    codec: &CompiledCodec,
     stopped: DecodingStopped,
-) -> Result<Report<CodecError>, Report<UnfoldingNotAdmitted>> {
+) -> Report<UnfoldingNotAdmitted> {
     match stopped {
-        DecodingStopped::Execution(report) => {
-            if let ExecutionError::JobPanicked { .. } = report.current_context() {
-                return Ok(codec.unfolding_panicked(report));
-            }
-            Err(report.change_context(UnfoldingNotAdmitted))
-        }
-        DecodingStopped::Admission(report) => Err(report.change_context(UnfoldingNotAdmitted)),
-        DecodingStopped::Cancelled => Err(Report::new(UnfoldingNotAdmitted)),
+        DecodingStopped::Execution(report) => report.change_context(UnfoldingNotAdmitted),
+        DecodingStopped::Admission(report) => report.change_context(UnfoldingNotAdmitted),
+        DecodingStopped::Cancelled => Report::new(UnfoldingNotAdmitted),
     }
 }
 
@@ -729,12 +695,9 @@ pub(in crate::runtime) async fn unfold_whole_payload<S: PayloadSource>(
             Ok(charged) => charged,
             Err(SourcedStop::Source(error)) => return Err(SourcedDecodeFailure::Source(error)),
             Err(SourcedStop::Decoding(stopped)) => {
-                return match stopped_decoding(codec, stopped) {
-                    Ok(report) => Err(SourcedDecodeFailure::codec(report)),
-                    Err(refusal) => Err(SourcedDecodeFailure::Decode(
-                        PayloadDecodeFailure::NotAdmitted(refusal),
-                    )),
-                };
+                return Err(SourcedDecodeFailure::Decode(
+                    PayloadDecodeFailure::NotAdmitted(stopped_decoding(stopped)),
+                ));
             }
         };
         let appended = if set.is_whole() {

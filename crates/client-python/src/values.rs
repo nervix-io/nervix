@@ -27,8 +27,8 @@ pub(crate) struct Redacted;
 
 #[pymethods]
 impl Redacted {
-    fn __repr__(&self) -> &'static str {
-        "REDACTED"
+    fn __repr__(&self) -> PyResult<&'static str> {
+        crate::errors::guarded_value(None, || "REDACTED")
     }
 }
 

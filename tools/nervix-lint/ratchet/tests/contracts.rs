@@ -217,6 +217,27 @@ fn undeclared_timer_reports_the_resolved_operation_once() {
 }
 
 #[test]
+fn caught_panics_are_diagnosed_at_the_resolved_operation_however_it_is_named() {
+    for (name, snippets) in [
+        ("panic_catch", &["std::panic::catch_unwind"][..]),
+        ("panic_alias", &["contain"][..]),
+        ("panic_qualified", &["::std::panic::catch_unwind"][..]),
+        ("panic_callable", &["std::panic::resume_unwind"][..]),
+        ("panic_future", &["catch_unwind"][..]),
+        ("panic_recovery", &["is_panic"][..]),
+        ("panic_rethrow", &["resume_unwind"][..]),
+        ("panic_hook", &["std::panic::set_hook"][..]),
+    ] {
+        let fixture = Case::new(name);
+        fixture.refused("nervix::caught_panic");
+        assert_eq!(fixture.snippets("nervix::caught_panic"), snippets, "{name}");
+    }
+    let boundary = Case::new("panic_boundary_allowed");
+    boundary.allowed();
+    assert!(boundary.diagnostics("nervix::caught_panic").is_empty());
+}
+
+#[test]
 fn timer_kinds_and_caller_contracts_are_narrow() {
     Case::new("timer_wait_allowed").allowed();
     Case::new("timer_wait_browser_allowed").allowed();
