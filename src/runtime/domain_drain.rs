@@ -10,11 +10,12 @@
 //!
 //! A question registers with every owner before it reads the domain, and reads again whenever one
 //! of them announces that work left: a count fell, a relay handed a batch on or a consumer took
-//! one, a force flush finished, an ingestor's quiesce changed, an emitter's retry began or ended.
-//! An application of a revision that ended, a failed one included, or an emitter task that
-//! registered or retired, can bring or retire owners, so the question then registers afresh. A
-//! burst of announcements during one read costs one more read, and nothing the question waits for
-//! is read on a timer. A node that saves what it holds waits for its domains' owners the same way.
+//! one, a force flush finished, an ingestor's quiesce changed or a read it had underway ended, an
+//! emitter's retry began or ended. An application of a revision that ended, a failed one included,
+//! or an emitter task that registered or retired, can bring or retire owners, so the question then
+//! registers afresh. A burst of announcements during one read costs one more read, and nothing the
+//! question waits for is read on a timer. A node that saves what it holds waits for its domains'
+//! owners the same way.
 //!
 //! A question about a whole domain either stands or settles. A standing question announces each
 //! new reading until its coordinator withdraws it, because only the coordinator sees every node's
@@ -231,6 +232,9 @@ impl DomainDrainOwners {
         acknowledgements: Option<DomainAcknowledgements>,
     ) -> DomainDrainRegistration<'_> {
         let mut counts = Vec::new();
+        for control in &self.ingestors {
+            counts.push(control.reads_underway().observe());
+        }
         for counters in &self.counters {
             counts.push(counters.admitted_count().observe());
         }
@@ -375,12 +379,13 @@ impl Runtime {
 
     /// Drains this node's part of a paused domain once it applied `revision`, a state that
     /// includes the pause, and announces each new reading to `progress` until the coordinator
-    /// withdraws the question. The part drained when no ingestor admits, no generator produces, no
-    /// acknowledgement root is unresolved and no emitter holds a message. While the node holds any
-    /// work of the domain it pushes the work on with force flushes, the work that reaches it after
-    /// its part drained included. First it ends the ordering key of each of `ending_orderings`
-    /// that runs here, whose key the change that paused the domain replaces: their branches release
-    /// what they hold, in that key's order, while the rest of the domain still carries it on.
+    /// withdraws the question. The part drained when no ingestor admits or has rows it took in left
+    /// to hand on, no generator produces, no acknowledgement root is unresolved and no emitter holds
+    /// a message. While the node holds any work of the domain it pushes the work on with force
+    /// flushes, the work that reaches it after its part drained included. First it ends the ordering
+    /// key of each of `ending_orderings` that runs here, whose key the change that paused the domain
+    /// replaces: their branches release what they hold, in that key's order, while the rest of the
+    /// domain still carries it on.
     pub(crate) async fn drain_paused_domain(
         &self,
         domain: &DomainName,

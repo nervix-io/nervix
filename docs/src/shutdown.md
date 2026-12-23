@@ -133,13 +133,15 @@ it passes, the node stops waiting for its moves, logs at `error` that its units 
 naming the shutdown timeout, and goes on to terminal teardown.
 
 The save before the moves has no limit of its own. It waits only for work already in motion: an
-ingestor still admitting, a generator still producing, work a node has in hand or queued, batches a
-relay still delivers, records an emitter's next flush publishes, and a publish on the wire. Such work
-ends on its own. The save never waits for held work, which only a timer or further input could move;
-it cuts that work and reports it, as [Saving What The Node Holds](#saving-what-the-node-holds)
-describes. During an ordinary stop, a save that never ends, such as one behind a disk that stops
-answering, is ended by the platform that supervises the node when its grace period ends. See
-[Deployment Grace Periods](#deployment-grace-periods).
+ingestor still admitting or [finishing the read it was
+in](./data-plane-concurrency.md#when-an-ingestor-has-stopped-admitting), a generator still
+producing, work a node has in hand or queued, batches a relay still delivers, records an emitter's
+next flush publishes, and a publish on the wire. Such work ends on its own. The save never waits for
+held work, which only a timer or further input could move; it cuts that work and reports it, as
+[Saving What The Node Holds](#saving-what-the-node-holds) describes. During an ordinary stop, a save
+that never ends, such as one behind a disk that stops answering, is ended by the platform that
+supervises the node when its grace period ends. See [Deployment Grace
+Periods](#deployment-grace-periods).
 
 Every other wait of a shutdown has a bound of its own:
 
