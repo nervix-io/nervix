@@ -1191,9 +1191,10 @@ impl Runtime {
         for (entity, tasks) in execution.placement_tasks {
             let PlacementTasks {
                 replication,
+                branch_copies,
                 checkpoints,
             } = tasks;
-            for task in replication {
+            for task in replication.into_iter().chain(branch_copies) {
                 Self::await_shutdown_task(
                     task,
                     wait,

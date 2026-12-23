@@ -112,6 +112,29 @@ impl Runtime {
             .retain(|placement, _| !ended(placement));
     }
 
+    /// Start the task that keeps this node's copies of `unit`'s branches current, as
+    /// [`Self::spawn_branch_state_replica_poll_task`] does, with the list of branches this node has
+    /// stored: one it already holds in memory under the unit's identity ends first, with its route.
+    pub(in crate::runtime) fn restart_branch_state_replica_poll_task(
+        &self,
+        shutdown_tx: &watch::Sender<bool>,
+        domain: &DomainName,
+        node: &ExecutionNode,
+        unit: Unit,
+    ) -> error_stack::Result<Option<JoinHandle<()>>, StateIdentityError> {
+        let list = self.owner_state_placement_for_unit(
+            domain,
+            RuntimeStateKind::BranchLru,
+            node.kind(),
+            node.identifier.clone(),
+            unit,
+            None,
+        )?;
+        self.inner.state_replication_routing.retire(&list);
+        self.inner.replicated_branch_lifecycles.remove(&list);
+        self.spawn_branch_state_replica_poll_task(shutdown_tx, domain, node, unit)
+    }
+
     /// Drop the published state of a deduplicator, inferencer, window or reorderer branch that has
     /// left its unit: its entry on this node, its replication route and its registration in the
     /// checkpoint catalog. The branch's task wrote an empty last checkpoint before it ended. That

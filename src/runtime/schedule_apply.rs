@@ -1264,8 +1264,15 @@ impl Runtime {
             }
         };
         // Nothing of the swap can fail any more, so what this node holds for the units the revision
-        // no longer names ends.
+        // no longer names ends, and a unit whose identity the swap replaced is copied anew.
         self.withdraw_unscheduled_state_identities(&revision);
+        Box::pin(self.restart_replaced_branch_copies(
+            domain,
+            entities,
+            installed.as_deref(),
+            &revision,
+        ))
+        .await;
         // The inputs the swap replaced give up what they kept at their brokers for the same reason,
         // before the revision publishes and its ingestors start.
         Box::pin(self.retire_swapped_ingestor_inputs(entities, &mut retiring_ingestors)).await;
@@ -2058,12 +2065,7 @@ impl Runtime {
                         node: node.identity(),
                     })?
                 {
-                    placement
-                        .tasks
-                        .entry(*unit)
-                        .or_default()
-                        .replication
-                        .push(task);
+                    placement.tasks.entry(*unit).or_default().branch_copies = Some(task);
                 }
             } else if node.keeps(OwnershipStateComponent::BranchAggregated) {
                 self.inner.metrics.register_global_node_unit(
