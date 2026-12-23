@@ -413,6 +413,45 @@ async fn a_route_that_ends_answers_a_sync_with_its_last_save() {
     entry_point.end().await;
 }
 
+/// A route that starts over brings back the list its server stored. When it ends before a row
+/// changes that list, its replicas were never offered it, so the route does not answer the sync
+/// for it, although the store holds it. The save ends as interrupted, and the route that runs the
+/// ingestor next offers the list. A route that answered for a list it never offered would have the
+/// sync count a replica as current that never got it.
+#[nervix_primitives::test]
+async fn a_route_that_ends_leaves_a_list_it_never_offered_to_its_successor() {
+    let entry_point = EntryPoint::new();
+    entry_point.leave_list();
+    let route = entry_point.start_route();
+    let asked = saves_of(&route).ask();
+
+    route.stop(RouteStop::Finish).await;
+
+    assert_eq!(answer_to(&asked).await, SaveAnswer::Interrupted);
+    assert_eq!(
+        entry_point.published(),
+        None,
+        "the replicas were offered no list"
+    );
+
+    let successor = entry_point.start_route();
+    assert_eq!(
+        answer_to(&saves_of(&successor).ask()).await,
+        SaveAnswer::Saved
+    );
+    let brought_back = ReadList {
+        number: LIST,
+        branches: vec![None],
+    };
+    assert_eq!(
+        entry_point.published(),
+        Some(brought_back),
+        "the replicas are offered the list as it was stored"
+    );
+    successor.stop(RouteStop::Finish).await;
+    entry_point.end().await;
+}
+
 /// A route whose last save failed does not answer for its list. The save ends as interrupted, so
 /// the sync asks whoever runs the ingestor next. A route that answered all the same would have the
 /// sync report a list as saved that the store refused.

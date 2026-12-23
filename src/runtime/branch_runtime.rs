@@ -2320,26 +2320,14 @@ impl BranchExecutionRuntime {
 
             // An entry point with a share in the saves of a branch list keeps that list itself.
             if let Some(list_share) = list_share {
-                match nervix_primitives::expect_lint!(
-                    nervix::lifecycle_call,
-                    "explicit checkpoint cadence or terminal teardown captures one branch \
-                     lifecycle generation; the record path does not invoke it",
-                    persist_branch_lru_snapshot(
-                        &runtime_handle,
-                        &domain,
-                        &template,
-                        &instances,
-                        &mut last_persisted_lru_lsm,
-                    )
-                ) {
-                    Ok(()) => list_share.leave_saved(),
-                    Err(error) => warn!(
-                        domain = domain.as_str(),
-                        ingestor = ingestor.as_str(),
-                        error = %format_args!("{error:#}"),
-                        "failed to persist final branch lru snapshot"
-                    ),
-                }
+                Self::leave_list_saves(
+                    &runtime_handle,
+                    &domain,
+                    &template,
+                    &instances,
+                    &mut last_persisted_lru_lsm,
+                    list_share,
+                );
             }
             nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,

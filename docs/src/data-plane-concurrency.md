@@ -2374,7 +2374,9 @@ branch that a processor's unit runs.
   for before it began, so statements that ask at the same time share one write.
 - A writer that ends after a last write which holds all it had changed answers with that write. One
   that ends otherwise leaves the save interrupted, and whoever asked looks the unit up again,
-  because the writer's successor holds what was not saved.
+  because the writer's successor holds what was not saved. So does an entry point that ends with the
+  branch list it restored and never changed: the store holds that list, but no replica was offered
+  it in this run, and the successor offers it.
 - Dropping an asked save withdraws it, and a writer that has not begun to save for it does not.
 
 The loop of a processor's unit takes the request as a command. It saves the branch list and asks the
