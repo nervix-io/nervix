@@ -103,7 +103,7 @@ pub(crate) use execution_revision::ExecutionRevisionError;
 pub(crate) use execution_revision::{
     CommittedRevision, DynamicExecutionUpdate, EntitySwapExecution, ExecutionDelta, ExecutionNode,
     ExecutionRevision, ExecutionUnit, InstalledSchedule, PlannedClusterRevision,
-    inferencer_model_fingerprint,
+    PlannedDomainChange, inferencer_model_fingerprint,
 };
 pub(crate) use graph::{ActiveGraph, EdgeKind};
 pub(crate) use hostname_transfer::{HeldHostname, HostnameTransfers, ServedHostnames};
