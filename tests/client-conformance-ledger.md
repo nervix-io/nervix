@@ -408,7 +408,8 @@ Streamed `DESCRIBE` replies are covered by four exchanges, each under its own re
 ending with its one terminal outcome, whose message is the complete description. A deduplicator's
 exchange carries a unit's counts with and without resident memory, a unit with no lines, an
 unassigned unit's `OwnerUnavailable` refusal and the metrics. An inferencer's carries its loaded
-sessions and their native memory, a present published and an absent persisted revision, and one
+sessions and their native memory, the working memory of its runs in progress, a present published
+and an absent persisted revision, and one
 replica with a revision and one without. A parametrizer during a repartition sends its header in a
 start and a details record, one node's units in two consecutive records with counts and a
 `NotReady` refusal, unassigned units and its totals; another parametrizer's totals are refused.

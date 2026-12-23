@@ -53,7 +53,9 @@ impl PacedIngestorLoopServices for RuntimeIngestorHost {
         poll: IngestorPoll,
         intake_batch: NonZeroUsize,
     ) -> IngestorIntakeResult<PollIntake> {
-        RuntimeIngestorHost::intake_poll(self, poll, intake_batch).await
+        let cut = self.cut.clone();
+        let intake = RuntimeIngestorHost::intake_poll(self, poll, intake_batch);
+        unless_cut(cut, std::pin::pin!(intake)).await
     }
 
     fn should_skip_poll(&self) -> bool {
@@ -253,7 +255,12 @@ pub(super) async fn run_paced_ingestor<C, H, D>(
                 continue;
             }
             Ok(false) => {}
-            Err(error) => host.report_error(format!("{error:#}")),
+            // The stop ended the delivery, which is no failure, and it ends the loop.
+            Err(error) if error.current_context().stopped() => break,
+            Err(error) => {
+                host.report_error(format!("{error:#}"));
+                flush_paced_ingestor(&mut host).await;
+            }
         }
 
         let due_at = nervix_primitives::select! {
@@ -366,7 +373,11 @@ pub(super) async fn run_paced_ingestor<C, H, D>(
             // The ingestor stopped while the poll waited, which is no failure; the loop sees the
             // stop at its next turn.
             Err(error) if error.current_context().stopped() => {}
-            Err(error) => host.report_error(format!("{error:#}")),
+            Err(error) => {
+                host.report_error(format!("{error:#}"));
+                // What the poll delivered before it failed does not wait for the next one.
+                flush_paced_ingestor(&mut host).await;
+            }
         }
     }
 
@@ -418,11 +429,14 @@ where
     }
 }
 
+/// Hands the open group's rows on. A flush the stop ended is no failure to report.
 async fn flush_paced_ingestor<H>(host: &mut H)
 where
     H: IngestorLoopServices,
 {
-    if let Err(error) = host.flush().await {
+    if let Err(error) = host.flush().await
+        && !error.current_context().stopped()
+    {
         host.report_error(format!("{error:#}"));
     }
 }

@@ -427,6 +427,17 @@ impl OpenWindowFixture {
         .await;
     }
 
+    /// The parts of the fixture's unit, which hold no branch yet. A template that names a
+    /// parametrizer follows the partition the test installed. The fixture otherwise feeds keyed
+    /// batches straight to a unit whose template names none, so its parts follow a partition of
+    /// this test node instead.
+    fn parts(&self, runtime: &Runtime, domain: &DomainName) -> ProcessorParts {
+        match self.template.parametrizer {
+            Some(_) => ProcessorParts::new(runtime, domain, &self.template),
+            None => ProcessorParts::over_test_partition(runtime, domain, &self.template.owner),
+        }
+    }
+
     fn input_batch(
         &self,
         branch: &Option<BranchKey>,
@@ -495,13 +506,7 @@ impl OpenWindowFixture {
         } else {
             None
         };
-        // A template that names a parametrizer follows the partition the test installed. The
-        // fixture otherwise feeds keyed batches straight to a unit whose template names none, so
-        // its parts follow a partition of this test node instead.
-        let parts = match self.template.parametrizer {
-            Some(_) => ProcessorParts::new(runtime, domain, &self.template),
-            None => ProcessorParts::over_test_partition(runtime, domain, &self.template.owner),
-        };
+        let parts = self.parts(runtime, domain);
         let task = nervix_primitives::task::spawn(run_processor_unit(
             ProcessorRuntimeContext::new(runtime.clone(), domain.clone()),
             ProcessorUnitStart {
@@ -1061,13 +1066,18 @@ async fn a_claimed_branch_that_finds_the_bulk_class_full_waits_for_a_place_while
         vec![(beta.clone(), 4)],
         "the claimed branch resumes with the lifetime its holder gave it"
     );
-    assert_eq!(
-        fixture
+    // The input its key parked runs once a stored lifecycle names the key.
+    timeout(WAIT, async {
+        while fixture
             .published_latencies(&runtime, &domain, &beta, 4)
-            .await,
-        Some(vec![100, 20]),
-        "the claimed branch keeps the window the claim brought and runs the input its key parked"
-    );
+            .await
+            != Some(vec![100, 20])
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the claimed branch keeps the claimed window and runs the input its key parked");
     processor.stop().await;
 }
 
@@ -2738,6 +2748,12 @@ async fn a_processor_restoring_its_branches_refuses_to_name_the_branches_an_insp
     processor.stop().await;
 }
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_claim_settlement_tests.rs"]
+mod claim_settlement;
 #[cfg_attr(
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")

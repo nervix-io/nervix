@@ -330,6 +330,44 @@ impl std::fmt::Display for WasmBranchModule {
 pub(super) struct WasmLiveInstance {
     pub(super) module: WasmBranchModule,
     pub(super) guest: nervix_wasm::BranchWasmGuest,
+    /// The figures of the guest's execution unit, which a branch's guest counts in while it lives;
+    /// none for a guest Nervix creates only to discard it. Declared after the guest, which takes
+    /// its share back first.
+    pub(super) _unit_guests: Option<StdArc<SharedGuestTally>>,
+}
+
+impl WasmLiveInstance {
+    /// Counts this branch's guest in `unit_guests`, its execution unit's figures, for as long as
+    /// the guest lives.
+    fn counted_in(mut self, unit_guests: StdArc<SharedGuestTally>) -> Self {
+        self.guest.join_tally(StdArc::clone(unit_guests.value()));
+        self._unit_guests = Some(unit_guests);
+        self
+    }
+}
+
+/// One WASM processor unit whose guests this node counts together.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct WasmGuestUnit {
+    pub(super) domain: DomainName,
+    pub(super) processor: ModelName,
+    pub(super) unit: Unit,
+}
+
+/// What the live guests of one unit hold, kept while one of them lives.
+pub(super) type SharedGuestTally =
+    crate::runtime::shared_loads::Shared<WasmGuestUnit, StdArc<nervix_wasm::GuestMemoryTally>>;
+
+impl Runtime {
+    /// The figures of `unit`'s guests on this node, which a new guest of the unit joins.
+    pub(super) async fn wasm_guest_tally(&self, unit: WasmGuestUnit) -> StdArc<SharedGuestTally> {
+        match self.inner.wasm_guests.acquire(&unit).await {
+            crate::runtime::shared_loads::Acquired::Loaded(tally) => tally,
+            crate::runtime::shared_loads::Acquired::Load(loading) => {
+                loading.complete(StdArc::new(nervix_wasm::GuestMemoryTally::default()))
+            }
+        }
+    }
 }
 
 impl WasmCompiledBranchProcessor {
@@ -370,7 +408,11 @@ impl WasmCompiledBranchProcessor {
             )
             .await;
         match instantiation {
-            Ok(guest) => Ok(WasmLiveInstance { module, guest }),
+            Ok(guest) => Ok(WasmLiveInstance {
+                module,
+                guest,
+                _unit_guests: None,
+            }),
             Err(error) => Err(module.guest_failure(error, restored_revision)),
         }
     }
@@ -947,6 +989,14 @@ pub(super) async fn ensure_wasm_processor_instance(
         // lifetime, which a copy kept after its branch was removed, or of a later one, is not this
         // branch's, so the guest starts empty and its first save replaces it.
         let opening = lifetime.opening(saved.lifetime());
+        let unit_guests = branch
+            .runtime
+            .wasm_guest_tally(WasmGuestUnit {
+                domain: branch.domain.clone(),
+                processor: processor.clone(),
+                unit: replicated_state.placement.unit,
+            })
+            .await;
         let instantiation = compiled_module
             .instantiate_branch(
                 branch.runtime.executor(),
@@ -958,7 +1008,7 @@ pub(super) async fn ensure_wasm_processor_instance(
             )
             .await;
         let live = match instantiation {
-            Ok(live) => live,
+            Ok(live) => live.counted_in(unit_guests),
             Err(failure) => {
                 let rejection = failure.current_context().saved_state_rejection();
                 if let Some(rejection) = rejection

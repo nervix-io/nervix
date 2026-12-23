@@ -1560,6 +1560,17 @@ leaves the key out, until [its follow-up](https://app.clickup.com/t/1k5v1m77bp3)
 `handshake_timeout_ms`. A connection that runs out of its deadline is reported naming the key and
 its bound.
 
+An entity reads exactly the deadline keys its waits name. A client declares each key's readers, so
+an entity none of whose waits ends at a key is left out of them, and the registry refuses, at
+`CREATE` and `ALTER`, to bind it to a client that sets the key. An operator's limit is then either
+used or refused, never ignored. Readers are entities rather than directions, because the entities of
+one direction can differ: a NATS client's `timeout_ms` bounds the write of a `NATS SUBJECT` emitter
+and the release of a `NATS STREAM` ingestor's pull, while a `NATS SUBJECT` ingestor and a
+`NATS STREAM` emitter refuse it. Four pairs still accept a limit they ignore, until
+[their follow-up](https://app.clickup.com/t/1k5v1m796e1) closes them: `timeout_ms` on a
+`RABBITMQ QUEUE` ingestor, `timeout_ms` and `connect_timeout_ms` on a `ZEROMQ PULL` ingestor, and
+`idle_timeout_ms` on a `REDIS PUBSUB` emitter.
+
 A connector that dials for itself spends one `OperationBudget` from `nervix-dns` on an operation. The
 caller declares how much of it the name lookup may take: whatever is left for an operation that is
 only a connection, or at most a fixed share for one that sends a request after connecting, as the
@@ -1600,6 +1611,8 @@ A change that adds or alters a connector's buffers or network waits checks that:
 - every node setting its declaration names is a setting the node declares, by its definition's
   name;
 - every deadline key it reads keeps the meaning above and is read through `ConfiguredDeadline`;
+- every deadline key its client declares has as its readers exactly the entities whose waits name
+  the key;
 - no driver call parks an asynchronous worker;
 - every deadline key its declaration names has its stalled-peer scenario in the inventory.
 
@@ -2622,8 +2635,10 @@ entries.
 The broker, paced and request-scoped loops each drain what their instance's quiesce buffer
 retained once the ingestor resumes, oldest first. A retained payload stays in its buffer, counted
 with its bytes, until its messages enter their ingest group, and the buffer hands out nothing
-behind it until then. The host waits for a data-path permit to unfold retained work. A shutdown or a new quiesce interrupts unfolding and returns the payload to the
-front. A payload its codec refuses leaves the buffer as a decode rejection.
+behind it until then. The host waits for a data-path permit to unfold retained work. A shutdown or a
+new quiesce interrupts unfolding and returns the payload to the front. Once it leaves the buffer,
+the payload counts as work its execution unit admitted, as a live one does. A payload its codec
+refuses leaves the buffer as a decode rejection.
 
 HTTP and WebSocket endpoint declarations list their pause-buffer response timings per delivery
 mode. `RESPOND IMMEDIATE` completes admission while retaining the body. `RESPOND AFTER RESUME`
@@ -2649,8 +2664,11 @@ so the ingestor takes nothing further from its transport, and the host keeps dri
 transport's `IngestorReadHold` session control, without a deadline, for as long as the payload
 waits; see [Read budgets and holds](#read-budgets-and-rate-limit-holds). The waiting payload counts
 as work its execution unit admitted, so a drain, an ownership handoff and a graceful stop wait for
-it. An acknowledged batch's `ACK TIMEOUT` starts only once it is dispatched. What each transport
-does meanwhile:
+it. Once dispatched, an acknowledged batch stays outstanding through its ACK roots, while the rows
+of input nothing acknowledges stay counted until a flush of their ingest group handed them to their
+routes; see [Node quiesce accounting](./data-plane-concurrency.md#node-quiesce-accounting). An
+acknowledged batch's `ACK TIMEOUT` starts only once it is dispatched. What each transport does
+meanwhile:
 
 | Ingestor | The transport while a payload waits |
 | --- | --- |
@@ -2674,6 +2692,14 @@ to the control as input that arrived under that decision: `BUFFER` retains it, `
 counts it, and a suspension lets it dispatch, so it waits on. An ingestor whose input bypasses the
 control waits on whatever the decision. A wait ends in a refusal only once the node's executor
 admits no more work, which the host treats as the ingestor's stop.
+
+An enforced stop of the domain ends more than that wait, because the operator no longer lets the
+work finish. Right after the stop signal the host ends whatever its loop has under way for a
+payload: an intake, wherever it is on its way to the routes, the delivery of a payload the pause
+buffer retained, or a flush. Each ends as stopped, so the positions stay unconfirmed in the same
+way. The cut never reaches a call into the connector: a cancelled read still returns what it took, a
+confirmation or a rejection under way runs to its outcome, and `close` ends the instance as at any
+other stop.
 
 For broker ingestors, `None` admits without an ACK root; `Sequential` requests one message and
 waits for its ACK tree; `Parallel` requests up to the declared in-flight limit within its batch
@@ -2751,7 +2777,8 @@ misconfiguration follows the same growing waits. A successful connection alone d
 cadence: the next accepted batch, or a paced ingestor's next successful poll, resets it and clears
 the transient failure. This prevents a peer that accepts and immediately closes from keeping every reconnect at
 the shortest wait. Stop and quiesce changes interrupt the wait, including the change that cancelled
-the read the wait follows; see [Interrupted reads](#interrupted-reads).
+the read the wait follows; see [Interrupted reads](#interrupted-reads). The host flushes the open
+ingest group before it waits, so rows already taken in never wait for their transport to recover.
 
 Each wait publishes its failure and its length as it starts, so `reconnect wait:` in
 `DESCRIBE INGESTOR` is the wait that runs. A failure met while a batch settles is published at once
@@ -2876,7 +2903,8 @@ once, before decoding, and admits each in order, dispatching what it admitted be
 payload that does not fit yet. Admission happens inside `intake_unacknowledged` and
 `intake_acknowledged`, so an acknowledged batch's `ACK TIMEOUT` starts only once its last payload
 was admitted. A payload no allowance can ever admit, or whose measure fails, is consumed as a
-`rate_limit` rejection, like a decode rejection. A stop that meets an intake hold ends the intake
+`rate_limit` rejection, like a decode rejection. A quiesce that meets an intake hold flushes the
+open ingest group at once and leaves the payload held. A stop that meets an intake hold ends the intake
 with `IngestorIntakeError::Stopped`: nothing the host had not yet taken in was dispatched, and the
 loop leaves the batch's positions unconfirmed, records them as an unconfirmed stop and ends, so the
 transport presents them again by its own redelivery contract.
@@ -2894,7 +2922,7 @@ Three events reach the loop while a read waits:
 | Event | What the host does |
 | --- | --- |
 | The ingest group falls due for a flush | It flushes the group and keeps waiting for the same read, because a flush needs nothing from the ingestor. |
-| The ingestor's quiesce state changes | It cancels the read, waits for it to return, and takes in what the read returned. Its next turn then follows the new state: it suspends the ingestor, passes what the ingestor reads to the quiesce control, or reads on. |
+| The ingestor's quiesce state changes | It cancels the read, waits for it to return, and takes in what the read returned. Its next turn then follows the new state: it suspends the ingestor, passes what the ingestor reads to the quiesce control, or reads on. A quiesce also makes the open ingest group due for a flush at once, because what quiesced the ingestor waits for the group's rows. |
 | The ingestor stops | It cancels the read, waits for it to return, and takes in what the read returned. It then ends the loop and closes the ingestor. |
 
 `next_batch` receives a `IngestorReadCancellation` for each read. Once the host cancels it, the read
@@ -5198,9 +5226,10 @@ scheduled, so a capped hint reads shorter there.
   their round-robin admission into the execution's one acknowledgement window, and every batch's
   outcome. The execution's admission worker validates a batch as one canonical Arrow IPC stream of
   the input schema, checking bounded IPC message and buffer declarations before Arrow decoding.
-  It then tracks a new ACK root with the ingestor's drain accounting, reads the quiesce
-  state, and only then dispatches the batch through the ingestor's filter and routes, so a quiesce
-  either counts the batch or refuses it with nothing dispatched. The batch's outcome is its ACK
+  It then tracks a new ACK root with the ingestor's drain accounting, counts the batch among the
+  ingestor's admitted work until its rows are handed to the routes, reads the quiesce state, and
+  only then dispatches the batch through the ingestor's filter and routes, so a quiesce either
+  counts the batch or refuses it with nothing dispatched. The batch's outcome is its ACK
   root's resolution under the declared ACK timeout, which counts time without acknowledgement
   progress. An alteration that keeps the endpoint contract finds the same producers attached once
   the new execution is installed; a changed contract, a new domain generation, removal,
@@ -6036,7 +6065,9 @@ state, leaving external redelivery to each ingestor's contract.
 
 Connector-owned fallible helpers return contextual reports. Syslog TLS material and frame
 decoding create a report at the failed read or framing check; the ingestor adds its connection
-or lifecycle context before the host receives it. WebSocket signaling keeps its jaq,
+or lifecycle context before the host receives it. The Syslog collector's address attempts and
+frame writes keep the socket's error with the address or the step that failed. WebSocket signaling
+keeps its jaq,
 frame encoding, and transport causes beneath the compiled protocol or session failure, and reads its
 connect timeout through the vocabulary's guarded duration parser, keeping its `DurationTextError`
 beneath the invalid-timeout failure. The server

@@ -520,7 +520,7 @@ async fn a_branch_built_for_a_first_batch_follows_its_units_held_row_ordering() 
         named::<ModelName>("dedup_users"),
     );
     let (schema, template) = dedup_users_fixture();
-    let mut instances = ProcessorBranches::new();
+    let mut parts = ProcessorParts::over_test_partition(&runtime, &domain, &template.owner);
     let domain_clock = runtime
         .bind_domain_clock(&domain)
         .expect("the fixture installs a running unpaced clock");
@@ -543,7 +543,7 @@ async fn a_branch_built_for_a_first_batch_follows_its_units_held_row_ordering() 
             domain_clock: &domain_clock,
             held_rows: &held_rows,
         },
-        &mut instances,
+        &mut parts,
         named("orders"),
         batch,
         NodeQuiesceWorkGuard::begin(runtime.node_quiesce_counters(
@@ -554,7 +554,7 @@ async fn a_branch_built_for_a_first_batch_follows_its_units_held_row_ordering() 
     .await;
 
     assert_eq!(
-        instances.states().len(),
+        parts.slots().len(),
         1,
         "the first batch built its branch"
     );

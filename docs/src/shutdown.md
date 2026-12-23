@@ -522,23 +522,25 @@ notification arrived before the wait began.
 
 A [client ingestor](./ingestors.md#client-ingestors) stops intake the same way: from the moment
 intake stops, a batch that arrives or waits unadmitted is refused as `draining`, which its producer
-must not send again to this execution, while admitted batches continue through their routes. Closing
-the node's sessions detaches the producers they held; their admitted batches still come to rest.
-Producers another node forwards here stay attached through the save and learn every outcome it
+must not send again to this execution, while admitted batches continue through their routes. A batch
+still being decoded when its ingestor stops is refused then, without waiting for its decoding.
+Closing the node's sessions detaches the producers they held; their admitted batches still come to
+rest. Producers another node forwards here stay attached through the save and learn every outcome it
 decides.
 Terminal teardown then ends every producer still attached with `shutting down`, reporting each batch
 whose acknowledgement is still unresolved as of unknown outcome with cause `interrupted`.
 
 A raw quiesce buffer is not part of the save. Payloads that a `BUFFER` mode retained during an
 earlier hold are outside runtime graph work: a shutdown does not replay them, the save reports them
-as cut, and they are discarded and counted as dropped when the ingestor stops. A retained payload whose unfolding was still waiting
-for a data-path permit stays in the buffer, so the stop ends that wait at once and discards it
-with the rest. A live payload an ingestor handed over, such as a batch it read, a paced poll or a
-WebSocket endpoint frame in `MODE NO ACK`, whose unfolding is still waiting for a data-path permit
-is work its ingestor admitted, so the save waits for it like work already admitted into the
-graph. A payload the stop of its ingestor still finds waiting is not delivered and its positions
-stay unconfirmed: a transport that keeps positions presents it again, and one that keeps none loses
-it with the rest of its ingestor's in-flight input.
+as cut, and they are discarded and counted as dropped when the ingestor stops. A retained payload
+whose unfolding was still waiting for a data-path permit stays in the buffer, so the stop ends that
+wait at once and discards it with the rest. A live payload an ingestor handed over, such as a batch
+it read, a paced poll or a WebSocket endpoint frame in `MODE NO ACK`, whose unfolding is still
+waiting for a data-path permit is work its ingestor admitted, so the save waits for it like work
+already admitted into the graph, and so is a client producer's batch from its admission until its
+rows are handed to the ingestor's routes. A payload the stop of its ingestor still finds waiting is
+not delivered and its positions stay unconfirmed: a transport that keeps positions presents it
+again, and one that keeps none loses it with the rest of its ingestor's in-flight input.
 
 ## Saving What The Node Holds
 
@@ -588,7 +590,8 @@ costs the save one generation rather than one for every look. Such an arrival co
 only while a drain observes it, so a save that registers afresh, as a newly applied revision or an
 emitter task that comes or goes makes it, flushes again while a domain holds work. A batch an ingestor's route hands to its branch execution
 stays counted until the root relay holds it, so the save never reads a node as resting while such a
-batch is on its way. Once the work rests, the save waits for every ingestor to finish
+batch is on its way. The rows an ingestor decoded in `MODE NO ACK` count the same way until a flush
+handed them to their routes. Once the work rests, the save waits for every ingestor to finish
 confirming on its transport the positions its graph acknowledged, registered with the count of
 those confirmations, so the last one ending wakes it.
 
@@ -724,10 +727,11 @@ is reported once at `warn`, as `... is still finishing the work it holds; waitin
 waited for further; the setting decides only when that report is written and never ends a stop.
 
 An enforced stop ends every task at once instead: a delivery a parametrized route still holds is
-cut, and a processor task ends together with every branch task it holds. An emitter or an
-ingestor's source is waited for even then: the enforced stop already told it to end at once, and it
-ends promptly on its own, closing its outside system's client within that client's own declared
-deadlines rather than being cut before its close confirms what was already settled.
+cut, a processor task ends together with every branch task it holds, and what an ingestor's source
+has in hand is cut wherever it is on its way to the ingestor's routes. An emitter or an ingestor's
+source is waited for even then: the enforced stop already told it to end at once and left it nothing
+to finish, and it ends promptly on its own, closing its outside system's client within that client's
+own declared deadlines rather than being cut before its close confirms what was already settled.
 
 Terminal teardown of an execution no save stopped ends every parametrized route at once, as an
 enforced stop ends it: a delivery it still holds, such as one to a peer that is stopping with this
@@ -1462,22 +1466,27 @@ handler of another node's request, such as a drain-status request. Once begun, i
 even when that handler is dropped because its requester's deadline passed.
 
 A completed stop's teardown first lets a publish already on the wire run to its outcome, registered
-with each emitter's count of publishes on the wire so the last one ending wakes it, records
-what it is about to cut, and then ends the domain's tasks with the final snapshot writes described
-above. Each node records its cut while the domain's tasks still run, before it installs the stopped
-domain clock that the same committed revision carries, because a branch that loses its clock ends
-on its own and with it the count of what it held. An enforced stop's teardown, once a request's
+with each emitter's count of publishes on the wire so the last one ending wakes it, records what it
+is about to cut, and then ends the domain's tasks with the final snapshot writes described above.
+Each node records its cut while the domain's tasks still run, before it installs the stopped domain
+clock that the same committed revision carries, because a branch that loses its clock ends on its
+own and with it the count of what it held. An enforced stop's teardown, once a request's
 `ENFORCE AFTER` or the licensing stop's fixed time has passed, records what it cuts and ends the
 tasks at once, with no time of their own: emitters get no time to finish, every relay, processor,
-generator, reingestor and placement task ends where it is, and each deduplicator, window,
-inferencer and WASM processor branch keeps the last snapshot it took before the stop instead of
-writing what it published since; a window that continues from a running copy after `START` is
-reported as [What Survives](#what-survives) describes. Each node keeps what its teardown cut, by
-entity and kind, until the owner collects it into the stop's report. The owner asks every node for
-its report at once over the drain exchange, and a node answers as soon as its teardown ended,
-announced by its record of the cut. A node that left before it answered, or that restarted or never
-ran the domain and so holds no report for that stop, is unreported, and a node that becomes live
-while the owner collects is asked too. See [Stopping A
+generator, reingestor and placement task ends where it is, and each deduplicator, window, inferencer
+and WASM processor branch keeps the last snapshot it took before the stop instead of writing what it
+published since; a window that continues from a running copy after `START` is reported as [What
+Survives](#what-survives) describes. What the domain's ingestors have in hand is cut the same way: a
+request, a frame, a client batch or a payload from a broker or a poll that is still being decoded or
+still waiting for its routes, and a payload a pause retained that is being delivered. The client of
+a request or a batch that was cut hears that its outcome is unknown, with cause `interrupted`,
+because some of its rows can be in the graph already. A broker's payload stays unconfirmed, so the
+broker delivers it again after the next `START`, and a transport that keeps no positions loses what
+was cut. Each node keeps what its teardown cut, by entity and kind, until the owner collects it into
+the stop's report. The owner asks every node for its report at once over the drain exchange, and a
+node answers as soon as its teardown ended, announced by its record of the cut. A node that left
+before it answered, or that restarted or never ran the domain and so holds no report for that stop,
+is unreported, and a node that becomes live while the owner collects is asked too. See [Stopping A
 Domain](./domains-and-time.md#stopping-a-domain) for the statement, its clauses and its answers.
 
 Generators and reingestors are waited for together. A generator reads its source relay from the

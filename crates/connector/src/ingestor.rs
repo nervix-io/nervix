@@ -641,10 +641,11 @@ pub enum IngestorIntakeError {
     /// taken in.
     #[error("failed to admit an ingestor batch through its RATE LIMIT allowance")]
     RateLimit,
-    /// The ingestor stopped while a payload of the batch waited for its `RATE LIMIT` allowance.
-    /// Nothing the host had not yet taken in was dispatched, and the batch's positions stay
-    /// unconfirmed, so its transport presents them again by its own redelivery contract.
-    #[error("the ingestor stopped while its batch waited for its RATE LIMIT allowance")]
+    /// The ingestor stopped with the batch in hand: a payload of it still waited for its
+    /// `RATE LIMIT` allowance or to be decoded, or an enforced stop ended the intake wherever it
+    /// was. The batch's positions stay unconfirmed, so its transport presents them again by its own
+    /// redelivery contract.
+    #[error("the ingestor stopped before it took its batch in")]
     Stopped,
 }
 
@@ -835,6 +836,8 @@ pub trait IngestorLoopServices: Send + 'static {
 
     async fn flush(&mut self) -> IngestorIntakeResult<()>;
     async fn replay_buffered(&mut self) -> IngestorIntakeResult<bool>;
+    /// When the open ingest group is due for a flush, absent while it holds no row. A quiesced host
+    /// answers with the present instant, because what quiesced it waits for the group's rows.
     fn next_flush(&self) -> Option<Instant>;
     fn should_suspend_intake(&self) -> bool;
     async fn wait_for_quiesce_change(&mut self);
