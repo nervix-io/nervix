@@ -439,6 +439,12 @@ impl Runtime {
         if enforced {
             cut.cancel();
         }
+        // A route that waits for the owner of a branch's partition takes no input, and a source
+        // with input for it does not end. So each route learns how it ends before the sources are
+        // waited for.
+        for route in &parametrized {
+            route.begin_stop(route_stop);
+        }
         // Every source's tasks end by closing it, so an endpoint source has unbound its routes by
         // the time they have been awaited. They are waited for with no limit of their own, also
         // when an enforced stop cut what the source had in hand and ends the unit's routes at once:
@@ -449,7 +455,7 @@ impl Runtime {
             nervix_primitives::task::consume_budget().await;
             Self::await_shutdown_task(task, source_wait, domain, Some(ingestor), "ingestor").await;
         }
-        if route_stop == RouteStop::Finish
+        if route_stop != RouteStop::Now
             && let Some(intake) = endpoint_intake
         {
             // A request can still be using the intake the source just unpublished. Keep

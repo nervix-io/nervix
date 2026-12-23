@@ -541,12 +541,18 @@ impl Runtime {
             )
         };
         let tasks = tasks.unwrap_or_default();
+        let routes = routes.unwrap_or_default();
+        // A route that waits for the owner of a branch's partition holds up the task that feeds it,
+        // so each route learns of its stop first.
+        for route in &routes {
+            route.begin_stop(RouteStop::Finish);
+        }
         let released = self
             .discard_reingestor_tasks(domain, entity, tasks, self.graceful_task_stop())
             .await;
         // The reingestor's routes publish what they already built, as an entry point's routes do
         // when it ends, with no limit of their own.
-        for route in routes.into_iter().flatten() {
+        for route in routes {
             route.stop(RouteStop::Finish).await;
         }
         released
