@@ -552,16 +552,19 @@ registry. The runtime receives typed dynamic values, affected node identities, s
 gate relays and the order in which the swap stops the parts it replaces. It does not reclassify
 the new schedule.
 
-One answer in the vocabulary, `Model::relay_access`, says which relays a node reads and which it
-writes into: every relay whose rows it reads, every relay whose materialized state it reads, and
-every way it writes rows into one. A node writes along a route, through an error arm of a route,
-through an error arm of its own, which handles what fails before its routes, through an emitter's
-error arm, and along a correlation timeout. The edges data travels in the domain's graph, the search
-that refuses a loop, the order in which a swap stops parts, the relays an alteration or a planned
-move holds, the cluster nodes a planned move asks to hold its rows back, and the nodes a new
-partition epoch replaces all read that answer, so no decision misses a writer another one counts.
-It takes every Model apart field by field: a new kind, field or clause that names a relay does not
-compile until the answer says what the node does with it.
+The Model vocabulary owns a graph node's relay connections in `Model::relay_access`. For each Model
+kind it lists each relay that supplies rows, each materialized state read, and each way the node
+writes to a relay. A normal route, a route's error arm, a node's own error arm, an emitter's error
+arm, and a correlation timeout each count as a write. The vocabulary matches every Model kind and
+its relay-bearing clauses exhaustively. Adding a kind, field, or clause requires declaring its
+effect on relay access there.
+
+The registry uses these declarations to build the graph it checks for loops and to plan changes
+to a running graph. A swap reads them to order stops from upstream to downstream. Model changes
+and planned ownership handoffs read them to choose which relays to hold, when each hold closes,
+and which cluster nodes must finish deliveries first. A change in the partition count reads the
+same record inputs, materialized state reads, and writes to find the graph nodes affected by the
+new partition layout. Each planner derives its decision from these declarations.
 
 An alteration holds the input relays of the nodes it affects, except a relay that only those nodes
 write into, whichever way they write it. They stop writing once they have drained, and what they
