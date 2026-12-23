@@ -159,12 +159,8 @@ impl ClaimantUnit {
         if self.save.runs() {
             return;
         }
-        self.moves.store_owed_lifecycle(
-            &mut self.save,
-            &self.context,
-            &self.template,
-            &self.parts,
-        );
+        self.moves
+            .store_owed_lifecycle(&mut self.save, &self.context, &self.template, &self.parts);
         if self.save.runs() {
             let read = self.parts.read();
             for held in read.held(self.parts.node()) {
@@ -181,9 +177,9 @@ impl ClaimantUnit {
     }
 
     async fn progress(&mut self, progress: ClaimProgress) {
-        let outcome =
-            self.moves
-                .progress(&self.context, &self.template, &mut self.parts, progress);
+        let outcome = self
+            .moves
+            .progress(&self.context, &self.template, &mut self.parts, progress);
         for input in outcome.released {
             let key = input.batch.key.clone().assured("every model row has a key");
             assert!(

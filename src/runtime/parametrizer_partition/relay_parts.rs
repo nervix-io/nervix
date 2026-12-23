@@ -83,6 +83,17 @@ impl ParametrizerPartitionService {
         Ok(parts.use_or_install_relay_part(relay, |standing| create(earlier, standing)))
     }
 
+    /// The lifetime of `key`'s branch this node knows of: the one the owner decided on, or without
+    /// one the last lifetime something here still belongs to.
+    pub(in crate::runtime) fn known_lifetime(&self, key: &BranchKey) -> Option<u64> {
+        let view = self.view.load();
+        let entry = view.branches.get(&ViewKey(key.clone()))?;
+        match entry.decision {
+            Some(decision) => Some(decision.incarnation),
+            None => Some(entry.parts.incarnation()),
+        }
+    }
+
     /// Whether this node's view answers what became of `key`'s lifetime `incarnation`: it holds that
     /// lifetime, or the owner decided on it or a later one.
     pub(in crate::runtime) fn knows_lifetime(&self, key: &BranchKey, incarnation: u64) -> bool {

@@ -336,7 +336,7 @@ pub(in crate::runtime) async fn run_processor_unit(
                         // it reads, so a unit parks one batch of keys it still locates or claims,
                         // and one more of keys whose installed claims wait for a stored lifecycle.
                         let capacity = match template.relays.get(&template.root_relay) {
-                            Some(relay) => relay.services.owner_capacity(),
+                            Some(relay) => relay.services.capacity().get(),
                             None => 1,
                         };
                         let begun = nervix_primitives::expect_lint!(

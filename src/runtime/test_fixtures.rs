@@ -455,16 +455,37 @@ pub(super) fn parametrizer_model(schema: &str, relay: &str, _fields: &[&str]) ->
     }
 }
 
+/// The services of a relay outside any branch that no other node reads.
 pub(super) fn test_relay_boundary_services() -> Arc<super::RelayBoundaryServices> {
+    test_services_of(super::RelayBoundaryFanout::unparametrized_with_capacity(
+        STUPID_CHANNEL_CAPACITY_REMOVE_ME,
+    ))
+}
+
+/// The services of `fanout`'s relay, which is one unit and which no other node reads.
+pub(super) fn test_services_of(
+    fanout: super::RelayBoundaryFanout,
+) -> Arc<super::RelayBoundaryServices> {
+    test_partitioned_services_of(fanout, RelayPartitioning::Whole)
+}
+
+/// The services of `fanout`'s relay divided as `partitioning` says, which no other node reads.
+pub(super) fn test_partitioned_services_of(
+    fanout: super::RelayBoundaryFanout,
+    partitioning: RelayPartitioning,
+) -> Arc<super::RelayBoundaryServices> {
     Arc::new(super::RelayBoundaryServices::new(
-        super::RelayBoundaryFanout::direct_with_capacity(STUPID_CHANNEL_CAPACITY_REMOVE_ME),
-        0,
-        0,
-        Vec::new(),
+        fanout,
+        &super::RemoteRuntimeConsumers::default(),
         None,
-        RelayPartitioning::Whole,
+        partitioning,
         nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
     ))
+}
+
+/// The graph node a test's reader of a relay stands for.
+pub(super) fn test_reader(name: &str) -> NodeRef {
+    NodeRef::new(ModelKind::Junction, named::<ModelName>(name))
 }
 
 /// Attaches `runtime` to a cluster of one node on loopback, named `node_id`, the way a starting
@@ -1581,7 +1602,7 @@ pub(super) fn install_test_domain_revision(
             reingestor_tasks: HashMap::default(),
             placement_tasks: HashMap::default(),
             relay_state_tasks: BTreeMap::default(),
-            relay_owner_tasks: BTreeMap::default(),
+            relay_unit_owners: BTreeMap::default(),
             tasks: Vec::new(),
         },
     );
@@ -2103,29 +2124,32 @@ pub(super) async fn let_the_raced_work_go_on() {
 }
 
 /// Relays a test builds on its own, whose content counts in held memory no node shows.
-impl super::relay_boundary::RelayConsumerFanout {
-    /// A fan-out of `capacity` owner places.
-    #[cfg(any(feature = "shuttle", feature = "loom"))]
-    pub(super) fn with_capacity(capacity: NonZeroUsize) -> Self {
-        Self::new(capacity, &super::relay_boundary::test_held_memory())
-    }
-}
-
-impl super::relay_boundary::BranchCollapseNode {
-    /// A branch-collapsing node of `capacity` owner places.
-    pub(super) fn with_capacity(capacity: NonZeroUsize) -> Self {
-        Self::new(capacity, &super::relay_boundary::test_held_memory())
-    }
-}
-
 impl super::RelayBoundaryFanout {
-    /// A direct fan-out of `capacity` owner places.
-    pub(super) fn direct_with_capacity(capacity: NonZeroUsize) -> Self {
-        Self::direct(capacity, &super::relay_boundary::test_held_memory())
+    /// A relay outside any branch, with `capacity` places.
+    pub(super) fn unparametrized_with_capacity(capacity: NonZeroUsize) -> Self {
+        Self::unparametrized(capacity, &super::relay_boundary::test_held_memory())
     }
 
-    /// A branch-collapsing fan-out of `capacity` owner places.
-    pub(super) fn branch_collapse_with_capacity(capacity: NonZeroUsize) -> Self {
-        Self::branch_collapse(capacity, &super::relay_boundary::test_held_memory())
+    /// A relay with `capacity` places for every branch of `parametrizer`, whose partitions
+    /// `runtime` has installed.
+    pub(super) fn parametrized_with_capacity(
+        runtime: &super::Runtime,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        relay: &RelayName,
+        capacity: NonZeroUsize,
+    ) -> Self {
+        Self::parametrized(
+            capacity,
+            &super::relay_boundary::test_held_memory(),
+            super::BranchesOwner::new(runtime, domain, parametrizer, relay),
+        )
+    }
+}
+
+impl super::RelayBoundaryServices {
+    /// A session subscription of this relay, whatever its definition says.
+    pub(super) fn subscription_receiver(&self) -> super::RelaySubscriptionReceiver {
+        self.fanout.subscriptions().attach_undeclared()
     }
 }

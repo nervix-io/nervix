@@ -37,12 +37,13 @@
 
 use std::collections::VecDeque;
 
-use nervix_interconnect::{RelayPayloadBranch, RoutedReader, RoutedSessions, SessionHandOver};
+use nervix_interconnect::{RoutedReader, RoutedSessions, SessionHandOver};
 use nervix_primitives::{sync::blocking, task::TaskTrackerToken};
 use nervix_relay_channel::{Place, Places, PlacesClosed, PlacesUsage, Reserved, TryTake};
 
 use super::{
     parametrizer_partition::BranchStanding,
+    relay_boundary::RELAY_BUFFER_DIRECTION_CONCRETE,
     relay_forwarding::ForwardedBody,
     relay_held_messages::RelayMessageHold,
     relay_readers::{SessionInbox, SessionShare, StoredBatch, UnreadBatch},
@@ -144,8 +145,12 @@ struct Forwarding {
     /// Whether a run delivers this queue. A run ends when the queue is empty or its route was
     /// withdrawn, and whoever puts in the next batch starts another.
     running: bool,
-    /// Ended when the queue runs empty, for the branch's next lifetime, whose batches go after.
-    emptied: Option<CancellationToken>,
+    /// The branch whose batch a run delivers now. The batch is out of the queue by then, and may
+    /// still come back to its head.
+    under_way: Option<BranchKey>,
+    /// Ended when batches next leave the queue, for a later lifetime of a branch that waits for one
+    /// of them.
+    next_left: Option<CancellationToken>,
     to_readers: Option<ReadersChannel>,
     to_sessions: Option<StdArc<RelayOutboundSlot>>,
 }
@@ -248,6 +253,19 @@ pub(super) struct Forward {
     pub(super) under_way: Option<TaskTrackerToken>,
 }
 
+/// What a run does next for its node.
+#[derive(Debug)]
+pub(super) enum NextForward {
+    /// It delivers this batch.
+    Deliver(Forward),
+    /// It waits until this ends and looks again: a batch that an earlier lifetime of the same branch
+    /// has for the node goes first.
+    After(CancellationToken),
+    /// It ends. Its queue is empty, or the route of the batch at its head was withdrawn, and whoever
+    /// withdrew it moves the batch on. The next batch starts another run.
+    Nothing,
+}
+
 /// Whom a batch is stored for.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Audience<'a> {
@@ -296,7 +314,6 @@ impl Drop for PartUse {
 
 /// What a part still held when its last use ended, dropped once its lock is released.
 struct RetiredContents {
-    _earlier: Option<RelayPart>,
     _forwarding: BTreeMap<ClusterNodeName, Forwarding>,
     _ingress: Option<IngressChannel>,
 }
@@ -320,8 +337,10 @@ impl PartContents {
             return None;
         }
         self.lifetime = PartLifetime::Retired;
+        // A later lifetime that looks back through this part goes on to the one before it, while
+        // something still uses that one.
+        RelayPart::skip_retired(&mut self.earlier);
         Some(RetiredContents {
-            _earlier: self.earlier.take(),
             _forwarding: std::mem::take(&mut self.forwarding),
             _ingress: self.ingress.take(),
         })
@@ -392,10 +411,21 @@ impl PartContents {
 }
 
 impl Forwarding {
-    fn runs_empty(&mut self) {
-        self.running = false;
-        if let Some(emptied) = self.emptied.take() {
-            emptied.cancel();
+    /// Whether a batch of `key` is still on its way. The queue has no more batches than its part
+    /// has places, and the one that came back.
+    fn has_batch_of(&self, key: &BranchKey) -> bool {
+        if self.under_way.as_ref() == Some(key) {
+            return true;
+        }
+        self.items
+            .iter()
+            .any(|batch| batch.stored.batch().key.as_ref() == Some(key))
+    }
+
+    /// Lets whoever waits for a batch of this queue look for it again.
+    fn batches_left(&mut self) {
+        if let Some(next_left) = self.next_left.take() {
+            next_left.cancel();
         }
     }
 
@@ -435,6 +465,13 @@ impl RelayPart {
     /// The one part of an unparametrized relay, which lives as long as the relay does here.
     pub(super) fn of_relay(unit: Arc<RelayUnit>) -> Self {
         Self::new(unit, None, BranchStanding::Held, None)
+    }
+
+    /// The part of a parametrized relay's unit that takes the batches of branches this node knows
+    /// nothing of any more, such as one an error route held while its branch ended. It belongs to
+    /// no branch and goes with its last use.
+    pub(super) fn after_branches(unit: Arc<RelayUnit>) -> Self {
+        Self::new(unit, None, BranchStanding::Ended, None)
     }
 
     /// The part of one lifetime of a branch, which stands with its partition as `standing` says.
@@ -484,8 +521,18 @@ impl RelayPart {
         self.0.branch.as_ref().map(|branch| &branch.key)
     }
 
-    pub(super) fn fingerprint(&self) -> Option<BranchKeyFingerprint> {
-        self.0.branch.as_ref().map(|branch| branch.fingerprint)
+    /// What a fence of single branches knows the branch of `batch`, a batch this part takes, by.
+    pub(super) fn fingerprint_of(&self, batch: &RelayRecordBatch) -> Option<BranchKeyFingerprint> {
+        match &self.0.branch {
+            Some(branch) => Some(branch.fingerprint),
+            None => batch.key.as_ref().map(BranchKey::fingerprint),
+        }
+    }
+
+    /// Whether a producer of `key` can keep the part for all its batches. The part for branches this
+    /// node knows nothing of is shared by their keys, so their producers look for one each time.
+    pub(super) fn is_dedicated_to(&self, key: &Option<BranchKey>) -> bool {
+        self.0.branch.is_some() == key.is_some()
     }
 
     /// Which lifetime of its branch the part belongs to.
@@ -505,12 +552,6 @@ impl RelayPart {
     /// How the relay ended here, once it did. A sender that finds the line closed reads it.
     pub(super) fn ended(&self) -> Option<RelayEnd> {
         self.0.contents.lock().ended
-    }
-
-    /// How a payload names this part's branch on its way to another node.
-    pub(super) fn payload_branch(&self, batch: &RelayRecordBatch) -> Option<RelayPayloadBranch> {
-        let incarnation = self.incarnation()?;
-        RelayPayloadBranch::new(BranchKey::to_remote_key(&batch.key), incarnation)
     }
 
     /// Takes a place if one is free and no other sender waits for it.
@@ -734,23 +775,36 @@ impl RelayPart {
         slot
     }
 
-    /// What the run for `target` delivers next. The batch leaves its place, and is the run's until
-    /// the other node took it. Nothing is left for the run when the queue is empty, or when the
-    /// route of the batch at its head was withdrawn: whoever withdrew it moves the batch on.
-    pub(super) fn next_forward(&self, target: &ClusterNodeName) -> Option<Forward> {
+    /// What the run for `target` does next, now that the delivery before is over. A batch it
+    /// delivers leaves its place, and is the run's until the other node took it.
+    pub(super) fn next_forward(&self, target: &ClusterNodeName) -> NextForward {
         let (forward, place) = {
             let mut contents = self.0.contents.lock();
-            let queue = contents.forwarding.get_mut(target)?;
-            let Some(batch) = queue.items.front() else {
-                queue.runs_empty();
-                return None;
+            let contents = &mut *contents;
+            let Some(queue) = contents.forwarding.get_mut(target) else {
+                return NextForward::Nothing;
             };
+            queue.under_way = None;
+            queue.batches_left();
+            let Some(batch) = queue.items.front() else {
+                queue.running = false;
+                return NextForward::Nothing;
+            };
+            // A sender puts its batch into the branch's earlier lifetime before the next one into
+            // this, so what it sent first is found there now that this batch is here.
+            Self::skip_retired(&mut contents.earlier);
+            if let Some(key) = &batch.stored.batch().key
+                && let Some(earlier) = &contents.earlier
+                && let Some(next_left) = earlier.on_its_way(target, key)
+            {
+                return NextForward::After(next_left);
+            }
             let under_way = match &batch.recipients {
                 Recipients::Readers { route, .. } => match route.begin_delivery() {
                     Some(under_way) => Some(under_way),
                     None => {
                         queue.running = false;
-                        return None;
+                        return NextForward::Nothing;
                     }
                 },
                 Recipients::Sessions(_) => None,
@@ -759,6 +813,7 @@ impl RelayPart {
                 .items
                 .pop_front()
                 .verified("the queue's head was read above under the same lock");
+            queue.under_way = batch.stored.batch().key.clone();
             let slot = queue.channel_for(&batch);
             let place = batch.place.take();
             let forward = Forward {
@@ -769,7 +824,7 @@ impl RelayPart {
             (forward, place)
         };
         drop(place);
-        Some(forward)
+        NextForward::Deliver(forward)
     }
 
     /// Puts a batch the other node certainly did not take back to the head of its queue.
@@ -793,52 +848,35 @@ impl RelayPart {
         batch.settle(ended);
     }
 
-    /// Resolves once every batch an earlier lifetime of this branch had for `target` is there, or
-    /// cannot get there any more. A run waits for it before its first delivery.
-    pub(super) async fn earlier_forwards_done(&self, target: &ClusterNodeName) {
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let earlier = {
-                let mut contents = self.0.contents.lock();
-                let gone = match &contents.earlier {
-                    Some(earlier) => earlier.is_retired(),
-                    None => return,
-                };
-                if gone {
-                    contents.earlier.take()
-                } else {
-                    contents.earlier.clone()
-                }
-            };
-            let Some(earlier) = earlier else {
-                return;
-            };
-            let Some(emptied) = earlier.forwards_emptied(target) else {
-                return;
-            };
-            emptied.cancelled().await;
-        }
-    }
-
-    fn is_retired(&self) -> bool {
-        self.0.contents.lock().lifetime == PartLifetime::Retired
-    }
-
-    /// Ends when this part, or one before it, has nothing left for `target`; `None` when that is so
-    /// already.
-    fn forwards_emptied(&self, target: &ClusterNodeName) -> Option<CancellationToken> {
+    /// Whether this part, or one before it, still has a batch of `key` for `target`. What comes back
+    /// ends when batches next leave that queue, which is when to look again.
+    fn on_its_way(&self, target: &ClusterNodeName, key: &BranchKey) -> Option<CancellationToken> {
         let mut contents = self.0.contents.lock();
         if let Some(queue) = contents.forwarding.get_mut(target)
-            && (queue.running || !queue.items.is_empty())
+            && queue.has_batch_of(key)
         {
-            let emptied = queue.emptied.get_or_insert_with(CancellationToken::new);
-            return Some(emptied.clone());
+            let next_left = queue.next_left.get_or_insert_with(CancellationToken::new);
+            return Some(next_left.clone());
         }
-        // This part's own runs waited for the parts before it, so only a part that never sent
-        // anything there has to ask further back.
+        Self::skip_retired(&mut contents.earlier);
         let earlier = contents.earlier.clone();
         drop(contents);
-        earlier?.forwards_emptied(target)
+        earlier?.on_its_way(target, key)
+    }
+
+    /// Goes back from `earlier` to the first part that something still uses. A retired part keeps
+    /// the one before it only while that one was in use, so the way back is short.
+    fn skip_retired(earlier: &mut Option<RelayPart>) {
+        while let Some(part) = earlier {
+            let before = {
+                let contents = part.0.contents.lock();
+                if contents.lifetime != PartLifetime::Retired {
+                    return;
+                }
+                contents.earlier.clone()
+            };
+            *earlier = before;
+        }
     }
 
     /// Moves every batch whose route was withdrawn on to where its readers run now, in the order
@@ -976,12 +1014,10 @@ impl RelayPart {
                 }
                 settled.push(batch);
             }
-            // The run of a queue that lost its last batch here ended at that batch, so nobody else
-            // tells the branch's next lifetime that the queue is empty.
+            // The run of a queue that lost batches here ended at the first of them, so nobody else
+            // tells the branch's next lifetime that they are gone.
             for queue in contents.forwarding.values_mut() {
-                if queue.items.is_empty() && !queue.running {
-                    queue.runs_empty();
-                }
+                queue.batches_left();
             }
         }
         drop(settled);
@@ -1065,10 +1101,12 @@ impl RelayPart {
     /// Takes the part out of its branch, where nothing uses it any more.
     fn leave_branch(&self, retired: RetiredContents) {
         drop(retired);
-        if let Some(branch) = &self.0.branch
-            && let Some(branches) = self.0.unit.branches()
-        {
-            branches.release(&branch.key, self);
+        let Some(branches) = self.0.unit.branches() else {
+            return;
+        };
+        match &self.0.branch {
+            Some(branch) => branches.release(&branch.key, self),
+            None => branches.release_after_branches(self),
         }
     }
 
@@ -1097,7 +1135,7 @@ impl RelayPart {
             if let Some(slot) = queue.to_sessions.take() {
                 slot.cancellation().cancel();
             }
-            queue.runs_empty();
+            queue.batches_left();
             for batch in queue.items {
                 batch.settle(end);
             }

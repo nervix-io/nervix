@@ -24,10 +24,10 @@
     )
 )]
 
-use nervix_primitives::sync::atomic::fence;
+use nervix_primitives::sync::{atomic::fence, blocking};
 
 use super::{
-    parametrizer_partition::{BranchStanding, ParametrizerPartitionService, Superseded},
+    parametrizer_partition::{ParametrizerPartitionService, Superseded},
     relay_part::{PartBranch, PartUse, RelayEnd, RelayPart},
     relay_unit::RelayUnit,
     *,
@@ -41,6 +41,9 @@ pub(super) struct UnitBranches {
     /// The partition's service, kept from the first binding. A service that was replaced says so,
     /// and the next binding finds the one that replaced it.
     followed: ArcSwapOption<Arc<ParametrizerPartitionService>>,
+    /// The part for the batches of branches this node knows nothing of any more, while something
+    /// uses it.
+    after_branches: blocking::Mutex<Option<RelayPart>>,
 }
 
 /// Which parametrizer decides the branches of a relay, and the graph node that names the relay's
@@ -81,6 +84,7 @@ impl BranchesOwner {
             owner: self.clone(),
             unit,
             followed: ArcSwapOption::empty(),
+            after_branches: blocking::Mutex::new(None),
         }
     }
 }
@@ -125,34 +129,48 @@ impl UnitBranches {
 
     /// Uses the part of `unit` that belongs to the branch `key` in its lifetime `incarnation`, and
     /// makes the part when it does not exist here yet.
+    ///
+    /// Without a lifetime the batch belongs to the one this node knows: the one the partition holds,
+    /// or the last one for as long as something of it is still here. A key of which nothing is left
+    /// has no branch to hold its part, so its batches share the unit's own.
     pub(super) fn bind(
         &self,
         unit: &Arc<RelayUnit>,
         key: &BranchKey,
-        incarnation: u64,
+        incarnation: Option<u64>,
     ) -> Result<PartUse, RelayRefusal> {
         let relay = &self.owner.0.relay;
-        let make = |earlier: Option<RelayPart>, standing| {
-            let branch = PartBranch {
-                key: key.clone(),
-                fingerprint: key.fingerprint(),
-                incarnation,
-            };
-            // A part another relay of this name left behind has nothing to send before this one.
-            let earlier = earlier.filter(|earlier| Arc::ptr_eq(earlier.unit(), unit));
-            RelayPart::of_branch(unit.clone(), branch, standing, earlier)
-        };
         loop {
             if unit.relay().is_dropped() {
-                return Ok(Self::use_ended_part(make(None, BranchStanding::Ended)));
+                return Ok(Self::use_ended_part(RelayPart::after_branches(
+                    unit.clone(),
+                )));
             }
             let Some(partition) = self.partition() else {
                 return Err(RelayRefusal::Branch);
             };
+            let incarnation = match incarnation {
+                Some(incarnation) => incarnation,
+                None => match partition.known_lifetime(key) {
+                    Some(incarnation) => incarnation,
+                    None => return Ok(self.bind_after_branches(unit)),
+                },
+            };
             let made = std::cell::Cell::new(false);
             let bound = partition.bind_relay_part(relay, key, incarnation, |earlier, standing| {
                 made.set(true);
-                make(earlier, standing)
+                // A part another relay of this name left behind has nothing to send before this
+                // one. A batch of the key that came after its last lifetime does.
+                let earlier = match earlier {
+                    Some(earlier) if Arc::ptr_eq(earlier.unit(), unit) => Some(earlier),
+                    Some(_) | None => self.after_branches.lock().clone(),
+                };
+                let branch = PartBranch {
+                    key: key.clone(),
+                    fingerprint: key.fingerprint(),
+                    incarnation,
+                };
+                RelayPart::of_branch(unit.clone(), branch, standing, earlier)
             });
             let used = match bound {
                 Ok(used) => used,
@@ -180,8 +198,41 @@ impl UnitBranches {
         }
     }
 
-    /// A part of a dropped relay, for a sender or a delivery that comes after the drop. It never
-    /// enters its branch, where a relay created again under the same name may have a part by now.
+    /// Uses the part of `unit` for batches whose branch this node knows nothing of any more, and
+    /// makes it when none of them is under way.
+    ///
+    /// A capacity change and a drop say so first and then go over the parts. They look for this one
+    /// under the same lock, so either they find it or it is made after they said so.
+    fn bind_after_branches(&self, unit: &Arc<RelayUnit>) -> PartUse {
+        let mut current = self.after_branches.lock();
+        if let Some(part) = &*current
+            && let Some(used) = part.begin_use()
+        {
+            return used;
+        }
+        let part = RelayPart::after_branches(unit.clone());
+        if unit.relay().is_dropped() {
+            return Self::use_ended_part(part);
+        }
+        let used = part
+            .begin_use()
+            .assured("a part leaves its place with its last use, and this one had none yet");
+        *current = Some(part);
+        used
+    }
+
+    /// Forgets `part`, which took batches of branches that were over, with its last use.
+    pub(super) fn release_after_branches(&self, part: &RelayPart) {
+        let mut current = self.after_branches.lock();
+        if let Some(kept) = &*current
+            && kept.same(part)
+        {
+            *current = None;
+        }
+    }
+
+    /// A part of a dropped relay, for a sender or a delivery that comes after the drop. It belongs to
+    /// no branch: a relay created again under the same name may have a part there by now.
     fn use_ended_part(part: RelayPart) -> PartUse {
         part.end(RelayEnd::Dropped);
         part.begin_use()
@@ -201,6 +252,10 @@ impl UnitBranches {
         nervix::dispatch(reason = "a graph change goes over the parts of one relay unit")
     )]
     pub(super) fn visit_parts(&self, unit: &Arc<RelayUnit>, visit: impl Fn(&RelayPart)) {
+        let after_branches = self.after_branches.lock().clone();
+        if let Some(part) = after_branches {
+            visit(&part);
+        }
         let Some(partition) = self.partition() else {
             return;
         };
@@ -218,6 +273,10 @@ impl UnitBranches {
         nervix::context(lifecycle, reason = "a relay that ends settles its parts once")
     )]
     pub(super) fn end_parts(&self, unit: &Arc<RelayUnit>, end: RelayEnd) {
+        let after_branches = self.after_branches.lock().take();
+        if let Some(part) = after_branches {
+            part.end(end);
+        }
         if let Some(partition) = self.partition() {
             let relay = &self.owner.0.relay;
             partition.visit_relay_parts(relay, |part| {
@@ -260,14 +319,6 @@ impl UnitBranches {
                 "could not read the table of a branch another node delivered for"
             );
         }
-    }
-
-    /// The incarnation of `key`'s branch that a sender on this node may bind to, or nothing when the
-    /// partition holds no such branch.
-    pub(super) fn held_incarnation(&self, key: &BranchKey) -> Option<u64> {
-        let partition = self.partition()?;
-        let view = partition.view.load();
-        Some(view.entry(key)?.incarnation)
     }
 
     /// Takes `part`, which nothing uses any more, out of the branch `key`.

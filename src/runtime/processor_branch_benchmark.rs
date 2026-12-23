@@ -6,8 +6,8 @@
 //!
 //! Layer: harness.
 //! - **Owns.** A planned junction, reorderer, correlator or deduplicator, the task that runs one
-//!   of its branches, the relay owners of its outputs and the tasks that drain them.
-//! - **Depends on.** The production planner, branch template, branch task and relay owners.
+//!   of its branches, the relays of its outputs and the tasks that drain them.
+//! - **Depends on.** The production planner, branch template, branch task and relays.
 //! - **Must not know.** Schedules, interconnect or control-plane placement.
 
 #![cfg_attr(
@@ -41,7 +41,7 @@ use nervix_recovery::Discarded as _;
 use super::{
     DomainRoutingSnapshot, NodeQuiesceCounters, NodeQuiesceWorkGuard, PreparedProcessorBranch,
     ProcessorBranchLifetime, ProcessorBranchTask, ProcessorRuntimeContext, RelayBoundaryFanout,
-    RelayBoundaryServices, RelayOwnerTask, RelayPartitioning, RelayRecordBatch, RelayRuntimeFanIn,
+    RelayBoundaryServices, RelayPartitioning, RelayRecordBatch, RemoteRuntimeConsumers,
     RetainedStateOpening, Runtime, RuntimeEnvironment, RuntimeSettings, ScheduledStateAssignment,
     ScheduledStateIdentity, TaskStopWait, planning,
     processor_branch_task::{
@@ -229,8 +229,8 @@ pub(in crate::runtime) struct FixtureExecution {
     pub(in crate::runtime) behind_data_path: bool,
 }
 
-/// One branch of a planned processor run by its production branch task, with the relay owners of
-/// its output and a task that drains, and acknowledges, everything the output relay delivers.
+/// One branch of a planned processor run by its production branch task, with its output relay and a
+/// task that drains, and acknowledges, everything that relay delivers.
 pub(in crate::runtime) struct ProcessorBranchFixture {
     pub(in crate::runtime) runtime: Runtime,
     pub(in crate::runtime) domain: DomainName,
@@ -241,7 +241,6 @@ pub(in crate::runtime) struct ProcessorBranchFixture {
     counters: Arc<NodeQuiesceCounters>,
     /// The rows the output relay has delivered so far.
     delivered: StdArc<AtomicU64>,
-    owner: RelayOwnerTask,
     drain: nervix_primitives::task::JoinHandle<()>,
 }
 
@@ -293,24 +292,19 @@ impl ProcessorBranchFixture {
             relay_schemas.insert(input.clone(), schema.clone());
         }
         relay_schemas.insert(output.clone(), schema.clone());
-        let fanout = RelayBoundaryFanout::direct(
+        let fanout = RelayBoundaryFanout::unparametrized(
             NonZeroUsize::new(64).verified("a fixed nonzero capacity"),
             runtime.executor().held_memory(),
         );
-        let mut downstream =
-            RelayRuntimeFanIn::new(fanout.runtime_consumer_receiver_for_mode(AckMode::Attached));
+        let reader = NodeRef::new(ModelKind::Junction, name::<ModelName>("downstream"));
+        let mut downstream = fanout.register_reader(&reader, AckMode::Attached);
         let services = Arc::new(RelayBoundaryServices::new(
             fanout,
-            1,
-            0,
-            Vec::new(),
+            &RemoteRuntimeConsumers::default(),
             None,
             RelayPartitioning::Whole,
             Arc::new(AckRootTracker::default()),
         ));
-        let owner = runtime
-            .spawn_relay_owner_task(&domain, &output, Unit::SINGLE, services.clone(), None)
-            .assured("a whole relay schedules its single unit");
         let mut relay_services = HashMap::default();
         relay_services.insert(output.clone(), services);
         runtime.inner.domain_routings.insert(
@@ -417,7 +411,6 @@ impl ProcessorBranchFixture {
             task,
             counters,
             delivered,
-            owner,
             drain,
         }
     }
@@ -505,22 +498,16 @@ impl ProcessorBranchFixture {
     pub(in crate::runtime) async fn end(self) {
         let Self {
             runtime,
-            owner,
             drain,
             task,
             ..
         } = self;
         drop(task);
-        let wait = runtime.graceful_task_stop();
-        owner
-            .stop(wait)
-            .await
-            .assured("the fixture relay owner stops");
         drain.abort();
         drain
             .await
             .discarded("an aborted drain reports only its own cancellation");
-        // The relay owner ran on this runtime's services, so it ends after them.
+        // The drain and the branch ran on this runtime's services, so they end before them.
         drop(runtime);
     }
 }

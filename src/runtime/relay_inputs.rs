@@ -22,7 +22,8 @@
     nervix_lint,
     nervix::context(
         lifecycle,
-        reason = "a swap, a restore or a drop moves the registrations of each unit it replaces once"
+        reason = "a swap, a restore or a drop moves the registrations of each unit it replaces \
+                  once"
     )
 )]
 

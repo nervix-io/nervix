@@ -57,10 +57,8 @@ pub(super) use relay_parts::Superseded;
 
 use super::{
     BranchKey, BranchRegistry, BranchSnapshotEntry, NodeSave, PersistedRuntimeStateEntry,
-    RelayPartitioning, Runtime,
-    partition_claims::UnitPartitionTransition,
+    RelayPartitioning, Runtime, partition_claims::UnitPartitionTransition,
     partition_holdings::HoldingsTracker,
-    relay_part::{PartUse, RelayPart},
 };
 use crate::{
     metrics::BranchEvictionReason,
@@ -1321,8 +1319,9 @@ impl ParametrizerPartitionService {
         held.assured("every attempt of the update above records the container it publishes")
     }
 
-    /// Let `key`'s entry leave this node's view once the owner removed it and its last part has
-    /// stopped or been claimed.
+    /// Let what is left of `key`'s earlier lifetimes go once their last parts have ended, and its
+    /// entry leave this node's view once the owner removed it and its last part has stopped or been
+    /// claimed.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1335,6 +1334,9 @@ impl ParametrizerPartitionService {
     )]
     pub(super) fn release_removed(&self, key: &BranchKey) {
         let _structure = self.structure.lock();
+        if let Some(parts) = self.view.load().parts(key) {
+            parts.unlink_empty_earlier();
+        }
         let released = std::cell::Cell::new(false);
         self.view
             .rcu(|current| match current.without_released(key) {

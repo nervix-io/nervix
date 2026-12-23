@@ -153,7 +153,9 @@ impl GeneratorParts {
                 DiffItem::Remove(..) => continue,
             };
             if entry.decision().is_some() {
-                end_earlier_parts(&self.node, entry.parts());
+                if end_earlier_parts(&self.node, entry.parts()) {
+                    partition.release_removed(key);
+                }
                 entry.parts().with_part_or_install(
                     &self.node,
                     || NodePart::Generator(GeneratorBranchTaskState::new(self.routes)),
@@ -302,6 +304,36 @@ impl GeneratorBranch {
         self.parts
             .with_part(&unit.node, |part| part.map(|part| visit(part.generator())))
     }
+
+    /// The part of `route`'s relay that takes the rows of this branch. The branch keeps the one it
+    /// found, so only its first flush looks for it.
+    pub(super) fn output_part(
+        &self,
+        unit: &GeneratorParts,
+        route: usize,
+        services: &RelayBoundaryServices,
+    ) -> error_stack::Result<PartUse, RelayRefusal> {
+        // The partition the branch moved to counts the branch's lifetimes for itself.
+        if !self.decided {
+            return services.bind_part(&self.key, None);
+        }
+        let kept = self.with_state(unit, |state| state.route(route).output.clone());
+        if let Some(Some(part)) = kept {
+            return Ok(part);
+        }
+        let lifetime = if self.key.is_some() {
+            Some(self.parts.incarnation())
+        } else {
+            None
+        };
+        let part = services.bind_part(&self.key, lifetime)?;
+        // A replaced part ends after the lock on the branch's parts.
+        let replaced = self.with_state(unit, |state| {
+            state.route(route).output.replace(part.clone())
+        });
+        drop(replaced);
+        Ok(part)
+    }
 }
 
 /// Whether a branch this unit's partition no longer holds lives on in the partition its key
@@ -324,12 +356,15 @@ fn end_parts(node: &NodeRef, parts: &BranchParts) {
     end_earlier_parts(node, parts);
 }
 
-/// End the parts `node` holds in incarnations before the one `parts` holds.
-fn end_earlier_parts(node: &NodeRef, parts: &BranchParts) {
+/// End the parts `node` holds in incarnations before the one `parts` holds, and tell whether there
+/// were any.
+fn end_earlier_parts(node: &NodeRef, parts: &BranchParts) -> bool {
+    let mut ended = false;
     while let Some(earlier) = parts.earlier_holding(node) {
         drop(earlier.take(node));
+        ended = true;
     }
-    parts.unlink_empty_earlier();
+    ended
 }
 
 #[cfg(test)]

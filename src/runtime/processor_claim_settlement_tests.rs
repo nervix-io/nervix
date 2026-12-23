@@ -416,7 +416,7 @@ impl RepartitionedUnit {
     }
 
     /// Starts the unit's task over `input`, and waits until it began its moves.
-    async fn start(&self, input: &RelayBroadcast<RelayRecordBatch>) -> RunningProcessor {
+    async fn start(&self, input: &ReadersOnlyRelay) -> RunningProcessor {
         let processor = self
             .fixture
             .start_in_transition(&self.runtime, &self.domain, input);
@@ -433,15 +433,14 @@ impl RepartitionedUnit {
     /// Hands the unit's task one row of `key` and returns how its acknowledgement will end.
     async fn send(
         &self,
-        input: &RelayBroadcast<RelayRecordBatch>,
+        input: &ReadersOnlyRelay,
         key: &BranchKey,
         latency: i64,
     ) -> AckCompletion {
         let (acks, completion) = AckSet::root();
         input
-            .broadcast(self.fixture.input_batch(&Some(key.clone()), latency, acks))
-            .await
-            .expect("the input queues");
+            .publish(self.fixture.input_batch(&Some(key.clone()), latency, acks))
+            .await;
         completion
     }
 
@@ -624,12 +623,8 @@ impl<'unit> DrivenClaims<'unit> {
 
     /// Starts the save the installed claims wait for, as each pass of the unit's loop does.
     fn store_owed(&mut self) {
-        self.moves.store_owed_lifecycle(
-            &mut self.save,
-            &self.context,
-            &self.template,
-            &self.parts,
-        );
+        self.moves
+            .store_owed_lifecycle(&mut self.save, &self.context, &self.template, &self.parts);
     }
 
     /// Settles what the unit owes for the keys it restored, as the unit's loop does whenever it
@@ -1069,7 +1064,7 @@ async fn a_restored_unit_ends_a_copy_its_partition_does_not_name_before_it_takes
     unit.store_crashed_unit(&beta).await;
     let partition = unit.follow_partition();
     partition.replace(1, []);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let processor = unit.start(&input).await;
     processor.until_it_runs(&[]).await;
 
@@ -1093,7 +1088,7 @@ async fn a_unit_started_before_its_revision_is_published_goes_by_its_own_partiti
     unit.store_crashed_unit(&beta).await;
     let partition = unit.follow_partition_before_its_revision_is_published(&beta, 4);
     partition.replace(1, []);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let processor = unit.start(&input).await;
     processor.until_it_runs(&[]).await;
     processor.stop().await;
@@ -1127,7 +1122,7 @@ async fn a_restored_unit_settles_its_claims_once_its_partitions_table_arrives() 
     let beta = tenant("beta");
     unit.store_crashed_unit(&beta).await;
     let partition = unit.follow_partition();
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let processor = unit.start(&input).await;
     report_catalog(&processor, &[&beta]).await;
     processor.until_it_runs(&[(Some(beta.clone()), 4)]).await;
@@ -1156,7 +1151,7 @@ async fn a_unit_that_comes_back_after_its_transition_leaves_out_the_key_it_gave_
     let _partition = unit.follow_partition();
     unit.store_crashed_holder().await;
     let gamma = tenant("gamma");
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let processor = unit
         .fixture
         .start(&unit.runtime, &unit.domain, &input, Vec::new());
@@ -1179,7 +1174,7 @@ async fn a_unit_that_comes_back_inside_its_transition_keeps_the_key_it_has_to_gi
     let mut unit = RepartitionedUnit::holder(SNAPSHOTS_LATER);
     let _partition = unit.follow_partition();
     unit.store_crashed_holder().await;
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let processor = unit.start(&input).await;
     processor
         .until_it_runs(&[(Some(tenant("beta")), 3), (Some(tenant("gamma")), 4)])
@@ -1251,7 +1246,7 @@ async fn a_unit_that_claimed_nothing_before_reads_no_catalog_at_its_start() {
 #[nervix_primitives::test]
 async fn a_unit_runs_a_claimed_keys_input_once_the_lifecycle_that_names_it_is_stored() {
     let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let processor = unit.start(&input).await;
     let beta = tenant("beta");
     let mut first = unit.send(&input, &beta, 20).await;
@@ -1288,7 +1283,7 @@ async fn a_unit_runs_a_claimed_keys_input_once_the_lifecycle_that_names_it_is_st
 #[nervix_primitives::test]
 async fn a_unit_takes_its_other_keys_input_while_an_installed_claim_waits_for_its_lifecycle() {
     let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let processor = unit.start(&input).await;
     let beta = tenant("beta");
     let mut claimed = unit.send(&input, &beta, 20).await;
@@ -1319,7 +1314,7 @@ async fn a_unit_keeps_the_branch_of_a_waiting_claim_that_its_table_does_not_name
     unit.store_crashed_unit(&zeta).await;
     let partition = unit.follow_partition();
     partition.replace(1, [(zeta.clone(), 4)]);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let processor = unit.start(&input).await;
     let beta = tenant("beta");
     let mut completion = unit.send(&input, &beta, 20).await;
@@ -1378,7 +1373,7 @@ async fn a_unit_stores_a_lifecycle_too_large_for_a_claims_save_at_once() {
     const LONG_NAME: usize = 60_000;
 
     let unit = RepartitionedUnit::on(small_bulk_executor(), SNAPSHOTS_LATER);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let processor = unit.start(&input).await;
     // The count's change moves each of these keys from the holder to the claimant.
     let first = tenant(&"g".repeat(LONG_NAME));
@@ -1417,7 +1412,7 @@ async fn a_unit_ended_after_a_claims_save_goes_on_from_the_lifecycle_the_save_st
     unit.runtime
         .replicated_branch_lifecycle(&unit.lifecycle_placement())
         .publish(snapshot);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let processor = unit.start(&input).await;
     let beta = tenant("beta");
     let completion = unit.send(&input, &beta, 20).await;
@@ -1431,7 +1426,7 @@ async fn a_unit_ended_after_a_claims_save_goes_on_from_the_lifecycle_the_save_st
         .await
         .expect("the aborted task ends");
     assert!(ended.is_err(), "the unit had no time to end itself");
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let restarted = unit.start(&input).await;
     restarted.until_it_runs(&[(Some(beta), 4)]).await;
     restarted.stop().await;
@@ -1442,7 +1437,7 @@ async fn a_unit_ended_after_a_claims_save_goes_on_from_the_lifecycle_the_save_st
 #[nervix_primitives::test]
 async fn a_units_own_snapshot_settles_a_claim_whose_save_finds_no_memory() {
     let unit = RepartitionedUnit::new(Duration::from_millis(200));
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let processor = unit.start(&input).await;
     let beta = tenant("beta");
     let completion = unit.send(&input, &beta, 20).await;
@@ -1510,7 +1505,7 @@ async fn a_unit_that_stops_runs_the_input_of_a_claim_that_waits_for_its_lifecycl
     let zeta = tenant("zeta");
     let partition = unit.follow_partition();
     partition.replace(1, [(beta.clone(), 4)]);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let processor = unit.start(&input).await;
     let installed = unit.send(&input, &beta, 20).await;
     let in_flight = unit.send(&input, &zeta, 30).await;
@@ -1554,7 +1549,7 @@ async fn a_unit_that_cannot_store_its_last_lifecycle_refuses_the_input_of_its_in
     let beta = tenant("beta");
     let partition = unit.follow_partition();
     partition.replace(1, [(beta.clone(), 4)]);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let processor = unit.start(&input).await;
     let completion = unit.send(&input, &beta, 20).await;
     report_catalog(&processor, &[&beta]).await;
@@ -1588,7 +1583,7 @@ async fn a_unit_that_is_handed_over_runs_the_input_of_a_claim_that_waits_for_its
     let beta = tenant("beta");
     let partition = unit.follow_partition();
     partition.replace(1, [(beta.clone(), 4)]);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let processor = unit.start(&input).await;
     let completion = unit.send(&input, &beta, 20).await;
     processor
@@ -1624,8 +1619,8 @@ async fn a_unit_that_is_handed_over_runs_the_input_of_a_claim_that_waits_for_its
     // The successor of the unit goes on from what it was handed. It follows no partition, since no
     // owner answers for the input it dispatches on the test's node.
     unit.fixture.template.parametrizer = None;
-    let output = unit.fixture.start_output(&unit.runtime, &unit.domain);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    unit.fixture.publish_schemas(&unit.runtime, &unit.domain);
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let successor = unit.fixture.spawn(
         &unit.runtime,
         &unit.domain,
@@ -1639,10 +1634,6 @@ async fn a_unit_that_is_handed_over_runs_the_input_of_a_claim_that_waits_for_its
     // The successor's window holds the row its predecessor ran as it ended.
     unit.until_window_holds(&beta, &[20, 30]).await;
     successor.stop().await;
-    output
-        .stop(TaskStopWait::Finish { report_after: WAIT })
-        .await
-        .expect("the fixture relay owner stops");
 }
 
 /// A dropped unit ends at once, whatever its claims wait for: the save that still waits for its
@@ -1651,7 +1642,7 @@ async fn a_unit_that_is_handed_over_runs_the_input_of_a_claim_that_waits_for_its
 async fn a_dropped_unit_releases_the_input_of_a_claim_that_waits_for_its_lifecycle() {
     let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
     let free = unit.free_bulk_bytes();
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let processor = unit.start(&input).await;
     let beta = tenant("beta");
     let completion = unit.send(&input, &beta, 20).await;

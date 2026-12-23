@@ -18,7 +18,7 @@ use nervix_connector::{IngestMessageMetadata, IngestMetadataRow, IngestMetadataV
 use nervix_execution::{CpuForm, CpuSemaphore, MemoryClass};
 use nervix_models::UserName;
 
-use super::*;
+use super::{relay_sending::Sending, *};
 use crate::runtime_schema::{Appended, UnfoldedSet};
 
 #[derive(Debug, Clone, Copy, strum::Display)]
@@ -1610,68 +1610,30 @@ impl Runtime {
                       is an ownership refusal, not an operation failure"
         )
     )]
-    /// Hands `batch` to the owner of the unit of `relay` its key lands in: this node's owner buffer
-    /// of that unit when this node owns it, and otherwise a delivery to the unit's owner. `entry`
-    /// says how it passes the relay's gates on either way: a producer's batch as a producer, and a
-    /// batch another node delivered to the relay's owner here as what the relay already accepted.
-    ///
-    /// A route change can move the unit while a delivery to its former owner has not reached that
-    /// owner. The rows no owner admitted then follow the unit to its owner on the new route once
-    /// that route is in force: the next delivery waits at the unit's dispatch gate, which the change
-    /// holds until it has installed the route. Each further delivery follows another such change,
-    /// so the rows go round at most once per route change that happens while they travel.
+    /// Sends `batch` into `relay`, for a sender that sends for many branches and keeps no hold on the
+    /// part of any one of them. The batch waits for its turn in its branch's part, and is refused
+    /// only when nothing on this node can say which part that is or when the domain ends.
     pub(in crate::runtime) async fn ingest_stream_boundary_message(
         &self,
         domain: &DomainName,
         relay: &RelayName,
         services: &RelayBoundaryServices,
         batch: &RelayRecordBatch,
-        entry: OwnerEntry,
     ) -> RelayDispatchResult {
-        // A producer on another node sent this batch before it applied the drop that removed the
-        // relay, with every producer and consumer of it: the batch counts as done.
-        if services.is_dropped() {
-            return Ok(());
-        }
-        let unit = match services.unit_of(&batch.key) {
-            Ok(unit) => unit,
-            Err(refusal) => {
-                let reason = format!("{refusal:#}");
-                for ack in batch.acks.iter() {
-                    ack.no_ack(reason.clone());
-                }
-                let cause = refusal.change_context(RelayRefusal::Partition);
-                return Err(RelayRejection::new(batch.clone(), cause));
-            }
+        let part = match services.bind_part(&batch.key, None) {
+            Ok(part) => part,
+            Err(cause) => return Err(RelayRejection::unplaced(batch, cause)),
         };
-        let mut rerouted: Option<Box<RelayRecordBatch>> = None;
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let pending = match &rerouted {
-                Some(rows) => rows.as_ref(),
-                None => batch,
-            };
-            if self.owns_relay_unit(services, unit) {
-                return services.enqueue_owner_batch_as(pending, unit, entry).await;
-            }
-            let delivery = match entry {
-                OwnerEntry::Produced => {
-                    services
-                        .dispatch_to_owner(domain, relay, pending, unit)
-                        .await
-                }
-                OwnerEntry::Accepted => {
-                    services
-                        .forward_accepted_to_owner(domain, relay, pending, unit)
-                        .await
-                }
-            };
-            match delivery {
-                OwnerDelivery::Admitted => return Ok(()),
-                OwnerDelivery::Failed(rejection) => return Err(rejection),
-                OwnerDelivery::Rerouted(rows) => rerouted = Some(rows),
-            }
-        }
+        services
+            .send(Sending {
+                runtime: self,
+                domain,
+                relay,
+                part: part.part(),
+                batch,
+                producer: None,
+            })
+            .await
     }
 
     /// Executes the collected ingest group, then builds one Arrow batch per (relay,

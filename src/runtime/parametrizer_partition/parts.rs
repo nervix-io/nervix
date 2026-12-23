@@ -223,8 +223,7 @@ impl BranchParts {
         self.0.held.lock().by_node.insert(node.clone(), part)
     }
 
-    /// Take `node`'s part out of this incarnation. An earlier incarnation that holds nothing any
-    /// more is unlinked as its last part leaves.
+    /// Take `node`'s part out of this incarnation.
     pub(in crate::runtime) fn take(&self, node: &NodeRef) -> Option<NodePart> {
         self.0.held.lock().by_node.remove(node)
     }
@@ -283,6 +282,32 @@ impl BranchParts {
     /// The container of the incarnation linked behind this one.
     pub(in crate::runtime) fn earlier(&self) -> Option<BranchParts> {
         self.0.held.lock().earlier.clone()
+    }
+
+    /// Drop the links to earlier incarnations that hold nothing any more, so their containers are
+    /// released once no unit refers to them. The partition's service calls it while nobody can put
+    /// a part into one of them.
+    pub(super) fn unlink_empty_earlier(&self) {
+        let mut current = self.clone();
+        loop {
+            let next = {
+                let mut held = current.0.held.lock();
+                while let Some(earlier) = held.earlier.clone() {
+                    let earlier_held = earlier.0.held.lock();
+                    if !earlier_held.by_node.is_empty() {
+                        break;
+                    }
+                    let skipped = earlier_held.earlier.clone();
+                    drop(earlier_held);
+                    held.earlier = skipped;
+                }
+                held.earlier.clone()
+            };
+            let Some(next) = next else {
+                return;
+            };
+            current = next;
+        }
     }
 
     /// The part `relay` holds in this incarnation.

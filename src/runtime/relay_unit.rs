@@ -435,6 +435,15 @@ impl ReaderList {
     pub(super) fn knows(&self, node: &NodeRef) -> bool {
         self.readers.contains_key(node) || self.was_dropped(node)
     }
+
+    /// How each reader answers the batches it takes.
+    #[cfg(test)]
+    pub(super) fn modes(&self) -> BTreeMap<NodeRef, AckMode> {
+        self.readers
+            .iter()
+            .map(|(node, reader)| (node.clone(), reader.mode))
+            .collect()
+    }
 }
 
 impl LocalReaders {

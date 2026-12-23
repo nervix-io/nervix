@@ -216,9 +216,9 @@ impl OpenWindowFixture {
         (runtime, domain)
     }
 
-    /// Publishes the input and output schemas and runs the relay owner that receives completed
-    /// windows, so it can resolve the acknowledgements of rows contained in them.
-    fn start_output(&self, runtime: &Runtime, domain: &DomainName) -> RelayOwnerTask {
+    /// Publishes the input and output schemas, so completed windows enter their relay, which has no
+    /// reader.
+    fn publish_schemas(&self, runtime: &Runtime, domain: &DomainName) {
         runtime.inner.domain_routings.insert(
             domain.clone(),
             StdArc::new(ArcSwap::from_pointee(DomainRoutingSnapshot {
@@ -231,20 +231,6 @@ impl OpenWindowFixture {
                 ..DomainRoutingSnapshot::default()
             })),
         );
-        let output = self
-            .template
-            .relays
-            .get(&self.output_relay)
-            .expect("the template declares the fixture's output relay");
-        runtime
-            .spawn_relay_owner_task(
-                domain,
-                &self.output_relay,
-                Unit::SINGLE,
-                output.services.clone(),
-                None,
-            )
-            .expect("the fixture's relay has one owner unit")
     }
 
     fn window_placement(
@@ -458,7 +444,7 @@ impl OpenWindowFixture {
         &self,
         runtime: &Runtime,
         domain: &DomainName,
-        input: &RelayBroadcast<RelayRecordBatch>,
+        input: &ReadersOnlyRelay,
         handoffs: Vec<ProcessorBranchHandoff>,
     ) -> RunningProcessor {
         self.spawn(
@@ -477,7 +463,7 @@ impl OpenWindowFixture {
         &self,
         runtime: &Runtime,
         domain: &DomainName,
-        input: &RelayBroadcast<RelayRecordBatch>,
+        input: &ReadersOnlyRelay,
     ) -> RunningProcessor {
         self.spawn(
             runtime,
@@ -493,7 +479,7 @@ impl OpenWindowFixture {
         &self,
         runtime: &Runtime,
         domain: &DomainName,
-        input: &RelayBroadcast<RelayRecordBatch>,
+        input: &ReadersOnlyRelay,
         handoffs: Vec<ProcessorBranchHandoff>,
         in_transition: bool,
         expiration_scan_interval: Duration,
@@ -515,7 +501,7 @@ impl OpenWindowFixture {
             },
             vec![(
                 self.input_relay.clone(),
-                RelayRuntimeFanIn::new(input.new_receiver()),
+                input.new_reader(),
             )],
             shutdown_rx,
             ProcessorNodeChannels {
@@ -832,7 +818,7 @@ async fn a_retired_transition_runs_the_input_its_processor_unit_parked() {
             checkpoint_owners: None,
         },
     );
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let processor = fixture.start_in_transition(&runtime, &domain, &input);
     let held = || {
         runtime.partition_transition_holdings(&domain, &transition.parametrizer, transition.epoch)
@@ -847,9 +833,8 @@ async fn a_retired_transition_runs_the_input_its_processor_unit_parked() {
 
     let beta = string_branch_key("tenant", "beta");
     input
-        .broadcast(fixture.input_batch(&beta, 20, AckSet::empty()))
-        .await
-        .expect("the input queues");
+        .publish(fixture.input_batch(&beta, 20, AckSet::empty()))
+        .await;
     // A checkpoint first takes every queued input. No unit of the previous count answers in this
     // runtime, so `beta`'s input waits for the catalog of the keys they hold.
     let parked = processor
@@ -936,7 +921,7 @@ async fn a_claimed_branch_that_finds_the_bulk_class_full_waits_for_a_place_while
             checkpoint_owners: None,
         },
     );
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let processor = fixture.start_in_transition(&runtime, &domain, &input);
     let held = || {
         runtime.partition_transition_holdings(&domain, &transition.parametrizer, transition.epoch)
@@ -970,9 +955,8 @@ async fn a_claimed_branch_that_finds_the_bulk_class_full_waits_for_a_place_while
         )
         .expect("the claimed window checkpoint is stored");
     input
-        .broadcast(fixture.input_batch(&beta, 20, AckSet::empty()))
-        .await
-        .expect("the input queues");
+        .publish(fixture.input_batch(&beta, 20, AckSet::empty()))
+        .await;
     // A checkpoint first takes every queued input, so `beta`'s input is parked once it answers.
     let parked = processor
         .checkpoint()
@@ -1220,7 +1204,7 @@ async fn a_new_keys_branch_that_waits_for_capacity_lets_its_processor_answer_ins
             &stored,
         )
         .expect("the window state is stored");
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
     let restored = processor.restored_lifecycle().await;
     assert_eq!(
@@ -1231,9 +1215,8 @@ async fn a_new_keys_branch_that_waits_for_capacity_lets_its_processor_answer_ins
 
     let filled = HeldBulkMemory::hold(&executor);
     input
-        .broadcast(fixture.input_batch(&alpha, 20, AckSet::empty()))
-        .await
-        .expect("the input queues");
+        .publish(fixture.input_batch(&alpha, 20, AckSet::empty()))
+        .await;
     timeout(WAIT, async {
         while !filled.has_waiter() {
             sleep(Duration::from_millis(10)).await;
@@ -1364,7 +1347,7 @@ async fn a_restarted_window_processor_resumes_every_open_window_before_its_domai
         .await;
     // A node that has just started has not published its domain's routing yet.
     runtime.inner.domain_routings.remove(&domain);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
 
     let restored = processor
@@ -1401,9 +1384,8 @@ async fn a_restarted_window_processor_resumes_every_open_window_before_its_domai
         })),
     );
     input
-        .broadcast(fixture.input_batch(&alpha, 20, AckSet::empty()))
-        .await
-        .expect("the input batch is queued");
+        .publish(fixture.input_batch(&alpha, 20, AckSet::empty()))
+        .await;
     let continued = processor
         .checkpoint()
         .await
@@ -1460,7 +1442,7 @@ async fn a_promoted_window_unit_ends_and_reports_the_branch_its_partitions_list_
         named("node-1"),
         [(acme.clone().expect("acme is a concrete key"), 3)],
     );
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
 
     processor.until_it_runs(&[(acme.clone(), 3)]).await;
@@ -1522,7 +1504,7 @@ async fn a_promoted_window_unit_reports_lost_branches_once_its_partitions_list_a
         Unit::SINGLE,
         named("node-1"),
     );
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
 
     processor
@@ -1613,7 +1595,7 @@ async fn a_former_lifetime_that_held_no_window_is_not_reported_as_lost() {
             (beta.clone().expect("beta is a concrete key"), 5),
         ],
     );
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
 
     processor
@@ -1774,7 +1756,7 @@ async fn a_stale_branch_list_leaves_the_present_branchs_window_alone() {
         .expect("the stale branch lifecycle is stored");
     runtime.inner.domain_routings.remove(&domain);
 
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
     processor
         .checkpoint()
@@ -2014,7 +1996,7 @@ async fn a_failed_restore_holds_the_processor_until_a_later_attempt_installs_eve
     let directory = tempfile::tempdir().expect("the state directory opens");
     let executor = single_worker_executor();
     let (runtime, domain) = fixture.runtime(executor.clone(), &directory);
-    let output = fixture.start_output(&runtime, &domain);
+    fixture.publish_schemas(&runtime, &domain);
     let alpha = string_branch_key("tenant", "alpha");
     let beta = string_branch_key("tenant", "beta");
     fixture
@@ -2037,14 +2019,13 @@ async fn a_failed_restore_holds_the_processor_until_a_later_attempt_installs_eve
         )
         .await;
     let filled = HeldBulkMemory::hold(&executor);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
     // The pending restore leaves this input in the relay while lifecycle commands answer.
     let (acks, completion) = AckSet::root();
     input
-        .broadcast(fixture.input_batch(&alpha, 20, acks))
-        .await
-        .expect("the input batch is queued");
+        .publish(fixture.input_batch(&alpha, 20, acks))
+        .await;
 
     let refused = processor.checkpoint().await.expect_err(
         "a processor that has not restored its branches has no lifecycle to checkpoint",
@@ -2058,7 +2039,7 @@ async fn a_failed_restore_holds_the_processor_until_a_later_attempt_installs_eve
         "the checkpoint names the unrestored processor, found {refused:?}"
     );
     assert_eq!(
-        input.len(),
+        input.unread(),
         1,
         "a refused checkpoint keeps the input queued"
     );
@@ -2097,7 +2078,7 @@ async fn a_failed_restore_holds_the_processor_until_a_later_attempt_installs_eve
             "the reset names the unrestored processor, found {refusal:?}"
         );
     }
-    assert_eq!(input.len(), 1, "a refused reset keeps the input queued");
+    assert_eq!(input.unread(), 1, "a refused reset keeps the input queued");
 
     filled.release();
     let restored = processor.restored_lifecycle().await;
@@ -2121,15 +2102,10 @@ async fn a_failed_restore_holds_the_processor_until_a_later_attempt_installs_eve
         "branch beta keeps the window it had open"
     );
     input
-        .broadcast(fixture.input_batch(&alpha, 30, AckSet::empty()))
-        .await
-        .expect("the next row fills the original window");
+        .publish(fixture.input_batch(&alpha, 30, AckSet::empty()))
+        .await;
     assert_eq!(ack_outcome(completion).await, AckOutcome::Ack);
     processor.stop().await;
-    output
-        .stop(TaskStopWait::Finish { report_after: WAIT })
-        .await
-        .expect("the fixture's output relay owner stops");
 }
 
 /// A restore that finds the bulk memory class full waits for room there instead of being refused.
@@ -2167,7 +2143,7 @@ async fn a_restore_that_finds_the_bulk_class_full_waits_for_a_place_while_its_pr
         )
         .await;
     let filled = HeldBulkMemory::hold(&executor);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
 
     let refused = processor
@@ -2248,7 +2224,7 @@ async fn a_processor_stopped_while_its_restore_waits_for_a_place_ends_at_once() 
         )
         .await;
     let filled = HeldBulkMemory::hold(&executor);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let waiting = fixture.start(&runtime, &domain, &input, Vec::new());
     let refused = waiting
         .checkpoint()
@@ -2315,7 +2291,7 @@ async fn a_replaced_processor_hands_over_the_branches_it_has_not_restored() {
         )
         .await;
     let filled = HeldBulkMemory::hold(&executor);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
 
     let restoring = fixture.start(&runtime, &domain, &input, Vec::new());
     assert!(
@@ -2387,7 +2363,7 @@ async fn a_schema_change_carries_the_lifecycle_when_the_outgoing_restore_is_stil
         )
         .await;
     let filled = HeldBulkMemory::hold(&executor);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let outgoing = fixture.start(&runtime, &domain, &input, Vec::new());
     let refused = outgoing
         .checkpoint()
@@ -2427,7 +2403,7 @@ async fn a_handoff_during_restore_processes_queued_input_in_the_restored_branche
     let directory = tempfile::tempdir().expect("the state directory opens");
     let executor = single_worker_executor();
     let (runtime, domain) = fixture.runtime(executor.clone(), &directory);
-    let output = fixture.start_output(&runtime, &domain);
+    fixture.publish_schemas(&runtime, &domain);
     let alpha = string_branch_key("tenant", "alpha");
     let beta = string_branch_key("tenant", "beta");
     fixture
@@ -2450,7 +2426,7 @@ async fn a_handoff_during_restore_processes_queued_input_in_the_restored_branche
         )
         .await;
     let filled = HeldBulkMemory::hold(&executor);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let previous = fixture.start(&runtime, &domain, &input, Vec::new());
     let error = previous
         .checkpoint()
@@ -2463,19 +2439,16 @@ async fn a_handoff_during_restore_processes_queued_input_in_the_restored_branche
 
     let (ack, completion) = AckSet::root();
     input
-        .broadcast(fixture.input_batch(&alpha, 20, ack))
-        .await
-        .expect("the acknowledged record reaches the waiting task's input");
+        .publish(fixture.input_batch(&alpha, 20, ack))
+        .await;
     input
-        .broadcast(fixture.input_batch(&beta, 200, AckSet::empty()))
-        .await
-        .expect("the unacknowledged record reaches the waiting task's input");
+        .publish(fixture.input_batch(&beta, 200, AckSet::empty()))
+        .await;
     input
-        .broadcast(fixture.input_batch(&alpha, 30, AckSet::empty()))
-        .await
-        .expect("the third alpha row reaches the waiting task's input");
+        .publish(fixture.input_batch(&alpha, 30, AckSet::empty()))
+        .await;
     assert_eq!(
-        input.len(),
+        input.unread(),
         3,
         "all three batches wait on the restoring task"
     );
@@ -2490,7 +2463,7 @@ async fn a_handoff_during_restore_processes_queued_input_in_the_restored_branche
     )
     .await
     .expect("the handover reaches the queued input while the restore waits");
-    assert_eq!(input.len(), 3, "the handover leaves the batches queued");
+    assert_eq!(input.unread(), 3, "the handover leaves the batches queued");
     filled.release();
     let handoff = timeout(WAIT, handoff)
         .await
@@ -2518,10 +2491,6 @@ async fn a_handoff_during_restore_processes_queued_input_in_the_restored_branche
         "the unacknowledged record reaches the original beta window once"
     );
     successor.stop().await;
-    output
-        .stop(TaskStopWait::Finish { report_after: WAIT })
-        .await
-        .expect("the fixture's output relay owner stops");
 }
 
 /// Handed-over branches resume only under the lifecycle they belong to. Without that lifecycle,
@@ -2696,7 +2665,7 @@ async fn a_processor_restoring_its_branches_refuses_to_name_the_branches_an_insp
         )
         .await;
     let filled = HeldBulkMemory::hold(&executor);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
 
     for selection in [
@@ -2919,8 +2888,8 @@ async fn a_processor_offers_its_new_branches_at_most_once_every_publication_inte
         &domain,
         BTreeSet::from([named::<ClusterNodeName>("node-2")]),
     );
-    let output = fixture.start_output(&runtime, &domain);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    fixture.publish_schemas(&runtime, &domain);
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
     let acme = string_branch_key("tenant", "acme");
     let beta = string_branch_key("tenant", "beta");
@@ -2931,16 +2900,14 @@ async fn a_processor_offers_its_new_branches_at_most_once_every_publication_inte
     let before_the_first_offer = Instant::now();
     place(&partition, &acme, 1).await;
     input
-        .broadcast(fixture.input_batch(&acme, 10, AckSet::empty()))
-        .await
-        .expect("the first branch's row queues");
+        .publish(fixture.input_batch(&acme, 10, AckSet::empty()))
+        .await;
     until_offered(&fixture, &runtime, &domain, &[&acme]).await;
     for (branch, latency) in [(&beta, 20), (&gamma, 30)] {
         place(&partition, branch, latency).await;
         input
-            .broadcast(fixture.input_batch(branch, latency, AckSet::empty()))
-            .await
-            .expect("a later branch's row queues");
+            .publish(fixture.input_batch(branch, latency, AckSet::empty()))
+            .await;
     }
     until_offered(&fixture, &runtime, &domain, &[&acme, &beta, &gamma]).await;
     assert!(
@@ -2949,10 +2916,6 @@ async fn a_processor_offers_its_new_branches_at_most_once_every_publication_inte
     );
 
     processor.stop().await;
-    output
-        .stop(TaskStopWait::Finish { report_after: WAIT })
-        .await
-        .expect("the fixture relay owner stops");
 }
 
 /// A processor without a replica forms no lifecycle for its new branches. Once an assignment gives
@@ -2965,16 +2928,15 @@ async fn a_processor_offers_its_branches_once_an_assignment_gives_it_a_replica()
     attach_loopback_cluster(&runtime, &named::<ClusterNodeName>("node-1")).await;
     let partition = parametrize(&mut fixture, &runtime, &domain);
     assign_replicas(&fixture, &runtime, &domain, BTreeSet::new());
-    let output = fixture.start_output(&runtime, &domain);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    fixture.publish_schemas(&runtime, &domain);
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
     let acme = string_branch_key("tenant", "acme");
     place(&partition, &acme, 1).await;
     let (acks, completion) = AckSet::root();
     input
-        .broadcast(fixture.input_batch(&acme, 10, acks))
-        .await
-        .expect("the branch's row queues");
+        .publish(fixture.input_batch(&acme, 10, acks))
+        .await;
     // A window confirms a row as it admits it, so the branch exists once the row is confirmed.
     assert_eq!(ack_outcome(completion).await, AckOutcome::Ack);
     assert_eq!(
@@ -2992,8 +2954,4 @@ async fn a_processor_offers_its_branches_once_an_assignment_gives_it_a_replica()
     until_offered(&fixture, &runtime, &domain, &[&acme]).await;
 
     processor.stop().await;
-    output
-        .stop(TaskStopWait::Finish { report_after: WAIT })
-        .await
-        .expect("the fixture relay owner stops");
 }

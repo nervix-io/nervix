@@ -958,9 +958,7 @@ impl ProcessorPartitionMoves {
     ) -> Vec<ProcessorBranchInput> {
         let mut released = Vec::new();
         while let Some(CatalogedKey { key, holder }) = self.claimant.end_claim() {
-            if self.has_installed(parts, &key)
-                && self.table_names(runtime, domain, parts, &key)
-            {
+            if self.has_installed(parts, &key) && self.table_names(runtime, domain, parts, &key) {
                 released.extend(self.settle_claim(runtime, domain, key, holder));
             }
         }

@@ -447,16 +447,16 @@ async fn a_partition_handoff_hides_only_its_materialized_dependency_until_the_fe
     *partitions =
         nervix_models::ResolvedParametrizerPartitions::Direct(nonzero_ext::nonzero!(2u16));
     let partitioning = RelayPartitioning::of(Some(&parametrization));
-    let services = Arc::new(RelayBoundaryServices::new(
-        RelayBoundaryFanout::branch_collapse_with_capacity(nonzero_ext::nonzero!(1usize)),
-        0,
-        0,
-        Vec::new(),
-        None,
+    let services = test_partitioned_services_of(
+        RelayBoundaryFanout::parametrized_with_capacity(
+            &runtime,
+            &domain,
+            &named("by_tenant"),
+            &relay,
+            nonzero_ext::nonzero!(1usize),
+        ),
         partitioning,
-        Arc::new(crate::runtime_ack::AckRootTracker::default()),
-    ));
-    let mut consumers = Vec::new();
+    );
     let mut writers = Vec::new();
     let keys = [
         string_branch_key("tenant", "eta"),
@@ -471,8 +471,6 @@ async fn a_partition_handoff_hides_only_its_materialized_dependency_until_the_fe
                 .assured("the key names a partition"),
             unit
         );
-        consumers
-            .push(services.add_local_unit_runtime_consumer(nervix_models::AckMode::Attached, unit));
         runtime.publish_unit_state_assignment(
             DomainNodeUnitRef::new(
                 DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, &relay),

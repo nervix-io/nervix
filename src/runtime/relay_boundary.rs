@@ -23,6 +23,7 @@
     )
 )]
 
+use error_stack::ResultExt as _;
 use nervix_primitives::{
     sync::{atomic::fence, blocking},
     time::uuid_v7,
@@ -609,7 +610,7 @@ impl RelayBoundaryFanout {
     }
 
     /// Uses the part of `unit` that takes the batches of `key`, in the lifetime `incarnation` of its
-    /// branch. Without one, the lifetime is the one the branch's partition holds now.
+    /// branch. Without one, it is the lifetime this node knows of.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -634,10 +635,6 @@ impl RelayBoundaryFanout {
         };
         let Some(key) = key else {
             return Err(RelayRefusal::Branch);
-        };
-        let incarnation = match incarnation {
-            Some(incarnation) => incarnation,
-            None => branches.held_incarnation(key).ok_or(RelayRefusal::Branch)?,
         };
         branches.bind(unit, key, incarnation)
     }
@@ -788,6 +785,15 @@ impl RelayBoundaryFanout {
         self.unit(unit)
             .readers()
             .register(reader, mode, &self.0.shared.unread)
+    }
+
+    /// The graph nodes that read `unit` of the relay on this node, with how each answers.
+    #[cfg(test)]
+    pub(super) fn registered_readers(&self, unit: Unit) -> BTreeMap<NodeRef, AckMode> {
+        if unit == Unit::SINGLE {
+            return self.0.shared.readers.load().modes();
+        }
+        self.unit(unit).readers().load().modes()
     }
 
     /// Withdraws `reader` from the relay. What it has not taken is refused, because no reader comes
@@ -1208,18 +1214,28 @@ impl ConcreteRelayRuntime {
             services,
             delivery_lifetime,
         } = build;
-        // A producer whose part cannot be found yet looks again when it has a batch, and reports
-        // then why it finds none.
-        let part = services.bind_part(&key, incarnation).ok();
-        Self {
+        let mut producer = Self {
             key,
             incarnation,
             runtime,
             domain,
             relay,
             services,
-            part,
+            part: None,
             delivery_lifetime,
+        };
+        producer.bind();
+        producer
+    }
+
+    /// Finds the part the producer's batches go into. A producer that cannot find it yet, or whose
+    /// branch this node does not know yet, looks again when it has a batch, and reports then why it
+    /// finds none.
+    fn bind(&mut self) {
+        if let Ok(part) = self.services.bind_part(&self.key, self.incarnation)
+            && part.part().is_dedicated_to(&self.key)
+        {
+            self.part = Some(part);
         }
     }
 
@@ -1238,7 +1254,7 @@ impl ConcreteRelayRuntime {
         // The other partition counts the branch's lifetimes for itself.
         self.incarnation = None;
         if !self.delivery_lifetime.is_cancelled() {
-            self.part = self.services.bind_part(&self.key, None).ok();
+            self.bind();
         }
     }
 
@@ -1264,7 +1280,8 @@ impl ConcreteRelayRuntime {
             },
         };
         let part = self.part.insert(part);
-        self.services
+        let dispatched = self
+            .services
             .send(Sending {
                 runtime: &self.runtime,
                 domain: &self.domain,
@@ -1273,7 +1290,11 @@ impl ConcreteRelayRuntime {
                 batch,
                 producer: Some(&self.delivery_lifetime),
             })
-            .await
+            .await;
+        if !part.part().is_dedicated_to(&self.key) {
+            self.part = None;
+        }
+        dispatched
     }
 }
 
@@ -1500,10 +1521,6 @@ mod tests;
 #[cfg(test)]
 #[path = "relay_boundary_keepalive_tests.rs"]
 mod keepalive_tests;
-
-#[cfg(test)]
-#[path = "relay_task_stop_tests.rs"]
-mod task_stop_tests;
 
 #[cfg(all(test, feature = "testing"))]
 #[path = "relay_boundary_reroute_tests.rs"]

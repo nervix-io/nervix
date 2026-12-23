@@ -501,3 +501,61 @@ impl RelayRuntimeFanIn {
         }
     }
 }
+
+/// A relay that has runtime readers and nothing else, for a test or a benchmark that drives a
+/// reader without a graph. Its senders wait for a place as those of a branch's part do.
+#[cfg(any(test, feature = "benchmarks"))]
+#[derive(Debug)]
+pub(super) struct ReadersOnlyRelay {
+    places: nervix_relay_channel::Places,
+    unread: Arc<DrainCount>,
+    readers: nervix_primitives::sync::blocking::Mutex<Vec<Arc<ReaderInbox>>>,
+}
+
+#[cfg(any(test, feature = "benchmarks"))]
+impl ReadersOnlyRelay {
+    pub(super) fn with_capacity(capacity: NonZeroUsize) -> Self {
+        Self {
+            places: nervix_relay_channel::Places::new(capacity),
+            unread: Arc::new(DrainCount::default()),
+            readers: nervix_primitives::sync::blocking::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// A reader that takes every batch published from now on.
+    pub(super) fn new_reader(&self) -> RelayRuntimeFanIn {
+        let inbox = ReaderInbox::new(self.unread.clone());
+        self.readers.lock().push(inbox.clone());
+        RelayRuntimeFanIn::new(inbox)
+    }
+
+    /// Hands `batch` to every reader, once it has a place. Each reader answers the shares `batch`
+    /// came with.
+    pub(super) async fn publish(&self, batch: RelayRecordBatch) {
+        let place = self
+            .places
+            .take()
+            .await
+            .assured("nothing closes the places of a relay its owner still holds")
+            .occupy();
+        let stored = StoredBatch::new(batch, None);
+        for reader in self.readers.lock().iter() {
+            reader.hand_over(stored.clone(), AckMode::Attached, Some(place.clone()));
+        }
+    }
+
+    /// The batches some reader has not taken, counted once for each such reader.
+    pub(super) fn unread(&self) -> usize {
+        self.unread.read()
+    }
+}
+
+/// Readers take what they were handed and then see the end.
+#[cfg(any(test, feature = "benchmarks"))]
+impl Drop for ReadersOnlyRelay {
+    fn drop(&mut self) {
+        for reader in self.readers.lock().iter() {
+            reader.unread.end();
+        }
+    }
+}

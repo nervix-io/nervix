@@ -571,9 +571,11 @@ impl Runtime {
                             receiver: if node.is_holding_unit(unit) {
                                 relay.fanout().dormant_fan_in()
                             } else {
-                                relay
-                                    .fanout()
-                                    .register_unit_reader(&reader, AckMode::Detached, unit)
+                                relay.fanout().register_unit_reader(
+                                    &reader,
+                                    AckMode::Detached,
+                                    unit,
+                                )
                             },
                             transition: UnitPartitionTransition::of(node, unit),
                             parked_capacity: relay.fanout().shared().capacity().get(),

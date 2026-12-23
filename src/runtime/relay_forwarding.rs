@@ -26,12 +26,16 @@
     )
 )]
 
+use error_stack::ResultExt as _;
 use nervix_interconnect::{RelayPayloadRoute, RoutedReader, RoutedRelayBatch, SessionHandOver};
 use nervix_primitives::sync::OnceCell;
 
 use super::{
     relay_boundary::{DepartedReceiverWait, RelayDeliveryChannel},
-    relay_part::{Forward, ForwardedBatch, PartUse, Recipients, RelayEnd, RelayPart, RunsToStart},
+    relay_part::{
+        Forward, ForwardedBatch, NextForward, PartUse, Recipients, RelayEnd, RelayPart, RunsToStart,
+    },
+    relay_payload::OutboundBatch,
     remote_dispatch::{RemoteAckStorage, RemoteDispatchError},
     *,
 };
@@ -127,16 +131,19 @@ impl RelayBoundaryServices {
 impl ForwardRun {
     async fn run(self) {
         let part = self.part.part();
-        part.earlier_forwards_done(&self.target).await;
         loop {
             nervix_primitives::task::consume_budget().await;
-            let Some(Forward {
+            let Forward {
                 batch,
                 slot,
                 under_way,
-            }) = part.next_forward(&self.target)
-            else {
-                return;
+            } = match part.next_forward(&self.target) {
+                NextForward::Deliver(forward) => forward,
+                NextForward::After(next_left) => {
+                    next_left.cancelled().await;
+                    continue;
+                }
+                NextForward::Nothing => return,
             };
             if let Some(left) = self.deliver(batch, &slot).await {
                 part.return_forward(&self.target, left);
@@ -265,20 +272,19 @@ impl ForwardRun {
                 return Some(batch);
             }
         };
-        let payload = RelayPayload {
-            ack_timing: remote_acks.timing(),
-            decoded_bytes: body.decoded_bytes,
-            delivery: slot.next_delivery_with_policy(remote_acks.timing()),
-            route,
-            domain: self.domain.clone(),
-            relay: self.relay.clone(),
-            unit: self.part.part().unit().unit(),
-            branch: self.part.part().payload_branch(records),
+        let payload = OutboundBatch {
+            domain: &self.domain,
+            relay: &self.relay,
+            part: self.part.part(),
+            batch: records,
             batch_ipc: body.ipc.clone(),
-            metadata: records.metadata.to_remote(),
+            decoded_bytes: body.decoded_bytes,
+            route,
+            delivery: slot.next_delivery_with_policy(remote_acks.timing()),
+            ack_timing: remote_acks.timing(),
             acks: remote_acks.registrations().to_vec(),
-            admission: None,
-        };
+        }
+        .into_payload();
         let sent = self
             .dispatcher
             .dispatch_sliced_relay_payload(
@@ -383,3 +389,7 @@ impl ForwardRun {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "relay_forwarding_tests.rs"]
+mod tests;

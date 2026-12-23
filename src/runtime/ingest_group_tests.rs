@@ -1704,15 +1704,6 @@ async fn parametrized_root_without_children_acks_success() {
     install_unpaced_test_domain(&runtime, &root_domain);
     let root_relay = named("tenant_orders");
     let root_services = test_relay_boundary_services();
-    let owner_task = runtime
-        .spawn_relay_owner_task(
-            &root_domain,
-            &root_relay,
-            Unit::SINGLE,
-            root_services.clone(),
-            None,
-        )
-        .expect("a whole relay schedules its single unit");
     let root_key = branch_key([(named("tenant"), RuntimeValue::String("acme".to_string()))]);
     let root_ingestor: IngestorName = named("metric_ingestor");
     let root_metrics = runtime
@@ -1744,6 +1735,7 @@ async fn parametrized_root_without_children_acks_success() {
         relays: [(
             root_relay.clone(),
             ConcreteRelayRuntime::new(ConcreteRelayRuntimeBuild {
+                incarnation: None,
                 delivery_lifetime: CancellationToken::new(),
                 runtime,
                 domain: root_domain,
@@ -1789,12 +1781,6 @@ async fn parametrized_root_without_children_acks_success() {
             .expect("ack completion should resolve"),
         AckOutcome::Ack
     );
-    owner_task
-        .stop(TaskStopWait::Finish {
-            report_after: Duration::from_secs(1),
-        })
-        .await
-        .expect("relay owner should stop");
 }
 
 #[nervix_primitives::test]
@@ -1803,21 +1789,10 @@ async fn branch_entrypoint_dispatches_an_ingestor_prepared_batch_immediately() {
     let domain = domain("default");
     install_unpaced_test_domain(&runtime, &domain);
     let root_relay = named("notifications");
-    let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(1));
+    let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(1));
     let mut fan_in =
-        RelayRuntimeFanIn::new(fanout.runtime_consumer_receiver_for_mode(AckMode::Attached));
-    let services = Arc::new(RelayBoundaryServices::new(
-        fanout,
-        1,
-        0,
-        Vec::new(),
-        None,
-        RelayPartitioning::Whole,
-        nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
-    ));
-    let owner_task = runtime
-        .spawn_relay_owner_task(&domain, &root_relay, Unit::SINGLE, services.clone(), None)
-        .expect("a whole relay schedules its single unit");
+        fanout.register_reader(&test_reader("fan_in"), AckMode::Attached);
+    let services = test_services_of(fanout);
     let schema = test_schema(&[("user_id", ParseAsType::U32)]);
     let parametrized_runtime = BranchExecutionRuntime::new(
         runtime,
@@ -1874,12 +1849,6 @@ async fn branch_entrypoint_dispatches_an_ingestor_prepared_batch_immediately() {
     assert_eq!(batch.message_count(), 1);
 
     parametrized_runtime.stop(RouteStop::Finish).await;
-    owner_task
-        .stop(TaskStopWait::Finish {
-            report_after: Duration::from_secs(1),
-        })
-        .await
-        .expect("relay owner should stop");
 }
 
 /// One unparametrized relay whose one runtime consumer nobody reads yet, so deliveries into it wait
@@ -1889,7 +1858,6 @@ struct UnreadRelay {
     runtime: Runtime,
     domain: DomainName,
     fan_in: RelayRuntimeFanIn,
-    owner_task: RelayOwnerTask,
     template: BranchTemplate,
 }
 
@@ -1899,21 +1867,10 @@ impl UnreadRelay {
         let domain = domain("default");
         install_unpaced_test_domain(&runtime, &domain);
         let root_relay = named("notifications");
-        let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(1));
+        let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(1));
         let fan_in =
-            RelayRuntimeFanIn::new(fanout.runtime_consumer_receiver_for_mode(AckMode::Attached));
-        let services = Arc::new(RelayBoundaryServices::new(
-            fanout,
-            1,
-            0,
-            Vec::new(),
-            None,
-            RelayPartitioning::Whole,
-            nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
-        ));
-        let owner_task = runtime
-            .spawn_relay_owner_task(&domain, &root_relay, Unit::SINGLE, services.clone(), None)
-            .expect("a whole relay schedules its single unit");
+            fanout.register_reader(&test_reader("fan_in"), AckMode::Attached);
+        let services = test_services_of(fanout);
         let template = BranchTemplate {
             revision: ProcessorPlanRevision::new(),
             owner: NodeUnitRef::new(
@@ -1938,7 +1895,6 @@ impl UnreadRelay {
             runtime,
             domain,
             fan_in,
-            owner_task,
             template,
         }
     }
@@ -1994,7 +1950,6 @@ async fn assert_refused_by_the_enforced_stop(completions: Vec<AckCompletion>) {
 /// the entrypoint's deliveries wait for room once the relay's buffers are full.
 struct UnreadEntrypoint {
     fan_in: RelayRuntimeFanIn,
-    owner_task: RelayOwnerTask,
     parametrized: Arc<BranchExecutionRuntime>,
 }
 
@@ -2004,7 +1959,6 @@ impl UnreadEntrypoint {
             runtime,
             domain,
             fan_in,
-            owner_task,
             template,
         } = UnreadRelay::start();
         let parametrized = BranchExecutionRuntime::new(
@@ -2016,7 +1970,6 @@ impl UnreadEntrypoint {
         );
         Self {
             fan_in,
-            owner_task,
             parametrized,
         }
     }
@@ -2088,13 +2041,6 @@ async fn a_planned_route_stop_finishes_every_delivery_however_long_it_waits() {
             AckOutcome::Ack
         );
     }
-    entrypoint
-        .owner_task
-        .stop(TaskStopWait::Finish {
-            report_after: Duration::from_secs(1),
-        })
-        .await
-        .expect("relay owner should stop");
 }
 
 /// An enforced stop ends a parametrized route at once: the delivery in hand ends and every batch
@@ -2105,7 +2051,6 @@ async fn an_enforced_route_stop_ends_its_deliveries_at_once_and_refuses_what_it_
     let completions = entrypoint.send(1..=ROWS_PAST_THE_RELAY_BUFFERS).await;
     let UnreadEntrypoint {
         fan_in,
-        owner_task,
         parametrized,
         ..
     } = entrypoint;
@@ -2116,14 +2061,7 @@ async fn an_enforced_route_stop_ends_its_deliveries_at_once_and_refuses_what_it_
 
     let last = completions.into_iter().last().expect("the test sends rows");
     assert_refused_by_the_enforced_stop(vec![last]).await;
-    // The consumer leaves, so the relay owner stops holding what reached it before the stop.
     drop(fan_in);
-    owner_task
-        .stop(TaskStopWait::Finish {
-            report_after: Duration::from_secs(1),
-        })
-        .await
-        .expect("relay owner should stop");
 }
 
 /// A checkpoint of the branch record waits for every hand-over the entry point accepted before the
@@ -2187,13 +2125,6 @@ async fn a_checkpoint_waits_only_for_the_hand_overs_accepted_before_it() {
         Ok(_) => panic!("the fixture places no runtime state for the branch record"),
     }
     entrypoint.parametrized.stop(RouteStop::Finish).await;
-    entrypoint
-        .owner_task
-        .stop(TaskStopWait::Finish {
-            report_after: Duration::from_secs(1),
-        })
-        .await
-        .expect("relay owner should stop");
 }
 
 /// Hands `route` one row of `key` carrying `user_id`, and returns its acknowledgement completion. A
@@ -2234,7 +2165,6 @@ async fn a_branch_its_partition_replaces_while_its_deliveries_wait_delivers_ever
         runtime,
         domain,
         mut fan_in,
-        owner_task,
         mut template,
     } = UnreadRelay::start();
     let parametrizer = named::<nervix_models::ParametrizerName>("test_branch");
@@ -2314,12 +2244,6 @@ async fn a_branch_its_partition_replaces_while_its_deliveries_wait_delivers_ever
     let expected = (1..=last_row).map(RuntimeValue::U32).collect::<Vec<_>>();
     assert_eq!(delivered, expected, "every row arrives once, in order");
     route.stop(RouteStop::Finish).await;
-    owner_task
-        .stop(TaskStopWait::Finish {
-            report_after: Duration::from_secs(1),
-        })
-        .await
-        .expect("relay owner should stop");
 }
 
 /// An enforced stop refuses, with its reason, both what an ingestor's route still buffers for its
@@ -2330,7 +2254,6 @@ async fn an_enforced_route_stop_refuses_what_the_routes_flush_still_holds() {
         runtime,
         domain,
         mut fan_in,
-        owner_task,
         template,
     } = UnreadRelay::start();
     let route = IngestorRouteRuntime::new(
@@ -2367,12 +2290,6 @@ async fn an_enforced_route_stop_refuses_what_the_routes_flush_still_holds() {
         "no refused row reaches the relay"
     );
     drop(fan_in);
-    owner_task
-        .stop(TaskStopWait::Finish {
-            report_after: Duration::from_secs(1),
-        })
-        .await
-        .expect("relay owner should stop");
 }
 
 #[nervix_primitives::test]
@@ -2395,21 +2312,10 @@ async fn ingestor_and_reingestor_routes_apply_size_boundaries_independently_per_
         let domain = domain("default");
         install_unpaced_test_domain(&runtime, &domain);
         let root_relay = named("notifications");
-        let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(4));
+        let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(4));
         let mut fan_in =
-            RelayRuntimeFanIn::new(fanout.runtime_consumer_receiver_for_mode(AckMode::Attached));
-        let services = Arc::new(RelayBoundaryServices::new(
-            fanout,
-            1,
-            0,
-            Vec::new(),
-            None,
-            RelayPartitioning::Whole,
-            nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
-        ));
-        let owner_task = runtime
-            .spawn_relay_owner_task(&domain, &root_relay, Unit::SINGLE, services.clone(), None)
-            .expect("a whole relay schedules its single unit");
+            fanout.register_reader(&test_reader("fan_in"), AckMode::Attached);
+        let services = test_services_of(fanout);
         let schema = test_schema(&[
             ("tenant", ParseAsType::String),
             ("user_id", ParseAsType::U32),
@@ -2515,12 +2421,6 @@ async fn ingestor_and_reingestor_routes_apply_size_boundaries_independently_per_
         assert_eq!(beta.message_count(), 2);
 
         route_runtime.stop(RouteStop::Finish).await;
-        owner_task
-            .stop(TaskStopWait::Finish {
-                report_after: Duration::from_secs(1),
-            })
-            .await
-            .expect("relay owner should stop");
     }
 }
 

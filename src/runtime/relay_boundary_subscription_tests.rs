@@ -13,6 +13,7 @@
 use super::*;
 use crate::runtime::parametrizer_partition::FollowedBranch;
 
+/// A schedule declaring `notifications` over one `user_id` field, or no relay at all.
 fn notification_schedule(domain: &DomainName, relay: Option<bool>) -> ScheduledDomain {
     let schema = named::<SchemaName>("notification");
     let mut nodes = Vec::new();
@@ -304,7 +305,7 @@ async fn a_payload_for_a_relay_this_node_has_not_instantiated_names_its_domain_a
         domain: target.clone(),
         relay: relay.clone(),
         unit: Unit::SINGLE,
-        key: nervix_models::RemoteBranchKey::Unparametrized,
+        branch: None,
         batch_ipc: batch_ipc.clone(),
         metadata: Vec::new(),
         acks: Vec::new(),
@@ -313,10 +314,7 @@ async fn a_payload_for_a_relay_this_node_has_not_instantiated_names_its_domain_a
 
     let absent = domain("absent");
     let stream = match runtime
-        .handle_remote_stream_payload_with_owner_ingress(
-            payload(RelayPayloadRoute::Ingress, &absent),
-            true,
-        )
+        .receive_from_test(payload(RelayPayloadRoute::Ingress, &absent))
         .await
     {
         Ok(()) => panic!("a stream payload needs its domain on this node"),
@@ -328,8 +326,8 @@ async fn a_payload_for_a_relay_this_node_has_not_instantiated_names_its_domain_a
     );
     for target in [&absent, &installed] {
         let fanout = match runtime
-            .handle_remote_subscription_payload(payload(
-                RelayPayloadRoute::SubscriptionFanout,
+            .receive_from_test(payload(
+                RelayPayloadRoute::SubscriptionFanout(SessionHandOver::Awaited),
                 target,
             ))
             .await

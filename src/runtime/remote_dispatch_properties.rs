@@ -2,11 +2,11 @@
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** The property that a relay batch a node routes to another arrives as the same rows,
+//! - **Owns.** The property that a relay batch a node sends to another arrives as the same rows,
 //!   branch and watermarks, and the property that a payload whose parts disagree is refused with
 //!   the first defect it has before any of its rows becomes a batch.
-//! - **Depends on.** The generated batches and their logical oracle, the routed payload the sender
-//!   builds, and the receiver's decoding of a payload into rows.
+//! - **Depends on.** The generated batches and their logical oracle, the payload the sender builds
+//!   from its part of the relay, and the receiver's decoding of a payload into rows.
 //! - **Must not know.** The transport that carries a payload, which the interconnect's own wire
 //!   properties cover, or the relay the rows are dispatched into.
 
@@ -15,14 +15,17 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::{Arbitrary, Domain};
 use nervix_execution::{ChargedBytes, MemoryClass};
-use nervix_interconnect::{RelayDelivery, RelayMessagePosition, RelayPayload};
+use nervix_interconnect::{
+    RelayDelivery, RelayMessagePosition, RelayPayload, RelayPayloadBranch, RelayPayloadRoute,
+    RoutedReader, RoutedRelayBatch, RoutedSessions, SessionHandOver,
+};
 use nervix_models::{
-    AckMode, ClusterNodeName, DomainName, RelayName, RemoteAckRegistration, RemoteRuntimeField,
+    AckMode, DomainName, RelayName, RemoteAckRegistration, RemoteBranchKey, RemoteRuntimeField,
     RemoteRuntimeValue, Unit,
 };
 use nervix_primitives::sync::Arc;
@@ -30,9 +33,12 @@ use nervix_primitives::sync::Arc;
 use super::{RemoteRelayDecodeError, Runtime};
 use crate::{
     runtime::{
-        BranchKey, RecordMetadataColumns, RelayPartitioning,
+        BranchKey, RecordMetadataColumns, RelayBoundaryFanout, RelayPartitioning,
+        parametrizer_partition::BranchStanding,
         relay_batch::RelayRecordBatch,
-        relay_boundary::{RemoteRuntimeConsumer, RoutedDelivery, routed_payload},
+        relay_part::{PartBranch, RelayPart},
+        relay_payload::OutboundBatch,
+        test_fixtures::test_reader,
     },
     runtime_ack::AckSet,
     runtime_schema::{
@@ -44,20 +50,23 @@ use crate::{
 /// The bytes one case reads its batch, branch, watermarks and registrations from.
 const CASE_BYTES: usize = 2048;
 
-/// One relay batch a node routes to a consumer on another node.
-struct RoutedCase {
+/// One relay batch a node sends to another, to the relay's owner or to readers of the relay there.
+struct OutboundCase {
     schema: GeneratedSchema,
     batch: RelayRecordBatch,
     acks: Vec<Option<RemoteAckRegistration>>,
     delivery: RelayDelivery,
-    consumer: RemoteRuntimeConsumer,
+    route: RelayPayloadRoute,
     domain: DomainName,
+    relay: RelayName,
     /// How the relay's keys are divided among its units, and the unit that owns this batch's key.
     partitioning: RelayPartitioning,
     unit: Unit,
+    /// The lifetime of the batch's branch, unless the sender knows none any more.
+    incarnation: Option<u64>,
 }
 
-impl RoutedCase {
+impl OutboundCase {
     fn new(arbitrary: &mut Arbitrary<'_>) -> Self {
         // What shapes the case is read before its batch: an ordinary run's few bytes run out while
         // a batch is generated, and a choice read after that takes its first option, which would
@@ -78,7 +87,7 @@ impl RoutedCase {
                 .assured("a generated concrete key has fields");
             let partition =
                 nervix_models::ExternalPartition::new(u32::from(arbitrary.entropy().byte()));
-            key = BranchKey::from_remote_key(nervix_models::RemoteBranchKey::parametrized(
+            key = BranchKey::from_remote_key(RemoteBranchKey::parametrized(
                 fields,
                 Some(nervix_models::InheritedPartitionOrigin {
                     partition,
@@ -91,10 +100,11 @@ impl RoutedCase {
         let unit = partitioning.unit_of(&key).assured(
             "a parametrized batch has a partition and an unparametrized one the single unit",
         );
-        let mode = arbitrary
-            .entropy()
-            .pick([AckMode::Attached, AckMode::Detached]);
-        let scoped = unit != Unit::SINGLE && arbitrary.entropy().flag();
+        let incarnation = match &key {
+            Some(_) if arbitrary.entropy().flag() => Some(arbitrary.entropy().any_u64()),
+            Some(_) | None => None,
+        };
+        let route = generated_route(arbitrary);
         let registered_rows = arbitrary.entropy().byte();
         let schema = GeneratedDomain::Arrow.schema(arbitrary);
         let rows = GeneratedDomain::Arrow.batch(arbitrary, &schema);
@@ -137,23 +147,36 @@ impl RoutedCase {
                 channel_incarnation,
                 sequence: arbitrary.entropy().any_u64(),
             },
-            consumer: RemoteRuntimeConsumer {
-                node_id: arbitrary.rule_name::<ClusterNodeName>(),
-                relay: arbitrary.rule_name::<RelayName>(),
-                mode: (!scoped).then_some(mode),
-                unit_modes: if scoped {
-                    BTreeMap::from([(unit, mode)])
-                } else {
-                    BTreeMap::new()
-                },
-            },
+            route,
             domain: arbitrary.rule_name::<DomainName>(),
+            relay: arbitrary.rule_name::<RelayName>(),
             partitioning,
             unit,
+            incarnation,
         }
     }
 
-    /// The payload the sending runtime routes this batch to its consumer in.
+    /// The sender's part of the relay that this batch belongs to.
+    fn part(&self) -> RelayPart {
+        let unit = RelayBoundaryFanout::unparametrized_with_capacity(NonZeroUsize::MIN)
+            .unit(self.unit);
+        match (&self.batch.key, self.incarnation) {
+            (None, _) => RelayPart::of_relay(unit),
+            (Some(_), None) => RelayPart::after_branches(unit),
+            (Some(key), Some(incarnation)) => RelayPart::of_branch(
+                unit,
+                PartBranch {
+                    key: key.clone(),
+                    fingerprint: key.fingerprint(),
+                    incarnation,
+                },
+                BranchStanding::Held,
+                None,
+            ),
+        }
+    }
+
+    /// The payload the sending runtime describes this batch in.
     async fn payload(&self, runtime: &Runtime) -> RelayPayload {
         let batch_ipc = self
             .batch
@@ -161,24 +184,68 @@ impl RoutedCase {
             .encode_arrow_ipc(runtime.executor())
             .await
             .assured("a bounded batch encodes");
-        routed_payload(RoutedDelivery {
-            ack_timing: nervix_models::RemoteAckTiming::default(),
-            decoded_bytes: crate::runtime_schema::batch_payload_bytes(self.batch.batch.batch()),
-            delivery: self.delivery,
-            first_message: RelayMessagePosition::new(self.delivery.channel_incarnation, 0),
+        OutboundBatch {
             domain: &self.domain,
-            unit: self.unit,
-            consumer: &self.consumer,
+            relay: &self.relay,
+            part: &self.part(),
             batch: &self.batch,
             batch_ipc,
+            decoded_bytes: batch_payload_bytes(self.batch.batch.batch()),
+            route: self.route.clone(),
+            delivery: self.delivery,
+            ack_timing: nervix_models::RemoteAckTiming::default(),
             acks: self.acks.clone(),
-        })
+        }
+        .into_payload()
     }
+}
+
+/// Any way a batch goes from one node to another: to the relay's owner, to one or two readers of the
+/// relay, or to the sessions of a node without a reader.
+fn generated_route(arbitrary: &mut Arbitrary<'_>) -> RelayPayloadRoute {
+    let mut readers = Vec::new();
+    for name in ["archive", "billing"] {
+        if arbitrary.entropy().flag() {
+            readers.push(RoutedReader {
+                node: test_reader(name),
+                mode: arbitrary
+                    .entropy()
+                    .pick([AckMode::Attached, AckMode::Detached]),
+            });
+        }
+    }
+    if !readers.is_empty() {
+        return RelayPayloadRoute::Routed(Box::new(RoutedRelayBatch {
+            first: RelayMessagePosition::new([1; 16], u64::from(arbitrary.entropy().byte())),
+            readers,
+            sessions: arbitrary
+                .entropy()
+                .pick([RoutedSessions::ReadAlong, RoutedSessions::Served]),
+        }));
+    }
+    arbitrary.entropy().pick([
+        RelayPayloadRoute::Ingress,
+        RelayPayloadRoute::SubscriptionFanout(SessionHandOver::Awaited),
+        RelayPayloadRoute::SubscriptionFanout(SessionHandOver::Offered),
+    ])
+}
+
+/// The branch key that `payload` names.
+fn named_key(payload: &RelayPayload) -> RemoteBranchKey {
+    match payload.branch.clone() {
+        Some(branch) => branch.into_key(),
+        None => RemoteBranchKey::Unparametrized,
+    }
+}
+
+/// `fields` as the key of a branch whose lifetime its sender does not know.
+fn unknown_branch(fields: Vec<RemoteRuntimeField>) -> Option<RelayPayloadBranch> {
+    RelayPayloadBranch::new(RemoteBranchKey::Direct(fields.into()), None)
 }
 
 /// A branch key's remote form compared exactly: field names, and floats by their bits.
 fn exact_key(
-    key: &nervix_models::RemoteBranchKey,
+    key: &RemoteBranchKey,
 ) -> nervix_models::BranchKeyFields<(String, String)> {
     key.clone()
         .map_fields(|field| (field.name, exact_value(&field.value)))
@@ -215,12 +282,13 @@ fn exact_element_bits(element: &nervix_models::RemoteRuntimeElementValue) -> Str
     }
 }
 
-/// A relay batch a node routes to a consumer on another node arrives there as exactly that batch:
-/// the receiver decodes the routed payload into the same rows of the relay's exact schema, every
-/// value and null with floats by their bits, the same branch or the absence of one, every
-/// row's watermarks, and one acknowledgement registration per row exactly as the sender
-/// registered them. The payload names the unit of the relay that owns its key, and the key the
-/// receiver decodes keeps its partition seed, so it lands in that same unit.
+/// A relay batch a node sends to another arrives there as exactly that batch: the receiver decodes
+/// the payload into the same rows of the relay's exact schema, every value and null with floats by
+/// their bits, the same branch or the absence of one, every row's watermarks, and one
+/// acknowledgement registration per row exactly as the sender registered them. The payload keeps
+/// its way into the relay, names the unit of the relay that owns its key and the lifetime of the
+/// branch that the sender knows, and the key the receiver decodes keeps its partition seed, so it
+/// lands in that same unit.
 #[test]
 fn bolero_routed_batches_arrive_with_their_rows_branch_and_watermarks() {
     let runtime = nervix_primitives::runtime::Builder::new_current_thread()
@@ -233,18 +301,24 @@ fn bolero_routed_batches_arrive_with_their_rows_branch_and_watermarks() {
         .for_each(|input| {
             let receiver = Runtime::new();
             let mut arbitrary = Arbitrary::new(input, Domain::Vocabulary);
-            let case = RoutedCase::new(&mut arbitrary);
+            let case = OutboundCase::new(&mut arbitrary);
             runtime.block_on(async {
                 let mut payload = case.payload(&receiver).await;
                 assert_eq!(payload.delivery, case.delivery);
                 assert_eq!(payload.domain, case.domain);
-                assert_eq!(payload.relay, case.consumer.relay);
+                assert_eq!(payload.relay, case.relay);
+                assert_eq!(payload.route, case.route);
                 assert_eq!(payload.acks, case.acks, "every row keeps its registration");
                 assert_eq!(
                     payload.unit, case.unit,
                     "the payload names the unit that owns its key"
                 );
-                let sent_key = exact_key(&payload.key);
+                assert_eq!(
+                    payload.branch.as_ref().and_then(RelayPayloadBranch::incarnation),
+                    case.incarnation,
+                    "the payload names the lifetime of the branch that its sender knows"
+                );
+                let sent_key = exact_key(&named_key(&payload));
                 let decoded = receiver
                     .decode_remote_rows(&case.schema.compiled, &mut payload)
                     .await
@@ -308,7 +382,7 @@ fn a_decoded_body_keeps_its_bytes_and_columns_charged_and_returns_the_rest_of_it
     runtime.block_on(async {
         let receiver = Runtime::new();
         let mut arbitrary = Arbitrary::new(&input, Domain::Vocabulary);
-        let case = RoutedCase::new(&mut arbitrary);
+        let case = OutboundCase::new(&mut arbitrary);
         let mut payload = case.payload(&receiver).await;
         let executor = receiver.executor();
         let limits = executor.limits();
@@ -412,8 +486,8 @@ fn bolero_routed_payloads_whose_parts_disagree_are_refused_with_their_defect() {
             // batch is generated, and a choice read after that takes its first option.
             let defect = arbitrary.entropy().pick(PayloadDefect::ALL);
             let grow = arbitrary.entropy().flag();
-            let case = RoutedCase::new(&mut arbitrary);
-            let foreign = RoutedCase::new(&mut arbitrary);
+            let case = OutboundCase::new(&mut arbitrary);
+            let foreign = OutboundCase::new(&mut arbitrary);
             runtime.block_on(async {
                 let mut payload = case.payload(&receiver).await;
                 let rows = case.acks.len();
@@ -442,35 +516,24 @@ fn bolero_routed_payloads_whose_parts_disagree_are_refused_with_their_defect() {
                             payload.acks.pop();
                         }
                     }
-                    PayloadDefect::EmptyKey => {
-                        payload.key = nervix_models::RemoteBranchKey::Direct((Vec::new()).into())
-                    }
+                    PayloadDefect::EmptyKey => payload.branch = unknown_branch(Vec::new()),
                     PayloadDefect::KeyFieldName => {
-                        payload.key = nervix_models::RemoteBranchKey::Direct(
-                            (vec![RemoteRuntimeField {
-                                name: "not a field name".to_string(),
-                                value: RemoteRuntimeValue::Bool(true),
-                            }])
-                            .into(),
-                        );
+                        payload.branch = unknown_branch(vec![RemoteRuntimeField {
+                            name: "not a field name".to_string(),
+                            value: RemoteRuntimeValue::Bool(true),
+                        }]);
                     }
                     PayloadDefect::KeyDatetime => {
-                        payload.key = nervix_models::RemoteBranchKey::Direct(
-                            (vec![RemoteRuntimeField {
-                                name: "at".to_string(),
-                                value: RemoteRuntimeValue::Datetime("yesterday".to_string()),
-                            }])
-                            .into(),
-                        );
+                        payload.branch = unknown_branch(vec![RemoteRuntimeField {
+                            name: "at".to_string(),
+                            value: RemoteRuntimeValue::Datetime("yesterday".to_string()),
+                        }]);
                     }
                     PayloadDefect::KeyFloat => {
-                        payload.key = nervix_models::RemoteBranchKey::Direct(
-                            (vec![RemoteRuntimeField {
-                                name: "ratio".to_string(),
-                                value: RemoteRuntimeValue::F64(f64::NAN),
-                            }])
-                            .into(),
-                        );
+                        payload.branch = unknown_branch(vec![RemoteRuntimeField {
+                            name: "ratio".to_string(),
+                            value: RemoteRuntimeValue::F64(f64::NAN),
+                        }]);
                     }
                 }
                 check_refusal(&receiver, &case, payload, defect, rows).await;
@@ -480,7 +543,7 @@ fn bolero_routed_payloads_whose_parts_disagree_are_refused_with_their_defect() {
 
 async fn check_refusal(
     receiver: &Runtime,
-    case: &RoutedCase,
+    case: &OutboundCase,
     mut payload: RelayPayload,
     defect: PayloadDefect,
     rows: usize,

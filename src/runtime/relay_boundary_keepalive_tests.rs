@@ -14,8 +14,8 @@
 
 use std::time::Duration;
 
-use nervix_interconnect::RelayPayloadKind;
-use nervix_models::{AckMode, ClusterNodeName, ParseAsType, RelayName};
+use nervix_execution::MemoryClass;
+use nervix_models::{AckMode, ParseAsType, RelayName};
 use nervix_primitives::time::timeout;
 
 use super::*;
@@ -25,26 +25,100 @@ use crate::{
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
 
+/// A relay on `node-1` whose attached reader runs on `node-2`, and a transport that sends nothing
+/// any more, so that a delivery fails once it starts and not before.
+struct StoppedTransport {
+    runtime: Runtime,
+    domain: DomainName,
+    relay: RelayName,
+    services: RelayBoundaryServices,
+}
+
+impl StoppedTransport {
+    /// The relay on `runtime`, whose owner runs on the node `owner`.
+    async fn of_relay_owned_by(owner: &str, runtime: Runtime) -> Self {
+        attach_loopback_cluster(&runtime, &named("node-1")).await;
+        let dispatcher = runtime
+            .inner
+            .remote_dispatcher
+            .load_full()
+            .assured("the loopback cluster installs its dispatcher");
+        dispatcher
+            .interconnect
+            .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+            .await;
+        let mut elsewhere = RemoteRuntimeConsumers::default();
+        elsewhere.add(
+            Some(&named("node-2")),
+            &test_reader("consumer"),
+            AckMode::Attached,
+            ReadUnits::Every,
+        );
+        let services = RelayBoundaryServices::new(
+            RelayBoundaryFanout::unparametrized_with_capacity(NonZeroUsize::MIN),
+            &elsewhere,
+            Some(dispatcher),
+            RelayPartitioning::Whole,
+            Arc::new(crate::runtime_ack::AckRootTracker::default()),
+        );
+        services.replace_owner_routes(
+            &RelayOwnerRoutes::single(named(owner)),
+            RouteChange::Planned,
+        );
+        Self {
+            runtime,
+            domain: domain("default"),
+            relay: named("orders"),
+            services,
+        }
+    }
+
+    async fn send(&self, batch: &RelayRecordBatch) -> RelayDispatchResult {
+        self.runtime
+            .ingest_stream_boundary_message(&self.domain, &self.relay, &self.services, batch)
+            .await
+    }
+
+    /// Takes the memory a delivery stores its records in, so that each delivery waits for it.
+    fn take_all_room(&self) -> nervix_execution::Reservation {
+        let executor = self.runtime.executor();
+        let memory = executor.memory(MemoryClass::Relay);
+        let room = memory
+            .capacity_bytes
+            .checked_sub(memory.reserved_bytes)
+            .expect("a budget never reserves more than its capacity");
+        executor
+            .try_reserve(MemoryClass::Relay, room)
+            .expect("the fixture takes the rest of the relay budget")
+    }
+}
+
+fn one_row_batch(acks: AckSet) -> RelayRecordBatch {
+    RelayRecordBatch::single(
+        test_schema(&[("value", ParseAsType::I64)]),
+        None,
+        test_runtime_row([("value".into(), RuntimeValue::I64(1))]),
+        acks,
+    )
+    .assured("the fixture batch carries one valid I64 row")
+}
+
 /// A delivery to the relay's owner holds its records until the owner admits them, and the owner
 /// reports them only from then on, so the delivering node reports them alive while the delivery
 /// waits. Here it waits at the relay's dispatch gate, as it does while the relay's owner moves.
 #[nervix_primitives::test(start_paused = true)]
 async fn a_delivery_to_the_relay_owner_reports_its_records_alive_while_it_waits() {
-    let services = test_relay_boundary_services();
-    services.replace_owner_routes(RelayOwnerRoutes::single(named("node-2")));
-    let lease = RelayDispatchGateLease::engage(
-        services.fanout.dispatch_gate(),
+    let stopped = StoppedTransport::of_relay_owned_by("node-2", Runtime::default()).await;
+    let hold = stopped.services.fanout.engage_hold(
+        None,
+        RelayHold::Entries,
         Instant::now() + Duration::from_secs(60),
         "relay owner is moving",
     );
     let (acks, mut completion) = AckSet::root();
-    let mut batch = quiesce_test_batch();
-    batch.acks = vec![acks];
-    let domain = domain("default");
-    let relay = named::<RelayName>("orders");
-    let beat = services.remote_ack_timing.ack_alive_interval();
-    let delivery = services.dispatch_to_owner(&domain, &relay, &batch, Unit::SINGLE);
-    tokio::pin!(delivery);
+    let batch = one_row_batch(acks);
+    let beat = stopped.services.remote_ack_timing.ack_alive_interval();
+    let mut delivery = std::pin::pin!(stopped.send(&batch));
 
     for interval in 1..=3 {
         let progress = nervix_primitives::select! {
@@ -60,89 +134,36 @@ async fn a_delivery_to_the_relay_owner_reports_its_records_alive_while_it_waits(
         assert_eq!(progress, AckProgress::Alive);
     }
 
-    drop(lease);
-    assert!(
-        matches!(delivery.await, OwnerDelivery::Failed(_)),
-        "the isolated test has no remote dispatcher"
-    );
+    drop(hold);
+    delivery
+        .await
+        .expect_err("the stopped transport fails the delivery");
     assert!(matches!(completion.wait().await, AckOutcome::NoAck(_)));
 }
 
 /// A delivery to an attached consumer on another node holds its records until that node admits
-/// them, and that node reports them only from then on, so the relay's owner reports them alive
-/// while the delivery waits. Here it waits for the consumer's channel, which an earlier delivery
-/// still holds.
+/// them, and that node reports them only from then on, so the node that has the batch reports them
+/// alive while the delivery waits. Here it waits for the memory its records are stored in.
 #[nervix_primitives::test(start_paused = true)]
 async fn a_delivery_to_a_remote_consumer_reports_its_records_alive_while_it_waits() {
-    let runtime = Runtime::default();
-    attach_loopback_cluster(&runtime, &named("node-1")).await;
-    let dispatcher = runtime
-        .inner
-        .remote_dispatcher
-        .load_full()
-        .assured("the loopback cluster installs its dispatcher");
-    dispatcher
-        .interconnect
-        .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
-        .await;
-    let consumer = named::<ClusterNodeName>("node-2");
-    let relay = named::<RelayName>("orders");
-    let services = RelayBoundaryServices::new(
-        RelayBoundaryFanout::direct_with_capacity(NonZeroUsize::MIN),
-        0,
-        0,
-        vec![RemoteRuntimeConsumer {
-            node_id: consumer.clone(),
-            relay: relay.clone(),
-            mode: Some(AckMode::Attached),
-            unit_modes: BTreeMap::new(),
-        }],
-        Some(dispatcher),
-        RelayPartitioning::Whole,
-        nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
-    );
+    let stopped = StoppedTransport::of_relay_owned_by("node-1", Runtime::default()).await;
+    let room = stopped.take_all_room();
     let (acks, mut completion) = AckSet::root();
-    let batch = RelayRecordBatch::single(
-        test_schema(&[("value", ParseAsType::I64)]),
-        None,
-        test_runtime_row([("value".into(), RuntimeValue::I64(1))]),
-        acks,
-    )
-    .assured("the fixture batch carries one valid I64 row");
-    let channel = services.outbound_slot(
-        &consumer,
-        &relay,
-        RelayPayloadKind::Routed,
-        &batch.key,
-        Unit::SINGLE,
-    );
-    let earlier_delivery = channel
-        .lock_for_delivery()
+    stopped
+        .send(&one_row_batch(acks.clone()))
         .await
-        .expect("the open channel serves an earlier delivery");
-    let domain = domain("default");
-    let beat = services.remote_ack_timing.ack_alive_interval();
-    let delivery = services.dispatch_remote_runtime_consumers(&domain, Unit::SINGLE, &batch);
-    tokio::pin!(delivery);
+        .expect("the relay takes the batch");
+    acks.ack_success();
+    let beat = stopped.services.remote_ack_timing.ack_alive_interval();
 
     for interval in 1..=3 {
-        let progress = nervix_primitives::select! {
-            biased;
-            _ = &mut delivery => panic!("the delivery waits for the consumer's channel"),
-            progress = timeout(beat * 2, completion.wait_for_progress()) => {
-                progress
-            }
-        };
-        let Ok(progress) = progress else {
+        let Ok(progress) = timeout(beat * 2, completion.wait_for_progress()).await else {
             panic!("the delivery held through interval {interval} reports its record alive");
         };
         assert_eq!(progress, AckProgress::Alive);
     }
 
-    drop(earlier_delivery);
-    delivery
-        .await
-        .expect_err("the stopped transport fails the attached delivery");
+    drop(room);
     assert!(matches!(completion.wait().await, AckOutcome::NoAck(_)));
 }
 
@@ -154,63 +175,18 @@ async fn a_held_delivery_reports_its_records_alive_at_the_committed_alive_interv
     let runtime = Runtime::default();
     let committed = Duration::from_millis(300);
     commit_remote_ack_alive_interval(&runtime, committed);
-    attach_loopback_cluster(&runtime, &named("node-1")).await;
-    let dispatcher = runtime
-        .inner
-        .remote_dispatcher
-        .load_full()
-        .assured("the loopback cluster installs its dispatcher");
-    dispatcher
-        .interconnect
-        .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
-        .await;
-    let consumer = named::<ClusterNodeName>("node-2");
-    let relay = named::<RelayName>("orders");
-    let services = RelayBoundaryServices::new(
-        RelayBoundaryFanout::direct_with_capacity(NonZeroUsize::MIN),
-        0,
-        0,
-        vec![RemoteRuntimeConsumer {
-            node_id: consumer.clone(),
-            relay: relay.clone(),
-            mode: Some(AckMode::Attached),
-            unit_modes: BTreeMap::new(),
-        }],
-        Some(dispatcher),
-        RelayPartitioning::Whole,
-        nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
-    );
+    let stopped = StoppedTransport::of_relay_owned_by("node-1", runtime).await;
+    let room = stopped.take_all_room();
     let (acks, mut completion) = AckSet::root();
-    let batch = RelayRecordBatch::single(
-        test_schema(&[("value", ParseAsType::I64)]),
-        None,
-        test_runtime_row([("value".into(), RuntimeValue::I64(1))]),
-        acks,
-    )
-    .assured("the fixture batch carries one valid I64 row");
-    let channel = services.outbound_slot(
-        &consumer,
-        &relay,
-        RelayPayloadKind::Routed,
-        &batch.key,
-        Unit::SINGLE,
-    );
-    let earlier_delivery = channel
-        .lock_for_delivery()
-        .await
-        .expect("the open channel serves an earlier delivery");
-    let domain = domain("default");
     let started = Instant::now();
-    let delivery = services.dispatch_remote_runtime_consumers(&domain, Unit::SINGLE, &batch);
-    tokio::pin!(delivery);
+    stopped
+        .send(&one_row_batch(acks.clone()))
+        .await
+        .expect("the relay takes the batch");
+    acks.ack_success();
 
     for beat in 1..=2_u32 {
-        let progress = nervix_primitives::select! {
-            biased;
-            _ = &mut delivery => panic!("the delivery waits for the consumer's channel"),
-            progress = completion.wait_for_progress() => progress,
-        };
-        assert_eq!(progress, AckProgress::Alive);
+        assert_eq!(completion.wait_for_progress().await, AckProgress::Alive);
         assert!(
             started.elapsed() >= committed * beat,
             "beat {beat} of the held delivery came {:?} after it started, before {beat} committed \
@@ -219,9 +195,6 @@ async fn a_held_delivery_reports_its_records_alive_at_the_committed_alive_interv
         );
     }
 
-    drop(earlier_delivery);
-    delivery
-        .await
-        .expect_err("the stopped transport fails the attached delivery");
+    drop(room);
     assert!(matches!(completion.wait().await, AckOutcome::NoAck(_)));
 }

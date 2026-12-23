@@ -42,8 +42,7 @@ struct Route {
     node: ModelName,
     routing: DomainRoutingSnapshot,
     events: RuntimeEvents,
-    relays: BTreeMap<&'static str, RelaySubscriptionReceiver<RelayRecordBatch>>,
-    owners: Vec<RelayOwnerTask>,
+    relays: BTreeMap<&'static str, RelaySubscriptionReceiver>,
 }
 
 type RuntimeEvents = nervix_primitives::sync::broadcast::Receiver<RuntimeEvent>;
@@ -120,21 +119,9 @@ impl Route {
         install_unpaced_test_domain(&runtime, &domain);
         let mut relays = BTreeMap::new();
         let mut services = HashMap::default();
-        let mut owners = Vec::new();
         for relay in ERROR_RELAYS {
             let boundary = test_relay_boundary_services();
             relays.insert(relay, boundary.subscription_receiver());
-            owners.push(
-                runtime
-                    .spawn_relay_owner_task(
-                        &domain,
-                        &named(relay),
-                        Unit::SINGLE,
-                        boundary.clone(),
-                        None,
-                    )
-                    .assured("a whole relay schedules its single unit"),
-            );
             services.insert(named::<RelayName>(relay), boundary);
         }
         let arms = BoundErrorArms::bind(
@@ -163,7 +150,6 @@ impl Route {
             },
             events,
             relays,
-            owners,
         }
     }
 
@@ -355,14 +341,6 @@ impl Route {
         self.runtime
             .stop_message_error_routes_for_domain(&self.domain)
             .await;
-        for owner in self.owners {
-            owner
-                .stop(crate::runtime::TaskStopWait::Finish {
-                    report_after: Duration::from_secs(1),
-                })
-                .await
-                .assured("the relay owner ends with the fixture");
-        }
     }
 }
 

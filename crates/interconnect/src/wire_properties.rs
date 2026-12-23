@@ -21,8 +21,8 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::{Arbitrary, Domain, Entropy};
 use nervix_execution::{ChargedBytes, Executor, MemoryClass};
 use nervix_models::{
-    AckMode, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, DomainName, ModelName, NodeRef,
-    RelayName, RemoteAckOutcome, RemoteAckRegistration, RemoteAckResolution,
+    AckMode, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, DomainName, ModelName,
+    NodeRef, RelayName, RemoteAckOutcome, RemoteAckRegistration, RemoteAckResolution,
     RemoteRuntimeElementValue, RemoteRuntimeField, RemoteRuntimeRecordMetadata, RemoteRuntimeValue,
 };
 use nervix_primitives::sync::StdArc;
@@ -281,7 +281,7 @@ impl ExactValue {
 /// A payload's branch with its key field by field, in the fields' order.
 #[derive(Debug, PartialEq)]
 struct ExactBranch {
-    incarnation: u64,
+    incarnation: Option<u64>,
     key: nervix_models::BranchKeyFields<(String, ExactValue)>,
 }
 
@@ -582,7 +582,11 @@ fn payload_branch(arbitrary: &mut Arbitrary<'_>) -> Option<RelayPayloadBranch> {
     if !arbitrary.entropy().flag() {
         return None;
     }
-    let incarnation = arbitrary.entropy().any_u64();
+    let incarnation = if arbitrary.entropy().flag() {
+        Some(arbitrary.entropy().any_u64())
+    } else {
+        None
+    };
     let count = arbitrary.entropy().count(KEY_FIELDS);
     let mut fields = Vec::with_capacity(count);
     for _ in 0..count {

@@ -66,6 +66,12 @@ impl ReportLogObserver {
         future.with_subscriber(self.dispatch.clone()).await
     }
 
+    /// Observes everything this thread reports until the returned guard is dropped, for a boundary
+    /// whose reports come from tasks of its own on a current-thread runtime.
+    pub(crate) fn observe_thread(&self) -> tracing::dispatcher::DefaultGuard {
+        tracing::dispatcher::set_default(&self.dispatch)
+    }
+
     pub(crate) fn next(&mut self, message: &str) -> ReportLogRecord {
         while let Ok(record) = self.records.try_recv() {
             if record

@@ -47,8 +47,8 @@ pub(super) enum RelayStateTaskStopError {
     #[error("relay state task failed")]
     Join,
     #[error(
-        "relay state task was still finishing the work it holds when the limit of its stop passed, \
-         and was ended"
+        "relay state task was still finishing the work it holds when the limit of its stop \
+         passed, and was ended"
     )]
     LimitPassed,
 }
@@ -115,9 +115,7 @@ impl RelayStateTask {
                 return Err(Report::new(RelayStateTaskStopError::LimitPassed));
             }
         };
-        joined.map_err(|error| {
-            Report::new(error).change_context(RelayStateTaskStopError::Join)
-        })
+        joined.map_err(|error| Report::new(error).change_context(RelayStateTaskStopError::Join))
     }
 }
 
@@ -689,3 +687,7 @@ impl Runtime {
 #[cfg(test)]
 #[path = "relay_state_task_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "relay_state_task_stop_tests.rs"]
+mod stop_tests;

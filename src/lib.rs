@@ -29,7 +29,7 @@
                   edge boundary"
     )
 )]
-#![recursion_limit = "256"]
+#![recursion_limit = "512"]
 
 #[cfg(all(feature = "testing", not(debug_assertions)))]
 compile_error!(

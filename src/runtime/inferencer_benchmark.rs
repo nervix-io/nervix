@@ -39,8 +39,8 @@ use tempfile::TempDir;
 
 use super::{
     BranchRuntime, DomainRoutingSnapshot, RelayBoundaryFanout, RelayBoundaryServices,
-    RelayOwnerTask, RelayPartitioning, RelayRecordBatch, RelayRuntimeFanIn, RetainedStateOpening,
-    Runtime, planning,
+    RelayPartitioning, RelayRecordBatch, RelayRuntimeFanIn, RemoteRuntimeConsumers,
+    RetainedStateOpening, Runtime, planning,
 };
 use crate::{
     registry::{PlannedModel, parametrized_node_specs_from_models},
@@ -84,7 +84,6 @@ pub(in crate::runtime) struct InferencerBranchFixture {
     pub(in crate::runtime) input_schema: Arc<CompiledSchema>,
     pub(in crate::runtime) branch: BranchRuntime,
     pub(in crate::runtime) downstream: Vec<RelayRuntimeFanIn>,
-    owners: Vec<RelayOwnerTask>,
     _store_root: TempDir,
 }
 
@@ -229,31 +228,22 @@ impl InferencerBranchFixture {
         relay_schemas.insert(input.clone(), input_schema.clone());
         let mut relay_services = HashMap::default();
         let mut downstream = Vec::new();
-        let mut owners = Vec::new();
         let mut routes = Vec::new();
         for (relay, flush) in &model.routes {
             let relay = name::<RelayName>(relay);
-            let fanout = RelayBoundaryFanout::direct(
+            let fanout = RelayBoundaryFanout::unparametrized(
                 NonZeroUsize::new(64).verified("a fixed nonzero capacity"),
                 runtime.executor().held_memory(),
             );
-            downstream.push(RelayRuntimeFanIn::new(
-                fanout.runtime_consumer_receiver_for_mode(AckMode::Attached),
-            ));
+            let reader = NodeRef::new(ModelKind::Junction, name::<ModelName>("downstream"));
+            downstream.push(fanout.register_reader(&reader, AckMode::Attached));
             let services = Arc::new(RelayBoundaryServices::new(
                 fanout,
-                1,
-                0,
-                Vec::new(),
+                &RemoteRuntimeConsumers::default(),
                 None,
                 RelayPartitioning::Whole,
                 Arc::new(AckRootTracker::default()),
             ));
-            owners.push(
-                runtime
-                    .spawn_relay_owner_task(&domain, &relay, Unit::SINGLE, services.clone(), None)
-                    .assured("a whole relay schedules its single unit"),
-            );
             relay_schemas.insert(relay.clone(), output_schema.clone());
             relay_services.insert(relay.clone(), services);
             routes.push(ProcessorOutput {
@@ -416,7 +406,6 @@ impl InferencerBranchFixture {
             input_schema,
             branch,
             downstream,
-            owners,
             _store_root: store_root,
         }
     }
@@ -478,17 +467,10 @@ impl InferencerBranchFixture {
 
     pub(in crate::runtime) async fn stop(self) {
         let Self {
-            runtime, owners, ..
+            runtime, branch, ..
         } = self;
-        // Each relay owner stops as the runtime stops its relay owners when a domain stops.
-        let wait = runtime.graceful_task_stop();
-        for owner in owners {
-            owner
-                .stop(wait)
-                .await
-                .assured("the fixture relay owner stops");
-        }
-        // The relay owners ran on this runtime's services, so it ends after them.
+        // The branch ran on this runtime's services, so it ends before them.
+        drop(branch);
         drop(runtime);
     }
 }

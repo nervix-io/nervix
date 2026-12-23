@@ -268,7 +268,6 @@ impl MessageErrorRouteTask {
                     &self.route.error_relay,
                     &self.target.services,
                     &batch,
-                    OwnerEntry::Produced,
                 ),
             )
             .await
@@ -682,7 +681,6 @@ impl Runtime {
                     &route.key.error_relay,
                     services,
                     &delivery.batch,
-                    OwnerEntry::Produced,
                 ),
             )
             .await;
@@ -820,7 +818,7 @@ mod tests {
     pub(super) fn test_task(
         flush_policy: RuntimeFlushPolicy,
         fanout: RelayBoundaryFanout,
-    ) -> (MessageErrorRouteTask, RelayOwnerTask) {
+    ) -> MessageErrorRouteTask {
         let runtime = Runtime::default();
         let domain = DomainName::try_from("test").expect("valid domain");
         runtime.sync_domains(&BTreeMap::from([(
@@ -828,7 +826,7 @@ mod tests {
             unpaced_domain_state(domain.as_str()),
         )]));
         let node = NodeRef::new(ModelKind::Emitter, named::<ModelName>("notifications"));
-        let task = MessageErrorRouteTask {
+        MessageErrorRouteTask {
             remote_ack_timing: runtime.remote_ack_timing().clone(),
             quiesce: runtime.node_quiesce_counters(&domain, node.clone()),
             runtime,
@@ -841,38 +839,19 @@ mod tests {
                 error_relay: named("emitter_errors"),
             },
             target: MessageErrorRouteTarget {
-                services: Arc::new(RelayBoundaryServices::new(
-                    fanout,
-                    0,
-                    0,
-                    Vec::new(),
-                    None,
-                    RelayPartitioning::Whole,
-                    nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
-                )),
+                services: test_services_of(fanout),
             },
             flush_policy,
             pending: HashMap::default(),
-        };
-        let owner_task = task
-            .runtime
-            .spawn_relay_owner_task(
-                &task.route.domain,
-                &task.route.error_relay,
-                Unit::SINGLE,
-                task.target.services.clone(),
-                None,
-            )
-            .expect("a whole relay schedules its single unit");
-        (task, owner_task)
+        }
     }
 
     #[nervix_primitives::test]
     async fn prepared_error_workers_activate_once_and_end_when_the_plan_becomes_immediate() {
-        let fanout = RelayBoundaryFanout::direct_with_capacity(
+        let fanout = RelayBoundaryFanout::unparametrized_with_capacity(
             NonZeroUsize::new(1).expect("non-zero test capacity"),
         );
-        let (task, owner_task) = test_task(
+        let task = test_task(
             RuntimeFlushPolicy::Immediate {
                 minimum: nervix_models::DataPlaneSettings::default().immediate_flush_minimum(),
             },
@@ -921,24 +900,18 @@ mod tests {
         worker.shutdown().await;
         assert!(matches!(*worker.task.lock(), MessageErrorRouteState::Ended));
         assert!(!worker.activate(task.runtime, &plan));
-        owner_task
-            .stop(crate::runtime::TaskStopWait::Finish {
-                report_after: Duration::from_secs(1),
-            })
-            .await
-            .expect("relay owner stops");
     }
 
     #[nervix_primitives::test]
     async fn runtime_report_chain_error_route_clock_wait() {
         use futures_util::FutureExt as _;
 
-        let (mut task, owner_task) = test_task(
+        let mut task = test_task(
             RuntimeFlushPolicy::Each {
                 interval: Duration::from_secs(3600),
                 max_batch_size: u64::MAX,
             },
-            RelayBoundaryFanout::direct_with_capacity(NonZeroUsize::MIN),
+            RelayBoundaryFanout::unparametrized_with_capacity(NonZeroUsize::MIN),
         );
         let runtime = task.runtime.clone();
         let mut events = runtime.subscribe_events();
@@ -986,21 +959,15 @@ mod tests {
         .await
         .assured("the route failure is queued before its observation deadline");
         assert_eq!(observed, expected);
-        owner_task
-            .stop(crate::runtime::TaskStopWait::Finish {
-                report_after: Duration::from_secs(1),
-            })
-            .await
-            .assured("the relay owner ends after its domain clock is withdrawn");
     }
 
     #[nervix_primitives::test]
     async fn buffered_message_error_refreshes_source_ack_before_flush_deadline() {
         let interval = nervix_models::RemoteAckAliveInterval::DEFAULT * 4;
-        let fanout = RelayBoundaryFanout::direct_with_capacity(
+        let fanout = RelayBoundaryFanout::unparametrized_with_capacity(
             NonZeroUsize::new(1).expect("non-zero test capacity"),
         );
-        let (task, owner_task) = test_task(
+        let task = test_task(
             RuntimeFlushPolicy::Each {
                 interval,
                 max_batch_size: u64::MAX,
@@ -1035,12 +1002,6 @@ mod tests {
         shutdown.send_replace(true);
         task.await.expect("message-error task must stop cleanly");
         assert_eq!(completion.wait().await, AckOutcome::Ack);
-        owner_task
-            .stop(crate::runtime::TaskStopWait::Finish {
-                report_after: Duration::from_secs(1),
-            })
-            .await
-            .expect("relay owner should stop");
     }
 
     /// A buffered message error reports its source acknowledgement alive at the cluster's committed
@@ -1048,12 +1009,12 @@ mod tests {
     #[nervix_primitives::test]
     async fn buffered_message_error_refreshes_source_ack_at_the_committed_alive_interval() {
         let committed = Duration::from_millis(300);
-        let fanout = RelayBoundaryFanout::direct_with_capacity(
+        let fanout = RelayBoundaryFanout::unparametrized_with_capacity(
             NonZeroUsize::new(1).expect("non-zero test capacity"),
         );
         // The flush comes long after the beat, so a delayed beat still refreshes the source ACK
         // before the flush acknowledges it.
-        let (task, owner_task) = test_task(
+        let task = test_task(
             RuntimeFlushPolicy::Each {
                 interval: committed * 20,
                 max_batch_size: u64::MAX,
@@ -1092,12 +1053,6 @@ mod tests {
         shutdown.send_replace(true);
         task.await.expect("message-error task must stop cleanly");
         assert_eq!(completion.wait().await, AckOutcome::Ack);
-        owner_task
-            .stop(crate::runtime::TaskStopWait::Finish {
-                report_after: Duration::from_secs(1),
-            })
-            .await
-            .expect("relay owner should stop");
     }
 
     #[nervix_primitives::test]
@@ -1117,27 +1072,10 @@ mod tests {
             error_relay: named("route_errors"),
         };
         let target = MessageErrorRouteTarget {
-            services: Arc::new(RelayBoundaryServices::new(
-                RelayBoundaryFanout::direct_with_capacity(
+            services: test_services_of(RelayBoundaryFanout::unparametrized_with_capacity(
                     NonZeroUsize::new(1).expect("non-zero test capacity"),
-                ),
-                0,
-                0,
-                Vec::new(),
-                None,
-                RelayPartitioning::Whole,
-                nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
-            )),
+                )),
         };
-        let owner_task = runtime
-            .spawn_relay_owner_task(
-                &domain,
-                &route.error_relay,
-                Unit::SINGLE,
-                target.services.clone(),
-                None,
-            )
-            .expect("a whole relay schedules its single unit");
         let plan = test_plan(
             route,
             target,
@@ -1163,12 +1101,6 @@ mod tests {
             AckOutcome::Ack
         );
         route_runtime.shutdown().await;
-        owner_task
-            .stop(crate::runtime::TaskStopWait::Finish {
-                report_after: Duration::from_secs(1),
-            })
-            .await
-            .expect("relay owner should stop");
     }
 
     /// A buffered message error is work of the graph node that raised it, so a drain of that node
@@ -1180,9 +1112,9 @@ mod tests {
             interval: Duration::from_secs(3600),
             max_batch_size: u64::MAX,
         };
-        let (task, owner_task) = test_task(
+        let task = test_task(
             cadence,
-            RelayBoundaryFanout::direct_with_capacity(
+            RelayBoundaryFanout::unparametrized_with_capacity(
                 NonZeroUsize::new(1).expect("non-zero test capacity"),
             ),
         );
@@ -1217,12 +1149,6 @@ mod tests {
         drop(drain);
         worker.shutdown().await;
         assert_eq!(counters.admitted_work(), 0);
-        owner_task
-            .stop(crate::runtime::TaskStopWait::Finish {
-                report_after: Duration::from_secs(1),
-            })
-            .await
-            .expect("relay owner should stop");
     }
 
     #[nervix_primitives::test]
@@ -1242,27 +1168,10 @@ mod tests {
             error_relay: named("route_errors"),
         };
         let target = MessageErrorRouteTarget {
-            services: Arc::new(RelayBoundaryServices::new(
-                RelayBoundaryFanout::direct_with_capacity(
+            services: test_services_of(RelayBoundaryFanout::unparametrized_with_capacity(
                     NonZeroUsize::new(2).expect("non-zero test capacity"),
-                ),
-                0,
-                0,
-                Vec::new(),
-                None,
-                RelayPartitioning::Whole,
-                nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
-            )),
+                )),
         };
-        let owner_task = runtime
-            .spawn_relay_owner_task(
-                &domain,
-                &route.error_relay,
-                Unit::SINGLE,
-                target.services.clone(),
-                None,
-            )
-            .expect("a whole relay schedules its single unit");
         let previous = test_plan(
             route.clone(),
             target.clone(),
@@ -1317,17 +1226,11 @@ mod tests {
         ));
         drop(installed);
         runtime.stop_message_error_routes_for_domain(&domain).await;
-        owner_task
-            .stop(crate::runtime::TaskStopWait::Finish {
-                report_after: Duration::from_secs(1),
-            })
-            .await
-            .expect("relay owner should stop");
     }
 
     #[nervix_primitives::test]
     async fn blocked_message_error_relay_delivery_refreshes_source_ack() {
-        let fanout = RelayBoundaryFanout::direct_with_capacity(
+        let fanout = RelayBoundaryFanout::unparametrized_with_capacity(
             NonZeroUsize::new(1).expect("non-zero test capacity"),
         );
         let gate = fanout.dispatch_gate();
@@ -1335,7 +1238,7 @@ mod tests {
             Instant::now() + Duration::from_secs(2),
             "block message-error relay delivery",
         );
-        let (task, owner_task) = test_task(
+        let task = test_task(
             RuntimeFlushPolicy::Immediate {
                 minimum: nervix_models::DataPlaneSettings::default().immediate_flush_minimum(),
             },
@@ -1370,12 +1273,6 @@ mod tests {
         assert_eq!(completion.wait().await, AckOutcome::Ack);
         shutdown.send_replace(true);
         task.await.expect("message-error task must stop cleanly");
-        owner_task
-            .stop(crate::runtime::TaskStopWait::Finish {
-                report_after: Duration::from_secs(1),
-            })
-            .await
-            .expect("relay owner should stop");
     }
 
     /// A row that failed under an earlier revision reaches the worker of its route after the next
@@ -1398,28 +1295,11 @@ mod tests {
             error_relay: named("route_errors"),
         };
         let target = MessageErrorRouteTarget {
-            services: Arc::new(RelayBoundaryServices::new(
-                RelayBoundaryFanout::direct_with_capacity(
+            services: test_services_of(RelayBoundaryFanout::unparametrized_with_capacity(
                     NonZeroUsize::new(1).expect("non-zero test capacity"),
-                ),
-                0,
-                0,
-                Vec::new(),
-                None,
-                RelayPartitioning::Whole,
-                nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
-            )),
+                )),
         };
         let mut published = target.services.subscription_receiver();
-        let owner_task = runtime
-            .spawn_relay_owner_task(
-                &domain,
-                &route.error_relay,
-                Unit::SINGLE,
-                target.services.clone(),
-                None,
-            )
-            .expect("a whole relay schedules its single unit");
         let plan = test_plan(
             route,
             target,
@@ -1442,12 +1322,6 @@ mod tests {
             .await
             .expect("the relay's subscriber sees the record it accepted")
             .expect("the relay keeps its subscribers");
-        owner_task
-            .stop(crate::runtime::TaskStopWait::Finish {
-                report_after: Duration::from_secs(1),
-            })
-            .await
-            .expect("relay owner should stop");
     }
 }
 

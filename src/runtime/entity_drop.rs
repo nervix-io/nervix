@@ -29,7 +29,7 @@
     )
 )]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use nervix_interconnect::entity_drop::{DropReportAnswer, DroppedRelayMessages, NodeDropReport};
 use nervix_models::{DiscardedWork, DiscardedWorkKind, NodeRef};
@@ -365,10 +365,7 @@ impl Runtime {
     ) {
         let dispatcher = self.inner.remote_dispatcher.load();
         let local_node_id = dispatcher.as_deref().map(RemoteDispatcher::local_node_id);
-        self.withdraw_dropped_unit_inputs(
-            domain,
-            &UnitInputs::of(installed, owner, local_node_id),
-        );
+        self.withdraw_dropped_unit_inputs(domain, &UnitInputs::of(installed, owner, local_node_id));
     }
 
     async fn destroy_dropped_processor(

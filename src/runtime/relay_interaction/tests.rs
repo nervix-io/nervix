@@ -20,7 +20,7 @@ use super::*;
 use crate::{
     runtime::{
         BranchKey, DomainClockAccessError, DomainClockLifecycle, NodeQuiesceCounters,
-        RelayBroadcast, RelayRecordBatch, RelayRuntimeFanIn, RuntimeInputCollectPolicy, domain,
+        ReadersOnlyRelay, RelayRecordBatch, RuntimeInputCollectPolicy, domain,
         force_flush::DomainForceFlush, test_domain_clock, test_domain_clock_authority,
         unpaced_domain_state,
     },
@@ -108,11 +108,11 @@ fn source(
     name: &str,
     capacity: usize,
     policy: Option<RuntimeInputCollectPolicy>,
-) -> (RelayInteractionInput, RelayBroadcast<RelayRecordBatch>) {
+) -> (RelayInteractionInput, ReadersOnlyRelay) {
     let relay = RelayName::parse(name).expect("valid relay");
     let broadcast =
-        RelayBroadcast::with_capacity(NonZeroUsize::new(capacity).expect("nonzero test capacity"));
-    let receiver = RelayRuntimeFanIn::new(broadcast.new_receiver());
+        ReadersOnlyRelay::with_capacity(NonZeroUsize::new(capacity).expect("nonzero test capacity"));
+    let receiver = broadcast.new_reader();
     let input = match policy {
         Some(policy) => RelayInteractionInput::collecting(
             relay,
@@ -170,9 +170,8 @@ async fn consumes_every_batch_that_is_already_ready() {
     for value in 1..=3 {
         nervix_primitives::task::consume_budget().await;
         broadcast
-            .broadcast(batch(value))
-            .await
-            .expect("batch must queue");
+            .publish(batch(value))
+            .await;
     }
     let (_shutdown_tx, shutdown_rx) = nervix_primitives::sync::watch::channel(false);
     let mut interaction = RelayInteraction::new(vec![input], shutdown_rx, None, None)
@@ -194,13 +193,11 @@ async fn multiple_sources_remain_independent_and_make_progress() {
     let (left, left_broadcast) = source("left", 2, None);
     let (right, right_broadcast) = source("right", 2, None);
     left_broadcast
-        .broadcast(batch(1))
-        .await
-        .expect("left must queue");
+        .publish(batch(1))
+        .await;
     right_broadcast
-        .broadcast(batch(2))
-        .await
-        .expect("right must queue");
+        .publish(batch(2))
+        .await;
     let (_shutdown_tx, shutdown_rx) = nervix_primitives::sync::watch::channel(false);
     let mut interaction = RelayInteraction::new(vec![left, right], shutdown_rx, None, None)
         .expect("interaction must build");
@@ -226,13 +223,11 @@ async fn multiple_sources_remain_independent_and_make_progress() {
 async fn wake_precedes_ready_input_and_the_next_call_consumes_it() {
     let (input, broadcast) = source("events", 2, None);
     broadcast
-        .broadcast(batch(1))
-        .await
-        .expect("first batch must queue");
+        .publish(batch(1))
+        .await;
     broadcast
-        .broadcast(batch(2))
-        .await
-        .expect("second batch must queue");
+        .publish(batch(2))
+        .await;
     let (_shutdown_tx, shutdown_rx) = nervix_primitives::sync::watch::channel(false);
     let mut interaction = RelayInteraction::new(vec![input], shutdown_rx, None, None)
         .expect("interaction must build");
@@ -260,9 +255,8 @@ async fn round_robin_mux_services_eight_ready_sources() {
         nervix_primitives::task::consume_budget().await;
         let (input, broadcast) = source(&format!("source_{index}"), 1, None);
         broadcast
-            .broadcast(batch(index))
-            .await
-            .expect("source batch must queue");
+            .publish(batch(index))
+            .await;
         inputs.push(input);
         broadcasts.push(broadcast);
     }
@@ -299,9 +293,8 @@ async fn independent_sources_preserve_each_queue_without_a_global_order() {
 
     // The emitter has consumed A3 before the next source's requests are admitted.
     sender_a
-        .broadcast(batch(3))
-        .await
-        .assured("the interaction retains A's receiver and its queue has room");
+        .publish(batch(3))
+        .await;
     let RelayInteractionEvent::Batch {
         relay,
         batch: first,
@@ -317,16 +310,14 @@ async fn independent_sources_preserve_each_queue_without_a_global_order() {
     for next in [5, 6] {
         nervix_primitives::task::consume_budget().await;
         sender_b
-            .broadcast(batch(next))
-            .await
-            .assured("the interaction retains B's receiver and both carriers fit its queue");
+            .publish(batch(next))
+            .await;
     }
     for next in [4, 7] {
         nervix_primitives::task::consume_budget().await;
         sender_a
-            .broadcast(batch(next))
-            .await
-            .assured("the interaction retains A's receiver and both carriers fit its queue");
+            .publish(batch(next))
+            .await;
     }
     let mut received = Vec::new();
     for _ in 0..4 {
@@ -356,14 +347,12 @@ async fn ready_hot_source_cannot_starve_another_source() {
     for value in 1..=3 {
         nervix_primitives::task::consume_budget().await;
         hot_broadcast
-            .broadcast(batch(value))
-            .await
-            .expect("hot-source batch must queue");
+            .publish(batch(value))
+            .await;
     }
     other_broadcast
-        .broadcast(batch(10))
-        .await
-        .expect("other-source batch must queue");
+        .publish(batch(10))
+        .await;
     let (_shutdown_tx, shutdown_rx) = nervix_primitives::sync::watch::channel(false);
     let mut interaction = RelayInteraction::new(vec![hot, other], shutdown_rx, None, None)
         .expect("interaction must build");
@@ -439,9 +428,8 @@ async fn paused_input_preserves_ready_relay_backpressure_until_resumed() {
     let mut interaction = RelayInteraction::new(vec![input], shutdown_rx, None, None)
         .expect("interaction must build");
     sender
-        .broadcast(batch(1))
-        .await
-        .expect("batch must become ready");
+        .publish(batch(1))
+        .await;
 
     let (wake, _work) = interaction
         .next_with_input(wake_now(), false)
@@ -467,9 +455,8 @@ async fn force_flush_respects_a_normal_input_pause() {
     let mut interaction = RelayInteraction::new(vec![input], shutdown_rx, Some(participant), None)
         .expect("interaction must build");
     sender
-        .broadcast(batch(1))
-        .await
-        .expect("batch must become ready");
+        .publish(batch(1))
+        .await;
     coordinator.request();
 
     let (work, _guard) = interaction
@@ -496,13 +483,11 @@ async fn collection_deadline_releases_every_row_for_its_branch() {
     };
     let (input, broadcast) = source("events", 2, Some(policy));
     broadcast
-        .broadcast(batch(1))
-        .await
-        .expect("first batch must queue");
+        .publish(batch(1))
+        .await;
     broadcast
-        .broadcast(batch(2))
-        .await
-        .expect("second batch must queue");
+        .publish(batch(2))
+        .await;
     let (_shutdown_tx, shutdown_rx) = nervix_primitives::sync::watch::channel(false);
     let counters = nervix_primitives::sync::Arc::new(NodeQuiesceCounters::default());
     let mut interaction =
@@ -548,13 +533,11 @@ async fn collection_size_boundary_releases_without_waiting_for_timer() {
     };
     let (input, broadcast) = source("events", 2, Some(policy));
     broadcast
-        .broadcast(batch(1))
-        .await
-        .expect("first batch must queue");
+        .publish(batch(1))
+        .await;
     broadcast
-        .broadcast(batch(2))
-        .await
-        .expect("second batch must queue");
+        .publish(batch(2))
+        .await;
     let (_shutdown_tx, shutdown_rx) = nervix_primitives::sync::watch::channel(false);
     let mut interaction = RelayInteraction::new(vec![input], shutdown_rx, None, None)
         .expect("interaction must build");
@@ -581,14 +564,12 @@ async fn force_flush_latches_and_drains_every_source_before_firing() {
     for value in [1, 2] {
         nervix_primitives::task::consume_budget().await;
         left_broadcast
-            .broadcast(batch(value))
-            .await
-            .expect("left must queue");
+            .publish(batch(value))
+            .await;
     }
     right_broadcast
-        .broadcast(batch(3))
-        .await
-        .expect("right must queue");
+        .publish(batch(3))
+        .await;
     let (_shutdown_tx, shutdown_rx) = nervix_primitives::sync::watch::channel(false);
     let (force_flush, force_participant) = force_flush_participant(None);
     let mut interaction = RelayInteraction::new(
@@ -634,9 +615,8 @@ async fn force_flush_preserves_source_and_branch_collection_boundaries() {
     for (value, tenant) in [(1, "alpha"), (2, "beta"), (3, "alpha"), (4, "beta")] {
         nervix_primitives::task::consume_budget().await;
         broadcast
-            .broadcast(batch_with(value, branch(tenant), AckSet::empty()))
-            .await
-            .expect("parametrized batch must queue");
+            .publish(batch_with(value, branch(tenant), AckSet::empty()))
+            .await;
     }
     let (_shutdown_tx, shutdown_rx) = nervix_primitives::sync::watch::channel(false);
     let (force_flush, force_participant) = force_flush_participant(None);
@@ -683,9 +663,8 @@ async fn force_flush_preserves_source_and_branch_collection_boundaries() {
 async fn force_flush_uses_a_finite_ready_snapshot() {
     let (input, broadcast) = source("events", 2, None);
     broadcast
-        .broadcast(batch(1))
-        .await
-        .expect("pre-cut batch must queue");
+        .publish(batch(1))
+        .await;
     let (_shutdown_tx, shutdown_rx) = nervix_primitives::sync::watch::channel(false);
     let (force_flush, force_participant) = force_flush_participant(None);
     let mut interaction =
@@ -702,9 +681,8 @@ async fn force_flush_uses_a_finite_ready_snapshot() {
     };
     assert_eq!(value(&pre_cut_batch), 1);
     broadcast
-        .broadcast(batch(2))
-        .await
-        .expect("post-cut batch must queue");
+        .publish(batch(2))
+        .await;
     complete_force_flush(event(&mut interaction, RuntimeWake::never()).await);
     let RelayInteractionEvent::Batch { batch, .. } =
         event(&mut interaction, RuntimeWake::never()).await
@@ -718,9 +696,8 @@ async fn force_flush_uses_a_finite_ready_snapshot() {
 async fn force_flush_drain_remains_interruptible_by_later_shutdown() {
     let (input, broadcast) = source("events", 1, None);
     broadcast
-        .broadcast(batch(1))
-        .await
-        .expect("pre-cut batch must queue");
+        .publish(batch(1))
+        .await;
     let (shutdown_tx, shutdown_rx) = nervix_primitives::sync::watch::channel(false);
     let (force_flush, force_participant) = force_flush_participant(None);
     let mut interaction =
@@ -760,9 +737,8 @@ async fn shutdown_drains_queued_and_collected_batches_before_stopping() {
     for value in 1..=3 {
         nervix_primitives::task::consume_budget().await;
         broadcast
-            .broadcast(batch(value))
-            .await
-            .expect("batch must queue");
+            .publish(batch(value))
+            .await;
     }
     let (shutdown_tx, shutdown_rx) = nervix_primitives::sync::watch::channel(false);
     let mut interaction = RelayInteraction::new(vec![input], shutdown_rx, None, None)
@@ -785,9 +761,8 @@ async fn shutdown_drains_queued_and_collected_batches_before_stopping() {
 async fn closed_shutdown_channel_drains_then_stops() {
     let (input, broadcast) = source("events", 1, None);
     broadcast
-        .broadcast(batch(1))
-        .await
-        .expect("batch must queue");
+        .publish(batch(1))
+        .await;
     let (shutdown_tx, shutdown_rx) = nervix_primitives::sync::watch::channel(false);
     drop(shutdown_tx);
     let mut interaction = RelayInteraction::new(vec![input], shutdown_rx, None, None)
@@ -823,9 +798,8 @@ async fn one_closed_source_does_not_stop_other_sources() {
     let (right, right_broadcast) = source("right", 1, None);
     drop(left_broadcast);
     right_broadcast
-        .broadcast(batch(9))
-        .await
-        .expect("open source must queue");
+        .publish(batch(9))
+        .await;
     let (_shutdown_tx, shutdown_rx) = nervix_primitives::sync::watch::channel(false);
     let mut interaction = RelayInteraction::new(vec![left, right], shutdown_rx, None, None)
         .expect("interaction must build");
@@ -915,9 +889,8 @@ async fn first_terminal_drain_reason_is_latched() {
 async fn graceful_command_drains_but_regular_command_is_immediate() {
     let (input, broadcast) = source("events", 1, None);
     broadcast
-        .broadcast(batch(1))
-        .await
-        .expect("batch must queue");
+        .publish(batch(1))
+        .await;
     let (_shutdown_tx, shutdown_rx) = nervix_primitives::sync::watch::channel(false);
     let (command_tx, command_rx) = nervix_primitives::sync::mpsc::channel(2);
     let mut interaction =
@@ -982,9 +955,8 @@ async fn command_arriving_while_waiting_uses_the_same_drain_contract() {
         tokio::pin!(waiting);
         assert!(futures_util::poll!(&mut waiting).is_pending());
         broadcast
-            .broadcast(batch(1))
-            .await
-            .expect("pre-command batch must queue");
+            .publish(batch(1))
+            .await;
         command_tx
             .send(TestCommand::Stop)
             .await
@@ -1010,9 +982,8 @@ async fn a_deferred_command_keeps_its_cut_across_a_maintenance_wake() {
         RelayInteraction::with_commands(vec![input], shutdown_rx, None, None, command_rx)
             .expect("interaction must build");
     broadcast
-        .broadcast(batch(1))
-        .await
-        .expect("first batch queues");
+        .publish(batch(1))
+        .await;
     commands
         .send(TestCommand::Stop)
         .await
@@ -1025,9 +996,8 @@ async fn a_deferred_command_keeps_its_cut_across_a_maintenance_wake() {
         .into_parts();
     assert!(matches!(woke, RelayInteractionEvent::Wake));
     broadcast
-        .broadcast(batch(2))
-        .await
-        .expect("second batch queues");
+        .publish(batch(2))
+        .await;
 
     let RelayInteractionEvent::Batch { batch, .. } =
         event(&mut interaction, RuntimeWake::never()).await
@@ -1056,9 +1026,8 @@ async fn shutdown_interrupts_a_deferred_command_and_drains_input() {
         RelayInteraction::with_commands(vec![input], shutdown_rx, None, None, command_rx)
             .expect("interaction must build");
     broadcast
-        .broadcast(batch(1))
-        .await
-        .expect("the batch queues");
+        .publish(batch(1))
+        .await;
     commands
         .send(TestCommand::Stop)
         .await
@@ -1096,9 +1065,8 @@ async fn shutdown_arriving_while_waiting_drains_ready_input() {
         tokio::pin!(waiting);
         assert!(futures_util::poll!(&mut waiting).is_pending());
         broadcast
-            .broadcast(batch(1))
-            .await
-            .expect("pre-shutdown batch must queue");
+            .publish(batch(1))
+            .await;
         shutdown_tx.send(true).expect("shutdown must send");
         waiting
             .await
@@ -1125,9 +1093,8 @@ async fn force_flush_arriving_while_waiting_drains_ready_input() {
         tokio::pin!(waiting);
         assert!(futures_util::poll!(&mut waiting).is_pending());
         broadcast
-            .broadcast(batch(1))
-            .await
-            .expect("pre-flush batch must queue");
+            .publish(batch(1))
+            .await;
         force_flush.request();
         waiting
             .await
@@ -1169,9 +1136,8 @@ async fn closed_command_channel_drains_then_stops() {
         tokio::pin!(waiting);
         assert!(futures_util::poll!(&mut waiting).is_pending());
         broadcast
-            .broadcast(batch(1))
-            .await
-            .expect("batch must queue");
+            .publish(batch(1))
+            .await;
         drop(command_tx);
         waiting
             .await
@@ -1189,9 +1155,8 @@ async fn closed_command_channel_drains_then_stops() {
 async fn command_channel_closed_before_poll_stops_after_the_ready_cut() {
     let (input, broadcast) = source("events", 1, None);
     broadcast
-        .broadcast(batch(1))
-        .await
-        .expect("batch must queue");
+        .publish(batch(1))
+        .await;
     let (_shutdown_tx, shutdown_rx) = nervix_primitives::sync::watch::channel(false);
     let (command_tx, command_rx) = nervix_primitives::sync::mpsc::channel::<TestCommand>(1);
     drop(command_tx);
@@ -1223,9 +1188,8 @@ async fn closed_force_flush_channel_stops_after_draining() {
         tokio::pin!(waiting);
         assert!(futures_util::poll!(&mut waiting).is_pending());
         broadcast
-            .broadcast(batch(1))
-            .await
-            .expect("batch must queue");
+            .publish(batch(1))
+            .await;
         force_flush.close();
         waiting
             .await
@@ -1243,9 +1207,8 @@ async fn closed_force_flush_channel_stops_after_draining() {
 async fn force_flush_closed_before_poll_stops_after_the_ready_cut() {
     let (input, broadcast) = source("events", 1, None);
     broadcast
-        .broadcast(batch(1))
-        .await
-        .expect("batch must queue");
+        .publish(batch(1))
+        .await;
     let (_shutdown_tx, shutdown_rx) = nervix_primitives::sync::watch::channel(false);
     let (force_flush, force_participant) = force_flush_participant(None);
     force_flush.close();
@@ -1271,9 +1234,8 @@ async fn quiesce_counts_collected_and_in_flight_work() {
     };
     let (input, broadcast) = source("events", 1, Some(policy));
     broadcast
-        .broadcast(batch(1))
-        .await
-        .expect("batch must queue");
+        .publish(batch(1))
+        .await;
     let (_shutdown_tx, shutdown_rx) = nervix_primitives::sync::watch::channel(false);
     let counters = nervix_primitives::sync::Arc::new(NodeQuiesceCounters::default());
     let (force_flush, force_participant) = force_flush_participant(Some(counters.clone()));
@@ -1307,9 +1269,8 @@ async fn quiesce_counts_collected_and_in_flight_work() {
 async fn ready_dequeue_owns_work_before_receiver_becomes_empty() {
     let (input, broadcast) = source("events", 1, None);
     broadcast
-        .broadcast(batch(1))
-        .await
-        .expect("batch must queue");
+        .publish(batch(1))
+        .await;
     let counters = nervix_primitives::sync::Arc::new(NodeQuiesceCounters::default());
     let mut inputs = RelayInteractionInputs::new(vec![input], Some(counters.clone()))
         .expect("inputs must build");
@@ -1331,9 +1292,8 @@ async fn dequeue_to_collection_has_overlapping_quiesce_accounting() {
     };
     let (input, broadcast) = source("events", 1, Some(policy));
     broadcast
-        .broadcast(batch(1))
-        .await
-        .expect("batch must queue");
+        .publish(batch(1))
+        .await;
     let counters = nervix_primitives::sync::Arc::new(NodeQuiesceCounters::default());
     let mut inputs = RelayInteractionInputs::new(vec![input], Some(counters.clone()))
         .expect("inputs must build");
@@ -1372,9 +1332,8 @@ async fn a_batch_taken_in_while_a_drain_observes_arrives_once_the_node_lets_it_g
                 futures_util::poll!(std::future::poll_fn(|cx| inputs.poll_recv(cx))).is_pending()
             );
             broadcast
-                .broadcast(batch(1))
-                .await
-                .expect("batch must queue");
+                .publish(batch(1))
+                .await;
             let received = std::future::poll_fn(|cx| inputs.poll_recv(cx))
                 .await
                 .expect("ready input must dequeue");
@@ -1403,9 +1362,8 @@ async fn dropping_interaction_releases_collected_quiesce_work() {
     let (input, broadcast) = source("events", 1, Some(policy));
     let (acks, completion) = AckSet::root();
     broadcast
-        .broadcast(batch_with(1, None, acks))
-        .await
-        .expect("batch must queue");
+        .publish(batch_with(1, None, acks))
+        .await;
     let (_shutdown_tx, shutdown_rx) = nervix_primitives::sync::watch::channel(false);
     let counters = nervix_primitives::sync::Arc::new(NodeQuiesceCounters::default());
     let mut interaction =
@@ -1430,9 +1388,8 @@ async fn dropping_interaction_terminally_resolves_queued_input() {
     let (input, broadcast) = source("events", 1, None);
     let (acks, completion) = AckSet::root();
     broadcast
-        .broadcast(batch_with(1, None, acks))
-        .await
-        .expect("batch must queue");
+        .publish(batch_with(1, None, acks))
+        .await;
     let (_shutdown_tx, shutdown_rx) = nervix_primitives::sync::watch::channel(false);
     let interaction = RelayInteraction::new(vec![input], shutdown_rx, None, None)
         .expect("interaction must build");
@@ -1455,13 +1412,11 @@ async fn concatenated_batches_preserve_and_complete_every_ack_root() {
     let (first_acks, first_completion) = AckSet::root();
     let (second_acks, second_completion) = AckSet::root();
     broadcast
-        .broadcast(batch_with(1, None, first_acks))
-        .await
-        .expect("first batch must queue");
+        .publish(batch_with(1, None, first_acks))
+        .await;
     broadcast
-        .broadcast(batch_with(2, None, second_acks))
-        .await
-        .expect("second batch must queue");
+        .publish(batch_with(2, None, second_acks))
+        .await;
     let (_shutdown_tx, shutdown_rx) = nervix_primitives::sync::watch::channel(false);
     let (force_flush, force_participant) = force_flush_participant(None);
     let mut interaction =
@@ -1490,14 +1445,12 @@ async fn concatenation_failure_preserves_every_ack_root_for_error_handling() {
     let (first_acks, first_completion) = AckSet::root();
     let (second_acks, second_completion) = AckSet::root();
     broadcast
-        .broadcast(batch_with(1, None, first_acks))
-        .await
-        .expect("first batch must queue");
+        .publish(batch_with(1, None, first_acks))
+        .await;
     let alternate = alternate_batch(second_acks);
     broadcast
-        .broadcast(alternate)
-        .await
-        .expect("second batch must queue");
+        .publish(alternate)
+        .await;
     let (_shutdown_tx, shutdown_rx) = nervix_primitives::sync::watch::channel(false);
     let (force_flush, force_participant) = force_flush_participant(None);
     let mut interaction =
@@ -1632,10 +1585,10 @@ async fn an_interaction_whose_collection_clock_stopped_fails_naming_its_relay() 
     let lifecycle = stoppable_clock();
     let relay = RelayName::parse("events").expect("valid relay");
     let broadcast =
-        RelayBroadcast::with_capacity(NonZeroUsize::new(1).expect("nonzero test capacity"));
+        ReadersOnlyRelay::with_capacity(NonZeroUsize::new(1).expect("nonzero test capacity"));
     let input = RelayInteractionInput::collecting(
         relay,
-        RelayRuntimeFanIn::new(broadcast.new_receiver()),
+        broadcast.new_reader(),
         RuntimeInputCollectPolicy {
             interval: std::time::Duration::from_secs(60),
             max_batch_size: None,

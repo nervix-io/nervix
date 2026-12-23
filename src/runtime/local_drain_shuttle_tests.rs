@@ -31,8 +31,7 @@ fn shuttle_a_partition_admission_remains_visible_to_the_whole_domain_drain() {
         || {
             shuttle::future::block_on(async {
                 let sources = Arc::new(OneRelayAndNode::new());
-                let partition =
-                    Arc::new(RelayTransit::within(sources.fanout.transit().clone()));
+                let partition = Arc::new(RelayTransit::within(sources.fanout.transit().clone()));
                 let mut output = OutputBufferQuiesceGauge::new(sources.counters.clone());
                 output.add_batch();
                 let publishing = nervix_primitives::task::spawn(async move {

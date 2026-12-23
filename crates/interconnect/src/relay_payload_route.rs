@@ -27,18 +27,18 @@ use crate::RelayMessagePosition;
 ///
 /// A key that is removed and created again names two branches one after the other. A payload that
 /// is still on its way when that happens belongs to the earlier one, and only the lifetime tells
-/// them apart.
+/// them apart. A sender whose node knows no branch of the key any more names none.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub struct RelayPayloadBranch {
     fields: Box<[RemoteRuntimeField]>,
     origin: Option<InheritedPartitionOrigin>,
-    incarnation: u64,
+    incarnation: Option<u64>,
 }
 
 impl RelayPayloadBranch {
     /// The branch `key` names in its lifetime `incarnation`, or `None` for the key of records that
     /// belong to no branch.
-    pub fn new(key: RemoteBranchKey, incarnation: u64) -> Option<Self> {
+    pub fn new(key: RemoteBranchKey, incarnation: Option<u64>) -> Option<Self> {
         let (fields, origin) = key.into_parts()?;
         Some(Self {
             fields,
@@ -47,7 +47,7 @@ impl RelayPayloadBranch {
         })
     }
 
-    pub fn incarnation(&self) -> u64 {
+    pub fn incarnation(&self) -> Option<u64> {
         self.incarnation
     }
 
@@ -115,11 +115,11 @@ pub enum RoutedSessions {
 /// How a batch enters the session subscriptions of a node that runs no reader of its relay unit.
 #[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub enum SessionHandOver {
-    /// The delivery is admitted once every subscription has taken the batch, so a `BLOCKING` one
+    /// The delivery is answered once every subscription has taken the batch, so a `BLOCKING` one
     /// that does not read holds back the senders of the batch's branch.
     Awaited,
     /// The branch has ended or is ending, and nothing waits for its sessions any more. The delivery
-    /// is admitted at once, and a subscription without room learns how many rows it did not get.
+    /// is answered at once, and a subscription without room learns how many rows it did not get.
     Offered,
 }
 
@@ -160,12 +160,15 @@ mod tests {
     #[test]
     fn only_a_parametrized_key_names_a_branch() {
         assert_eq!(
-            RelayPayloadBranch::new(RemoteBranchKey::Unparametrized, 1),
+            RelayPayloadBranch::new(RemoteBranchKey::Unparametrized, Some(1)),
             None
         );
         let key = RemoteBranchKey::parametrized(Box::new([]), None);
-        let branch = RelayPayloadBranch::new(key.clone(), 9).assured("the key is parametrized");
-        assert_eq!(branch.incarnation(), 9);
-        assert_eq!(branch.into_key(), key);
+        for incarnation in [Some(9), None] {
+            let branch = RelayPayloadBranch::new(key.clone(), incarnation)
+                .assured("the key is parametrized");
+            assert_eq!(branch.incarnation(), incarnation);
+            assert_eq!(branch.into_key(), key);
+        }
     }
 }

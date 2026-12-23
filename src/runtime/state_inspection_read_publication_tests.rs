@@ -74,15 +74,9 @@ async fn subscription_delivery_can_precede_the_materialized_inspection_generatio
             .apply_materialized_stream_records(&mut state, &None, [record(4)])
             .await
             .assured("the initial row is published");
-        let services = RelayBoundaryServices::new(
-            RelayBoundaryFanout::direct_with_capacity(std::num::NonZeroUsize::MIN),
-            1,
-            0,
-            Vec::new(),
-            None,
-            RelayPartitioning::Whole,
-            nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
-        );
+        let services = test_services_of(RelayBoundaryFanout::unparametrized_with_capacity(
+            std::num::NonZeroUsize::MIN,
+        ));
         let specs = [(
             relay.clone(),
             RuntimeMaterializedRelaySpec::new(
@@ -130,22 +124,13 @@ async fn subscription_delivery_can_precede_the_materialized_inspection_generatio
             .assured("the owner supplies the initial page")
             .page;
         let mut subscription = services.subscription_receiver();
-        let materializer = services
-            .fanout
-            .runtime_consumer_receiver_for_mode(AckMode::Attached);
+        let materializer = services.fanout.register_reader(&test_reader("materializer"), AckMode::Attached);
         let batch = RelayRecordBatch::single(schema, None, record(5), AckSet::empty())
             .assured("one valid row forms a relay batch");
-        services
-            .fanout_owner_batch(
-                &domain,
-                &relay,
-                Unit::SINGLE,
-                &batch,
-                &runtime.inner.fault_injection,
-                &watch::channel(false).1,
-            )
+        runtime
+            .ingest_stream_boundary_message(&domain, &relay, &services, &batch)
             .await
-            .assured("the owner fans out to both independent consumers");
+            .assured("the relay hands the batch to both independent readers");
         let delivered = subscription
             .recv()
             .await
@@ -197,7 +182,7 @@ async fn subscription_delivery_can_precede_the_materialized_inspection_generatio
                 partitioning: RelayPartitioning::Whole,
                 state,
                 parametrizer: None,
-                receiver: RelayRuntimeFanIn::new(materializer),
+                receiver: materializer,
                 transition: None,
                 parked_capacity: 1,
             },

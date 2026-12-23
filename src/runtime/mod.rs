@@ -59,9 +59,8 @@ use nervix_dns::DnsResolver;
 use nervix_execution::{ChargedBytes, Executor};
 use nervix_interconnect::{
     EntityDrainStep, EntityGatePurpose, Envelope, InterconnectRequest, RelayAdmission,
-    RelayAdmissionDecision, RelayAdmissionStatus, RelayCancellationGuard, RelayDelivery,
-    RelayMessagePosition, RelayMessageSpan, RelayPayload, RelayPayloadRoute,
-    Transport, WasmStateResetTarget,
+    RelayAdmissionStatus, RelayCancellationGuard, RelayDelivery, RelayMessagePosition,
+    RelayMessageSpan, RelayPayload, RelayPayloadRoute, Transport, WasmStateResetTarget,
 };
 use nervix_models::{
     AckMode, BranchKeyFingerprint, CheckpointLineage, ClientConfigEntry, ClientName,
@@ -164,8 +163,8 @@ use crate::{
         BatchMetricsHandle, BranchEvictionReason, ClientIngestorSeries, EmitterAttemptOperation,
         EmitterAttemptOutcome, EmitterFinishOutcome, EmitterInteractionMetrics, EmitterOpenOutcome,
         EmitterRetryCause, IngestorQuiesceMetrics, MessageMetricsHandle, NodeBatchMetricsSpec,
-        NodeInputMetricsHandle, NodeMessageErrors, RelayMetricRecorders, RelayMetricsHandle,
-        RuntimeMetrics, RuntimeMetricsSnapshot,
+        NodeInputMetricsHandle, NodeMessageErrors, RelayMetricsHandle, RuntimeMetrics,
+        RuntimeMetricsSnapshot,
     },
     registry::{
         BranchAckBoundary, ClientIngestorPlan, ClientIngestorStartPlan, DomainActivationPlan,
@@ -374,6 +373,7 @@ mod relay_interaction;
 pub mod relay_interaction_benchmark;
 mod relay_memory_hold;
 mod relay_part;
+mod relay_payload;
 mod relay_processor_node;
 mod relay_readers;
 mod relay_receiving;
@@ -705,10 +705,10 @@ use reingestor::{PlannedReingestorInput, ReingestorRuntimes, ReingestorTask};
 use relay_batch::build_stream_record_batch_preserving_acks;
 use relay_binding::BranchesOwner;
 use relay_boundary::{
-    BranchRelayDispatchGateLease, ConcreteRelayRuntime, ConcreteRelayRuntimeBuild,
+    BranchRelayDispatchGateLease, ConcreteRelayRuntime, ConcreteRelayRuntimeBuild, ReadUnits,
     RelayBoundaryBuilder, RelayBoundaryFanout, RelayBoundaryFanoutMap, RelayBoundaryServices,
-    RelayDeliveryChannel, RelayOutboundSlot, RelayOwnerRoutes, RelayShared, RelayUnitOwner,
-    ReadUnits, RemoteRuntimeConsumers, addressable_count,
+    RelayOutboundSlot, RelayOwnerRoutes, RelayShared, RelayUnitOwner, RemoteRuntimeConsumers,
+    addressable_count,
 };
 pub(in crate::runtime) use relay_channel::{
     OwnedRelayDispatchPermit, RelayDispatchGate, RelayDispatchGateLease,
@@ -717,8 +717,10 @@ use relay_inputs::UnitInputs;
 use relay_interaction::{
     RelayInteraction, RelayInteractionCommand, RelayInteractionEvent, RelayInteractionInput,
 };
-use relay_part::{PartUse, RelayEnd, RelayPart};
+use relay_part::{PartUse, RelayEnd};
 use relay_processor_node::RelayProcessorError;
+#[cfg(any(test, feature = "benchmarks"))]
+use relay_readers::ReadersOnlyRelay;
 use relay_readers::{ReaderBacklog, RelayRuntimeFanIn, RelayTryRecv};
 pub(in crate::runtime) use relay_refusal::{RelayDispatchResult, RelayRefusal, RelayRejection};
 use relay_state_task::{RelayStateTask, RelayStateTaskSpec};
@@ -771,8 +773,9 @@ use test_fixtures::{
     test_event_relays, test_execution_revision, test_ingestor_quiesce_control,
     test_inherited_key_plan, test_junction, test_key_declaration, test_key_plan,
     test_named_parametrization, test_optional_schema, test_parametrization,
-    test_relay_boundary_services, test_schema, test_topology_revision, u32_branch_key,
-    unpaced_domain_state, unparametrized_subscription_definition, validate_wasm_test_output_groups,
+    test_partitioned_services_of, test_reader, test_relay_boundary_services, test_schema,
+    test_services_of, test_topology_revision, u32_branch_key, unpaced_domain_state,
+    unparametrized_subscription_definition, validate_wasm_test_output_groups,
     validate_wasm_test_outputs, vm_input_from_schema_rows, vm_input_from_test_rows,
     wait_for_persisted_runtime_state_lsm, wasm_generated_pool, wasm_guest_column,
     wasm_guest_stream, wasm_input_acks, wasm_input_for_records, wasm_input_for_values,
@@ -1169,9 +1172,9 @@ pub(crate) use state_store::{
     CheckpointLineageHandle, PersistedRuntimeStateEntry, RuntimePersistenceError,
     RuntimeStatePlacement, staging_signals::RestoreStagingWork,
 };
-pub(crate) use subscription_interests::{
-    AdvertisedSubscriptionInterest, SubscriptionInterestIndex,
-};
+#[cfg(test)]
+pub(crate) use subscription_interests::AdvertisedSubscriptionInterest;
+pub(crate) use subscription_interests::SubscriptionInterestIndex;
 pub(crate) use subscription_predicate::{
     CompiledSubscriptionPredicate, SubscriptionPredicateCompileContext,
     compile_subscription_predicate, execute_subscription_predicate_on_record,

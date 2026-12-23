@@ -1132,13 +1132,13 @@ impl MovedPair {
         nodes.push(test_junction("first", "incoming", "between"));
         nodes.push(test_junction("second", "between", "result"));
         install_test_domain_execution(&runtime, &domain, nodes, DomainRoutingSnapshot::default());
-        let between = RelayBoundaryFanout::direct_with_capacity(nonzero!(1_usize));
+        let between = RelayBoundaryFanout::unparametrized_with_capacity(nonzero!(1_usize));
         runtime.inner.relay_boundary_fanouts.insert(
             DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, relay.clone()),
             between.clone(),
         );
         let input =
-            RelayRuntimeFanIn::new(between.runtime_consumer_receiver_for_mode(AckMode::Attached));
+            between.register_reader(&test_reader("input"), AckMode::Attached);
         let taking = runtime.node_quiesce_counters(&domain, second.clone());
         Self {
             sending: runtime.node_quiesce_counters(&domain, first.clone()),
@@ -1462,7 +1462,7 @@ fn a_drain_flushes_every_record_a_graph_node_takes_in(
         let mut flushes = runtime.force_flush_participant(&domain, counters.clone());
         let relay = RelayConsumerFanout::with_capacity(NonZeroUsize::MIN);
         let mut input =
-            RelayRuntimeFanIn::new(relay.runtime_consumer_receiver_for_mode(AckMode::Attached));
+            relay.register_reader(&test_reader("input"), AckMode::Attached);
         let mut records = Vec::with_capacity(TAKEN_IN_RECORDS);
         let mut completions = Vec::with_capacity(TAKEN_IN_RECORDS);
         for value in 0..TAKEN_IN_RECORDS {

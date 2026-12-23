@@ -267,7 +267,7 @@ impl ProcessorParts {
         self.bump_version();
         match part {
             Some(NodePart::Processor(part)) => Some(part.slot),
-            Some(NodePart::Generator(_)) | None => None,
+            Some(NodePart::Generator(_) | NodePart::Relay(_)) | None => None,
         }
     }
 

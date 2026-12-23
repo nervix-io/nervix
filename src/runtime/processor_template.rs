@@ -926,6 +926,12 @@ impl BranchTemplate {
         opening: &RetainedStateOpening,
     ) -> error_stack::Result<BranchLaneRuntime, ProcessorTemplateError> {
         let delivery_lifetime = CancellationToken::new();
+        // Unparametrized execution runs outside every branch, so its relays have no lifetime either.
+        let branch_incarnation = if key.is_some() {
+            Some(incarnation)
+        } else {
+            None
+        };
         let relays = self
             .relays
             .iter()
@@ -938,6 +944,7 @@ impl BranchTemplate {
                         relay: relay.clone(),
                         services: template.services.clone(),
                         key: key.clone(),
+                        incarnation: branch_incarnation,
                         delivery_lifetime: delivery_lifetime.clone(),
                     }),
                 )

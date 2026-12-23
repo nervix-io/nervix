@@ -55,14 +55,13 @@ async fn until_inspected(processor: &RunningProcessor, branches: &[Option<Branch
 async fn begin_branch(
     fixture: &OpenWindowFixture,
     processor: &RunningProcessor,
-    input: &RelayBroadcast<RelayRecordBatch>,
+    input: &ReadersOnlyRelay,
     key: &Option<BranchKey>,
     expected: &[Option<BranchKey>],
 ) {
     input
-        .broadcast(fixture.input_batch(key, 10, AckSet::empty()))
-        .await
-        .expect("the input queues");
+        .publish(fixture.input_batch(key, 10, AckSet::empty()))
+        .await;
     until_inspected(processor, expected).await;
 }
 
@@ -76,7 +75,7 @@ async fn a_checkpoint_waiting_for_a_busy_branch_leaves_its_unit_answering_reads(
     let executor = single_worker_executor();
     let (runtime, domain) = fixture.runtime(executor.clone(), &directory);
     let alpha = string_branch_key("tenant", "alpha");
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
     processor.restored_lifecycle().await;
     begin_branch(
@@ -90,9 +89,8 @@ async fn a_checkpoint_waiting_for_a_busy_branch_leaves_its_unit_answering_reads(
 
     let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuSemaphore::DataPath).await;
     input
-        .broadcast(fixture.input_batch(&alpha, 20, AckSet::empty()))
-        .await
-        .expect("the input queues");
+        .publish(fixture.input_batch(&alpha, 20, AckSet::empty()))
+        .await;
     until_a_batch_waits_for_the_data_class(&executor).await;
     let (response, checkpoint) = oneshot::channel();
     processor
@@ -213,15 +211,14 @@ async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
             ],
         )
         .await;
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let processor = fixture.start_in_transition(&runtime, &domain, &input);
     until_inspected(&processor, &[alpha.clone(), beta.clone()]).await;
 
     let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuSemaphore::DataPath).await;
     input
-        .broadcast(fixture.input_batch(&alpha, 20, AckSet::empty()))
-        .await
-        .expect("the input queues");
+        .publish(fixture.input_batch(&alpha, 20, AckSet::empty()))
+        .await;
     until_a_batch_waits_for_the_data_class(&executor).await;
     let (response, released) = oneshot::channel();
     processor
@@ -297,15 +294,14 @@ fn wasm_unit_runtime(
 #[cfg(feature = "testing")]
 async fn settle_batch(
     fixture: &OpenWindowFixture,
-    input: &RelayBroadcast<RelayRecordBatch>,
+    input: &ReadersOnlyRelay,
     key: &Option<BranchKey>,
     latency: i64,
 ) -> AckOutcome {
     let (acks, completion) = AckSet::root();
     input
-        .broadcast(fixture.input_batch(key, latency, acks))
-        .await
-        .expect("the input queues");
+        .publish(fixture.input_batch(key, latency, acks))
+        .await;
     ack_outcome(completion).await
 }
 
@@ -338,7 +334,7 @@ async fn a_reset_held_past_the_lifecycle_snapshot_interval_leaves_its_unit_takin
     // sibling only to prove that a held reset does not block another branch's input.
     let alpha = None;
     let beta = string_branch_key("tenant", "beta");
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
     processor.restored_lifecycle().await;
     for key in [&alpha, &beta] {

@@ -34,7 +34,8 @@
 
 use super::*;
 use crate::runtime::{
-    relay_sending::Sending, relay_unit::OwnerRoute, remote_dispatch::RemoteDispatchError,
+    relay_payload::OutboundBatch, relay_sending::Sending, relay_unit::OwnerRoute,
+    remote_dispatch::RemoteDispatchError,
 };
 
 /// How a delivery of a batch to the owner of its relay unit on another node ended.
@@ -129,7 +130,7 @@ impl RelayBoundaryServices {
             nervix_primitives::task::consume_budget().await;
             // A closed gate starts no delivery. No permit is kept on the way: whoever closed a
             // gate would wait for a delivery that itself waits for the owner.
-            let closed = match part.unit().try_pass_gates(part.fingerprint()) {
+            let closed = match part.unit().try_pass_gates(part.fingerprint_of(batch)) {
                 Ok(_) => break,
                 Err(closed) => closed,
             };
@@ -202,24 +203,23 @@ impl RelayBoundaryServices {
             }
             None => return reject_owner_delivery(batch, channel.cancellation_refusal()),
         };
-        let delivery = channel.slot.next_delivery_with_policy(remote_acks.timing());
+        let payload = OutboundBatch {
+            domain,
+            relay,
+            part,
+            batch,
+            batch_ipc,
+            decoded_bytes: crate::runtime_schema::batch_payload_bytes(batch.batch.batch()),
+            route: RelayPayloadRoute::Ingress,
+            delivery: channel.slot.next_delivery_with_policy(remote_acks.timing()),
+            ack_timing: remote_acks.timing(),
+            acks: remote_acks.registrations().to_vec(),
+        }
+        .into_payload();
         let admission_result = dispatcher
             .dispatch_sliced_relay_payload(
                 owner_node,
-                RelayPayload {
-                    ack_timing: remote_acks.timing(),
-                    decoded_bytes: crate::runtime_schema::batch_payload_bytes(batch.batch.batch()),
-                    delivery,
-                    route: RelayPayloadRoute::Ingress,
-                    domain: domain.clone(),
-                    relay: relay.clone(),
-                    unit: part.unit().unit(),
-                    branch: part.payload_branch(batch),
-                    batch_ipc,
-                    metadata: batch.metadata.to_remote(),
-                    acks: remote_acks.registrations().to_vec(),
-                    admission: None,
-                },
+                payload,
                 &batch.batch,
                 channel,
                 deadline,

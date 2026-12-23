@@ -38,9 +38,9 @@
     )
 )]
 
+use super::*;
 #[cfg(all(test, any(feature = "shuttle", feature = "loom")))]
 use super::{relay_boundary::test_held_memory, relay_readers::StoredBatch};
-use super::*;
 
 /// Whether this node still admits new work into its graphs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

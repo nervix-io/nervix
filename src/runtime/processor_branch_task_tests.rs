@@ -553,11 +553,7 @@ async fn a_branch_built_for_a_first_batch_follows_its_units_held_row_ordering() 
     )
     .await;
 
-    assert_eq!(
-        parts.slots().len(),
-        1,
-        "the first batch built its branch"
-    );
+    assert_eq!(parts.slots().len(), 1, "the first batch built its branch");
     assert!(
         unit.receiver_count() > 1,
         "the new branch watches the unit's own publication of its held-row ordering"
@@ -923,21 +919,10 @@ async fn detached_branch_publishes_buffered_route_output_before_it_stops() {
     install_unpaced_test_domain(&runtime, &domain);
     let processor = named::<ModelName>("route_orders");
     let output = named::<RelayName>("routed_orders");
-    let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(2));
+    let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(2));
     let mut downstream =
-        RelayRuntimeFanIn::new(fanout.runtime_consumer_receiver_for_mode(AckMode::Attached));
-    let services = Arc::new(RelayBoundaryServices::new(
-        fanout,
-        1,
-        0,
-        Vec::new(),
-        None,
-        RelayPartitioning::Whole,
-        nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
-    ));
-    let owner = runtime
-        .spawn_relay_owner_task(&domain, &output, Unit::SINGLE, services.clone(), None)
-        .expect("a whole relay schedules its single unit");
+        fanout.register_reader(&test_reader("downstream"), AckMode::Attached);
+    let services = test_services_of(fanout);
     let mut template = junction_branch_template(processor.as_str(), "orders");
     template
         .relays
@@ -1032,24 +1017,18 @@ async fn detached_branch_publishes_buffered_route_output_before_it_stops() {
     let published = timeout(Duration::from_millis(500), downstream.recv())
         .await
         .expect("detaching a branch must publish the output its route still buffers")
-        .expect("the live relay owner keeps the output relay open");
+        .expect("the output relay stays open");
     assert_eq!(published.message_count(), 1);
-    owner
-        .stop(TaskStopWait::Finish {
-            report_after: Duration::from_secs(1),
-        })
-        .await
-        .expect("the fixture relay owner stops");
 }
 
 /// A junction branch with one route to `routed_orders` on an hour-long cadence, holding `buffered`
-/// batches in that route, and the relay owner of its output.
+/// batches in that route.
 async fn junction_branch_holding(
     runtime: &Runtime,
     domain: &DomainName,
     buffered: usize,
-) -> (BranchRuntime, RelayOwnerTask) {
-    let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(2));
+) -> BranchRuntime {
+    let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(2));
     junction_branch_into(runtime, domain, fanout, buffered).await
 }
 
@@ -1059,21 +1038,10 @@ async fn junction_branch_into(
     domain: &DomainName,
     fanout: RelayBoundaryFanout,
     buffered: usize,
-) -> (BranchRuntime, RelayOwnerTask) {
+) -> BranchRuntime {
     let processor = named::<ModelName>("route_orders");
     let output = named::<RelayName>("routed_orders");
-    let services = Arc::new(RelayBoundaryServices::new(
-        fanout,
-        1,
-        0,
-        Vec::new(),
-        None,
-        RelayPartitioning::Whole,
-        nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
-    ));
-    let owner = runtime
-        .spawn_relay_owner_task(domain, &output, Unit::SINGLE, services.clone(), None)
-        .expect("a whole relay schedules its single unit");
+    let services = test_services_of(fanout);
     let mut template = junction_branch_template(processor.as_str(), "orders");
     template
         .relays
@@ -1131,7 +1099,7 @@ async fn junction_branch_into(
             )
             .expect("an hour-long cadence arms its route deadline");
     }
-    (branch, owner)
+    branch
 }
 
 /// A planned move freezes a unit once it holds nothing, and keeps it frozen while later steps of the
@@ -1143,10 +1111,10 @@ async fn a_frozen_branch_answers_a_force_flush_at_once_only_once_it_holds_nothin
     let runtime = Runtime::default();
     let domain = domain("default");
     install_unpaced_test_domain(&runtime, &domain);
-    let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(2));
+    let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(2));
     let mut downstream =
-        RelayRuntimeFanIn::new(fanout.runtime_consumer_receiver_for_mode(AckMode::Attached));
-    let (branch, owner) = junction_branch_into(&runtime, &domain, fanout, 1).await;
+        fanout.register_reader(&test_reader("downstream"), AckMode::Attached);
+    let branch = junction_branch_into(&runtime, &domain, fanout, 1).await;
     let processor = named::<ModelName>("route_orders");
     let junction = NodeRef::new(ModelKind::Junction, &processor);
     let counters = runtime.node_quiesce_counters(&domain, junction.clone());
@@ -1209,7 +1177,7 @@ async fn a_frozen_branch_answers_a_force_flush_at_once_only_once_it_holds_nothin
     let published = timeout(Duration::from_secs(1), downstream.recv())
         .await
         .expect("the thawed branch flushes the output it held")
-        .expect("the relay owner keeps the output relay open");
+        .expect("the output relay stays open");
     assert_eq!(published.message_count(), 1);
     timeout(Duration::from_secs(1), async {
         while counters.force_flush_obligations() != 0 {
@@ -1243,12 +1211,6 @@ async fn a_frozen_branch_answers_a_force_flush_at_once_only_once_it_holds_nothin
         .await
         .expect("a detached branch task stops")
         .expect("the branch task does not panic");
-    owner
-        .stop(TaskStopWait::Finish {
-            report_after: Duration::from_secs(1),
-        })
-        .await
-        .expect("the fixture relay owner stops");
 }
 
 /// Runs `branch` until a detach stop ends it, as a domain's teardown ends each branch.
@@ -1293,7 +1255,7 @@ async fn a_drained_branch_ends_without_its_clock_and_reports_nothing() {
     let runtime = Runtime::default();
     let domain = domain("default");
     install_unpaced_test_domain(&runtime, &domain);
-    let (branch, owner) = junction_branch_holding(&runtime, &domain, 0).await;
+    let branch = junction_branch_holding(&runtime, &domain, 0).await;
     let mut events = runtime.events().subscribe();
     runtime
         .domain_clock_lifecycle(&domain)
@@ -1307,12 +1269,6 @@ async fn a_drained_branch_ends_without_its_clock_and_reports_nothing() {
         futures_util::poll!(received.as_mut()).is_pending(),
         "a drained branch reported an error as it ended"
     );
-    owner
-        .stop(TaskStopWait::Finish {
-            report_after: Duration::from_secs(1),
-        })
-        .await
-        .expect("the fixture relay owner stops");
 }
 
 /// A branch that still holds accepted output when its clock stops cannot publish it, and says so.
@@ -1321,7 +1277,7 @@ async fn a_branch_holding_output_reports_what_it_cannot_publish_without_its_cloc
     let runtime = Runtime::default();
     let domain = domain("default");
     install_unpaced_test_domain(&runtime, &domain);
-    let (branch, owner) = junction_branch_holding(&runtime, &domain, 1).await;
+    let branch = junction_branch_holding(&runtime, &domain, 1).await;
     let mut events = runtime.events().subscribe();
     runtime
         .domain_clock_lifecycle(&domain)
@@ -1339,12 +1295,6 @@ async fn a_branch_holding_output_reports_what_it_cannot_publish_without_its_cloc
         message.contains("stopped without its clock and cannot publish its accepted output"),
         "unexpected report: {message}"
     );
-    owner
-        .stop(TaskStopWait::Finish {
-            report_after: Duration::from_secs(1),
-        })
-        .await
-        .expect("the fixture relay owner stops");
 }
 
 #[nervix_primitives::test]
@@ -1364,10 +1314,10 @@ async fn processor_handoff_drains_ready_batches_from_every_input() {
         .input_relays
         .push(returns.clone());
     let schema = test_schema(&[("value", ParseAsType::I64)]);
-    let orders_broadcast = RelayBroadcast::with_capacity(nonzero_capacity(2));
-    let returns_broadcast = RelayBroadcast::with_capacity(nonzero_capacity(2));
-    let orders_input = RelayRuntimeFanIn::new(orders_broadcast.new_receiver());
-    let returns_input = RelayRuntimeFanIn::new(returns_broadcast.new_receiver());
+    let orders_broadcast = ReadersOnlyRelay::with_capacity(nonzero_capacity(2));
+    let returns_broadcast = ReadersOnlyRelay::with_capacity(nonzero_capacity(2));
+    let orders_input = orders_broadcast.new_reader();
+    let returns_input = returns_broadcast.new_reader();
     let acme = string_branch_key("tenant", "acme");
     let beta = string_branch_key("tenant", "beta");
     let batch = |key, value| {
@@ -1380,13 +1330,11 @@ async fn processor_handoff_drains_ready_batches_from_every_input() {
         .expect("processor input batch should build")
     };
     orders_broadcast
-        .broadcast(batch(acme.clone(), 1))
-        .await
-        .expect("orders batch should queue");
+        .publish(batch(acme.clone(), 1))
+        .await;
     returns_broadcast
-        .broadcast(batch(beta.clone(), 2))
-        .await
-        .expect("returns batch should queue");
+        .publish(batch(beta.clone(), 2))
+        .await;
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (commands, command_rx) = mpsc::channel(1);

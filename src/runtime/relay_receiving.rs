@@ -278,16 +278,16 @@ impl<'a> HeldDelivery<'a> {
                         }
                         // A drop marks the relay before it ends the parts, so the next look finds
                         // it dropped.
-                        Err(NotEntered::RouteChanged | NotEntered::RelayEnded(RelayEnd::Dropped)) => {
-                            None
-                        }
+                        Err(
+                            NotEntered::RouteChanged | NotEntered::RelayEnded(RelayEnd::Dropped),
+                        ) => None,
                         // The next execution of the domain runs the relay again.
                         Err(NotEntered::RelayEnded(RelayEnd::Stopped)) => {
                             Some(Report::new(RelayRefusal::ServiceLifetimeEnded))
                         }
                     }
                 }
-                Err(refusal) if arrival.incarnation.is_none() => {
+                Err(refusal) if arrival.batch.key.is_none() => {
                     return Err(refusal.change_context(not_taken_in()));
                 }
                 // The partition of the batch's branch is not installed here now.
@@ -488,7 +488,10 @@ impl Runtime {
             }
         };
         let not_decoded = RuntimeError::decode_remote_relay(&remote.domain, &remote.relay);
-        let incarnation = remote.branch.as_ref().map(RelayPayloadBranch::incarnation);
+        let incarnation = remote
+            .branch
+            .as_ref()
+            .and_then(RelayPayloadBranch::incarnation);
         let decoded = trace_relay_admission_step(
             "relay row decode",
             self.decode_remote_rows(&target.schema, remote),

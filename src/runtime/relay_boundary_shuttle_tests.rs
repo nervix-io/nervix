@@ -59,7 +59,7 @@ fn shuttle_a_routed_batch_is_counted_before_its_admission_is_reported() {
         || {
             shuttle::future::block_on(async {
                 let services = test_relay_boundary_services();
-                let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
+                let mut consumer = services.fanout.register_reader(&test_reader("consumer"), AckMode::Attached);
                 let (root, completion) = AckSet::root();
                 let mut batch = quiesce_test_batch();
                 batch.acks = vec![root];
@@ -124,7 +124,7 @@ fn shuttle_a_detached_consumer_joins_during_attached_backpressure() {
                         nervix_primitives::task::consume_budget().await;
                         let fanout = match partitioning {
                             RelayPartitioning::Whole => {
-                                RelayBoundaryFanout::direct_with_capacity(nonzero!(1usize))
+                                RelayBoundaryFanout::unparametrized_with_capacity(nonzero!(1usize))
                             }
                             RelayPartitioning::Partitioned(_) => {
                                 RelayBoundaryFanout::branch_collapse_with_capacity(nonzero!(1usize))
@@ -133,15 +133,7 @@ fn shuttle_a_detached_consumer_joins_during_attached_backpressure() {
                                 panic!("the model selects whole or resolved direct partitions")
                             }
                         };
-                        let services = Arc::new(RelayBoundaryServices::new(
-                            fanout,
-                            0,
-                            0,
-                            Vec::new(),
-                            None,
-                            partitioning,
-                            Arc::new(crate::runtime_ack::AckRootTracker::default()),
-                        ));
+                        let services = test_partitioned_services_of(fanout, partitioning);
                         let mut batch = quiesce_test_batch();
                         batch.key = string_branch_key("tenant", "acme");
                         let unit = partitioning
@@ -170,7 +162,7 @@ fn shuttle_a_detached_consumer_joins_during_attached_backpressure() {
                         let registering = services.clone();
                         let joining = nervix_primitives::task::spawn(async move {
                             if common {
-                                registering.add_local_runtime_consumer(AckMode::Detached)
+                                registering.fanout.register_reader(&test_reader("consumer"), AckMode::Detached)
                             } else {
                                 registering.add_local_unit_runtime_consumer(AckMode::Detached, unit)
                             }
@@ -207,15 +199,7 @@ fn shuttle_a_partition_handoff_fences_its_delivery_and_materialized_reads_while_
                 let partitioning = RelayPartitioning::of_partitions(
                     nervix_models::ResolvedParametrizerPartitions::Direct(nonzero!(2u16)),
                 );
-                let services = Arc::new(RelayBoundaryServices::new(
-                    RelayBoundaryFanout::branch_collapse_with_capacity(nonzero!(1usize)),
-                    0,
-                    0,
-                    Vec::new(),
-                    None,
-                    partitioning,
-                    Arc::new(crate::runtime_ack::AckRootTracker::default()),
-                ));
+                let services = test_partitioned_services_of(RelayBoundaryFanout::branch_collapse_with_capacity(nonzero!(1usize)), partitioning);
                 let first = Unit::partition(0);
                 let second = Unit::partition(1);
                 let mut moving = services.add_local_unit_runtime_consumer(AckMode::Attached, first);
@@ -366,15 +350,7 @@ fn shuttle_emitter_instances_receive_only_their_partitions_while_a_sibling_moves
             shuttle::future::block_on(async {
                 let partitions =
                     nervix_models::ResolvedParametrizerPartitions::Direct(nonzero!(4u16));
-                let services = Arc::new(RelayBoundaryServices::new(
-                    RelayBoundaryFanout::branch_collapse_with_capacity(nonzero!(1usize)),
-                    0,
-                    0,
-                    Vec::new(),
-                    None,
-                    RelayPartitioning::of_partitions(partitions),
-                    Arc::new(crate::runtime_ack::AckRootTracker::default()),
-                ));
+                let services = test_partitioned_services_of(RelayBoundaryFanout::branch_collapse_with_capacity(nonzero!(1usize)), RelayPartitioning::of_partitions(partitions));
                 let instances = nonzero!(2u64);
                 let staying = partitions.units_served_by(0, instances);
                 let moving = partitions.units_served_by(1, instances);
@@ -530,8 +506,8 @@ fn shuttle_owner_fanout_waits_for_an_attached_consumer_move_and_is_acknowledged(
                 let owner_domain = domain("default");
                 let relay = named("orders");
                 let services = test_relay_boundary_services();
-                let mut sibling = services.add_local_runtime_consumer(AckMode::Attached);
-                let mut moving = services.add_local_runtime_consumer(AckMode::Attached);
+                let mut sibling = services.fanout.register_reader(&test_reader("sibling"), AckMode::Attached);
+                let mut moving = services.fanout.register_reader(&test_reader("moving"), AckMode::Attached);
                 let gate = services.fanout.dispatch_gate();
                 let (root, completion) = AckSet::root();
                 let mut batch = quiesce_test_batch();
@@ -632,7 +608,7 @@ fn shuttle_a_routed_batch_racing_a_joining_consumer_reserves_a_share_for_every_d
         || {
             shuttle::future::block_on(async {
                 let services = test_relay_boundary_services();
-                let mut sibling = services.add_local_runtime_consumer(AckMode::Attached);
+                let mut sibling = services.fanout.register_reader(&test_reader("sibling"), AckMode::Attached);
                 let (root, completion) = AckSet::root();
                 let mut batch = quiesce_test_batch();
                 batch.acks = vec![root];
@@ -649,7 +625,7 @@ fn shuttle_a_routed_batch_racing_a_joining_consumer_reserves_a_share_for_every_d
                 });
                 let joining_services = services.clone();
                 let joining = nervix_primitives::task::spawn(async move {
-                    joining_services.add_local_runtime_consumer(AckMode::Attached)
+                    joining_services.fanout.register_reader(&test_reader("consumer"), AckMode::Attached)
                 });
                 routing
                     .await
@@ -791,7 +767,7 @@ fn shuttle_a_batch_held_through_a_failed_swap_reaches_the_restored_consumer_once
                         nervix_primitives::task::consume_budget().await;
                         let fanout = match partitioning {
                             RelayPartitioning::Whole => {
-                                RelayBoundaryFanout::direct_with_capacity(nonzero!(1usize))
+                                RelayBoundaryFanout::unparametrized_with_capacity(nonzero!(1usize))
                             }
                             RelayPartitioning::Partitioned(_) => {
                                 RelayBoundaryFanout::branch_collapse_with_capacity(nonzero!(1usize))
@@ -800,15 +776,7 @@ fn shuttle_a_batch_held_through_a_failed_swap_reaches_the_restored_consumer_once
                                 panic!("the model selects whole or resolved direct partitions")
                             }
                         };
-                        let services = Arc::new(RelayBoundaryServices::new(
-                            fanout,
-                            0,
-                            0,
-                            Vec::new(),
-                            None,
-                            partitioning,
-                            Arc::new(crate::runtime_ack::AckRootTracker::default()),
-                        ));
+                        let services = test_partitioned_services_of(fanout, partitioning);
                         let mut batch = quiesce_test_batch();
                         batch.key = string_branch_key("tenant", "acme");
                         let (root, completion) = AckSet::root();
@@ -897,16 +865,8 @@ fn shuttle_a_swap_fence_never_waits_for_a_producer_that_waits_for_the_owner_buff
                 let owner_domain = domain("default");
                 let relay = named::<RelayName>("events");
                 // A relay declared without CAPACITY keeps the default relay buffer of one batch.
-                let services = Arc::new(RelayBoundaryServices::new(
-                    RelayBoundaryFanout::direct_with_capacity(nervix_models::default_relay_buffer()),
-                    0,
-                    0,
-                    Vec::new(),
-                    None,
-                    RelayPartitioning::Whole,
-                    Arc::new(crate::runtime_ack::AckRootTracker::default()),
-                ));
-                let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
+                let services = test_services_of(RelayBoundaryFanout::unparametrized_with_capacity(nervix_models::default_relay_buffer()));
+                let mut consumer = services.fanout.register_reader(&test_reader("consumer"), AckMode::Attached);
                 let metrics = crate::metrics::RuntimeMetrics::default().resolve_relay_metrics(
                     &owner_domain,
                     &relay,
@@ -1014,16 +974,8 @@ fn shuttle_an_owner_delivery_counts_from_its_admission_and_enters_under_a_drain_
             shuttle::future::block_on(async {
                 let owner_domain = domain("default");
                 let relay = named::<RelayName>("events");
-                let services = Arc::new(RelayBoundaryServices::new(
-                    RelayBoundaryFanout::direct_with_capacity(nervix_models::default_relay_buffer()),
-                    0,
-                    0,
-                    Vec::new(),
-                    None,
-                    RelayPartitioning::Whole,
-                    Arc::new(crate::runtime_ack::AckRootTracker::default()),
-                ));
-                let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
+                let services = test_services_of(RelayBoundaryFanout::unparametrized_with_capacity(nervix_models::default_relay_buffer()));
+                let mut consumer = services.fanout.register_reader(&test_reader("consumer"), AckMode::Attached);
                 let metrics = crate::metrics::RuntimeMetrics::default().resolve_relay_metrics(
                     &owner_domain,
                     &relay,

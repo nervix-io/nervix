@@ -1012,7 +1012,7 @@ fn an_interrupted_producer_leaves_a_fresh_sequence_for_the_next_producer() {
 #[nervix_primitives::test]
 async fn an_owner_batch_waits_for_a_swap_and_reaches_the_consumer_it_installed() {
     let services = test_relay_boundary_services();
-    let previous = services.add_local_runtime_consumer(AckMode::Attached);
+    let previous = services.fanout.register_reader(&test_reader("previous"), AckMode::Attached);
     let (acks, completion) = AckSet::root();
     let mut batch = quiesce_test_batch();
     batch.acks = vec![acks];
@@ -1044,7 +1044,7 @@ async fn an_owner_batch_waits_for_a_swap_and_reaches_the_consumer_it_installed()
     );
     drop(previous);
     services.remove_local_runtime_consumer(AckMode::Attached);
-    let mut installed = services.add_local_runtime_consumer(AckMode::Attached);
+    let mut installed = services.fanout.register_reader(&test_reader("installed"), AckMode::Attached);
     drop(lease);
 
     timeout(Duration::from_secs(1), owner)
@@ -1070,7 +1070,7 @@ async fn an_owner_batch_waits_for_a_swap_and_reaches_the_consumer_it_installed()
 #[nervix_primitives::test]
 async fn a_producers_hold_lets_an_owner_batch_reach_its_consumer() {
     let services = test_relay_boundary_services();
-    let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
+    let mut consumer = services.fanout.register_reader(&test_reader("consumer"), AckMode::Attached);
     let (acks, completion) = AckSet::root();
     let mut batch = quiesce_test_batch();
     batch.acks = vec![acks];
@@ -1108,7 +1108,7 @@ async fn a_producers_hold_lets_an_owner_batch_reach_its_consumer() {
 #[nervix_primitives::test]
 async fn a_stopping_owner_fails_a_batch_a_swap_holds_back() {
     let services = test_relay_boundary_services();
-    let _consumer = services.add_local_runtime_consumer(AckMode::Attached);
+    let _consumer = services.fanout.register_reader(&test_reader("consumer"), AckMode::Attached);
     let (acks, completion) = AckSet::root();
     let mut batch = quiesce_test_batch();
     batch.acks = vec![acks];

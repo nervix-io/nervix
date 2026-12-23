@@ -850,8 +850,7 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
         }
     }
     if let Some(state) = context.branch_for_input(parts, &key, accepted_at) {
-        deliver_processor_node_input(context, parts, state, key, relay, batch, dequeued_work)
-            .await;
+        deliver_processor_node_input(context, parts, state, key, relay, batch, dequeued_work).await;
         return DispatchedInput::Done;
     }
     let first = FirstBatch {

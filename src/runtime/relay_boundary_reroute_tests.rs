@@ -5,7 +5,7 @@
 //! - **Owns.** Focused tests that a delivery a route change retires before it reached the owner it
 //!   named follows the unit to its new owner, from the ingest path and from a relay producer, that
 //!   a producer whose own branch ended fails such a delivery instead, and that a delivery whose
-//!   owner left before the delivery reached it waits, holding no dispatch gate, for the route that
+//!   owner left before the delivery reached it waits, holding up no hold, for the route that
 //!   replaces that owner or for the owner's return, and fails only when its admission bound
 //!   passes or its node is stopping.
 //! - **Depends on.** The runtime relay boundary, a loopback cluster and the runtime test fixtures.
@@ -18,7 +18,7 @@
 
 use std::time::Duration;
 
-use nervix_models::{AckMode, ClusterNodeName, RelayName};
+use nervix_models::{AckMode, ClusterNodeName};
 use nervix_primitives::{
     sync::Arc,
     time::{sleep, timeout},
@@ -43,15 +43,16 @@ async fn runtime_forwarding_to_a_departed_owner() -> (Runtime, Arc<RelayBoundary
         .load_full()
         .assured("attaching the loopback cluster attaches the dispatcher");
     let services = Arc::new(RelayBoundaryServices::new(
-        RelayBoundaryFanout::direct_with_capacity(STUPID_CHANNEL_CAPACITY_REMOVE_ME),
-        0,
-        0,
-        Vec::new(),
+        RelayBoundaryFanout::unparametrized_with_capacity(STUPID_CHANNEL_CAPACITY_REMOVE_ME),
+        &RemoteRuntimeConsumers::default(),
         Some(dispatcher),
         RelayPartitioning::Whole,
         Arc::new(crate::runtime_ack::AckRootTracker::default()),
     ));
-    services.replace_owner_routes(RelayOwnerRoutes::single(named::<ClusterNodeName>("node-2")));
+    services.replace_owner_routes(
+        &RelayOwnerRoutes::single(named::<ClusterNodeName>("node-2")),
+        RouteChange::Planned,
+    );
     (runtime, services)
 }
 
@@ -70,6 +71,7 @@ fn relay_producer(
     lifetime: &CancellationToken,
 ) -> ConcreteRelayRuntime {
     ConcreteRelayRuntime::new(ConcreteRelayRuntimeBuild {
+        incarnation: None,
         key: None,
         runtime: runtime.clone(),
         domain: domain("default"),
@@ -80,63 +82,61 @@ fn relay_producer(
 }
 
 /// The forced recovery installation that moves the relay's unit from `node-2` to this node,
-/// `node-1`, once it has begun: it holds the unit's dispatch gate and has retired the route that
-/// names `node-2`, and it has not yet published the route that replaces it.
+/// `node-1`, once it has begun: it holds the relay's gates and has ended the route that names
+/// `node-2`, and it has not yet published the route that replaces it.
 struct FailoverInstallation {
     route: RelayOwnerRoutes,
-    gate: RelayDispatchGateLease,
+    hold: Vec<RelayDispatchGateLease>,
 }
 
 impl FailoverInstallation {
     fn begin(services: &RelayBoundaryServices) -> Self {
         let route = RelayOwnerRoutes::single(named::<ClusterNodeName>("node-1"));
-        let gate = RelayDispatchGateLease::engage(
-            services.fanout.dispatch_gate(),
+        let hold = services.fanout.engage_hold(
+            None,
+            RelayHold::EntriesAndArrivals,
             Instant::now() + Duration::from_secs(30),
             "forced recovery installs the unit's new route",
         );
-        services.fence_routing_change(&route, &[]);
-        Self { route, gate }
+        services.end_lost_owner_routes(&route);
+        Self { route, hold }
     }
 
-    /// Waits, as the installation does before it swaps the unit's owner, until no delivery holds a
-    /// dispatch permit of the gate. `expectation` says why the deliveries release their permits
-    /// within a second.
-    async fn wait_quiescent(&mut self, expectation: &str) {
-        let fenced = timeout(Duration::from_secs(1), self.gate.wait_quiescent())
-            .await
-            .expect(expectation);
-        assert!(fenced, "the installation's fence completes");
+    /// Waits, as the installation does before it replaces what reads the relay, until every sender
+    /// that passed the gates before is done.
+    async fn wait_quiescent(&mut self) {
+        wait_quiescent(
+            &mut self.hold,
+            "a delivery on its way to a stopped owner holds up no installation",
+        )
+        .await;
     }
 
-    /// Starts the unit's owner on this node with one attached runtime consumer, then publishes the
-    /// route that names this node and releases the gate.
-    fn complete(self, runtime: &Runtime, services: &Arc<RelayBoundaryServices>) -> NewOwner {
-        let consumer = RelayRuntimeFanIn::new(
-            services
-                .fanout
-                .runtime_consumer_receiver_for_mode(AckMode::Attached),
-        );
-        let task = runtime
-            .spawn_relay_owner_task(
-                &domain("default"),
-                &named("orders"),
-                Unit::SINGLE,
-                services.clone(),
-                None,
-            )
-            .expect("a whole relay schedules its single unit");
-        services.replace_owner_routes(self.route);
-        drop(self.gate);
-        NewOwner { consumer, task }
+    /// Registers the relay's one attached reader on this node, then publishes the route that names
+    /// this node and opens the gates.
+    fn complete(self, services: &Arc<RelayBoundaryServices>) -> NewOwner {
+        let consumer = services
+            .fanout
+            .register_reader(&test_reader("consumer"), AckMode::Attached);
+        services.replace_owner_routes(&self.route, RouteChange::Planned);
+        drop(self.hold);
+        NewOwner { consumer }
     }
 }
 
-/// The unit's owner on this node once the failover installed it, and the runtime consumer attached
-/// to it.
+/// Waits until `hold` is in force everywhere. `expectation` says why no sender keeps it waiting.
+async fn wait_quiescent(hold: &mut [RelayDispatchGateLease], expectation: &str) {
+    for gate in hold {
+        let fenced = timeout(Duration::from_secs(1), gate.wait_quiescent())
+            .await
+            .expect(expectation);
+        assert!(fenced, "the hold is in force before its deadline");
+    }
+}
+
+/// The unit's owner on this node once the failover installed it, seen by the relay's reader.
 struct NewOwner {
     consumer: RelayRuntimeFanIn,
-    task: RelayOwnerTask,
 }
 
 impl NewOwner {
@@ -146,8 +146,8 @@ impl NewOwner {
         acks.ack_success();
         let delivered = timeout(Duration::from_secs(5), self.consumer.recv())
             .await
-            .expect("the new owner fans the batch out")
-            .expect("the consumer stays attached");
+            .expect("the new owner's relay takes the batch")
+            .expect("the consumer stays registered");
         assert_eq!(delivered.batch.batch().num_rows(), 1);
         for ack in delivered.acks.iter() {
             ack.ack_success();
@@ -170,15 +170,6 @@ impl NewOwner {
             "{expectation}"
         );
     }
-
-    async fn stop(self) {
-        self.task
-            .stop(crate::runtime::TaskStopWait::Finish {
-                report_after: Duration::from_secs(1),
-            })
-            .await
-            .expect("the relay owner stops");
-    }
 }
 
 /// A forced failover moves a relay unit away from a node that stopped while this node is still
@@ -188,25 +179,9 @@ impl NewOwner {
 #[nervix_primitives::test(start_paused = true)]
 async fn a_batch_forwarded_to_a_departed_owner_follows_the_route_that_replaces_it() {
     let (runtime, services) = runtime_forwarding_to_a_departed_owner().await;
-    let domain = domain("default");
-    let relay = named::<RelayName>("orders");
     let (batch, acks, completion) = acknowledged_batch();
-    let forward = nervix_primitives::task::spawn({
-        let runtime = runtime.clone();
-        let services = services.clone();
-        async move {
-            runtime
-                .ingest_stream_boundary_message(
-                    &domain,
-                    &relay,
-                    &services,
-                    &batch,
-                    OwnerEntry::Produced,
-                )
-                .await
-        }
-    });
-    // The delivery now holds its dispatch permits and waits for a connection to `node-2`.
+    let forward = spawn_forward(&runtime, &services, batch);
+    // The delivery now waits for a connection to `node-2`.
     sleep(Duration::from_millis(100)).await;
     assert!(
         !forward.is_finished(),
@@ -214,13 +189,8 @@ async fn a_batch_forwarded_to_a_departed_owner_follows_the_route_that_replaces_i
     );
 
     let mut installation = FailoverInstallation::begin(&services);
-    installation
-        .wait_quiescent(
-            "the retired delivery releases its dispatch permits at once instead of asking the \
-             stopped owner to cancel it",
-        )
-        .await;
-    let mut new_owner = installation.complete(&runtime, &services);
+    installation.wait_quiescent().await;
+    let mut new_owner = installation.complete(&services);
 
     timeout(Duration::from_secs(5), forward)
         .await
@@ -228,7 +198,6 @@ async fn a_batch_forwarded_to_a_departed_owner_follows_the_route_that_replaces_i
         .expect("the delivery task joins")
         .expect("the unit's new owner admits the batch");
     new_owner.assert_delivers_once(acks, completion).await;
-    new_owner.stop().await;
 }
 
 /// The same failover for a producer of the relay on this node, as a processor or reingestor holds
@@ -241,7 +210,7 @@ async fn a_produced_batch_forwarded_to_a_departed_owner_follows_the_route_that_r
     let (batch, acks, completion) = acknowledged_batch();
     let forward =
         nervix_primitives::task::spawn(async move { producer.dispatch_boundary(&batch).await });
-    // The delivery now holds its dispatch permits and waits for a connection to `node-2`.
+    // The delivery now waits for a connection to `node-2`.
     sleep(Duration::from_millis(100)).await;
     assert!(
         !forward.is_finished(),
@@ -249,13 +218,8 @@ async fn a_produced_batch_forwarded_to_a_departed_owner_follows_the_route_that_r
     );
 
     let mut installation = FailoverInstallation::begin(&services);
-    installation
-        .wait_quiescent(
-            "the producer's retired delivery releases its dispatch permits at once instead of \
-             asking the stopped owner to cancel it",
-        )
-        .await;
-    let mut new_owner = installation.complete(&runtime, &services);
+    installation.wait_quiescent().await;
+    let mut new_owner = installation.complete(&services);
 
     timeout(Duration::from_secs(5), forward)
         .await
@@ -263,7 +227,6 @@ async fn a_produced_batch_forwarded_to_a_departed_owner_follows_the_route_that_r
         .expect("the delivery task joins")
         .expect("the unit's new owner admits the batch");
     new_owner.assert_delivers_once(acks, completion).await;
-    new_owner.stop().await;
 }
 
 /// A producer whose own branch ends while the failover holds its delivery fails the delivery's
@@ -277,7 +240,7 @@ async fn a_producer_that_ends_during_the_failover_fails_its_forwarded_rows() {
     let (batch, _acks, completion) = acknowledged_batch();
     let forward =
         nervix_primitives::task::spawn(async move { producer.dispatch_boundary(&batch).await });
-    // The delivery now holds its dispatch permits and waits for a connection to `node-2`.
+    // The delivery now waits for a connection to `node-2`.
     sleep(Duration::from_millis(100)).await;
     assert!(
         !forward.is_finished(),
@@ -286,13 +249,8 @@ async fn a_producer_that_ends_during_the_failover_fails_its_forwarded_rows() {
 
     let mut installation = FailoverInstallation::begin(&services);
     lifetime.cancel();
-    installation
-        .wait_quiescent(
-            "the ended producer's delivery releases its dispatch permits at once instead of \
-             asking the stopped owner to cancel it",
-        )
-        .await;
-    let mut new_owner = installation.complete(&runtime, &services);
+    installation.wait_quiescent().await;
+    let mut new_owner = installation.complete(&services);
 
     let unadmitted = timeout(Duration::from_secs(5), forward)
         .await
@@ -307,7 +265,6 @@ async fn a_producer_that_ends_during_the_failover_fails_its_forwarded_rows() {
     new_owner
         .assert_receives_nothing_more("the new owner never receives rows of a producer that ended")
         .await;
-    new_owner.stop().await;
 }
 
 /// Publishes, as discovery does, a membership that lists `live` alone.
@@ -340,7 +297,6 @@ fn spawn_forward(
                 &named("orders"),
                 &services,
                 &batch,
-                OwnerEntry::Produced,
             )
             .await
     })
@@ -349,9 +305,9 @@ fn spawn_forward(
 /// Membership can remove a stopped owner before this node installs the failover that replaces it,
 /// so a delivery learns that its owner left while the route naming that owner is still in force.
 /// Nothing of the delivery reached the owner, so it waits for the route that replaces the owner
-/// instead of failing, and gives its dispatch gates back meanwhile: another change engaging them
-/// finds no delivery to wait for. The batch then goes exactly once to the owner the new route
-/// names, here this node.
+/// instead of failing, and holds no gate open meanwhile: another change that closes them finds no
+/// delivery to wait for. The batch then goes exactly once to the owner the new route names, here
+/// this node.
 #[nervix_primitives::test(start_paused = true)]
 async fn a_delivery_whose_owner_left_waits_for_the_route_that_replaces_it_holding_no_gate() {
     let (runtime, services) = runtime_forwarding_to_a_departed_owner().await;
@@ -365,15 +321,17 @@ async fn a_delivery_whose_owner_left_waits_for_the_route_that_replaces_it_holdin
          replaces the owner"
     );
 
-    let mut other_change = RelayDispatchGateLease::engage_producers(
-        services.fanout.dispatch_gate(),
+    let mut other_change = services.fanout.engage_hold(
+        None,
+        RelayHold::Entries,
         Instant::now() + Duration::from_secs(30),
-        "another change of the domain holds the relay's producers",
+        "another change of the domain holds what enters the relay",
     );
-    let quiescent = timeout(Duration::from_secs(1), other_change.wait_quiescent())
-        .await
-        .expect("the waiting delivery holds no dispatch permit for another change to wait for");
-    assert!(quiescent, "the other change's gate becomes quiescent");
+    wait_quiescent(
+        &mut other_change,
+        "the waiting delivery holds no gate open for another change to wait for",
+    )
+    .await;
     drop(other_change);
     sleep(Duration::from_millis(100)).await;
     assert!(
@@ -382,10 +340,8 @@ async fn a_delivery_whose_owner_left_waits_for_the_route_that_replaces_it_holdin
     );
 
     let mut installation = FailoverInstallation::begin(&services);
-    installation
-        .wait_quiescent("the waiting delivery holds no dispatch permit")
-        .await;
-    let mut new_owner = installation.complete(&runtime, &services);
+    installation.wait_quiescent().await;
+    let mut new_owner = installation.complete(&services);
 
     timeout(Duration::from_secs(5), forward)
         .await
@@ -393,7 +349,6 @@ async fn a_delivery_whose_owner_left_waits_for_the_route_that_replaces_it_holdin
         .expect("the delivery task joins")
         .expect("the unit's new owner admits the batch");
     new_owner.assert_delivers_once(acks, completion).await;
-    new_owner.stop().await;
 }
 
 /// A delivery that waits for the route that replaces an owner that left goes to that owner again
@@ -440,10 +395,8 @@ async fn a_delivery_whose_owner_left_goes_to_that_owner_when_it_returns() {
         "the delivery waits again once its owner leaves again"
     );
     let mut installation = FailoverInstallation::begin(&services);
-    installation
-        .wait_quiescent("the waiting delivery holds no dispatch permit")
-        .await;
-    let mut new_owner = installation.complete(&runtime, &services);
+    installation.wait_quiescent().await;
+    let mut new_owner = installation.complete(&services);
 
     timeout(Duration::from_secs(5), forward)
         .await
@@ -451,7 +404,6 @@ async fn a_delivery_whose_owner_left_goes_to_that_owner_when_it_returns() {
         .expect("the delivery task joins")
         .expect("the unit's new owner admits the batch");
     new_owner.assert_delivers_once(acks, completion).await;
-    new_owner.stop().await;
 }
 
 /// A delivery whose owner left and that no route change or return of that owner ever lets carry
@@ -612,28 +564,12 @@ async fn a_delivery_waiting_for_its_departed_owner_fails_once_its_node_begins_st
 async fn a_batch_held_before_its_grant_follows_the_route_that_replaces_its_departed_owner() {
     let (runtime, services) = runtime_forwarding_to_a_departed_owner().await;
     let domain = domain("default");
-    let relay = named::<RelayName>("orders");
     runtime
         .inner
         .fault_injection
         .pause_relay_before_grant(domain.as_str().to_string());
     let (batch, acks, completion) = acknowledged_batch();
-    let forward = nervix_primitives::task::spawn({
-        let runtime = runtime.clone();
-        let services = services.clone();
-        let domain = domain.clone();
-        async move {
-            runtime
-                .ingest_stream_boundary_message(
-                    &domain,
-                    &relay,
-                    &services,
-                    &batch,
-                    OwnerEntry::Produced,
-                )
-                .await
-        }
-    });
+    let forward = spawn_forward(&runtime, &services, batch);
     timeout(
         Duration::from_secs(5),
         runtime
@@ -642,19 +578,15 @@ async fn a_batch_held_before_its_grant_follows_the_route_that_replaces_its_depar
             .wait_for_relay_before_grant_pause(domain.as_str()),
     )
     .await
-    .expect("the delivery reaches its grant boundary holding its dispatch permits");
+    .expect("the delivery reaches its grant boundary");
 
     let mut installation = FailoverInstallation::begin(&services);
     runtime
         .inner
         .fault_injection
         .release_relay_before_grant_pause(domain.as_str());
-    installation
-        .wait_quiescent(
-            "the retired delivery releases its dispatch permits without contacting anyone",
-        )
-        .await;
-    let mut new_owner = installation.complete(&runtime, &services);
+    installation.wait_quiescent().await;
+    let mut new_owner = installation.complete(&services);
 
     timeout(Duration::from_secs(5), forward)
         .await
@@ -662,7 +594,6 @@ async fn a_batch_held_before_its_grant_follows_the_route_that_replaces_its_depar
         .expect("the delivery task joins")
         .expect("the unit's new owner admits the batch");
     new_owner.assert_delivers_once(acks, completion).await;
-    new_owner.stop().await;
 }
 
 /// The same failover, when the route change retires the delivery's channel while the delivery
@@ -671,30 +602,14 @@ async fn a_batch_held_before_its_grant_follows_the_route_that_replaces_its_depar
 #[nervix_primitives::test(start_paused = true)]
 async fn a_batch_waiting_to_store_its_records_follows_the_route_that_replaces_its_departed_owner() {
     let (runtime, services) = runtime_forwarding_to_a_departed_owner().await;
-    let domain = domain("default");
-    let relay = named::<RelayName>("orders");
     let local = named::<ClusterNodeName>("node-1");
     runtime
         .inner
         .fault_injection
         .fill_relay_memory_before_next_record_storage_on(local.clone());
     let (batch, acks, completion) = acknowledged_batch();
-    let forward = nervix_primitives::task::spawn({
-        let runtime = runtime.clone();
-        let services = services.clone();
-        async move {
-            runtime
-                .ingest_stream_boundary_message(
-                    &domain,
-                    &relay,
-                    &services,
-                    &batch,
-                    OwnerEntry::Produced,
-                )
-                .await
-        }
-    });
-    // The delivery now holds its dispatch permits and waits for room to store its records.
+    let forward = spawn_forward(&runtime, &services, batch);
+    // The delivery now waits for room to store its records.
     sleep(Duration::from_millis(100)).await;
     assert!(
         runtime
@@ -709,17 +624,12 @@ async fn a_batch_waiting_to_store_its_records_follows_the_route_that_replaces_it
     );
 
     let mut installation = FailoverInstallation::begin(&services);
-    installation
-        .wait_quiescent(
-            "the delivery whose channel was retired before it sent anything releases its dispatch \
-             permits at once",
-        )
-        .await;
+    installation.wait_quiescent().await;
     runtime
         .inner
         .fault_injection
         .release_relay_memory_fill_on(&local);
-    let mut new_owner = installation.complete(&runtime, &services);
+    let mut new_owner = installation.complete(&services);
 
     timeout(Duration::from_secs(5), forward)
         .await
@@ -727,5 +637,4 @@ async fn a_batch_waiting_to_store_its_records_follows_the_route_that_replaces_it
         .expect("the delivery task joins")
         .expect("the unit's new owner admits the batch");
     new_owner.assert_delivers_once(acks, completion).await;
-    new_owner.stop().await;
 }

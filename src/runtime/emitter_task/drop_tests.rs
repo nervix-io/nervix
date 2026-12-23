@@ -72,7 +72,7 @@ struct RunningEmitter {
     runtime: Runtime,
     executor: Executor,
     schema: Arc<CompiledSchema>,
-    orders: RelayBroadcast<RelayRecordBatch>,
+    orders: ReadersOnlyRelay,
     counters: Arc<NodeQuiesceCounters>,
     task: ScheduledEmitterTask,
     _shutdown: watch::Sender<bool>,
@@ -250,8 +250,8 @@ impl<'a> EmitterSetup<'a> {
             )
             .assured("the fixture's relay gives the emitter its input");
         let (shutdown, _) = watch::channel(false);
-        let broadcast = RelayBroadcast::with_capacity(nonzero_capacity(4));
-        let fan_in = RelayRuntimeFanIn::new(broadcast.new_receiver());
+        let broadcast = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
+        let fan_in = broadcast.new_reader();
         let task = runtime
             .spawn_emitter_task(
                 EmitterTaskBuildDeps {
@@ -311,10 +311,7 @@ impl RunningEmitter {
         }
         let batch = RelayRecordBatch::from_messages(self.schema.clone(), messages)
             .assured("the fixture's rows match its schema");
-        assert!(
-            self.orders.broadcast(batch).await.is_ok(),
-            "the emitter reads the relay"
-        );
+        self.orders.publish(batch).await;
         rows
     }
 

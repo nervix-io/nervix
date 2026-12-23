@@ -80,16 +80,8 @@ async fn hold_while_batches_are_on_their_way(
     let writer_gate = Arc::new(RelayDispatchGate::default());
     // The relay on its owner's cluster node. A relay declared without CAPACITY keeps the default
     // relay buffer of one batch.
-    let services = Arc::new(RelayBoundaryServices::new(
-        RelayBoundaryFanout::direct_with_capacity(nervix_models::default_relay_buffer()),
-        0,
-        0,
-        Vec::new(),
-        None,
-        RelayPartitioning::Whole,
-        Arc::new(crate::runtime_ack::AckRootTracker::default()),
-    ));
-    let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
+    let services = test_services_of(RelayBoundaryFanout::unparametrized_with_capacity(nervix_models::default_relay_buffer()));
+    let mut consumer = services.fanout.register_reader(&test_reader("consumer"), AckMode::Attached);
     let metrics = crate::metrics::RuntimeMetrics::default().resolve_relay_metrics(
         &domain("default"),
         &relay,

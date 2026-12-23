@@ -18,8 +18,8 @@ use nervix_primitives::{
 };
 
 use super::{
-    BranchKey, DomainClockLifecycle, NodeQuiesceCounters, RelayBroadcast, RelayMessage,
-    RelayRecordBatch, RelayRuntimeFanIn, Runtime, RuntimeInputCollectPolicy, RuntimeWake,
+    BranchKey, DomainClockLifecycle, NodeQuiesceCounters, ReadersOnlyRelay, RelayMessage,
+    RelayRecordBatch, Runtime, RuntimeInputCollectPolicy, RuntimeWake,
     force_flush::DomainForceFlush,
     relay_boundary::{
         RELAY_BUFFER_DIRECTION_CONCRETE, RelayOwnerBatchBranch, RelayOwnerBranchState,
@@ -64,7 +64,7 @@ impl RelayInteractionCommand for BenchmarkCommand {
 /// An opaque, feature-gated relay interaction prepared for Criterion measurements.
 pub struct RelayInteractionBenchmark {
     interaction: RelayInteraction<BenchmarkCommand>,
-    sources: Vec<RelayBroadcast<RelayRecordBatch>>,
+    sources: Vec<ReadersOnlyRelay>,
     shutdown_tx: watch::Sender<bool>,
     commands: mpsc::Sender<BenchmarkCommand>,
     force_flush: nervix_primitives::sync::Arc<DomainForceFlush>,
@@ -129,8 +129,8 @@ impl RelayInteractionBenchmark {
             let relay = RelayName::parse(&format!("benchmark_source_{source}")).assured(
                 "the name is built here from fixed text that satisfies the identifier grammar",
             );
-            let broadcast = RelayBroadcast::with_capacity(capacity);
-            let receiver = RelayRuntimeFanIn::new(broadcast.new_receiver());
+            let broadcast = ReadersOnlyRelay::with_capacity(capacity);
+            let receiver = broadcast.new_reader();
             let input = match collect_policy {
                 Some(policy) => RelayInteractionInput::collecting(
                     relay,
@@ -173,9 +173,8 @@ impl RelayInteractionBenchmark {
     /// Queues one batch on a source before the interaction is advanced.
     pub async fn enqueue(&self, source: usize) {
         self.sources[source]
-            .broadcast(self.batch.clone())
-            .await
-            .verified("the benchmark owns both ends of this channel for its whole lifetime");
+            .publish(self.batch.clone())
+            .await;
     }
 
     /// Latches a force-flush request. The following steps first drain already-ready input.

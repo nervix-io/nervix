@@ -262,7 +262,7 @@ async fn entity_gate_hold_quiesces_an_ingestor_without_stopping_it() {
     let ingestor = named::<IngestorName>("events_source");
     let coordination = coordination("coordinator-a", 7, 41);
 
-    let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(2));
+    let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(2));
     let gate = fanout.dispatch_gate();
     runtime.inner.relay_boundary_fanouts.insert(
         DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, relay.clone()),
@@ -357,7 +357,7 @@ async fn entity_gate_operation_releases_when_its_lease_deadline_expires() {
     let domain = domain("default");
     let relay = named::<RelayName>("events");
     let coordination = coordination("coordinator-a", 7, 42);
-    let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(2));
+    let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(2));
     let gate = fanout.dispatch_gate();
     runtime.inner.relay_boundary_fanouts.insert(
         DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, relay.clone()),
@@ -400,7 +400,7 @@ async fn engage_ownership_hold(
     relay: &RelayName,
     deadline: Instant,
 ) -> Arc<RelayDispatchGate> {
-    let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(2));
+    let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(2));
     let gate = fanout.dispatch_gate();
     runtime.inner.relay_boundary_fanouts.insert(
         DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, relay.clone()),
@@ -639,7 +639,7 @@ async fn runtime_shutdown_ends_an_entity_gate_lease_held_past_its_stop() {
     let ingestor = named::<IngestorName>("events_source");
     let coordination = coordination("coordinator-a", 7, 43);
 
-    let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(2));
+    let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(2));
     let gate = fanout.dispatch_gate();
     runtime.inner.relay_boundary_fanouts.insert(
         DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, relay.clone()),
@@ -739,7 +739,7 @@ async fn runtime_shutdown_ends_an_engagement_still_waiting_for_its_relays() {
     let domain = domain("default");
     let relay = named::<RelayName>("events");
     let coordination = coordination("leader-a", 12, 1);
-    let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(2));
+    let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(2));
     let gate = fanout.dispatch_gate();
     runtime.inner.relay_boundary_fanouts.insert(
         DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, relay.clone()),
@@ -840,13 +840,13 @@ async fn equal_operation_ids_from_different_coordinators_fence_each_requested_re
     let second_relay = named::<RelayName>("second_events");
     let first_coordination = coordination("leader-a", 10, 1);
     let second_coordination = coordination("leader-b", 20, 1);
-    let first_fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(2));
+    let first_fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(2));
     let first_gate = first_fanout.dispatch_gate();
     runtime.inner.relay_boundary_fanouts.insert(
         DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, first_relay.clone()),
         first_fanout,
     );
-    let second_fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(2));
+    let second_fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(2));
     let second_gate = second_fanout.dispatch_gate();
     runtime.inner.relay_boundary_fanouts.insert(
         DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, second_relay.clone()),
@@ -894,13 +894,13 @@ async fn concurrent_coordinators_with_equal_sequences_hold_independent_scopes() 
     let second_relay = named::<RelayName>("second_events");
     let first_coordination = coordination("leader-a", 10, 1);
     let second_coordination = coordination("leader-b", 20, 1);
-    let first_fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(2));
+    let first_fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(2));
     let first_gate = first_fanout.dispatch_gate();
     runtime.inner.relay_boundary_fanouts.insert(
         DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, first_relay.clone()),
         first_fanout,
     );
-    let second_fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(2));
+    let second_fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(2));
     let second_gate = second_fanout.dispatch_gate();
     runtime.inner.relay_boundary_fanouts.insert(
         DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, second_relay.clone()),
@@ -944,7 +944,7 @@ async fn receiver_finishes_engagement_after_the_coordinator_request_is_cancelled
     let domain = domain("default");
     let relay = named::<RelayName>("events");
     let coordination = coordination("leader-a", 10, 1);
-    let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(2));
+    let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(2));
     let gate = fanout.dispatch_gate();
     runtime.inner.relay_boundary_fanouts.insert(
         DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, relay.clone()),
@@ -1015,13 +1015,13 @@ async fn retries_require_the_same_scope_and_stale_operations_cannot_observe_or_r
     let conflicting_relay = named::<RelayName>("conflicting_events");
     let current = coordination("leader-a", 11, 1);
     let prior_incarnation = coordination("leader-a", 10, 1);
-    let held_fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(2));
+    let held_fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(2));
     let held_gate = held_fanout.dispatch_gate();
     runtime.inner.relay_boundary_fanouts.insert(
         DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, held_relay.clone()),
         held_fanout,
     );
-    let conflicting_fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(2));
+    let conflicting_fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(2));
     let conflicting_gate = conflicting_fanout.dispatch_gate();
     runtime.inner.relay_boundary_fanouts.insert(
         DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, conflicting_relay.clone()),
@@ -1177,7 +1177,7 @@ async fn preceding_lease_expiry_does_not_release_a_reengaged_hold() {
     let domain = domain("default");
     let relay = named::<RelayName>("events");
     let coordination = coordination("leader-a", 10, 1);
-    let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(2));
+    let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(2));
     let gate = fanout.dispatch_gate();
     runtime.inner.relay_boundary_fanouts.insert(
         DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, relay.clone()),
@@ -1428,7 +1428,7 @@ impl MovedPair {
         nodes.push(test_junction("second", "between", "result"));
         install_test_domain_execution(&runtime, &domain, nodes, DomainRoutingSnapshot::default());
         let [incoming, between] = ["incoming", "between"].map(|relay| {
-            let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(2));
+            let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(2));
             runtime.inner.relay_boundary_fanouts.insert(
                 DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, named::<RelayName>(relay)),
                 fanout.clone(),
@@ -1492,7 +1492,7 @@ impl MovedPair {
     fn reader(&self, junction: &str, relay: &str) -> (NodeQuiesceInputs, RelayRuntimeFanIn) {
         let fanout = self.relay(relay);
         let input =
-            RelayRuntimeFanIn::new(fanout.runtime_consumer_receiver_for_mode(AckMode::Attached));
+            fanout.register_reader(&test_reader("input"), AckMode::Attached);
         let queue = (named(relay), input.backlog());
         (
             NodeQuiesceInputs::register(self.counters(junction), [queue]),
@@ -1783,7 +1783,7 @@ async fn ownership_handoff_expiry_reopens_gates_after_an_unfinished_local_flush(
     let coordination = coordination("coordinator-a", 7, 42);
     let counters = runtime.node_quiesce_counters(&domain, entity.clone());
     let participant = runtime.force_flush_participant(&domain, counters.clone());
-    let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(2));
+    let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(2));
     let dispatch_gate = fanout.dispatch_gate();
     runtime.inner.relay_boundary_fanouts.insert(
         DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, relay.clone()),

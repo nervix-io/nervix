@@ -79,22 +79,9 @@ fn shuttle_a_lifetime_its_partition_ends_while_a_dispatch_delivers_it_refuses_no
             let domain = domain("default");
             install_unpaced_test_domain(&runtime, &domain);
             let relay = named::<RelayName>("notifications");
-            let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(1));
-            let mut fan_in = RelayRuntimeFanIn::new(
-                fanout.runtime_consumer_receiver_for_mode(AckMode::Attached),
-            );
-            let services = nervix_primitives::sync::Arc::new(RelayBoundaryServices::new(
-                fanout,
-                1,
-                0,
-                Vec::new(),
-                None,
-                RelayPartitioning::Whole,
-                nervix_primitives::sync::Arc::new(AckRootTracker::default()),
-            ));
-            let owner_task = runtime
-                .spawn_relay_owner_task(&domain, &relay, Unit::SINGLE, services.clone(), None)
-                .assured("a whole relay schedules its single unit");
+            let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(1));
+            let mut fan_in = fanout.register_reader(&test_reader("fan_in"), AckMode::Attached);
+            let services = test_services_of(fanout);
             let parametrizer = named::<ParametrizerName>("test_branch");
             let acme = string_branch_key("tenant", "acme");
             let acme_key = acme.clone().assured("one string field forms a key");
@@ -184,12 +171,6 @@ fn shuttle_a_lifetime_its_partition_ends_while_a_dispatch_delivers_it_refuses_no
                 "every row reaches the relay once, in order"
             );
             route.stop(RouteStop::Finish).await;
-            owner_task
-                .stop(TaskStopWait::Finish {
-                    report_after: Duration::from_secs(1),
-                })
-                .await
-                .assured("the relay owner stops");
         });
     });
 }

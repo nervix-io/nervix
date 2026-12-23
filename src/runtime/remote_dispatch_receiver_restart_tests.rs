@@ -25,11 +25,11 @@ use nervix_execution::{Executor, MemoryClass};
 use nervix_interconnect::{
     ConnectionDirection, ControlEnvelope, Envelope, HealthProbeAnswer, PoolClass, ReceivedEnvelope,
     RelayAdmissionDecision, RelayAdmissionOutcome, RelayAdmissionStatus, RelayDelivery,
-    RelayMessagePosition, RelayPayload, RelayPayloadRoute, Transport, TransportOptions,
-    TransportSnapshot,
+    RelayMessagePosition, RelayPayload, RelayPayloadRoute, RoutedReader, RoutedRelayBatch,
+    RoutedSessions, Transport, TransportOptions, TransportSnapshot,
 };
 use nervix_models::{
-    ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, NodeEndpoint, RemoteAckOutcome,
+    AckMode, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, NodeEndpoint, RemoteAckOutcome,
     RemoteAckTiming, Unit,
 };
 use nervix_primitives::{
@@ -43,7 +43,7 @@ use crate::{
     application::test_fixtures::{TestCertificateAuthority, test_teardown_ceiling},
     runtime::{
         relay_boundary::RelayOutboundSlot,
-        test_fixtures::{attach_loopback_cluster_over, named},
+        test_fixtures::{attach_loopback_cluster_over, named, test_reader},
     },
 };
 
@@ -139,11 +139,18 @@ impl RelaySender {
             ack_timing: timing,
             decoded_bytes: 0,
             delivery: self.slot.next_delivery_with_policy(timing),
-            route: RelayPayloadRoute::Routed(RelayMessagePosition::new([1; 16], 0)),
+            route: RelayPayloadRoute::Routed(Box::new(RoutedRelayBatch {
+                first: RelayMessagePosition::new([1; 16], 0),
+                readers: vec![RoutedReader {
+                    node: test_reader("consumer"),
+                    mode: AckMode::Attached,
+                }],
+                sessions: RoutedSessions::Served,
+            })),
             domain: named("default"),
             relay: named("orders"),
             unit: Unit::SINGLE,
-            key: nervix_models::RemoteBranchKey::Unparametrized,
+            branch: None,
             batch_ipc: self
                 .dispatcher
                 .executor()

@@ -172,7 +172,7 @@ impl<'part> Entrance<'part, '_> {
         loop {
             nervix_primitives::task::consume_budget().await;
             let passed = match self.entering {
-                Entering::Relay { .. } => unit.try_pass_gates(self.part.fingerprint()),
+                Entering::Relay { .. } => unit.try_pass_gates(self.part.fingerprint_of(self.batch)),
                 Entering::Readers { .. } => unit.try_pass_arrival_gates(),
             };
             let closed = match passed {

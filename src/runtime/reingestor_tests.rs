@@ -42,21 +42,10 @@ async fn reingestor_parametrized_entrypoint_splits_precomputed_keys_with_arrow_f
     install_unpaced_test_domain(&runtime, &domain);
     let root_relay = named("tenant_orders");
     let fanout =
-        RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(TWO_ITEM_TEST_CHANNEL_CAPACITY));
+        RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(TWO_ITEM_TEST_CHANNEL_CAPACITY));
     let mut fan_in =
-        RelayRuntimeFanIn::new(fanout.runtime_consumer_receiver_for_mode(AckMode::Attached));
-    let services = Arc::new(RelayBoundaryServices::new(
-        fanout,
-        1,
-        0,
-        Vec::new(),
-        None,
-        RelayPartitioning::Whole,
-        nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
-    ));
-    let owner_task = runtime
-        .spawn_relay_owner_task(&domain, &root_relay, Unit::SINGLE, services.clone(), None)
-        .expect("a whole relay schedules its single unit");
+        fanout.register_reader(&test_reader("fan_in"), AckMode::Attached);
+    let services = test_services_of(fanout);
     let schema = test_schema(&[("tenant", ParseAsType::String), ("value", ParseAsType::U32)]);
     let template = BranchTemplate {
         revision: ProcessorPlanRevision::new(),
@@ -195,12 +184,6 @@ async fn reingestor_parametrized_entrypoint_splits_precomputed_keys_with_arrow_f
         ]
     );
     route_runtime.stop(RouteStop::Finish).await;
-    owner_task
-        .stop(TaskStopWait::Finish {
-            report_after: Duration::from_secs(1),
-        })
-        .await
-        .expect("relay owner should stop");
 }
 
 #[nervix_primitives::test]
@@ -389,18 +372,7 @@ async fn reingestor_parametrized_entrypoint_reuses_existing_branches() {
     let domain = domain("default");
     install_unpaced_test_domain(&runtime, &domain);
     let root_relay = named("tenant_orders");
-    let services = Arc::new(RelayBoundaryServices::new(
-        RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(1)),
-        0,
-        0,
-        Vec::new(),
-        None,
-        RelayPartitioning::Whole,
-        nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
-    ));
-    let owner_task = runtime
-        .spawn_relay_owner_task(&domain, &root_relay, Unit::SINGLE, services.clone(), None)
-        .expect("a whole relay schedules its single unit");
+    let services = test_services_of(RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(1)));
     let schema = test_schema(&[("tenant", ParseAsType::String), ("value", ParseAsType::U32)]);
     let template = BranchTemplate {
         revision: ProcessorPlanRevision::new(),
@@ -492,12 +464,6 @@ async fn reingestor_parametrized_entrypoint_reuses_existing_branches() {
 
         assert_eq!(instances.states().len(), 64);
     }
-    owner_task
-        .stop(TaskStopWait::Finish {
-            report_after: Duration::from_secs(1),
-        })
-        .await
-        .expect("relay owner should stop");
 }
 
 #[nervix_primitives::test]
@@ -529,9 +495,6 @@ async fn reingestor_propagates_attached_ack_into_parametrized_entrypoint() {
         .expect("the fixture installs its controlled domain clock");
     let relay = named("tenant_orders");
     let output_services = test_relay_boundary_services();
-    let owner_task = runtime
-        .spawn_relay_owner_task(&domain, &relay, Unit::SINGLE, output_services.clone(), None)
-        .expect("a whole relay schedules its single unit");
     let mut output_subscription = output_services.subscription_receiver();
     let schema = test_schema(&[
         ("tenant", ParseAsType::String),
@@ -574,7 +537,7 @@ async fn reingestor_propagates_attached_ack_into_parametrized_entrypoint() {
             reingestor_tasks: HashMap::default(),
             placement_tasks: HashMap::default(),
             relay_state_tasks: BTreeMap::default(),
-            relay_owner_tasks: BTreeMap::default(),
+            relay_unit_owners: BTreeMap::default(),
             tasks: Vec::new(),
         },
     );
@@ -865,12 +828,6 @@ async fn reingestor_propagates_attached_ack_into_parametrized_entrypoint() {
     );
 
     parametrized_runtime.stop(RouteStop::Finish).await;
-    owner_task
-        .stop(TaskStopWait::Finish {
-            report_after: Duration::from_secs(1),
-        })
-        .await
-        .expect("relay owner should stop");
 }
 
 /// A reingestor task whose route buffers its output on a cadence that never comes due:
@@ -883,7 +840,7 @@ struct BufferingReingestor {
     schema: Arc<CompiledSchema>,
     clock_lifecycle: DomainClockLifecycle,
     shutdown_tx: watch::Sender<bool>,
-    broadcast: RelayBroadcast<RelayRecordBatch>,
+    broadcast: ReadersOnlyRelay,
     /// The route's entry point, as the task hands its output to it.
     output_tx: mpsc::Sender<EntrypointInput>,
     output_rx: mpsc::Receiver<EntrypointInput>,
@@ -1194,7 +1151,7 @@ impl BufferingReingestor {
                     reingestor_tasks: HashMap::default(),
                     placement_tasks: HashMap::default(),
                     relay_state_tasks: BTreeMap::default(),
-                    relay_owner_tasks: BTreeMap::default(),
+                    relay_unit_owners: BTreeMap::default(),
                     tasks: Vec::new(),
                 },
             );
@@ -1210,8 +1167,8 @@ impl BufferingReingestor {
             }
         }
         let (shutdown_tx, _) = watch::channel(false);
-        let broadcast = RelayBroadcast::with_capacity(nonzero_capacity(4));
-        let fan_in = RelayRuntimeFanIn::new(broadcast.new_receiver());
+        let broadcast = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
+        let fan_in = broadcast.new_reader();
         let (output_tx, output_rx) = mpsc::channel(entry_point_capacity);
         let (audit_tx, audit_rx) = mpsc::channel(4);
         let mut parametrized_senders = HashMap::default();
@@ -1264,9 +1221,8 @@ impl BufferingReingestor {
     async fn deliver(&self, user_id: u32) -> AckCompletion {
         let (acks, completion) = AckSet::root();
         self.broadcast
-            .broadcast(self.input_batch(user_id, acks.attached()))
-            .await
-            .expect("input should broadcast");
+            .publish(self.input_batch(user_id, acks.attached()))
+            .await;
         acks.ack_success();
         completion
     }
@@ -1294,9 +1250,8 @@ impl BufferingReingestor {
         let batch = RelayRecordBatch::from_messages(self.schema.clone(), messages)
             .expect("the input rows match the fixture schema");
         self.broadcast
-            .broadcast(batch)
-            .await
-            .expect("input should broadcast");
+            .publish(batch)
+            .await;
         acks.ack_success();
         completion
     }
@@ -2081,9 +2036,8 @@ async fn reingestor_force_and_shutdown_flush_buffered_routes() {
     let (first_acks, first_completion) = AckSet::root();
     let mut first_completion = Box::pin(first_completion.wait());
     broadcast
-        .broadcast(input_batch(1, first_acks.attached()))
-        .await
-        .expect("first input should broadcast");
+        .publish(input_batch(1, first_acks.attached()))
+        .await;
     first_acks.ack_success();
     wait_until_outputs_are_buffered(&clock_lifecycle, &output_counters, 1).await;
     assert!(
@@ -2153,9 +2107,8 @@ async fn reingestor_force_and_shutdown_flush_buffered_routes() {
     let (second_acks, second_completion) = AckSet::root();
     let mut second_completion = Box::pin(second_completion.wait());
     broadcast
-        .broadcast(input_batch(2, second_acks.attached()))
-        .await
-        .expect("second input should broadcast");
+        .publish(input_batch(2, second_acks.attached()))
+        .await;
     second_acks.ack_success();
     wait_until_outputs_are_buffered(&clock_lifecycle, &output_counters, 1).await;
     assert!(
@@ -2336,13 +2289,13 @@ async fn reingestor_output_without_an_entrypoint_fails_its_input_as_an_internal_
             reingestor_tasks: HashMap::default(),
             placement_tasks: HashMap::default(),
             relay_state_tasks: BTreeMap::default(),
-            relay_owner_tasks: BTreeMap::default(),
+            relay_unit_owners: BTreeMap::default(),
             tasks: Vec::new(),
         },
     );
     let (shutdown_tx, _) = watch::channel(false);
-    let broadcast = RelayBroadcast::with_capacity(nonzero_capacity(4));
-    let fan_in = RelayRuntimeFanIn::new(broadcast.new_receiver());
+    let broadcast = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
+    let fan_in = broadcast.new_reader();
     let plan = EntrypointTestDomain {
         relays: &["orders", "tenant_orders"],
         fields: &[
@@ -2397,9 +2350,8 @@ async fn reingestor_output_without_an_entrypoint_fails_its_input_as_an_internal_
     )
     .expect("input batch should build");
     broadcast
-        .broadcast(batch)
-        .await
-        .expect("the input should broadcast");
+        .publish(batch)
+        .await;
     acks.ack_success();
 
     let RuntimeEvent::Error(message) = timeout(Duration::from_secs(10), events.recv())

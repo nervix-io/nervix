@@ -120,7 +120,8 @@ impl FollowedPartition {
         }
     }
 
-    /// Let a removed branch's entry leave the view once its last part left.
+    /// Let what is left of `key`'s ended lifetimes go: the containers of its earlier ones, and a
+    /// removed branch's entry in the view once its last part left.
     pub(in crate::runtime) fn release_removed(&self, key: &BranchKey) {
         if let Some(service) = self.service() {
             service.release_removed(key);

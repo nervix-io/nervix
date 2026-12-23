@@ -82,7 +82,7 @@ async fn a_retired_transition_applies_the_batch_its_materialized_unit_parked() {
         .take()
         .expect("branch-local state should grant authoritative access");
     let read = state.read().clone();
-    let broadcast = RelayBroadcast::with_capacity(nonzero_capacity(2));
+    let broadcast = ReadersOnlyRelay::with_capacity(nonzero_capacity(2));
     let task = runtime.spawn_relay_state_task(
         &domain,
         RelayStateTaskSpec {
@@ -91,7 +91,7 @@ async fn a_retired_transition_applies_the_batch_its_materialized_unit_parked() {
             partitioning: partitioning(8),
             state,
             parametrizer: None,
-            receiver: RelayRuntimeFanIn::new(broadcast.new_receiver()),
+            receiver: broadcast.new_reader(),
             transition: Some(transition.clone()),
             parked_capacity: 2,
         },
@@ -109,7 +109,7 @@ async fn a_retired_transition_applies_the_batch_its_materialized_unit_parked() {
 
     let beta = string_branch_key("tenant", "beta");
     broadcast
-        .broadcast(
+        .publish(
             RelayRecordBatch::single(
                 schema.clone(),
                 beta.clone(),
@@ -119,8 +119,7 @@ async fn a_retired_transition_applies_the_batch_its_materialized_unit_parked() {
             )
             .expect("materialized batch should build"),
         )
-        .await
-        .expect("materialized batch should queue");
+        .await;
     // No unit of the previous count answers in this runtime, so the batch waits for the catalog
     // of the rows they hold, holding its work. It is the work of this unit, whose move waits for it.
     let counters = runtime.unit_quiesce_counters(
@@ -163,7 +162,7 @@ async fn a_retired_transition_applies_the_batch_its_materialized_unit_parked() {
 
 struct HolderFixture {
     task: RelayStateTask,
-    input: RelayBroadcast<RelayRecordBatch>,
+    input: ReadersOnlyRelay,
     read: MaterializedRelayStateRead,
     subject: PartitionClaimSubject,
     schema: Arc<CompiledSchema>,
@@ -203,16 +202,15 @@ fn gamma_batch(schema: &Arc<CompiledSchema>) -> RelayRecordBatch {
 impl HolderFixture {
     async fn submit_gamma(&self) {
         self.input
-            .broadcast(gamma_batch(&self.schema))
-            .await
-            .assured("the state task accepts the sibling row");
+            .publish(gamma_batch(&self.schema))
+            .await;
     }
 }
 
 struct PreparedHolder {
     domain: DomainName,
     spec: RelayStateTaskSpec,
-    input: RelayBroadcast<RelayRecordBatch>,
+    input: ReadersOnlyRelay,
     read: MaterializedRelayStateRead,
     subject: PartitionClaimSubject,
     schema: Arc<CompiledSchema>,
@@ -268,7 +266,7 @@ async fn prepare_holder(runtime: &Runtime, sibling_value: Option<i64>) -> Prepar
             .await
             .assured("the holder retains its sibling's starting row");
     }
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(2));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(2));
     let subject = PartitionClaimSubject {
         domain: domain.clone(),
         entity: NodeRef::new(ModelKind::Relay, &relay),
@@ -282,7 +280,7 @@ async fn prepare_holder(runtime: &Runtime, sibling_value: Option<i64>) -> Prepar
         partitioning: transition.current,
         state,
         parametrizer: Some(named("by_tenant")),
-        receiver: RelayRuntimeFanIn::new(input.new_receiver()),
+        receiver: input.new_reader(),
         transition: Some(transition),
         parked_capacity: 2,
     };
@@ -486,7 +484,7 @@ async fn a_materialized_unit_deletes_the_row_of_the_branch_its_partition_removes
         .take()
         .assured("the unit can update the relay rows");
     let read = state.read().clone();
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(2));
+    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(2));
     let task = runtime.spawn_relay_state_task(
         &domain,
         RelayStateTaskSpec {
@@ -495,14 +493,14 @@ async fn a_materialized_unit_deletes_the_row_of_the_branch_its_partition_removes
             partitioning: RelayPartitioning::Whole,
             state,
             parametrizer: Some(named("by_tenant")),
-            receiver: RelayRuntimeFanIn::new(input.new_receiver()),
+            receiver: input.new_reader(),
             transition: None,
             parked_capacity: 2,
         },
     );
     for (key, value) in [(&acme, 1), (&beta, 2)] {
         input
-            .broadcast(
+            .publish(
                 RelayRecordBatch::single(
                     schema.clone(),
                     key.clone(),
@@ -511,8 +509,7 @@ async fn a_materialized_unit_deletes_the_row_of_the_branch_its_partition_removes
                 )
                 .assured("the row builds"),
             )
-            .await
-            .assured("the state task takes the row");
+            .await;
     }
     until_rows(&runtime, || {
         read.record(&acme).is_some() && read.record(&beta).is_some()

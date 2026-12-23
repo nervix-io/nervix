@@ -1,36 +1,36 @@
-//! Native relay-channel incarnation and routing-fence regressions.
+//! Regressions of a batch's way to another node, and of what a drop and a drain count.
 //!
 //! Layer: test harness, outside the product layer order.
 //!
-//! - **Owns.** Exact channel retirement, idle rotation and routing-fence regression cases.
+//! - **Owns.** When the way to a relay's owner or to its readers on another node ends and when it goes
+//!   on, the identities of the delivery channels, and which of a relay's partitions a batch counts
+//!   for.
 //! - **Depends on.** The production relay boundary and its shared test helpers.
 //! - **Must not know.** Connector drivers, guest state or application transactions.
 
-use super::*;
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "owns the test harness boundary declared above")
+)]
 
+use ahash::HashSet;
+use futures_util::FutureExt as _;
+use nervix_models::NodeUnitRef;
+
+use super::*;
+use crate::runtime::relay_unit::RemoteRoute;
+
+/// A drop reports each message its relay still held, once. What a reader took is the reader's by
+/// then, and what a reader dropped in the same change left unread is the relay's.
 #[nervix_primitives::test]
 async fn relay_drop_counts_the_copy_a_consumer_leaves_in_the_queue() {
-    let services = test_relay_boundary_services();
-    let mut attached = services.add_local_runtime_consumer(AckMode::Attached);
-    let mut detached = services.add_local_runtime_consumer(AckMode::Detached);
-    let mut batch = quiesce_test_batch();
-    let hold = RelayHeldMessages::admit_local(
-        services.fanout.held_messages(),
-        batch.message_count(),
-        batch.held_bytes(),
-    )
-    .expect("the relay is active");
-    let expected = hold
-        .first()
-        .span(batch.message_count())
-        .expect("the batch range fits");
-    batch.relay_hold = Some(hold);
-    services
-        .dispatch_local_runtime_consumers(RuntimeConsumerDispatch::Owner, Unit::SINGLE, &batch)
+    let relay = RelayUnderTest::with_places(NonZeroUsize::MIN);
+    let mut attached = relay.reader("attached", AckMode::Attached);
+    let mut detached = relay.reader("detached", AckMode::Detached);
+    relay
+        .send(&quiesce_test_batch())
         .await
         .expect("both runtime consumers have room");
-    batch.ack_success();
-    drop(batch);
 
     let taken = attached
         .recv()
@@ -38,160 +38,175 @@ async fn relay_drop_counts_the_copy_a_consumer_leaves_in_the_queue() {
         .expect("the attached consumer takes its copy");
     taken.ack_success();
     assert!(taken.relay_hold.is_none(), "a consumer owns what it took");
-    services.fanout.held_messages().capture_departures();
-    let discarded = detached.depart_releasing();
+    let held = relay.services.fanout.held_messages();
+    held.capture_departures();
+    assert!(
+        detached.depart_releasing().is_empty(),
+        "the dropped relay reports the batch, so the consumer does not"
+    );
+    let discarded = held.discard();
     assert_eq!(discarded.len(), 1);
-    assert!(discarded[0].relay_hold.is_none());
-    assert_eq!(services.fanout.held_messages().discard(), [expected]);
+    assert_eq!(discarded[0].message_count(), Some(1));
 }
 
+/// A forced recovery ends the way to the owner a relay lost, and what is on it, before it installs
+/// the new owner. Until then no sender finds an owner. The way to an owner that stays goes on.
 #[rstest::rstest]
-#[case(false)]
-#[case(true)]
-fn forced_routing_fence_ends_changed_channels_until_publication(#[case] move_owner: bool) {
-    let owner = named::<ClusterNodeName>("node-1");
-    let consumers = vec![RemoteRuntimeConsumer {
-        node_id: named("node-3"),
-        relay: named("events"),
-        mode: Some(AckMode::Attached),
-        unit_modes: BTreeMap::new(),
-    }];
-    let services = RelayBoundaryServices::new(
-        RelayBoundaryFanout::direct_with_capacity(NonZeroUsize::MIN),
-        0,
-        0,
-        consumers.clone(),
-        None,
-        RelayPartitioning::Whole,
-        Arc::new(crate::runtime_ack::AckRootTracker::default()),
+#[case::the_owner_stays(false)]
+#[case::the_owner_is_lost(true)]
+fn a_forced_recovery_ends_only_the_way_to_a_lost_owner(#[case] lost: bool) {
+    let services = test_relay_boundary_services();
+    services.replace_owner_routes(
+        &RelayOwnerRoutes::single(named("node-2")),
+        RouteChange::Planned,
     );
-    services.replace_owner_routes(RelayOwnerRoutes::single(owner.clone()));
-    let retained = services.ingress_slot(&None, Unit::SINGLE);
-    services.fence_routing_change(&RelayOwnerRoutes::single(owner.clone()), &consumers);
-    assert!(!retained.cancellation().is_cancelled());
+    let unit = services
+        .unit(Unit::SINGLE)
+        .expect("an unparametrized relay is one unit");
+    let bound = services
+        .bind_part(&None, None)
+        .expect("an unparametrized relay has its part");
+    let former = bound.part().ingress(&unit.owner_route());
+    let recovered =
+        RelayOwnerRoutes::single(named(if lost { "node-3" } else { "node-2" }));
 
-    let destination = if move_owner { named("node-2") } else { owner };
-    let destinations = if move_owner { consumers } else { Vec::new() };
-    services.fence_routing_change(
-        &RelayOwnerRoutes::single(destination.clone()),
-        &destinations,
-    );
-    assert!(retained.cancellation().is_cancelled());
-    assert!(single_ingress_cancelled(&services, &None));
-    let appearing = string_branch_key("tenant", "beta");
-    assert!(single_ingress_cancelled(&services, &appearing));
+    services.end_lost_owner_routes(&recovered);
+    assert_eq!(former.cancellation().is_cancelled(), lost);
+    assert_eq!(former.route_withdrawn().now_or_never().is_some(), lost);
+    assert_eq!(services.owner_of(Unit::SINGLE).is_none(), lost);
 
-    services.replace_owner_routes(RelayOwnerRoutes::single(destination));
-    services.replace_remote_runtime_consumers(destinations);
-    assert!(!single_ingress_cancelled(&services, &None));
-    assert!(!single_ingress_cancelled(&services, &appearing));
-    assert!(retained.cancellation().is_cancelled());
+    services.replace_owner_routes(&recovered, RouteChange::Planned);
+    let way = bound.part().ingress(&unit.owner_route());
+    assert!(!way.cancellation().is_cancelled());
+    assert_eq!(StdArc::ptr_eq(&way, &former), !lost);
 }
 
-#[test]
-fn a_forced_fence_withdraws_only_the_consumer_route_it_removes() {
-    use futures_util::FutureExt as _;
+/// A relay `events` and the graph nodes that read it on other cluster nodes.
+struct EventsRelay {
+    services: Arc<RelayBoundaryServices>,
+}
 
-    let consumer = |node: &str, mode: AckMode| RemoteRuntimeConsumer {
-        node_id: named(node),
-        relay: named("events"),
-        mode: Some(mode),
-        unit_modes: BTreeMap::new(),
+impl EventsRelay {
+    async fn read_by(readers: &[(&str, &str, AckMode)]) -> Self {
+        let events = Self {
+            services: test_relay_boundary_services(),
+        };
+        events.replace(readers, RouteChange::Planned).await;
+        events
+    }
+
+    /// Installs `readers`, each with its cluster node, its name and its mode.
+    async fn replace(&self, readers: &[(&str, &str, AckMode)], change: RouteChange) {
+        let mut consumers = RemoteRuntimeConsumers::default();
+        for (node, reader, mode) in readers {
+            consumers.add(
+                Some(&named(node)),
+                &test_reader(reader),
+                *mode,
+                ReadUnits::Every,
+            );
+        }
+        self.services
+            .replace_remote_runtime_consumers(
+                &domain("default"),
+                &named("events"),
+                &consumers,
+                change,
+            )
+            .await;
+    }
+
+    fn route_to(&self, node: &str) -> Option<Arc<RemoteRoute>> {
+        self.services
+            .unit(Unit::SINGLE)
+            .expect("an unparametrized relay is one unit")
+            .remote_readers()
+            .routes()
+            .find(|route| *route.target() == named(node))
+            .cloned()
+    }
+}
+
+/// A change of a relay's readers withdraws the way to a node that lost one, with the batches on it,
+/// because each may name the reader that left. A node whose readers stay keeps its way, although
+/// one of them answers differently from now on or another joins it.
+#[nervix_primitives::test]
+async fn a_change_of_readers_withdraws_only_the_way_to_a_node_that_lost_one() {
+    let events = EventsRelay::read_by(&[
+        ("node-2", "audit", AckMode::Attached),
+        ("node-3", "billing", AckMode::Attached),
+        ("node-4", "search", AckMode::Attached),
+        ("node-4", "archive", AckMode::Attached),
+    ])
+    .await;
+    let way_to = |node: &str| {
+        let route = events.route_to(node).expect("a reader runs there");
+        (route.slot(), route)
     };
-    let installed = vec![
-        consumer("node-2", AckMode::Attached),
-        consumer("node-3", AckMode::Attached),
-    ];
-    let services = RelayBoundaryServices::new(
-        RelayBoundaryFanout::direct_with_capacity(NonZeroUsize::MIN),
-        0,
-        0,
-        installed,
-        None,
-        RelayPartitioning::Whole,
-        Arc::new(crate::runtime_ack::AckRootTracker::default()),
-    );
-    let owners = RelayOwnerRoutes::single(named("node-1"));
-    services.replace_owner_routes(owners.clone());
-    let ingress = services.ingress_slot(&None, Unit::SINGLE);
-    let channel = |node: &str| {
-        services.outbound_slot(
-            &named(node),
-            &named("events"),
-            RelayPayloadKind::Routed,
-            &None,
-            Unit::SINGLE,
+    let (to_audit, _) = way_to("node-2");
+    let (to_billing, _) = way_to("node-3");
+    let (to_search, _) = way_to("node-4");
+
+    events
+        .replace(
+            &[
+                ("node-3", "billing", AckMode::Detached),
+                ("node-3", "audit", AckMode::Detached),
+                ("node-4", "search", AckMode::Attached),
+            ],
+            RouteChange::Forced,
         )
-    };
-    let removed = channel("node-2");
-    let staying = channel("node-3");
-    let destinations = vec![consumer("node-3", AckMode::Detached)];
+        .await;
 
-    services.fence_routing_change(&owners, &destinations);
-
-    assert!(removed.cancellation().is_cancelled());
-    assert!(staying.cancellation().is_cancelled());
-    assert!(removed.route_withdrawn().now_or_never().is_some());
-    assert!(staying.route_withdrawn().now_or_never().is_none());
-    assert!(ingress.route_withdrawn().now_or_never().is_none());
-
-    services.replace_remote_runtime_consumers(destinations);
-    let successor = channel("node-3");
-    assert!(!successor.cancellation().is_cancelled());
-    assert!(successor.route_withdrawn().now_or_never().is_none());
+    for left in [&to_audit, &to_search] {
+        assert!(left.cancellation().is_cancelled());
+        assert!(left.route_withdrawn().now_or_never().is_some());
+    }
+    assert!(!to_billing.cancellation().is_cancelled());
+    assert!(to_billing.route_withdrawn().now_or_never().is_none());
+    assert!(events.route_to("node-2").is_none());
+    let (_, billing) = way_to("node-3");
+    assert_eq!(billing.mode(), AckMode::Detached);
+    assert_eq!(billing.readers().len(), 2);
+    let (next_to_search, _) = way_to("node-4");
+    assert!(!next_to_search.cancellation().is_cancelled());
 }
 
-/// A drop withdraws the destinations it destroyed without a new routing generation, so the
-/// channels of what stays keep their lifetime. Only a withdrawal is installed: a destination it
-/// would add, or one it would make attached, waits for the schedule application that fences it.
-#[test]
-fn a_drop_withdraws_destinations_without_ending_the_channels_that_stay() {
-    let attached = |node: &str| RemoteRuntimeConsumer {
-        node_id: named(node),
-        relay: named("events"),
-        mode: Some(AckMode::Attached),
-        unit_modes: BTreeMap::new(),
-    };
-    let detached = |node: &str| RemoteRuntimeConsumer {
-        mode: Some(AckMode::Detached),
-        ..attached(node)
-    };
-    let installed = vec![attached("node-2"), attached("node-3"), detached("node-4")];
-    let services = RelayBoundaryServices::new(
-        RelayBoundaryFanout::direct_with_capacity(NonZeroUsize::MIN),
-        0,
-        0,
-        installed.clone(),
-        None,
-        RelayPartitioning::Whole,
-        Arc::new(crate::runtime_ack::AckRootTracker::default()),
-    );
-    services.replace_owner_routes(RelayOwnerRoutes::single(named("node-1")));
-    let ingress = services.ingress_slot(&None, Unit::SINGLE);
-    let staying = services.outbound_slot(
-        &named("node-2"),
-        &named("events"),
-        RelayPayloadKind::Routed,
-        &None,
-        Unit::SINGLE,
-    );
+/// A drop takes the readers it destroyed out of the relay's ways and leaves what is under way alone,
+/// also to a node that has no reader left: that node counts the share of a dropped reader as done.
+#[nervix_primitives::test]
+async fn a_drop_withdraws_readers_without_ending_what_is_on_its_way() {
+    let events = EventsRelay::read_by(&[
+        ("node-2", "audit", AckMode::Attached),
+        ("node-2", "billing", AckMode::Detached),
+        ("node-3", "audit", AckMode::Attached),
+        ("node-4", "billing", AckMode::Detached),
+    ])
+    .await;
+    let ways = ["node-2", "node-3", "node-4"].map(|node| {
+        events
+            .route_to(node)
+            .expect("a reader runs there")
+            .slot()
+    });
+    let mut dropped = HashSet::default();
+    dropped.insert(test_reader("audit"));
 
-    services.withdraw_dropped_remote_runtime_consumers(vec![
-        attached("node-2"),
-        attached("node-3"),
-        detached("node-4"),
-        attached("node-5"),
-    ]);
-    assert_eq!(*services.remote_runtime_consumers.load_full(), installed);
-    services
-        .withdraw_dropped_remote_runtime_consumers(vec![attached("node-2"), attached("node-4")]);
-    assert_eq!(*services.remote_runtime_consumers.load_full(), installed);
+    events
+        .services
+        .withdraw_dropped_remote_runtime_consumers(&dropped);
 
-    let remaining = vec![detached("node-2"), detached("node-4")];
-    services.withdraw_dropped_remote_runtime_consumers(remaining.clone());
-    assert_eq!(*services.remote_runtime_consumers.load_full(), remaining);
-    assert!(!ingress.cancellation().is_cancelled());
-    assert!(!staying.cancellation().is_cancelled());
+    let kept = events
+        .route_to("node-2")
+        .expect("another reader still runs there");
+    assert_eq!(kept.mode(), AckMode::Detached);
+    assert_eq!(kept.readers().len(), 1);
+    assert!(events.route_to("node-3").is_none());
+    assert!(events.route_to("node-4").is_some());
+    for way in &ways {
+        assert!(!way.cancellation().is_cancelled());
+        assert!(way.route_withdrawn().now_or_never().is_none());
+    }
 }
 
 #[test]
@@ -312,68 +327,56 @@ fn indeterminate_delivery_reopens_with_a_fresh_channel_incarnation() {
     assert_eq!(retry.sequence, 0);
 }
 
-#[test]
-fn branch_eviction_cancels_and_reopens_relay_channel_generations() {
-    let services = test_relay_boundary_services();
-    let node = ClusterNodeName::parse("node-2").expect("valid node name");
-    let relay = RelayName::parse("notifications").expect("valid relay name");
-    let branch = string_branch_key("tenant", "acme");
-    let ingress = services.ingress_slot(&branch, Unit::SINGLE);
-    let outbound = services.outbound_slot(
-        &node,
-        &relay,
-        RelayPayloadKind::Routed,
-        &branch,
-        Unit::SINGLE,
-    );
-    let first_delivery = outbound.next_delivery();
-
-    services.remove_branch_slots(&branch);
-
-    assert!(ingress.cancellation().is_cancelled());
-    assert!(outbound.cancellation().is_cancelled());
-    let reopened = services.outbound_slot(
-        &node,
-        &relay,
-        RelayPayloadKind::Routed,
-        &branch,
-        Unit::SINGLE,
-    );
-    let reopened_delivery = reopened.next_delivery();
-    assert!(!reopened.cancellation().is_cancelled());
-    assert_ne!(
-        first_delivery.channel_incarnation,
-        reopened_delivery.channel_incarnation
-    );
-    assert_eq!(reopened_delivery.sequence, 0);
-}
-
+/// Each partition of a relay counts what its own part and readers hold, so a move of one partition
+/// waits for nobody else's batches. The whole relay counts every reader's.
 #[nervix_primitives::test]
-async fn partition_drains_count_their_own_transit_and_queues_while_the_domain_keeps_the_aggregate()
-{
+async fn partition_drains_count_their_own_batches_while_the_domain_keeps_the_aggregate() {
     let runtime = Runtime::default();
     let domain = domain("default");
+    install_unpaced_test_domain(&runtime, &domain);
     let relay = named::<RelayName>("orders");
     let partitioning = RelayPartitioning::of_partitions(
         nervix_models::ResolvedParametrizerPartitions::Direct(nonzero!(2u16)),
     );
-    let services = RelayBoundaryServices::new(
-        RelayBoundaryFanout::branch_collapse_with_capacity(nonzero!(2usize)),
-        0,
-        0,
-        Vec::new(),
-        None,
+    let key = string_branch_key("tenant", "acme");
+    let own = partitioning
+        .unit_of(&key)
+        .expect("the key names a relay unit");
+    let [other] = [Unit::partition(0), Unit::partition(1)]
+        .into_iter()
+        .filter(|unit| *unit != own)
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("one of the two partitions is not the key's");
+    };
+    let _partition = runtime.install_test_branch_partition(
+        &domain,
+        &followed_parametrizer(),
+        own,
+        named("node-1"),
+        [(key.clone().expect("a concrete key"), 1)],
+    );
+    let services = test_partitioned_services_of(
+        RelayBoundaryFanout::parametrized_with_capacity(
+            &runtime,
+            &domain,
+            &followed_parametrizer(),
+            &relay,
+            NonZeroUsize::MIN,
+        ),
         partitioning,
-        Arc::new(crate::runtime_ack::AckRootTracker::default()),
     );
     runtime.inner.relay_boundary_fanouts.insert(
         DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, relay.clone()),
         services.fanout.clone(),
     );
-    let first = Unit::partition(0);
-    let second = Unit::partition(1);
-    let (mut receiver, _buffer) =
-        services.activate_owner_buffer(second, relay_metrics(&runtime, &domain, &relay));
+    let mut common = services
+        .fanout
+        .register_reader(&test_reader("common"), AckMode::Detached);
+    let mut scoped =
+        services
+            .fanout
+            .register_unit_reader(&test_reader("scoped"), AckMode::Detached, own);
     let status = |unit| {
         runtime.entity_drain_status(
             &domain,
@@ -385,44 +388,32 @@ async fn partition_drains_count_their_own_transit_and_queues_while_the_domain_ke
             EntityGatePurpose::OwnershipHandoff,
         )
     };
-    services
-        .enqueue_owner_batch(&quiesce_test_batch(), second)
-        .await
-        .assured("the owner buffer admits one batch");
-    assert!(status(first).is_drained());
-    assert_eq!(status(second).buffered_relay_batches, 1);
-    assert_eq!(services.fanout.outstanding_work_len(), 1);
-    assert!(matches!(receiver.try_recv(), RelayTryRecv::Batch(_)));
-    let completion = services.begin_owner_batch_completion(second);
-    assert_eq!(
-        status(second).buffered_relay_batches,
-        1,
-        "dequeue never hides a batch still being handed on"
-    );
-    drop(completion);
-    assert!(status(second).is_drained());
-    assert_eq!(services.fanout.outstanding_work_len(), 0);
+    let batch = RelayRecordBatch::single(
+        test_schema(&[("value", ParseAsType::I64)]),
+        key,
+        test_runtime_row([("value".to_string(), RuntimeValue::I64(1))]),
+        AckSet::empty(),
+    )
+    .expect("the fixture batch builds");
 
-    let _common = services.add_local_runtime_consumer(AckMode::Detached);
-    let mut scoped = services.add_local_unit_runtime_consumer(AckMode::Detached, second);
-    services
-        .dispatch_local_runtime_consumers(
-            RuntimeConsumerDispatch::Owner,
-            second,
-            &quiesce_test_batch(),
-        )
+    runtime
+        .ingest_stream_boundary_message(&domain, &relay, &services, &batch)
         .await
-        .assured("the second partition reaches its own and common consumers");
-    assert!(status(first).is_drained());
-    assert_eq!(status(second).buffered_relay_batches, 1);
+        .expect("the branch has room for one batch");
+
+    assert!(status(other).is_drained());
+    assert_eq!(status(own).buffered_relay_batches, 1);
+    assert_eq!(services.fanout.outstanding_work_len(), 2);
     assert!(matches!(scoped.try_recv(), RelayTryRecv::Batch(_)));
     assert!(
-        status(second).is_drained(),
-        "a common consumer keeps its own lifecycle"
+        status(own).is_drained(),
+        "a reader of the whole relay keeps its own lifecycle"
     );
     assert_eq!(
         services.fanout.outstanding_work_len(),
         1,
-        "the whole-domain drain still sees the common consumer's batch"
+        "the whole-domain drain still sees the common reader's batch"
     );
+    assert!(matches!(common.try_recv(), RelayTryRecv::Batch(_)));
+    assert_eq!(services.fanout.outstanding_work_len(), 0);
 }

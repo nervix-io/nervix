@@ -317,6 +317,7 @@ impl Runtime {
         // has ended, and a restore starts each of them again.
         let mut stop_failure = None;
         for task in previous_state_task {
+            nervix_primitives::task::consume_budget().await;
             let owner = NodeUnitRef::new(entity.clone(), task.unit);
             let stopped = task.stop(self.graceful_task_stop()).await;
             journal.step(step).record_state_task_stopped(owner.unit);
@@ -908,6 +909,7 @@ impl Runtime {
                 let previous_plan = execution.routing.processor_plans.get(&owner).cloned();
                 (old_task, previous_plan)
             };
+            #[cfg(feature = "testing")]
             let had_old_task = old_task.is_some();
             if let Some(old_task) = old_task {
                 journal.step(step).record_previous(previous_plan);

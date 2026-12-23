@@ -1790,7 +1790,7 @@ mod tests {
                     reingestor_tasks: HashMap::default(),
                     placement_tasks: HashMap::default(),
                     relay_state_tasks: BTreeMap::default(),
-                    relay_owner_tasks: BTreeMap::default(),
+                    relay_unit_owners: BTreeMap::default(),
                     tasks: Vec::new(),
                 },
             );
