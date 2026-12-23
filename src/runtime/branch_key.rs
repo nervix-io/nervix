@@ -953,9 +953,15 @@ pub(crate) struct BranchScope(Option<BranchKeyFingerprint>);
 impl From<&Option<BranchKey>> for BranchScope {
     fn from(key: &Option<BranchKey>) -> Self {
         match key {
-            Some(key) => Self(Some(key.fingerprint())),
+            Some(key) => Self::from(key),
             None => Self(None),
         }
+    }
+}
+
+impl From<&BranchKey> for BranchScope {
+    fn from(key: &BranchKey) -> Self {
+        Self(Some(key.fingerprint()))
     }
 }
 

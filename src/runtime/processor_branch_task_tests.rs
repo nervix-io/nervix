@@ -540,6 +540,7 @@ async fn a_branch_built_for_a_first_batch_follows_its_units_held_row_ordering() 
         .bind_domain_clock(&domain)
         .expect("the fixture installs a running unpaced clock");
     let (unit, held_rows) = watch::channel(HeldRowOrdering::Continues);
+    let (_domain, stop) = watch::channel(false);
     let batch = RelayRecordBatch::from_messages(
         schema,
         vec![RelayMessage {
@@ -557,6 +558,7 @@ async fn a_branch_built_for_a_first_batch_follows_its_units_held_row_ordering() 
             template: &template,
             domain_clock: &domain_clock,
             held_rows: &held_rows,
+            stop: &stop,
         },
         &mut instances,
         named("orders"),
@@ -595,6 +597,7 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
     let domain_clock = runtime
         .bind_domain_clock(&domain)
         .expect("the fixture installs a running unpaced clock");
+    let (_domain, stop) = watch::channel(false);
     let dequeued_work = || {
         NodeQuiesceWorkGuard::begin(runtime.node_quiesce_counters(
             &domain,
@@ -620,6 +623,7 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
             template: &template,
             domain_clock: &domain_clock,
             held_rows: &continuing_held_rows(),
+            stop: &stop,
         },
         &mut instances,
         named("orders"),
@@ -638,6 +642,7 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
             template: &template,
             domain_clock: &domain_clock,
             held_rows: &continuing_held_rows(),
+            stop: &stop,
         },
         &mut instances,
         named("orders"),
@@ -659,6 +664,7 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
             template: &template,
             domain_clock: &domain_clock,
             held_rows: &continuing_held_rows(),
+            stop: &stop,
         },
         &mut instances,
         named("orders"),
@@ -710,6 +716,7 @@ async fn an_unparametrized_processor_offers_its_lifecycle_as_its_branch_appears(
     let domain_clock = runtime
         .bind_domain_clock(&domain)
         .expect("the fixture installs a running unpaced clock");
+    let (_domain, stop) = watch::channel(false);
     let first_record = RelayRecordBatch::from_messages(
         schema,
         vec![RelayMessage {
@@ -727,6 +734,7 @@ async fn an_unparametrized_processor_offers_its_lifecycle_as_its_branch_appears(
             template: &template,
             domain_clock: &domain_clock,
             held_rows: &continuing_held_rows(),
+            stop: &stop,
         },
         &mut instances,
         named("orders"),
@@ -786,6 +794,7 @@ async fn processor_dispatch_hands_dequeued_work_into_branch_mailbox() {
     ));
     let counters =
         runtime.node_quiesce_counters(&domain, NodeRef::new(ModelKind::Junction, &processor));
+    let (_domain, stop) = watch::channel(false);
     let (input_tx, mut input_rx) = mpsc::channel(1);
     let (commands, _command_rx) = mpsc::channel(1);
     let task = nervix_primitives::task::spawn(std::future::pending::<()>());
@@ -812,6 +821,7 @@ async fn processor_dispatch_hands_dequeued_work_into_branch_mailbox() {
                 .bind_domain_clock(&domain)
                 .expect("the fixture installs a running unpaced clock"),
             held_rows: &continuing_held_rows(),
+            stop: &stop,
         },
         &mut instances,
         input_relay.clone(),
@@ -857,6 +867,7 @@ async fn accepted_processor_input_records_branch_activity_at_its_own_domain_time
     ));
     let counters =
         runtime.node_quiesce_counters(&domain, NodeRef::new(ModelKind::Junction, &processor));
+    let (_domain, stop) = watch::channel(false);
     let (input_tx, mut input_rx) = mpsc::channel(1);
     let (commands, _command_rx) = mpsc::channel(1);
     let task = nervix_primitives::task::spawn(std::future::pending::<()>());
@@ -891,6 +902,7 @@ async fn accepted_processor_input_records_branch_activity_at_its_own_domain_time
             template: &template,
             domain_clock: &domain_clock,
             held_rows: &continuing_held_rows(),
+            stop: &stop,
         },
         &mut instances,
         input_relay.clone(),
