@@ -237,7 +237,7 @@ fn arriving_poll(
 
 /// The intake of a paced ingestor whose codec reads each answer value by value, with each value
 /// bounded by `size`.
-fn arriving_intake(size: &str) -> IngestorIntakePolicy {
+pub(super) fn arriving_intake(size: &str) -> IngestorIntakePolicy {
     PACED_INTAKE.bounding_values(Some(ValueLimit {
         clause: nervix_models::HTTP_MAX_BODY_SIZE_CLAUSE,
         size: size
@@ -440,7 +440,7 @@ impl nervix_connector::IngestorPollBody for HandedBody {
 }
 
 /// One poll whose answer arrives in the parts the test sends on `parts`.
-fn handed_poll(
+pub(super) fn handed_poll(
     parts: nervix_primitives::sync::mpsc::UnboundedReceiver<&'static [u8]>,
 ) -> IngestorPoll {
     IngestorPoll {

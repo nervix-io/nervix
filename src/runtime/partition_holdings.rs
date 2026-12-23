@@ -646,9 +646,7 @@ impl Runtime {
             return None;
         }
         let mut keys = Vec::new();
-        let frame_bytes =
-            <PartitionTransitionRequest as nervix_interconnect::InterconnectRequest>::CLASS
-                .payload_limit(self.executor());
+        let frame_bytes = PartitionTransitionRequest::CLASS.payload_limit(self.executor());
         let mut budget = super::branch_key::BranchKeyPageBudget::new(
             frame_bytes,
             std::mem::size_of::<PartitionCatalogKey>(),
@@ -682,7 +680,7 @@ impl Runtime {
 }
 
 impl Runtime {
-    /// Answers one partition-transition request a claimant or an observer sent this node.
+    /// Answers one partition-transition request a claimant sent this node.
     pub(crate) async fn answer_partition_transition(
         &self,
         request: PartitionTransitionRequest,
@@ -720,13 +718,6 @@ impl Runtime {
                     }),
                 ))
             }
-            PartitionTransitionRequest::Holdings {
-                domain,
-                parametrizer,
-                epoch,
-            } => Ok(PartitionTransitionAnswer::Holdings(
-                self.partition_transition_holdings(&domain, &parametrizer, epoch),
-            )),
             PartitionTransitionRequest::CatalogShard { subject, after } => {
                 let holder = DomainNodeUnitRef::new(
                     DomainNodeRef::node_in(
@@ -736,9 +727,7 @@ impl Runtime {
                     ),
                     subject.holder,
                 );
-                let bytes =
-                    <PartitionTransitionRequest as nervix_interconnect::InterconnectRequest>::CLASS
-                        .payload_limit(self.executor());
+                let bytes = PartitionTransitionRequest::CLASS.payload_limit(self.executor());
                 let page = super::branch_key::BranchKeyPageBudget::new(
                     bytes,
                     std::mem::size_of::<PartitionCatalogKey>(),
