@@ -298,7 +298,8 @@ connection, retry and deadline limits.
   binds a text field with `ENCODE field AS ISO8601`, or an integer or float field (AVRO `long` or
   `double`, never `int` or `float`) with `NANOS`, `MICROS`, `MILLIS` or `SECONDS`, the last three
   with an optional `ROUND`, `CEIL` or `FLOOR`. A JAQ or protobuf codec sees a `DURATION` as ISO 8601
-  text.
+  text. No wire type binds a `DECIMAL` yet: a codec whose internal schema holds one, alone or as a
+  list element, is refused, and a decimal travels only as a client endpoint's Arrow column.
 - AVRO arrays declare their item type, `array<item>`, nested exactly as deep as the internal
   `ARRAY`/`VEC` layers, and the item binds the innermost element as a scalar field would. JSON and
   CBOR arrays stay bare; a `DATETIME` element in any format, a `BYTES` element carried as text and

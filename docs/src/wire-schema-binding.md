@@ -109,6 +109,7 @@ reads for lists.
 | `DATETIME` | `string` under `RFC3339` | `text` under `RFC3339` | `string` under `RFC3339` |
 | `BYTES` | `string` under `BASE64` | `bytes`, no rule | `bytes`, no rule; `string` under `BASE64` |
 | `DURATION` | `string` under `ISO8601`; `integer` or `number` under `NANOS`, `MICROS`, `MILLIS` or `SECONDS` | `text` under `ISO8601`; `integer` or `float` under `NANOS`, `MICROS`, `MILLIS` or `SECONDS` | `string` under `ISO8601`; `long` or `double` under `NANOS`, `MICROS`, `MILLIS` or `SECONDS` |
+| `DECIMAL<p, s>` | none | none | none |
 | `ARRAY` and `VEC`, any nesting | `array` | `array` | `array<item>` nested exactly as deep, with `item` binding the innermost element by this table |
 
 JSON and CBOR `integer` bind every integer width, and the decoder checks each value against the
@@ -121,8 +122,14 @@ count of nanoseconds, so it binds the text type of each format under `ISO8601` a
 the float type under a unit rule, and in AVRO only the 64-bit ones, `long` and `double`: `int` and
 `float` would narrow it.
 
-Validation reports a refusal as `RegistryError::IncompatibleSchema`, naming the codec and the
-field, with one of four typed reasons:
+No wire type binds a `DECIMAL` yet, alone or as a list element, and no JAQ or protobuf program's
+JSON view shows one: a codec whose internal schema holds one is refused before any binding is
+checked, with `RegistryError::CodecDecimalField` naming the codec and the field, `codec 'quotes'
+in domain 'trading' cannot carry DECIMAL field 'price': no codec reads or writes a DECIMAL`. The
+Arrow decimal column a client ingestor submits and a client emitter delivers carries it instead.
+
+Validation reports any other refusal as `RegistryError::IncompatibleSchema`, naming the codec and
+the field, with one of four typed reasons:
 
 - `Type`: the wire type holds another kind of value than the internal type.
 - `Depth`: an AVRO array nests to another depth than the internal `ARRAY` and `VEC` levels.

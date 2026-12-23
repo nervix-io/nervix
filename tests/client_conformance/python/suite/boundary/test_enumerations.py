@@ -124,6 +124,7 @@ STABLE_VALUES: tuple[tuple[SupportsInt, int], ...] = (
     (nx.FieldType.FIXED_LIST, 15),
     (nx.FieldType.LIST, 16),
     (nx.FieldType.DURATION, 17),
+    (nx.FieldType.DECIMAL, 18),
     (nx.Part.ROWS, 1),
     (nx.Part.BRANCH_KEY, 2),
     (nx.ClockEventKind.STATE, 1),

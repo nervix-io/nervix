@@ -1837,6 +1837,9 @@ fn type_name(ty: &ParseAsType) -> String {
         ParseAsType::Bytes => "BYTES".to_string(),
         ParseAsType::Datetime => "DATETIME".to_string(),
         ParseAsType::Duration => "DURATION".to_string(),
+        ParseAsType::Decimal(decimal) => {
+            format!("DECIMAL<{},{}>", decimal.precision(), decimal.scale())
+        }
         ParseAsType::Array { element, len } => format!("FIXED_LIST<{},{len}>", type_name(element)),
         ParseAsType::Vec { element } => format!("LIST<{}>", type_name(element)),
     }
@@ -1879,6 +1882,7 @@ fn render_cell(cell: CellView<'_>) -> String {
         CellView::Bytes(value) => format!("bytes:{}", hex(value)),
         CellView::Datetime(value) => format!("datetime:{}", value.unix_nanos()),
         CellView::Duration(value) => format!("duration:{}", value.nanoseconds()),
+        CellView::Decimal(value) => format!("decimal:{}", hex(value.unscaled_bytes())),
         CellView::List(elements) => {
             let elements: Vec<String> = elements.iter().map(render_cell).collect();
             format!("list[{}]", elements.join(","))

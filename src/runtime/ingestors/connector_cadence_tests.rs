@@ -4,8 +4,8 @@
 //! Layer: test harness.
 //! - **Owns.** The connector double whose suspension takes time and whose held transport cannot be
 //!   serviced, and the tests of each failure's wait on a declared policy and on the node's reconnect
-//!   policy, of what resets the cadence, of the instant a shown wait starts and of the failure a
-//!   batch is retried after.
+//!   policy, of what resets the cadence, of the instant a shown wait starts, of the failure a batch
+//!   is retried after and of the flush of what a failed intake left in the open group.
 //! - **Depends on.** The production ingestor loops and host, the fake connector, the host double of
 //!   the loop tests, the hold double of the held-transport tests and the runtime's paused clock.
 //! - **Must not know.** A connector driver, registry validation or placement computation.
@@ -551,7 +551,15 @@ async fn run_paced(
     observations: Arc<Mutex<IngestorLoopObservations>>,
     cadence: BeatCadence,
 ) -> Vec<(ConnectorOutcome, Duration)> {
-    let host = FakeHost::running(observations);
+    run_paced_on(FakeHost::running(observations), connector, cadence).await
+}
+
+/// Runs the paced loop of `host` as [`run_paced`] does.
+async fn run_paced_on(
+    host: FakeHost,
+    connector: FakeIngestor,
+    cadence: BeatCadence,
+) -> Vec<(ConnectorOutcome, Duration)> {
     let lifecycle = host.lifecycle.clone();
     let (shutdown_tx, shutdown) = watch::channel(false);
     let running = nervix_primitives::task::spawn(run_paced_ingestor(
@@ -576,6 +584,47 @@ async fn run_paced(
 
 fn transient(wait: u64) -> (ConnectorOutcome, Duration) {
     (ConnectorOutcome::Transient, Duration::from_millis(wait))
+}
+
+/// A drain waits for the rows an intake left in the open group before it failed. The paced loop
+/// sends them on at once, whether a replay or a poll failed, and not at its next beat.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_paced_loop_flushes_what_a_failed_intake_left_in_the_open_group() {
+    let (mut connector, observations) = scripted();
+    connector.polls = VecDeque::from([empty_poll()]);
+    let mut host = FakeHost::running(observations.clone());
+    host.failed_intakes = 2;
+    let cadence = BeatCadence::every(Duration::from_secs(10), 1);
+    let failures = run_paced_on(host, connector, cadence).await;
+    assert!(
+        failures.is_empty(),
+        "a failed intake is no transport failure: {failures:?}"
+    );
+    let record = observations.lock();
+    assert_eq!(
+        record.reported_errors.len(),
+        2,
+        "the first turn's replay and its poll fail"
+    );
+    assert_eq!(
+        record.flushes, 4,
+        "the loop flushes before it resumes, after each failed intake and as it ends"
+    );
+}
+
+/// A request loop has no flush cadence, so it sends on at once what a failed replay left in the open
+/// group.
+#[nervix_primitives::test]
+async fn a_request_loop_flushes_what_a_failed_replay_left_in_the_open_group() {
+    let (connector, observations) = scripted();
+    let mut host = FakeHost::running(observations.clone());
+    host.failed_intakes = 1;
+    let (shutdown, shutdown_rx) = watch::channel(false);
+    shutdown.send_replace(true);
+    run_request_ingestor(connector, IngestorLoopHost::new(host), shutdown_rx).await;
+    let record = observations.lock();
+    assert_eq!(record.reported_errors.len(), 1);
+    assert_eq!(record.flushes, 1);
 }
 
 #[nervix_primitives::test(start_paused = true)]

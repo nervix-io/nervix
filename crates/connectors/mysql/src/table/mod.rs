@@ -9,8 +9,8 @@
 //!   TLS file installation, configured operation deadlines, the classification of every server
 //!   answer by the outcomes the entity declares and of a login the driver cannot complete, and the
 //!   check of its table and mapped columns by preparing the insert it writes with.
-//! - **Depends on.** The connector contract, vocabulary values, Arrow arrays, `error-stack`, Tokio
-//!   and the `mysql_async` driver.
+//! - **Depends on.** The connector contract, vocabulary values, Arrow arrays, the node's bounded
+//!   executor, `error-stack`, Tokio and the `mysql_async` driver.
 //! - **Must not know.** Runtime batches, relays, branches, schedules, registry state, or another
 //!   connector implementation.
 
@@ -28,10 +28,12 @@
 #![cfg_attr(
     nervix_lint,
     nervix::host_services(
+        executor,
         metrics,
         pool,
-        reason = "the MySQL table emitter writes through the pool its host leased for it and \
-                  records the inserts it prepares"
+        reason = "the MySQL table emitter writes through the pool its host leased for it, which \
+                  looks at refused TLS files on the node's bounded executor, and records the \
+                  inserts it prepares"
     )
 )]
 
@@ -60,6 +62,7 @@ use nervix_connector::{
     RejectedEmitterMember, RowEmitter, RowRequest, RowRequestLimits, client_config_value,
     client_tls_paths,
 };
+use nervix_execution::Executor;
 use nervix_models::{
     ClientConfigEntry, ClientPoolBounds, ConnectorKind, ConnectorOutcome, EmitterBatchPolicy,
     ExternalErrorCode, ExternalResponseCode, MYSQL_MAX_PLACEHOLDERS, MYSQL_SERVER_ERROR_CODES,
@@ -72,6 +75,7 @@ use nervix_primitives::{
 use tracing::{debug, trace};
 
 mod pool_policy;
+mod tls_files;
 
 impl nervix_connector::EmitterConnector for MySqlTableEmitter {
     const KIND: nervix_models::EmitterEntityKind = Self::KIND;
@@ -86,6 +90,7 @@ impl nervix_connector::EmitterConnector for MySqlTableEmitter {
 mod client_tests;
 
 use pool_policy::MySqlPoolPolicy;
+use tls_files::MySqlTlsFiles;
 
 /// The connector every error, rejection and log of this emitter names, as its kind displays it.
 const MYSQL: ConnectorKind = MySqlPool::CONNECTOR;
@@ -126,6 +131,8 @@ struct ConfiguredPool {
     places: StdArc<ClientPlaces>,
     timeout: Option<ConfiguredDeadline>,
     checkout: ConfiguredDeadline,
+    /// The TLS files the driver reads for the connections it opens.
+    tls_files: MySqlTlsFiles,
 }
 
 impl ConfiguredPool {
@@ -147,7 +154,16 @@ impl ConfiguredPool {
                 ));
             }
         };
-        let connection = acquired.change_context(MySqlWriteError::CheckOut)?;
+        let connection = match acquired {
+            Ok(connection) => connection,
+            Err(source) => {
+                let failure = match self.tls_files.refusal(&source).await {
+                    Some(refusal) => refusal.change_context(MySqlWriteError::CheckOut),
+                    None => Report::new(source).change_context(MySqlWriteError::CheckOut),
+                };
+                return Err(failure);
+            }
+        };
         Ok(MySqlConnection {
             connection,
             _place: place,
@@ -300,13 +316,14 @@ impl PooledClient for MySqlPool {
 
     type OpenError = EmitterOpenError;
 
-    /// The driver resolves and dials the server itself, so the pool takes nothing from its node.
+    /// The driver resolves and dials the server itself, so the pool takes from its node only the
+    /// executor that looks at the TLS files the driver refused.
     async fn open(
         config: &[ClientConfigEntry],
         bounds: ClientPoolBounds,
-        _host: &PooledClientHost,
+        host: &PooledClientHost,
     ) -> EmitterStartResult<Self> {
-        Self::open(config, bounds).await
+        Self::open(config, bounds, host.executor()).await
     }
 
     fn minimum_maintenance(&self) -> Option<impl Future<Output = ()> + Send + 'static> {
@@ -871,10 +888,11 @@ impl MySqlPool {
     /// The bounds are the driver's own constraints, so the ceiling is enforced by the pool that
     /// hands out connections rather than by any emitter counting its own. Initialization validates
     /// one authenticated connection before the first user becomes operational, and returns it
-    /// immediately.
+    /// immediately. When the driver refuses the client's TLS files, `executor` looks at them.
     pub async fn open(
         config: &[ClientConfigEntry],
         bounds: ClientPoolBounds,
+        executor: &Executor,
     ) -> EmitterStartResult<Self> {
         let invalid = || {
             Report::new(EmitterOpenError::InvalidConfiguration {
@@ -911,6 +929,7 @@ impl MySqlPool {
             places: StdArc::new(ClientPlaces::new(bounds.maximum())),
             timeout: operation_timeout,
             checkout: policy.checkout(operation_timeout),
+            tls_files: MySqlTlsFiles::new(client_tls_paths(config), executor.clone()),
         };
         let validation = async {
             let mut connection = pool.connection().await?;

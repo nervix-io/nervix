@@ -23,8 +23,8 @@ use crate::{Arbitrary, Entropy};
 impl Arbitrary<'_> {
     /// An absent key, or one to three distinct, canonically ordered fields. Values nest at most
     /// twice with at most three elements per collection. Datetimes are valid RFC 3339, durations
-    /// take any signed count of nanoseconds, and every float is finite, including signed zeros, so
-    /// runtime branch validation can read every key.
+    /// take any signed count of nanoseconds, decimals any value of drawn digits, and every float is
+    /// finite, including signed zeros, so runtime branch validation can read every key.
     pub fn remote_branch_key(&mut self) -> nervix_models::RemoteBranchKey {
         if !self.entropy().flag() {
             return nervix_models::RemoteBranchKey::Unparametrized;
@@ -73,6 +73,7 @@ impl Arbitrary<'_> {
             Element::String(v) => Value::String(v),
             Element::Datetime(v) => Value::Datetime(v),
             Element::Duration(v) => Value::Duration(v),
+            Element::Decimal(v) => Value::Decimal(v),
             Element::F32(v) => Value::F32(v),
             Element::F64(v) => Value::F64(v),
             Element::Array(v) => Value::Array(v),
@@ -81,7 +82,7 @@ impl Arbitrary<'_> {
     }
 
     fn remote_branch_element(&mut self, depth: u8) -> Element {
-        let variants = if depth == 0 { 14 } else { 16 };
+        let variants = if depth == 0 { 15 } else { 17 };
         match self.entropy().byte() % variants {
             0 => Element::U8(self.entropy().byte()),
             1 => Element::I8(i8::from_le_bytes([self.entropy().byte()])),
@@ -125,6 +126,11 @@ impl Arbitrary<'_> {
                 ]))
             }
             13 => Element::Duration(self.entropy().any_i64()),
+            14 => {
+                let decimal = self.decimal_type();
+                let value = self.decimal_value(decimal);
+                Element::Decimal(Box::new(nervix_models::RemoteDecimal::of(value)))
+            }
             variant => {
                 let below = depth
                     .checked_sub(1)
@@ -134,7 +140,7 @@ impl Arbitrary<'_> {
                 for _ in 0..count {
                     values.push(self.remote_branch_element(below));
                 }
-                if variant == 14 {
+                if variant == 15 {
                     Element::Array(values)
                 } else {
                     Element::Vec(values)
