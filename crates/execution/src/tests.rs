@@ -8,8 +8,8 @@ use ubyte::ByteUnit;
 
 use crate::{
     ADMISSION_TOKEN_BYTES, AdmissionError, BudgetedBuffer, BufferGrowthError, BufferLimitExceeded,
-    CpuPermitCounts, CpuSemaphore, ExecutionConfig, ExecutionConfigError, Executor, MemoryBudgets,
-    MemoryClass, OperationLimits,
+    COOPERATIVE_UNIT_BYTES, CpuPermitCounts, CpuSemaphore, ExecutionConfig, ExecutionConfigError,
+    Executor, MemoryBudgets, MemoryClass, OperationLimits,
 };
 
 #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
@@ -2186,6 +2186,53 @@ async fn a_typed_append_tells_a_full_class_from_an_operation_limit() {
         })
     );
     assert_eq!(buffer.len(), 8192, "a refused append keeps nothing");
+}
+
+/// A long value is copied one cooperative unit at a time. The copy hands the worker back after each
+/// unit, so the other tasks of that worker run before the next one. A unit beyond the operation's
+/// limit ends the copy, and the units before it stay.
+#[nervix_primitives::test]
+async fn a_long_value_is_copied_in_units_and_the_worker_is_free_between_them() {
+    let executor = small_executor();
+    let unit = usize::try_from(COOPERATIVE_UNIT_BYTES).expect("one unit is addressable");
+    let length = unit * 2 + 1;
+    let mut value = Vec::with_capacity(length);
+    for place in 0..length {
+        value.push(u8::try_from(place % 251).expect("a remainder of 251 fits a byte"));
+    }
+    let reservation = executor
+        .try_reserve(MemoryClass::Relay, 4096)
+        .expect("the relay class is empty");
+    let limit = COOPERATIVE_UNIT_BYTES * 4;
+    let mut buffer = BudgetedBuffer::with_limit(reservation, limit);
+
+    let mut turns = 0;
+    {
+        let mut copying = std::pin::pin!(buffer.extend_in_units(&value));
+        std::future::poll_fn(|context| {
+            turns += 1;
+            copying.as_mut().poll(context)
+        })
+        .await
+        .expect("the relay class backs the whole value");
+    }
+    assert_eq!(
+        turns, 4,
+        "three units, and a free worker after each of them"
+    );
+    assert_eq!(buffer.len(), length);
+
+    let refusal = buffer
+        .extend_in_units(&value)
+        .await
+        .expect_err("the second unit of another copy crosses the operation limit");
+    let required = COOPERATIVE_UNIT_BYTES * 4 + 1;
+    assert_eq!(
+        refusal.current_context(),
+        &BufferGrowthError::LimitExceeded(BufferLimitExceeded { limit, required })
+    );
+    let (bytes, _charge) = buffer.into_parts();
+    assert_eq!(bytes, [&value[..], &value[..unit]].concat());
 }
 
 /// A writer that reserves room to grow into must not keep that room once it is done. A frame the

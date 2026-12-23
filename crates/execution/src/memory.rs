@@ -963,7 +963,8 @@ impl BudgetedBuffer {
     }
 
     /// Append `bytes` one cooperative unit at a time, yielding after each, so copying a large value
-    /// never keeps the async worker from its other tasks.
+    /// never keeps the async worker from its other tasks. A unit that is refused, as
+    /// [`Self::try_extend_from_slice`] refuses one, ends the append after the units before it.
     pub async fn extend_in_units(&mut self, bytes: &[u8]) -> Result<(), Report<BufferGrowthError>> {
         let unit: usize = crate::COOPERATIVE_UNIT_BYTES.arch_into();
         for chunk in bytes.chunks(unit) {
