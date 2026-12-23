@@ -3,8 +3,9 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Focused tests of a save and of an offer that find the lifecycle of a later owner in
-//!   the node's store or in its memory, of a save that finds a later one of its own run, and of the
-//!   announcement that wakes what waits for a lifecycle on this node.
+//!   the node's store or in its memory, of a save that finds a later one of its own run, of the
+//!   announcement that wakes what waits for a lifecycle on this node, and of what a sync takes for
+//!   saved: a lifecycle the run published, in the history the run has reached.
 //! - **Depends on.** The production save, a state store in a temporary directory and a published
 //!   state identity.
 //! - **Must not know.** When a unit saves its lifecycle, branch tasks or schedules.
@@ -24,6 +25,7 @@ use super::*;
 use crate::runtime::{
     RuntimeEnvironment, RuntimeSettings, RuntimeStateKind,
     branch_lifecycle_state::BranchLifecycleCheckpoint,
+    state_replication::unit_lineages::UnitRun,
     test_fixtures::{
         branch_lifecycle_snapshot, domain, install_unpaced_test_domain, named,
         publish_state_identity, string_branch_key,
@@ -36,7 +38,7 @@ const OWN_HISTORY: CheckpointLineage = CheckpointLineage::new(10);
 /// The history of the owner that replaced it.
 const LATER_HISTORY: CheckpointLineage = CheckpointLineage::new(11);
 
-/// This node's run of a deduplicator, which forms its lifecycles in [`OWN_HISTORY`].
+/// This node's run of a graph node, which forms its lifecycles in [`OWN_HISTORY`].
 struct SavingRun {
     runtime: Runtime,
     placement: RuntimeStatePlacement,
@@ -44,7 +46,13 @@ struct SavingRun {
 }
 
 impl SavingRun {
+    /// The run of a deduplicator.
     fn new() -> Self {
+        Self::of(ModelKind::Deduplicator, "seen_orders")
+    }
+
+    /// The run of the graph node `name` of kind `kind`.
+    fn of(kind: ModelKind, name: &str) -> Self {
         let directory = tempfile::tempdir().expect("the state directory opens");
         let database = fjall::Database::builder(directory.path())
             .open()
@@ -59,19 +67,14 @@ impl SavingRun {
             .expect("the runtime opens its state store");
         let domain = domain("saved");
         install_unpaced_test_domain(&runtime, &domain);
-        let processor = named::<ModelName>("seen_orders");
-        publish_state_identity(
-            &runtime,
-            &domain,
-            ModelKind::Deduplicator,
-            processor.clone(),
-        );
+        let node = named::<ModelName>(name);
+        publish_state_identity(&runtime, &domain, kind, node.clone());
         let placement = runtime
             .run_state_placement_for_unit(
                 &domain,
                 RuntimeStateKind::BranchLru,
-                ModelKind::Deduplicator,
-                processor,
+                kind,
+                node,
                 Unit::SINGLE,
                 None,
             )
@@ -132,6 +135,28 @@ impl SavingRun {
         installs
             .has_changed()
             .expect("the runtime that announces lives as long as the run")
+    }
+
+    /// Whether the run published lifecycle `number` or a later one of its own.
+    fn publishes(&self, number: u64) -> bool {
+        self.runtime.publishes_branch_list(&self.placement, number)
+    }
+
+    /// Makes the node learn that the unit's owner goes on in `history`, and what that makes of this
+    /// run.
+    fn follow(&self, history: CheckpointLineage, run: UnitRun) {
+        self.runtime
+            .inner
+            .checkpoint_lineages
+            .get_mut(&self.placement.unit_ref())
+            .expect("the node keeps the unit's histories")
+            .follow(history, run);
+    }
+
+    /// Whether the run saves its state in `history`.
+    fn runs_in(&self, history: CheckpointLineage) -> bool {
+        self.runtime
+            .runs_in_history(&self.placement.unit_ref(), history)
     }
 }
 
@@ -234,6 +259,79 @@ async fn a_run_that_begins_again_holds_what_it_saves_in_place_of_a_higher_number
 
     assert_eq!(run.stored(), Some(saved.clone()));
     assert_eq!(run.held(), Some(saved));
+}
+
+/// The routes of an entry point keep one lifecycle between them and save it apart, so a route can
+/// come with an older one after another route saved a newer. The save succeeds, and the replicas go
+/// on copying the newer lifecycle, which names every branch of the older one.
+#[nervix_primitives::test]
+async fn an_older_save_of_an_entry_point_leaves_the_newer_one_in_place() {
+    for kind in [ModelKind::Ingestor, ModelKind::Reingestor] {
+        let run = SavingRun::of(kind, "orders_in");
+        let newer = lifecycle(OWN_HISTORY, 9, &["alpha", "beta"]);
+        run.save(newer.clone())
+            .expect("one route saves the lifecycle");
+
+        run.save(lifecycle(OWN_HISTORY, 7, &["alpha"]))
+            .expect("a newer lifecycle of the run is saved already");
+
+        assert_eq!(run.stored(), Some(newer.clone()), "stored of {kind:?}");
+        assert_eq!(run.held(), Some(newer), "held of {kind:?}");
+    }
+}
+
+/// Another route's newer lifecycle counts as saved, and a later owner's does not. An owner that
+/// took over can number its lifecycles above those of the entry point's run, and names none of the
+/// branches that began here since.
+#[nervix_primitives::test]
+async fn an_entry_points_save_fails_when_the_node_holds_a_later_owners_lifecycle() {
+    let run = SavingRun::of(ModelKind::Ingestor, "orders_in");
+    let new_owners = lifecycle(LATER_HISTORY, 52, &["alpha", "beta"]);
+    run.hold(&new_owners);
+
+    let saved = run.save(lifecycle(OWN_HISTORY, 41, &["alpha", "gamma"]));
+
+    assert_superseded(saved, 41);
+    assert_eq!(run.held(), Some(new_owners));
+}
+
+/// A sync answers for a unit's list once the run published it. A node that keeps a later owner's
+/// list published nothing of its own, whatever the number. A list the run published answers for
+/// itself and every earlier one, and for no later one.
+#[nervix_primitives::test]
+async fn a_run_publishes_what_it_saved_and_not_what_the_node_holds_for_a_later_owner() {
+    let replaced = SavingRun::new();
+    assert!(!replaced.publishes(1), "the node holds no lifecycle yet");
+    replaced.hold(&lifecycle(LATER_HISTORY, 9, &["alpha", "beta"]));
+    assert!(!replaced.publishes(7), "what it holds is a later owner's");
+
+    let run = SavingRun::new();
+    run.save(lifecycle(OWN_HISTORY, 7, &["alpha"]))
+        .expect("the run saves its lifecycle");
+    assert!(run.publishes(6), "a later lifecycle answers for this one");
+    assert!(run.publishes(7));
+    assert!(!run.publishes(8), "the run published no such lifecycle yet");
+}
+
+/// A sync asks for what a unit saves in the history its owner was committed in. The run of an owner
+/// that another node replaced never gets there, and the run of an owner that stays does once the
+/// node has taken it along. A node that was told no history of the unit has nothing to tell apart.
+#[nervix_primitives::test]
+async fn a_run_saves_in_its_own_history_until_the_node_takes_it_into_a_later_one() {
+    let run = SavingRun::new();
+    assert!(run.runs_in(OWN_HISTORY) && run.runs_in(LATER_HISTORY));
+
+    run.runtime
+        .inner
+        .checkpoint_lineages
+        .insert(run.placement.unit_ref(), OWN_HISTORY.into());
+    assert!(run.runs_in(OWN_HISTORY) && !run.runs_in(LATER_HISTORY));
+
+    run.follow(LATER_HISTORY, UnitRun::Elsewhere);
+    assert!(run.runs_in(OWN_HISTORY) && !run.runs_in(LATER_HISTORY));
+
+    run.follow(LATER_HISTORY, UnitRun::Continues);
+    assert!(!run.runs_in(OWN_HISTORY) && run.runs_in(LATER_HISTORY));
 }
 
 /// A restore waits for the lifecycle of the branches it took over. A run brings one to this node by
