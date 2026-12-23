@@ -82,6 +82,7 @@ module RubySuite
           NX::FailureKind::CLOSED => 11,
           NX::FailureKind::INTERRUPTED => 12,
           NX::FailureKind::REOPEN_REQUIRED => 13,
+          NX::FailureKind::FATAL => 14,
         },
         NX::Disposition => {
           NX::Disposition::COMPLETED => 1,
@@ -306,6 +307,7 @@ module RubySuite
         NX::ClosedError,
         NX::ConsumerInterruptedError,
         NX::ReopenRequiredError,
+        NX::FatalError,
       ]
       classes.each { |klass| assert_operator klass, :<, NX::ClientError }
     end

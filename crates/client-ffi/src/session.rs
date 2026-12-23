@@ -31,9 +31,11 @@ pub unsafe extern "C" fn nx_session_connect(
     cancel: *const Cancel,
     out: *mut *mut Session,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe {
-        write_connected(server, server_len, domain, domain_len, options, cancel, out)
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe {
+            write_connected(server, server_len, domain, domain_len, options, cancel, out)
+        })
     })
 }
 
@@ -72,9 +74,11 @@ unsafe fn write_connected(
 /// thread is using it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_session_free(session: *mut Session) {
-    // SAFETY: the header requires an unreleased session no other thread uses. The session ends
-    // once nothing opened on it holds it either.
-    unsafe { abi::release(session) };
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires an unreleased session no other thread uses. The session ends
+        // once nothing opened on it holds it either.
+        unsafe { abi::release(session) };
+    })
 }
 
 /// # Safety
@@ -89,8 +93,12 @@ pub unsafe extern "C" fn nx_session_prepare(
     cancel: *const Cancel,
     out: *mut *mut Execution,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_prepared(session, query, query_len, cancel, out) })
+    // SAFETY: the header requires `session` to be live or null, as the call itself does.
+    let boundary = unsafe { abi::boundary_of(session) };
+    abi::guarded(boundary, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_prepared(session, query, query_len, cancel, out) })
+    })
 }
 
 /// # Safety
@@ -127,11 +135,13 @@ pub unsafe extern "C" fn nx_execution_reference(
     reference: *mut *const u8,
     reference_len: *mut usize,
 ) {
-    // SAFETY: the header requires a live execution and writable out-parameters.
-    unsafe {
-        let execution = abi::accessor(execution);
-        abi::write_bytes(reference, reference_len, execution.reference().as_bytes());
-    }
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires a live execution and writable out-parameters.
+        unsafe {
+            let execution = abi::accessor(execution);
+            abi::write_bytes(reference, reference_len, execution.reference().as_bytes());
+        }
+    })
 }
 
 /// # Safety
@@ -139,8 +149,10 @@ pub unsafe extern "C" fn nx_execution_reference(
 /// A non-null `execution` is an execution this library returned that has not been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_execution_free(execution: *mut Execution) {
-    // SAFETY: the header requires an unreleased execution or null.
-    unsafe { abi::release(execution) };
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires an unreleased execution or null.
+        unsafe { abi::release(execution) };
+    })
 }
 
 /// # Safety
@@ -154,8 +166,12 @@ pub unsafe extern "C" fn nx_session_execute(
     cancel: *const Cancel,
     out: *mut *mut Outcome,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_executed(session, execution, cancel, out) })
+    // SAFETY: the header requires `session` to be live or null, as the call itself does.
+    let boundary = unsafe { abi::boundary_of(session) };
+    abi::guarded(boundary, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_executed(session, execution, cancel, out) })
+    })
 }
 
 /// # Safety
@@ -191,8 +207,12 @@ pub unsafe extern "C" fn nx_session_next_event(
     cancel: *const Cancel,
     out: *mut *mut Event,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_next_event(session, cancel, out) })
+    // SAFETY: the header requires `session` to be live or null, as the call itself does.
+    let boundary = unsafe { abi::boundary_of(session) };
+    abi::guarded(boundary, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_next_event(session, cancel, out) })
+    })
 }
 
 /// # Safety
@@ -221,8 +241,12 @@ pub unsafe extern "C" fn nx_session_next_clock_event(
     cancel: *const Cancel,
     out: *mut *mut ClockEvent,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_next_clock_event(session, cancel, out) })
+    // SAFETY: the header requires `session` to be live or null, as the call itself does.
+    let boundary = unsafe { abi::boundary_of(session) };
+    abi::guarded(boundary, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_next_clock_event(session, cancel, out) })
+    })
 }
 
 /// # Safety
@@ -251,8 +275,12 @@ pub unsafe extern "C" fn nx_session_next_notice(
     cancel: *const Cancel,
     out: *mut *mut Notice,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_next_notice(session, cancel, out) })
+    // SAFETY: the header requires `session` to be live or null, as the call itself does.
+    let boundary = unsafe { abi::boundary_of(session) };
+    abi::guarded(boundary, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_next_notice(session, cancel, out) })
+    })
 }
 
 /// # Safety
@@ -283,8 +311,12 @@ pub unsafe extern "C" fn nx_session_domain_clock(
     domain_len: usize,
     out: *mut *mut DomainClock,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_domain_clock(session, domain, domain_len, out) })
+    // SAFETY: the header requires `session` to be live or null, as the call itself does.
+    let boundary = unsafe { abi::boundary_of(session) };
+    abi::guarded(boundary, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_domain_clock(session, domain, domain_len, out) })
+    })
 }
 
 /// # Safety

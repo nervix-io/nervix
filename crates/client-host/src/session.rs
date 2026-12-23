@@ -18,6 +18,7 @@
 use std::{
     future::Future,
     num::{NonZeroU32, NonZeroUsize},
+    panic::AssertUnwindSafe,
 };
 
 use meticulous::OptionExt as _;
@@ -35,6 +36,9 @@ use crate::{
     notice::Notice,
     outcome::Outcome,
 };
+
+/// What a panic in the client's work on the host's thread names in the fatal failure.
+const CALL_ON_SESSION: &str = "a call on the session";
 
 /// The threads the runtime of one session drives its exchange with. The exchange is one stream
 /// and its reader, so a second thread only keeps a busy decoder from delaying a timer.
@@ -209,7 +213,7 @@ impl Session {
                 Err(error) => Err(Failure::from(error)),
             }
         };
-        let client = SessionRuntime::run(&runtime, cancel, connecting)?;
+        let client = SessionRuntime::run(&runtime, None, cancel, connecting)?;
         let shared = SessionRuntime {
             runtime: Some(runtime),
             client: Some(client),
@@ -222,6 +226,11 @@ impl Session {
     /// The runtime and client this session shares with what is opened on it.
     pub(crate) fn shared(&self) -> &Arc<SessionRuntime> {
         &self.shared
+    }
+
+    /// This session, as the client boundary of a host's call on it poisons it.
+    pub fn boundary(&self) -> crate::SessionBoundary {
+        crate::SessionBoundary::of(&self.shared)
     }
 
     fn client(&self) -> &Client {
@@ -336,18 +345,67 @@ impl Session {
 
 impl SessionRuntime {
     /// Runs `work` on `runtime`, blocking the calling thread until it finishes or `cancel` ends
-    /// it.
+    /// it. On an open session, `client`'s, the call ends with the fatal failure once a panic
+    /// poisons the session, and a panic in the call itself poisons it.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::panic_boundary(
+            client,
+            reason = "the session's blocking call turns a panic in the client's work on the \
+                      host's thread into the fatal failure and poisons the session"
+        )
+    )]
     fn run<T>(
         runtime: &Runtime,
+        client: Option<&Client>,
         cancel: Option<&Cancel>,
         work: impl Future<Output = Result<T, Failure>>,
     ) -> Result<T, Failure> {
-        runtime.block_on(async {
-            match cancel {
-                Some(cancel) => cancel.bound(work).await,
-                None => work.await,
+        // The work stays pinned here, in this frame, and the race, the catch and the runtime hold
+        // only a reference to it: a host's thread, a JVM thread with its small stack included,
+        // holds the work's future once, however large a debug build makes it.
+        let mut work = std::pin::pin!(work);
+        let poisoned = async {
+            match client {
+                Some(client) => Failure::from(client.poisoned().await),
+                None => std::future::pending().await,
             }
-        })
+        };
+        let mut call = std::pin::pin!(async {
+            match cancel {
+                Some(cancel) => cancel.bound(work.as_mut(), poisoned).await,
+                None => Self::until_poisoned(work.as_mut(), poisoned).await,
+            }
+        });
+        let ran = std::panic::catch_unwind(AssertUnwindSafe(|| runtime.block_on(call.as_mut())));
+        match ran {
+            // A call that failed while a panic elsewhere poisoned its session fails with that
+            // panic: its own failure may only be the panic's consequence.
+            Ok(Err(failure)) => match client.and_then(Client::poisoned_by) {
+                Some(work) => Err(Failure::fatal(work)),
+                None => Err(failure),
+            },
+            Ok(Ok(value)) => Ok(value),
+            Err(_panic) => {
+                if let Some(client) = client {
+                    client.poison(CALL_ON_SESSION);
+                }
+                Err(Failure::fatal(CALL_ON_SESSION))
+            }
+        }
+    }
+
+    /// Runs `work` until it finishes, or until `poisoned` ends the call with the failure it
+    /// resolves with: its session's poison.
+    async fn until_poisoned<T>(
+        work: impl Future<Output = Result<T, Failure>>,
+        poisoned: impl Future<Output = Failure>,
+    ) -> Result<T, Failure> {
+        nervix_primitives::select! {
+            biased;
+            failure = poisoned => Err(failure),
+            result = work => result,
+        }
     }
 
     fn runtime(&self) -> &Runtime {
@@ -363,13 +421,17 @@ impl SessionRuntime {
     }
 
     /// Runs `work` on the session's runtime, blocking the calling thread until it finishes or
-    /// `cancel` ends it.
+    /// `cancel` ends it. A poisoned session refuses the call with the fatal failure.
     pub(crate) fn block_on<T>(
         &self,
         cancel: Option<&Cancel>,
         work: impl Future<Output = Result<T, Failure>>,
     ) -> Result<T, Failure> {
-        Self::run(self.runtime(), cancel, work)
+        let client = self.client();
+        if let Some(work) = client.poisoned_by() {
+            return Err(Failure::fatal(work));
+        }
+        Self::run(self.runtime(), Some(client), cancel, work)
     }
 
     /// Drops `value` inside the session's runtime, so a handle whose drop releases its server
@@ -398,6 +460,30 @@ impl Drop for SessionRuntime {
 mod tests {
     use super::*;
     use crate::FailureKind;
+
+    /// A panic in the work a blocking call runs on the host's thread never reaches the host: the
+    /// call fails with the fatal failure, and the runtime still serves the next call.
+    #[test]
+    fn a_panic_in_a_blocking_call_fails_it_with_the_fatal_failure() {
+        let runtime = nervix_primitives::unmodeled::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap_or_else(|error| panic!("a test runtime starts: {error}"));
+        async fn panicking() -> Result<(), Failure> {
+            panic!("injected panic in a blocking call")
+        }
+        let panicked = SessionRuntime::run(&runtime, None, None, panicking());
+        let Err(failure) = panicked else {
+            panic!("a panic in a blocking call fails it");
+        };
+        assert_eq!(failure.kind(), FailureKind::Fatal);
+        assert!(
+            failure.message().contains(CALL_ON_SESSION),
+            "the failure names the call: {}",
+            failure.message()
+        );
+        let next = SessionRuntime::run(&runtime, None, None, async { Ok::<u8, Failure>(7) });
+        assert!(matches!(next, Ok(7)), "the runtime serves the next call");
+    }
 
     /// Every host's byte bound reaches the options unchanged when a `u32` holds it, and is refused
     /// under the host's own argument name otherwise; the option's own bounds are left to connect.

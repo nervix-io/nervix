@@ -56,12 +56,14 @@ impl Cancel {
         self.token.cancel();
     }
 
-    /// Runs `work` until it finishes, the token is triggered, or the deadline passes. A triggered
-    /// token wins over a result that is ready at the same time, so a host that cancelled never
-    /// reads a result as if it had not.
+    /// Runs `work` until it finishes, the token is triggered, the deadline passes, or `poisoned`
+    /// ends the call with the failure it resolves with: its session's poison. The poison and a
+    /// triggered token win over a result that is ready at the same time, so a host that cancelled
+    /// never reads a result as if it had not.
     pub(crate) async fn bound<T>(
         &self,
         work: impl Future<Output = Result<T, Failure>>,
+        poisoned: impl Future<Output = Failure>,
     ) -> Result<T, Failure> {
         let expiry = async {
             match self.deadline {
@@ -78,6 +80,7 @@ impl Cancel {
         };
         nervix_primitives::select! {
             biased;
+            failure = poisoned => Err(failure),
             () = self.token.cancelled() => Err(Failure::cancelled()),
             () = expiry => Err(Failure::deadline()),
             result = work => result,
@@ -107,17 +110,25 @@ mod tests {
         child.trigger();
         assert_eq!(
             runtime
-                .block_on(child.bound(async { Ok(()) }))
+                .block_on(child.bound(async { Ok(()) }, std::future::pending()))
                 .expect_err("the interrupted child refuses its call")
                 .kind(),
             FailureKind::Cancelled
         );
-        assert!(runtime.block_on(sibling.bound(async { Ok(()) })).is_ok());
-        assert!(runtime.block_on(parent.bound(async { Ok(()) })).is_ok());
+        assert!(
+            runtime
+                .block_on(sibling.bound(async { Ok(()) }, std::future::pending()))
+                .is_ok()
+        );
+        assert!(
+            runtime
+                .block_on(parent.bound(async { Ok(()) }, std::future::pending()))
+                .is_ok()
+        );
         parent.trigger();
         assert_eq!(
             runtime
-                .block_on(sibling.bound(async { Ok(()) }))
+                .block_on(sibling.bound(async { Ok(()) }, std::future::pending()))
                 .expect_err("parent cancellation reaches the sibling")
                 .kind(),
             FailureKind::Cancelled
@@ -134,7 +145,7 @@ mod tests {
 
         let cancelled = Cancel::default();
         cancelled.trigger();
-        let result = runtime.block_on(cancelled.bound(async { Ok(()) }));
+        let result = runtime.block_on(cancelled.bound(async { Ok(()) }, std::future::pending()));
         assert_eq!(
             result
                 .expect_err("a triggered token wins over a ready result")
@@ -143,14 +154,18 @@ mod tests {
         );
 
         let expiring = Cancel::with_deadline(Duration::from_millis(10)).assured("a short deadline");
-        let result = runtime.block_on(expiring.bound(forever()));
+        let result = runtime.block_on(expiring.bound(forever(), std::future::pending()));
         assert_eq!(
             result.expect_err("the deadline ends the wait").kind(),
             FailureKind::Deadline
         );
 
         let open = Cancel::default();
-        assert!(runtime.block_on(open.bound(async { Ok(()) })).is_ok());
+        assert!(
+            runtime
+                .block_on(open.bound(async { Ok(()) }, std::future::pending()))
+                .is_ok()
+        );
 
         let too_long = Cancel::with_deadline(Duration::from_secs(2 * 24 * 60 * 60));
         assert_eq!(

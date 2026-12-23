@@ -3966,8 +3966,8 @@ async fn fault_plan(
                 "the move completed before its paused commit",
             ));
         }
-        Err(error) if !error.is_cancelled() => return Err(io::Error::other(error)),
-        Ok(_) | Err(_) => {}
+        // The abort ended the observer's wait, or the move ended without completing.
+        Ok(_) | Err(nervix_primitives::task::Cancelled) => {}
     }
     pauses.release_ownership_handoff_commit_pause(&domain);
     let elected = observe_leader(survivor, Some(&leader)).await?;
