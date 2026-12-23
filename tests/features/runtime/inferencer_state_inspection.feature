@@ -119,8 +119,13 @@ Feature: Bounded typed inferencer state inspection
       """
       "score":[66.0]
       """
+    # The saved page returned the branch of acme, so the read goes on with the branch of beta though
+    # the state of acme changed meanwhile.
     When client "reader" resumes the saved inferencer "running" state page
-    Then the typed inspection refuses the read with "stale_continuation"
+    Then the last processor state section "state" rows match
+      """
+      {"branch":{"tenant":"<second_branch>"},"fields":{"total":<second_values>}}
+      """
     When client "reader" submits this Plexus command request
       """
       SHOW INFERENCER absent STATE state FORMAT JSON;

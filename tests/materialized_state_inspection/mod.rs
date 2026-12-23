@@ -506,6 +506,8 @@ async fn every_node_reports_the_same_materialized_records(
 #[derive(Debug, Default)]
 pub(crate) struct Observations {
     cursor: Option<SavedContinuation>,
+    /// The read the last resume went on with, for a step that follows it to its end.
+    resumed: Option<ResumedRead>,
     /// Each continuation secret the cluster applied, by its generation, which no output, metric
     /// or archive may show.
     continuation_secrets: BTreeMap<u64, [u8; nervix_consensus::CONTINUATION_SECRET_LEN]>,
@@ -520,6 +522,13 @@ pub(crate) struct Observations {
 struct SavedContinuation {
     token: String,
     first_page_rows: BTreeSet<String>,
+}
+
+/// A relay read a client goes on with.
+#[derive(Debug, Clone)]
+struct ResumedRead {
+    client: String,
+    relay: String,
 }
 
 fn last_state(world: &ScenarioWorld) -> &StateInspection {
@@ -653,8 +662,8 @@ fn values_for_page(row: &Value) -> Value {
     serde_json::json!({"branch":row["branch"],"fields":row["fields"]})
 }
 
-#[then("the materialized inspection cut differs from the saved continuation")]
-fn published_cut_changed(world: &mut ScenarioWorld) {
+#[then("the relay's materialized rows changed after the saved page")]
+fn rows_changed_after_the_saved_page(world: &mut ScenarioWorld) {
     let state = last_state(world);
     let StateInspectionResult::Table(_) = &state.result else {
         panic!("the publication observation returned a table");
@@ -670,8 +679,8 @@ fn published_cut_changed(world: &mut ScenarioWorld) {
         .map(|row| serde_json::to_string(&values_for_page(row)).assured("bounded observation"))
         .collect();
     assert!(
-        current != *saved,
-        "the published row changed the captured cut: saved={saved:?}, current={current:?}"
+        saved.is_disjoint(&current),
+        "a row of the saved page changed: saved={saved:?}, current={current:?}"
     );
 }
 
@@ -689,6 +698,10 @@ async fn resume(world: &mut ScenarioWorld, client: String, relay: String) {
 
 /// Continues the saved read of `relay` through `client` with `token` in place of its continuation.
 async fn resume_with(world: &mut ScenarioWorld, client: &str, relay: &str, token: &str) {
+    let resumed = ResumedRead {
+        client: client.to_owned(),
+        relay: relay.to_owned(),
+    };
     let query = format!(
         "SHOW RELAY {} MATERIALIZED STATE record LIMIT 1 AFTER '{}' FORMAT JSON;",
         expand_placeholders(world, relay),
@@ -705,27 +718,40 @@ async fn resume_with(world: &mut ScenarioWorld, client: &str, relay: &str, token
         .assured("the public resume completes");
     world.last_command_output = Some(outcome.message.clone());
     world.last_client_outcome = Some(outcome);
+    world.inspection_observations.resumed = Some(resumed);
 }
 
+/// Follows the resumed read to its end. A page that leaves partitions unread carries a
+/// continuation whether or not they hold a row, so the pages after the last row may be empty.
 #[then(
     expr = "the completed inspection has exactly {int} distinct rows with unchanged complete \
             counts"
 )]
 async fn complete_pages(world: &mut ScenarioWorld, expected: usize) {
-    let state = last_state(world).clone();
-    let StateInspectionResult::Table(table) = &state.result else {
-        panic!("table");
+    let resumed = world
+        .inspection_observations
+        .resumed
+        .clone()
+        .assured("a prior step resumed the read");
+    let entity = loop {
+        nervix_primitives::task::consume_budget().await;
+        let state = last_state(world).clone();
+        let StateInspectionResult::Table(table) = &state.result else {
+            panic!("table");
+        };
+        for row in observed_rows(&state) {
+            assert!(
+                world.inspection_observations.rows.insert(
+                    serde_json::to_string(&values_for_page(&row)).assured("bounded observation")
+                ),
+                "no duplicate across pages"
+            );
+        }
+        let Some(token) = &table.continuation else {
+            break state.entity;
+        };
+        resume_with(world, &resumed.client, &resumed.relay, token).await;
     };
-    assert!(table.continuation.is_none(), "every row was read");
-    let rows = observed_rows(&state);
-    for row in rows {
-        assert!(
-            world.inspection_observations.rows.insert(
-                serde_json::to_string(&values_for_page(&row)).assured("bounded observation")
-            ),
-            "no duplicate across pages"
-        );
-    }
     assert_eq!(world.inspection_observations.rows.len(), expected);
     assert_eq!(
         world.inspection_observations.rows,
@@ -736,7 +762,7 @@ async fn complete_pages(world: &mut ScenarioWorld, expected: usize) {
             .cloned()
             .collect()
     );
-    let described = describe_entity(world, &state.entity).await;
+    let described = describe_entity(world, &entity).await;
     assert_eq!(
         described.rows,
         u64::try_from(expected).assured("bounded expected rows")
@@ -941,8 +967,8 @@ async fn relay_owner_keeps_only_bytes_free(world: &mut ScenarioWorld, room: Stri
 }
 
 /// Reads every page of `relay`'s materialized state from a client of each node that does not own
-/// the relay's unit, at the node's default row bound. Each read must take more than one page, with
-/// at least one row a page, and return every row once.
+/// the relay's unit, at the node's default row bound. Each read must take more than one page with
+/// rows and return every row once, and only the page that ends the read may find no row left.
 #[then(
     expr = "a client of every other node reads relay {string} materialized state at the default \
             limit in more than one page with unchanged complete counts"
@@ -996,11 +1022,16 @@ async fn other_nodes_read_relay_in_pages(world: &mut ScenarioWorld, relay: Strin
                 panic!("expected a table: {state:?}");
             };
             let returned = observed_rows(state);
-            assert!(!returned.is_empty(), "every page returns at least one row");
+            assert!(
+                !returned.is_empty() || table.continuation.is_none(),
+                "every page that goes on returns at least one row"
+            );
+            if !returned.is_empty() {
+                pages += 1;
+            }
             for row in returned {
                 branches.push(row["branch"].to_string());
             }
-            pages += 1;
             match &table.continuation {
                 Some(token) => after = Some(token.clone()),
                 None => break,

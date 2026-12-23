@@ -308,7 +308,7 @@ fn section_rows(state: &StateInspection, name: &str) -> Vec<Value> {
 }
 
 /// Every row of the table, in page order and with all of its columns.
-fn complete_rows(state: &StateInspection) -> Vec<String> {
+pub(crate) fn complete_rows(state: &StateInspection) -> Vec<String> {
     let StateInspectionResult::Table(table) = &state.result else {
         panic!("expected a flat state table: {state:?}");
     };
@@ -783,6 +783,8 @@ fn never_carries(world: &ScenarioWorld, secrets: &[&String]) {
     assert!(frames > 0, "the inspection returned rows to check");
 }
 
+/// Reads the state one row per page. Only the page that ends the read may find no row left: a page
+/// that leaves partitions unread carries a continuation whether or not they hold a row.
 #[then(
     expr = "client {string} reads {word} {string} state one row per page with unchanged complete \
             counts"
@@ -835,7 +837,10 @@ async fn pages(world: &mut ScenarioWorld, client: String, kind: String, name: St
             panic!("expected a table: {state:?}");
         };
         let rows = complete_rows(state);
-        assert_eq!(rows.len(), 1, "every page returns exactly one row");
+        assert!(
+            rows.len() == 1 || (rows.is_empty() && table.continuation.is_none()),
+            "every page that goes on returns exactly one row, got {rows:?}"
+        );
         observed.extend(rows);
         assert!(
             observed.len() <= expected.len(),
@@ -851,6 +856,7 @@ async fn pages(world: &mut ScenarioWorld, client: String, kind: String, name: St
 
 /// What reading every page of a processor's state at the node's default row bound returned.
 struct DefaultLimitRead {
+    /// The pages that returned rows.
     pages: usize,
     /// Every returned retained row, in page order.
     rows: Vec<String>,
@@ -876,8 +882,9 @@ impl DefaultLimitRead {
     }
 }
 
-/// Reads every page of a processor's state at the node's default row bound. Every page must answer
-/// with at least one row, so a page that ends early still returns what fits and a continuation.
+/// Reads every page of a processor's state at the node's default row bound. Every page that goes on
+/// must answer with at least one row, so a page that ends early still returns what fits and a
+/// continuation. The page that ends the read may find no row left.
 async fn read_at_default_limit(
     world: &ScenarioWorld,
     client: &str,
@@ -917,9 +924,14 @@ async fn read_at_default_limit(
             panic!("expected a table: {state:?}");
         };
         let returned = complete_rows(state);
-        assert!(!returned.is_empty(), "every page returns at least one row");
+        assert!(
+            !returned.is_empty() || table.continuation.is_none(),
+            "every page that goes on returns at least one row"
+        );
+        if !returned.is_empty() {
+            pages += 1;
+        }
         rows.extend(returned);
-        pages += 1;
         match &table.continuation {
             Some(token) => after = Some(token.clone()),
             None => break state.entity.clone(),
@@ -936,7 +948,7 @@ async fn read_at_default_limit(
 
 /// The client that reads from `node` for a step every node takes, connected on first use and named
 /// after the node.
-async fn node_reader(world: &mut ScenarioWorld, node: &str) -> String {
+pub(crate) async fn node_reader(world: &mut ScenarioWorld, node: &str) -> String {
     let client = format!("{node}-reader");
     if !world.transaction_clients.contains_key(&client) {
         crate::connect_named_client_to_node(

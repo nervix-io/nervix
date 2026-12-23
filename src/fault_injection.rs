@@ -75,6 +75,7 @@ mod entity_drain_tests;
 mod entity_swap;
 #[cfg(test)]
 mod entity_swap_tests;
+mod examined_branches;
 mod execution;
 mod explicit_commit;
 mod forced_recovery;
@@ -406,6 +407,8 @@ struct FaultInjectionState {
     native_metadata_interruptions: DashMap<CapturedStateOwner, u64, RandomState>,
     /// One-shot interruptions of a backup's next guest save after this many transfer chunks.
     guest_save_interruptions: DashMap<CapturedStateOwner, u64, RandomState>,
+    /// How many branches the state reads of each entity a scenario counts have come to.
+    examined_branches: DashMap<DomainNodeRef, u64, RandomState>,
     /// One-shot failures, consumed by the next HTTPS listener configuration a node installs.
     failed_https_listener_installations: DashMap<ClusterNodeName, (), RandomState>,
     consensus_probes: DashMap<ClusterNodeName, ConsensusProbeState, RandomState>,
@@ -757,6 +760,7 @@ impl Default for FaultInjection {
                 failed_restore_state_publications: DashMap::default(),
                 native_metadata_interruptions: DashMap::default(),
                 guest_save_interruptions: DashMap::default(),
+                examined_branches: DashMap::default(),
                 failed_https_listener_installations: DashMap::default(),
                 consensus_probes: DashMap::default(),
                 storage_keys: DashMap::default(),

@@ -101,7 +101,7 @@ Feature: Typed WASM processor state inspection
       | 3            | 1             |
 
   @wasm_state_inspection
-  Scenario Outline: The envelope's paging bounds branch entries and resumes after the last returned branch
+  Scenario Outline: The envelope's paging bounds branch entries and resumes after the last returned branch, whatever changed meanwhile
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
@@ -165,17 +165,23 @@ Feature: Typed WASM processor state inspection
       """
       SHOW WASM PROCESSOR counting_guest STATE LIMIT 1 FORMAT JSONL;
       """
-    Then the last WASM state read value at "/continuation" is saved as placeholder "stale_continuation"
+    Then the last WASM state read value at "/continuation" is saved as placeholder "continuation"
+    And the last WASM state inspection JSON branch fingerprints are saved as placeholder "first_page"
     When these Plexus commands are executed through the client on the leader node
       """
       RESET WASM PROCESSOR counting_guest STATE FOR BRANCH KEY { tenant = 'gamma' };
       """
-    Given client "reader" is connected to node "node-1"
-    When client "reader" submits this Plexus command request
+    # A reset changes the state of one branch. The read goes on after the branch it returned last.
+    And these Plexus commands are executed on the leader node
       """
-      SHOW WASM PROCESSOR counting_guest STATE LIMIT 1 AFTER '{{stale_continuation}}' FORMAT JSONL;
+      SHOW WASM PROCESSOR counting_guest STATE LIMIT 1 AFTER '{{continuation}}' FORMAT JSONL;
       """
-    Then the typed WASM state read refuses with "stale_continuation"
+    Then the last WASM state read contains these facts
+      """
+      /outcome = "page"
+      """
+    And the last WASM state inspection JSON lists 1 branch entries
+    And the last WASM state inspection JSON branch fingerprints are disjoint from placeholder "first_page"
 
     Examples:
       | cluster_size | replica_count |

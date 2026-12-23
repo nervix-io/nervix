@@ -109,6 +109,8 @@ struct ListedState {
     changes: VecDeque<Change>,
     /// The branches pages opened, in the order they did.
     opened: Vec<OpenedBranch>,
+    /// How many branches the last page came to, whether it opened them or not.
+    examined: u64,
 }
 
 struct OpenedBranch {
@@ -206,7 +208,14 @@ impl ListedRows {
         read: &StateTableRead<'_>,
     ) -> ReadResult<StateTablePage> {
         let progress = ReadProgress::default();
-        read_page(executor, self.clone(), node.branches(read), read, &progress).await
+        let page = read_page(executor, self.clone(), node.branches(read), read, &progress).await;
+        self.state.lock().examined = progress.branches();
+        page
+    }
+
+    /// How many branches the last page came to.
+    fn examined(&self) -> u64 {
+        self.state.lock().examined
     }
 
     /// Reads the table from `read` on until it ends.
@@ -624,8 +633,8 @@ async fn only_the_first_branch_of_a_page_waits_for_what_it_needs() {
     );
 }
 
-/// A condition on the key alone is asked before a branch is opened, and a seek ends the walk where
-/// its keys do.
+/// A condition on the key alone is asked before a branch is opened, and a seek comes to no branch
+/// but those its keys select.
 #[nervix_primitives::test]
 async fn a_read_opens_only_the_branches_its_keys_select() {
     let tenants = ["a", "ab", "acme", "b", "beta"];
@@ -641,12 +650,14 @@ async fn a_read_opens_only_the_branches_its_keys_select() {
     let mut read = node.read(&table, &layout(&columns()));
     read.condition = Some(node.condition("starts_with(branch.tenant, 'a')", &columns()));
     let pages = state.pages(&node, read).await;
+    assert_eq!(state.examined(), 5);
     assert_eq!(state.opened_tenants(), ["a", "ab", "acme"]);
     assert_eq!(rows_of_all(&pages), state.rows()[..3]);
 
     let mut read = node.read(&table, &layout(&columns()));
     read.seek.fixed = vec![RuntimeValue::String("acme".to_owned())];
     let pages = state.pages(&node, read).await;
+    assert_eq!(state.examined(), 1);
     assert_eq!(state.opened_tenants(), ["acme"]);
     assert_eq!(rows_of_all(&pages), state.rows()[2..3]);
 
@@ -654,6 +665,7 @@ async fn a_read_opens_only_the_branches_its_keys_select() {
     read.seek.lower = Bound::Excluded(RuntimeValue::String("a".to_owned()));
     read.seek.upper = Bound::Included(RuntimeValue::String("b".to_owned()));
     let pages = state.pages(&node, read).await;
+    assert_eq!(state.examined(), 3);
     assert_eq!(state.opened_tenants(), ["ab", "acme", "b"]);
     assert_eq!(rows_of_all(&pages), state.rows()[1..4]);
 
@@ -661,6 +673,7 @@ async fn a_read_opens_only_the_branches_its_keys_select() {
     let mut read = node.read(&table, &layout(&columns()));
     read.until = tenant_order().position(&tenant("ab"));
     let pages = state.pages(&node, read).await;
+    assert_eq!(state.examined(), 2);
     assert_eq!(state.opened_tenants(), ["a", "ab"]);
     assert_eq!(rows_of_all(&pages), state.rows()[..2]);
 }

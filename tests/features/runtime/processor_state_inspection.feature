@@ -98,8 +98,12 @@ Feature: Bounded typed reorderer and correlator state inspection
       {"region":"east","sequence":2,"secret":"east-two"}
       """
     Then within "30s" client "reader" sees reorderer "held_notifications" hold 5 rows
+    # The saved page returned the first row the eastern branch holds, and the read goes on after it.
     When client "reader" resumes the saved reorderer "held_notifications" state page
-    Then the typed inspection refuses the read with "stale_continuation"
+    Then the last processor state section "pending" rows match
+      """
+      {"branch":{"region":"east"},"fields":{"region":"east","sequence":1,"secret":"\u003cmasked\u003e","output":0},"ordering_key":{"sequence":1}}
+      """
     When client "reader" submits this Plexus command request
       """
       SHOW REORDERER absent STATE pending FORMAT JSON;

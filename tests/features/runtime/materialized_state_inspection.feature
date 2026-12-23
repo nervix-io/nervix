@@ -232,7 +232,7 @@ Feature: Bounded typed materialized relay inspection
       | 3            |
 
   @materialized_state_inspection
-  Scenario Outline: Typed owner pages keep exact branch state, sensitivity and continuation identity
+  Scenario Outline: Typed owner pages keep exact branch state and sensitivity, and a read goes on from its position
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -354,9 +354,16 @@ Feature: Bounded typed materialized relay inspection
       """
       {"branch":{"tenant":"\u003cmasked\u003e"},"fields":{"tenant":"\u003cmasked\u003e","secret":"\u003cmasked\u003e","seq":5,"ingested_at_low_watermark":9}}
       """
-    And the materialized inspection cut differs from the saved continuation
+    And the relay's materialized rows changed after the saved page
+    # The continuation names the last branch it returned, so the read goes on with the next one
+    # whatever happened to the rows it already returned.
     When inspection client "reader" resumes relay "events" with the saved continuation
-    Then the typed inspection refuses the read with "stale_continuation"
+    Then the last typed inspection has 1 returned rows and 2 complete rows
+    And the last typed inspection carries no continuation
+    And the last typed inspection rows match
+      """
+      {"branch":{"tenant":"\u003cmasked\u003e"},"fields":{"tenant":"\u003cmasked\u003e","secret":"\u003cmasked\u003e","seq":4,"ingested_at_low_watermark":8}}
+      """
     When client "reader" submits this Plexus command request
       """
       SHOW RELAY plain MATERIALIZED STATE record FORMAT JSON;

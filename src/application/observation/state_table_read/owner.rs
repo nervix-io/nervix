@@ -20,7 +20,8 @@ use meticulous::ResultExt as _;
 use nervix_execution::{Executor, MemoryClass};
 use nervix_interconnect::{ReadStateTablePage, StreamHandlerError, StreamingResponse};
 use nervix_models::{
-    BranchKeyPosition, ClusterNodeIdentity, StateInspectionRejection, StateTableBranchPosition,
+    BranchKeyPosition, ClusterNodeIdentity, DomainName, StateInspectionRejection,
+    StateTableBranchPosition, StateTableRef, Unit,
 };
 use nervix_primitives::time::{Instant, timeout_at};
 
@@ -119,11 +120,45 @@ impl SessionServiceImpl {
             self.unit_page(&page_executor, query, search, ask, reply, progress)
                 .await
         });
-        match begun_in_time(ask.time, progress, page).await {
+        let page = begun_in_time(ask.time, progress, page).await;
+        self.note_examined(
+            &query.domain,
+            &query.columns.table,
+            ask.source.unit,
+            progress,
+        );
+        match page {
             Some(Ok(answer)) => answer,
             Some(Err(refusal)) => Err(owner_page_refusal(refusal)),
             None => Ok(StateTablePage::unexamined()),
         }
+    }
+
+    /// Notes how many branches of `unit` a page came to. That tells a condition that goes straight
+    /// to its branches from one that walks all of them.
+    fn note_examined(
+        &self,
+        domain: &DomainName,
+        table: &StateTableRef,
+        unit: Unit,
+        progress: &ReadProgress,
+    ) {
+        let branches = progress.branches();
+        tracing::debug!(
+            domain = domain.as_str(),
+            ?table,
+            ?unit,
+            branches,
+            "answered a page of a state table"
+        );
+        #[cfg(feature = "testing")]
+        self.inner
+            .runtime
+            .fault_injection()
+            .record_examined_branches(
+                &nervix_models::DomainNodeRef::new(domain.clone(), table.entity()),
+                branches,
+            );
     }
 
     /// Reads the page `ask` describes from a unit this node keeps, within the allowances of
@@ -238,7 +273,9 @@ impl SessionServiceImpl {
                 .await;
             stream_state_table_page(&page_executor, answer, max_bytes).await
         });
-        let answer = match begun_in_time(time, progress, page).await {
+        let page = begun_in_time(time, progress, page).await;
+        self.note_examined(&request.domain, &request.table, request.unit, progress);
+        let answer = match page {
             Some(Ok(streamed)) => return streamed,
             Some(Err(refusal)) => Err(owner_page_refusal(refusal)),
             None => Ok(StateTablePage::unexamined()),

@@ -1,0 +1,422 @@
+@state_reads_in_key_order
+Feature: State reads in key order
+  A state table lists its rows by partition, then by the values of the branch key, then in the order
+  its processor keeps them. A continuation names the last position by those values, so the read goes
+  on from there whatever happened to the state meanwhile. A condition on the first fields of the key
+  reaches its branches without looking at the others, and a read that needs longer than its time
+  limit comes in several replies.
+
+  Scenario Outline: A state read in small replies reaches its end while records keep arriving on <cluster_size> nodes
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And node "node-1" has ONNX fixture resource directory "onnx_model"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE RESOURCE inference;
+      UPLOAD RESOURCE inference VERSION '{{onnx_model}}';
+      CREATE SCHEMA event ( tenant STRING, user_id I64, txn_id I64, vector ARRAY<F32, 2> );
+      CREATE SCHEMA payment ( tenant STRING, user_id I64, txn_id I64, amount I64 );
+      CREATE SCHEMA paid ( txn_id I64, amount I64 );
+      CREATE SCHEMA summary ( samples I64 );
+      CREATE SCHEMA scored ( score ARRAY<F32, 1> );
+      CREATE SCHEMA running_state ( total ARRAY<F32, 2> );
+      CREATE SCHEMA txn ( txn_id I64 );
+      CREATE SCHEMA user_key ( tenant STRING, user_id I64 );
+      CREATE JAQ JSON CODEC event_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[] | .vector = [1.0, 2.0]';
+      CREATE JAQ JSON CODEC payment_codec TO SCHEMA payment
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE PARAMETRIZER by_user SCHEMA user_key TTL 5m PARTITIONS 3 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_user WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY payments SCHEMA payment PARAMETRIZED BY by_user;
+      CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_user;
+      CREATE RELAY ordered_events SCHEMA event PARAMETRIZED BY by_user;
+      CREATE RELAY paid_orders SCHEMA paid PARAMETRIZED BY by_user;
+      CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_user;
+      CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_user;
+      CREATE VHOST edge key-order-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT payment_ingress ON edge PATH '/payments';
+      CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM event_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO incoming INHERIT ALL
+        PARAMETRIZED BY by_user SET tenant = message.tenant, user_id = message.user_id
+        FLUSH IMMEDIATE;
+      CREATE HTTP ENDPOINT INGESTOR payment_ingestor FROM payment_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING payment_codec
+        TO payments INHERIT ALL
+        PARAMETRIZED BY by_user SET tenant = message.tenant, user_id = message.user_id
+        FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR seen_txns FROM incoming
+        DEDUPLICATE ON SCHEMA txn INHERIT txn_id
+        MAX TIME 1h PARAMETRIZED BY by_user
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE;
+      CREATE REORDERER held_events FROM incoming
+        BY SCHEMA txn INHERIT txn_id
+        MAX TIME 10m PARAMETRIZED BY by_user
+        TO ordered_events INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
+      CREATE CORRELATOR match_orders
+        LEFT FROM incoming
+        RIGHT FROM payments
+        CORRELATE WHERE left.txn_id = right.txn_id
+        MATCH EARLIEST
+        MAX TIME 10m
+        ON CORRELATION TIMEOUT DROP, DROP
+        PARAMETRIZED BY by_user
+        TO paid_orders SET txn_id = left.txn_id, amount = right.amount
+        FLUSH IMMEDIATE;
+      CREATE WINDOW PROCESSOR recent_events FROM incoming
+        WIDTH 3 MESSAGES 1h DURATION STEP 1 MESSAGES MAX STATE SIZE 1MiB PARAMETRIZED BY by_user
+        TO summaries SET samples = COUNT(input.txn_id);
+      CREATE INFERENCER running FROM incoming
+        USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
+        INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector, 'state_in' DENSE TENSOR<F32>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' DENSE TENSOR<F32>[2] }
+        OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
+        PARAMETRIZED BY by_user
+        TO scored SET score = score FLUSH IMMEDIATE;
+      START;
+      """
+    # Two records of each of eight branches, interleaved.
+    When http payload is posted to node "node-1" with host "key-order-{{test_id}}.example.com" path "/events"
+      """
+      [
+        {"tenant":"beta","user_id":10,"txn_id":101}, {"tenant":"acme","user_id":3,"txn_id":102},
+        {"tenant":"acme-west","user_id":3,"txn_id":103}, {"tenant":"acme","user_id":10,"txn_id":104},
+        {"tenant":"beta","user_id":2,"txn_id":105}, {"tenant":"acme","user_id":-2,"txn_id":106},
+        {"tenant":"beta","user_id":1,"txn_id":107}, {"tenant":"acme","user_id":1,"txn_id":108},
+        {"tenant":"beta","user_id":10,"txn_id":109}, {"tenant":"acme","user_id":3,"txn_id":110},
+        {"tenant":"acme-west","user_id":3,"txn_id":111}, {"tenant":"acme","user_id":10,"txn_id":112},
+        {"tenant":"beta","user_id":2,"txn_id":113}, {"tenant":"acme","user_id":-2,"txn_id":114},
+        {"tenant":"beta","user_id":1,"txn_id":115}, {"tenant":"acme","user_id":1,"txn_id":116}
+      ]
+      """
+    Then within "30s" a client of every node sees deduplicator "seen_txns" hold 16 rows
+    And within "30s" a client of every node sees reorderer "held_events" hold 16 rows
+    And within "30s" a client of every node sees correlator "match_orders" hold 16 rows
+    And within "30s" a client of every node sees window "recent_events" hold 16 rows
+    And within "30s" a client of every node sees inferencer "running" hold 8 rows
+    # Every line changes branches that were read already and branches that were not, and some lines
+    # bring new branches. A payment takes the order it pays out of the correlator, and the third
+    # record of a branch pushes the first one out of its window.
+    Given these records are ready to arrive at node "node-1" for host "key-order-{{test_id}}.example.com"
+      | /events                                                                                    | /payments                                                   |
+      | [{"tenant":"acme","user_id":1,"txn_id":201},{"tenant":"beta","user_id":2,"txn_id":202}]     | [{"tenant":"acme","user_id":3,"txn_id":102,"amount":5}]     |
+      | [{"tenant":"acme","user_id":0,"txn_id":203},{"tenant":"zeta","user_id":4,"txn_id":204}]     |                                                             |
+      | [{"tenant":"acme","user_id":-2,"txn_id":205},{"tenant":"beta","user_id":10,"txn_id":206}]   | [{"tenant":"beta","user_id":1,"txn_id":115,"amount":5}]     |
+      | [{"tenant":"acme-west","user_id":3,"txn_id":207},{"tenant":"beta","user_id":1,"txn_id":208}] |                                                             |
+      | [{"tenant":"acme","user_id":10,"txn_id":209},{"tenant":"beta","user_id":-5,"txn_id":210}]   | [{"tenant":"acme","user_id":10,"txn_id":104,"amount":5}]    |
+      | [{"tenant":"acme","user_id":3,"txn_id":211},{"tenant":"beta","user_id":2,"txn_id":212}]     |                                                             |
+      | [{"tenant":"aaron","user_id":7,"txn_id":213},{"tenant":"zeta","user_id":4,"txn_id":214}]    | [{"tenant":"beta","user_id":10,"txn_id":101,"amount":5}]    |
+      | [{"tenant":"acme","user_id":1,"txn_id":215},{"tenant":"beta","user_id":10,"txn_id":216}]    |                                                             |
+      | [{"tenant":"acme","user_id":0,"txn_id":217},{"tenant":"beta","user_id":1,"txn_id":218}]     |                                                             |
+      | [{"tenant":"acme","user_id":-2,"txn_id":219},{"tenant":"zeta","user_id":4,"txn_id":220}]    |                                                             |
+      | [{"tenant":"acme","user_id":10,"txn_id":221},{"tenant":"beta","user_id":2,"txn_id":222}]    |                                                             |
+      | [{"tenant":"aaron","user_id":7,"txn_id":223},{"tenant":"beta","user_id":-5,"txn_id":224}]   |                                                             |
+      | [{"tenant":"acme","user_id":3,"txn_id":225},{"tenant":"zeta","user_id":4,"txn_id":226}]     |                                                             |
+      | [{"tenant":"acme","user_id":1,"txn_id":227},{"tenant":"beta","user_id":10,"txn_id":228}]    |                                                             |
+    Then within "2m" these state tables are read to their end in replies of 3 rows through every node in turn, while a line of those records arrives before each further reply
+      | state table                                | row    | follows     |
+      | RELAY incoming MATERIALIZED STATE record   |        |             |
+      | DEDUPLICATOR seen_txns STATE keys          | txn_id | seen_at     |
+      | REORDERER held_events STATE pending        | txn_id | received_at |
+      | CORRELATOR match_orders STATE left         | txn_id | received_at |
+      | WINDOW PROCESSOR recent_events STATE rows  | txn_id | sequence    |
+      | INFERENCER running STATE state             |        |             |
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: A continuation outlives every change of the state and ends with a new schema or partition count on <cluster_size> nodes
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE JAQ JSON CODEC event_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE VHOST edge token-life-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      START;
+      """
+    When http payload is posted to node "node-1" with host "token-life-{{test_id}}.example.com" path "/events"
+      """
+      [{"tenant":"alpha","seq":1},{"tenant":"beta","seq":1},{"tenant":"gamma","seq":1},{"tenant":"delta","seq":1}]
+      """
+    Then within "30s" node "node-1" eventually reports materialized state for relay "events" containing
+      """
+      {"branch":{"tenant":"alpha"},"fields":{"tenant":"alpha","seq":1}}
+      {"branch":{"tenant":"beta"},"fields":{"tenant":"beta","seq":1}}
+      {"branch":{"tenant":"gamma"},"fields":{"tenant":"gamma","seq":1}}
+      {"branch":{"tenant":"delta"},"fields":{"tenant":"delta","seq":1}}
+      """
+    Given client "reader" is connected to node "node-1"
+    When client "reader" executes these Plexus commands
+      """
+      SHOW RELAY events MATERIALIZED STATE record LIMIT 1 FORMAT JSON;
+      """
+    Then the last typed inspection has 1 returned rows and 4 complete rows
+    And the inspection continuation is saved with its complete counts and rows
+    # Every branch changes, one more comes, and the domain gets another relay.
+    When http payload is posted to node "node-1" with host "token-life-{{test_id}}.example.com" path "/events"
+      """
+      [{"tenant":"alpha","seq":2},{"tenant":"beta","seq":2},{"tenant":"gamma","seq":2},{"tenant":"delta","seq":2},{"tenant":"epsilon","seq":2}]
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE RELAY audit SCHEMA event UNPARAMETRIZED;
+      """
+    Then within "30s" node "node-1" eventually reports materialized state for relay "events" containing
+      """
+      {"branch":{"tenant":"alpha"},"fields":{"tenant":"alpha","seq":2}}
+      {"branch":{"tenant":"beta"},"fields":{"tenant":"beta","seq":2}}
+      {"branch":{"tenant":"gamma"},"fields":{"tenant":"gamma","seq":2}}
+      {"branch":{"tenant":"delta"},"fields":{"tenant":"delta","seq":2}}
+      {"branch":{"tenant":"epsilon"},"fields":{"tenant":"epsilon","seq":2}}
+      """
+    When inspection client "reader" resumes relay "events" with the saved continuation
+    Then the last typed inspection has 1 returned rows and 5 complete rows
+    # A new field makes the relay's rows another state, which the domain fills anew.
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER SCHEMA event ADD FIELD note STRING OPTIONAL;
+      """
+    And inspection client "reader" resumes relay "events" with the saved continuation
+    Then the typed inspection refuses the read with "stale_continuation"
+    When http payload is posted to node "node-1" with host "token-life-{{test_id}}.example.com" path "/events"
+      """
+      [{"tenant":"alpha","seq":3},{"tenant":"beta","seq":3},{"tenant":"gamma","seq":3},{"tenant":"delta","seq":3}]
+      """
+    Then within "30s" node "node-1" eventually reports materialized state for relay "events" containing
+      """
+      {"branch":{"tenant":"alpha"},"fields":{"tenant":"alpha","seq":3}}
+      {"branch":{"tenant":"beta"},"fields":{"tenant":"beta","seq":3}}
+      {"branch":{"tenant":"gamma"},"fields":{"tenant":"gamma","seq":3}}
+      {"branch":{"tenant":"delta"},"fields":{"tenant":"delta","seq":3}}
+      """
+    When client "reader" executes these Plexus commands
+      """
+      SHOW RELAY events MATERIALIZED STATE record LIMIT 1 FORMAT JSON;
+      """
+    Then the last typed inspection has 1 returned rows and 4 complete rows
+    And the inspection continuation is saved with its complete counts and rows
+    # Another count of partitions gives the branches another order.
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 4;
+      """
+    And inspection client "reader" resumes relay "events" with the saved continuation
+    Then the typed inspection refuses the read with "stale_continuation"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: A condition on the first fields of the key examines only the branches it selects on <cluster_size> nodes
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event ( tenant STRING, user_id I64, seq I64 );
+      CREATE JAQ JSON CODEC event_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE SCHEMA user_key ( tenant STRING, user_id I64 );
+      CREATE SCHEMA event_order ( seq I64 );
+      CREATE SCHEMA summary ( samples I64 );
+      CREATE PARAMETRIZER by_user SCHEMA user_key TTL 5m PARTITIONS 3 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_user WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_user;
+      CREATE RELAY ordered_events SCHEMA event PARAMETRIZED BY by_user;
+      CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_user;
+      CREATE VHOST edge key-seek-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL
+        PARAMETRIZED BY by_user SET tenant = message.tenant, user_id = message.user_id
+        FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR seen_events FROM events
+        DEDUPLICATE ON SCHEMA event_order INHERIT seq
+        MAX TIME 1h PARAMETRIZED BY by_user
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE;
+      CREATE REORDERER held_events FROM events
+        BY SCHEMA event_order INHERIT seq
+        MAX TIME 10m PARAMETRIZED BY by_user
+        TO ordered_events INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
+      CREATE WINDOW PROCESSOR recent_events FROM events
+        WIDTH 10 MESSAGES 1h DURATION STEP 10 MESSAGES MAX STATE SIZE 1MiB PARAMETRIZED BY by_user
+        TO summaries SET samples = COUNT(input.seq);
+      START;
+      """
+    When http payload is posted to node "node-1" with host "key-seek-{{test_id}}.example.com" path "/events"
+      """
+      [
+        {"tenant":"zeta","user_id":3,"seq":1}, {"tenant":"acme","user_id":5,"seq":2},
+        {"tenant":"beta","user_id":4,"seq":3}, {"tenant":"acme-west","user_id":1,"seq":4},
+        {"tenant":"acme","user_id":1,"seq":5}, {"tenant":"beta","user_id":3,"seq":6},
+        {"tenant":"acme","user_id":4,"seq":7}, {"tenant":"acme-west","user_id":3,"seq":8},
+        {"tenant":"acme","user_id":2,"seq":9}, {"tenant":"beta","user_id":2,"seq":10},
+        {"tenant":"acme","user_id":3,"seq":11}
+      ]
+      """
+    Then within "30s" a client of every node sees deduplicator "seen_events" hold 11 rows
+    And within "30s" a client of every node sees reorderer "held_events" hold 11 rows
+    And within "30s" a client of every node sees window "recent_events" hold 11 rows
+    And within "30s" a client of every node sees relay "events" hold 11 materialized rows
+    Given client "reader" is connected to node "node-1"
+    Then client "reader" reads these state tables by examining only the branches listed
+      | state table                               | condition                                                               | rows | branches |
+      | RELAY events MATERIALIZED STATE record    | branch.tenant = 'acme'                                                  | 5    | 5        |
+      | RELAY events MATERIALIZED STATE record    | branch.tenant = 'acme' AND branch.user_id >= 2 AND branch.user_id < 4   | 2    | 2        |
+      | RELAY events MATERIALIZED STATE record    | branch.tenant = 'acme' AND branch.user_id BETWEEN 3 AND 9               | 3    | 3        |
+      | RELAY events MATERIALIZED STATE record    | branch.tenant = 'acme' AND branch.user_id = 3                           | 1    | 1        |
+      | RELAY events MATERIALIZED STATE record    | branch.tenant = 'acme' AND state.seq = 9                                | 1    | 5        |
+      | RELAY events MATERIALIZED STATE record    | branch.tenant > 'acme' AND branch.tenant < 'zeta'                       | 5    | 5        |
+      | RELAY events MATERIALIZED STATE record    | branch.tenant = 'nobody'                                                | 0    | 0        |
+      | RELAY events MATERIALIZED STATE record    | branch.user_id = 3                                                      | 4    | 11       |
+      | DEDUPLICATOR seen_events STATE keys       | branch.tenant = 'acme'                                                  | 5    | 5        |
+      | DEDUPLICATOR seen_events STATE keys       | branch.tenant = 'acme' AND branch.user_id >= 2 AND branch.user_id < 4   | 2    | 2        |
+      | REORDERER held_events STATE pending       | branch.tenant = 'acme'                                                  | 5    | 5        |
+      | REORDERER held_events STATE pending       | branch.tenant = 'acme' AND branch.user_id >= 2 AND branch.user_id < 4   | 2    | 2        |
+      | WINDOW PROCESSOR recent_events STATE rows | branch.tenant = 'acme'                                                  | 5    | 5        |
+      | WINDOW PROCESSOR recent_events STATE rows | branch.tenant = 'acme' AND branch.user_id >= 2 AND branch.user_id < 4   | 2    | 2        |
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: A selective condition that needs longer than one time limit finds its row through several replies on <cluster_size> nodes
+    Given node-1 starts with state-inspection-read-timeout = 1s
+    And node-2 starts with state-inspection-read-timeout = 1s
+    And node-3 starts with state-inspection-read-timeout = 1s
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    # The function takes several milliseconds for every row it judges, so judging all of them takes
+    # several times the time limit.
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE UDF slowly_is_last WITH ROTO_0_13 ARGS (value I64) RETURNS BOOL
+        CODE $roto$
+          fn slowly_is_last(value: I64Column) -> BoolColumn {
+              let row = 0;
+              let count = 0;
+              while row < value.len() {
+                  count = 0;
+                  while count < 50000000 {
+                      count = count + 1;
+                  }
+                  row = row + 1;
+              }
+              value.eq_s(399 + count - 50000000)
+          }
+        $roto$;
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE JAQ JSON CODEC event_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION
+          'range(.count) | {tenant: (if . % 2 == 0 then "acme" else "beta" end), seq: .}';
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE SCHEMA summary ( samples I64 );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge slow-read-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE WINDOW PROCESSOR retained FROM events
+        WIDTH 1000 MESSAGES 1h DURATION STEP 1000 MESSAGES MAX STATE SIZE 4MiB PARAMETRIZED BY by_tenant
+        TO summaries SET samples = COUNT(input.seq);
+      START;
+      """
+    # The even numbers go to one branch and the odd ones to the other, so 399 stands last of all.
+    When http payload is posted to node "node-1" with host "slow-read-{{test_id}}.example.com" path "/events"
+      """
+      {"count":400}
+      """
+    Then within "30s" a client of every node sees window "retained" hold 400 rows
+    Given client "reader" is connected to node "node-1"
+    Then within "5m" client "reader" finds only the last row of this slow read, its seq 399, after replies that ended at their time limit without a row
+      """
+      SHOW WINDOW PROCESSOR retained STATE rows WHERE udf::slowly_is_last(state.seq) LIMIT 100
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @client_ingestor
+  Scenario Outline: Branches stand in the order of their numbers and texts, a DECIMAL by its number, on <cluster_size> nodes
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA trade ( desk STRING, price DECIMAL< 10, 2 >, lot I64 );
+      CREATE PARAMETRIZER by_trade SCHEMA trade TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY trades SCHEMA trade PARAMETRIZED BY by_trade WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE CLIENT PRODUCER INGESTOR trades_in
+        FROM SCHEMA trade
+          MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+          ON QUIESCE SUSPEND
+        TIMESTAMP NOW
+        TO trades INHERIT ALL
+        PARAMETRIZED BY by_trade
+          SET desk = message.desk, price = message.price, lot = message.lot
+          FLUSH IMMEDIATE;
+      START;
+      """
+    And client "app" is connected to the leader node
+    When client "app" opens producer "trades" on ingestor "trades_in" expecting fields "desk STRING, price DECIMAL< 10, 2 >, lot I64"
+    And producer "trades" submits batch "first" with rows
+      | desk | price | lot |
+      | b    | 1     | 1   |
+      | a    | 100   | 1   |
+      | a-1  | -3    | 1   |
+      | a    | 0     | 10  |
+      | a    | 19.90 | 7   |
+      | a    | 0     | -3  |
+      | a    | -0.05 | 10  |
+      | a    | 0     | 2   |
+    Then batch "first" completes
+    And within "30s" a client of every node sees relay "trades" hold 8 materialized rows
+    When client "app" executes these Plexus commands
+      """
+      SHOW RELAY trades MATERIALIZED STATE record FORMAT JSON;
+      """
+    Then the last state read returns the rows of these branches in this order
+      """
+      {"desk":"a","price":"-0.05","lot":10}
+      {"desk":"a","price":"0.00","lot":-3}
+      {"desk":"a","price":"0.00","lot":2}
+      {"desk":"a","price":"0.00","lot":10}
+      {"desk":"a","price":"19.90","lot":7}
+      {"desk":"a","price":"100.00","lot":1}
+      {"desk":"a-1","price":"-3.00","lot":1}
+      {"desk":"b","price":"1.00","lot":1}
+      """
+    And these state tables are read to their end in replies of 1 rows through every node in turn
+      | state table                            | row | follows |
+      | RELAY trades MATERIALIZED STATE record |     |         |
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |

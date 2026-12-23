@@ -27,7 +27,7 @@ use nervix_models::{
     StateTableBranchRows, StateTableReach, StateTableRowPosition, StateTableRowPositions,
 };
 use nervix_primitives::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::{Instant, timeout_at},
 };
 use nervix_vm::{RowSelection, TypedArray};
@@ -277,23 +277,44 @@ impl RowPosition for SeenKeyPosition {
     }
 }
 
-/// Whether a page has examined anything yet. Until then its read has nothing to answer with, and
-/// may be given up while it waits for memory.
+/// How far a page has come, which whoever waits for the page can follow.
 #[derive(Debug, Default)]
-pub(crate) struct ReadProgress(AtomicBool);
+pub(crate) struct ReadProgress {
+    /// Whether the page has examined anything yet. Until then its read has nothing to answer with,
+    /// and may be given up while it waits for memory.
+    examined: AtomicBool,
+    /// How many branches the page has come to.
+    branches: AtomicU64,
+}
 
 impl ReadProgress {
     /// The read begins, or begins again within a larger share.
     pub(crate) fn begin(&self) {
-        self.0.store(false, Ordering::Relaxed);
+        self.examined.store(false, Ordering::Relaxed);
+        self.branches.store(0, Ordering::Relaxed);
     }
 
     pub(crate) fn has_examined(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.examined.load(Ordering::Relaxed)
+    }
+
+    /// How many branches of its unit the page has come to, also those it found no row in. State
+    /// without branches counts as one.
+    pub(crate) fn branches(&self) -> u64 {
+        self.branches.load(Ordering::Relaxed)
     }
 
     fn examine(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.examined.store(true, Ordering::Relaxed);
+    }
+
+    /// The page comes to one more branch. Only the page itself counts them.
+    fn come_to_branch(&self) {
+        let branches = self
+            .branches()
+            .checked_add(1)
+            .assured("a unit has fewer branches than a u64 counts");
+        self.branches.store(branches, Ordering::Relaxed);
     }
 }
 
@@ -557,6 +578,7 @@ impl<S: StateTableSource> Examination<'_, S> {
             let Some(next) = branches.next() else {
                 return self.judge_chunk(source).await;
             };
+            self.examined.progress.come_to_branch();
             let key = match next {
                 NextBranch::Listed(key) => key,
                 NextBranch::Elsewhere(key) => {
