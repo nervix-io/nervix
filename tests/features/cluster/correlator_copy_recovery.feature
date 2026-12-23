@@ -145,8 +145,8 @@ Feature: The records a correlator holds survive the loss of its server
     And correlator "remind_orders" has complete checkpoints for both branches on replica "{{remind_replica}}" of owner "node-3"
     When node "node-3" is stopped
     Then node "node-1" eventually observes a stable leader
-    And within "90s" node "node-1" eventually reports scheduled "correlator" "settle_orders" taken over from "node-3" with no reset caused by "no_replica"
-    And within "90s" node "node-1" eventually reports scheduled "correlator" "remind_orders" taken over from "node-3" with no reset caused by "no_replica"
+    And within "90s" node "node-1" eventually reports scheduled "correlator" "settle_orders" taken over from "node-3" with no reset of "correlator_records"
+    And within "90s" node "node-1" eventually reports scheduled "correlator" "remind_orders" taken over from "node-3" with no reset of "correlator_records"
     # Every payment arrives only now, on the node that took over.
     And node "node-1" eventually accepts http traffic for host "correlator-copy-{{test_id}}.example.com" path "/payments"
       """
@@ -327,7 +327,7 @@ Feature: The records a correlator holds survive the loss of its server
       """
     When node "node-3" is stopped
     Then node "node-1" eventually observes a stable leader
-    And within "90s" node "node-1" eventually reports scheduled "correlator" "settle_orders" taken over from "node-3" with no reset caused by "no_replica"
+    And within "90s" node "node-1" eventually reports scheduled "correlator" "settle_orders" taken over from "node-3" with no reset of "correlator_records"
     And node "node-1" eventually accepts http traffic for host "correlator-discount-{{test_id}}.example.com" path "/orders"
       """
       [{"tenant":"beta","order_id":"o-2","item":"vase"},{"tenant":"acme","order_id":"o-2","item":"rug"}]
@@ -445,7 +445,7 @@ Feature: The records a correlator holds survive the loss of its server
     Given correlator "settle_orders" has complete checkpoints for both branches on replica "{{settle_replica}}" of owner "node-3"
     When node "node-3" is stopped
     Then node "node-1" eventually observes a stable leader
-    And within "90s" node "node-1" eventually reports scheduled "correlator" "settle_orders" taken over from "node-3" with no reset caused by "no_replica"
+    And within "90s" node "node-1" eventually reports scheduled "correlator" "settle_orders" taken over from "node-3" with no reset of "correlator_records"
     And node "node-1" eventually accepts http traffic for host "correlator-eviction-{{test_id}}.example.com" path "/payments"
       """
       [{"tenant":"beta","order_id":"o-1","amount":2},{"tenant":"gamma","order_id":"o-1","amount":3}]

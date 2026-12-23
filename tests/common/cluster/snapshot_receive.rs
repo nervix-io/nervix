@@ -294,7 +294,8 @@ impl SnapshotProbe {
             let revisions = page
                 .revised
                 .into_iter()
-                .filter(|entry| entry.state.kind() == expected.kind)
+                // The owner lists a branch from its start, at revision zero until it publishes.
+                .filter(|entry| entry.state.kind() == expected.kind && entry.lsm > 0)
                 .collect::<Vec<_>>();
             if revisions.len() == expected.branches {
                 return Ok(revisions);
