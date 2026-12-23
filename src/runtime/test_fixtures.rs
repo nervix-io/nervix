@@ -1777,6 +1777,57 @@ pub(super) fn junction_branch_template(
     }
 }
 
+/// The deduplicator `processor`, which drops what repeats an earlier `input.user_id` of `relay` within
+/// ten minutes and has no output routes. It is keyed by the batches a test hands it, without a
+/// scheduled parametrizer.
+pub(super) fn deduplicator_branch_template(processor: &ModelName, relay: &str) -> BranchTemplate {
+    let mut template = junction_branch_template(processor.as_str(), relay);
+    template.owner = NodeUnitRef::new(
+        NodeRef::new(ModelKind::Deduplicator, processor.clone()),
+        Unit::SINGLE,
+    );
+    let node = template
+        .processors
+        .get_mut(processor)
+        .assured("the fixture declares its one processor");
+    let keys = test_inherited_key_plan("user_id", ParseAsType::I64);
+    let program = compile_deduplicator_key_program(
+        processor,
+        &keys,
+        &user_schema(),
+        None,
+        nervix_vm::VmSettings::default(),
+    )
+    .assured("the deduplicator key compiles");
+    node.kind = ModelKind::Deduplicator;
+    node.operation = RelayProcessorOperationTemplate::Deduplicator {
+        output_routes: RelayProcessorOutputsTemplate { routes: Vec::new() },
+        deduplicate_on: keys,
+        max_time: Duration::from_secs(600),
+        compiled_key_program: Some(program),
+    };
+    template
+}
+
+/// The schema of the records [`deduplicator_branch_template`] reads.
+fn user_schema() -> Arc<CompiledSchema> {
+    test_schema(&[("user_id", ParseAsType::I64)])
+}
+
+/// One record of `user` in the branch of `key` for [`deduplicator_branch_template`], and the
+/// completion of its acknowledgement.
+pub(super) fn user_batch(key: &Option<BranchKey>, user: i64) -> (RelayRecordBatch, AckCompletion) {
+    let (acks, answer) = AckSet::root();
+    let batch = RelayRecordBatch::single(
+        user_schema(),
+        key.clone(),
+        test_runtime_row([("user_id".to_string(), RuntimeValue::I64(user))]),
+        acks,
+    )
+    .assured("one test row forms a relay batch");
+    (batch, answer)
+}
+
 pub(super) fn quiesce_test_batch() -> super::RelayRecordBatch {
     super::RelayRecordBatch::single(
         test_schema(&[("value", ParseAsType::I64)]),

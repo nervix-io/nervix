@@ -17,7 +17,7 @@
 
 use std::time::Duration;
 
-use nervix_models::{ModelKind, ModelName, NodeRef, ParseAsType, RelayName};
+use nervix_models::{ModelKind, ModelName, RelayName};
 use nervix_primitives::{
     sync::oneshot,
     time::{sleep, timeout},
@@ -26,54 +26,15 @@ use nervix_primitives::{
 use super::*;
 use crate::{
     runtime::deduplicator::{PublishedKeys, SavedKeys, decode_deduplicator_snapshot},
-    runtime_ack::{AckCompletion, AckOutcome, AckSet},
-    runtime_schema::{RuntimeValue, test_runtime_row},
+    runtime_ack::{AckCompletion, AckOutcome},
 };
 
 /// How long a test waits for something that happens soon, so a regression that leaves it waiting
 /// fails the test instead of hanging it.
 const WAIT: Duration = Duration::from_secs(30);
-/// How long the test deduplicator drops repeats, far longer than any test runs.
-const MAX_TIME: Duration = Duration::from_secs(600);
 
 fn deduplicator() -> ModelName {
     named::<ModelName>("unique_users")
-}
-
-/// A deduplicator of `orders` by `input.user_id` without output routes. It is keyed by the batches
-/// a test hands it, without a scheduled parametrizer.
-fn unique_users() -> Arc<BranchTemplate> {
-    let processor = deduplicator();
-    let mut template = junction_branch_template(processor.as_str(), "orders");
-    template.owner = NodeUnitRef::new(
-        NodeRef::new(ModelKind::Deduplicator, processor.clone()),
-        Unit::SINGLE,
-    );
-    let node = template
-        .processors
-        .get_mut(&processor)
-        .assured("the fixture declares its one processor");
-    let keys = test_inherited_key_plan("user_id", ParseAsType::I64);
-    let program = compile_deduplicator_key_program(
-        &processor,
-        &keys,
-        &user_schema(),
-        None,
-        nervix_vm::VmSettings::default(),
-    )
-    .assured("the deduplicator key compiles");
-    node.kind = ModelKind::Deduplicator;
-    node.operation = RelayProcessorOperationTemplate::Deduplicator {
-        output_routes: RelayProcessorOutputsTemplate { routes: Vec::new() },
-        deduplicate_on: keys,
-        max_time: MAX_TIME,
-        compiled_key_program: Some(program),
-    };
-    Arc::new(template)
-}
-
-fn user_schema() -> Arc<CompiledSchema> {
-    test_schema(&[("user_id", ParseAsType::I64)])
 }
 
 /// The users `keys` remembers, oldest first.
@@ -114,7 +75,7 @@ impl DeduplicatorUnit {
         Self {
             context: ProcessorRuntimeContext::new(runtime, domain),
             domain_clock,
-            template: unique_users(),
+            template: Arc::new(deduplicator_branch_template(&deduplicator(), "orders")),
             instances: ProcessorBranches::new(),
             steps: UnitSteps::new(),
         }
@@ -139,14 +100,7 @@ impl DeduplicatorUnit {
 
     /// One record of `user` in the branch of `key`.
     fn record(&self, key: &Option<BranchKey>, user: i64) -> Record {
-        let (acks, answer) = AckSet::root();
-        let batch = RelayRecordBatch::single(
-            user_schema(),
-            key.clone(),
-            test_runtime_row([("user_id".to_string(), RuntimeValue::I64(user))]),
-            acks,
-        )
-        .assured("one test row forms a relay batch");
+        let (batch, answer) = user_batch(key, user);
         let counters = self
             .runtime()
             .node_quiesce_counters(&self.context.domain, self.template.owner.node.clone());
