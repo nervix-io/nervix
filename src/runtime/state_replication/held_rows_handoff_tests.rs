@@ -152,7 +152,7 @@ impl KeepingNode {
             .answer_state_sync_request(request, after)
             .await
             .assured("the store takes and reads the newest publication")?;
-        Some(source.lsm())
+        Some(source.describe().lsm)
     }
 
     /// What the next branch of the key continues with, on a node that received `copy`.

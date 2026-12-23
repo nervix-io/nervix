@@ -1117,7 +1117,7 @@ impl LatestSnapshotWriter {
         Ok(Some(ReplaceableCheckpoint { key, selected }))
     }
 
-    #[cfg(any(test, feature = "benchmarks"))]
+    #[cfg(test)]
     fn write_latest_snapshot(
         &self,
         placement: &RuntimeStatePlacement,
@@ -2212,7 +2212,7 @@ impl RuntimeStateStore {
         writer.persist(PersistMode::SyncAll)
     }
 
-    #[cfg(any(test, feature = "benchmarks"))]
+    #[cfg(test)]
     pub(in crate::runtime) fn persist_latest_snapshot(
         &self,
         placement: &RuntimeStatePlacement,

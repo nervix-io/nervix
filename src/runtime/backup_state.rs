@@ -75,9 +75,10 @@ pub(crate) struct CapturedGuestSave {
 
 /// Where a cut found one branch's newest guest save.
 enum GuestSaveSource {
-    /// In the store the cut listed. The bytes stay in the cut's database view.
+    /// In the store the cut listed. The bytes stay in the cut's database view. Boxed: a listed
+    /// checkpoint holds that view and what it was listed as, far more than the shared save beside it.
     Stored {
-        checkpoint: ListedCheckpoint,
+        checkpoint: Box<ListedCheckpoint>,
         stored_bytes: u64,
     },
     /// In the branch's memory alone. The cut shares the save with the branch until its section is
@@ -1114,7 +1115,7 @@ impl Runtime {
                 placement: placement.to_remote(),
                 branch_fingerprint: placement.branch_key.as_ref().map(BranchKey::fingerprint),
                 source: GuestSaveSource::Stored {
-                    checkpoint,
+                    checkpoint: Box::new(checkpoint),
                     stored_bytes,
                 },
             });
