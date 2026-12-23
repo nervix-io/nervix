@@ -57,6 +57,7 @@ fn revision(nodes: Vec<NodeSchedule>) -> CommittedDomain {
         scheduled: Some(scheduled),
         lineages,
         runs,
+        lost: BTreeSet::new(),
     }
 }
 
@@ -406,6 +407,43 @@ fn a_server_that_starts_again_loses_only_its_own_part_of_a_node_on_every_server(
         }
     }
     assert_eq!(lost_parts, vec![listener_part("intake", "node-2")]);
+}
+
+#[test]
+fn a_server_that_leaves_a_node_on_every_server_loses_its_part_only_when_it_is_recorded_lost() {
+    let both = revision(vec![listener("intake", &["node-1", "node-2"])]);
+    let mut one_left = revision(vec![listener("intake", &["node-1"])]);
+    let mut needs_after = |lost: Option<&str>| {
+        one_left.lost = lost.into_iter().map(node_named).collect();
+        let mut coverage = SyncCoverage::of_request(ONE_REPLICA, &both);
+        coverage.look(&one_left);
+        let mut needs = BTreeMap::new();
+        for (partition, need) in coverage.partitions() {
+            let CoveredPartition::ServerPart { server, .. } = partition else {
+                panic!("the fixture schedules only a listener");
+            };
+            let is_lost = matches!(need, PartitionNeed::Lost { .. });
+            needs.insert(server.as_str().to_owned(), is_lost);
+        }
+        needs
+    };
+
+    assert_eq!(
+        needs_after(None),
+        BTreeMap::from([("node-1".to_owned(), false)]),
+        "a cordoned server saves its part as it gives it up"
+    );
+    assert_eq!(
+        needs_after(Some("node-2")),
+        BTreeMap::from([("node-1".to_owned(), false), ("node-2".to_owned(), true)]),
+        "a server that never answered again saved nothing"
+    );
+    assert_eq!(
+        needs_after(Some("node-1")),
+        BTreeMap::from([("node-1".to_owned(), false)]),
+        "a verdict decides nothing while the server still has its part, because it may be \
+         withdrawn"
+    );
 }
 
 #[test]

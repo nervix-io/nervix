@@ -301,6 +301,7 @@ impl SyncCoverage {
             return;
         };
         let runs = &committed.runs;
+        let lost = &committed.lost;
         for placed in scheduled.nodes() {
             let identity = placed.node.identity();
             // A graph node created after the request holds nothing the request is about.
@@ -348,29 +349,34 @@ impl SyncCoverage {
             }
             self.nodes.insert(identity, covered);
         }
-        self.keep_lost(formerly, runs);
+        self.keep_lost(formerly, runs, lost);
     }
 
     /// Keeps those of `gone`, partitions that the newest revision no longer has, that were lost
-    /// before their graph node gave them up in an orderly way.
+    /// before their graph node gave them up in an orderly way. A graph node that every server runs
+    /// gives up the part of a server that is cordoned or stops, and equally the part of one that is
+    /// recorded `lost`, whose run goes on in its record until another run of the server commits one.
     fn keep_lost(
         &mut self,
         gone: BTreeMap<CoveredPartition, PartitionPlace>,
         runs: &BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
+        lost: &BTreeSet<ClusterNodeName>,
     ) {
         for (partition, place) in gone {
             // A dropped graph node takes what it kept with it, however its servers ended.
             if !self.nodes.contains_key(&partition.unit().node) {
                 continue;
             }
-            let lost = match &place {
+            let last = match &place {
                 PartitionPlace::Lost { last } => Some(last.clone()),
                 PartitionPlace::On(_) | PartitionPlace::Nowhere { .. } => match place.asked() {
-                    Some(asked) if !asked.still_runs(runs) => Some(asked.server.clone()),
+                    Some(asked) if !asked.still_runs(runs) || lost.contains(&asked.server) => {
+                        Some(asked.server.clone())
+                    }
                     Some(_) | None => None,
                 },
             };
-            if let Some(last) = lost {
+            if let Some(last) = last {
                 self.partitions
                     .insert(partition, PartitionPlace::Lost { last });
             }
