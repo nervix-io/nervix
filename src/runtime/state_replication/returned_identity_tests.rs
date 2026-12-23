@@ -473,13 +473,13 @@ fn copied_processors() -> [NodeRef; 3] {
 }
 
 /// A deduplicator and a reorderer with `field` of their input as the key, and an inferencer that
-/// carries a sum with version `model` of its model. node-1 runs them and node-2 keeps their copies.
-/// `fingerprint` is the identity the key gives the first two.
+/// carries a sum with version `model_version` of its model. node-1 runs them and node-2 keeps their
+/// copies. `fingerprint` is the identity the key gives the first two.
 fn copied_schedule(
     domain: &DomainName,
     field: &str,
     fingerprint: SchemaFingerprint,
-    model: nervix_models::Version,
+    model_version: u64,
 ) -> ScheduledDomain {
     let schema = |name: &str, ty: ParseAsType, fields: &[&str]| {
         scheduled_model(nervix_models::Model::Schema(CreateSchema {
@@ -528,7 +528,7 @@ fn copied_schedule(
          TENSOR<F32>[2] } OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] } UNPARAMETRIZED TO totals \
          SET score = score FLUSH IMMEDIATE;",
     );
-    inferencer.resource_version = model;
+    inferencer.resource_version = model_version;
     ScheduledDomain::new(
         domain.clone(),
         vec![
