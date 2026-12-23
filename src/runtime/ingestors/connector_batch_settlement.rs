@@ -69,7 +69,7 @@ where
                 .await;
             if let Err(error) = intake {
                 if error.current_context().stopped() {
-                    host.record_unconfirmed_stop(positions.len());
+                    settlement.record_unconfirmed_stop(host, positions.len());
                     return BatchDisposition::Shutdown;
                 }
                 host.report_error(format!("{error:#}"));
@@ -86,7 +86,7 @@ where
                 Ok(acknowledgement) => acknowledgement,
                 Err(error) => {
                     if error.current_context().stopped() {
-                        host.record_unconfirmed_stop(positions.len());
+                        settlement.record_unconfirmed_stop(host, positions.len());
                         return BatchDisposition::Shutdown;
                     }
                     host.report_error(format!("{error:#}"));
@@ -134,7 +134,7 @@ where
             reject_batch(connector, host, settlement, positions).await
         }
         IngestorAcknowledgementOutcome::Shutdown => {
-            host.record_unconfirmed_stop(positions.len());
+            settlement.record_unconfirmed_stop(host, positions.len());
             BatchDisposition::Shutdown
         }
     };
