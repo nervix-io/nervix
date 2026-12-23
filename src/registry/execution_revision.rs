@@ -436,15 +436,16 @@ impl ExecutionRevision {
         Self::from_scheduled(&scheduled)
     }
 
-    /// Plans the domain's Models with each of its units where its committed record places it.
+    #[cfg(test)]
     pub(crate) fn from_scheduled(
         scheduled: &ScheduledDomain,
     ) -> error_stack::Result<Arc<Self>, ExecutionRevisionError> {
         Self::from_scheduled_at(scheduled, None)
     }
 
-    /// Plans the domain as [`Self::from_scheduled`] does, from committed runtime revision
-    /// `runtime_revision` when one carries `scheduled`.
+    /// Plans the domain's Models with each of its units where its committed record places it.
+    /// `runtime_revision` is the committed runtime revision that carries `scheduled`, when one
+    /// does.
     fn from_scheduled_at(
         scheduled: &ScheduledDomain,
         runtime_revision: Option<u64>,
