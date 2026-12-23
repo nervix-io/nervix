@@ -55,6 +55,9 @@ BACKUP CLUSTER TO './cluster-config.nvxb' WITHOUT STATE;
   included, without pausing a running domain. Its state and configuration need not be from one
   quiesced cut, and a window restored from it continues as after a crash, without the rows it
   confirmed after the copy it had published.
+  A node reads its guests' saves after its Kafka offsets. A source restored on those offsets can
+  therefore send a guest an input its save already holds, and skips none that a guest of the same
+  node had not saved.
 - `TIMEOUT <duration>` bounds each running domain's cut, from the wait for its mutation lease
   through its owners' staging, the cluster's application of the cut's pause included; the resume
   that follows is not bounded. It is valid with the normal quiesced capture, and without it the cut

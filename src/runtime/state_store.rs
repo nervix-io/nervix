@@ -2617,11 +2617,7 @@ impl RuntimeStateStore {
         let _installation = self.replica_installs.lock();
         let namespace = self.active_namespace(&self.db.snapshot(), domain)?;
         let identifier = identifier.into();
-        let mut prefix = namespace.prefix(domain);
-        prefix.extend_from_slice(domain.as_str().as_bytes());
-        prefix.push(0);
-        prefix.push(u8::from(state));
-        prefix.push(0);
+        let mut prefix = namespace.kind_prefix(domain, state);
         prefix.extend_from_slice(kind.as_str().as_bytes());
         prefix.push(0);
         prefix.extend_from_slice(identifier.as_str().as_bytes());

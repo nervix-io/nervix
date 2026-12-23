@@ -266,166 +266,175 @@ impl SnapshotTask {
     }
 }
 
-/// Explore `invariant` over one state store with `explore`.
-fn check_over_one_store(explore: fn(Box<dyn Fn() + Send + Sync>), invariant: fn(&Database)) {
+/// Explore `invariant` with `explore`, over the branch of a new key in each schedule and one state
+/// store for all of them.
+///
+/// A check whose branch runs the snapshot task explores random and PCT schedules only: that task
+/// waits for several events at once and takes one of those that are ready at random, which a
+/// depth-first search does not allow.
+fn check_a_branch<F>(explore: fn(Box<dyn Fn() + Send + Sync>), invariant: fn(OwnedBranch) -> F)
+where
+    F: Future<Output = ()> + 'static,
+{
     let directory = tempfile::tempdir().assured("the state directory opens");
     let database = Database::builder(directory.path())
         .open()
         .assured("a new state directory opens");
-    explore(Box::new(move || invariant(&database)));
+    explore(Box::new(move || {
+        shuttle::future::block_on(async {
+            let branch = OwnedBranch::start(&database);
+            let runtime = branch.runtime.clone();
+            invariant(branch).await;
+            // A written checkpoint is offered to the replicas by a task of the runtime. A node that
+            // stops ends those tasks and waits for them, and so does every schedule.
+            runtime.inner.state_replication_tasks.close();
+            runtime.inner.state_replication_tasks.wait().await;
+        });
+    }));
 }
 
 /// The guest saves after three callbacks while the production snapshot task offers and writes what
 /// it finds, a replica asks twice, and the disk is read beside them. Every copy is one whole save,
 /// none is older than the copy read before it, and the stop leaves the last save on the disk.
-fn saves_beside_the_snapshot_task(database: &Database) {
-    shuttle::future::block_on(async {
-        let branch = OwnedBranch::start(database);
-        let snapshots = branch.start_snapshot_task();
-        let replica = spawn({
-            let branch = branch.clone();
-            async move {
-                let offered = branch.state.offered_revision();
-                let first = branch.describe(None).await;
-                let first = first.map(|copy| copy.revision());
-                assert!(
-                    first >= offered,
-                    "a replica that was told of {offered:?} was answered with {first:?}"
-                );
-                yield_now().await;
-                if let Some(next) = branch.describe(first).await {
-                    assert!(
-                        Some(next.revision()) > first,
-                        "a replica was sent {next:?} beside the copy it holds"
-                    );
-                }
-            }
-        });
-        let disk = spawn({
-            let branch = branch.clone();
-            async move {
-                let mut read_before = None;
-                for _ in 0..SAVES {
-                    let stored = branch.stored_save();
-                    assert!(
-                        stored >= read_before,
-                        "the disk went back from save {read_before:?} to {stored:?}"
-                    );
-                    read_before = stored;
-                    yield_now().await;
-                }
-            }
-        });
-        for saved in 1..=SAVES {
-            branch.save(saved);
-            assert_eq!(
-                branch.restorable_save(),
-                Some((u64::from(saved), saved)),
-                "a new instance restores the newest save at once"
+async fn saves_beside_the_snapshot_task(branch: OwnedBranch) {
+    let snapshots = branch.start_snapshot_task();
+    let replica = spawn({
+        let branch = branch.clone();
+        async move {
+            let offered = branch.state.offered_revision();
+            let first = branch.describe(None).await;
+            let first = first.map(|copy| copy.revision());
+            assert!(
+                first >= offered,
+                "a replica that was told of {offered:?} was answered with {first:?}"
             );
             yield_now().await;
+            if let Some(next) = branch.describe(first).await {
+                assert!(
+                    Some(next.revision()) > first,
+                    "a replica was sent {next:?} beside the copy it holds"
+                );
+            }
         }
-        snapshots.finish().await;
-        assert_eq!(
-            branch.stored_save(),
-            Some(SAVES),
-            "the stopped branch left its last save off the disk"
-        );
-        replica.await.assured(MODEL_TASK_JOINS);
-        disk.await.assured(MODEL_TASK_JOINS);
-        assert_eq!(branch.stored_save(), Some(SAVES));
     });
+    let disk = spawn({
+        let branch = branch.clone();
+        async move {
+            let mut read_before = None;
+            for _ in 0..SAVES {
+                let stored = branch.stored_save();
+                assert!(
+                    stored >= read_before,
+                    "the disk went back from save {read_before:?} to {stored:?}"
+                );
+                read_before = stored;
+                yield_now().await;
+            }
+        }
+    });
+    for saved in 1..=SAVES {
+        branch.save(saved);
+        assert_eq!(
+            branch.restorable_save(),
+            Some((u64::from(saved), saved)),
+            "a new instance restores the newest save at once"
+        );
+        yield_now().await;
+    }
+    snapshots.finish().await;
+    assert_eq!(
+        branch.stored_save(),
+        Some(SAVES),
+        "the stopped branch left its last save off the disk"
+    );
+    replica.await.assured(MODEL_TASK_JOINS);
+    disk.await.assured(MODEL_TASK_JOINS);
+    assert_eq!(branch.stored_save(), Some(SAVES));
 }
 
 #[test]
 fn shuttle_guest_saves_reach_the_disk_whole_and_in_order() {
-    check_over_one_store(check_interleavings, saves_beside_the_snapshot_task);
+    check_a_branch(check_random_and_pct, saves_beside_the_snapshot_task);
 }
 
 /// Two replicas are told of one save, and each asks for it and then fetches the revision it was
 /// described while the guest saves twice more. Whichever answer writes first, neither replaces the
 /// copy the other replica is about to fetch.
-fn replicas_beside_a_guest_that_goes_on(database: &Database) {
-    shuttle::future::block_on(async {
-        let branch = OwnedBranch::start(database);
-        branch.save(1);
-        branch.state.offer_newest();
-        let mut replicas = Vec::with_capacity(REPLICAS.len());
-        for _ in REPLICAS {
-            let branch = branch.clone();
-            replicas.push(spawn(async move {
-                let described = branch
-                    .describe(None)
-                    .await
-                    .assured("the replica asks after it was told of a save");
-                yield_now().await;
-                let fetched = branch
-                    .runtime
-                    .owned_checkpoint_source(
-                        branch.runtime.executor(),
-                        branch.admitted_request(),
-                        StateCheckpointRead::Published,
-                        described.revision(),
-                    )
-                    .await
-                    .assured("the state store reads what it holds");
-                let Some(fetched) = fetched else {
-                    panic!("the node no longer holds {described:?}, which it described last");
-                };
-                assert_eq!(fetched.describe(), described);
-            }));
-        }
-        for saved in 2..=SAVES {
-            branch.save(saved);
+async fn replicas_beside_a_guest_that_goes_on(branch: OwnedBranch) {
+    branch.save(1);
+    branch.state.offer_newest();
+    let mut replicas = Vec::with_capacity(REPLICAS.len());
+    for _ in REPLICAS {
+        let branch = branch.clone();
+        replicas.push(spawn(async move {
+            let described = branch
+                .describe(None)
+                .await
+                .assured("the replica asks after it was told of a save");
             yield_now().await;
-        }
-        for replica in replicas {
-            replica.await.assured(MODEL_TASK_JOINS);
-        }
-        assert_eq!(
-            branch.restorable_save(),
-            Some((u64::from(SAVES), SAVES)),
-            "copying a save changed the guest's newest one"
-        );
-    });
+            let fetched = branch
+                .runtime
+                .owned_checkpoint_source(
+                    branch.runtime.executor(),
+                    branch.admitted_request(),
+                    StateCheckpointRead::Published,
+                    described.revision(),
+                )
+                .await
+                .assured("the state store reads what it holds");
+            let Some(fetched) = fetched else {
+                panic!("the node no longer holds {described:?}, which it described last");
+            };
+            assert_eq!(fetched.describe(), described);
+        }));
+    }
+    for saved in 2..=SAVES {
+        branch.save(saved);
+        yield_now().await;
+    }
+    for replica in replicas {
+        replica.await.assured(MODEL_TASK_JOINS);
+    }
+    assert_eq!(
+        branch.restorable_save(),
+        Some((u64::from(SAVES), SAVES)),
+        "copying a save changed the guest's newest one"
+    );
 }
 
 #[test]
 fn shuttle_replicas_fetch_the_save_they_were_described_while_the_guest_goes_on() {
-    check_over_one_store(check_interleavings, replicas_beside_a_guest_that_goes_on);
+    check_a_branch(check_interleavings, replicas_beside_a_guest_that_goes_on);
 }
 
 /// An ownership move takes the branch over while the production snapshot task offers and writes what
 /// the guest saved. Wherever that task stands, in the middle of an offer included, the copy the move
 /// describes to the next owner is the last save the guest made.
-fn an_ownership_move_beside_the_snapshot_task(database: &Database) {
-    shuttle::future::block_on(async {
-        let branch = OwnedBranch::start(database);
-        let snapshots = branch.start_snapshot_task();
-        for saved in 1..=SAVES {
-            branch.save(saved);
-            yield_now().await;
-        }
-        let described = branch
-            .runtime
-            .store_guest_handoff_checkpoint(&branch.placement, false)
-            .await
-            .assured("the state store takes every write of the check")
-            .assured("the node runs the branch it hands over");
-        assert_describes_its_save(&described);
-        assert_eq!(
-            described.lsm,
-            u64::from(SAVES),
-            "the next owner starts from a save the guest had already gone past"
-        );
-        snapshots.finish().await;
-    });
+async fn an_ownership_move_beside_the_snapshot_task(branch: OwnedBranch) {
+    let snapshots = branch.start_snapshot_task();
+    for saved in 1..=SAVES {
+        branch.save(saved);
+        yield_now().await;
+    }
+    let described = branch
+        .runtime
+        .store_guest_handoff_checkpoint(&branch.placement, false)
+        .await
+        .assured("the state store takes every write of the check")
+        .assured("the node runs the branch it hands over");
+    assert_describes_its_save(&described);
+    assert_eq!(
+        described.lsm,
+        u64::from(SAVES),
+        "the next owner starts from a save the guest had already gone past"
+    );
+    snapshots.finish().await;
 }
 
 #[test]
 fn shuttle_an_ownership_move_takes_the_last_save_beside_the_snapshot_task() {
-    check_over_one_store(
-        check_interleavings,
+    check_a_branch(
+        check_random_and_pct,
         an_ownership_move_beside_the_snapshot_task,
     );
 }
@@ -433,56 +442,53 @@ fn shuttle_an_ownership_move_takes_the_last_save_beside_the_snapshot_task() {
 /// The guest saves and offers three times while two replicas ask for the state and a third leaves
 /// in the middle of its answer. Whatever is being written then, the node's memory holds the newest
 /// save and at most one more, and only the newest once every answer ended.
-fn answers_beside_a_guest_that_offers_every_save(database: &Database) {
+async fn answers_beside_a_guest_that_offers_every_save(branch: OwnedBranch) {
     /// The newest save and the one being written.
     const MOST_IN_MEMORY: u64 = 2;
-    shuttle::future::block_on(async {
-        let branch = OwnedBranch::start(database);
-        branch.save(1);
-        branch.state.offer_newest();
-        let mut replicas = Vec::with_capacity(REPLICAS.len());
-        for _ in REPLICAS {
-            let branch = branch.clone();
-            replicas.push(spawn(async move {
-                branch
-                    .describe(None)
-                    .await
-                    .assured("the replica asks after it was told of a save");
-            }));
+    branch.save(1);
+    branch.state.offer_newest();
+    let mut replicas = Vec::with_capacity(REPLICAS.len());
+    for _ in REPLICAS {
+        let branch = branch.clone();
+        replicas.push(spawn(async move {
+            branch
+                .describe(None)
+                .await
+                .assured("the replica asks after it was told of a save");
+        }));
+    }
+    let leaving = spawn({
+        let branch = branch.clone();
+        async move {
+            branch.describe(None).await;
         }
-        let leaving = spawn({
-            let branch = branch.clone();
-            async move {
-                branch.describe(None).await;
-            }
-        });
-        for saved in 2..=SAVES {
-            branch.save(saved);
-            let held = branch.saves_in_memory();
-            assert!(
-                held <= MOST_IN_MEMORY,
-                "the node holds {held} saves of one branch after save {saved}"
-            );
-            branch.state.offer_newest();
-            yield_now().await;
-            leaving.abort();
-        }
-        for replica in replicas {
-            replica.await.assured(MODEL_TASK_JOINS);
-        }
-        // An answer that left early may still be writing, and its permit is free once it ended.
-        drop(branch.state.saves.codec.write_permit().await);
-        assert_eq!(
-            branch.saves_in_memory(),
-            1,
-            "a copied save stays in memory after its write ended"
-        );
     });
+    for saved in 2..=SAVES {
+        branch.save(saved);
+        let held = branch.saves_in_memory();
+        assert!(
+            held <= MOST_IN_MEMORY,
+            "the node holds {held} saves of one branch after save {saved}"
+        );
+        branch.state.offer_newest();
+        yield_now().await;
+        leaving.abort();
+    }
+    for replica in replicas {
+        replica.await.assured(MODEL_TASK_JOINS);
+    }
+    // An answer that left early may still be writing, and its permit is free once it ended.
+    drop(branch.state.saves.codec.write_permit().await);
+    assert_eq!(
+        branch.saves_in_memory(),
+        1,
+        "a copied save stays in memory after its write ended"
+    );
 }
 
 #[test]
 fn shuttle_a_branch_holds_its_newest_save_and_at_most_the_one_being_written() {
-    check_over_one_store(
+    check_a_branch(
         check_interleavings,
         answers_beside_a_guest_that_offers_every_save,
     );
@@ -491,73 +497,70 @@ fn shuttle_a_branch_holds_its_newest_save_and_at_most_the_one_being_written() {
 /// The branch leaves its unit while a replica asks for its state, and its key returns. The replica
 /// is answered with the last save whether memory or only the disk still holds it, nothing of the
 /// branch stays in memory while it is away, and the returned key goes on from its last save.
-fn an_evicted_branch_beside_a_replica(database: &Database) {
+async fn an_evicted_branch_beside_a_replica(branch: OwnedBranch) {
     const LAST: u8 = 2;
-    shuttle::future::block_on(async {
-        let branch = OwnedBranch::start(database);
-        let snapshots = branch.start_snapshot_task();
-        for saved in 1..=LAST {
-            branch.save(saved);
-            yield_now().await;
+    let snapshots = branch.start_snapshot_task();
+    for saved in 1..=LAST {
+        branch.save(saved);
+        yield_now().await;
+    }
+    let replica = spawn({
+        let branch = branch.clone();
+        async move {
+            branch.describe(None).await;
+            branch.describe(None).await
         }
-        let replica = spawn({
-            let branch = branch.clone();
-            async move {
-                branch.describe(None).await;
-                branch.describe(None).await
-            }
-        });
-        snapshots.finish().await;
-        branch
-            .runtime
-            .release_departed_branch_state(&branch.placement);
-        let described = replica.await.assured(MODEL_TASK_JOINS);
-        if let Some(described) = described {
-            assert!(described.lsm <= u64::from(LAST));
-        }
-        assert_eq!(
-            branch.saves_in_memory(),
-            0,
-            "a branch that left its unit keeps its save in memory"
-        );
-        let described = branch
-            .describe(None)
-            .await
-            .assured("the disk holds the last save of a branch that left");
-        assert_eq!(described.lsm, u64::from(LAST));
-
-        let copy = branch
-            .runtime
-            .read_guest_copy(&branch.placement)
-            .await
-            .assured("the state store reads what it holds");
-        assert!(
-            copy.is_some(),
-            "a key that returns reads the save its branch left on the disk"
-        );
-        let (entry, charge) = ResumedCopy::into_parts(copy);
-        let state = branch
-            .runtime
-            .resumed_wasm_processor_state(branch.placement.clone(), entry)
-            .assured("the copy was read before");
-        drop(charge);
-        let returned = OwnedBranch {
-            state,
-            ..branch.clone()
-        };
-        assert_eq!(
-            returned.restorable_save(),
-            Some((u64::from(LAST), LAST)),
-            "the returned key starts from another save"
-        );
-        returned.save(SAVES);
-        assert_eq!(returned.restorable_save(), Some((u64::from(SAVES), SAVES)));
     });
+    snapshots.finish().await;
+    branch
+        .runtime
+        .release_departed_branch_state(&branch.placement);
+    let described = replica.await.assured(MODEL_TASK_JOINS);
+    if let Some(described) = described {
+        assert!(described.lsm <= u64::from(LAST));
+    }
+    assert_eq!(
+        branch.saves_in_memory(),
+        0,
+        "a branch that left its unit keeps its save in memory"
+    );
+    let described = branch
+        .describe(None)
+        .await
+        .assured("the disk holds the last save of a branch that left");
+    assert_eq!(described.lsm, u64::from(LAST));
+
+    let copy = branch
+        .runtime
+        .read_guest_copy(&branch.placement)
+        .await
+        .assured("the state store reads what it holds");
+    assert!(
+        copy.is_some(),
+        "a key that returns reads the save its branch left on the disk"
+    );
+    let (entry, charge) = ResumedCopy::into_parts(copy);
+    let state = branch
+        .runtime
+        .resumed_wasm_processor_state(branch.placement.clone(), entry)
+        .assured("the copy was read before");
+    drop(charge);
+    let returned = OwnedBranch {
+        state,
+        ..branch.clone()
+    };
+    assert_eq!(
+        returned.restorable_save(),
+        Some((u64::from(LAST), LAST)),
+        "the returned key starts from another save"
+    );
+    returned.save(SAVES);
+    assert_eq!(returned.restorable_save(), Some((u64::from(SAVES), SAVES)));
 }
 
 #[test]
 fn shuttle_an_evicted_branch_answers_its_replica_and_returns_from_its_last_save() {
-    check_over_one_store(check_interleavings, an_evicted_branch_beside_a_replica);
+    check_a_branch(check_random_and_pct, an_evicted_branch_beside_a_replica);
 }
 
 /// A reset gives the branch its next lifetime while a task of the lifetime it ends still saves and
@@ -565,96 +568,93 @@ fn shuttle_an_evicted_branch_answers_its_replica_and_returns_from_its_last_save(
 /// the reset is published the former task may save no more and no replica is answered from its state.
 /// The purge that follows the publication removes what the former lifetime stored, and none of its
 /// writes stores anything behind that purge.
-fn a_reset_beside_the_lifetime_it_ends(database: &Database) {
-    shuttle::future::block_on(async {
-        let former = OwnedBranch::start(database);
-        former.save(1);
-        let snapshots = former.start_snapshot_task();
-        let straggler = spawn({
-            let former = former.clone();
-            async move {
-                for saved in 2..=SAVES {
-                    if former
-                        .runtime
-                        .check_wasm_state_authority(&former.state)
-                        .is_err()
-                    {
-                        return;
-                    }
-                    former.save(saved);
-                    yield_now().await;
+async fn a_reset_beside_the_lifetime_it_ends(former: OwnedBranch) {
+    former.save(1);
+    let snapshots = former.start_snapshot_task();
+    let straggler = spawn({
+        let former = former.clone();
+        async move {
+            for saved in 2..=SAVES {
+                if former
+                    .runtime
+                    .check_wasm_state_authority(&former.state)
+                    .is_err()
+                {
+                    return;
                 }
+                former.save(saved);
+                yield_now().await;
             }
-        });
-
-        let runtime = former.runtime.clone();
-        let key = former.placement.branch_key.clone();
-        let mut generations = WasmStateGenerations::first();
-        generations.begin_reset(&WasmStateResetScope::AllBranches);
-        assign(&runtime, generations);
-        assert!(
-            runtime.check_wasm_state_authority(&former.state).is_err(),
-            "a task of the ended lifetime may still save"
-        );
-        assert!(
-            runtime
-                .inner
-                .state_replication_routing
-                .assigned_request(&former.placement, &named(OWNER))
-                .is_none(),
-            "a replica is still answered from the ended lifetime"
-        );
-        let mut fresh = PreparedWasmStateResetBranch {
-            key: key.clone(),
-            incarnation: Some(1),
-            initial_state: Some(guest_bytes(FRESH)),
-            previous: None,
-        };
-        let domain: DomainName = domain(DOMAIN);
-        runtime
-            .save_fresh_wasm_state(&domain, &named(PROCESSOR), Unit::SINGLE, &mut fresh)
-            .assured("the node owns the branch in its new lifetime");
-        let placement = OwnedBranch::current_placement(&runtime, key);
-        let state = runtime
-            .replicated_wasm_processor_state(placement.clone())
-            .assured("the new lifetime's state is in memory");
-        let next = OwnedBranch {
-            runtime,
-            placement,
-            state,
-        };
-        assert_eq!(
-            next.restorable_save(),
-            Some((1, FRESH)),
-            "the new lifetime starts from another save"
-        );
-        next.runtime
-            .purge_stale_runtime_state(&domain)
-            .assured("the state store takes every write of the check");
-        let next_snapshots = next.start_snapshot_task();
-        straggler.await.assured(MODEL_TASK_JOINS);
-        snapshots.finish().await;
-        next_snapshots.finish().await;
-        assert_eq!(next.restorable_save(), Some((1, FRESH)));
-        let stored = next
-            .store()
-            .latest_snapshot(&next.placement)
-            .assured("a stored checkpoint reads back whole")
-            .assured("the new lifetime's task wrote its first save as it stopped");
-        assert_eq!(stored.lsm, 1);
-        assert!(
-            stored.payload == guest_bytes(FRESH),
-            "the disk holds an ended lifetime's save as the new one's"
-        );
-        assert_eq!(
-            former.stored_save(),
-            None,
-            "a write of the ended lifetime stored a save behind the purge"
-        );
+        }
     });
+
+    let runtime = former.runtime.clone();
+    let key = former.placement.branch_key.clone();
+    let mut generations = WasmStateGenerations::first();
+    generations.begin_reset(&WasmStateResetScope::AllBranches);
+    assign(&runtime, generations);
+    assert!(
+        runtime.check_wasm_state_authority(&former.state).is_err(),
+        "a task of the ended lifetime may still save"
+    );
+    assert!(
+        runtime
+            .inner
+            .state_replication_routing
+            .assigned_request(&former.placement, &named(OWNER))
+            .is_none(),
+        "a replica is still answered from the ended lifetime"
+    );
+    let mut fresh = PreparedWasmStateResetBranch {
+        key: key.clone(),
+        incarnation: Some(1),
+        initial_state: Some(guest_bytes(FRESH)),
+        previous: None,
+    };
+    let domain: DomainName = domain(DOMAIN);
+    runtime
+        .save_fresh_wasm_state(&domain, &named(PROCESSOR), Unit::SINGLE, &mut fresh)
+        .assured("the node owns the branch in its new lifetime");
+    let placement = OwnedBranch::current_placement(&runtime, key);
+    let state = runtime
+        .replicated_wasm_processor_state(placement.clone())
+        .assured("the new lifetime's state is in memory");
+    let next = OwnedBranch {
+        runtime,
+        placement,
+        state,
+    };
+    assert_eq!(
+        next.restorable_save(),
+        Some((1, FRESH)),
+        "the new lifetime starts from another save"
+    );
+    next.runtime
+        .purge_stale_runtime_state(&domain)
+        .assured("the state store takes every write of the check");
+    let next_snapshots = next.start_snapshot_task();
+    straggler.await.assured(MODEL_TASK_JOINS);
+    snapshots.finish().await;
+    next_snapshots.finish().await;
+    assert_eq!(next.restorable_save(), Some((1, FRESH)));
+    let stored = next
+        .store()
+        .latest_snapshot(&next.placement)
+        .assured("a stored checkpoint reads back whole")
+        .assured("the new lifetime's task wrote its first save as it stopped");
+    assert_eq!(stored.lsm, 1);
+    assert!(
+        stored.payload == guest_bytes(FRESH),
+        "the disk holds an ended lifetime's save as the new one's"
+    );
+    assert_eq!(
+        former.stored_save(),
+        None,
+        "a write of the ended lifetime stored a save behind the purge"
+    );
 }
 
 #[test]
 fn shuttle_a_reset_never_shows_an_ended_lifetimes_save() {
-    check_over_one_store(check_random_and_pct, a_reset_beside_the_lifetime_it_ends);
+    check_a_branch(check_random_and_pct, a_reset_beside_the_lifetime_it_ends);
 }

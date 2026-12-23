@@ -71,16 +71,18 @@ A normal backup holds a quiesced cut for each running domain. Once intake and ac
 drain, each owner applies the selected cut revision and its runtime plan, then requests a fresh
 branch lifecycle checkpoint from its active supervisors before
 it reads its state. The cut asks no guest to save, because every callback already left its save in
-memory. It takes the newest save of each branch: from memory while the disk does not hold it yet,
-and otherwise from the database snapshot that also holds the node's other state. A cut therefore
-waits for no replica and for no write, and a save the disk has not taken yet is in the archive all
-the same. The archive stores a typed descriptor for each saved branch: processor, schema
+memory. It takes the newest save of each branch, after the node's Kafka offsets and other
+checkpoints: from memory while the disk does not hold it yet, and otherwise from the database. A cut
+therefore waits for no replica and for no write, and a save the disk has not taken yet is in the
+archive all the same. The archive stores a typed descriptor for each saved branch: processor, schema
 fingerprint, typed branch key and its fingerprint, generation, and save revision. Raw guest bytes
 occupy a separate section with a measured length and digest. `WITHOUT PAUSE` exports each branch's
-newest save the same way, with crash-consistent semantics; `WITHOUT STATE` omits them. Capture
-filters the current scheduled identity and active lifecycle before reconstructing branch keys. The
-saves of TTL or LRU evicted branches are omitted; they remain available for local branch
-reappearance without preventing a backup of the current lifecycle.
+newest save the same way while the domain goes on, with crash-consistent semantics: a node reads its
+guests after its offsets, so a restored source can repeat an input a guest of that node had saved,
+and skips none it had not. `WITHOUT STATE` omits them. Capture filters the current scheduled
+identity and the live branches: those the active lifecycle names, and those whose guest is in memory
+before a lifecycle names them. The saves of TTL or LRU evicted branches are omitted; they remain
+available for local branch reappearance without preventing a backup of the current lifecycle.
 The owner checks the committed generation before it selects a save, and stages one save at a time.
 It reads a stored one from the cut's database view under an admitted `restore_metadata` charge
 for the inline checkpoint and a bulk charge of two 64 KiB buffers beside the staged writer's output

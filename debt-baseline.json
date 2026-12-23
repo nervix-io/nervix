@@ -185,6 +185,8 @@
   "branch_inversion_renames": {
     "nervix_models::quiesce::impact::ConcreteBranchCoverage::Selected::keys": "nervix_models::quiesce::impact::BranchCoverage::Selected::keys",
     "nervix_server::metrics::MetricSeries::branch_instance_references": "nervix_server::metrics::MetricSeries::branch_references",
+    "nervix_server::runtime::backup_state::{impl#8}::capture_backup_state::needed": "nervix_server::runtime::backup_state::{impl#8}::captured_state::needed",
+    "nervix_server::runtime::backup_state::{impl#8}::capture_backup_state::published": "nervix_server::runtime::backup_state::{impl#8}::captured_state::published",
     "nervix_server::runtime::branch_runtime::evict_branch_instance_instances_to_capacity::evicted_keys": "nervix_server::runtime::branch_runtime::evict_branches_to_capacity::evicted_keys",
     "nervix_server::runtime::branch_runtime::expire_branch_instance_instances::expired_keys": "nervix_server::runtime::branch_runtime::expire_branches::expired_keys",
     "nervix_server::runtime::branch_runtime::{impl#4}::flush_all::keys": "nervix_server::runtime::branch_runtime::entrypoint::{impl#0}::flush_all::keys",

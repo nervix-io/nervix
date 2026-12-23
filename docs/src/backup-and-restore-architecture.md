@@ -181,7 +181,7 @@ A backup captures each domain at one cut, in sequence, and records which kind it
 | --- | --- | --- |
 | Quiesced | A running or paused domain, by default | Every input acknowledged before the cut is reflected in the archive and no admitted work remained at the cut. Inputs that were not acknowledged are redelivered by acknowledged ingestors after a restore, or lost for ingestors without acknowledgements, exactly as after a restart. The cut records when it engaged and released and what intake buffered, dropped and rejected meanwhile. |
 | Stopped | A stopped domain | The domain's stored checkpoints, read from one database snapshot on each owner. The domain needs no pause. |
-| Live | `WITHOUT PAUSE`, whatever the domain's status | The latest published checkpoints, captured without pausing a running domain: what a `SIGKILL` restart would recover. State and configuration need not be from one quiesced moment. |
+| Live | `WITHOUT PAUSE`, whatever the domain's status | The latest published checkpoints, captured without pausing a running domain: at least what a `SIGKILL` restart would recover. A WASM guest's save is its newest one, taken after the Kafka offsets the same owner captured. State and configuration need not be from one quiesced moment. |
 | Configuration only | `WITHOUT STATE` | Models, the domain record and resources, with no state sections. |
 
 A quiesced cut and a stopped cut hold the domain's replicated mutation lease, owned by the backup's
@@ -381,21 +381,26 @@ need not describe one quiesced moment. Capture then runs as one storage job:
 2. Every Kafka offset state and branch lifecycle checkpoint assigned to the node is sealed into the
    state store and synchronized to disk. A lifecycle that has not published its first checkpoint
    contributes none.
-3. The cut keeps the newest save of every WASM branch whose save the store does not hold yet, by
-   sharing it with the branch. One database snapshot then lists the domain's checkpoints by
+3. One database snapshot lists the domain's checkpoints, except the WASM guests' own, by
    placement and stored size without reading their payloads. Everything the capture later reads from
-   the store comes from this snapshot, however late it is read.
-4. A branch lifecycle is read only when a WASM, deduplicator, window or inferencer branch of its entity needs a
+   the store for them comes from this snapshot, however late it is read.
+4. Only then does the cut read the guests. It keeps the newest save of every WASM branch whose save
+   the store does not hold yet, by sharing it with the branch, and lists the stored saves in a second
+   database snapshot. An input's offset moves only after its guest has saved, so a save is never
+   older than an offset the same owner captured, also when a live cut lets both go on meanwhile. A
+   save that leaves memory between the two reads is stored by then, so the second snapshot holds it.
+5. A branch lifecycle is read only when a WASM, deduplicator, window or inferencer branch of its entity needs a
    typed key, one lifecycle at a time, and only the needed keys are kept. A branch its lifecycle no
    longer holds was evicted and contributes nothing, even when its checkpoint remains for local
    reappearance.
-5. A running or paused domain contributes the deduplicator keyspaces, windows and inference tensors its branch tasks
+   A guest in memory names its branch itself, so a live cut also takes the save of a branch that is
+   too new for the lifecycle it read.
+6. A running or paused domain contributes the deduplicator keyspaces, windows and inference tensors its branch tasks
    published, each superseding its stored checkpoint, and the fresh materialized relay generations
    it captures under each relay's assignment barrier. A stopped domain contributes stored
    checkpoints only, materialized relays included.
-   A guest save the cut kept in step 3 supersedes its stored checkpoint in either case: a stopped
-   domain still holds one when its last write failed.
-6. Each selected state becomes archive sections in node staging, one checkpoint at a time.
+   A guest save the cut kept in step 4 supersedes its stored checkpoint.
+7. Each selected state becomes archive sections in node staging, one checkpoint at a time.
 
 The cut keeps what it captured while it stages it, and staging takes more of the same memory
 classes, so the cut and its staging are one attempt within an owner's shares of `restore_metadata`
@@ -1201,6 +1206,9 @@ They hold within these limits:
   so a placement that moves during the cut can be staged by neither node, or by both, and a section
   staged twice fails the archive's layout. A quiesced or stopped cut holds the lease, so its
   schedule cannot move.
+- **Live cuts over several owners.** The owners of a live cut capture at the same time and share no
+  common moment. When a source and the graph node that keeps its rows run on different nodes, the
+  archived offsets can be ahead of the archived state, and a restore does not read those rows again.
 - **Memory.** One record section is at most 64 MiB, and a node stages at most 128 GiB of
   artifacts, one archive included. Restore preparation is bounded by the `restore_metadata` class, 2 GiB per node
   by default; capture conversion charges to it as well. Individual materialized relays, keyspaces,
