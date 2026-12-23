@@ -63,11 +63,13 @@ BACKUP CLUSTER TO './cluster-config.nvxb' WITHOUT STATE;
 - `TIMEOUT <duration>` bounds each running domain's cut, from the wait for its mutation lease
   through its owners' staging, the cluster's application of the cut's pause included; the resume
   that follows is not bounded. It is valid with the normal quiesced capture, and without it the cut
-  has 60 seconds. Domains are captured in sequence and each receives its own budget. Each remote
-  owner stages its share of a domain's state within that same budget, however long its state takes to stage; a stopped domain's remote owners stage within the
-  budget too. A `WITHOUT PAUSE` capture has the default 60 seconds for all its attempts together.
-  The leader's own share of those two captures is not cut off at the budget, but the backup fails
-  when it ends later. The command's total wait includes all cuts, admission and archive assembly.
+  has the cluster's `DOMAIN_DRAIN_TIMEOUT`, 30 seconds by default. Domains are captured in sequence
+  and each receives its own budget. Each remote owner stages its share of a domain's state within
+  that same budget, however long its state takes to stage; a stopped domain's remote owners stage
+  within the budget too. A `WITHOUT PAUSE` capture has `DOMAIN_DRAIN_TIMEOUT` for all its attempts
+  together. The leader's own share of those two captures is not cut off at the budget, but the
+  backup fails when it ends later. The command's total wait includes all cuts, admission and archive
+  assembly.
 - The path names a file on the client's machine. A leading `~/` refers to the client user's home
   directory. In the web console it names the file the browser saves the archive as.
 
@@ -100,13 +102,17 @@ that could host it is cordoned or down, and a quiesced cut, before it pauses, wh
 runs the domain's work is not reported live, so an archive never lacks a placement's state. A
 `WITHOUT PAUSE` capture holds no lease, so failover or a relocation can move a placement while it
 runs. Nothing it read by then counts, and it captures the domain where its placements are now. A
-domain that goes on changing until the 60 seconds end fails the backup, which names the last change;
-send it again once the domain stops changing, or without `WITHOUT PAUSE`. It does not notice a
-branch on its way to another node because a parametrizer's [partition count
-changes](./partitioned-branches.md#repartitioning), and the archive can lack that branch: back up
-once `DESCRIBE PARAMETRIZER` reports no previous partitions. After a refusal over a
+domain that goes on changing until its budget ends fails the backup, which names the last change;
+send it again once the domain stops changing, or without `WITHOUT PAUSE`. After a refusal over a
 node, send the backup again once the node is back, or once failover has moved its
 placements; with replicas, failover promotes one as soon as the failed cut has released its lease.
+
+While a parametrizer's [partition count changes](./partitioned-branches.md#repartitioning), its
+branches move one by one to the nodes of their new partitions, and no backup notices that. The
+archive can then lack a branch that was on its way, and a restore begins it anew. A `WITHOUT PAUSE`
+capture is open to this for as long as its nodes read, a normal one only to a branch that moves
+between the moments at which two of its nodes capture. Back up once `DESCRIBE PARAMETRIZER` reports
+no previous partitions.
 
 The cut captures every kind of runtime state the archive holds: WASM guest saves, Kafka ingestor
 offsets, branch lifecycle, fresh materialized relay generations, deduplicator keyspaces, the rows
@@ -1036,7 +1042,7 @@ that compare restored and re-exported state.
 | Restored window rows a branch reopens | No row ceiling of their own; the rows and their views are charged to the independent state-read memory class while the branch reopens the window. The branch takes them as one charge, so the class holds at least the largest window |
 | Physical checkpoint placement encoding | 60 KiB, including domain and installation namespace |
 | Unpublished restore checkpoint keys and values per node | The smaller of 128 GiB and the size of the volume that holds the node database by default; configurable with `--restore-staging-max-bytes`, up to that size |
-| Freeze of one running domain | From its pause until its owners have staged their state, at most the backup's `TIMEOUT`, or the 60-second domain drain timeout when none is given. A pause the cluster applies slowly is ended at that deadline and the cut refused; only the replicated pause write, or a local installation of the paused state, already under way at the deadline finishes past it before the resume. Archive assembly and the download follow the resume |
+| Freeze of one running domain | From its pause until its owners have staged their state, at most the backup's `TIMEOUT`, or the cluster's `DOMAIN_DRAIN_TIMEOUT`, 30 seconds by default, when none is given. A pause the cluster applies slowly is ended at that deadline and the cut refused; only the replicated pause write, or a local installation of the paused state, already under way at the deadline finishes past it before the resume. Archive assembly and the download follow the resume |
 
 The freeze covers only the drain of admitted work, the confirming force flush and the owners'
 staging. The confirming force flush re-reads the materialized state each message parked by

@@ -201,8 +201,9 @@ materialized generations a quiesced cut taken just before the stop held.
 A quiesced cut freezes a domain for one drain and one publication round, and the transfer happens
 after the freeze ends. The leader's backup coordinator runs it in this order:
 
-1. **Budget.** The cut's deadline is the statement's `TIMEOUT`, or the 60-second domain drain
-   timeout when none is given, counted from before the lease wait.
+1. **Budget.** The cut's deadline is the statement's `TIMEOUT`, or the cluster's
+   `DOMAIN_DRAIN_TIMEOUT`, 30 seconds by default, when none is given, counted from before the lease
+   wait.
 2. **Tenure and lease.** The coordinator records its leader tenure, then acquires the domain's
    mutation lease for the execution. While another command holds it, the coordinator waits for
    the committed change that lets it try and writes no requests into the log. The same execution
@@ -369,11 +370,11 @@ The coordinator therefore compares the domain before and after its owners read i
 5. When a record differs, nothing the owners answered counts, a failure included. The coordinator
    has every owner it asked release what it staged, and starts again at the first step.
 
-All attempts share one budget, the 60-second domain drain timeout by default, since `TIMEOUT`
-belongs to a quiesced cut. A domain that changes during every attempt until the budget ends fails
-the backup, which names the last change beneath the timeout. A write that moves nothing, such as a
-new label or a replica assigned to another node, repeats the capture as well. A coordinator that
-loses its leadership during the read leaves the backup to the next leader, as in every other step.
+All attempts share one budget, the cluster's `DOMAIN_DRAIN_TIMEOUT`, since `TIMEOUT` belongs to a
+quiesced cut. A domain that changes during every attempt until the budget ends fails the backup,
+which names the last change beneath the timeout. A write that moves nothing, such as a new label or
+a replica assigned to another node, repeats the capture as well. A coordinator that loses its
+leadership during the read leaves the backup to the next leader, as in every other step.
 
 ## Capture On The Owners
 
@@ -1249,11 +1250,13 @@ They hold within these limits:
 - **Live cuts over several owners.** The owners of a live cut capture at the same time and share no
   common moment. When a source and the graph node that keeps its rows run on different nodes, the
   archived offsets can be ahead of the archived state, and a restore does not read those rows again.
-- **Live cuts while a partition count changes.** Keys then move one by one between the units a
+- **Cuts while a partition count changes.** Keys then move one by one between the units a
   parametrizer divides its entities into, and no committed record says which key has moved. When two
   units run on different nodes, the new owner can read its state before a key arrives and the old
   owner after it let the key go. The archive then lacks the key, and a restore begins its branch
-  anew. The change is over once `DESCRIBE PARAMETRIZER` reports no previous partitions.
+  anew. A live cut is open to this for as long as its owners read. A quiesced cut does not stop such
+  a move, and is open to one that falls between the captures of its owners. The change is over once
+  `DESCRIBE PARAMETRIZER` reports no previous partitions.
 - **Memory.** One record section is at most 64 MiB, and a node stages at most 128 GiB of
   artifacts, one archive included. Restore preparation is bounded by the `restore_metadata` class, 2 GiB per node
   by default; capture conversion charges to it as well. Individual materialized relays, keyspaces,

@@ -320,7 +320,7 @@ async fn a_node_reports_only_a_scheduled_processor_it_executes() {
         domain: named(domain),
         processor: processor(),
     };
-    let subject = RemoteOperationSubject::entity(&domain, ModelKind::WasmProcessor, &processor());
+    let subject = RemoteOperationSubject::entity(&domain, ModelKind::WasmProcessor, processor());
 
     let unknown = service.requested_wasm_report(request("elsewhere")).await;
     assert_eq!(

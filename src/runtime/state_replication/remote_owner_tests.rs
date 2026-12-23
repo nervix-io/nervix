@@ -273,8 +273,7 @@ async fn a_request_to_an_owner_that_left_ends_when_its_task_is_told_to_stop() {
     let failure = timeout(Duration::from_secs(30), fetch)
         .await
         .expect("the stop ends the wait for the owner")
-        .err()
-        .expect("nothing was fetched from an owner that left");
+        .expect_err("nothing was fetched from an owner that left");
     assert!(
         matches!(
             failure.downcast_ref::<RequestError>(),

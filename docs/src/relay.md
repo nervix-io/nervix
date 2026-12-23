@@ -303,9 +303,9 @@ Each node also reports its own part: `nervix_parametrizer_partition_epoch`,
 `nervix_parametrizer_partition_keys_pending` and `nervix_parametrizer_partition_keys_claimed_total`,
 described in [Metrics And Observability](metrics-and-observability.md). A backup cut while keys move
 restores every key it holds into the partition the restored count places it in, and the restored
-parametrizer begins its first partition epoch with no keys pending. A backup taken `WITHOUT PAUSE`
-[can miss a key](backup-and-restore-architecture.md#guarantees-and-limits) that is on its way
-between two nodes.
+parametrizer begins its first partition epoch with no keys pending. Such a backup [can miss a
+key](backup-and-restore-architecture.md#guarantees-and-limits) that is on its way between two nodes,
+above all one taken `WITHOUT PAUSE`.
 
 The parametrizer's own partitions hold the lifetime of every branch, which moves with its key, so
 every count change begins a transition. When none of its entities keeps state per key, no

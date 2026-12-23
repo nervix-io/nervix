@@ -887,8 +887,11 @@ Choose checks relevant to the configured graph:
   failures before sizing or retrying a capture.
   `WITHOUT PAUSE` reads the state each branch published last, a WASM guest's newest save included,
   while execution continues, and reads the domain again when a statement, a move or a failover
-  changed it meanwhile. A domain that keeps changing for 60 seconds fails such a backup, which
-  names the last change; send it once the changes are done, or send a normal backup.
+  changed it meanwhile. A domain that keeps changing for the cluster's `DOMAIN_DRAIN_TIMEOUT`, 30
+  seconds by default, fails such a backup, which names the last change; send it once the changes are
+  done, or send a normal backup. While a partition count changes, any archive can lack a branch that
+  is on its way between two nodes: back up once `DESCRIBE PARAMETRIZER` reports no previous
+  partitions.
   `WITHOUT STATE` captures only configuration.
   `DESCRIBE BACKUP '<file>';` verifies one offline in `nervix-cli` and inventories
   its state, domains, users, and resource versions. Treat an archive as a secret. Kafka offset and
