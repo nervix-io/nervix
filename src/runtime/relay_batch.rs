@@ -724,6 +724,31 @@ impl RelayRecordBatch {
         }
     }
 
+    /// Another share of the batch for a relay that only sessions read. The batch's source waits
+    /// until the relay has handed it on, but the batch does not keep its branch alive.
+    pub(super) fn attached_for_sessions(&self) -> Self {
+        Self {
+            key: self.key.clone(),
+            keys: self.keys.clone(),
+            batch: self.batch.clone(),
+            metadata: self.metadata.clone(),
+            acks: self.acks.attached_for_readers(),
+            relay_hold: None,
+            claimed: self.claimed,
+        }
+    }
+
+    /// Whether the batch is left to sessions alone.
+    pub(super) fn is_left_to_sessions(&self) -> bool {
+        self.acks.are_left_to_readers()
+    }
+
+    /// Puts a batch that was left to sessions back in motion in its branch, for a runtime consumer
+    /// that takes it after all.
+    pub(super) fn return_to_branch(&mut self) {
+        self.acks.return_to_branch();
+    }
+
     /// Leaves the batch to the sessions that still read it, once every runtime consumer has it and
     /// its source has been answered. From here on the batch does not keep its branch alive.
     pub(super) fn leave_to_sessions(&mut self) {

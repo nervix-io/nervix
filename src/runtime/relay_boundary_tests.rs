@@ -28,7 +28,7 @@ use nervix_primitives::{
 };
 use nonzero_ext::nonzero;
 
-use super::{remote_dispatch::RemoteRelayDecodeError, *};
+use super::{remote_dispatch::RemoteRelayDecodeError, test_fixtures::counted_branch, *};
 use crate::{
     runtime_ack::{AckCompletion, AckOutcome, AckSet},
     runtime_schema::{RuntimeValue, test_runtime_row},
@@ -268,6 +268,84 @@ async fn relay_owner_buffer_retains_the_upstream_ack_until_fanout() {
         timeout(Duration::from_secs(1), &mut completion)
             .await
             .expect("owner fanout completion should resolve the ACK"),
+        AckOutcome::Ack
+    );
+}
+
+/// What only sessions read keeps no branch alive while it waits in the owner's buffer, but its
+/// source still waits until the owner hands it on. When a change gives the relay a consumer
+/// meanwhile, the batch is in motion in its branch again and that consumer answers for it.
+#[nervix_primitives::test]
+async fn a_batch_taken_for_sessions_alone_counts_again_for_a_consumer_that_joined() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    let relay = named::<RelayName>("orders");
+    let services = test_relay_boundary_services();
+    let (mut owner_receiver, _owner_buffer) =
+        services.activate_owner_buffer(Unit::SINGLE, relay_metrics(&runtime, &domain, &relay));
+    let acme = counted_branch("acme");
+    let (mut acks, completion) = AckSet::root();
+    acks.hold(
+        acme.start(WorkOrigin::Accepted)
+            .expect("a living branch takes input"),
+    );
+    let batch = RelayRecordBatch::single(
+        test_schema(&[("value", ParseAsType::I64)]),
+        string_branch_key("tenant", "acme"),
+        test_runtime_row([("value".to_string(), RuntimeValue::I64(1))]),
+        acks,
+    )
+    .expect("relay consumer join test batch should build");
+    services
+        .enqueue_owner_batch(&batch, Unit::SINGLE)
+        .await
+        .expect("the relay owner buffer should admit the batch");
+    batch.ack_success();
+    drop(batch);
+    assert!(
+        !acme.read().accepted,
+        "the branch does not wait for a batch that only sessions read"
+    );
+
+    let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
+    let mut taken = owner_receiver
+        .recv()
+        .await
+        .expect("the owner buffer should retain the batch");
+    services
+        .fanout_owner_batch(
+            &domain,
+            &relay,
+            Unit::SINGLE,
+            &mut taken,
+            &runtime.inner.fault_injection,
+            &watch::channel(false).1,
+        )
+        .await
+        .expect("the consumer that joined takes the batch");
+    drop(taken);
+    let received = timeout(Duration::from_secs(1), consumer.recv())
+        .await
+        .expect("the consumer should receive the batch")
+        .expect("the consumer's channel should stay open");
+    assert!(
+        acme.read().accepted,
+        "the consumer has the batch in motion in its branch"
+    );
+    let completion = completion.wait();
+    tokio::pin!(completion);
+    assert!(
+        futures_util::poll!(&mut completion).is_pending(),
+        "the source waits for the consumer that joined"
+    );
+
+    received.ack_success();
+    drop(received);
+    assert!(!acme.read().accepted);
+    assert_eq!(
+        timeout(Duration::from_secs(1), &mut completion)
+            .await
+            .expect("the consumer's answer should resolve the source's share"),
         AckOutcome::Ack
     );
 }

@@ -1,7 +1,9 @@
 //! A batch's rows stay counted in their branch wherever they go, and no longer than that.
 
+use nervix_primitives::sync::Arc;
+
 use super::*;
-use crate::runtime::test_fixtures::counted_branch;
+use crate::{runtime::test_fixtures::counted_branch, runtime_ack::AckRootTracker};
 
 fn start(branch: &BranchWork, origin: WorkOrigin) -> BranchHold {
     branch
@@ -144,6 +146,36 @@ fn a_consumer_outside_the_branch_and_a_session_keep_nothing_counted() {
             .is_some_and(|branch| branch.is(&acme)),
         "the session still learns from the branch when its unread rows go"
     );
+}
+
+/// A relay that only sessions read answers for a row once it has handed the row on. Until then the
+/// row's source waits, but neither the row's branch nor the one that passed it on does.
+#[test]
+fn a_row_left_to_sessions_keeps_its_source_waiting_and_no_branch() {
+    let (acme, beta) = (counted_branch("acme"), counted_branch("beta"));
+    let tracker = Arc::new(AckRootTracker::default());
+    let (source, _answer) = AckSet::tracked_root(tracker.clone());
+    let mut rows = RowAcks::new(vec![source], Some(start(&acme, WorkOrigin::Accepted)));
+    rows.pass_on();
+    rows.count_in(start(&beta, WorkOrigin::Accepted));
+
+    let mut left = rows.attached_for_readers();
+    assert!(left.are_left_to_readers() && !rows.are_left_to_readers());
+    for row in &rows {
+        row.ack_success();
+    }
+    drop(rows);
+    assert!(!is_busy(&acme) && !is_busy(&beta));
+    assert_eq!(tracker.outstanding(), 1, "the source has no answer yet");
+
+    left.return_to_branch();
+    assert!(is_busy(&beta) && !is_busy(&acme));
+    for row in &left {
+        row.ack_success();
+    }
+    drop(left);
+    assert!(!is_busy(&beta));
+    assert_eq!(tracker.outstanding(), 0);
 }
 
 #[test]

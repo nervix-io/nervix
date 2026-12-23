@@ -998,6 +998,21 @@ impl AckSet {
         }
     }
 
+    /// Another share of the message for readers that keep no branch alive: the message's source
+    /// waits for this share's answer, but no branch does.
+    pub(crate) fn attached_for_readers(&self) -> Self {
+        let mut handles = Vec::with_capacity(self.handles.len());
+        for handle in &self.handles {
+            let mut share = handle.clone_attached();
+            share.awaited_by = None;
+            handles.push(share);
+        }
+        Self {
+            handles,
+            work: BranchHolds::None,
+        }
+    }
+
     /// Splits this set into `shares` sets that each resolve one share of its acknowledgement, and
     /// appends them to `sets`.
     ///

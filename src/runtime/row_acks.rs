@@ -54,6 +54,13 @@ impl RowsBranch {
         }
     }
 
+    fn watched(branch: Option<BranchWork>) -> Self {
+        match branch {
+            Some(branch) => Self::Watched(branch),
+            None => Self::Unnamed,
+        }
+    }
+
     fn hold(&self) -> Option<&BranchHold> {
         match self {
             Self::Counted(work) => Some(work),
@@ -128,10 +135,7 @@ impl RowAcks {
     pub(crate) fn unanswered(rows: usize, branch: Option<BranchWork>) -> Self {
         Self {
             rows: vec![AckSet::empty(); rows],
-            branch: match branch {
-                Some(branch) => RowsBranch::Watched(branch),
-                None => RowsBranch::Unnamed,
-            },
+            branch: RowsBranch::watched(branch),
         }
     }
 
@@ -140,10 +144,32 @@ impl RowAcks {
         Self::unanswered(self.rows.len(), self.branch().cloned())
     }
 
+    /// Another share of every row's acknowledgement for whoever hands the rows to such readers.
+    /// The rows' sources wait for its answer, and no branch does.
+    pub(crate) fn attached_for_readers(&self) -> Self {
+        Self {
+            rows: self.rows.iter().map(AckSet::attached_for_readers).collect(),
+            branch: RowsBranch::watched(self.branch().cloned()),
+        }
+    }
+
+    /// Whether the rows are left to readers that keep no branch alive.
+    pub(crate) fn are_left_to_readers(&self) -> bool {
+        matches!(self.branch, RowsBranch::Watched(_))
+    }
+
     /// Counts the rows in the branch that takes them in, and in no other one.
     pub(crate) fn count_in(&mut self, branch: BranchHold) {
         self.leave_branch();
         self.branch = RowsBranch::Counted(branch);
+    }
+
+    /// Counts rows that were left to readers in their branch again, for a consumer that takes them
+    /// after all.
+    pub(crate) fn return_to_branch(&mut self) {
+        if let RowsBranch::Watched(branch) = &self.branch {
+            self.branch = RowsBranch::Counted(branch.carry_on(WorkOrigin::Accepted));
+        }
     }
 
     /// The hold that counts all these rows in their one branch.

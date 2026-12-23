@@ -1780,12 +1780,12 @@ impl RelayBoundaryServices {
         let held_messages = self.fanout.held_messages();
         held_messages.claim_borrowed(batch);
         let held_bytes = batch.held_bytes();
-        // A session keeps no branch alive and answers nothing, so a batch that only sessions read
-        // is in motion no longer once the relay has it.
+        // A session keeps no branch alive, so a batch that only sessions read is in motion no
+        // longer once the relay has it.
         let only_sessions_read = self.only_sessions_read(unit);
         match buffer.batches.publication().try_broadcast_with(|| {
             let mut held = if only_sessions_read {
-                batch.for_sessions()
+                batch.attached_for_sessions()
             } else {
                 batch.attached()
             };
@@ -2156,6 +2156,11 @@ impl RelayBoundaryServices {
                 return refused;
             }
         };
+        // Only sessions read the relay when it took the batch, and a change has given it a consumer
+        // since.
+        if batch.is_left_to_sessions() && !self.only_sessions_read(unit) {
+            batch.return_to_branch();
+        }
         let dispatched = self
             .dispatch_owner_batch(domain, unit, batch)
             .await

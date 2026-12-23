@@ -190,16 +190,16 @@ impl Runtime {
             .into_iter()
             .filter(|peer| peer != local_node_id)
             .collect::<Vec<_>>();
-        // The clock outlives its generations, so a partition installed while the domain starts
-        // counts by the generation that starts.
-        let clock = self
-            .domain_clock_lifecycle(domain)
-            .change_context(BranchOwnershipError::Clock)?;
         let mut expected = Vec::new();
         for node in revision.nodes.values() {
             let Some(declaration) = &node.parametrizer else {
                 continue;
             };
+            // The clock outlives its generations, so a partition installed while the domain starts
+            // counts by the generation that starts.
+            let clock = self
+                .domain_clock_lifecycle(domain)
+                .change_context(BranchOwnershipError::Clock)?;
             let ttl = parse_duration_text(&declaration.ttl)
                 .change_context(BranchOwnershipError::InvalidTtl)?;
             let epoch = match revision.partition_epochs.get(&declaration.name) {

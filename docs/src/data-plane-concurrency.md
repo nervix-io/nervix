@@ -2143,6 +2143,9 @@ hand-over does.
 - A detached consumer gets its rows without acknowledgements. A detached processor of the branch
   goes on counting them, and a detached emitter or reingestor lets the hold go once it has the
   batch. A session's copy of a batch carries none.
+- While only sessions read a relay, a batch in the relay owner's buffer carries no hold either. Its
+  source still gets the answer when the owner hands the batch on, not before. A change can give the
+  relay a consumer meanwhile, and then the owner takes a hold for the batch again as it hands it on.
 - A sending node keeps its hold until the receiving node has admitted the batch, which it does only
   after it counted the batch itself.
 
