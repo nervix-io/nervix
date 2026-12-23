@@ -3205,11 +3205,11 @@ request, and nothing takes the place of a part that a graph node keeps on every 
 | `SyncWaitServers` | More servers to keep a copy: `assigned` of them do, fewer than the level asks for. |
 | `SyncWaitReplicas` | The listed `nodes`, which keep a copy and have not confirmed it. |
 
-`unsaved` lists every graph node that keeps a state with no saved form, such as the rows a reorderer
-holds until their release time, with those states, in ascending order of its kind's text and its
-name. Neither the statement nor the regular schedule saves them, so a client shows them beside the
-ending. They never change it: a `SYNC` whose partitions all reached the level succeeds beside them.
-Each state is an `OwnershipStateComponent`.
+`unsaved` lists every graph node that keeps a state with no saved form, such as the records an
+emitter has not sent yet, with those states, in ascending order of its kind's text and its name.
+Neither the statement nor the regular schedule saves them, so a client shows them beside the ending.
+They never change it: a `SYNC` whose partitions all reached the level succeeds beside them. Each
+state is an `OwnershipStateComponent`.
 
 The server keeps no record of a `SYNC`, neither while it runs nor once it ended, so the report
 travels only in the reply of the request that waited for it. Sending the statement again starts it

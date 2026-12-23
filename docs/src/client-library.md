@@ -791,8 +791,8 @@ that had not confirmed their copies, and one that `Failed` keeps its `SyncFailur
 runs on every server has one entry for each of them under one unit. `SyncReport::counts` says how
 many partitions reached the level, were cancelled and failed.
 
-`unsaved` maps each graph node that keeps a state with no saved form, such as a reorderer's held
-rows, to those states. No `SYNC` covers them, and they do not keep one from succeeding.
+`unsaved` maps each graph node that keeps a state with no saved form, such as the records an emitter
+has not sent yet, to those states. No `SYNC` covers them, and they do not keep one from succeeding.
 
 The message renders the same values. The server stores none of them, so a report comes only with the
 outcome of the call that waited for the statement. A call whose session ends while the statement

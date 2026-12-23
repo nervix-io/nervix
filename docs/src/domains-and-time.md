@@ -506,12 +506,16 @@ crashes takes its part with it, and that part fails.
 A relay's materialized state is covered as a read would show it. A row the relay took and still has
 queued for the state is not in it yet, so the statement does not cover that row.
 
+The rows a reorderer holds back are covered too, and a crash or a lost server leaves them as it
+leaves its regular copies. A `STOP` or a move cuts them all the same, whatever was saved before: a
+source that waits for their acknowledgement sends them again, and a `MODE NO ACK` source loses them
+([Held Rows When A Node Is Lost](processors.md#held-rows-when-a-node-is-lost)).
+
 Some states have no saved form, so neither the schedule nor a `SYNC` saves them. The last line of
 the answer names each graph node that keeps one, and the statement succeeds beside it:
 
 | In the answer | What the graph node keeps |
 | --- | --- |
-| `reorderer_rows` | Rows a reorderer holds until their release time |
 | `correlator_records` | Records a correlator holds until their partner arrives |
 | `required_wait_messages` | Messages a `REQUIRED WAIT` holds until their state is present |
 | `emitter_uncommitted_records` | Records an emitter has not completed |
@@ -595,7 +599,7 @@ synced domain 'payments' DURABLE TO 1 REPLICAS: 4 partitions reached it
   deduplicator 'ledger' on 'node-1': confirmed by 1 replica (asked for 1)
   relay 'payments' partition 1 on 'node-1': confirmed by 2 replicas (asked for 1)
   relay 'payments' partitions 0, 3 on 'node-2': confirmed by 2 replicas (asked for 1)
-not saved, because it has no saved form: reorderer 'fix' (reorderer_rows)
+not saved, because it has no saved form: emitter 'receipts' (emitter_uncommitted_records)
 ```
 
 One that was called off names the cause, and what each partition still waited for:
