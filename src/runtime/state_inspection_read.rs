@@ -232,7 +232,7 @@ impl Runtime {
         query: MaterializedPageQuery,
     ) -> Result<MaterializedStateCapture, Report<StatePageReadError>> {
         let placement = self
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 domain,
                 RuntimeStateKind::MaterializedRelay,
                 ModelKind::Relay,
