@@ -2127,7 +2127,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/domain_stop/__fuzz__/domain_stop__wire_properties__bolero_domain_stop_messages_round_trip/corpus"
-domain_version = 4
+domain_version = 5
 features = []
 id = "domain-stop-wire"
 invariant = "A domain stop's drain questions of every step, pending and answered node views with entries of every wait kind for an entity or the whole domain, report questions and every report answer with cuts of every kind, and every failed answer, retain complete values through the drain exchange's production duplex codec, with zero/full-width counts, obligations, motion and start versions."

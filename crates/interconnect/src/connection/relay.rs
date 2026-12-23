@@ -1118,7 +1118,7 @@ impl TransportState {
         // A stopping node's application ends before its transport. A grant issued after that could
         // only have its body refused, so the grant itself is refused, for capacity: the body stays
         // with its sender, which holds the delivery back for the run that replaces this one.
-        if self.incoming_tx.is_closed() {
+        if self.incoming.is_closed() {
             return self
                 .refuse_relay_grant(respond, RelayGrantRefusal::QueueItem)
                 .await;
@@ -1468,7 +1468,7 @@ impl TransportState {
                 biased;
                 _ = grant.admission.cancellation.cancelled() => RelayBodyQueueEntry::Cancelled,
                 _ = self.admission_closed.cancelled() => RelayBodyQueueEntry::Closed,
-                sent = self.incoming_tx.send(received) => RelayBodyQueueEntry::sent(sent.is_ok()),
+                sent = self.incoming.send(received) => RelayBodyQueueEntry::sent(sent.is_ok()),
             };
             Ok::<_, Report<TransportError>>(entry)
         };
