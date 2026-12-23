@@ -45,6 +45,7 @@ Usage:
   just chaos run window-terminal --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run returning-branch --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run moved-branch --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run replaced-owner --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run surviving-copy --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run reset-guest-copy --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run missing-copy --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -257,6 +258,9 @@ returning-branch  A window branch that returns after its key's former branch end
 moved-branch  Window branches that a partition count change moves to new partitions, and a crash of
               every node before those partitions' next regular save of their lists of branches,
               judged by an exact result ledger (one-node, three-node by default)
+replaced-owner  A window whose node is paused until another one replaces it, which returns as the
+                replica of its successor and takes over again once that one is lost, judged by an
+                exact result ledger (three-node)
 surviving-copy  The loss of an owner whose two replicas saved its state at different versions,
                 after the owner and one replica restarted, judged by the complete rows of a
                 materialized relay and an exact delivery ledger, each beside a control domain
@@ -374,7 +378,7 @@ case "${command_name}" in
             stale-follower | former-owner-restart | cluster-restart)
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
-            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | surviving-copy | reset-guest-copy | missing-copy | replaced-replica | observed-handoff | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | stopped-confirmations | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | crowded-relays)
+            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | replaced-owner | surviving-copy | reset-guest-copy | missing-copy | replaced-replica | observed-handoff | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | stopped-confirmations | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | crowded-relays)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             hostname-handover)

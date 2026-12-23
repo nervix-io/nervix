@@ -20,7 +20,7 @@ use nervix_checkpoint_replication::SaveAnswer;
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_primitives::sync::{StdArc, watch};
 
-use super::{LifecycleAudience, RegistryOffers, RegistrySave, follow_partition_creations};
+use super::{AskedRegistrySave, LifecycleAudience, RegistryOffers, follow_partition_creations};
 use crate::runtime::unit_sync::UnitSaves;
 
 /// How many branches the partition creates while its offers follow.
@@ -54,10 +54,10 @@ impl RegistryOffers for ModelRegistry {
         Some(named)
     }
 
-    async fn save(&self) -> RegistrySave {
+    async fn save(&self) -> AskedRegistrySave {
         let entered = *self.count.borrow();
         self.offered.send_replace(entered);
-        RegistrySave::Saved { entered }
+        AskedRegistrySave::Saved { entered }
     }
 
     fn interval(&self) -> Duration {

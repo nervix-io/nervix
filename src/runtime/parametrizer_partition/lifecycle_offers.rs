@@ -58,7 +58,7 @@ trait RegistryOffers {
             reason = "a sync has the partition store and offer its registry once"
         )
     )]
-    fn save(&self) -> impl Future<Output = RegistrySave> + Send;
+    fn save(&self) -> impl Future<Output = AskedRegistrySave> + Send;
 
     /// The publication interval: the least time from one offer to the next.
     #[cfg_attr(
@@ -69,10 +69,10 @@ trait RegistryOffers {
 }
 
 /// How the save of a registry that a sync asked for ended.
-enum RegistrySave {
+enum AskedRegistrySave {
     /// The registry is stored and offered, and names this many creations.
     Saved { entered: u64 },
-    /// The registry could not be stored.
+    /// The registry is not stored, because the store failed or keeps the one of a later owner.
     Failed,
     /// This node holds no owner of the partition any more.
     Unowned,
@@ -109,24 +109,28 @@ impl RegistryOffers for PartitionRegistry {
         Some(entered)
     }
 
-    async fn save(&self) -> RegistrySave {
+    async fn save(&self) -> AskedRegistrySave {
         let mut guard = self.service.owner.lock().await;
         let Some(owner) = guard.as_mut() else {
-            return RegistrySave::Unowned;
+            return AskedRegistrySave::Unowned;
         };
         // As in an offer, the registry stored below names exactly the creations counted here.
         let entered = *self.service.created.borrow();
         let _backup_publication = self.runtime.backup_publication(&owner.subject.domain);
-        if let Err(error) = self.runtime.save_partition_registry(owner) {
-            tracing::warn!(
-                domain = owner.subject.domain.as_str(),
-                parametrizer = owner.subject.parametrizer.as_str(),
-                error = %format_args!("{error:#}"),
-                "failed to save a parametrizer partition's branches for a sync"
-            );
-            return RegistrySave::Failed;
+        match self.runtime.save_partition_registry(owner) {
+            Ok(RegistrySave::Stored) => AskedRegistrySave::Saved { entered },
+            // Another node owns the partition by now, and the sync looks it up again.
+            Ok(RegistrySave::Superseded) => AskedRegistrySave::Failed,
+            Err(error) => {
+                tracing::warn!(
+                    domain = owner.subject.domain.as_str(),
+                    parametrizer = owner.subject.parametrizer.as_str(),
+                    error = %format_args!("{error:#}"),
+                    "failed to save a parametrizer partition's branches for a sync"
+                );
+                AskedRegistrySave::Failed
+            }
         }
-        RegistrySave::Saved { entered }
     }
 
     fn interval(&self) -> Duration {
@@ -236,13 +240,13 @@ async fn follow_partition_creations(
                 )
                 .await;
                 match saved {
-                    RegistrySave::Saved { entered } => {
+                    AskedRegistrySave::Saved { entered } => {
                         asked.saved(save);
                         offers.published(entered, registry.interval());
                     }
-                    RegistrySave::Failed => asked.failed(save),
+                    AskedRegistrySave::Failed => asked.failed(save),
                     // Dropping the share tells the sync to look the partition up again.
-                    RegistrySave::Unowned => return,
+                    AskedRegistrySave::Unowned => return,
                 }
             }
             changed = created.changed() => {

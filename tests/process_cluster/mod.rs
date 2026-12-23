@@ -3,10 +3,10 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** Starting real-process clusters with a registry-view build hold, a seeded state
-//!   snapshot interval or the settings and tags a scenario names for single nodes, naming members
-//!   by role, killing and restarting one or all members from their databases, posting HTTP
-//!   payloads, connecting clients, and reading public descriptions and cluster status through the
-//!   leader.
+//!   snapshot interval, the settings and tags a scenario names for single nodes or the options it
+//!   writes, naming members by role, killing and restarting one or all members from their
+//!   databases, posting HTTP payloads, connecting clients, and reading public descriptions and
+//!   cluster status through the leader.
 //! - **Depends on.** The real-process cluster fixture, the scenario's placeholders, its named
 //!   clients and its Plexus statement splitting.
 //! - **Must not know.** How the server reacts to a fault; scenarios observe that through the
@@ -141,6 +141,17 @@ fn given_another_socket_holds_next_bootstrap_member_port(
 #[when("a 3 node nervix-server process cluster is started")]
 async fn given_plain_server_process_cluster_is_started(world: &mut ScenarioWorld) {
     world.start_process_cluster(3, &[]).await;
+}
+
+/// Starts three real processes, each with every option of the step's table.
+#[given("a 3 node nervix-server process cluster is started with these command-line options")]
+async fn given_server_process_cluster_with_written_options_is_started(
+    world: &mut ScenarioWorld,
+    #[step] step: &Step,
+) {
+    world
+        .start_process_cluster(3, &written_server_options(step))
+        .await;
 }
 
 /// Starts three real processes, each of which holds the first registry view build of a start

@@ -96,7 +96,7 @@ async fn a_suspended_reader_unit_checkpoints_the_branch_lifecycle_it_kept() {
     let unit = Unit::try_instance(1).assured("instance 1 is an execution unit");
     let placement = fixture
         .runtime
-        .state_placement_for_unit(
+        .owner_state_placement_for_unit(
             &fixture.domain,
             RuntimeStateKind::BranchLru,
             ModelKind::Ingestor,
@@ -155,7 +155,7 @@ impl SuspendedReader {
             },
         );
         let placement = runtime
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 &domain,
                 RuntimeStateKind::BranchLru,
                 ModelKind::Ingestor,

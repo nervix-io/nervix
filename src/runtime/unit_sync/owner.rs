@@ -337,7 +337,8 @@ impl Runtime {
         lineage: CheckpointLineage,
     ) -> Option<RunningUnit> {
         let assignment = self.installed_assignment(domain, unit)?;
-        if assignment.checkpoint_lineage != lineage {
+        let scheduled = DomainNodeUnitRef::new(unit.node.in_domain(domain), unit.unit);
+        if assignment.checkpoint_lineage != lineage || !self.runs_in_history(&scheduled, lineage) {
             return None;
         }
         let owners = assignment.checkpoint_owners.as_ref()?;
@@ -534,8 +535,7 @@ impl Runtime {
                 unsaved.report(waiting);
             }
             Some(ListKeeper::SuspendedIngestor) => {
-                let Some(list) =
-                    self.unit_state_placement(domain, unit, RuntimeStateKind::BranchLru)
+                let Some(list) = self.run_unit_state(domain, unit, RuntimeStateKind::BranchLru)
                 else {
                     return Ok(SaveEnding::NotRunning);
                 };
@@ -641,7 +641,7 @@ impl Runtime {
                 marks.branches = self.branch_catalog(domain, unit);
                 continue;
             }
-            let Some(placement) = self.unit_state_placement(domain, unit, kind) else {
+            let Some(placement) = self.run_unit_state(domain, unit, kind) else {
                 return Ok(None);
             };
             let revision = if kind == RuntimeStateKind::BranchLru {
@@ -673,7 +673,7 @@ impl Runtime {
         domain: &DomainName,
         unit: &NodeUnitRef,
     ) -> Option<nervix_interconnect::BranchCheckpointCursor> {
-        let list = self.unit_state_placement(domain, unit, RuntimeStateKind::BranchLru)?;
+        let list = self.run_unit_state(domain, unit, RuntimeStateKind::BranchLru)?;
         Some(self.branch_lifecycle(&list)?.catalog().cursor())
     }
 }

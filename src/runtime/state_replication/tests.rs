@@ -2185,7 +2185,7 @@ fn a_replaced_owners_in_flight_state_keeps_its_original_history() {
     runtime
         .inner
         .checkpoint_lineages
-        .insert(unit.clone(), placement.checkpoint_lineage.clone());
+        .insert(unit.clone(), placement.checkpoint_lineage.clone().into());
     let revision_plan = PlannedClusterRevision::of(&ClusterSchedule::default())
         .expect("an empty schedule has a complete revision plan");
     let local = ClusterNodeName::parse("node-1").expect("the local node name is valid");
@@ -2196,14 +2196,20 @@ fn a_replaced_owners_in_flight_state_keeps_its_original_history() {
         &local,
     );
     assert_eq!(placement.checkpoint_lineage.current(), former);
+    let histories = runtime
+        .inner
+        .checkpoint_lineages
+        .get(&unit)
+        .expect("the node keeps the histories of a unit it lost");
     assert_eq!(
-        runtime
-            .inner
-            .checkpoint_lineages
-            .get(&unit)
-            .expect("the new placement keeps a handle")
-            .current(),
+        histories.of(UnitHistory::CommittedOwner).current(),
         current,
+        "whatever this node keeps for the new owner is in the new owner's history"
+    );
+    assert_eq!(
+        histories.of(UnitHistory::LocalRun).current(),
+        former,
+        "whatever the replaced run still forms or looks up is in its own history"
     );
 }
 

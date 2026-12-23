@@ -127,9 +127,10 @@ impl Runtime {
         self.inner.branch_lifecycle_installs.subscribe()
     }
 
-    /// Whether this node publishes the branch lifecycle `placement` places at `lsm` of its present
-    /// owner run, or a newer one. A processor unit publishes the lifecycle it restored at once, an
-    /// entry point only once the lifecycle changes or a sync asks for it.
+    /// Whether this node publishes the branch lifecycle `placement` places at `lsm`, or a newer one,
+    /// in the history of the run `placement` belongs to. A processor unit publishes the lifecycle it
+    /// restored at once, an entry point only once the lifecycle changes or a sync asks for it. The
+    /// copy this node holds for a later owner is not one the run published.
     pub(in crate::runtime) fn publishes_branch_list(
         &self,
         placement: &RuntimeStatePlacement,
@@ -141,9 +142,8 @@ impl Runtime {
         let Some(published) = lifecycle.latest() else {
             return false;
         };
-        let revision =
-            nervix_models::CheckpointRevision::new(placement.checkpoint_lineage.current(), lsm);
-        published.revision() >= revision
+        let published = published.revision();
+        published.lineage == placement.checkpoint_lineage.current() && published.lsm >= lsm
     }
 
     /// Store and publish the branch list `placement` places as the last reader of a suspended
@@ -160,8 +160,11 @@ impl Runtime {
     pub(in crate::runtime) fn save_suspended_branch_list(
         &self,
         placement: RuntimeStatePlacement,
-    ) -> error_stack::Result<(), RuntimePersistenceError> {
-        let Some(kept) = self.restorable_branch_lru_snapshot(&placement)? else {
+    ) -> error_stack::Result<(), BranchLruSnapshotError> {
+        let kept = self
+            .restorable_branch_lru_snapshot(&placement)
+            .change_context(BranchLruSnapshotError::Read)?;
+        let Some(kept) = kept else {
             return Ok(());
         };
         let RestorableBranchLifecycle { snapshot, .. } = kept;
@@ -170,7 +173,9 @@ impl Runtime {
             snapshot.lsm,
         );
         let stored = match self.inner.state_store.as_ref() {
-            Some(store) => store.latest_checkpoint_revision(&placement)?,
+            Some(store) => store
+                .latest_checkpoint_revision(&placement)
+                .change_context(BranchLruSnapshotError::Read)?,
             None => None,
         };
         if stored >= Some(revision) && self.publishes_branch_list(&placement, snapshot.lsm) {

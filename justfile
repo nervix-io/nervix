@@ -6130,6 +6130,12 @@ test-chaos-returning-branch:
 test-chaos-moved-branch:
     exec bash scripts/chaos/tests/moved-branch-self-test.sh
 
+# Run the replaced-owner option checks, its record generator, the parts it gives the nodes, the lead
+# it requires of the former owner, its expected results and its strict verdict without the other
+# external harness checks.
+test-chaos-replaced-owner:
+    exec bash scripts/chaos/tests/replaced-owner-self-test.sh
+
 # Run the surviving-copy option checks, its record generator, its evidence predicates and its strict
 # verdict without the other external harness checks.
 test-chaos-surviving-copy:

@@ -339,30 +339,40 @@ impl RuntimeStatePlacement {
     }
 }
 
+/// What keeps a lifecycle this node already holds in its place, when this node's own run of the
+/// unit formed another one.
+#[derive(Debug, Clone, Copy)]
+enum HeldPrecedence {
+    /// It belongs to a later owner history than the run's.
+    LaterHistory,
+    /// It has a newer revision than the run's.
+    NewerRevision,
+    /// It has the same revision as the run's, or a newer one.
+    SameOrNewerRevision,
+}
+
+impl HeldPrecedence {
+    /// Whether the lifecycle held at revision `held` stays, and not the run's own at `own`.
+    fn keeps(self, held: CheckpointRevision, own: CheckpointRevision) -> bool {
+        match self {
+            Self::LaterHistory => held.lineage > own.lineage,
+            Self::NewerRevision => held > own,
+            Self::SameOrNewerRevision => held >= own,
+        }
+    }
+}
+
 impl ReplicatedBranchLifecycle {
     /// The newest lifecycle checkpoint this node holds, or nothing before it holds one.
     pub(super) fn latest(&self) -> Option<StdArc<BranchLifecycleCheckpoint>> {
         self.latest.load_full()
     }
 
-    /// Replace the lifecycle this node holds with `snapshot`, as its owner publishes a new one or
-    /// an ownership transfer activates one.
+    /// Replace the lifecycle this node holds with `snapshot`, as an ownership transfer activates
+    /// one.
     pub(super) fn publish(&self, snapshot: PersistedRuntimeStateEntry) {
         let checkpoint = StdArc::new(BranchLifecycleCheckpoint::new(snapshot));
         self.latest.store(Some(checkpoint));
-    }
-
-    /// Replace the lifecycle this node holds with `snapshot`, which one of an entry point's routes
-    /// saved, unless this node holds a newer one. The routes keep one lifecycle between them and
-    /// number their saves apart, so a save can come after a newer one.
-    pub(super) fn publish_newest(&self, snapshot: PersistedRuntimeStateEntry) {
-        let checkpoint = StdArc::new(BranchLifecycleCheckpoint::new(snapshot));
-        self.latest.rcu(|current| match current {
-            Some(current) if current.revision() > checkpoint.revision() => {
-                Some(StdArc::clone(current))
-            }
-            _ => Some(StdArc::clone(&checkpoint)),
-        });
     }
 
     /// Hold `checkpoint` unless this node already holds the same revision or a newer one, as a
@@ -387,26 +397,79 @@ impl ReplicatedBranchLifecycle {
         }
     }
 
+    /// Hold `snapshot`, which this node's own run of the unit saved, in the history `lineage` names
+    /// for that run. Returns whether it is held.
+    ///
+    /// Only the lifecycle of a later owner stays held instead. This node keeps the copy for that
+    /// owner then, and confirms to it what it holds. Within its own history the run alone says what
+    /// is held, whatever the numbers: one that begins again can number its lifecycles below those
+    /// an abandoned attempt left here.
+    pub(super) fn publish_own(
+        &self,
+        snapshot: PersistedRuntimeStateEntry,
+        lineage: &CheckpointLineageHandle,
+    ) -> bool {
+        let checkpoint = StdArc::new(BranchLifecycleCheckpoint::new(snapshot));
+        self.hold_own(&checkpoint, lineage, HeldPrecedence::LaterHistory)
+    }
+
+    /// Hold `snapshot`, which one of an entry point's routes saved, as [`Self::publish_own`] does,
+    /// unless another route saved a newer one. The routes keep one lifecycle between them and
+    /// number their saves apart, so a save can come after a newer one. Returns whether a lifecycle
+    /// of this run is held, and not a later owner's.
+    pub(super) fn publish_newest_own(
+        &self,
+        snapshot: PersistedRuntimeStateEntry,
+        lineage: &CheckpointLineageHandle,
+    ) -> bool {
+        let checkpoint = StdArc::new(BranchLifecycleCheckpoint::new(snapshot));
+        self.hold_own(&checkpoint, lineage, HeldPrecedence::NewerRevision)
+    }
+
     /// Hold `checkpoint`, a lifecycle this node's own unit formed beside its loop, unless this node
     /// already holds the same revision or a newer one.
-    ///
-    /// The unit's owner history can have gone on since `checkpoint` was formed, and the lifecycle
-    /// held here went on with it ([`Self::advance_lineage`]). So `checkpoint` is held in the
-    /// history that `lineage` names by now, and never loses to its own predecessor.
     pub(super) fn install_own(
         &self,
         checkpoint: &StdArc<BranchLifecycleCheckpoint>,
         lineage: &CheckpointLineageHandle,
     ) {
-        self.latest.rcu(|current| {
-            let checkpoint = BranchLifecycleCheckpoint::in_lineage(checkpoint, lineage.current());
-            match current {
-                Some(current) if current.revision() >= checkpoint.revision() => {
-                    Some(StdArc::clone(current))
+        self.hold_own(checkpoint, lineage, HeldPrecedence::SameOrNewerRevision);
+    }
+
+    /// Put `checkpoint`, which this node's own run of the unit formed, in the place of what is held,
+    /// unless that takes `precedence` over it. Returns whether what is held afterwards is the run's
+    /// own, and not of a later history.
+    ///
+    /// The run's owner history can have gone on since `checkpoint` was formed, and the lifecycle
+    /// held here went on with it ([`Self::advance_lineage`]). So `checkpoint` is held in the
+    /// history that `lineage` names by now, and never loses to its own predecessor. A history that
+    /// begins while nothing is held yet has nothing here to carry along, so the history is read
+    /// once more after `checkpoint` is held.
+    fn hold_own(
+        &self,
+        checkpoint: &StdArc<BranchLifecycleCheckpoint>,
+        lineage: &CheckpointLineageHandle,
+        precedence: HeldPrecedence,
+    ) -> bool {
+        loop {
+            let history = lineage.current();
+            let own = BranchLifecycleCheckpoint::in_lineage(checkpoint, history);
+            let previous = self.latest.rcu(|current| match current {
+                Some(held) if precedence.keeps(held.revision(), own.revision()) => {
+                    Some(StdArc::clone(held))
                 }
-                _ => Some(checkpoint),
+                _ => Some(StdArc::clone(&own)),
+            });
+            if lineage.current() != history {
+                continue;
             }
-        });
+            return match previous {
+                Some(held) if precedence.keeps(held.revision(), own.revision()) => {
+                    held.revision().lineage <= history
+                }
+                _ => true,
+            };
+        }
     }
 
     /// Whether the newest lifecycle checkpoint this node holds names the branch `key` identifies.

@@ -401,7 +401,7 @@ impl Runtime {
         let mut list = None;
         let mut states = Vec::with_capacity(marks.states.len());
         for StateMark { state, revision } in &marks.states {
-            let placement = self.unit_state_placement(domain, unit, state.kind())?;
+            let placement = self.copied_unit_state(domain, unit, state.kind())?;
             if placement.state != *state {
                 return None;
             }
@@ -416,7 +416,7 @@ impl Runtime {
         }
         let branches = match marks.branches {
             Some(catalog) => Some(FollowedBranches {
-                list_placement: self.unit_state_placement(
+                list_placement: self.copied_unit_state(
                     domain,
                     unit,
                     RuntimeStateKind::BranchLru,

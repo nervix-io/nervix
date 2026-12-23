@@ -383,7 +383,7 @@ impl SyncedServer {
         kind: RuntimeStateKind,
     ) -> RuntimeStatePlacement {
         self.runtime
-            .unit_state_placement(&self.domain, unit, kind)
+            .copied_unit_state(&self.domain, unit, kind)
             .assured("the unit is installed")
     }
 

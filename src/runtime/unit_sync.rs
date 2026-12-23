@@ -175,15 +175,15 @@ impl Runtime {
             .load_full()
     }
 
-    /// Where the state of kind `state` that `unit` keeps once is placed, or nothing while this
-    /// server has installed no identity for it.
-    fn unit_state_placement(
+    /// Where this server's own run of `unit` keeps the state of kind `state` the unit has once, or
+    /// nothing while this server has installed no identity for it.
+    fn run_unit_state(
         &self,
         domain: &DomainName,
         unit: &NodeUnitRef,
         state: RuntimeStateKind,
     ) -> Option<RuntimeStatePlacement> {
-        let placed = self.state_placement_for_unit(
+        let placed = self.run_state_placement_for_unit(
             domain,
             state,
             unit.node.kind,
@@ -191,10 +191,27 @@ impl Runtime {
             unit.unit,
             None,
         );
-        match placed {
-            Ok(placement) => Some(placement),
-            // The one thing a placement can lack is the identity the schedule gives the unit.
-            Err(_) => None,
-        }
+        // The one thing a placement can lack is the identity the schedule gives the unit.
+        placed.ok()
+    }
+
+    /// Where this server keeps its copy of the state of kind `state` that `unit` has once on its
+    /// owner, or nothing while this server has installed no identity for it.
+    fn copied_unit_state(
+        &self,
+        domain: &DomainName,
+        unit: &NodeUnitRef,
+        state: RuntimeStateKind,
+    ) -> Option<RuntimeStatePlacement> {
+        let placed = self.owner_state_placement_for_unit(
+            domain,
+            state,
+            unit.node.kind,
+            unit.node.identifier.clone(),
+            unit.unit,
+            None,
+        );
+        // As for a run of the unit, only its identity can be missing.
+        placed.ok()
     }
 }

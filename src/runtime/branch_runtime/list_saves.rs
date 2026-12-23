@@ -184,9 +184,7 @@ pub(in crate::runtime) fn save_branch_list<V>(
     }
     let _publication = runtime.backup_publication(domain);
     let snapshot = branch_lru_snapshot(instances)?;
-    runtime
-        .persist_branch_lru_snapshot(placement, snapshot)
-        .change_context(BranchLruSnapshotError::Persist { lsm })?;
+    runtime.persist_branch_lru_snapshot(placement, snapshot)?;
     *last_persisted_lsm = lsm;
     Ok(())
 }
