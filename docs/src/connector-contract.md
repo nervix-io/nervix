@@ -2590,7 +2590,7 @@ row outcomes and an exact generation identity. Admission refusal or cancellation
 returns the share negatively; admitted records remain pending through keepalives and required
 waits until their terminal outcome, or until the receiving node leaves the cluster or the run of it
 that admitted them ends. A delivery that finds no relay memory for
-it, on the receiving node for its grant or its acknowledgement watches, or on the sending node for
+it, on the receiving node for its grant, or on the sending node for
 its acknowledgement records, is held back rather than refused, within one five-minute bound;
 [Ingestor loops while a delivery is held](#ingestor-loops-while-a-delivery-is-held) describes what that
 means for the ingestor. Relay construction retains the domain's
@@ -2811,12 +2811,12 @@ ZeroMQ entities state how often the driver retries a refused connection.
 
 ### Ingestor loops while a delivery is held
 
-A remote delivery waits, instead of failing, while relay memory has no room for it. The receiving
-node holds an unadmitted delivery back while its relay memory has no room for the delivery's
-acknowledgement watches; the sending node holds a delivery back while the receiver refuses its
-grant for capacity; and the sending node waits for room in its own relay memory to store the
-delivery's acknowledgement records. The host's dispatch waits through each of these within the
-delivery's five-minute bound, as [Held Deliveries](./interconnect.md#held-deliveries) describes.
+A remote delivery waits, instead of failing, while relay memory has no room for it. The sending node
+holds a delivery back while the receiver refuses its grant for capacity, and it waits for room in
+its own relay memory to store the delivery's acknowledgement records. A delivery the receiver has
+granted holds all the relay memory it needs there. The host's dispatch waits through each of these
+within the delivery's five-minute bound, as [Held Deliveries](./interconnect.md#held-deliveries)
+describes.
 
 A held delivery is relay backpressure like any other. An ingestor in `MODE NO ACK` stops reading while
 its delivery is held, and its output is delivered once the room returns rather than lost; only a
