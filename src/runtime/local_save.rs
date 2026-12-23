@@ -4,13 +4,15 @@
 //!
 //! - **Owns.** A stopping node's save: closing its intake, marking every domain clock it holds as
 //!   running on a saving node, draining each domain it runs until the domain's work in motion
-//!   rests, the cut of the held work that has no saved form yet, and the final writes of stopping
-//!   each domain's execution.
+//!   rests, the look that finds it still at rest once no installation can begin, the cut of the
+//!   held work that has no saved form yet, and the final writes of stopping each domain's
+//!   execution.
 //! - **Depends on.** The stop's view and cut rules of a stopping domain, the local intake
-//!   boundary, the domain force-flush coordinator, the acknowledgement roots its ingestors still
-//!   confirm, and the teardown of a domain execution.
-//! - **Must not know.** Consensus, ownership moves, the shutdown timeout, or how the cut is
-//!   presented.
+//!   boundary, the domain force-flush coordinator, the count of ended applications of a revision,
+//!   the acknowledgement roots its ingestors still confirm, and the teardown of a domain
+//!   execution.
+//! - **Must not know.** Consensus, ownership moves, what keeps installations from beginning, the
+//!   shutdown timeout, or how the cut is presented.
 //!
 //! The save drains by the rule a domain stop drains by: it waits for work in motion and never for
 //! held work, which only a timer or further input could move. Every domain clock reads as stopping
@@ -26,7 +28,16 @@
 //! requested the previous one, so a publish on the wire costs the save one generation rather than
 //! one for each look.
 //!
-//! Once a domain rests, the save lets every publish on the wire run to its outcome and every
+//! The node goes on installing committed state while its save drains, because work in motion can
+//! wait for an installation: a record whose partition moved asks the partition's next owner only
+//! once this node runs that owner's service or follows it. An application that ends can replace
+//! what a domain ran as it was confirmed, so every domain then drains again. Stopping an execution
+//! while another installation replaces it would leave units running, so the save cuts and stops
+//! only once its caller keeps installations from beginning. What moves again by then can wait for
+//! an installation too, so under that hold the save never waits for work in motion: it looks once,
+//! and gives the hold back when anything moved or was installed since the domains rested.
+//!
+//! Once every domain rests, the save lets every publish on the wire run to its outcome and every
 //! ingestor finish confirming on its transport the positions its graph acknowledged. Held work
 //! whose kind has no saved form yet is cut, as a completed stop's teardown cuts it, and reported.
 //! Then every domain's execution stops: each emitter finishes what its client holds, and every
@@ -77,13 +88,11 @@ struct SavePasses {
 }
 
 impl SavePasses {
-    /// Starts a pass. A pass the save's registration started compares no motion with a flush
-    /// requested before it: work that entered a buffer while the save was not registered counted
-    /// no arrival, so each domain flushes again while it holds work.
-    fn begin(&mut self, run: DrainRun) {
-        if run == DrainRun::Registered {
-            self.last_flushes.clear();
-        }
+    /// Forgets the flushes requested before the save registered. A pass its registration started
+    /// compares no motion with them: work that entered a buffer while the save was not registered
+    /// counted no arrival, so each domain flushes again while it holds work.
+    fn registered(&mut self) {
+        self.last_flushes.clear();
     }
 }
 
@@ -134,40 +143,116 @@ impl SaveDrain {
     }
 }
 
-impl Runtime {
-    /// Saves everything this node holds so it can stop, and returns what the save cut.
+/// One save of everything a stopping node holds, from its first drain until every domain's
+/// execution stopped.
+///
+/// Its owner drains it with [`Self::rest_with_installations_held`] and then ends it with
+/// [`Self::finish`], while it still keeps installations from beginning.
+pub(crate) struct LocalSave {
+    runtime: Runtime,
+    started: Instant,
+    /// Where each domain this node runs stands.
+    drains: BTreeMap<DomainName, SaveDrain>,
+    passes: SavePasses,
+    /// How many applications of a revision had ended on this node when `drains` last began to
+    /// drain; none before the save's first look.
+    applications: Option<u64>,
+}
+
+impl LocalSave {
+    /// Drains every domain this node runs until the work in motion of all of them rests, and
+    /// returns what `hold_installations` gave, with everything still at rest under it.
     ///
-    /// It closes the node's intake, marks every domain clock as running on a saving node, and
-    /// drains every domain the node runs until its work in motion rests. It then lets every
-    /// publish on the wire run to its outcome, cuts the held work that has no saved form yet, and
-    /// stops every domain's execution, which writes its final checkpoints.
-    pub(crate) async fn save_local_node(&self) -> LocalSaveReport {
-        let started = Instant::now();
-        self.close_local_intake();
-        self.mark_node_saving();
-        let mut drains = BTreeMap::new();
-        for execution in self.inner.executions.iter() {
-            if !execution.passive_only {
-                drains.insert(execution.key().clone(), SaveDrain::Releasing);
+    /// Installations go on until then. `hold_installations` waits for the one under way and keeps
+    /// any other from beginning, or gives nothing once none can begin any more, which ends the
+    /// drain as well.
+    pub(crate) async fn rest_with_installations_held<Hold, Holding>(
+        &mut self,
+        mut hold_installations: impl FnMut() -> Holding,
+    ) -> Option<Hold>
+    where
+        Holding: Future<Output = Option<Hold>>,
+    {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            self.rest().await;
+            let hold = hold_installations().await?;
+            if self.still_rests() {
+                return Some(hold);
+            }
+            debug!("work moved or a revision was installed since the node rested; draining on");
+        }
+    }
+
+    /// Drains every domain this node runs until the work in motion of all of them rests at once.
+    async fn rest(&mut self) {
+        let runtime = self.runtime.clone();
+        runtime
+            .read_domains_until(Runtime::saved_domains, |runtime, domains, run| {
+                if let DrainRun::Registered { applications } = run {
+                    self.registered(domains, applications);
+                }
+                let mut rested = true;
+                for (domain, drain) in &mut self.drains {
+                    if !runtime.advance_save_drain(domain, drain, &mut self.passes) {
+                        rested = false;
+                    }
+                }
+                rested.then_some(())
+            })
+            .await;
+    }
+
+    /// Takes note that the save registered with the owners of the work of `domains`, after
+    /// `applications` applications of a revision had ended. An application that ended since the
+    /// domains began to drain can have replaced what a confirmation was about, so every domain
+    /// this node runs now begins again.
+    fn registered(&mut self, domains: &[DomainName], applications: u64) {
+        self.passes.registered();
+        if self.applications == Some(applications) {
+            return;
+        }
+        self.applications = Some(applications);
+        self.drains.clear();
+        for domain in domains {
+            self.drains.insert(domain.clone(), SaveDrain::Releasing);
+        }
+    }
+
+    /// Whether every domain still rests, by one look that waits for nothing: no application ended
+    /// since the domains came to rest, and no work in motion shows.
+    fn still_rests(&self) -> bool {
+        let ended = self
+            .runtime
+            .inner
+            .applied_runtime_revisions
+            .borrow()
+            .applications();
+        if self.applications != Some(ended) {
+            return false;
+        }
+        for (domain, drain) in &self.drains {
+            let view = self.runtime.observe_stopping_domain(domain);
+            if drain.step(&view) != SaveDrainStep::Rested {
+                return false;
             }
         }
-        info!(
-            domains = drains.len(),
-            "closed local intake; saving what this node holds"
-        );
-        let domains = drains.keys().cloned().collect::<Vec<_>>();
-        let mut passes = SavePasses::default();
-        self.read_domains_until(&domains, |runtime, run| {
-            passes.begin(run);
-            let mut rested = true;
-            for (domain, drain) in &mut drains {
-                if !runtime.advance_save_drain(domain, drain, &mut passes) {
-                    rested = false;
-                }
-            }
-            rested.then_some(())
-        })
-        .await;
+        true
+    }
+
+    /// Saves what the node holds now that it rests, stops every domain's execution, and returns
+    /// what the save cut.
+    ///
+    /// It lets every publish on the wire run to its outcome, cuts the held work that has no saved
+    /// form yet, and stops every domain's execution, which writes its final checkpoints.
+    pub(crate) async fn finish(self) -> LocalSaveReport {
+        let Self {
+            runtime,
+            started,
+            drains,
+            passes: _,
+            applications: _,
+        } = self;
         info!(
             elapsed = ?started.elapsed(),
             "the work in motion on this node rests"
@@ -179,27 +264,27 @@ impl Runtime {
                 domain = %domain,
                 "the save lets every publish of the domain on the wire run to its outcome"
             );
-            Box::pin(self.finish_publishes_on_the_wire(domain)).await;
+            Box::pin(runtime.finish_publishes_on_the_wire(domain)).await;
             debug!(
                 domain = %domain,
                 "the save lets the domain's ingestors confirm the positions its graph acknowledged"
             );
-            Box::pin(self.finish_transport_confirmations(domain)).await;
-            let Some(start_version) = self.domain_start_version(domain) else {
+            Box::pin(runtime.finish_transport_confirmations(domain)).await;
+            let Some(start_version) = runtime.domain_start_version(domain) else {
                 continue;
             };
             let teardown = StopTeardown {
                 start_version,
                 enforced: false,
             };
-            let cuts = self.teardown_cuts(domain, teardown);
+            let cuts = runtime.teardown_cuts(domain, teardown);
             if !cuts.is_empty() {
                 report.cuts.insert(domain.clone(), cuts);
             }
         }
         debug!("the save stops every domain execution, which writes its final checkpoints");
-        Box::pin(self.stop_domain_executions(
-            self.emitter_finish_deadline(),
+        Box::pin(runtime.stop_domain_executions(
+            runtime.emitter_finish_deadline(),
             super::runtime_lifecycle::ExecutionsStop::Save,
         ))
         .await;
@@ -208,6 +293,39 @@ impl Runtime {
             "this node saved what it holds"
         );
         report
+    }
+}
+
+impl Runtime {
+    /// Begins the save of everything this node holds, so that it can stop: closes the node's
+    /// intake, and marks every domain clock as running on a saving node.
+    pub(crate) fn begin_local_save(&self) -> LocalSave {
+        let started = Instant::now();
+        self.close_local_intake();
+        self.mark_node_saving();
+        info!(
+            domains = self.saved_domains().len(),
+            "closed local intake; saving what this node holds"
+        );
+        LocalSave {
+            runtime: self.clone(),
+            started,
+            drains: BTreeMap::new(),
+            passes: SavePasses::default(),
+            applications: None,
+        }
+    }
+
+    /// The domains this node runs, whose work its save drains. A domain it only keeps passive
+    /// state for holds no work.
+    fn saved_domains(&self) -> Vec<DomainName> {
+        let mut domains = Vec::with_capacity(self.inner.executions.len());
+        for execution in self.inner.executions.iter() {
+            if !execution.passive_only {
+                domains.push(execution.key().clone());
+            }
+        }
+        domains
     }
 
     /// Marks this node as saving what it holds, and every domain clock it holds with it. A clock
@@ -458,12 +576,168 @@ mod tests {
             control.clone(),
         );
 
-        let report = runtime.save_local_node().await;
+        let mut save = runtime.begin_local_save();
+        let held = save
+            .rest_with_installations_held(|| std::future::ready(Some("the turn")))
+            .await;
+        let report = save.finish().await;
 
+        assert_eq!(held, Some("the turn"));
         assert_eq!(report, LocalSaveReport::default());
         assert!(runtime.local_intake_is_closed());
         assert_eq!(control.cause(), Some(IngestorQuiesceCause::Shutdown));
         assert_eq!(*runtime.inner.node_save.borrow(), NodeSave::Saving);
+    }
+
+    /// A save under way: its drain runs in a task of its own, and each time the drain asks to hold
+    /// installations back it reports what `at_hold` gave.
+    fn drain_reporting_holds<Reported>(
+        runtime: &Runtime,
+        mut at_hold: impl FnMut() -> Reported + Send + 'static,
+    ) -> (
+        JoinHandle<(LocalSave, Option<()>)>,
+        mpsc::UnboundedReceiver<Reported>,
+    )
+    where
+        Reported: Send + 'static,
+    {
+        let (holds, reported) = mpsc::unbounded_channel();
+        let mut save = runtime.begin_local_save();
+        let draining = nervix_primitives::task::spawn(async move {
+            let held = save
+                .rest_with_installations_held(|| {
+                    holds
+                        .send(at_hold())
+                        .assured("the test keeps the receiver until the drain ended");
+                    std::future::ready(Some(()))
+                })
+                .await;
+            (save, held)
+        });
+        (draining, reported)
+    }
+
+    /// Lets every task run until each waits for something, on the paused clock.
+    async fn settle() {
+        nervix_primitives::time::sleep(Duration::from_secs(10)).await;
+    }
+
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_save_holds_no_installation_back_while_a_record_is_in_motion() {
+        let runtime = Runtime::default();
+        let record = RecordInMotion::run(&runtime, &domain("default"));
+        let (draining, mut holds) = drain_reporting_holds(&runtime, || ());
+
+        settle().await;
+        assert!(
+            holds.try_recv().is_err(),
+            "the record waits for an installation, so none may be held back"
+        );
+
+        record.apply(1);
+        let (save, held) = draining.await.assured("the drain does not panic");
+        assert_eq!(held, Some(()));
+        assert!(holds.try_recv().is_ok(), "the save rests with installations held");
+        assert!(holds.try_recv().is_err(), "one look finds the node at rest");
+        save.finish().await;
+        assert!(runtime.inner.executions.is_empty());
+    }
+
+    #[nervix_primitives::test(start_paused = true)]
+    async fn work_that_arrived_before_installations_were_held_back_drains_as_well() {
+        let runtime = Runtime::default();
+        let domain = domain("default");
+        RecordInMotion::run(&runtime, &domain).apply(1);
+        let counters = runtime.node_quiesce_counters(
+            &domain,
+            NodeRef::new(ModelKind::Junction, named::<ModelName>("route")),
+        );
+        // Another node delivers one batch after the domain came to rest here.
+        let mut delivery = Some(counters);
+        let (draining, mut holds) = drain_reporting_holds(&runtime, move || {
+            let counters = delivery.take()?;
+            Some(NodeQuiesceWorkGuard::begin(counters))
+        });
+
+        settle().await;
+        let arrived = holds
+            .try_recv()
+            .assured("the domain rested, so the save asked to hold installations back");
+        assert!(arrived.is_some(), "the batch arrived at the first look");
+        assert!(
+            !draining.is_finished(),
+            "the save ended its drain with a batch in motion"
+        );
+        assert!(
+            holds.try_recv().is_err(),
+            "the batch can wait for an installation, so none may be held back"
+        );
+
+        drop(arrived);
+        let (_save, held) = draining.await.assured("the drain does not panic");
+        assert_eq!(held, Some(()));
+        assert!(
+            holds.try_recv().assured("the save looked once more").is_none(),
+            "nothing arrived at the second look"
+        );
+    }
+
+    /// How the application that installed a domain ended.
+    #[derive(Debug, Clone, Copy)]
+    enum ApplicationEnd {
+        Applied,
+        Failed,
+    }
+
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_domain_installed_before_installations_were_held_back_drains_as_well() {
+        for ended in [ApplicationEnd::Applied, ApplicationEnd::Failed] {
+            nervix_primitives::task::consume_budget().await;
+            let runtime = Runtime::default();
+            let installing = runtime.clone();
+            let mut installations = Some(domain("installed"));
+            let (draining, mut holds) = drain_reporting_holds(&runtime, move || {
+                let installed = installations.take()?;
+                let record = RecordInMotion::run(&installing, &installed);
+                match ended {
+                    ApplicationEnd::Applied => installing.record_applied_runtime_revision(1),
+                    ApplicationEnd::Failed => installing.record_failed_runtime_application(),
+                }
+                Some(record)
+            });
+
+            settle().await;
+            let record = holds
+                .try_recv()
+                .assured("a node that runs nothing rests at once")
+                .assured("the first look comes after an application that installs a domain");
+            assert!(
+                !draining.is_finished(),
+                "the save never drained a domain that an application ({ended:?}) installed"
+            );
+
+            record.apply(2);
+            let (save, held) = draining.await.assured("the drain does not panic");
+            assert_eq!(held, Some(()));
+            save.finish().await;
+            assert!(
+                runtime.inner.executions.is_empty(),
+                "the save stops every domain the node runs"
+            );
+        }
+    }
+
+    #[nervix_primitives::test]
+    async fn a_drain_ends_at_rest_once_no_installation_can_begin_any_more() {
+        let runtime = Runtime::default();
+        let mut save = runtime.begin_local_save();
+
+        let held = save
+            .rest_with_installations_held(|| std::future::ready(None::<()>))
+            .await;
+
+        assert_eq!(held, None);
+        assert_eq!(save.finish().await, LocalSaveReport::default());
     }
 
     #[nervix_primitives::test(start_paused = true)]

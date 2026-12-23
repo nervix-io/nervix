@@ -1477,18 +1477,19 @@ impl SessionServiceImpl {
 
     /// Saves everything this stopping node holds, and reports what the save cut.
     ///
-    /// The save holds this node's installation turn while it runs. An installation of the
-    /// committed state would install or restart units while the save stops this node's
-    /// executions, so the save waits for the one under way, and none begins until the save ends;
-    /// terminal teardown then ends the wait of any that asked meanwhile.
+    /// The node goes on installing the committed state until everything it holds rests, because a
+    /// record can wait for an installation: one whose partition moved goes on only once this node
+    /// installed the partition's next owner, and one a hold keeps back only once this node runs
+    /// what the move committed. An installation would install or restart units while the save stops
+    /// this node's executions, so installations end for good before it stops any; terminal
+    /// teardown ends the wait of any application that asks for the turn meanwhile.
     async fn save_local_node_for_shutdown(&self) {
-        let installation_turn = self
-            .inner
+        let mut save = self.inner.runtime.begin_local_save();
+        self.inner
             .runtime_admission
-            .begin_installation(&self.inner.drain_support_shutdown)
+            .end_installations_at_rest(&mut save, &self.inner.drain_support_shutdown)
             .await;
-        let report = self.inner.runtime.save_local_node().await;
-        drop(installation_turn);
+        let report = save.finish().await;
         for (domain, cuts) in &report.cuts {
             for cut in cuts.list() {
                 Self::report_shutdown_cut(domain, &cut);

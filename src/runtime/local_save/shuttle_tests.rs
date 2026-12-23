@@ -93,10 +93,13 @@ fn shuttle_a_saving_node_looks_again_when_work_leaves_any_of_its_domains() {
             let saved = [first.clone(), second.clone()];
             let save = nervix_primitives::task::spawn(async move {
                 saving
-                    .read_domains_until(&saved, |runtime, _run| {
-                        let rested = saved.iter().all(|domain| held(runtime, domain) == 0);
-                        rested.then_some(())
-                    })
+                    .read_domains_until(
+                        |_runtime| saved.to_vec(),
+                        |runtime, domains, _run| {
+                            let rested = domains.iter().all(|domain| held(runtime, domain) == 0);
+                            rested.then_some(())
+                        },
+                    )
                     .await;
                 for domain in &saved {
                     assert_eq!(

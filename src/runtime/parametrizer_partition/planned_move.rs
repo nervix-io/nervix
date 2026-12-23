@@ -112,6 +112,7 @@ impl PartitionMoveWait {
     )]
     pub(in crate::runtime) async fn ended(&mut self) {
         nervix_primitives::select! {
+            biased;
             changed = self.installs.changed() => {
                 changed.assured("the node that waits keeps the sender of its own installs");
             }
@@ -288,6 +289,7 @@ impl Runtime {
         // The next question has to come after the resting node's answer, so that a move that keeps
         // the owner from deciding that one as well changes the answer when it ends.
         let followed = nervix_primitives::select! {
+            biased;
             changed = installs.changed() => {
                 changed.assured("the node that waits keeps the sender of its own installs");
                 return Ok(PartitionMove::Found(None));

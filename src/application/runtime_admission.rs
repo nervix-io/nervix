@@ -37,7 +37,7 @@ use crate::{
     registry::{
         InstalledSchedule, Registry, RegistryError, RegistryRevision, RegistryView, ViewPublication,
     },
-    runtime::{CommittedRuntimeFacts, Runtime, RuntimeError},
+    runtime::{CommittedRuntimeFacts, LocalSave, Runtime, RuntimeError},
 };
 
 /// What this node's runtime applied of the committed schedule.
@@ -63,8 +63,8 @@ pub(in crate::application) struct RuntimeAdmission {
     /// in until it ends, so the turn is shared with that task through Tokio's owned guard, which
     /// takes the standard `Arc`.
     installation: StdArc<Mutex<()>>,
-    /// The installation turn terminal teardown took for good, so that no installation begins once
-    /// the runtime stops.
+    /// The installation turn this stopping node keeps for good, so that no installation begins once
+    /// its save, or terminal teardown, stops what it runs.
     finished: OnceLock<OwnedMutexGuard<()>>,
     /// What this node applied of the committed schedule. A failed revision is retried, and a later
     /// one applied, against the schedule each domain's execution runs, including after a local WASM
@@ -292,7 +292,7 @@ impl RuntimeAdmission {
     }
 
     /// Waits for this node's installation turn, which serializes each local runtime installation
-    /// or activation. `shutdown` ends the wait; once terminal teardown took the turn for good, only
+    /// or activation. `shutdown` ends the wait; once this node keeps the turn for good, only
     /// `shutdown` ends it.
     pub(in crate::application) async fn begin_installation(
         &self,
@@ -307,6 +307,34 @@ impl RuntimeAdmission {
         }
     }
 
+    /// Drains this stopping node for `save` while installations go on, and ends them once
+    /// everything the node runs rests, so that none begins while the save then stops what it runs.
+    /// `shutdown` ends the wait for the turn.
+    pub(in crate::application) async fn end_installations_at_rest(
+        &self,
+        save: &mut LocalSave,
+        shutdown: &CancellationToken,
+    ) {
+        let turn = save
+            .rest_with_installations_held(|| self.begin_installation(shutdown))
+            .await;
+        // Without the turn, `shutdown` came while the node rested, and it ends every wait for the
+        // turn, so no installation begins any more either.
+        if let Some(turn) = turn {
+            self.end_installations(turn);
+        }
+    }
+
+    /// Keeps `turn` for good, so that no installation begins on this node any more. An application
+    /// that asks for the turn from now on waits until its own shutdown ends the wait.
+    fn end_installations(&self, turn: InstallationTurn) {
+        let InstallationTurn { turn } = turn;
+        self.finished.set(turn).assured(
+            "the caller has the turn, and once `finished` holds it the turn is never free again, \
+             so nobody has it a second time",
+        );
+    }
+
     /// Waits for the installation or activation still under way, and keeps the turn, so that none
     /// begins any more.
     ///
@@ -314,13 +342,14 @@ impl RuntimeAdmission {
     /// section keeps its turn until it ends, so taking the turn waits for the last one under way.
     /// The turn is kept for good: an application that checked the shutdown before drain support
     /// ended, and asks for the turn only now, waits for it until that shutdown ends its wait,
-    /// instead of beginning a section while the runtime stops.
+    /// instead of beginning a section while the runtime stops. A node that saved what it holds
+    /// keeps the turn already.
     pub(in crate::application) async fn finish_installations(&self) {
+        if self.finished.get().is_some() {
+            return;
+        }
         let turn = StdArc::clone(&self.installation).lock_owned().await;
-        self.finished.set(turn).assured(
-            "the turn is taken above, and once `finished` holds it the turn is never free again, \
-             so no second call reaches this point",
-        );
+        self.end_installations(InstallationTurn { turn });
     }
 
     /// Return state after the own-run record commits and the leader proves a strict read.

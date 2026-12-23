@@ -1,12 +1,13 @@
-//! Installations whose callers go away, explored under Shuttle.
+//! Installations whose callers go away or whose node stops, explored under Shuttle.
 //!
 //! Layer: test harness.
 //!
 //! - **Owns.** The invariant that an installation section that took the node's installation turn
 //!   runs to its end whatever happens to the caller that began it, that sections run one at a
-//!   time, and that the runtime's stop follows the last of them.
-//! - **Depends on.** The production runtime admission's installation turn and the model harness's
-//!   Shuttle runner.
+//!   time, that the runtime's stop follows the last of them, and that a stopping node's save lets
+//!   them begin until the node rests and none afterwards.
+//! - **Depends on.** The production runtime admission's installation turn, the node's save that
+//!   ends it, and the model harness's Shuttle runner.
 //! - **Must not know.** What a section installs, or which caller begins it.
 //!
 //! A caller that goes away is a select that another task's cancellation wins, which drops the
@@ -24,7 +25,7 @@ use std::time::Duration;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_model_harness::shuttle::{check_pct, check_random};
-use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName};
+use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, DomainName};
 use nervix_primitives::{
     sync::{
         Arc, CancellationToken,
@@ -38,6 +39,7 @@ use super::{
     RuntimeAdmission,
     tests::{admitted_state, revision_its_models_name},
 };
+use crate::runtime::{RecordInMotion, Runtime};
 
 const MODEL_TASKS_JOIN: &str =
     "Shuttle fails the whole execution when a model task panics, so no join observes one";
@@ -165,6 +167,118 @@ fn shuttle_an_installation_whose_caller_goes_away_ends_before_the_next_turn_and_
     );
     check_pct(
         callers_that_go_away_racing_the_runtime_stop,
+        PCT_ITERATIONS,
+        PCT_DEPTH,
+    );
+}
+
+/// The record a stopping node holds goes on only once the node installed a revision, and another
+/// installation brings a record of its own. Both race the node's save.
+fn installations_racing_the_save_of_a_stopping_node() {
+    block_on(async {
+        let identity = ClusterNodeIdentity::new(
+            ClusterNodeName::parse("node-1").assured("the model node name is a valid literal"),
+            ClusterNodeIncarnation::new(1),
+        );
+        let admission = Arc::new(RuntimeAdmission::new(
+            identity,
+            Duration::from_millis(500),
+            Arc::new(crate::registry::Registry::new()),
+            crate::ConfiguredFaultInjection::default(),
+        ));
+        let runtime = Runtime::default();
+        let drain_support = CancellationToken::new();
+        // The records in motion on the node.
+        let moving = Arc::new(AtomicUsize::new(1));
+        let installations_ended = Arc::new(AtomicBool::new(false));
+        let waiting = RecordInMotion::run(
+            &runtime,
+            &DomainName::parse("waiting").assured("the model domain name is a valid literal"),
+        );
+
+        let awaited = task::spawn({
+            let admission = admission.clone();
+            let drain_support = drain_support.clone();
+            let moving = moving.clone();
+            async move {
+                let turn = admission.begin_installation(&drain_support).await.assured(
+                    "the save keeps the turn only once this record left, and drain support \
+                     outlasts the save",
+                );
+                turn.run(async move {
+                    moving.fetch_sub(1, Ordering::SeqCst);
+                    waiting.apply(1);
+                })
+                .await
+                .assured("the model's executor keeps every section's task until it ends");
+            }
+        });
+        let bringing = task::spawn({
+            let admission = admission.clone();
+            let runtime = runtime.clone();
+            let drain_support = drain_support.clone();
+            let moving = moving.clone();
+            let installations_ended = installations_ended.clone();
+            async move {
+                let Some(turn) = admission.begin_installation(&drain_support).await else {
+                    return;
+                };
+                let brought = turn
+                    .run({
+                        let moving = moving.clone();
+                        async move {
+                            assert!(
+                                !installations_ended.load(Ordering::SeqCst),
+                                "an installation began after the save ended them"
+                            );
+                            moving.fetch_add(1, Ordering::SeqCst);
+                            RecordInMotion::installed_by(
+                                &runtime,
+                                &DomainName::parse("brought")
+                                    .assured("the model domain name is a valid literal"),
+                                2,
+                            )
+                        }
+                    })
+                    .await
+                    .assured("the model's executor keeps every section's task until it ends");
+                moving.fetch_sub(1, Ordering::SeqCst);
+                drop(brought);
+            }
+        });
+        let save = task::spawn({
+            let admission = admission.clone();
+            let drain_support = drain_support.clone();
+            async move {
+                let mut save = runtime.begin_local_save();
+                admission
+                    .end_installations_at_rest(&mut save, &drain_support)
+                    .await;
+                installations_ended.store(true, Ordering::SeqCst);
+                assert_eq!(
+                    moving.load(Ordering::SeqCst),
+                    0,
+                    "the save ended installations while a record was in motion"
+                );
+            }
+        });
+
+        awaited.await.assured(MODEL_TASKS_JOIN);
+        save.await.assured(MODEL_TASKS_JOIN);
+        drain_support.cancel();
+        admission.finish_installations().await;
+        bringing.await.assured(MODEL_TASKS_JOIN);
+    });
+}
+
+#[test]
+fn shuttle_a_save_lets_installations_begin_until_its_node_rests_and_none_afterwards() {
+    check_random(
+        installations_racing_the_save_of_a_stopping_node,
+        RANDOM_ITERATIONS,
+    );
+    check_pct(
+        installations_racing_the_save_of_a_stopping_node,
         PCT_ITERATIONS,
         PCT_DEPTH,
     );

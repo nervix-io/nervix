@@ -135,12 +135,21 @@ impl DomainDropLedger {
 pub(crate) struct AppliedRuntimeRevisions {
     first: Option<u64>,
     latest: Option<u64>,
+    /// How many applications ended in this run. One that failed counts as well: it can have
+    /// installed part of its revision, so whoever holds what the node ran before resolves it
+    /// again.
+    applications: u64,
 }
 
 impl AppliedRuntimeRevisions {
     /// The newest revision this run applied, if it applied any.
     pub(super) fn latest(&self) -> Option<u64> {
         self.latest
+    }
+
+    /// How many applications ended in this run, failed ones included.
+    pub(super) fn applications(&self) -> u64 {
+        self.applications
     }
 
     /// The revisions once this run applied `revision`.
@@ -152,6 +161,18 @@ impl AppliedRuntimeRevisions {
         Self {
             first: Some(first),
             latest: Some(revision),
+            ..self.application_ended()
+        }
+    }
+
+    /// The same revisions once one more application ended.
+    fn application_ended(self) -> Self {
+        let applications = self.applications.checked_add(1).assured(
+            "each application takes far longer than a nanosecond, so no run of a node ends 2^64",
+        );
+        Self {
+            applications,
+            ..self
         }
     }
 }
@@ -162,6 +183,14 @@ impl Runtime {
         self.inner
             .applied_runtime_revisions
             .send_modify(|applied| *applied = applied.applied(revision));
+    }
+
+    /// Records that an application ended without applying its revision to every domain. What it
+    /// installed before it failed runs, so every wait registered with what ran before looks again.
+    pub(in crate::runtime) fn record_failed_runtime_application(&self) {
+        self.inner
+            .applied_runtime_revisions
+            .send_modify(|applied| *applied = applied.application_ended());
     }
 
     /// Records what applying `revision` discarded for `domain`. Collected entries of the domain's
@@ -915,6 +944,20 @@ mod tests {
             AppliedRuntimeRevisions {
                 first: Some(7),
                 latest: Some(9),
+                applications: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn a_failed_application_counts_and_applies_no_revision() {
+        let applied = AppliedRuntimeRevisions::default().applied(7);
+        assert_eq!(
+            applied.application_ended(),
+            AppliedRuntimeRevisions {
+                first: Some(7),
+                latest: Some(7),
+                applications: 2,
             }
         );
     }

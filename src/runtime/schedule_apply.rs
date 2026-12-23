@@ -181,15 +181,19 @@ impl Runtime {
         // An MQTT instance this application starts reads what it owes its broker session from
         // the same committed state.
         self.sync_mqtt_session_retirements(facts.mqtt_session_retirements);
-        // A failed application records nothing, so the same revision is applied again rather than
-        // being suppressed as one this node already holds.
-        Box::pin(self.apply_cluster_schedule_locked(
+        let applied = Box::pin(self.apply_cluster_schedule_locked(
             local_node_id,
             revision_plan,
             false,
             Some(revision),
         ))
-        .await?;
+        .await;
+        if let Err(error) = applied {
+            // The revision is not recorded as applied, so it is applied again rather than being
+            // suppressed as one this node already holds.
+            self.record_failed_runtime_application();
+            return Err(error);
+        }
         application.record_applied(revision);
         self.record_applied_runtime_revision(revision);
         Ok(())

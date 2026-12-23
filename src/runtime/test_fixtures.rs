@@ -1586,6 +1586,48 @@ pub(super) fn install_test_domain_execution(
     );
 }
 
+/// One record a domain keeps in motion until this node installs the revision it waits for, as a
+/// record whose partition moved does.
+pub(crate) struct RecordInMotion {
+    runtime: Runtime,
+    work: NodeQuiesceWorkGuard,
+}
+
+impl RecordInMotion {
+    /// Ends the application of `revision`, which installs `domain` on `runtime` with one record in
+    /// motion.
+    pub(crate) fn installed_by(runtime: &Runtime, domain: &DomainName, revision: u64) -> Self {
+        let record = Self::run(runtime, domain);
+        runtime.record_applied_runtime_revision(revision);
+        record
+    }
+
+    /// Runs `domain` on `runtime` with one record in motion.
+    pub(crate) fn run(runtime: &Runtime, domain: &DomainName) -> Self {
+        install_test_domain_execution(
+            runtime,
+            domain,
+            test_event_relays(&["orders"]),
+            DomainRoutingSnapshot::default(),
+        );
+        let counters = runtime.node_quiesce_counters(
+            domain,
+            NodeRef::new(ModelKind::Junction, named::<ModelName>("route")),
+        );
+        Self {
+            runtime: runtime.clone(),
+            work: NodeQuiesceWorkGuard::begin(counters),
+        }
+    }
+
+    /// Ends the application of `revision`, which lets the record go on and leave the node.
+    pub(crate) fn apply(self, revision: u64) {
+        let Self { runtime, work } = self;
+        runtime.record_applied_runtime_revision(revision);
+        drop(work);
+    }
+}
+
 /// The revision of `domain` that schedules no node and commits `topology`, as the cluster commits
 /// the partitions it observed for the domain's ingestors.
 pub(super) fn test_topology_revision(
