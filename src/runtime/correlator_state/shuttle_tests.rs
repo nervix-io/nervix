@@ -17,7 +17,7 @@
 use std::{collections::VecDeque, pin::pin};
 
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_model_harness::shuttle::check_interleavings;
+use nervix_model_harness::shuttle::{check_pct, check_random};
 use nervix_models::{CorrelatorMatchPolicy, Timestamp};
 use nervix_primitives::sync::{blocking::Mutex, mpsc, watch};
 use nervix_recovery::Discarded as _;
@@ -33,6 +33,10 @@ const MODEL_TASK_JOINS: &str =
     "Shuttle fails the whole execution when a model task panics, so no join observes one";
 /// Copies the node saves to answer its replicas while its snapshot task saves its own.
 const REPLICA_ANSWERS: usize = 2;
+/// The schedules each of the two searches explores.
+const SCHEDULES: usize = 1_000;
+/// One more than the preemptions a priority schedule places.
+const PCT_DEPTH: usize = 3;
 
 /// The orders whose records wait on each side.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -325,7 +329,10 @@ fn shuttle_saved_copies_hold_whole_events_and_an_orderly_end_leaves_no_record() 
         Batch::new(&correlator, CorrelatorSide::Left, &["1", "2"]),
         Batch::new(&correlator, CorrelatorSide::Right, &["2", "3"]),
     ];
-    check_interleavings(move || {
-        saved_copies_racing_batches_and_an_orderly_end(&correlator, &batches);
-    });
+    let correlator = Arc::new(correlator);
+    // The snapshot task selects its next step fairly, as the production one does. Fair select
+    // polling requests modeled random data, which a depth-first search cannot supply.
+    let model = move || saved_copies_racing_batches_and_an_orderly_end(&correlator, &batches);
+    check_random(model.clone(), SCHEDULES);
+    check_pct(model, SCHEDULES, PCT_DEPTH);
 }

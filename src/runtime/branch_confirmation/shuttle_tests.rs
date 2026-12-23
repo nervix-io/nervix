@@ -48,7 +48,8 @@ enum Ending {
 }
 
 /// The branch task: its one record is due from the start, and it releases it as soon as nothing
-/// holds it back.
+/// holds it back. It takes what is ready in the production loop's order: a stop, other work, the
+/// confirmation, then input.
 async fn branch_task(
     mut listed: ListedBranch,
     allowed: Arc<AtomicBool>,
@@ -68,19 +69,20 @@ async fn branch_task(
             return Ending::Released;
         }
         nervix_primitives::select! {
-            () = listed.confirmed() => {}
+            biased;
+            stopped = stop.wait_for(|stopped| *stopped) => {
+                stopped.assured("the unit stops a branch it ends before it lets go of it");
+                return Ending::Held;
+            }
             interruption = interruptions.recv(), if interrupted => {
                 interrupted = interruption.is_some();
             }
+            () = listed.confirmed() => {}
             batch = input.recv(), if fed => {
                 match batch {
                     Some(()) => listed.input_arrived(),
                     None => fed = false,
                 }
-            }
-            stopped = stop.wait_for(|stopped| *stopped) => {
-                stopped.assured("the unit stops a branch it ends before it lets go of it");
-                return Ending::Held;
             }
         }
     }
