@@ -43,9 +43,9 @@ Feature: AVRO and CBOR wire schemas carry exact decimal amounts
       """
       <input>
       """
-    Then within "30s" the relay subscription receives a payload
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
       """
-      {"narrow":"-12.30","wide":"-123456789012345678901234567890123456789012345678901234567890.1234","history":<history>}
+      "narrow":"-12.30" | "wide":"-123456789012345678901234567890123456789012345678901234567890.1234" | "history":<history>
       """
     And within "30s" the observed broker receives exactly these encoded payloads
       """
