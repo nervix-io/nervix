@@ -3281,18 +3281,16 @@ status, and the sender decides from the refusal's class, a method of the refusal
 any text. A grant request waits for the relay memory its reading, decoding and operation need, as
 one charge taken while the grant holds nothing of the budget, for as long as its sender declared it
 may be held: half the delivery's dispatch timeout. A grant still without room when that wait ends
-is answered with the memory refusal, a capacity refusal the delivery is held back on, and so are an
-operation larger than the whole relay budget and a budget closed because the node stops. The sender's transport reports the refusal as
+is answered with the memory refusal, a capacity refusal the delivery is held back on, and so is a
+budget closed because the node stops. A delivery larger than the whole relay budget is answered with
+the receive bound its sender cuts the batch to, and with the memory refusal only when its batch is
+too small to cut. The sender's transport reports the refusal as
 `TransportError::RelayGrantRefused`. A capacity refusal is temporary: the delivery is held back, the
 refusal counts as the receiver's progress, and the sender asks for the grant again. A permanent
 refusal fails the delivery at once with `RemoteDispatchError::GrantRefused`, which names the target
 and the refusal and keeps the transport report beneath it. A delivery still held when its bound
-passes fails with `AdmissionTotalTimeout`, with the last capacity refusal beneath it. A receiver
-whose relay budget has no room for a batch's acknowledgement watches holds the batch back unadmitted
-rather than failing it, because that lack of room is temporary. It reports `RemoteAckAdmission`,
-with the typed `AdmissionError` beneath it rather than rendered into its own text, only for watches
-larger than the whole budget or a hold still without room when the five-minute admission bound has
-passed, before runtime admission. These refusals judge no payload and preserve ingestor retry
+passes fails with `AdmissionTotalTimeout`, with the last capacity refusal beneath it. These refusals
+judge no payload and preserve ingestor retry
 ownership. Ending a registered delivery before admission or shutting its owner down resolves its
 held shares negatively once. Stale generations and registrar runs are ordinary unmatched reports
 logged at `debug`, and never resolve current work.
