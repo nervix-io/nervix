@@ -1563,6 +1563,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                                 template: &template,
                                 domain_clock: &domain_clock,
                                 held_rows: &restore_context.held_rows,
+                                saves: &restore_context.saves,
                             },
                             &mut instances,
                             input,
