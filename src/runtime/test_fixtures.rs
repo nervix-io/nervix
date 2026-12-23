@@ -2220,7 +2220,8 @@ impl RowHolder {
     /// outcome waits on: the ingestor that read the row, or the watch that tells the node which
     /// forwarded it.
     pub(crate) fn take_row(&self) -> (RowInHand, AckCompletion) {
-        let (acknowledgement, completion) = AckSet::confirmed_roots(vec![self.roots.clone()]);
+        let (acknowledgement, completion) =
+            AckSet::confirmed_roots(RootCounts::Domain(self.roots.clone()));
         let row = RowInHand {
             work: NodeQuiesceWorkGuard::begin(self.work.clone()),
             acknowledgement,

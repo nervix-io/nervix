@@ -22,9 +22,10 @@
 //! readings, and a node whose part drained still releases the work another node's flush sends it
 //! later. A settling question answers with the first reading that settles it.
 //!
-//! One question names graph nodes instead: deliver the rows they hold, for a hold elsewhere that
-//! waits until an ingestor's records are finished. It stands too, and announces nothing, because
-//! its coordinator reads what is left from the ingestor's own node.
+//! Two questions name graph nodes instead. One asks them to deliver the rows they hold, for a hold
+//! elsewhere that waits until an ingestor's records are finished. It stands too, and announces
+//! nothing, because its coordinator reads what is left from the ingestor's own node. The other is
+//! answered once everything they held as it arrived is finished, and pauses none of them.
 
 #![cfg_attr(
     nervix_lint,
@@ -49,6 +50,8 @@ use super::{
     relay_channel::RelayAdmissionWait, task_status::TaskStatus, *,
 };
 use crate::runtime_drain_count::{DrainCount, DrainCountObserver};
+
+mod rehearsal;
 
 /// Every owner whose count a domain drain view reads, as this node holds them now.
 #[derive(Default)]
