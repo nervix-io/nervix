@@ -14,7 +14,7 @@
 //! task's panic is never an outcome of the join: it ends the process where it starts, and where no
 //! panic endpoint is installed the join re-raises it in the task that awaits it.
 
-use nervix_primitives::task::{Cancelled, JoinHandle};
+use nervix_primitives::task::{AbortOnDropHandle, Cancelled, JoinHandle};
 use tracing::trace;
 
 /// Joining a task the node is stopping on purpose.
@@ -31,6 +31,12 @@ impl<T> JoinShutdown for JoinHandle<T> {
 }
 
 impl<T> JoinShutdown for &mut JoinHandle<T> {
+    async fn join_after_shutdown(self, task: &str) {
+        record_end(&self.await, task);
+    }
+}
+
+impl<T> JoinShutdown for &mut AbortOnDropHandle<T> {
     async fn join_after_shutdown(self, task: &str) {
         record_end(&self.await, task);
     }

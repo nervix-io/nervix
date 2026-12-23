@@ -220,7 +220,9 @@ every output route of that batch reads the same resolved values, including the c
 `DEFAULT`. Routes never observe a partially resolved or per-route view of state.
 
 Defaults must initialize every required field. Omitted optional fields become typed nulls. Default
-expressions cannot contain field reads, side effects, or nondeterministic calls.
+expressions cannot contain field reads, side effects, or nondeterministic calls. A value takes the
+type of the field it fills, so `level = 5` fills a `U8` field. A value that is null, such as
+`TRY_PARSE('n/a')`, needs an optional field and leaves it null.
 
 ## Junction
 
@@ -1039,9 +1041,10 @@ before storing the inferencer and prepares it once per revision, shared by every
 
 `INPUTS` hands a field to the model with `'<port>' <tensor type> = state.<field>`. The binding is
 the whole value of that model input, with no function, cast or arithmetic, and the VM never
-compiles it: the tensor a branch carries goes to the model as it is. An input that reads a state
-field inside a larger expression, such as `abs(state.total)`, is refused before activation. Every
-field is read by exactly one model input, whose tensor type is exactly the field's.
+compiles it: the tensor a branch carries goes to the model as it is. Parentheses around the field
+change nothing, so `(state.<field>)` is the same binding. An input that reads a state field inside a
+larger expression, such as `abs(state.total)`, is refused before activation. Every field is read by
+exactly one model input, whose tensor type is exactly the field's.
 
 `SAVE { <field> = '<port>' <tensor type>, ... }` names, for every field exactly once, the model
 output that holds its next value, with the output's tensor type written as `OUTPUT SCHEMA` writes

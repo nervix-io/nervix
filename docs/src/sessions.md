@@ -288,7 +288,9 @@ exposes it as `Client::open_ingestor`; see [Client Library](client-library.md#pr
 - When the session ends, its producers detach. Admitted batches continue through the graph with
   nobody left to answer them, so a client reports them as of unknown outcome. The Rust client keeps
   the producer handle and restores a fresh attachment if the domain generation and endpoint
-  contract still match; it does not resend those uncertain batches.
+  contract still match; it does not resend those uncertain batches. A batch the server holds nothing
+  of, because it was never sent or was refused as its producer's attachment ended, stays with the
+  handle: the client reopens the session for it and sends it on the fresh attachment.
 
 ## Emitter consumers
 

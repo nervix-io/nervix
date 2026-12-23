@@ -1440,8 +1440,21 @@ belongs to it:
 5. It attaches its transaction before it repeats any command that belongs to it.
 
 The requests of steps 2 and 4 are sent before step 5 begins, not merely started, so the transaction
-can never overtake them on the ordered lane. Only then does the client repeat outstanding commands,
-each under its original execution reference and, for an append, its original expected position.
+can never overtake them on the ordered lane. A command the application sends meanwhile waits for
+them as well, because it may begin a transaction. Only then does the client repeat outstanding
+commands, each under its original execution reference and, for an append, its original expected
+position.
+
+Once the new session is open, steps 2 to 4 run to their end even when the call that opened it is
+cancelled, is dropped or reaches its deadline. Nothing the client holds is left interrupted on a
+session that goes on, and no other call opens a session meanwhile. A session that does not take one
+of these requests within the request timeout is ended, as one that leaves a request unanswered so
+long is.
+
+A session the client opens for a batch its producer still holds has no call that waits for it. The
+client then leaves step 5 to the first request whose answer depends on the transaction: a command,
+an autocomplete request, a choice lookup or a transaction inspection. That request is sent once the
+attach is answered, and a transaction that can no longer be attached is reported to its caller.
 
 The new session can still refuse a restoration, and the typed refusal says whether another attempt
 could succeed. A refusal that says the subscription or clock can never be restored as it was ends it
@@ -1493,6 +1506,10 @@ or notices keeps reading across the replacement: the interruptions mark the gap,
 new session follow them. Reading subscription or clock events opens a new session
 while one waits to be restored; reading notices never does, and waits for the session something
 else opens. A failed attempt to open one is returned to the reader, and its next read tries again.
+A producer that holds a batch the server holds nothing of opens a new session as well, without any
+call. It tries every server the client knows once, and again after a pause that grows from
+`retry_backoff` to `retry_max_backoff`, for as long as the batch waits. Such attempts run one at a
+time for the whole client.
 
 The web console follows the same order on every connection: it selects its domain, attaches the
 selected domain's clock, opens again the subscription of every tab the server had acknowledged, and
@@ -2075,8 +2092,10 @@ every batch has its outcome, or `NotOpen` when the session holds no producer by 
 message. The four outcomes keep the boundary's four facts apart:
 
 - **`NotAdmitted`.** No row entered the graph. The cause is an `InvalidBatch` defect, `Suspended`,
-  `Busy`, `Draining`, `ProducerEnded`, or `CreditExceeded`. Only `Suspended` and `Busy` are
-  temporary.
+  `Busy`, `Draining`, `ProducerEnded`, or `CreditExceeded`. `InvalidBatch` and `CreditExceeded` are
+  final for the batch. The others refuse it for the attachment's sake: after `Suspended`, `Busy` or
+  `Draining` the same batch can be admitted there once admission is open, and after any of them on
+  the producer's next attachment.
 - **`Completed`.** The batch's ingestor acknowledgement root resolved successfully.
 - **`ProcessingFailed`.** The batch was admitted and its acknowledgement failed, with `AckTimedOut`
   or `Rejected`. Some effects may have happened.
@@ -2089,8 +2108,9 @@ A transport receipt is never an outcome, and a reply is never sent before the ou
 same submission still holds buffered work. It is not a flush or drain barrier. Later submissions
 follow the configured route buffering too, so their rows can share a branch buffer with those
 remaining rows.
-The session never replays a batch: the client decides, and only a temporary refusal is safe to send
-again unchanged.
+The session never replays a batch: the client decides. A batch that was not admitted left nothing in
+the graph, so sending it again unchanged repeats nothing; one that failed or whose outcome is unknown
+may already have had effects.
 
 `ProducerAdmissionChanged` tells the client that admission is `Suspended` or `Open` again. Changes
 are coalesced, so a client that reads late receives the newest state. `ProducerEnded` carries a
@@ -2121,11 +2141,12 @@ instead of being refused. Neither the receive loop nor a producer's task ever wa
 acknowledgements, settlements, commands, subscriptions, and clock frames keep moving beside a
 producer that waits for credit.
 
-The ingestor admits a producer's batches in the order they reach it. A batch refused as `Busy` or
-`Suspended` reaches it again only when the client sends it again after the backoff, behind every
-batch the client sent in the meantime, so batches outstanding at the same time can be admitted,
-and their output delivered, in another order than they were first sent. A client that needs
-submission order keeps one batch outstanding.
+The ingestor admits a producer's batches in the order they reach it. A batch refused as `Busy`,
+`Suspended` or `Draining` reaches it again only when the client sends it again after the backoff,
+and one its attachment did not take only on the next attachment, behind every batch the client sent
+in the meantime. Batches outstanding at the same time can therefore be admitted, and their output
+delivered, in another order than they were first submitted. A client that needs submission order
+keeps one batch outstanding.
 
 ### Forwarding To The Executing Node
 
@@ -2137,32 +2158,37 @@ Interconnect](./interconnect.md#client-producer-links) owns the link. The client
 protocol either way. The executing node admits a forwarded batch only after the serving node cleared
 it, so when the link is lost, whether the executing node crashed or stopped answering, the serving
 node still knows which batches may have entered the graph. Every batch it never cleared is answered
-`NotAdmitted` with `ProducerEnded`, which the client may submit again on a new producer without
-duplicating its effects; every batch it cleared has an `OutcomeUnknown` with cause `OwnerLost`; and
-the producer then ends as `OwnerLost`. When the serving node itself is lost, its sessions end with
-it, as [When The Session Ends](#when-the-session-ends) describes.
+`NotAdmitted` with `ProducerEnded`, which the client may send again on the producer's next
+attachment without duplicating its effects; every batch it cleared has an `OutcomeUnknown` with
+cause `OwnerLost`; and the producer then ends as `OwnerLost`. When the serving node itself is lost,
+its sessions end with it, as [When The Session Ends](#when-the-session-ends) describes.
 
 ### When The Session Ends
 
-When the session ends, including because the node that serves it crashed, its producers detach:
-the executing node stops accepting their batches, drops the ones it held queued or awaiting their
-clearance without admitting them, answers nobody, and lets admitted batches finish in the graph.
-No server attachment survives the session. The Rust client retains the application's desired
-producer and its submission ledger. It reports every batch sent without an outcome as
-`OutcomeUnknown(SessionLost)` and never resends it. On a new exchange it sends a fresh
-`OpenIngestorRequest`, compares the returned `START` generation, endpoint contract, schema, policy
-and grant with the first open, then publishes the new attachment to the same producer handle. A
-different generation or contract, a removed or stopped endpoint, or an incompatible schema makes
-the handle require an explicit new open. Temporary owner and capacity refusals are sent again once
-the serving node announces them, or after the declared retry for a refusal it does not announce,
-while the new exchange lives ([Refused Opens And Their
+When the session ends, including because the node that serves it crashed, its producers detach: the
+executing node stops accepting their batches, drops the ones it held queued or awaiting their
+clearance without admitting them, answers nobody, and lets admitted batches finish in the graph. No
+server attachment survives the session. The Rust client retains the application's desired producer
+and its submission ledger. It reports every batch sent without an outcome as
+`OutcomeUnknown(SessionLost)` and never resends it. A batch the server holds nothing of stays with
+the producer: one that waited for admission, credit or its backoff, or that an attachment refused
+because it was ending. The client restores the session for it by itself and sends it once the
+producer is attached again. It reports the batch as `NotAdmitted(ProducerEnded)` only when the
+producer handle ends, or when no other session can follow: the client knows no server to open one
+on, or a [fatal client error](./client-host-bindings.md#fatal-client-errors) ended the session. On a
+new exchange it sends a fresh `OpenIngestorRequest`, compares the returned `START` generation,
+endpoint contract, schema, policy and grant with the first open, then publishes the new attachment
+to the same producer handle. A different generation or contract, a removed or stopped endpoint, or
+an incompatible schema makes the handle require an explicit new open. Temporary owner and capacity
+refusals are sent again once the serving node announces them, or after the declared retry for a
+refusal it does not announce, while the new exchange lives ([Refused Opens And Their
 Announcements](#refused-opens-and-their-announcements)). A reopening the session rejects as
 `TooManyRequestsInFlight` is sent again once one of the client's own requests is answered, and one
 rejected as `ServerBusy` after a declared retry; neither ends the handle. Meanwhile the handle stays
-restoring, and the client reports no restoration failure event for a producer or a consumer. Closing or dropping the handle fences a
-late open and releases any attachment it created. The shared binding opens producers through these
-same Rust client handles, so its hosts restore them the same way; the web console does not open
-producers.
+restoring, and the client reports no restoration failure event for a producer or a consumer. Closing
+or dropping the handle fences a late open and releases any attachment it created. The shared binding
+opens producers through these same Rust client handles, so its hosts restore them the same way; the
+web console does not open producers.
 
 A serving node whose runtime has not yet passed its process-start linearizable catch-up barrier
 refuses producer and consumer opens as `EndpointUnavailable`. Its local domain snapshot may still
