@@ -802,14 +802,14 @@
         },
         {
           "id": "stopped-poll-1",
-          "shard": 11,
+          "shard": 6,
           "budget_minutes": 10,
           "note": "the chaos reproduction of samples lost by a STOP while their ingestor still read them",
           "run": ["stopped-poll", "--nodes", "1"]
         },
         {
           "id": "stopped-poll-3",
-          "shard": 15,
+          "shard": 7,
           "budget_minutes": 12,
           "note": "the chaos reproduction of samples lost by a STOP while their ingestor still read them",
           "run": ["stopped-poll", "--nodes", "3"]
