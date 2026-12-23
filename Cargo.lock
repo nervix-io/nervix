@@ -7087,7 +7087,6 @@ dependencies = [
  "bolero",
  "bytes",
  "error-stack",
- "futures-util",
  "meticulous",
  "nervix-arbitrary",
  "nervix-client-core",

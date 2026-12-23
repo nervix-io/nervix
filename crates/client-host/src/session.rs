@@ -21,7 +21,6 @@ use std::{
     panic::AssertUnwindSafe,
 };
 
-use futures_util::FutureExt as _;
 use meticulous::OptionExt as _;
 use nervix_client_core::{
     AutocompleteOutcome, Client, ConnectOptions, DomainName, ExecutionHandle,
@@ -362,22 +361,23 @@ impl SessionRuntime {
         cancel: Option<&Cancel>,
         work: impl Future<Output = Result<T, Failure>>,
     ) -> Result<T, Failure> {
-        // The session's poison is one more branch of the one race the work runs in, and the catch
-        // is the future's own, so the host's thread holds the work's future no more often than it
-        // did without them: a JVM thread's stack is small.
+        // The work stays pinned here, in this frame, and the race, the catch and the runtime hold
+        // only a reference to it: a host's thread, a JVM thread with its small stack included,
+        // holds the work's future once, however large a debug build makes it.
+        let mut work = std::pin::pin!(work);
         let poisoned = async {
             match client {
                 Some(client) => Failure::from(client.poisoned().await),
                 None => std::future::pending().await,
             }
         };
-        let call = async {
+        let mut call = std::pin::pin!(async {
             match cancel {
-                Some(cancel) => cancel.bound(work, poisoned).await,
-                None => Self::until_poisoned(work, poisoned).await,
+                Some(cancel) => cancel.bound(work.as_mut(), poisoned).await,
+                None => Self::until_poisoned(work.as_mut(), poisoned).await,
             }
-        };
-        let ran = runtime.block_on(AssertUnwindSafe(call).catch_unwind());
+        });
+        let ran = std::panic::catch_unwind(AssertUnwindSafe(|| runtime.block_on(call.as_mut())));
         match ran {
             // A call that failed while a panic elsewhere poisoned its session fails with that
             // panic: its own failure may only be the panic's consequence.

@@ -17,7 +17,6 @@ arrow-schema = { workspace = true }
 arrow-select = { workspace = true }
 bytes = { workspace = true }
 error-stack = { workspace = true }
-futures-util = { workspace = true }
 meticulous = { workspace = true }
 nervix-client-core = { workspace = true, features = ["arrow", "autocomplete"] }
 nervix-models = { workspace = true, features = ["arrow"] }
