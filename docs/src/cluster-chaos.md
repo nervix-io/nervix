@@ -499,7 +499,10 @@ take.
 | `--max-backlog N`, `--min-throughput-pct N` | `degraded-links` | 1 to 1,000, default 200; 1 to 100, default 50 |
 | `--max-recovery-backlog N`, `--max-memory-bytes N`, `--max-pending N` | `degraded-links`, `mixed-instability` | 0 to `--max-backlog`, default 20; at least 1 MiB, default 1 GiB; at least 1, default 128 |
 | `--seed N`, `--duration D`, `--policy POLICY`, `--coverage LIST`, `--plan FILE` | `mixed-instability` | See [Mixed Instability](#mixed-instability) |
-| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `stopped-intake`, `stopped-poll`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `inferencer-errors`, `window-result`, `window-terminal`, `returning-branch`, `moved-branch`, `relocated-chain`, `observed-handoff`, `paused-endpoint`, `stopped-requests`, `iceberg-commit-drop`, `crowded-relays` and `hostname-handover` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
+| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `stopped-intake`, `stopped-poll`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `inferencer-errors`, `window-result`, `window-terminal`, `returning-branch`, `moved-branch`, `relocated-chain`, `observed-handoff`, `paused-endpoint`, `stopped-requests`, `iceberg-commit-drop` and `crowded-relays` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
+
+`hostname-handover` takes `--expect-failure` as well; [its section](#hostname-handover) shows the
+command.
 
 The focused checks run parts of the runner on their own:
 
@@ -5028,9 +5031,10 @@ Two kinds of violation are handled differently:
   to one file per family of scenarios:
   - partitions: `results/partition-findings.ndjson`
   - the recovery, backup-fault, fresh-cluster restore, stateful, domain-time, mixed, graceful-stop,
-    stopped-intake, stopped-poll, stopped-requests, observed-handoff, crowded-relays,
-    hostname-handover and node-settings scenarios:
+    stopped-intake, stopped-poll, stopped-requests, observed-handoff, crowded-relays and
+    node-settings scenarios:
     `results/recovery-findings.ndjson`
+  - the hostname-handover scenario: `results/recovery-findings.ndjson` too
   - degraded links: `degraded/findings.ndjson`
 - **Stopping failures.** A failure that makes the later steps meaningless stops the run at once,
   after it records every node's own status. Examples are an ineffective or unremovable fault, no
@@ -5128,8 +5132,9 @@ Each run writes bounded evidence under `ARTIFACTS/RUN_ID/`, by default `target/c
 | `traffic/` | Accepted input, observed output, every Kafka end-offset read, the output-boundary polls, consumer groups, load timestamps and producer results |
 | `results/` | The verdicts: the scenario's result and progress, the ledger, the output boundary, load pacing, container images, a diagnostic run's evidence verdict, `finding.json`, and the symptoms of a scenario whose verdict names them, `symptoms.json`. Also the verifier self-check's output, `verifier-self-test.txt`, and in a run of a suite the record it adopted, `verifier-self-check.json` |
 | `diagnostics/` | The live event recording and its bounds, container inspection, Compose logs (a fresh-cluster restore adds `fresh-compose-ps.json` and `fresh-compose.log` for its second project), the image-package and startup-status records, preflight and healing records, cleanup output. Also `verifier-self-test/`, the evidence of a [verifier self-check](#the-verifier-self-check) that did not pass or left something behind |
-| `backup/`, `backup-cycles/`, `backup-fault/`, `restore-fresh/`, `restore-fault/`, `restore-volume/`, `restarts/`, `crash/`, `pauses/`, `partitions/`, `degraded/`, `stale/`, `former-owner/`, `restart/`, `capability-roll/`, `parameter-return/`, `parameter-live/`, `prerequisite-refusal/`, `credential-renewal/`, `stateful/`, `domain-time/`, `graceful-stop/`, `stopped-intake/`, `stopped-poll/`, `observed-handoff/`, `stopped-requests/`, `iceberg-commit-drop/`, `crowded-relays/`, `hostname-handover/`, `mixed/` | Each scenario's own evidence, in catalog order: `restarts/` belongs to rolling restarts and `restart/` to cluster restarts |
+| `backup/`, `backup-cycles/`, `backup-fault/`, `restore-fresh/`, `restore-fault/`, `restore-volume/`, `restarts/`, `crash/`, `pauses/`, `partitions/`, `degraded/`, `stale/`, `former-owner/`, `restart/`, `capability-roll/`, `parameter-return/`, `parameter-live/`, `prerequisite-refusal/`, `credential-renewal/`, `stateful/`, `domain-time/`, `graceful-stop/`, `stopped-intake/`, `stopped-poll/`, `observed-handoff/`, `stopped-requests/`, `iceberg-commit-drop/`, `crowded-relays/`, `mixed/` | Each scenario's own evidence, in catalog order: `restarts/` belongs to rolling restarts and `restart/` to cluster restarts |
 | `node-launch/` | A node-settings run's launch settings: each node's `settings.env` and every change to them in `changes.ndjson` |
+| `hostname-handover/` | A [hostname-handover](#hostname-handover) run's plan, routes, posts, answers, installed revisions and verdict |
 | `deadlock/` | A diagnostic run's per-node evidence files, their inspections and qualifications, in `node-N/` for the run's nodes and `fresh-N/` for a fresh-cluster restore's |
 | `tls/` | The run's certificates. The private keys are removed when the run ends |
 | `storage/` | The staging filesystems of an [iceberg-commit-drop](#iceberg-commit-drop) run, which cleanup unmounts and removes |
@@ -5355,9 +5360,9 @@ shards:
 | 3 | `mixed-seed-136` (seed 136, `temporary-quorum-loss`) 60; `ingestor-owner-crash` 6; `ingestor-instances-owner-crash` 7; `emitter-owner-crash` 5; `stale-follower` 4; `former-owner-restart` 10 |
 | 4 | `mixed-rotating-preserve` 60; `rolling-restart-1` 5; `rolling-restart-3` 7; `backup-1` 4; `backup-3` 4; `paused-endpoint-1` 12 |
 | 5 | `mixed-rotating-temporary` 60; `mixed-burst-loss-leader-peer` 15; `pause-resume` 14; `database-failure-node-volume` (`--fault node-volume`) 20 |
-| 6 | `partition-follower` 9; `partition-asymmetric` 7; `partition-leader` 7; `partition-quorum-loss` 8; `degraded-delay`, `degraded-jitter`, `degraded-random-loss`, `degraded-burst-loss`, `degraded-rate-limit`, `degraded-combined` 10 each; `stopped-poll-1` 10; `hostname-handover` 12 |
+| 6 | `partition-follower` 9; `partition-asymmetric` 7; `partition-leader` 7; `partition-quorum-loss` 8; `degraded-delay`, `degraded-jitter`, `degraded-random-loss`, `degraded-burst-loss`, `degraded-rate-limit`, `degraded-combined` 10 each; `stopped-poll-1` 10 |
 | 7 | `domain-time-1` 7; `domain-time-1-cluster-restart` 8; `domain-time-3` 7; `domain-time-3-cluster-restart` 10; `domain-time-3-voter-crash` 12; `domain-time-3-voter-pause` 20; `domain-time-3-voter-stop` 15; `paused-endpoint-3` 12; `stopped-poll-3` 12 |
-| 8 | `stateful-1` 20; `stateful-1-cluster-restart` 22; `stateful-3` 20; `stateful-3-owner-crash` 20; `stopped-intake-3` 12 |
+| 8 | `stateful-1` 20; `stateful-1-cluster-restart` 22; `stateful-3` 20; `stateful-3-owner-crash` 20; `stopped-intake-3` 12; `hostname-handover` 12 |
 | 9 | `stateful-3-owner-pause` 20; `stateful-3-owner-partition` 25; `stateful-3-cluster-restart` 22; `domain-time-3-voter-partition` 25; `crowded-relays` 12 |
 | 10 | `backup-cycles-1` 10; `backup-cycles-3` 12; `restore-into-fresh-cluster` 12; `backup-under-owner-crash` 14; `restore-under-leader-crash` 12; `restore-under-owner-crash` 11; `restore-staging-volume` 11; `stopped-requests-3` 12 |
 | 11 | `backup-under-leader-crash` 14; `backup-under-partition` 15; `rolling-restart-during-backup-stream` 20; `restore-under-leader-partition` 20; `restore-reclamation-under-owner-crash` 19; `iceberg-commit-drop-3` 8 |

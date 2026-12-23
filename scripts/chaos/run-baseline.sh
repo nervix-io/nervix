@@ -629,8 +629,9 @@ if [[ "${scenario}" == binding-endpoints && -z "${binding_image_ref}" ]]; then
     setup_error 'binding-endpoints requires --binding-image'
 fi
 case "${scenario}" in
+    hostname-handover) ;;
     baseline | rolling-restart | leader-crash | follower-crash | ingestor-owner-crash | ingestor-instances-owner-crash | emitter-owner-crash | pause-resume | partition-recovery | degraded-links | backup | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | graceful-stop | stopped-intake | stopped-poll | alteration-handover | key-failures) ;;
-    correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | iceberg-commit-drop | hostname-handover | acknowledgements | inferencer-errors | crowded-relays) ;;
+    correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | iceberg-commit-drop | acknowledgements | inferencer-errors | crowded-relays) ;;
     capability-roll | parameter-return | parameter-live | prerequisite-refusal | repartition | database-failure | credential-renewal) ;;
     *) setup_error "unknown scenario: ${scenario}" ;;
 esac
@@ -712,8 +713,9 @@ case "${repartition_state_replicas}" in
     *) setup_error '--state-replicas must be 0 or 1' ;;
 esac
 case "${scenario}" in
+    hostname-handover) recovery_scenario=true ;;
     stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-poll | alteration-handover | key-failures) recovery_scenario=true ;;
-    correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | iceberg-commit-drop | hostname-handover | acknowledgements | inferencer-errors | crowded-relays) recovery_scenario=true ;;
+    correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | iceberg-commit-drop | acknowledgements | inferencer-errors | crowded-relays) recovery_scenario=true ;;
     repartition | database-failure | credential-renewal) recovery_scenario=true ;;
 esac
 if [[ "${node_settings_scenario}" == true ]]; then
@@ -1092,7 +1094,7 @@ case "${scenario}" in
         # One record every two seconds keeps the bounded fixture flowing through all four cases.
         load_interval_ms=2000
         ;;
-    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | iceberg-commit-drop | hostname-handover | inferencer-errors | crowded-relays | capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal)
+    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | iceberg-commit-drop | inferencer-errors | crowded-relays | capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal)
         # One record a second keeps the bounded fixture flowing through the slowest case.
         load_interval_ms=1000
         ;;
@@ -1100,6 +1102,10 @@ case "${scenario}" in
         # One record a second keeps the fixture flowing through a long timeline of disturbances; a
         # replay produces at the interval its run recorded.
         load_interval_ms="${replay_load_interval_ms:-1000}"
+        ;;
+    hostname-handover)
+        # One record a second keeps the bounded fixture flowing until both hostnames passed.
+        load_interval_ms=1000
         ;;
     *)
         load_interval_ms=500
@@ -1393,10 +1399,10 @@ elif [[ "${scenario}" == stopped-requests ]]; then
     compose_args+=(--profile stopped-requests)
 elif [[ "${scenario}" == iceberg-commit-drop ]]; then
     compose_args+=(--file "${script_dir}/compose.iceberg-commit-drop.yaml" --profile iceberg-commit-drop)
-elif [[ "${scenario}" == hostname-handover ]]; then
-    compose_args+=(--profile hostname-handover)
 elif [[ "${scenario}" == binding-endpoints ]]; then
     compose_args+=(--profile binding)
+elif [[ "${scenario}" == hostname-handover ]]; then
+    compose_args+=(--profile hostname-handover)
 elif [[ "${scenario}" == lifetimes ]]; then
     compose_args+=(--profile lifetimes)
 elif [[ "${scenario}" == graceful-stop || "${scenario}" == stopped-intake || "${scenario}" == parameter-live ]]; then
@@ -2062,10 +2068,10 @@ finish() {
                 reproducer+="$(printf ' --outage-seconds %q' "${outage_seconds}")"
             fi
         elif [[ "${scenario}" == alteration-handover || "${scenario}" == stopped-intake || "${scenario}" == stopped-poll \
+            || "${scenario}" == hostname-handover \
             || "${scenario}" == correlator-comparison || "${scenario}" == window-result || "${scenario}" == window-terminal || "${scenario}" == returning-branch || "${scenario}" == moved-branch \
             || "${scenario}" == relocated-chain || "${scenario}" == paused-endpoint \
             || "${scenario}" == stopped-requests || "${scenario}" == iceberg-commit-drop \
-            || "${scenario}" == hostname-handover \
             || "${scenario}" == inferencer-errors ]]; then
             # These runs take no option beyond their records and what an alteration replaces;
             # window-terminal's restart is part of the scenario. An expected failure is part of their
@@ -2253,7 +2259,7 @@ finish() {
             done
             local case_directory
             for case_directory in stale former-owner restart stateful stateful/database-failure repartition endpoints lifetimes domain-time mixed graceful-stop \
-                stopped-intake stopped-poll alteration-handover key-failures correlator-comparison window-result window-terminal returning-branch moved-branch observed-handoff relocated-chain paused-endpoint stopped-requests iceberg-commit-drop hostname-handover inferencer-errors crowded-relays capability-roll parameter-return \
+                stopped-intake stopped-poll alteration-handover key-failures correlator-comparison window-result window-terminal returning-branch moved-branch observed-handoff relocated-chain paused-endpoint stopped-requests iceberg-commit-drop inferencer-errors crowded-relays capability-roll parameter-return \
                 parameter-live prerequisite-refusal credential-renewal; do
                 [[ -d "${artifact_dir}/${case_directory}" ]] || continue
                 while IFS= read -r evidence_path; do
@@ -2268,6 +2274,14 @@ finish() {
                     evidence_paths+=("${evidence_path#"${artifact_dir}/"}")
                 done < <(find "${artifact_dir}/credential-renewal/steps" -mindepth 2 -maxdepth 2 -type f \
                     \( -name '*.json' -o -name '*.ndjson' -o -name '*.log' \) -size +0c 2>/dev/null | sort)
+            fi
+            # A hostname hand-over's plan, routes, posts, revisions and network evidence.
+            if [[ -d "${artifact_dir}/hostname-handover" ]]; then
+                while IFS= read -r evidence_path; do
+                    evidence_paths+=("${evidence_path#"${artifact_dir}/"}")
+                done < <(find "${artifact_dir}/hostname-handover" -maxdepth 1 -type f \
+                    \( -name '*.json' -o -name '*.ndjson' -o -name 'pumba*.txt' -o -name '*.log' \) \
+                    -size +0c 2>/dev/null | sort)
             fi
         fi
         if [[ "${scenario}" == degraded-links ]]; then

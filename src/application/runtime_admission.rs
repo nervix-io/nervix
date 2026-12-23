@@ -726,69 +726,6 @@ mod tests {
         assert_eq!(revision_its_models_name(&view), 3);
     }
 
-    #[nervix_primitives::test]
-    async fn stale_state_keeps_the_last_applied_schedule_as_the_next_predecessor() {
-        let admission = RuntimeAdmission::new(
-            nervix_models::ClusterNodeIdentity::new(
-                ClusterNodeName::parse("node-1").expect("fixture node"),
-                nervix_models::ClusterNodeIncarnation::new(1),
-            ),
-            nervix_models::NodeOperationalCapabilities::default()
-                .control_plane
-                .runtime_state_retry_interval(),
-            Arc::new(Registry::new()),
-            crate::ConfiguredFaultInjection::default(),
-        );
-        let runtime = Runtime::new();
-        let local = ClusterNodeName::parse("node-1").assured("the fixture node name is valid");
-        let current = ConsensusRuntimeState {
-            parameters: None,
-            revision: 2,
-            schedule: ClusterSchedule::default(),
-            checkpoint_lineages: BTreeMap::new(),
-            domains: BTreeMap::new(),
-            domain_clock_authorities: BTreeMap::new(),
-            mqtt_session_retirements: BTreeMap::new(),
-        };
-        admission
-            .apply_planned_cluster_state(&runtime, &local, &current)
-            .await
-            .assured("the empty current revision applies");
-
-        let stale = ConsensusRuntimeState {
-            parameters: None,
-            revision: 1,
-            checkpoint_lineages: BTreeMap::new(),
-            schedule: ClusterSchedule::from_iter([ScheduledDomain::new(
-                nervix_models::DomainName::parse("testing")
-                    .assured("the fixture domain name is valid"),
-                vec![NodeSchedule::new(
-                    Model::Relay(CreateRelay {
-                        labels: Default::default(),
-                        name: nervix_models::RelayName::parse("events")
-                            .assured("the fixture relay name is valid"),
-                        schema: nervix_models::SchemaName::parse("missing_schema")
-                            .assured("the fixture schema name is valid"),
-                        buffer: nonzero!(2usize),
-                        parametrization: RelayParametrization::unparametrized(),
-                        materialized_state: None,
-                    }),
-                    SchemaFingerprint::from_digest([1; 32]),
-                )],
-                Vec::new(),
-            )]),
-            domains: BTreeMap::new(),
-            domain_clock_authorities: BTreeMap::new(),
-            mqtt_session_retirements: BTreeMap::new(),
-        };
-        admission
-            .apply_planned_cluster_state(&runtime, &local, &stale)
-            .await
-            .assured("a stale state does not plan or replace its predecessor");
-        let applied = admission.applied_schedule.lock().await;
-        assert_eq!(applied.revision, Some(2));
-    }
-
     /// The committed state of `revision`, which runs every domain of `graphs`.
     fn running_state(revision: u64, graphs: &[ScheduledDomain]) -> ConsensusRuntimeState {
         ConsensusRuntimeState {
@@ -858,6 +795,69 @@ mod tests {
         assert_eq!(apply(&after).await, hostnames(&[]));
         assert_eq!(node.answers(SHOP), claimed_answers("billing"));
         node.runtime.shutdown().await;
+    }
+
+    #[nervix_primitives::test]
+    async fn stale_state_keeps_the_last_applied_schedule_as_the_next_predecessor() {
+        let admission = RuntimeAdmission::new(
+            nervix_models::ClusterNodeIdentity::new(
+                ClusterNodeName::parse("node-1").expect("fixture node"),
+                nervix_models::ClusterNodeIncarnation::new(1),
+            ),
+            nervix_models::NodeOperationalCapabilities::default()
+                .control_plane
+                .runtime_state_retry_interval(),
+            Arc::new(Registry::new()),
+            crate::ConfiguredFaultInjection::default(),
+        );
+        let runtime = Runtime::new();
+        let local = ClusterNodeName::parse("node-1").assured("the fixture node name is valid");
+        let current = ConsensusRuntimeState {
+            parameters: None,
+            revision: 2,
+            schedule: ClusterSchedule::default(),
+            checkpoint_lineages: BTreeMap::new(),
+            domains: BTreeMap::new(),
+            domain_clock_authorities: BTreeMap::new(),
+            mqtt_session_retirements: BTreeMap::new(),
+        };
+        admission
+            .apply_planned_cluster_state(&runtime, &local, &current)
+            .await
+            .assured("the empty current revision applies");
+
+        let stale = ConsensusRuntimeState {
+            parameters: None,
+            revision: 1,
+            checkpoint_lineages: BTreeMap::new(),
+            schedule: ClusterSchedule::from_iter([ScheduledDomain::new(
+                nervix_models::DomainName::parse("testing")
+                    .assured("the fixture domain name is valid"),
+                vec![NodeSchedule::new(
+                    Model::Relay(CreateRelay {
+                        labels: Default::default(),
+                        name: nervix_models::RelayName::parse("events")
+                            .assured("the fixture relay name is valid"),
+                        schema: nervix_models::SchemaName::parse("missing_schema")
+                            .assured("the fixture schema name is valid"),
+                        buffer: nonzero!(2usize),
+                        parametrization: RelayParametrization::unparametrized(),
+                        materialized_state: None,
+                    }),
+                    SchemaFingerprint::from_digest([1; 32]),
+                )],
+                Vec::new(),
+            )]),
+            domains: BTreeMap::new(),
+            domain_clock_authorities: BTreeMap::new(),
+            mqtt_session_retirements: BTreeMap::new(),
+        };
+        admission
+            .apply_planned_cluster_state(&runtime, &local, &stale)
+            .await
+            .assured("a stale state does not plan or replace its predecessor");
+        let applied = admission.applied_schedule.lock().await;
+        assert_eq!(applied.revision, Some(2));
     }
 
     /// A section runs in a task of its own, where a panic would end only that task. The caller
