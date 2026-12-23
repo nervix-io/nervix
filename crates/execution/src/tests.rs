@@ -261,8 +261,17 @@ fn charged_bytes_another_handle_shares_lend_nothing_and_take_nothing_back() {
     let mut body = crate::ChargedBytes::from_owned(vec![7; 100], operation);
 
     let shared = body.clone();
-    body.lend(1)
+    let refusal = body
+        .lend(1)
         .expect_err("another handle may still need the room");
+    assert!(matches!(
+        refusal.current_context(),
+        AdmissionError::ExceedsBudget {
+            requested: 1,
+            capacity: 0,
+            ..
+        }
+    ));
     assert_eq!(relay().reserved_bytes, 1000);
     drop(shared);
 
@@ -270,8 +279,17 @@ fn charged_bytes_another_handle_shares_lend_nothing_and_take_nothing_back() {
         .lend(400)
         .expect("the only handle lends its room again");
     let shared = body.clone();
-    body.take_back(lent)
+    let refusal = body
+        .take_back(lent)
         .expect_err("a charge another handle shares does not change");
+    assert!(matches!(
+        refusal.current_context(),
+        AdmissionError::ExceedsBudget {
+            requested: 400,
+            capacity: 0,
+            ..
+        }
+    ));
     assert_eq!(
         relay().reserved_bytes,
         600,

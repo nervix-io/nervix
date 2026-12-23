@@ -1,12 +1,13 @@
 Feature: New branches are placed however many entry points ask for them at once
 
-  # Each reader of the topic sends every record to sixteen relays, which four parametrizers divide, so
-  # one record asks four partitions for a new branch. The records wait in the topic before the domain
-  # starts, so at the start the readers of every node ask the partitions on the other nodes for more
-  # branches at once than one connection between two nodes carries requests. A partition answers a
-  # request only once the other nodes know the branch, and it can always tell them: two nodes whose
-  # requests fill every shared stream between them do not wait for each other. Every record arrives,
-  # and every record has its branch in each of the four parametrizers.
+  # Each reader of the topic sends every record to sixteen relays, which four parametrizers divide.
+  # Each of its sixteen routes asks for one new branch at a time and waits for the answer. The records
+  # wait in the topic before the domain starts, so at the start the readers of every node ask the
+  # partitions on the other nodes for more branches at once than one connection between two nodes
+  # carries requests. A partition answers a request only once the other nodes know the branch, and it
+  # can always tell them: two nodes whose requests fill every shared stream between them do not wait
+  # for each other. Every record arrives, and every record has its branch in each of the four
+  # parametrizers.
   @branch_placement
   Scenario Outline: A domain that starts on a full topic places every branch on <cluster_size> nodes
     Given Kafka is running
@@ -97,7 +98,14 @@ Feature: New branches are placed however many entry points ask for them at once
       parametrizer="by_event_4"
       """
 
+    @slots_2
     Examples:
       | cluster_size | readers | records |
-      | 2            | 16      | 960     |
-      | 3            | 48      | 2880    |
+      | 2            | 32      | 320     |
+
+    # On three nodes the placed records also reach one node from two others at once. Each delivery
+    # that node lets in already holds all the memory it needs, so none waits for memory another holds.
+    @slots_3
+    Examples:
+      | cluster_size | readers | records |
+      | 3            | 48      | 480     |

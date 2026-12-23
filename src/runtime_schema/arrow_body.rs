@@ -1076,6 +1076,8 @@ fn decode_sections(
 /// `executor`'s node decodes and the room to decode it.
 #[cfg(test)]
 pub(crate) fn granted_relay_body(executor: &Executor, body: Vec<u8>) -> ChargedBytes {
+    use meticulous::OptionExt as _;
+
     let limits = executor.limits();
     let bytes: u64 = body.len().arch_into();
     let operation = bytes
@@ -1661,7 +1663,7 @@ mod decoding_charge_tests {
     use arrow_array::{ArrayRef, BooleanArray, Int64Array, ListArray, StringArray};
     use arrow_buffer::OffsetBuffer;
     use arrow_schema::{DataType, Field};
-    use meticulous::{OptionExt as _, ResultExt as _};
+    use meticulous::OptionExt as _;
 
     use super::*;
 
@@ -1727,7 +1729,6 @@ mod decoding_charge_tests {
                 decoded_limit: u64::MAX,
                 max_sections: NonZeroUsize::MIN,
                 carriage: ArrowBodyCarriage::SnapshotSection,
-                held: None,
             };
             let (held, decoded) = executor
                 .run(
