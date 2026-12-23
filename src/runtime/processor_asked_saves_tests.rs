@@ -22,7 +22,7 @@ use crate::runtime::window_state::layout::FramedHeader;
 
 /// How often the unit saves its list, and each branch publishes and saves its state, on their own.
 /// No test runs that long, so each save a test sees was asked for, belongs to the unit's end, or is
-/// the first one of a branch, which a window makes at once.
+/// the first one of a branch: a window has it stored at once that it begins, without a row.
 const ON_THEIR_OWN: Duration = Duration::from_secs(3_600);
 
 /// Where a unit answers a sync that asked it to save what its branches keep.
@@ -135,6 +135,67 @@ impl TwoWindows {
         }
     }
 
+    /// The latencies of the rows in the window that `copy` holds.
+    async fn window_rows(&self, copy: &PersistedRuntimeStateEntry) -> Vec<i64> {
+        let executor = self.runtime.executor();
+        let lifetime = FramedHeader::read(&copy.payload, executor)
+            .expect("the window's copy opens")
+            .lifetime()
+            .expect("the window's copy names the lifetime of its branch");
+        let input = self.fixture.input_schema.arrow_schema();
+        let arguments = WindowArgumentColumns::snapshot_schema(&self.fixture.plan);
+        let window = decode_window_processor_snapshot(
+            &copy.payload,
+            executor,
+            WindowSnapshotSchemas {
+                input: &input,
+                arguments: &arguments,
+            },
+            lifetime,
+        )
+        .await
+        .expect("the window's copy decodes")
+        .expect("the window belongs to the lifetime it names");
+        let mut latencies = Vec::with_capacity(window.entries.len());
+        for entry in &window.entries {
+            let latency = row_value(&entry.record, "latency");
+            let Some(RuntimeValue::I64(latency)) = latency else {
+                panic!("a window's latency is an I64, found {latency:?}");
+            };
+            latencies.push(latency);
+        }
+        latencies
+    }
+
+    /// The latencies of the rows in the window `branch` published last.
+    async fn published_window(&self, branch: &Option<BranchKey>) -> Vec<i64> {
+        let placement = self
+            .fixture
+            .window_placement(&self.runtime, &self.domain, branch);
+        let published = self
+            .runtime
+            .replicated_window_processor_state(placement)
+            .expect("the window is placed")
+            .latest_snapshot(self.runtime.executor())
+            .await
+            .expect("the published window encodes");
+        self.window_rows(&published).await
+    }
+
+    /// Waits until each branch has published these rows. A branch does so once on its own, as it
+    /// takes its first row, and again only after [`ON_THEIR_OWN`].
+    async fn until_published(&self, alpha: &[i64], beta: &[i64]) {
+        timeout(WAIT, async {
+            while self.published_window(&self.branches.alpha).await != alpha
+                || self.published_window(&self.branches.beta).await != beta
+            {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("each branch publishes its first row");
+    }
+
     /// The latencies of the rows in the window the store holds for `branch`.
     async fn stored_window(&self, branch: &Option<BranchKey>) -> Option<Vec<i64>> {
         let placement = self
@@ -144,34 +205,7 @@ impl TwoWindows {
             .runtime
             .stored_runtime_state_snapshot(&placement)
             .expect("the store reads the window")?;
-        let executor = self.runtime.executor();
-        let lifetime = FramedHeader::read(&stored.payload, executor)
-            .expect("the stored window opens")
-            .lifetime()
-            .expect("the stored window names the lifetime of its branch");
-        let input = self.fixture.input_schema.arrow_schema();
-        let arguments = WindowArgumentColumns::snapshot_schema(&self.fixture.plan);
-        let window = decode_window_processor_snapshot(
-            &stored.payload,
-            executor,
-            WindowSnapshotSchemas {
-                input: &input,
-                arguments: &arguments,
-            },
-            lifetime,
-        )
-        .await
-        .expect("the stored window decodes")
-        .expect("the window belongs to the lifetime it names");
-        let mut latencies = Vec::with_capacity(window.entries.len());
-        for entry in &window.entries {
-            let latency = row_value(&entry.record, "latency");
-            let Some(RuntimeValue::I64(latency)) = latency else {
-                panic!("a stored latency is an I64, found {latency:?}");
-            };
-            latencies.push(latency);
-        }
-        Some(latencies)
+        Some(self.window_rows(&stored).await)
     }
 
     /// What the store holds of both windows.
@@ -180,17 +214,6 @@ impl TwoWindows {
             alpha: self.stored_window(&self.branches.alpha).await,
             beta: self.stored_window(&self.branches.beta).await,
         }
-    }
-
-    /// Waits until the store holds `expected`.
-    async fn until_stored(&self, expected: StoredWindows) {
-        timeout(WAIT, async {
-            while self.stored_windows().await != expected {
-                sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the store comes to hold the windows");
     }
 
     /// Where the unit's list is kept.
@@ -292,9 +315,14 @@ async fn a_unit_answers_a_sync_once_its_list_and_each_branch_are_stored() {
     let unit = TwoWindows::new(Executor::default());
     let processor = unit.start();
     unit.take(10, 100).await;
-    unit.until_stored(StoredWindows::of(&[10], &[100])).await;
+    unit.until_published(&[10], &[100]).await;
     unit.take(20, 200).await;
     assert_eq!(unit.stored_list(), None, "no save of the list was due yet");
+    assert_eq!(
+        unit.stored_windows().await,
+        StoredWindows::of(&[], &[]),
+        "no save of the rows was due yet"
+    );
 
     let asked = asked_of_branches(&processor).await;
     assert_eq!(asked.writers(), 2, "a sync asks the writer of each branch");
@@ -417,7 +445,7 @@ async fn branches_that_end_with_their_unit_answer_a_sync_with_their_last_saves()
     let unit = TwoWindows::new(Executor::default());
     let processor = unit.start();
     unit.take(10, 100).await;
-    unit.until_stored(StoredWindows::of(&[10], &[100])).await;
+    unit.until_published(&[10], &[100]).await;
     unit.take(20, 200).await;
     // A branch hears of a save once the sync waits for the answer, which this one does only after
     // the unit has ended.
@@ -442,8 +470,7 @@ async fn a_unit_that_could_not_store_its_list_stores_it_for_the_next_sync() {
     let unit = TwoWindows::new(Executor::default());
     let processor = unit.start();
     unit.take(10, 100).await;
-    // Each branch has published on its own by then, and does so again only after an hour.
-    unit.until_stored(StoredWindows::of(&[10], &[100])).await;
+    unit.until_published(&[10], &[100]).await;
     // Once this sync is answered no branch writes any more, so the next write is the list's.
     assert_eq!(
         answer_to(&asked_of_branches(&processor).await).await,
@@ -496,8 +523,7 @@ async fn a_branch_that_could_not_store_its_state_stores_it_for_the_next_sync() {
     let unit = TwoWindows::new(Executor::default());
     let processor = unit.start();
     unit.take(10, 100).await;
-    // Each branch has published on its own by then, and does so again only after an hour.
-    unit.until_stored(StoredWindows::of(&[10], &[100])).await;
+    unit.until_published(&[10], &[100]).await;
     assert_eq!(
         answer_to(&asked_of_branches(&processor).await).await,
         SaveAnswer::Saved
