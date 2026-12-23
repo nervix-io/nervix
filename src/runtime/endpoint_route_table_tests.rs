@@ -1,7 +1,8 @@
 //! Endpoint publication and intake lifetime regressions.
 //!
 //! Layer: test harness.
-//! - **Owns.** The current route table's visible-route and retained-intake contracts.
+//! - **Owns.** The current route table's visible-route, held-hostname, unfinished-pass, seat and
+//!   retained-intake contracts.
 //! - **Depends on.** The production endpoint table and typed domain identities.
 //! - **Must not know.** HTTP transport, decoding, or graph scheduling.
 
@@ -10,7 +11,7 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use meticulous::ResultExt as _;
 use nervix_connector_websockets::SignalingWire;
@@ -27,17 +28,25 @@ fn domain(index: u8) -> DomainName {
     DomainName::parse(&format!("domain_{index}")).assured("the test uses valid domain names")
 }
 
-fn identity(domain: &DomainName) -> DomainNodeRef {
+fn ingestor(domain: &DomainName, name: &str) -> DomainNodeRef {
     DomainNodeRef::node_in(
         domain.clone(),
         ModelKind::Ingestor,
-        IngestorName::parse("source").assured("the test uses a valid ingestor name"),
+        IngestorName::parse(name).assured("the test uses a valid ingestor name"),
     )
 }
 
-fn key(host: u8, path: u8) -> HttpRouteKey {
+fn identity(domain: &DomainName) -> DomainNodeRef {
+    ingestor(domain, "source")
+}
+
+fn host(index: u8) -> String {
+    format!("host{index}.example.com")
+}
+
+fn key(host_index: u8, path: u8) -> HttpRouteKey {
     HttpRouteKey {
-        host: format!("host{host}.example.com"),
+        host: host(host_index),
         path: format!("/path{path}"),
     }
 }
@@ -77,18 +86,97 @@ fn signaling(name: &str) -> InstalledSignalingProtocol {
     InstalledSignalingProtocol::new(Arc::new(planned), compiled)
 }
 
-/// Publishes the routes of `keys` for `owner`, each serving `definition`.
-fn publish<T>(
-    routes: &EndpointIntakeRoutes<T>,
-    owner: &DomainName,
-    keys: &[HttpRouteKey],
-    definition: &RoutedEndpoint,
-) {
-    let mut definitions = Vec::with_capacity(keys.len());
+/// What a domain declares: `endpoint` on each of `keys`.
+fn declares_endpoint(endpoint: &RoutedEndpoint, keys: &[HttpRouteKey]) -> DomainRoutes {
+    let mut definitions = HashMap::new();
     for key in keys {
-        definitions.push((key.clone(), definition.clone()));
+        definitions.insert(key.clone(), endpoint.clone());
     }
-    routes.replace_domain(owner, definitions);
+    DomainRoutes {
+        visibility: RouteVisibility::Published,
+        definitions,
+    }
+}
+
+/// What a domain declares: an endpoint of `endpoint_type` on each of `keys`.
+fn declares(endpoint_type: EndpointType, keys: &[HttpRouteKey]) -> DomainRoutes {
+    declares_endpoint(&endpoint(endpoint_type), keys)
+}
+
+/// What a domain that is stopping declares: an HTTP endpoint on each of `keys`.
+fn withholds(keys: &[HttpRouteKey]) -> DomainRoutes {
+    DomainRoutes {
+        visibility: RouteVisibility::Withheld,
+        ..declares(EndpointType::Http, keys)
+    }
+}
+
+/// A revision of `domains` that holds no hostname.
+fn revision<const N: usize>(domains: [(&DomainName, DomainRoutes); N]) -> RevisionRoutes {
+    let mut revision = RevisionRoutes::default();
+    for (domain, routes) in domains {
+        revision.domains.insert(domain.clone(), routes);
+    }
+    revision
+}
+
+/// `revision`, which drops the ingestor `source` of `giver` and gives the hostname `host` to
+/// `claimants`, each of which answers it through its ingestor `source`.
+fn handing_over(
+    mut revision: RevisionRoutes,
+    host: String,
+    giver: &DomainName,
+    claimants: &[&DomainName],
+) -> RevisionRoutes {
+    let mut parties = BTreeSet::from([giver.clone()]);
+    let mut awaited = BTreeSet::new();
+    for claimant in claimants {
+        parties.insert((*claimant).clone());
+        awaited.insert(identity(claimant));
+    }
+    revision.held.insert(
+        host,
+        HeldHostname {
+            parties,
+            serving: BTreeSet::from([identity(giver)]),
+            awaited,
+        },
+    );
+    revision.released.insert(identity(giver));
+    revision
+}
+
+/// `revision` as a pass leaves it that failed before the domains `behind` ran it, while each
+/// hostname of `passing` passes between the domains beside it.
+fn failed<const N: usize>(
+    mut revision: RevisionRoutes,
+    behind: &[&DomainName],
+    passing: [(String, [&DomainName; 2]); N],
+) -> RevisionRoutes {
+    let mut unfinished = UnfinishedPass {
+        behind: BTreeSet::new(),
+        passing: BTreeMap::new(),
+    };
+    for domain in behind {
+        unfinished.behind.insert((*domain).clone());
+    }
+    for (host, parties) in passing {
+        unfinished
+            .passing
+            .insert(host, parties.map(DomainName::clone).into());
+    }
+    revision.unfinished = Some(unfinished);
+    revision
+}
+
+/// Starts a source of `ingestor` that answers no frame.
+fn start(
+    routes: &EndpointIntakeRoutes<usize>,
+    ingestor: DomainNodeRef,
+    intake: usize,
+    keys: &[HttpRouteKey],
+) -> EndpointBinding<usize> {
+    routes.bind(ingestor, intake, EndpointReplies::Unanswered, keys)
 }
 
 fn resolved<T>(
@@ -146,6 +234,15 @@ fn intakes(route: &EndpointIntakeRoute<usize>) -> Vec<usize> {
     intakes
 }
 
+/// The intakes a new request finds on `key`, or none where the installed table has no route.
+fn answers(routes: &EndpointIntakeRoutes<usize>, key: &HttpRouteKey) -> Option<Vec<usize>> {
+    match routes.resolve(&key.host, &key.path) {
+        EndpointResolution::Routed(route) => Some(intakes(&route)),
+        EndpointResolution::Unrouted => None,
+        EndpointResolution::Uninstalled => panic!("a revision installed the table"),
+    }
+}
+
 #[test]
 fn resolved_routes_borrow_one_intake_allocation_until_unbind() {
     // An intake need not implement Clone. The table only shares its lifetime handle.
@@ -153,13 +250,7 @@ fn resolved_routes_borrow_one_intake_allocation_until_unbind() {
     let routes = EndpointIntakeRoutes::default();
     let owner = domain(0);
     let keys = [key(0, 0), key(1, 0)];
-    routes.replace_domain(
-        &owner,
-        keys.iter()
-            .cloned()
-            .map(|key| (key, endpoint(EndpointType::Http)))
-            .collect(),
-    );
+    routes.install_revision(&revision([(&owner, declares(EndpointType::Http, &keys))]));
     let binding = routes.bind(identity(&owner), Intake, EndpointReplies::Unanswered, &keys);
     let resolved = routes
         .resolve("host0.example.com", "/path0")
@@ -176,7 +267,7 @@ fn resolved_routes_borrow_one_intake_allocation_until_unbind() {
         };
         assert!(std::ptr::eq(binding.intake(), lease.intake()));
     }
-    routes.unbind(&binding, &keys);
+    routes.unbind(&binding);
     assert!(!binding.admits());
     assert!(matches!(
         resolved.seats()[0].lease(EndpointType::Http),
@@ -194,46 +285,60 @@ fn replacing_one_domain_keeps_other_domains_and_ends_retained_intakes() {
     let routes = EndpointIntakeRoutes::default();
     let first = domain(0);
     let second = domain(1);
-    let keys = [key(0, 0)];
-    routes.replace_domain(
-        &first,
-        vec![(keys[0].clone(), endpoint(EndpointType::Http))],
-    );
-    routes.replace_domain(
-        &second,
-        vec![(keys[0].clone(), endpoint(EndpointType::Websockets))],
-    );
-    routes.mark_installed();
-    let first_binding = routes.bind(identity(&first), 1, EndpointReplies::Unanswered, &keys);
-    let second_binding = routes.bind(identity(&second), 2, EndpointReplies::Unanswered, &keys);
-    let retained = routes
-        .resolve("host0.example.com", "/path0")
-        .into_route()
-        .assured("both domains publish the route");
+    let shared = [key(0, 0)];
+    let own = [key(1, 1)];
+    routes.install_revision(&revision([
+        (&first, declares(EndpointType::Http, &shared)),
+        (&second, declares(EndpointType::Websockets, &shared)),
+    ]));
+    let first_binding = start(&routes, identity(&first), 1, &shared);
+    let second_binding = start(&routes, identity(&second), 2, &shared);
+    let retained = resolved(&routes, &shared[0]);
     assert_eq!(retained.endpoint_type(), EndpointType::Websockets);
     assert_eq!(intakes(&retained), vec![1, 2]);
-    routes.replace_domain(&first, vec![(key(1, 1), endpoint(EndpointType::Http))]);
+
+    // The first domain's execution is replaced, which ends its sources.
+    routes.end_sources(&first);
+    routes.install_revision(&revision([
+        (&first, declares(EndpointType::Http, &own)),
+        (&second, declares(EndpointType::Websockets, &shared)),
+    ]));
     assert!(!first_binding.admits());
     assert_eq!(intakes(&retained), vec![2]);
-    let current = routes
-        .resolve("host0.example.com", "/path0")
-        .into_route()
-        .assured("the second domain still publishes the route");
-    assert_eq!(intakes(&current), vec![2]);
-    routes.withdraw_domain(&second);
+    assert_eq!(answers(&routes, &shared[0]), Some(vec![2]));
+
+    // The second domain stops for good.
+    routes.end_domain(&second);
     assert!(!second_binding.admits());
-    assert!(matches!(
-        routes.resolve("host0.example.com", "/path0"),
-        EndpointResolution::Unrouted
-    ));
+    routes.install_revision(&revision([(&first, declares(EndpointType::Http, &own))]));
+    assert_eq!(answers(&routes, &shared[0]), None);
     assert_eq!(
-        routes
-            .resolve("host1.example.com", "/path1")
-            .into_route()
-            .assured("the first domain's new route is installed")
-            .endpoint_type(),
+        resolved(&routes, &own[0]).endpoint_type(),
         EndpointType::Http
     );
+}
+
+/// A domain whose execution ended keeps its routes until the revision that drops them publishes
+/// everything it changes. A request that arrives in between is refused for now, never told that the
+/// route is gone while the hostname still has its other routes.
+#[test]
+fn the_routes_of_an_ended_domain_leave_with_the_revision_that_drops_them() {
+    let routes = EndpointIntakeRoutes::default();
+    let ended = domain(0);
+    let next = domain(1);
+    let shared = [key(0, 0)];
+    routes.install_revision(&revision([(&ended, declares(EndpointType::Http, &shared))]));
+    start(&routes, identity(&ended), 1, &shared);
+
+    routes.end_domain(&ended);
+    assert_eq!(answers(&routes, &shared[0]), Some(Vec::new()));
+
+    routes.install_revision(&revision([(
+        &next,
+        declares(EndpointType::Http, &[key(0, 1)]),
+    )]));
+    assert_eq!(answers(&routes, &shared[0]), None);
+    assert_eq!(answers(&routes, &key(0, 1)), Some(Vec::new()));
 }
 
 #[test]
@@ -241,29 +346,14 @@ fn unbinding_a_preceding_source_does_not_unbind_its_replacement() {
     let routes = EndpointIntakeRoutes::default();
     let owner = domain(0);
     let keys = [key(0, 0)];
-    routes.replace_domain(
-        &owner,
-        vec![(keys[0].clone(), endpoint(EndpointType::Http))],
-    );
-    routes.mark_installed();
-    let preceding = routes.bind(identity(&owner), 1, EndpointReplies::Unanswered, &keys);
-    let retained = routes
-        .resolve("host0.example.com", "/path0")
-        .into_route()
-        .assured("the preceding route is installed");
-    let replacement = routes.bind(identity(&owner), 2, EndpointReplies::Unanswered, &keys);
-    routes.unbind(&preceding, &keys);
+    routes.install_revision(&revision([(&owner, declares(EndpointType::Http, &keys))]));
+    let preceding = start(&routes, identity(&owner), 1, &keys);
+    let retained = resolved(&routes, &keys[0]);
+    let replacement = start(&routes, identity(&owner), 2, &keys);
+    routes.unbind(&preceding);
     assert!(intakes(&retained).is_empty());
     assert!(replacement.admits());
-    assert_eq!(
-        intakes(
-            &routes
-                .resolve("host0.example.com", "/path0")
-                .into_route()
-                .assured("the replacement route is installed")
-        ),
-        vec![2]
-    );
+    assert_eq!(answers(&routes, &keys[0]), Some(vec![2]));
     routes.clear();
     assert!(!replacement.admits());
     // Clearing the runtime returns the table to awaiting its next installation.
@@ -278,18 +368,29 @@ fn bind_after_domain_teardown_cannot_republish_a_route() {
     let routes = EndpointIntakeRoutes::default();
     let owner = domain(0);
     let keys = [key(0, 0)];
-    routes.replace_domain(
-        &owner,
-        vec![(keys[0].clone(), endpoint(EndpointType::Http))],
-    );
-    routes.mark_installed();
+    routes.install_revision(&revision([(&owner, declares(EndpointType::Http, &keys))]));
     routes.withdraw_domain(&owner);
-    let binding = routes.bind(identity(&owner), 1, EndpointReplies::Unanswered, &keys);
-    assert!(matches!(
-        routes.resolve("host0.example.com", "/path0"),
-        EndpointResolution::Unrouted
-    ));
-    routes.unbind(&binding, &keys);
+    let binding = start(&routes, identity(&owner), 1, &keys);
+    assert_eq!(answers(&routes, &keys[0]), None);
+    routes.unbind(&binding);
+}
+
+/// An ingestor that reads an endpoint its domain declares only in a later revision answers there
+/// from that revision on.
+#[test]
+fn a_source_answers_a_route_that_a_later_revision_declares() {
+    let routes = EndpointIntakeRoutes::default();
+    let owner = domain(0);
+    let keys = [key(0, 0), key(0, 1)];
+    routes.install_revision(&revision([(
+        &owner,
+        declares(EndpointType::Http, &keys[..1]),
+    )]));
+    start(&routes, identity(&owner), 1, &keys);
+    assert_eq!(answers(&routes, &keys[1]), None);
+
+    routes.install_revision(&revision([(&owner, declares(EndpointType::Http, &keys))]));
+    assert_eq!(answers(&routes, &keys[1]), Some(vec![1]));
 }
 
 #[test]
@@ -298,24 +399,21 @@ fn a_missing_route_is_final_only_once_a_revision_installed_the_table() {
     let owner = domain(0);
     let published = key(0, 0);
     let missing = key(1, 1);
+    let declared = || {
+        revision([(
+            &owner,
+            declares(EndpointType::Http, std::slice::from_ref(&published)),
+        )])
+    };
     assert!(matches!(
-        routes.resolve(&missing.host, &missing.path),
+        routes.resolve(&published.host, &published.path),
         EndpointResolution::Uninstalled
     ));
-    routes.replace_domain(
-        &owner,
-        vec![(published.clone(), endpoint(EndpointType::Http))],
-    );
-    // A route that is already published is served before the revision completes.
+    routes.install_revision(&declared());
     assert!(matches!(
         routes.resolve(&published.host, &published.path),
         EndpointResolution::Routed(_)
     ));
-    assert!(matches!(
-        routes.resolve(&missing.host, &missing.path),
-        EndpointResolution::Uninstalled
-    ));
-    routes.mark_installed();
     assert!(matches!(
         routes.resolve(&missing.host, &missing.path),
         EndpointResolution::Unrouted
@@ -325,7 +423,7 @@ fn a_missing_route_is_final_only_once_a_revision_installed_the_table() {
         routes.resolve(&published.host, &published.path),
         EndpointResolution::Unrouted
     ));
-    routes.mark_installed();
+    routes.install_revision(&RevisionRoutes::default());
     assert!(matches!(
         routes.resolve(&published.host, &published.path),
         EndpointResolution::Unrouted
@@ -343,27 +441,24 @@ fn a_retained_route_keeps_its_selected_signaling_allocation() {
     let routes = EndpointIntakeRoutes::<usize>::default();
     let first = domain(0);
     let second = domain(1);
-    let key = key(0, 0);
-    routes.replace_domain(
-        &first,
-        vec![(key.clone(), signaling_endpoint(protocol.clone()))],
-    );
-    routes.replace_domain(&second, vec![(key.clone(), endpoint(EndpointType::Http))]);
-    let retained = routes
-        .resolve(&key.host, &key.path)
-        .into_route()
-        .assured("both domains publish the route");
+    let keys = [key(0, 0)];
+    let plain = || declares(EndpointType::Http, &keys);
+    routes.install_revision(&revision([
+        (
+            &first,
+            declares_endpoint(&signaling_endpoint(protocol.clone()), &keys),
+        ),
+        (&second, plain()),
+    ]));
+    let retained = resolved(&routes, &keys[0]);
     assert!(Arc::ptr_eq(
         retained
             .signaling_protocol()
             .assured("the selected endpoint has signaling"),
         protocol.compiled()
     ));
-    routes.withdraw_domain(&first);
-    let current = routes
-        .resolve(&key.host, &key.path)
-        .into_route()
-        .assured("the second domain still publishes its route");
+    routes.install_revision(&revision([(&second, plain())]));
+    let current = resolved(&routes, &keys[0]);
     assert_eq!(current.endpoint_type(), EndpointType::Http);
     assert!(current.signaling_protocol().is_none());
     assert!(Arc::ptr_eq(
@@ -375,672 +470,140 @@ fn a_retained_route_keeps_its_selected_signaling_allocation() {
 }
 
 #[test]
-fn a_stopping_domains_routes_are_withdrawn_while_its_bindings_keep_their_intake() {
+fn a_stopping_domains_routes_are_withdrawn_while_its_sources_keep_their_seats() {
     let routes = EndpointIntakeRoutes::default();
     let stopping = domain(0);
     let running = domain(1);
     let shared = key(0, 0);
-    let own = key(1, 0);
-    routes.replace_domain(
-        &stopping,
-        vec![
-            (shared.clone(), endpoint(EndpointType::Http)),
-            (own.clone(), endpoint(EndpointType::Http)),
-        ],
-    );
-    routes.replace_domain(
-        &running,
-        vec![(shared.clone(), endpoint(EndpointType::Http))],
-    );
-    routes.mark_installed();
-    let stopping_binding = routes.bind(
-        identity(&stopping),
-        1,
-        EndpointReplies::Unanswered,
-        &[shared.clone(), own],
-    );
-    let running_binding = routes.bind(
+    let both = [shared.clone(), key(1, 0)];
+    let running_routes = || declares(EndpointType::Http, std::slice::from_ref(&shared));
+    routes.install_revision(&revision([
+        (&stopping, declares(EndpointType::Http, &both)),
+        (&running, running_routes()),
+    ]));
+    let stopping_binding = start(&routes, identity(&stopping), 1, &both);
+    let running_binding = start(
+        &routes,
         identity(&running),
         2,
-        EndpointReplies::Unanswered,
         std::slice::from_ref(&shared),
     );
-    let retained = routes
-        .resolve("host0.example.com", "/path0")
-        .into_route()
-        .assured("the shared route is installed");
+    let retained = resolved(&routes, &shared);
 
-    routes.withdraw_stopping_domain(&stopping);
+    routes.install_revision(&revision([
+        (&stopping, withholds(&both)),
+        (&running, running_routes()),
+    ]));
 
     // A request that arrives now finds only the running domain on the shared route, and no route
     // where only the stopping domain published one.
-    let current = routes
-        .resolve("host0.example.com", "/path0")
-        .into_route()
-        .assured("the running domain still publishes the shared route");
-    assert_eq!(intakes(&current), vec![2]);
-    assert!(matches!(
-        routes.resolve("host1.example.com", "/path0"),
-        EndpointResolution::Unrouted
-    ));
-    // The stopping domain's binding keeps its intake for a request that already resolved it.
+    assert_eq!(answers(&routes, &shared), Some(vec![2]));
+    assert_eq!(answers(&routes, &both[1]), None);
+    // The stopping domain's source keeps its seat for a request that already resolved it.
     assert!(stopping_binding.admits());
     assert_eq!(intakes(&retained), vec![1, 2]);
     assert!(running_binding.admits());
 }
 
 #[test]
-fn a_called_off_stop_publishes_its_routes_again_with_each_live_binding_in_its_place() {
+fn a_called_off_stop_publishes_its_routes_again_with_each_live_source_in_its_place() {
     let routes = EndpointIntakeRoutes::default();
     let stopping = domain(0);
     let running = domain(1);
-    let shared = key(0, 0);
-    let keys = std::slice::from_ref(&shared);
-    routes.replace_domain(
-        &stopping,
-        vec![(shared.clone(), endpoint(EndpointType::Http))],
-    );
-    routes.replace_domain(
-        &running,
-        vec![(shared.clone(), endpoint(EndpointType::Http))],
-    );
-    routes.mark_installed();
-    let first = routes.bind(identity(&stopping), 1, EndpointReplies::Unanswered, keys);
-    let between = routes.bind(identity(&running), 2, EndpointReplies::Unanswered, keys);
-    let ending = routes.bind(identity(&stopping), 3, EndpointReplies::Unanswered, keys);
-    routes.withdraw_stopping_domain(&stopping);
-    routes.unbind(&ending, keys);
+    let keys = [key(0, 0)];
+    let running_routes = || declares(EndpointType::Http, &keys);
+    let both_run = || {
+        revision([
+            (&stopping, declares(EndpointType::Http, &keys)),
+            (&running, running_routes()),
+        ])
+    };
+    routes.install_revision(&both_run());
+    let first = start(&routes, identity(&stopping), 1, &keys);
+    let between = start(&routes, identity(&running), 2, &keys);
+    let ending = start(&routes, identity(&stopping), 3, &keys);
+    routes.install_revision(&revision([
+        (&stopping, withholds(&keys)),
+        (&running, running_routes()),
+    ]));
+    routes.unbind(&ending);
     // A source of the stopping domain bound while its routes are withdrawn waits with them.
-    let later = routes.bind(identity(&stopping), 4, EndpointReplies::Unanswered, keys);
-    let during = routes
-        .resolve("host0.example.com", "/path0")
-        .into_route()
-        .assured("the running domain publishes the shared route");
-    assert_eq!(intakes(&during), vec![2]);
+    let later = start(&routes, identity(&stopping), 4, &keys);
+    assert_eq!(answers(&routes, &keys[0]), Some(vec![2]));
 
-    routes.restore_withdrawn_domain(&stopping);
+    routes.install_revision(&both_run());
 
-    let restored = routes
-        .resolve("host0.example.com", "/path0")
-        .into_route()
-        .assured("the called-off stop published the route again");
+    let restored = resolved(&routes, &keys[0]);
     assert_eq!(
         intakes(&restored),
         vec![1, 2, 4],
-        "every live binding returns in the order the table created it"
+        "every live source returns in the order the table created its seat"
     );
     assert_eq!(
         restored.seats().len(),
         3,
-        "a binding that ended while withdrawn is never published again"
+        "a source that ended while withdrawn is never published again"
     );
     assert!(first.admits());
     assert!(between.admits());
     assert!(later.admits());
 }
 
+/// The revision that calls a stop off decides what the domain publishes again. Its routes from
+/// before the stop come back only where that revision still declares them.
 #[test]
-fn the_teardown_of_a_stopped_domain_ends_the_bindings_its_stop_withdrew() {
+fn a_called_off_stop_publishes_only_what_its_revision_declares() {
+    let routes = EndpointIntakeRoutes::default();
+    let owner = domain(0);
+    let next = domain(1);
+    let keys = [key(0, 0), key(1, 0)];
+    routes.install_revision(&revision([(&owner, declares(EndpointType::Http, &keys))]));
+    start(&routes, identity(&owner), 1, &keys);
+    routes.install_revision(&revision([(&owner, withholds(&keys))]));
+
+    // By then the domain dropped its endpoint on the first hostname, which another domain took.
+    routes.install_revision(&revision([
+        (&owner, declares(EndpointType::Http, &keys[1..])),
+        (&next, declares(EndpointType::Http, &keys[..1])),
+    ]));
+
+    assert!(resolved(&routes, &keys[0]).seats().is_empty());
+    assert_eq!(answers(&routes, &keys[1]), Some(vec![1]));
+}
+
+#[test]
+fn the_teardown_of_a_stopped_domain_ends_the_sources_its_stop_withdrew() {
     let routes = EndpointIntakeRoutes::default();
     let owner = domain(0);
     let keys = [key(0, 0)];
-    routes.replace_domain(
-        &owner,
-        vec![(keys[0].clone(), endpoint(EndpointType::Http))],
-    );
-    routes.mark_installed();
-    let binding = routes.bind(identity(&owner), 1, EndpointReplies::Unanswered, &keys);
-    routes.withdraw_stopping_domain(&owner);
+    routes.install_revision(&revision([(&owner, declares(EndpointType::Http, &keys))]));
+    let binding = start(&routes, identity(&owner), 1, &keys);
+    routes.install_revision(&revision([(&owner, withholds(&keys))]));
 
-    routes.withdraw_domain(&owner);
+    routes.end_domain(&owner);
 
     assert!(!binding.admits());
-    routes.restore_withdrawn_domain(&owner);
-    assert!(matches!(
-        routes.resolve("host0.example.com", "/path0"),
-        EndpointResolution::Unrouted
-    ));
+    routes.install_revision(&RevisionRoutes::default());
+    assert_eq!(answers(&routes, &keys[0]), None);
 }
 
 #[test]
-fn a_rebuild_while_stopping_publishes_routes_its_stop_withdraws_again() {
+fn a_rebuild_while_stopping_keeps_its_routes_withdrawn_until_the_stop_is_called_off() {
     let routes = EndpointIntakeRoutes::default();
     let owner = domain(0);
     let keys = [key(0, 0)];
-    let definitions = vec![(keys[0].clone(), endpoint(EndpointType::Http))];
-    routes.replace_domain(&owner, definitions.clone());
-    routes.mark_installed();
-    let binding = routes.bind(identity(&owner), 1, EndpointReplies::Unanswered, &keys);
-    routes.withdraw_stopping_domain(&owner);
+    routes.install_revision(&revision([(&owner, declares(EndpointType::Http, &keys))]));
+    let binding = start(&routes, identity(&owner), 1, &keys);
+    routes.install_revision(&revision([(&owner, withholds(&keys))]));
 
-    // A rebuild tears the execution down, ending its bindings, and publishes the definitions anew.
-    routes.replace_domain(&owner, definitions);
+    // A rebuild replaces the execution, which ends its sources, while the domain goes on stopping.
+    routes.end_sources(&owner);
+    routes.install_revision(&revision([(&owner, withholds(&keys))]));
     assert!(!binding.admits());
-    let rebuilt = routes
-        .resolve("host0.example.com", "/path0")
-        .into_route()
-        .assured("the rebuild published the route");
-    assert!(rebuilt.seats().is_empty());
-    routes.withdraw_stopping_domain(&owner);
-    routes.withdraw_stopping_domain(&owner);
-    assert!(matches!(
-        routes.resolve("host0.example.com", "/path0"),
-        EndpointResolution::Unrouted
-    ));
+    assert_eq!(answers(&routes, &keys[0]), None);
 
-    routes.restore_withdrawn_domain(&owner);
-    let restored = routes
-        .resolve("host0.example.com", "/path0")
-        .into_route()
-        .assured("the called-off stop published the route again");
-    assert!(restored.seats().is_empty());
-}
-
-/// Who the reference records at a seat, by the number each source and stand-in was bound with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReferenceOccupancy {
-    Source(usize),
-    StandIn(usize),
-    Reseated(usize),
-    Departed(usize),
-    Vacated,
-}
-
-struct ReferenceSeat {
-    owner: DomainName,
-    key: HttpRouteKey,
-    occupancy: ReferenceOccupancy,
-    /// Whether its route, or its domain's withdrawn routes, list it.
-    listed: bool,
-}
-
-impl ReferenceSeat {
-    fn found(&self, client: EndpointType) -> Found {
-        match (self.occupancy, client) {
-            (ReferenceOccupancy::Source(id) | ReferenceOccupancy::StandIn(id), _) => {
-                Found::Intake(id)
-            }
-            (
-                ReferenceOccupancy::Reseated(id) | ReferenceOccupancy::Departed(id),
-                EndpointType::Http,
-            ) => Found::Intake(id),
-            (ReferenceOccupancy::Reseated(_), EndpointType::Websockets) => Found::Reseated,
-            (ReferenceOccupancy::Departed(_), EndpointType::Websockets)
-            | (ReferenceOccupancy::Vacated, _) => Found::Ended,
-        }
-    }
-}
-
-struct ReferenceSource {
-    owner: DomainName,
-    keys: Vec<HttpRouteKey>,
-    handle: EndpointBinding<usize>,
-    ended: bool,
-}
-
-type ReferenceRoutes = ahash::HashMap<HttpRouteKey, RoutedEndpoint>;
-
-/// What the table must show after each operation of a generated sequence.
-#[derive(Default)]
-struct Reference {
-    /// The routes each domain publishes, for a domain that publishes any.
-    configured: BTreeMap<DomainName, ReferenceRoutes>,
-    /// The routes each stopping domain published before its stop withdrew them. A domain is
-    /// configured or withdrawn, never both.
-    withdrawn: BTreeMap<DomainName, ReferenceRoutes>,
-    /// Whether a revision installed the table since it was created or last cleared, which decides
-    /// whether a route no domain publishes is final.
-    installed: bool,
-    sources: BTreeMap<usize, ReferenceSource>,
-    /// How the ingestor behind each source and stand-in replies.
-    replies: BTreeMap<usize, EndpointReplies>,
-    /// Every seat the table created, in the order it created them.
-    seats: Vec<ReferenceSeat>,
-}
-
-impl Reference {
-    /// The definition `owner` has on `key`, whether or not its stop withdrew it.
-    fn definition(&self, owner: &DomainName, key: &HttpRouteKey) -> Option<&RoutedEndpoint> {
-        if let Some(routes) = self.configured.get(owner) {
-            return routes.get(key);
-        }
-        self.withdrawn.get(owner)?.get(key)
-    }
-
-    fn listed_seats(&self, owner: &DomainName) -> Vec<usize> {
-        let mut listed = Vec::new();
-        for (index, seat) in self.seats.iter().enumerate() {
-            if seat.listed && &seat.owner == owner {
-                listed.push(index);
-            }
-        }
-        listed
-    }
-
-    fn add_seat(&mut self, owner: &DomainName, key: &HttpRouteKey, occupancy: ReferenceOccupancy) {
-        self.seats.push(ReferenceSeat {
-            owner: owner.clone(),
-            key: key.clone(),
-            occupancy,
-            listed: true,
-        });
-    }
-
-    /// The seat leaves the table with its last occupancy.
-    fn delist(&mut self, index: usize, occupancy: ReferenceOccupancy) {
-        self.seats[index].occupancy = occupancy;
-        self.seats[index].listed = false;
-    }
-
-    fn end_seat(&mut self, index: usize) {
-        if let ReferenceOccupancy::Source(id) = self.seats[index].occupancy {
-            self.end_source(id);
-        }
-        self.delist(index, ReferenceOccupancy::Vacated);
-    }
-
-    fn end_source(&mut self, id: usize) {
-        self.sources
-            .get_mut(&id)
-            .assured("a seat names a recorded source")
-            .ended = true;
-    }
-
-    fn replace_domain(&mut self, owner: &DomainName, next: ReferenceRoutes) {
-        let was_withdrawn = self.withdrawn.remove(owner).is_some();
-        let previous = self.configured.remove(owner).unwrap_or_default();
-        for index in self.listed_seats(owner) {
-            let key = self.seats[index].key.clone();
-            let ReferenceOccupancy::StandIn(stand_in) = self.seats[index].occupancy else {
-                self.end_seat(index);
-                continue;
-            };
-            // A stop's withdrawn routes end with every seat on them.
-            if was_withdrawn || !next.contains_key(&key) {
-                self.end_seat(index);
-            } else if previous.get(&key) != next.get(&key) {
-                self.delist(index, ReferenceOccupancy::Reseated(stand_in));
-                self.add_seat(owner, &key, ReferenceOccupancy::StandIn(stand_in));
-            }
-        }
-        if !next.is_empty() {
-            self.configured.insert(owner.clone(), next);
-        }
-    }
-
-    fn bind(&mut self, id: usize, source: ReferenceSource, replies: EndpointReplies) {
-        let owner = source.owner.clone();
-        for key in &source.keys {
-            if self.definition(&owner, key).is_none() {
-                continue;
-            }
-            let mut takes_over = false;
-            for index in self.listed_seats(&owner) {
-                if self.seats[index].key != *key {
-                    continue;
-                }
-                let ReferenceOccupancy::StandIn(stand_in) = self.seats[index].occupancy else {
-                    continue;
-                };
-                if self.replies.get(&stand_in) == Some(&replies) {
-                    self.seats[index].occupancy = ReferenceOccupancy::Source(id);
-                    takes_over = true;
-                } else {
-                    self.delist(index, ReferenceOccupancy::Reseated(stand_in));
-                }
-            }
-            if !takes_over {
-                self.add_seat(&owner, key, ReferenceOccupancy::Source(id));
-            }
-        }
-        for index in self.listed_seats(&owner) {
-            if let ReferenceOccupancy::StandIn(stand_in) = self.seats[index].occupancy {
-                self.delist(index, ReferenceOccupancy::Departed(stand_in));
-            }
-        }
-        self.sources.insert(id, source);
-        self.replies.insert(id, replies);
-    }
-
-    fn unbind(&mut self, id: usize) {
-        for index in 0..self.seats.len() {
-            if self.seats[index].occupancy == ReferenceOccupancy::Source(id) {
-                self.delist(index, ReferenceOccupancy::Vacated);
-            }
-        }
-        self.end_source(id);
-    }
-
-    fn hand_over(&mut self, id: usize, stand_in: usize) {
-        for index in 0..self.seats.len() {
-            if self.seats[index].occupancy != ReferenceOccupancy::Source(id) {
-                continue;
-            }
-            // A newer source of the same ingestor on the route keeps it alone.
-            let newer = self.seats.iter().any(|other| {
-                other.listed
-                    && other.owner == self.seats[index].owner
-                    && other.key == self.seats[index].key
-                    && matches!(other.occupancy, ReferenceOccupancy::Source(other) if other != id)
-            });
-            if newer {
-                self.delist(index, ReferenceOccupancy::Reseated(stand_in));
-            } else {
-                self.seats[index].occupancy = ReferenceOccupancy::StandIn(stand_in);
-            }
-        }
-        let replies = *self
-            .replies
-            .get(&id)
-            .assured("every recorded source replies one way");
-        self.replies.insert(stand_in, replies);
-        self.end_source(id);
-    }
-
-    fn retire(&mut self, owner: &DomainName) {
-        for index in self.listed_seats(owner) {
-            self.end_seat(index);
-        }
-    }
-
-    fn withdraw_domain(&mut self, owner: &DomainName) {
-        self.configured.remove(owner);
-        self.withdrawn.remove(owner);
-        for index in self.listed_seats(owner) {
-            self.end_seat(index);
-        }
-    }
-
-    /// The definition that decides the transport and signaling of `key`: WebSockets before HTTP, and
-    /// then the first domain's.
-    fn selected(&self, key: &HttpRouteKey) -> Option<&RoutedEndpoint> {
-        let mut selected: Option<&RoutedEndpoint> = None;
-        for routes in self.configured.values() {
-            let Some(definition) = routes.get(key) else {
-                continue;
-            };
-            let signals = definition.kind.endpoint_type() == EndpointType::Websockets;
-            if selected
-                .is_none_or(|current| signals && current.kind.endpoint_type() == EndpointType::Http)
-            {
-                selected = Some(definition);
-            }
-        }
-        selected
-    }
-
-    /// The seats a route of `key` lists: those of every domain whose stop has not withdrawn it, in
-    /// the order the table created them.
-    fn published_seats(&self, key: &HttpRouteKey) -> Vec<usize> {
-        let mut published = Vec::new();
-        for (index, seat) in self.seats.iter().enumerate() {
-            if seat.listed && &seat.key == key && self.configured.contains_key(&seat.owner) {
-                published.push(index);
-            }
-        }
-        published
-    }
-
-    /// Compares every published route with this reference, and returns the routes.
-    fn check(&self, routes: &EndpointIntakeRoutes<usize>) -> Vec<Retained> {
-        for (id, source) in &self.sources {
-            assert_eq!(source.handle.admits(), !source.ended, "source {id}");
-        }
-        let mut published = Vec::new();
-        for key in generated_keys(0b1111) {
-            let actual = routes.resolve(&key.host, &key.path);
-            let Some(selected) = self.selected(&key) else {
-                if self.installed {
-                    assert!(matches!(actual, EndpointResolution::Unrouted));
-                } else {
-                    assert!(matches!(actual, EndpointResolution::Uninstalled));
-                }
-                continue;
-            };
-            let route = actual
-                .into_route()
-                .assured("the reference contains a configured route");
-            assert_eq!(route.endpoint_type(), selected.kind.endpoint_type());
-            match (
-                route.signaling_protocol(),
-                selected.kind.signaling_protocol(),
-            ) {
-                (Some(actual), Some(expected)) => {
-                    assert!(Arc::ptr_eq(actual, expected.compiled()));
-                }
-                (actual, expected) => assert!(actual.is_none() && expected.is_none()),
-            }
-            let mut seats = Vec::new();
-            for index in self.published_seats(&key) {
-                let (ReferenceOccupancy::Source(id) | ReferenceOccupancy::StandIn(id)) =
-                    self.seats[index].occupancy
-                else {
-                    panic!("a route lists only seats an intake has");
-                };
-                seats.push(RetainedSeat {
-                    index,
-                    replies: *self
-                        .replies
-                        .get(&id)
-                        .assured("every recorded intake replies one way"),
-                    definition: self
-                        .definition(&self.seats[index].owner, &key)
-                        .assured("a listed seat is on a route its domain publishes")
-                        .clone(),
-                });
-            }
-            let retained = Retained { route, seats };
-            self.check_retained(&retained);
-            self.check_reaches_no_ingestor_twice(&retained);
-            published.push(retained);
-        }
-        published
-    }
-
-    /// A request that holds the route goes through each seat to whoever has it now, and a connection
-    /// only where its ingestor still replies as it did, behind the definition the connection opened
-    /// with.
-    fn check_retained(&self, retained: &Retained) {
-        assert_eq!(retained.route.seats().len(), retained.seats.len());
-        for (actual, opened) in retained.route.seats().iter().zip(&retained.seats) {
-            let expected = &self.seats[opened.index];
-            for client in [EndpointType::Http, EndpointType::Websockets] {
-                assert_eq!(found(actual, client), expected.found(client));
-            }
-            if let Found::Intake(id) = found(actual, EndpointType::Websockets) {
-                assert_eq!(self.replies.get(&id), Some(&opened.replies));
-                assert_eq!(
-                    self.definition(&expected.owner, &expected.key),
-                    Some(&opened.definition)
-                );
-            }
-        }
-        assert_eq!(borrowed(&retained.route), self.borrowed(retained));
-    }
-
-    /// The intakes one request or frame that holds `retained` goes through together: those its
-    /// ingestors still have there, or none for a connection that lost what it opened with, which is
-    /// an ingestor that goes on elsewhere or the last answer to its frames.
-    fn borrowed(&self, retained: &Retained) -> Vec<usize> {
-        let client = retained.route.endpoint_type();
-        let mut intakes = Vec::new();
-        let mut answered_when_opened = false;
-        let mut answered = false;
-        for opened in &retained.seats {
-            let answers = opened.replies == EndpointReplies::Acknowledged;
-            answered_when_opened |= answers;
-            match self.seats[opened.index].found(client) {
-                Found::Intake(id) => {
-                    answered |= answers;
-                    intakes.push(id);
-                }
-                Found::Reseated => return Vec::new(),
-                Found::Ended => {}
-            }
-        }
-        if client == EndpointType::Websockets && answered_when_opened != answered {
-            return Vec::new();
-        }
-        intakes
-    }
-
-    /// A stand-in shares a route with no other seat of its ingestor, so no request is both kept for
-    /// the ingestor's next source and taken by one that runs.
-    fn check_reaches_no_ingestor_twice(&self, retained: &Retained) {
-        for (position, seat) in retained.seats.iter().enumerate() {
-            let ReferenceOccupancy::StandIn(_) = self.seats[seat.index].occupancy else {
-                continue;
-            };
-            let identity = retained.route.seats()[position].identity();
-            for (other, seat) in retained.route.seats().iter().enumerate() {
-                assert!(other == position || seat.identity() != identity);
-            }
-        }
-    }
-}
-
-/// A route as a request or a connection retains it, with what it opened with at each seat.
-struct Retained {
-    route: Arc<EndpointIntakeRoute<usize>>,
-    seats: Vec<RetainedSeat>,
-}
-
-struct RetainedSeat {
-    /// The seat's place in [`Reference::seats`].
-    index: usize,
-    replies: EndpointReplies,
-    definition: RoutedEndpoint,
-}
-
-/// The keys of the generated sequences whose bit `selection` sets.
-fn generated_keys(selection: u8) -> Vec<HttpRouteKey> {
-    let mut keys = Vec::new();
-    for index in 0..4_u8 {
-        if selection & (1 << index) != 0 {
-            keys.push(key(index % 2, index / 2));
-        }
-    }
-    keys
-}
-
-/// One of the endpoint kinds of the generated sequences. A signaling protocol is compiled anew each
-/// time, as every domain execution compiles its own.
-fn generated_definition(selection: u8) -> RoutedEndpoint {
-    match selection % 4 {
-        0 => endpoint(EndpointType::Http),
-        1 => endpoint(EndpointType::Websockets),
-        2 => signaling_endpoint(signaling("first")),
-        _ => signaling_endpoint(signaling("second")),
-    }
-}
-
-#[test]
-fn bolero_endpoint_sequences_preserve_visible_routes_and_intake_lifetimes() {
-    bolero::check!()
-        .with_iterations(256)
-        .with_max_len(128)
-        .for_each(|bytes: &[u8]| {
-            let routes = EndpointIntakeRoutes::default();
-            let mut reference = Reference::default();
-            // At most four visible routes per step of the bounded 64-operation sequence.
-            let mut retained: Vec<Retained> = Vec::new();
-            let (operations, _) = bytes.as_chunks::<2>();
-            for (step, [operation, operand]) in operations.iter().copied().enumerate() {
-                let owner = domain(operand % 2);
-                let keys = generated_keys(operand >> 1);
-                let replies = if operand & 128 == 0 {
-                    EndpointReplies::Unanswered
-                } else {
-                    EndpointReplies::Acknowledged
-                };
-                // A generated source can have ended already, and its absence leaves the table intact.
-                let source = reference
-                    .sources
-                    .keys()
-                    .nth(usize::from(operand) % reference.sources.len().max(1))
-                    .copied();
-                match operation % 10 {
-                    0 => {
-                        let mut definitions = Vec::new();
-                        for key in keys {
-                            definitions.push((key, generated_definition(operand >> 5)));
-                        }
-                        routes.replace_domain(&owner, definitions.clone());
-                        reference.replace_domain(&owner, definitions.into_iter().collect());
-                    }
-                    1 => {
-                        let handle = routes.bind(identity(&owner), step, replies, &keys);
-                        let source = ReferenceSource {
-                            owner,
-                            keys,
-                            handle,
-                            ended: false,
-                        };
-                        reference.bind(step, source, replies);
-                    }
-                    2 => {
-                        if let Some(id) = source {
-                            let source = &reference.sources[&id];
-                            routes.unbind(&source.handle, &source.keys);
-                            reference.unbind(id);
-                        }
-                    }
-                    3 => {
-                        routes.withdraw_domain(&owner);
-                        reference.withdraw_domain(&owner);
-                    }
-                    4 => {
-                        routes.clear();
-                        for owner in [domain(0), domain(1)] {
-                            reference.withdraw_domain(&owner);
-                        }
-                        reference.installed = false;
-                    }
-                    5 => {
-                        routes.withdraw_stopping_domain(&owner);
-                        if let Some(published) = reference.configured.remove(&owner) {
-                            reference.withdrawn.insert(owner, published);
-                        }
-                    }
-                    6 => {
-                        routes.restore_withdrawn_domain(&owner);
-                        if let Some(withdrawn) = reference.withdrawn.remove(&owner) {
-                            reference.configured.insert(owner, withdrawn);
-                        }
-                    }
-                    7 => {
-                        routes.mark_installed();
-                        reference.installed = true;
-                    }
-                    8 => {
-                        // Only a source that still runs hands its seats over.
-                        if let Some(id) = source
-                            && !reference.sources[&id].ended
-                        {
-                            let source = &reference.sources[&id];
-                            routes.hand_over(&source.handle, step, &source.keys);
-                            reference.hand_over(id, step);
-                        }
-                    }
-                    _ => {
-                        // The domain's ingestor ends here, whether or not a source of it runs.
-                        routes.retire(&identity(&owner));
-                        reference.retire(&owner);
-                    }
-                }
-                for route in &retained {
-                    reference.check_retained(route);
-                }
-                for published in reference.check(&routes) {
-                    let known = retained
-                        .iter()
-                        .any(|retained| Arc::ptr_eq(&retained.route, &published.route));
-                    if !known {
-                        retained.push(published);
-                    }
-                }
-            }
-        });
+    routes.install_revision(&revision([(&owner, declares(EndpointType::Http, &keys))]));
+    assert!(resolved(&routes, &keys[0]).seats().is_empty());
 }
 
 /// A source whose ingestor goes on leaves a stand-in on its routes. A request that still holds the
@@ -1053,32 +616,35 @@ fn a_source_leaves_a_stand_in_until_its_ingestors_next_source_binds() {
         let routes = EndpointIntakeRoutes::default();
         let owner = domain(0);
         let keys = [key(0, 0), key(1, 0)];
-        publish(&routes, &owner, &keys, &endpoint(client));
-        let source = routes.bind(identity(&owner), 1, EndpointReplies::Unanswered, &keys);
+        let declared = || revision([(&owner, declares(client, &keys))]);
+        routes.install_revision(&declared());
+        let source = start(&routes, identity(&owner), 1, &keys);
         let opened = resolved(&routes, &keys[0]);
 
-        routes.hand_over(&source, 2, &keys);
+        routes.hand_over(&source, 2);
         assert!(!source.admits());
         let SeatAdmission::Through(kept) = opened.seats()[0].borrow_for_handoff(client) else {
             panic!("whoever holds the stopped source's route reaches its stand-in");
         };
         assert_eq!(kept.lease.intake(), &2);
         for key in &keys {
-            assert_eq!(intakes(&resolved(&routes, key)), vec![2]);
+            assert_eq!(answers(&routes, key), Some(vec![2]));
         }
 
-        publish(&routes, &owner, &keys, &endpoint(client));
+        // The domain's execution is replaced, which ends its sources and keeps its stand-ins.
+        routes.end_sources(&owner);
+        routes.install_revision(&declared());
         for key in &keys {
             assert_eq!(
-                intakes(&resolved(&routes, key)),
-                vec![2],
+                answers(&routes, key),
+                Some(vec![2]),
                 "the domain's next installation keeps the stand-in"
             );
         }
 
-        let next = routes.bind(identity(&owner), 3, EndpointReplies::Unanswered, &keys);
+        let next = start(&routes, identity(&owner), 3, &keys);
         for key in &keys {
-            assert_eq!(intakes(&resolved(&routes, key)), vec![3]);
+            assert_eq!(answers(&routes, key), Some(vec![3]));
         }
         assert_eq!(
             intakes(&opened),
@@ -1091,7 +657,7 @@ fn a_source_leaves_a_stand_in_until_its_ingestors_next_source_binds() {
             "a request that went through the stand-in keeps reaching the quiesce"
         );
 
-        routes.unbind(&next, &keys);
+        routes.unbind(&next);
         assert_eq!(found(&opened.seats()[0], client), Found::Ended);
     }
 }
@@ -1104,22 +670,22 @@ fn a_retired_ingestors_stand_in_ends_on_every_route() {
     let routes = EndpointIntakeRoutes::default();
     let owner = domain(0);
     let keys = [key(0, 0), key(1, 0)];
-    publish(&routes, &owner, &keys, &endpoint(EndpointType::Http));
-    let source = routes.bind(identity(&owner), 1, EndpointReplies::Unanswered, &keys);
+    routes.install_revision(&revision([(&owner, declares(EndpointType::Http, &keys))]));
+    let source = start(&routes, identity(&owner), 1, &keys);
     let retained = resolved(&routes, &keys[0]);
-    routes.hand_over(&source, 2, &keys);
+    routes.hand_over(&source, 2);
 
     routes.retire(&identity(&owner));
     for key in &keys {
-        assert!(resolved(&routes, key).seats().is_empty());
+        assert_eq!(answers(&routes, key), Some(Vec::new()));
     }
     assert_eq!(
         found(&retained.seats()[0], EndpointType::Http),
         Found::Ended
     );
 
-    routes.bind(identity(&owner), 3, EndpointReplies::Unanswered, &keys);
-    assert_eq!(intakes(&resolved(&routes, &keys[0])), vec![3]);
+    start(&routes, identity(&owner), 3, &keys);
+    assert_eq!(answers(&routes, &keys[0]), Some(vec![3]));
     assert_eq!(
         found(&retained.seats()[0], EndpointType::Http),
         Found::Ended
@@ -1133,8 +699,8 @@ async fn a_retired_ingestors_source_finishes_what_it_admitted() {
     let routes = EndpointIntakeRoutes::default();
     let owner = domain(0);
     let keys = [key(0, 0), key(1, 0)];
-    publish(&routes, &owner, &keys, &endpoint(EndpointType::Http));
-    let source = routes.bind(identity(&owner), 1, EndpointReplies::Unanswered, &keys);
+    routes.install_revision(&revision([(&owner, declares(EndpointType::Http, &keys))]));
+    let source = start(&routes, identity(&owner), 1, &keys);
     let retained = keys.each_ref().map(|key| resolved(&routes, key));
     let SeatAdmission::Through(EndpointHandoff { lease, token }) =
         retained[0].seats()[0].borrow_for_handoff(EndpointType::Http)
@@ -1158,7 +724,7 @@ async fn a_retired_ingestors_source_finishes_what_it_admitted() {
     );
 
     // The source closes after its ingestor retired, and has no seat left to give up.
-    routes.unbind(&source, &keys);
+    routes.unbind(&source);
     let mut finished = std::pin::pin!(source.wait_for_handoffs());
     assert!(
         futures_util::poll!(finished.as_mut()).is_pending(),
@@ -1176,13 +742,16 @@ fn a_hand_over_after_the_next_source_bound_leaves_the_route_to_it() {
     let routes = EndpointIntakeRoutes::default();
     let owner = domain(0);
     let keys = [key(0, 0)];
-    publish(&routes, &owner, &keys, &endpoint(EndpointType::Websockets));
-    let stopping = routes.bind(identity(&owner), 1, EndpointReplies::Unanswered, &keys);
+    routes.install_revision(&revision([(
+        &owner,
+        declares(EndpointType::Websockets, &keys),
+    )]));
+    let stopping = start(&routes, identity(&owner), 1, &keys);
     let retained = resolved(&routes, &keys[0]);
-    let next = routes.bind(identity(&owner), 2, EndpointReplies::Unanswered, &keys);
+    let next = start(&routes, identity(&owner), 2, &keys);
 
-    routes.hand_over(&stopping, 3, &keys);
-    assert_eq!(intakes(&resolved(&routes, &keys[0])), vec![2]);
+    routes.hand_over(&stopping, 3);
+    assert_eq!(answers(&routes, &keys[0]), Some(vec![2]));
     assert_eq!(
         found(&retained.seats()[0], EndpointType::Http),
         Found::Intake(3)
@@ -1191,30 +760,40 @@ fn a_hand_over_after_the_next_source_bound_leaves_the_route_to_it() {
         found(&retained.seats()[0], EndpointType::Websockets),
         Found::Reseated
     );
-    routes.unbind(&next, &keys);
+    routes.unbind(&next);
 }
 
-/// A source of a domain whose stop withdrew its routes hands over to a stand-in that waits among
-/// the withdrawn routes, and a called-off stop publishes the stand-in with them.
+/// A source of a domain whose stop withdrew its routes hands over to a stand-in that waits with
+/// them, and a called-off stop publishes the stand-in again. A connection that opened before the
+/// stop goes on through it. An installation that no longer declares the stand-in's route ends it.
 #[test]
-fn a_stand_in_waits_with_withdrawn_routes() {
+fn a_stand_in_waits_with_withdrawn_routes_and_ends_with_its_route() {
     let routes = EndpointIntakeRoutes::default();
     let owner = domain(0);
     let keys = [key(0, 0)];
-    publish(&routes, &owner, &keys, &endpoint(EndpointType::Http));
-    let source = routes.bind(identity(&owner), 1, EndpointReplies::Unanswered, &keys);
-    routes.withdraw_stopping_domain(&owner);
+    routes.install_revision(&revision([(&owner, declares(EndpointType::Http, &keys))]));
+    let source = start(&routes, identity(&owner), 1, &keys);
+    let opened = resolved(&routes, &keys[0]);
+    routes.install_revision(&revision([(&owner, withholds(&keys))]));
 
-    routes.hand_over(&source, 2, &keys);
-    assert!(
-        routes
-            .resolve(&keys[0].host, &keys[0].path)
-            .into_route()
-            .is_none(),
+    routes.hand_over(&source, 2);
+    assert_eq!(
+        answers(&routes, &keys[0]),
+        None,
         "the stopping domain's route stays withdrawn"
     );
-    routes.restore_withdrawn_domain(&owner);
-    assert_eq!(intakes(&resolved(&routes, &keys[0])), vec![2]);
+    routes.install_revision(&revision([(&owner, declares(EndpointType::Http, &keys))]));
+    assert_eq!(answers(&routes, &keys[0]), Some(vec![2]));
+    assert_eq!(intakes(&opened), vec![2]);
+
+    routes.install_revision(&revision([(
+        &owner,
+        declares(EndpointType::Http, &[key(1, 0)]),
+    )]));
+    assert!(
+        intakes(&opened).is_empty(),
+        "a stand-in whose route the domain no longer declares ends"
+    );
 }
 
 /// An installation that no longer publishes one route of a stand-in ends the stand-in there, and
@@ -1224,24 +803,21 @@ fn a_stand_in_ends_only_where_its_route_does() {
     let routes = EndpointIntakeRoutes::default();
     let owner = domain(0);
     let keys = [key(0, 0), key(1, 0)];
-    publish(&routes, &owner, &keys, &endpoint(EndpointType::Websockets));
-    let source = routes.bind(identity(&owner), 1, EndpointReplies::Unanswered, &keys);
+    let declared =
+        |keys: &[HttpRouteKey]| revision([(&owner, declares(EndpointType::Websockets, keys))]);
+    routes.install_revision(&declared(&keys));
+    let source = start(&routes, identity(&owner), 1, &keys);
     let dropped = resolved(&routes, &keys[0]);
     let kept = resolved(&routes, &keys[1]);
-    routes.hand_over(&source, 2, &keys);
+    routes.hand_over(&source, 2);
 
-    publish(
-        &routes,
-        &owner,
-        &keys[1..],
-        &endpoint(EndpointType::Websockets),
-    );
+    routes.install_revision(&declared(&keys[1..]));
     assert_eq!(
         found(&dropped.seats()[0], EndpointType::Websockets),
         Found::Ended
     );
     assert_eq!(intakes(&kept), vec![2]);
-    routes.bind(identity(&owner), 3, EndpointReplies::Unanswered, &keys[1..]);
+    start(&routes, identity(&owner), 3, &keys[1..]);
     assert_eq!(intakes(&kept), vec![3]);
 }
 
@@ -1257,10 +833,13 @@ fn a_source_that_replies_otherwise_takes_a_seat_of_its_own() {
         let routes = EndpointIntakeRoutes::default();
         let owner = domain(0);
         let keys = [key(0, 0)];
-        publish(&routes, &owner, &keys, &endpoint(EndpointType::Websockets));
+        routes.install_revision(&revision([(
+            &owner,
+            declares(EndpointType::Websockets, &keys),
+        )]));
         let source = routes.bind(identity(&owner), 1, before, &keys);
         let opened = resolved(&routes, &keys[0]);
-        routes.hand_over(&source, 2, &keys);
+        routes.hand_over(&source, 2);
         assert_eq!(intakes(&opened), vec![2]);
 
         routes.bind(identity(&owner), 3, after, &keys);
@@ -1272,7 +851,7 @@ fn a_source_that_replies_otherwise_takes_a_seat_of_its_own() {
             found(&opened.seats()[0], EndpointType::Http),
             Found::Intake(2)
         );
-        assert_eq!(intakes(&resolved(&routes, &keys[0])), vec![3]);
+        assert_eq!(answers(&routes, &keys[0]), Some(vec![3]));
     }
 }
 
@@ -1285,42 +864,24 @@ fn a_source_that_reads_other_routes_leaves_its_former_ones() {
     let moving = domain(0);
     let staying = domain(1);
     let keys = [key(0, 0), key(1, 0)];
-    publish(&routes, &moving, &keys, &endpoint(EndpointType::Websockets));
-    publish(
-        &routes,
-        &staying,
-        &keys[..1],
-        &endpoint(EndpointType::Websockets),
-    );
-    let source = routes.bind(
-        identity(&moving),
-        1,
-        EndpointReplies::Unanswered,
-        &keys[..1],
-    );
-    routes.bind(
-        identity(&staying),
-        10,
-        EndpointReplies::Unanswered,
-        &keys[..1],
-    );
+    routes.install_revision(&revision([
+        (&moving, declares(EndpointType::Websockets, &keys)),
+        (&staying, declares(EndpointType::Websockets, &keys[..1])),
+    ]));
+    let source = start(&routes, identity(&moving), 1, &keys[..1]);
+    start(&routes, identity(&staying), 10, &keys[..1]);
     let opened = resolved(&routes, &keys[0]);
     assert_eq!(intakes(&opened), vec![1, 10]);
-    routes.hand_over(&source, 2, &keys[..1]);
+    routes.hand_over(&source, 2);
 
-    routes.bind(
-        identity(&moving),
-        3,
-        EndpointReplies::Unanswered,
-        &keys[1..],
-    );
+    start(&routes, identity(&moving), 3, &keys[1..]);
     assert_eq!(intakes(&opened), vec![10]);
     assert_eq!(
         found(&opened.seats()[0], EndpointType::Http),
         Found::Intake(2)
     );
-    assert_eq!(intakes(&resolved(&routes, &keys[0])), vec![10]);
-    assert_eq!(intakes(&resolved(&routes, &keys[1])), vec![3]);
+    assert_eq!(answers(&routes, &keys[0]), Some(vec![10]));
+    assert_eq!(answers(&routes, &keys[1]), Some(vec![3]));
 }
 
 /// A connection signaled with the protocol its route had when it opened. The domain's next execution
@@ -1331,17 +892,19 @@ fn a_connection_goes_on_only_behind_the_signaling_protocol_it_opened_with() {
     let routes = EndpointIntakeRoutes::default();
     let owner = domain(0);
     let keys = [key(0, 0)];
-    let handshake = || signaling_endpoint(signaling("handshake"));
-    publish(&routes, &owner, &keys, &handshake());
+    let signals_with = |protocol: &str| {
+        let endpoint = signaling_endpoint(signaling(protocol));
+        revision([(&owner, declares_endpoint(&endpoint, &keys))])
+    };
+    routes.install_revision(&signals_with("handshake"));
     let source = routes.bind(identity(&owner), 1, EndpointReplies::Acknowledged, &keys);
     let opened = resolved(&routes, &keys[0]);
-    routes.hand_over(&source, 2, &keys);
+    routes.hand_over(&source, 2);
 
-    publish(&routes, &owner, &keys, &handshake());
+    routes.install_revision(&signals_with("handshake"));
     assert_eq!(intakes(&opened), vec![2]);
 
-    let other = signaling_endpoint(signaling("other"));
-    publish(&routes, &owner, &keys, &other);
+    routes.install_revision(&signals_with("other"));
     assert_eq!(
         found(&opened.seats()[0], EndpointType::Websockets),
         Found::Reseated
@@ -1356,6 +919,41 @@ fn a_connection_goes_on_only_behind_the_signaling_protocol_it_opened_with() {
     assert_eq!(intakes(&reopened), vec![3]);
 }
 
+/// A stop that is called off with another signaling protocol on the route brings its connections
+/// back to an address that signals otherwise, so they have to be opened again. The stop itself
+/// changes nothing for them.
+#[test]
+fn a_called_off_stop_keeps_the_connections_whose_route_signals_as_before() {
+    let routes = EndpointIntakeRoutes::default();
+    let owner = domain(0);
+    let keys = [key(0, 0)];
+    let signals_with = |protocol: &str, visibility| {
+        let endpoint = signaling_endpoint(signaling(protocol));
+        let declared = DomainRoutes {
+            visibility,
+            ..declares_endpoint(&endpoint, &keys)
+        };
+        revision([(&owner, declared)])
+    };
+    routes.install_revision(&signals_with("handshake", RouteVisibility::Published));
+    start(&routes, identity(&owner), 1, &keys);
+    let opened = resolved(&routes, &keys[0]);
+
+    routes.install_revision(&signals_with("handshake", RouteVisibility::Withheld));
+    assert_eq!(intakes(&opened), vec![1]);
+    routes.install_revision(&signals_with("handshake", RouteVisibility::Published));
+    assert_eq!(intakes(&opened), vec![1]);
+
+    routes.install_revision(&signals_with("other", RouteVisibility::Withheld));
+    assert_eq!(intakes(&opened), vec![1]);
+    routes.install_revision(&signals_with("other", RouteVisibility::Published));
+    assert_eq!(
+        found(&opened.seats()[0], EndpointType::Websockets),
+        Found::Reseated
+    );
+    assert_eq!(answers(&routes, &keys[0]), Some(vec![1]));
+}
+
 /// An ingestor that ended takes no part in what a client is told, and the ones left decide it. A
 /// connection goes on with them while one still answers its frames, and has to open again once the
 /// last one that did has ended. A request needs no more than the ingestors left.
@@ -1364,29 +962,23 @@ fn a_connection_goes_on_without_an_ended_ingestor_while_another_answers_its_fram
     for client in [EndpointType::Http, EndpointType::Websockets] {
         let routes = EndpointIntakeRoutes::default();
         let keys = [key(0, 0)];
-        for owner in [domain(0), domain(1), domain(2)] {
-            publish(&routes, &owner, &keys, &endpoint(client));
-        }
-        let _quiet = routes.bind(identity(&domain(0)), 1, EndpointReplies::Unanswered, &keys);
-        let answering = routes.bind(
-            identity(&domain(1)),
-            2,
-            EndpointReplies::Acknowledged,
-            &keys,
-        );
-        let other = routes.bind(
-            identity(&domain(2)),
-            3,
-            EndpointReplies::Acknowledged,
-            &keys,
-        );
+        let [quiet, answering, other] = [domain(0), domain(1), domain(2)];
+        routes.install_revision(&revision([
+            (&quiet, declares(client, &keys)),
+            (&answering, declares(client, &keys)),
+            (&other, declares(client, &keys)),
+        ]));
+        let answers = EndpointReplies::Acknowledged;
+        start(&routes, identity(&quiet), 1, &keys);
+        let answering = routes.bind(identity(&answering), 2, answers, &keys);
+        let other = routes.bind(identity(&other), 3, answers, &keys);
         let opened = resolved(&routes, &keys[0]);
         assert_eq!(borrowed(&opened), vec![1, 2, 3]);
 
-        routes.unbind(&other, &keys);
+        routes.unbind(&other);
         assert_eq!(borrowed(&opened), vec![1, 2], "one ingestor still answers");
 
-        routes.unbind(&answering, &keys);
+        routes.unbind(&answering);
         let left = match client {
             EndpointType::Http => vec![1],
             EndpointType::Websockets => Vec::new(),
@@ -1407,8 +999,8 @@ async fn an_interrupted_source_admits_nothing_through_the_seats_it_still_has() {
     let routes = EndpointIntakeRoutes::default();
     let owner = domain(0);
     let keys = [key(0, 0)];
-    publish(&routes, &owner, &keys, &endpoint(EndpointType::Http));
-    let source = routes.bind(identity(&owner), 1, EndpointReplies::Unanswered, &keys);
+    routes.install_revision(&revision([(&owner, declares(EndpointType::Http, &keys))]));
+    let source = start(&routes, identity(&owner), 1, &keys);
     let route = resolved(&routes, &keys[0]);
     let SeatAdmission::Through(borrowed) = route.seats()[0].borrow_for_handoff(EndpointType::Http)
     else {
@@ -1418,6 +1010,638 @@ async fn an_interrupted_source_admits_nothing_through_the_seats_it_still_has() {
     source.interrupt();
     assert_eq!(found(&route.seats()[0], EndpointType::Http), Found::Ended);
     borrowed.lease.interrupted().await;
-    routes.unbind(&source, &keys);
+    routes.unbind(&source);
     assert_eq!(found(&route.seats()[0], EndpointType::Http), Found::Ended);
+}
+
+/// The previous owner answers its whole route set, and nothing of the next owners shows, until each
+/// of their ingestors has a source. Then the hostname switches to the next owners' whole set.
+#[test]
+fn a_held_hostname_switches_whole_once_every_next_owner_answers() {
+    let routes = EndpointIntakeRoutes::default();
+    let giver = domain(0);
+    let first = domain(1);
+    let second = domain(2);
+    let shared = key(0, 0);
+    let given = key(0, 1);
+    let claimed = key(0, 2);
+    let previous = [shared.clone(), given.clone()];
+    let by_first = [shared.clone(), claimed.clone()];
+    let by_second = [claimed.clone()];
+    routes.install_revision(&revision([(
+        &giver,
+        declares(EndpointType::Websockets, &previous),
+    )]));
+    let source = start(&routes, identity(&giver), 1, &previous);
+    let retained = routes
+        .resolve(&shared.host, &shared.path)
+        .into_route()
+        .assured("the previous owner publishes the route");
+
+    routes.install_revision(&handing_over(
+        revision([
+            (&first, declares(EndpointType::Http, &by_first)),
+            (&second, declares(EndpointType::Http, &by_second)),
+        ]),
+        host(0),
+        &giver,
+        &[&first, &second],
+    ));
+    let answers_as_before = || {
+        assert_eq!(answers(&routes, &shared), Some(vec![1]));
+        assert_eq!(answers(&routes, &given), Some(vec![1]));
+        assert_eq!(answers(&routes, &claimed), None);
+        assert_eq!(
+            routes
+                .resolve(&shared.host, &shared.path)
+                .into_route()
+                .assured("the previous owner's route stays")
+                .endpoint_type(),
+            EndpointType::Websockets
+        );
+        assert_eq!(routes.held_hosts(), BTreeSet::from([host(0)]));
+    };
+    answers_as_before();
+    assert_eq!(
+        routes.awaited_ingestors(),
+        BTreeSet::from([identity(&first), identity(&second)])
+    );
+    assert!(routes.switch().is_empty());
+
+    start(&routes, identity(&first), 2, &by_first);
+    assert!(
+        routes.switch().is_empty(),
+        "one of the next owners still answers nothing"
+    );
+    answers_as_before();
+
+    start(&routes, identity(&second), 3, &by_second);
+    answers_as_before();
+    assert_eq!(routes.switch(), BTreeSet::from([host(0)]));
+
+    assert_eq!(answers(&routes, &shared), Some(vec![2]));
+    assert_eq!(answers(&routes, &given), None);
+    assert_eq!(answers(&routes, &claimed), Some(vec![2, 3]));
+    assert!(routes.held_hosts().is_empty());
+    assert!(routes.awaited_ingestors().is_empty());
+    assert_eq!(
+        intakes(&retained),
+        vec![1],
+        "a request that resolved the route before the switch keeps the intake it found"
+    );
+    assert!(source.admits());
+    routes.unbind(&source);
+    assert!(intakes(&retained).is_empty());
+}
+
+/// A next owner that already declared a path the previous owner answers reaches it only with the
+/// rest of the hostname.
+#[test]
+fn a_next_owners_new_source_stays_off_a_shared_route_until_the_switch() {
+    let routes = EndpointIntakeRoutes::default();
+    let giver = domain(0);
+    let claimant = domain(1);
+    let shared = [key(0, 0)];
+    let claimant_routes = || declares(EndpointType::Http, &shared);
+    routes.install_revision(&revision([
+        (&giver, declares(EndpointType::Http, &shared)),
+        (&claimant, claimant_routes()),
+    ]));
+    start(&routes, identity(&giver), 1, &shared);
+    routes.install_revision(&handing_over(
+        revision([(&claimant, claimant_routes())]),
+        host(0),
+        &giver,
+        &[&claimant],
+    ));
+
+    start(&routes, identity(&claimant), 2, &shared);
+    assert_eq!(answers(&routes, &shared[0]), Some(vec![1]));
+
+    routes.switch();
+    assert_eq!(answers(&routes, &shared[0]), Some(vec![2]));
+}
+
+/// An ingestor that the revision dropped goes on for the hostname that waits, and for no other.
+#[test]
+fn a_released_ingestor_answers_only_the_hostname_that_waits() {
+    let routes = EndpointIntakeRoutes::default();
+    let giver = domain(0);
+    let claimant = domain(1);
+    let waiting = key(0, 0);
+    let dropped = key(1, 0);
+    let staying = key(2, 0);
+    let all = [waiting.clone(), dropped.clone(), staying.clone()];
+    routes.install_revision(&revision([(&giver, declares(EndpointType::Http, &all))]));
+    start(&routes, identity(&giver), 1, &all);
+
+    routes.install_revision(&handing_over(
+        revision([
+            // The domain keeps the endpoint of one more hostname, without its ingestor.
+            (
+                &giver,
+                declares(EndpointType::Http, std::slice::from_ref(&staying)),
+            ),
+            (
+                &claimant,
+                declares(EndpointType::Http, std::slice::from_ref(&waiting)),
+            ),
+        ]),
+        host(0),
+        &giver,
+        &[&claimant],
+    ));
+
+    assert_eq!(answers(&routes, &waiting), Some(vec![1]));
+    assert_eq!(answers(&routes, &dropped), None);
+    assert_eq!(answers(&routes, &staying), Some(Vec::new()));
+}
+
+/// Two hostnames that wait for different owners switch apart.
+#[test]
+fn each_held_hostname_switches_when_its_own_next_owner_answers() {
+    let routes = EndpointIntakeRoutes::default();
+    let giver = domain(0);
+    let first = domain(1);
+    let second = domain(2);
+    let keys = [key(0, 0), key(1, 0)];
+    routes.install_revision(&revision([(&giver, declares(EndpointType::Http, &keys))]));
+    start(&routes, identity(&giver), 1, &keys);
+    let next = revision([
+        (&first, declares(EndpointType::Http, &keys[..1])),
+        (&second, declares(EndpointType::Http, &keys[1..])),
+    ]);
+    let next = handing_over(next, host(0), &giver, &[&first]);
+    routes.install_revision(&handing_over(next, host(1), &giver, &[&second]));
+
+    start(&routes, identity(&second), 2, &keys[1..]);
+    assert_eq!(routes.switch(), BTreeSet::from([host(1)]));
+    assert_eq!(answers(&routes, &keys[0]), Some(vec![1]));
+    assert_eq!(answers(&routes, &keys[1]), Some(vec![2]));
+    assert_eq!(routes.held_hosts(), BTreeSet::from([host(0)]));
+
+    start(&routes, identity(&first), 3, &keys[..1]);
+    assert_eq!(routes.switch(), BTreeSet::from([host(0)]));
+    assert_eq!(answers(&routes, &keys[0]), Some(vec![3]));
+}
+
+/// A revision that arrives while a hostname waits decides anew what the hostname switches to. The
+/// previous owner answers throughout.
+#[test]
+fn a_newer_revision_decides_what_a_held_hostname_switches_to() {
+    let routes = EndpointIntakeRoutes::default();
+    let giver = domain(0);
+    let overtaken = domain(1);
+    let claimant = domain(2);
+    let keys = [key(0, 0)];
+    let claimed_by = |next: &DomainName| {
+        handing_over(
+            revision([(next, declares(EndpointType::Http, &keys))]),
+            host(0),
+            &giver,
+            &[next],
+        )
+    };
+    routes.install_revision(&revision([(&giver, declares(EndpointType::Http, &keys))]));
+    start(&routes, identity(&giver), 1, &keys);
+    routes.install_revision(&claimed_by(&overtaken));
+    routes.install_revision(&claimed_by(&claimant));
+    assert_eq!(answers(&routes, &keys[0]), Some(vec![1]));
+
+    // A source of the domain that the newer revision left without the hostname switches nothing.
+    start(&routes, identity(&overtaken), 2, &keys);
+    assert!(routes.switch().is_empty());
+    start(&routes, identity(&claimant), 3, &keys);
+    routes.switch();
+    assert_eq!(answers(&routes, &keys[0]), Some(vec![3]));
+}
+
+/// Once a newer revision leaves the hostname without a next owner, nothing holds it any more.
+#[test]
+fn a_newer_revision_without_a_next_owner_releases_a_held_hostname() {
+    let routes = EndpointIntakeRoutes::default();
+    let giver = domain(0);
+    let claimant = domain(1);
+    let keys = [key(0, 0)];
+    routes.install_revision(&revision([(&giver, declares(EndpointType::Http, &keys))]));
+    start(&routes, identity(&giver), 1, &keys);
+    routes.install_revision(&handing_over(
+        revision([(&claimant, declares(EndpointType::Http, &keys))]),
+        host(0),
+        &giver,
+        &[&claimant],
+    ));
+
+    routes.install_revision(&RevisionRoutes::default());
+
+    assert_eq!(answers(&routes, &keys[0]), None);
+    assert!(routes.held_hosts().is_empty());
+}
+
+/// A next owner whose execution failed on this node is no longer among what the hostname switches
+/// to, and the hostname waits on.
+#[test]
+fn withdrawing_a_next_owner_keeps_the_hostname_waiting() {
+    let routes = EndpointIntakeRoutes::default();
+    let giver = domain(0);
+    let claimant = domain(1);
+    let keys = [key(0, 0)];
+    routes.install_revision(&revision([(&giver, declares(EndpointType::Http, &keys))]));
+    start(&routes, identity(&giver), 1, &keys);
+    routes.install_revision(&handing_over(
+        revision([(&claimant, declares(EndpointType::Http, &keys))]),
+        host(0),
+        &giver,
+        &[&claimant],
+    ));
+    let source = start(&routes, identity(&claimant), 2, &keys);
+
+    routes.withdraw_domain(&claimant);
+
+    assert!(!source.admits());
+    assert!(routes.switch().is_empty());
+    assert_eq!(answers(&routes, &keys[0]), Some(vec![1]));
+}
+
+/// A previous owner whose ingestor starts again while its hostname waits answers through the new
+/// source, and through a stand-in in between.
+#[test]
+fn a_previous_owner_that_starts_again_goes_on_answering_a_held_hostname() {
+    let routes = EndpointIntakeRoutes::default();
+    let staying = domain(0);
+    let giver = domain(1);
+    let claimant = domain(2);
+    let keys = [key(0, 0)];
+    routes.install_revision(&revision([
+        (&staying, declares(EndpointType::Http, &keys)),
+        (&giver, declares(EndpointType::Http, &keys)),
+    ]));
+    let other = start(&routes, identity(&staying), 1, &keys);
+    let source = start(&routes, identity(&giver), 2, &keys);
+    routes.install_revision(&handing_over(
+        revision([
+            (&staying, declares(EndpointType::Http, &keys)),
+            (&claimant, declares(EndpointType::Http, &keys)),
+        ]),
+        host(0),
+        &giver,
+        &[&claimant],
+    ));
+
+    routes.hand_over(&source, 3);
+    routes.hand_over(&other, 4);
+    assert_eq!(
+        answers(&routes, &keys[0]),
+        Some(vec![4, 3]),
+        "each ingestor keeps its place"
+    );
+    start(&routes, identity(&giver), 5, &keys);
+    start(&routes, identity(&staying), 6, &keys);
+    assert_eq!(answers(&routes, &keys[0]), Some(vec![6, 5]));
+
+    start(&routes, identity(&claimant), 7, &keys);
+    routes.switch();
+    assert_eq!(
+        answers(&routes, &keys[0]),
+        Some(vec![6, 7]),
+        "a domain that stays on the hostname answers it before and after"
+    );
+}
+
+/// A domain that the pass brought to the revision answers as the revision says. One that is behind
+/// goes on with the routes it has, whatever its execution declares by now, through each of its
+/// ingestors that starts meanwhile too.
+#[test]
+fn a_failed_pass_changes_only_the_routes_of_the_domains_it_reached() {
+    let routes = EndpointIntakeRoutes::default();
+    let reached = domain(0);
+    let behind = domain(1);
+    let [dropped, created] = [key(0, 0), key(0, 1)];
+    let [staying, later] = [key(1, 0), key(1, 1)];
+    let declaring = |by_reached: &HttpRouteKey, by_behind: &HttpRouteKey| {
+        revision([
+            (
+                &reached,
+                declares(EndpointType::Http, std::slice::from_ref(by_reached)),
+            ),
+            (
+                &behind,
+                declares(EndpointType::Http, std::slice::from_ref(by_behind)),
+            ),
+        ])
+    };
+    routes.install_revision(&declaring(&dropped, &staying));
+    start(
+        &routes,
+        identity(&reached),
+        1,
+        &[dropped.clone(), created.clone()],
+    );
+    let source = start(
+        &routes,
+        identity(&behind),
+        2,
+        &[staying.clone(), later.clone()],
+    );
+
+    routes.install_revision(&failed(declaring(&created, &later), &[&behind], []));
+
+    assert_eq!(answers(&routes, &dropped), None);
+    assert_eq!(answers(&routes, &created), Some(vec![1]));
+    assert_eq!(answers(&routes, &staying), Some(vec![2]));
+    assert_eq!(answers(&routes, &later), None);
+    assert!(routes.held_hosts().is_empty());
+    assert_eq!(
+        routes.publishing_domains(),
+        BTreeMap::from([
+            (host(0), BTreeSet::from([reached.clone()])),
+            (host(1), BTreeSet::from([behind.clone()])),
+        ])
+    );
+    routes.unbind(&source);
+    start(
+        &routes,
+        ingestor(&behind, "other"),
+        3,
+        std::slice::from_ref(&staying),
+    );
+    assert_eq!(answers(&routes, &staying), Some(vec![3]));
+}
+
+/// A hostname that passes between two domains of which one is behind keeps its whole set, whichever
+/// of them it is and whatever already runs in the other. The pass that succeeds brings the whole
+/// next set.
+#[test]
+fn a_hostname_that_passes_in_a_failed_pass_waits_for_the_one_that_succeeds() {
+    let giver = domain(0);
+    let claimant = domain(1);
+    let [shared, given, claimed] = [key(0, 0), key(0, 1), key(0, 2)];
+    let previous = [shared.clone(), given.clone()];
+    let next = [shared.clone(), claimed.clone()];
+    for behind in [&giver, &claimant] {
+        let routes = EndpointIntakeRoutes::default();
+        routes.install_revision(&revision([(
+            &giver,
+            declares(EndpointType::Http, &previous),
+        )]));
+        start(&routes, identity(&giver), 1, &previous);
+
+        let desired = || revision([(&claimant, declares(EndpointType::Http, &next))]);
+        let passing = [(host(0), [&giver, &claimant])];
+        routes.install_revision(&failed(desired(), &[behind], passing));
+        start(&routes, identity(&claimant), 2, &next);
+        assert!(routes.awaited_ingestors().is_empty());
+        assert!(routes.switch().is_empty());
+        assert_eq!(routes.held_hosts(), BTreeSet::from([host(0)]));
+        assert_eq!(answers(&routes, &shared), Some(vec![1]));
+        assert_eq!(answers(&routes, &given), Some(vec![1]));
+        assert_eq!(answers(&routes, &claimed), None);
+
+        routes.install_revision(&desired());
+        assert!(routes.held_hosts().is_empty());
+        assert_eq!(answers(&routes, &shared), Some(vec![2]));
+        assert_eq!(answers(&routes, &given), None);
+        assert_eq!(answers(&routes, &claimed), Some(vec![2]));
+    }
+}
+
+/// A pass that failed prepares no hostname, although the next owner of a planned one answers. The
+/// pass that succeeds does.
+#[test]
+fn a_held_hostname_switches_only_after_a_pass_that_succeeds() {
+    let routes = EndpointIntakeRoutes::default();
+    let giver = domain(0);
+    let claimant = domain(1);
+    let behind = domain(2);
+    let keys = [key(0, 0)];
+    routes.install_revision(&revision([(&giver, declares(EndpointType::Http, &keys))]));
+    start(&routes, identity(&giver), 1, &keys);
+    let desired = || {
+        handing_over(
+            revision([(&claimant, declares(EndpointType::Http, &keys))]),
+            host(0),
+            &giver,
+            &[&claimant],
+        )
+    };
+
+    routes.install_revision(&failed(desired(), &[&behind], []));
+    start(&routes, identity(&claimant), 2, &keys);
+    assert!(routes.awaited_ingestors().is_empty());
+    assert!(routes.switch().is_empty());
+    assert_eq!(routes.held_hosts(), BTreeSet::from([host(0)]));
+    assert_eq!(answers(&routes, &keys[0]), Some(vec![1]));
+
+    routes.install_revision(&desired());
+    assert_eq!(
+        routes.awaited_ingestors(),
+        BTreeSet::from([identity(&claimant)])
+    );
+    assert_eq!(answers(&routes, &keys[0]), Some(vec![1]));
+    assert_eq!(routes.switch(), BTreeSet::from([host(0)]));
+    assert_eq!(answers(&routes, &keys[0]), Some(vec![2]));
+}
+
+/// An ingestor that runs on only for a hostname its domain gave up answers no other route of the
+/// domain, also once a later pass fails before it reaches the domain.
+#[test]
+fn a_failed_pass_brings_no_released_ingestor_back_to_a_route() {
+    let routes = EndpointIntakeRoutes::default();
+    let giver = domain(0);
+    let claimant = domain(1);
+    let waiting = key(0, 0);
+    let staying = key(1, 0);
+    let all = [waiting.clone(), staying.clone()];
+    routes.install_revision(&revision([(&giver, declares(EndpointType::Http, &all))]));
+    start(&routes, identity(&giver), 1, &all);
+    let desired = || {
+        handing_over(
+            revision([
+                (
+                    &giver,
+                    declares(EndpointType::Http, std::slice::from_ref(&staying)),
+                ),
+                (
+                    &claimant,
+                    declares(EndpointType::Http, std::slice::from_ref(&waiting)),
+                ),
+            ]),
+            host(0),
+            &giver,
+            &[&claimant],
+        )
+    };
+    routes.install_revision(&desired());
+
+    let mut later = failed(desired(), &[&giver], []);
+    later.released.clear();
+    routes.install_revision(&later);
+
+    assert_eq!(answers(&routes, &waiting), Some(vec![1]));
+    assert_eq!(answers(&routes, &staying), Some(Vec::new()));
+}
+
+/// Until every domain ran a revision, a route that no domain declares may still be one that a
+/// domain behind brings. A later pass that fails makes nothing uncertain that was final.
+#[test]
+fn a_missing_route_becomes_final_with_the_first_pass_that_succeeds() {
+    let routes = EndpointIntakeRoutes::<usize>::default();
+    let reached = domain(0);
+    let behind = domain(1);
+    let keys = [key(0, 0)];
+    let missing = key(1, 0);
+    let declared = || revision([(&reached, declares(EndpointType::Http, &keys))]);
+    let resolve = |key: &HttpRouteKey| routes.resolve(&key.host, &key.path);
+
+    routes.install_revision(&failed(declared(), &[&behind], []));
+    assert!(matches!(resolve(&keys[0]), EndpointResolution::Routed(_)));
+    assert!(matches!(resolve(&missing), EndpointResolution::Uninstalled));
+
+    routes.install_revision(&declared());
+    assert!(matches!(resolve(&missing), EndpointResolution::Unrouted));
+    routes.install_revision(&failed(declared(), &[&behind], []));
+    assert!(matches!(resolve(&missing), EndpointResolution::Unrouted));
+}
+
+#[test]
+fn serving_ingestors_are_those_a_request_reaches_through_a_source() {
+    let routes = EndpointIntakeRoutes::default();
+    let first = domain(0);
+    let second = domain(1);
+    let keys = [key(0, 0), key(1, 0)];
+    routes.install_revision(&revision([
+        (&first, declares(EndpointType::Http, &keys)),
+        (&second, declares(EndpointType::Http, &keys[..1])),
+    ]));
+    let source = start(&routes, identity(&first), 1, &keys);
+    let undeclared = start(&routes, identity(&second), 2, &keys[1..]);
+    assert_eq!(
+        routes.serving_ingestors(),
+        BTreeMap::from([
+            (host(0), BTreeSet::from([identity(&first)])),
+            (host(1), BTreeSet::from([identity(&first)])),
+        ]),
+        "the second domain's source reads a route its domain does not declare"
+    );
+
+    routes.unbind(&undeclared);
+    routes.hand_over(&source, 3);
+    assert!(
+        routes.serving_ingestors().is_empty(),
+        "a stand-in answers for an ingestor that has no source"
+    );
+}
+
+/// A connection that opened on a hostname's previous owner goes on with it after the hostname
+/// switched, for as long as that owner's ingestor runs. Then it has to be opened again, and its
+/// client finds the next owner.
+#[test]
+fn a_connection_stays_with_the_previous_owner_until_its_ingestor_ends() {
+    let routes = EndpointIntakeRoutes::default();
+    let giver = domain(0);
+    let claimant = domain(1);
+    let keys = [key(0, 0)];
+    let declared = || declares(EndpointType::Websockets, &keys);
+    routes.install_revision(&revision([(&giver, declared())]));
+    let source = start(&routes, identity(&giver), 1, &keys);
+    let opened = resolved(&routes, &keys[0]);
+    routes.install_revision(&handing_over(
+        revision([(&claimant, declared())]),
+        host(0),
+        &giver,
+        &[&claimant],
+    ));
+    assert_eq!(borrowed(&opened), vec![1]);
+
+    start(&routes, identity(&claimant), 2, &keys);
+    assert_eq!(routes.switch(), BTreeSet::from([host(0)]));
+    assert_eq!(borrowed(&opened), vec![1]);
+
+    routes.retire(&identity(&giver));
+    assert!(!source.admits());
+    assert!(borrowed(&opened).is_empty());
+    assert_eq!(answers(&routes, &keys[0]), Some(vec![2]));
+}
+
+/// A domain that has the hostname before and after it switches keeps its connections, through a
+/// rebuild of the domain while the hostname waits too.
+#[test]
+fn a_domain_that_stays_on_a_held_hostname_keeps_its_connections() {
+    let routes = EndpointIntakeRoutes::default();
+    let staying = domain(0);
+    let giver = domain(1);
+    let claimant = domain(2);
+    let keys = [key(0, 0)];
+    let declared = || declares(EndpointType::Websockets, &keys);
+    routes.install_revision(&revision([(&staying, declared()), (&giver, declared())]));
+    let source = start(&routes, identity(&staying), 1, &keys);
+    start(&routes, identity(&giver), 2, &keys);
+    let opened = resolved(&routes, &keys[0]);
+    let held = || {
+        handing_over(
+            revision([(&staying, declared()), (&claimant, declared())]),
+            host(0),
+            &giver,
+            &[&staying, &claimant],
+        )
+    };
+    routes.install_revision(&held());
+
+    routes.hand_over(&source, 3);
+    assert_eq!(borrowed(&opened), vec![3, 2]);
+    routes.end_sources(&staying);
+    routes.install_revision(&held());
+    assert_eq!(borrowed(&opened), vec![3, 2]);
+    start(&routes, identity(&staying), 4, &keys);
+    assert_eq!(borrowed(&opened), vec![4, 2]);
+
+    start(&routes, identity(&claimant), 5, &keys);
+    assert_eq!(routes.switch(), BTreeSet::from([host(0)]));
+    routes.retire(&identity(&giver));
+    assert_eq!(borrowed(&opened), vec![4]);
+    assert_eq!(answers(&routes, &keys[0]), Some(vec![4, 5]));
+}
+
+/// A hostname that waits keeps an endpoint of another transport than the one it switches to. A
+/// connection that opened on it goes on until then, and has to be opened again afterwards, while a
+/// request on its way still reaches the ingestor.
+#[test]
+fn a_hostname_that_switches_to_another_transport_ends_what_opened_before() {
+    let routes = EndpointIntakeRoutes::default();
+    let giver = domain(0);
+    let claimant = domain(1);
+    let shared = [key(0, 0)];
+    let all = [key(0, 0), key(0, 1)];
+    routes.install_revision(&revision([
+        (&giver, declares(EndpointType::Http, &all[1..])),
+        (&claimant, declares(EndpointType::Websockets, &shared)),
+    ]));
+    start(&routes, identity(&giver), 1, &all[1..]);
+    start(&routes, identity(&claimant), 2, &shared);
+    let opened = resolved(&routes, &shared[0]);
+
+    routes.install_revision(&handing_over(
+        revision([(&claimant, declares(EndpointType::Http, &all))]),
+        host(0),
+        &giver,
+        &[&claimant],
+    ));
+    assert_eq!(borrowed(&opened), vec![2]);
+    assert_eq!(
+        resolved(&routes, &shared[0]).endpoint_type(),
+        EndpointType::Websockets
+    );
+
+    assert_eq!(routes.switch(), BTreeSet::from([host(0)]));
+    let current = resolved(&routes, &shared[0]);
+    assert_eq!(current.endpoint_type(), EndpointType::Http);
+    assert_eq!(borrowed(&current), vec![2]);
+    assert_eq!(
+        found(&opened.seats()[0], EndpointType::Websockets),
+        Found::Reseated
+    );
+    assert_eq!(
+        found(&opened.seats()[0], EndpointType::Http),
+        Found::Intake(2)
+    );
 }

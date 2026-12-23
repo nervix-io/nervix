@@ -17,6 +17,9 @@
     )
 )]
 
+use std::collections::BTreeMap;
+
+use ahash::HashMap;
 use meticulous::OptionExt as _;
 use nervix_connector::{IngestMetadataRow, NoIngestHeaders, NoIngestMetadata};
 use nervix_model_harness::shuttle::check_interleavings;
@@ -36,7 +39,10 @@ use crate::{
         HttpRouteKey, NodeQuiesceCounters, RoutedEndpoint,
         endpoint::{EndpointDispatchOutcome, EndpointShare, dispatch_endpoint_bindings},
         endpoint_acknowledgement::{EndpointReplies, EndpointRequestReply},
-        endpoint_route_table::{EndpointHandoff, EndpointIntakeRoute, EndpointIntakeRoutes},
+        endpoint_route_table::{
+            DomainRoutes, EndpointHandoff, EndpointIntakeRoute, EndpointIntakeRoutes,
+            RevisionRoutes, RouteVisibility,
+        },
         ingestor_quiesce::{EndpointPauseIntake, IngestorQuiesceCause, IngestorQuiesceEnd},
     },
 };
@@ -456,21 +462,28 @@ fn a_connections_frames_cross_a_rebuild_once_and_in_order(
             host: "edge.example.com".to_owned(),
             path: "/events".to_owned(),
         };
-        let definitions = vec![(
-            key.clone(),
-            RoutedEndpoint {
-                kind: nervix_models::EndpointKind::Websockets {
-                    signaling_protocol: None,
+        let declared = DomainRoutes {
+            visibility: RouteVisibility::Published,
+            definitions: HashMap::from_iter([(
+                key.clone(),
+                RoutedEndpoint {
+                    kind: nervix_models::EndpointKind::Websockets {
+                        signaling_protocol: None,
+                    },
                 },
-            },
-        )];
+            )]),
+        };
+        let revision = RevisionRoutes {
+            domains: BTreeMap::from([(domain.clone(), declared)]),
+            ..RevisionRoutes::default()
+        };
         let replies = match response {
             EndpointPauseResponse::Immediate => EndpointReplies::Unanswered,
             EndpointPauseResponse::AfterResume => EndpointReplies::Acknowledged,
         };
         let control = buffering_control(response);
         let routes = Arc::new(EndpointIntakeRoutes::default());
-        routes.replace_domain(&domain, definitions.clone());
+        routes.install_revision(&revision);
         let keys = [key];
         let stopping = routes.bind(identity.clone(), ConnectionIntake::Copy, replies, &keys);
         let opened = routes
@@ -488,9 +501,10 @@ fn a_connections_frames_cross_a_rebuild_once_and_in_order(
                 if let Replacement::InsideAPause = replacement {
                     control.engage(IngestorQuiesceCause::DomainPause);
                 }
-                routes.hand_over(&stopping, ConnectionIntake::StandIn, &keys);
+                routes.hand_over(&stopping, ConnectionIntake::StandIn);
                 stopping.wait_for_handoffs().await;
-                routes.replace_domain(&domain, definitions);
+                routes.end_sources(&domain);
+                routes.install_revision(&revision);
                 if let Replacement::InsideAPause = replacement {
                     control.release(IngestorQuiesceCause::DomainPause);
                 }

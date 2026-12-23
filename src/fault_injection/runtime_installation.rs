@@ -3,8 +3,9 @@
 //! Layer: test harness, outside the product layer order.
 //!
 //! - **Owns.** Bounded installation refusals, installation, preparation, activation and readiness
-//!   pauses, the background reconciliation hold that waits for a domain's stop, and the
-//!   forced-recovery observation that releases a held initial installation.
+//!   pauses, the pause of an installation between two of its domains, the background
+//!   reconciliation hold that waits for a domain's stop, and the forced-recovery observation that
+//!   releases a held initial installation.
 //! - **Depends on.** The fault harness's shared seam registry, typed node and domain identities and
 //!   pause points, the committed domain status, and governed atomic ordering.
 //! - **Must not know.** Graph construction, schedules, connector drivers, or persisted runtime state.
@@ -79,6 +80,36 @@ impl FaultInjection {
 
     pub fn release_runtime_installation_pause(&self, node_id: &ClusterNodeName) {
         self.release_command_pause(&CommandPausePoint::RuntimeInstallation(node_id.clone()));
+    }
+
+    /// Holds the next runtime installation the node begins once it applied the first domain the
+    /// revision changes, before it applies the next one. Whatever the node serves meanwhile, it
+    /// serves while its installation holds only a part of the revision.
+    pub fn pause_runtime_installation_after_a_domain_on(&self, node_id: ClusterNodeName) {
+        self.arm_command_pause(CommandPausePoint::RuntimeInstallationDomain(node_id));
+    }
+
+    pub async fn wait_for_runtime_installation_domain_pause(&self, node_id: &ClusterNodeName) {
+        self.wait_for_command_pause(&CommandPausePoint::RuntimeInstallationDomain(
+            node_id.clone(),
+        ))
+        .await;
+    }
+
+    pub fn release_runtime_installation_domain_pause(&self, node_id: &ClusterNodeName) {
+        self.release_command_pause(&CommandPausePoint::RuntimeInstallationDomain(
+            node_id.clone(),
+        ));
+    }
+
+    pub(crate) async fn pause_runtime_installation_after_a_domain_if_armed(
+        &self,
+        node_id: &ClusterNodeName,
+    ) {
+        self.pause_command_if_armed(CommandPausePoint::RuntimeInstallationDomain(
+            node_id.clone(),
+        ))
+        .await;
     }
 
     /// Resume a held initial installation only after forced recovery observes its missing

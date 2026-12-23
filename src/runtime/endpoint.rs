@@ -31,10 +31,13 @@ use super::{
     endpoint_route_table::{EndpointHandoff, EndpointIntakeLease, SeatAdmission},
     ingest_group::IngestGroupError,
     ingestor_quiesce::EndpointPauseIntake,
-    signaling_protocols::InstalledSignalingProtocol,
+    signaling_protocols::{DomainSignalingProtocols, InstalledSignalingProtocol},
     *,
 };
-use crate::metrics::{EndpointIntakeOutcome, IngestorEndpointMetrics};
+use crate::{
+    metrics::{EndpointIntakeOutcome, IngestorEndpointMetrics},
+    registry::PlannedEndpoint,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct HttpRouteKey {
@@ -47,6 +50,46 @@ pub(super) struct EndpointRoute {
     pub(super) path: String,
     pub(super) hostnames: Vec<String>,
     pub(super) kind: nervix_models::EndpointKind<InstalledSignalingProtocol>,
+}
+
+impl EndpointRoute {
+    /// What `planned` declares, opening with the protocol of `protocols` it names. None when they
+    /// hold no protocol under that name.
+    pub(super) fn declared(
+        planned: &PlannedEndpoint,
+        protocols: &DomainSignalingProtocols,
+    ) -> Option<Self> {
+        let kind = match &planned.kind {
+            nervix_models::EndpointKind::Http => nervix_models::EndpointKind::Http,
+            nervix_models::EndpointKind::Websockets { signaling_protocol } => {
+                let signaling_protocol = match signaling_protocol {
+                    None => None,
+                    Some(name) => Some(protocols.installed(name)?.clone()),
+                };
+                nervix_models::EndpointKind::Websockets { signaling_protocol }
+            }
+        };
+        Some(Self {
+            path: planned.path.clone(),
+            hostnames: planned.hostnames.clone(),
+            kind,
+        })
+    }
+
+    /// The route of each hostname the endpoint is reached under, as requests resolve it.
+    pub(super) fn published(&self) -> impl Iterator<Item = (HttpRouteKey, RoutedEndpoint)> + '_ {
+        self.hostnames.iter().map(|host| {
+            (
+                HttpRouteKey {
+                    host: host.clone(),
+                    path: self.path.clone(),
+                },
+                RoutedEndpoint {
+                    kind: self.kind.clone(),
+                },
+            )
+        })
+    }
 }
 
 /// One instantiated endpoint route as inbound HTTP and WebSocket routing sees it, without the
@@ -434,21 +477,20 @@ pub(super) fn normalize_http_host(host: &str) -> Cow<'_, str> {
 }
 
 impl Runtime {
-    /// Ends `binding`, the intake of one copy of an endpoint ingestor bound to `keys`, as the copy
-    /// closes. The ingestor keeps its seats: a stand-in takes them, so the endpoint's requests and
-    /// connections follow the ingestor's quiesce until its next copy binds. The seats end with the
-    /// ingestor. One that ended before its copy closed, or whose copy an enforced stop interrupted,
-    /// has nothing to hand over.
+    /// Ends `binding`, the intake of one copy of an endpoint ingestor, as the copy closes. The
+    /// ingestor keeps its seats: a stand-in takes them, so the endpoint's requests and connections
+    /// follow the ingestor's quiesce until its next copy binds. The seats end with the ingestor. One
+    /// that ended before its copy closed, or whose copy an enforced stop interrupted, has nothing to
+    /// hand over.
     pub(super) fn close_endpoint_intake(
         &self,
         binding: &endpoint_route_table::EndpointBinding<EndpointIngestBinding>,
-        keys: &[HttpRouteKey],
     ) {
         let routes = &self.inner.endpoint_intake_routes;
         if binding.admits() {
-            routes.hand_over(binding, binding.intake().stand_in(), keys);
+            routes.hand_over(binding, binding.intake().stand_in());
         } else {
-            routes.unbind(binding, keys);
+            routes.unbind(binding);
         }
     }
 

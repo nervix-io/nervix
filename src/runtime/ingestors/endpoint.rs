@@ -142,7 +142,7 @@ impl EndpointIntake {
     /// Ends the intake as this copy of the ingestor closes, for the next copy to go on with.
     fn close(&mut self) {
         if let Some(binding) = self.bound.take() {
-            self.runtime.close_endpoint_intake(&binding, &self.routes);
+            self.runtime.close_endpoint_intake(&binding);
         }
     }
 }
@@ -152,10 +152,7 @@ impl EndpointIntake {
 impl Drop for EndpointIntake {
     fn drop(&mut self) {
         if let Some(binding) = self.bound.take() {
-            self.runtime
-                .inner
-                .endpoint_intake_routes
-                .unbind(&binding, &self.routes);
+            self.runtime.inner.endpoint_intake_routes.unbind(&binding);
             binding.interrupt();
         }
     }

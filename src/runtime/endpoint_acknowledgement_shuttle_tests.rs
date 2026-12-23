@@ -10,8 +10,9 @@
     nervix::layer(harness, reason = "checks the production endpoint request window")
 )]
 
-use std::future::pending;
+use std::{collections::BTreeMap, future::pending};
 
+use ahash::HashMap;
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_models::{DomainName, DomainNodeRef, EndpointType, IngestorName, ModelKind};
 use nervix_primitives::{
@@ -22,7 +23,9 @@ use nervix_primitives::{
 use super::*;
 use crate::runtime::{
     HttpRouteKey, RoutedEndpoint,
-    endpoint_route_table::{EndpointIntakeRoutes, SeatAdmission},
+    endpoint_route_table::{
+        DomainRoutes, EndpointIntakeRoutes, RevisionRoutes, RouteVisibility, SeatAdmission,
+    },
 };
 
 const JOIN: &str = "a panicking check task fails its Shuttle execution";
@@ -121,15 +124,19 @@ fn ending_a_retained_intake_resolves_its_held_response_and_preserves_replacement
             host: "edge.example.com".to_owned(),
             path: "/events".to_owned(),
         };
-        routes.replace_domain(
-            &domain,
-            vec![(
+        let declared = DomainRoutes {
+            visibility: RouteVisibility::Published,
+            definitions: HashMap::from_iter([(
                 key.clone(),
                 RoutedEndpoint {
                     kind: nervix_models::EndpointKind::Http,
                 },
-            )],
-        );
+            )]),
+        };
+        routes.install_revision(&RevisionRoutes {
+            domains: BTreeMap::from([(domain.clone(), declared)]),
+            ..RevisionRoutes::default()
+        });
         let binding = routes.bind(
             identity.clone(),
             (),
@@ -165,7 +172,7 @@ fn ending_a_retained_intake_resolves_its_held_response_and_preserves_replacement
             std::slice::from_ref(&key),
         );
         binding.interrupt();
-        routes.unbind(&binding, std::slice::from_ref(&key));
+        routes.unbind(&binding);
         assert_eq!(
             response.await.assured(JOIN),
             EndpointRequestOutcome::Interrupted

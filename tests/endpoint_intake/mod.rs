@@ -9,6 +9,7 @@
 mod bounds;
 mod rebuilds;
 pub(crate) mod requests;
+mod route_sets;
 
 use std::time::Duration;
 

@@ -191,6 +191,13 @@
           "run": ["alteration-handover", "--nodes", "3"]
         },
         {
+          "id": "hostname-handover",
+          "shard": 8,
+          "budget_minutes": 12,
+          "note": "a node that was cut off installs a hostname's release and its claim together, with every route under traffic",
+          "run": ["hostname-handover", "--nodes", "3"]
+        },
+        {
           "id": "alteration-handover-error-arm",
           "shard": 17,
           "budget_minutes": 12,
@@ -923,6 +930,13 @@
           "budget_minutes": 15,
           "note": "the chaos reproduction of the claims that asked a holder to forget a branch before the new partition's saved list named it",
           "run": ["moved-branch", "--nodes", "3"]
+        },
+        {
+          "id": "held-rows",
+          "shard": 15,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of State Replication 03",
+          "run": ["held-rows", "--nodes", "3"]
         },
         {
           "id": "repartition-holder-loss",
