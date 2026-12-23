@@ -9,8 +9,9 @@ Feature: The rows a reorderer holds survive the loss of its server
 
   An operation the cluster plans does not use that copy. A STOP, a restart or a move cuts the rows a
   reorderer holds, and a source that waits for their acknowledgement sends them again. The copy of
-  such a branch is empty, so no row comes back beside the one its source sends again. A branch that
-  the cluster evicted ends with its rows, whichever copy still holds them.
+  such a branch is empty, so no row comes back beside the one its source sends again. A backup leaves
+  the held rows out for the same reason. A branch that the cluster evicted ends with its rows,
+  whichever copy still holds them.
 
   Every scenario reads what comes directly out of the reorderer, so it sees which rows left, how often
   and in which order.
@@ -564,6 +565,82 @@ Feature: The rows a reorderer holds survive the loss of its server
       | operation      | statements                                                                 |
       | stop and start | STOP; START;                                                               |
       | move           | RELOCATE REORDERER held_notifications ONTO NODE node-2 IGNORE PREFERENCES; |
+
+  # A backup leaves out the rows a reorderer holds, although their node has saved them. Their source was
+  # never answered for them, so it sends them again to the restored domain.
+  Scenario Outline: An archive taken without a pause leaves out the held rows, which their source sends again after a restore on <cluster_size> nodes
+    Given Kafka is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And Kafka topic "held_archived_{{test_id}}" exists with 1 partitions
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA notification ( tenant STRING, sequence I64 );
+      CREATE JAQ JSON CODEC notification_codec TO SCHEMA notification
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY incoming SCHEMA notification PARAMETRIZED BY by_tenant;
+      CREATE RELAY ordered SCHEMA notification PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT held_kafka CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR notifications
+        FROM held_kafka TOPIC 'held_archived_{{test_id}}'
+          OFFSET BY DOMAIN
+          MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING notification_codec
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE SCHEMA held_order ( sequence I64 );
+      CREATE REORDERER held_notifications
+        FROM incoming
+        BY SCHEMA held_order INHERIT sequence
+        MAX TIME 1h
+        PARAMETRIZED BY by_tenant
+        TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
+      START;
+      """
+    Given client "reader" is connected to node "node-1"
+    When Kafka message is published to topic "held_archived_{{test_id}}"
+      """
+      [{"tenant":"acme","sequence":3},{"tenant":"beta","sequence":6},{"tenant":"acme","sequence":1},{"tenant":"beta","sequence":4},{"tenant":"acme","sequence":2},{"tenant":"beta","sequence":5}]
+      """
+    Then within "30s" client "reader" sees reorderer "held_notifications" hold 6 rows
+    # The backup reads what the reorderer's node has saved, and by then that holds these rows.
+    When physical time passes for "3s"
+    Then the current leader node is saved as placeholder "leader"
+    When the CLI backs up "domain {{domain}} --without-pause" from node "{{leader}}" into "held.nvxb" reporting JSON
+    Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
+    Given the cluster is replaced by a fresh <cluster_size> node cluster whose nodes are named "restored"
+    Then the current leader node is saved as placeholder "leader"
+    When the CLI restores "domain {{domain}} --resume" from "held.nvxb" on node "{{leader}}" reporting JSON
+    Then the CLI restore succeeded, restoring domain "{{domain}}" with 0 resource versions and 10 models
+    And the CLI restore reports no warnings
+    # Rows in the archive would now be held beside the ones the source sends again.
+    And within "60s" DESCRIBE DOMAIN section "input_output" metric "messages_total" "sent" relay "incoming" across physical nodes totals 6
+    Given client "restored reader" is connected to node "restored-1"
+    Then within "30s" client "restored reader" sees reorderer "held_notifications" hold 6 rows
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SUBSCRIPTION released_notifications TO ordered;
+      ALTER REORDERER held_notifications SET MAX TIME 1ms;
+      """
+    Then within "60s" the relay subscription receives payloads keeping the order of each key
+      """
+      key={"tenant":"acme"} | "sequence":1
+      key={"tenant":"acme"} | "sequence":2
+      key={"tenant":"acme"} | "sequence":3
+      key={"tenant":"beta"} | "sequence":4
+      key={"tenant":"beta"} | "sequence":5
+      key={"tenant":"beta"} | "sequence":6
+      """
+    And the relay subscription does not receive a payload within "2s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
 
   # An enforced stop waits for nothing and saves nothing more, so what each node saved before it is what
   # START continues from.

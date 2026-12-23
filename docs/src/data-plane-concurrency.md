@@ -244,8 +244,8 @@ build pays for every one of those guards: the acquisition-order selection enters
 process-wide detector on each tracked acquisition and release, and the nodes of every scenario in
 one process share that detector, which is why a recurring pass takes guards in proportion to its
 live work and never to a fixed capacity.
-Record allocation and receiver batch watcher tasks reserve relay memory before creating their
-retained rows. A batch task multiplexes row progress and keepalive polls on its captured alive interval (100 milliseconds by default);
+Record allocation reserves relay memory before creating its retained rows, and a receiver batch
+watcher task takes the part of its delivery's grant that was charged for its rows. A batch task multiplexes row progress and keepalive polls on its captured alive interval (100 milliseconds by default);
 each row and the single task have fixed charges. The cadence remains shorter than a one-second
 ingestor ACK timeout while task cardinality stays bounded by admitted batches. Before admission, the
 delivering side reports the batch's records alive from inside the delivery itself: the task that
@@ -265,16 +265,23 @@ timer; it reads the interval once the work is pending and keeps it until the wor
 receiving side keeps the timing a delivery captured for that delivery's lifetime. An emitter's
 recurring beat reads it as each beat is armed, and a message-error route's beat when it is first
 armed and again after each beat fires or once nothing is buffered. A committed change therefore
-reaches a running owner at its next keepalive, or its next beat, with no rebuild. A receiver whose relay
-budget has no room for a batch's watches holds the unadmitted batch on its own channel lane and
-checks the budget again after the node's `--runtime-relay-memory-recheck` (10 milliseconds by
-default), or when the delivery's admission deadline arrives if that comes sooner. It polls the
+reaches a running owner at its next keepalive, or its next beat, with no rebuild.
+
+A receiver takes everything a delivery needs of its relay memory as one reservation, while the
+delivery holds nothing of that class. The grant divides the reservation between owners that never
+share a part: the body, whose own part also lends the room to decode it, and the watches of the rows
+the delivery registers. The watches' part moves by value from the grant through the delivery's
+admission to the batch task, which returns each watch's share as that watch ends. No step after the
+grant waits for the class, so a granted delivery never waits for memory that another granted
+delivery holds, and the handover adds no lock, no notification and no shared state beyond the
+budget's own atomic permit count.
+
+A sender storing a delivery's record acknowledgements waits for room inside the delivery's channel
+slot. It checks the budget again after the node's `--runtime-relay-memory-recheck` (10 milliseconds
+by default), or when the delivery's admission deadline arrives if that comes sooner. It polls the
 budget directly so each release into the class stays independent of the hold. It stays outside
 the budget's semaphore queue, whose released permits would otherwise go to the held charge
-ahead of the relay work that frees it. The batch task returns each watch's share as that watch
-ends, through its exclusively owned reservation, so the hold involves no shared state beyond the
-budget's own atomic permit count. A sender storing a delivery's record acknowledgements waits for
-room through the same hold, inside the delivery's channel slot, and a sender whose grant the
+ahead of the relay work that frees it. A sender whose grant the
 receiver refused for capacity, or whose send failed in transport, waits on its own retry timer
 before it asks again. Neither registers for a notification, so neither adds a wait-and-notify
 protocol: each ends on its own timer, the delivery's admission bound, its receiver leaving
@@ -1632,7 +1639,23 @@ parametrizer partition holds the one mutable branch registry for the partition. 
 place requests in arrival order, publishes one immutable revision for each removal and creation,
 and supplies one view per cluster node through typed interconnect messages. Only the partition
 owner changes the registry and table behind its async mutex. Followers read immutable published
-views; there is no synchronous shared owner operation for Loom to model. An entry point waits
+views; there is no synchronous shared owner operation for Loom to model.
+
+The owner tells every follower about a change before it answers the request that caused it, and it
+holds its mutex meanwhile, so other placements and activity reports of the partition wait for the
+followers too. What it tells them therefore travels on
+[stream slots of its own](interconnect.md#traffic-and-resource-isolation), which no waiting
+placement or report can hold. The owner records the table revision each follower confirmed. A
+follower that confirmed the revision a change follows gets the change alone, and every other one
+gets the complete table: one that missed a change because its request ended early, one that was out
+of reach, one that enrolled or was rescheduled, and one that holds the table of the owner's earlier
+run. The record changes only when a follower answers, so news that was cut short at any point leaves
+its follower behind, and the partition's next request or its maintenance brings it the complete
+table. A complete table replaces a view only when no other news arrived while its pages were
+fetched, so one that arrives late never takes back later news. A follower that is out of reach holds
+nobody up, and one that fails does not keep the news from the others.
+
+An entry point waits
 with one source record and its acknowledgement while a new key is placed; later records in an
 already accepted input stay behind it. For each output relay, the ingestor keeps consecutive runs
 of each key in source order, so records for A, B and A cannot become an A batch followed by a B
@@ -2939,7 +2962,15 @@ retained branch that resumes once its origin is confirmed builds the same way, a
 expiry of its released slot while the build waits drops what was built: the key's location then
 resolves as if the slot had never been retained. A failed step, other than a processor claimant's
 save of its lifecycle, is tried again after the runtime's reconnect backoff, which grows with each
-failure; each request is bounded by the partition-transition request's deadline.
+failure. A request has no deadline of its own: it waits as long as the holder and the connection to
+it live.
+
+The owner of a parametrizer partition claims keys from the partitions of the previous count in the
+same two steps. It does so while it holds its mutex, for which placements and activity reports wait,
+and a processor's holder may be waiting for such a report before it can answer a claim. So the claims
+between partition owners and the claims on a processor's or a relay's state travel as two different
+requests, each on [stream slots](interconnect.md#traffic-and-resource-isolation) the other cannot
+take.
 
 A materialized read of a key whose row may still lie in its holder reads the key's unit under the
 current count, then the holder, then the current unit again. The holder's row is the value that was
@@ -5005,6 +5036,8 @@ A family of names means each member runs independently through the recipe.
 | ACK tree (`src/runtime_ack.rs`) | The `shuttle_tests` checks `concurrent_attachment_and_final_ack_leave_exact_tracking`, `concurrent_wait_and_active_ack_exempt_the_remaining_root`, `concurrent_wait_release_and_completion_leave_no_tracking`, `attachment_losing_its_reservation_to_completion_resolves_no_share`, `attachment_losing_its_reservation_to_completion_parks_no_share`, `wait_release_racing_the_last_active_ack_holds_domain_and_ingestor_handoff_once`, `attachment_racing_the_last_active_share_into_wait_publishes_one_active_share`, and `parked_remote_progress_survives_a_racing_heartbeat_and_resumes_once` keep pending, active, and handoff counts exact across attachment, `REQUIRED WAIT`, and remote progress. `concurrent_success_and_failure_choose_one_terminal_transition`, `fan_out_across_ingestors_with_a_failing_root_resolves_each_root_once_with_exact_counts`, and `parked_and_fanned_out_roots_hold_exact_counts_at_every_quiescent_point` require one terminal result per root, one observed completion, and zero outstanding counts after resolution. `a_confirmed_root_stays_counted_until_its_owner_confirms_and_releases_once` races a confirmed root's resolution with its owner taking the resolution and dropping its completion: a resolution the owner holds keeps the root counted and counted as confirming, and the counts, the confirming one included, are released exactly once, after both. |
 | Forwarded acknowledgement sweep (`src/runtime/remote_dispatch_shuttle_tests.rs`) | `shuttle_a_terminal_outcome_racing_the_final_sweep_resolves_the_share_once` races the receiver's terminal outcome against the sweep that gives up a forwarded share whose receiver run ended: exactly one of them removes it, and the root delivers that one's outcome. `shuttle_a_report_racing_the_sweep_of_an_ended_run_never_keeps_its_share` races a report against the same sweep: whether the report reached the share first or found it removed, the sweep fails the share of an ended run once. `shuttle_a_first_claim_racing_a_sweep_is_counted_by_that_sweep_or_the_next` registers and admits a share of an already ended run beside a sweep, which gives it up or leaves it to the next sweep, which does. `shuttle_a_sweep_waits_for_no_position_a_side_has_not_claimed` holds an unclaimed position's guard while a sweep and a report complete, and the share of a live run stays pending. `shuttle_retained_deliveries_keep_their_policy_and_late_sweeps_skip_missed_ticks` races a longer installed policy against the sweeps of a delivery that never reports admission, which still ends at the admission bound it captured. |
 | Entity gate and node quiesce (`src/runtime/entity_gate_shuttle_tests.rs`) | `shuttle_an_entity_gate_hold_fences_every_relay_and_admits_no_work_until_it_is_released` requires admitted work to drain before quiescence and prevents new admission while closed. `shuttle_a_work_item_parked_for_materialized_state_is_never_missing_from_a_drain` and `shuttle_every_node_quiesce_gauge_withdraws_exactly_what_it_contributed` keep parked, buffered, and branch work counted without underflow and back to zero. `shuttle_every_engagement_waiter_wakes_and_exactly_one_release_takes_the_hold`, `shuttle_a_hold_dropped_before_its_fence_completes_reopens_every_relay_it_engaged`, and `shuttle_a_failed_engagement_wakes_every_waiter_with_its_failure` cover release, drop, and failure. `shuttle_releasing_an_ownership_handoff_wakes_every_waiter_frozen_by_it` holds release-before-wake; `shuttle_an_ownership_handoff_freeze_observation_registers_before_its_read` holds register-before-read against that release. `shuttle_taking_up_a_hold_as_its_deadline_ends_it_either_keeps_it_or_is_refused` races the coordinator that takes a planned move's hold up with the deadline that ends a hold nobody took up: the hold is kept past the deadline or refused, never both, and its release always ends the task that waits for its end. `shuttle_an_asked_end_is_asked_once_and_leaves_the_hold_to_its_release` races the releases and reconciliations that ask for the end of a settled hold with its coordinator taking it up: one of them waits for that end, and the hold lasts until it is released. `shuttle_a_batch_passing_between_moved_junctions_is_taken_in_before_the_freeze` races a planned move's drain with a batch that leaves one moved junction, passes through the relay the hold leaves open and reaches the next one: whichever of the relay, the second junction's queue and its work holds the batch, the drain sees it, and both junctions freeze only after it was taken in. `shuttle_a_timer_racing_the_freeze_leaves_no_batch_at_a_frozen_junction` lets a timer of the first junction fall due as the drain settles: either the junction sees its freeze and leaves the timer alone, or the drain lifts the freeze until the second junction has taken in what the timer released. `shuttle_a_wait_for_the_end_of_a_hold_registers_before_its_read` holds register-before-read for the wait with which a destination's preparation for the leader waits until a hold a former coordinator left over the same unit has ended. A stopping runtime ends a lease through the same exact-instance release and an interrupted engagement through the same failure that these checks cover; `runtime_shutdown_ends_an_entity_gate_lease_held_past_its_stop` and `runtime_shutdown_ends_an_engagement_still_waiting_for_its_relays` cover that teardown reaches them, and `a_stopped_runtime_refuses_a_new_entity_gate_engagement` that a stopped runtime engages nothing. |
+| Commands that wait for other commands (`crates/interconnect/src/connection/stream_slots/branch_ownership_shuttle_checks.rs`) | Each check lets two nodes ask each other over the production stream slots until every slot they ask on is taken, while the owner of what they ask for holds its mutex and has a command of its own to send. `shuttle_two_owners_publish_to_each_other_while_placements_hold_every_shared_stream` sends the owners' news to their followers, `shuttle_two_owners_claim_keys_from_each_other_while_placements_hold_every_shared_stream` sends claims between partition owners that are answered only after such news, and `shuttle_two_processors_claim_keys_from_each_other_while_they_report_activity` sends claims on processor state whose holders report activity first. Every request is answered in every schedule. With one group of slots for all of them, each check ends with every task waiting, which Shuttle reports as a deadlock. |
+| Followers of a parametrizer partition (`src/runtime/parametrizer_partition/followers.rs`, `follower_round_shuttle_tests.rs`) | `shuttle_late_news_of_rounds_cut_short_never_takes_back_later_news` cuts two rounds of a partition owner's news short once a change has left the owner's node or the pages of a complete table are on their way, and completes two more rounds while what is left of the first two arrives at any point. After each complete round the follower's view equals the owner's table, and nothing that arrives later changes it. |
 | Entry point branch retirement (`src/runtime/branch_runtime/retirement_shuttle_tests.rs`) | `shuttle_a_lifetime_its_partition_ends_while_a_dispatch_delivers_it_refuses_no_batch` races a parametrizer partition's publication, which ends a key's branch lifetime and creates the key anew, against the production entry point supervisor, the dispatches it starts for the key's rows and the relay's reader. Whichever comes first, no row's acknowledgement fails, and every row reaches the relay once, in order: a dispatch that still delivers the old branch keeps its row and the rows queued behind it, and the supervisor ends the branch only once no dispatch holds it. |
 | Entity gate drain (`src/runtime/entity_gate/drain/shuttle_tests.rs`) | `shuttle_an_alteration_drains_a_row_its_branch_takes_in_after_a_flush` and `shuttle_a_planned_move_drains_a_row_its_branch_takes_in_after_a_flush` race the production drain with a supervisor that hands a counted row to its branch task, and with that task's registration for force flushes. Whatever flush the branch answers before it holds the row, another one follows and the drain ends. |
 | Interconnect slots and membership (`crates/interconnect/src/connection/stream_slots/shuttle_checks.rs`, `request/shuttle_checks.rs`) | `management_drain_stops_leasing_and_waits_for_every_leased_slot`, `commands_drain_stops_leasing_and_waits_for_every_leased_slot`, `replication_drain_stops_leasing_and_waits_for_every_leased_slot`, `bulk_drain_stops_leasing_and_waits_for_every_leased_slot`, and `relay_drain_stops_leasing_and_waits_for_every_leased_slot` keep partition and subquota reservations isolated, forbid leases after drain starts, and wait for every lease to return. `racing_registrations_lose_no_handler_and_publish_each_name_once` prevents a lost handler registration and duplicate name. `a_membership_change_between_a_callers_check_and_its_wait_is_never_lost` prevents a missed discovery wakeup. |
