@@ -18,8 +18,9 @@
 use nervix_connector::{IngestMetadataRow, NoIngestHeaders};
 use nervix_execution::CpuSemaphore;
 use nervix_models::{
-    ClusterSchedule, CommandExecutionReference, DomainStatus, DomainStop, DomainStopping,
-    OperatorStopRequest, ParseAsType, ScheduledDomain, Timestamp,
+    ClusterSchedule, CommandExecutionReference, CreateEndpoint, CreateSignalingProtocol,
+    DomainStatus, DomainStop, DomainStopping, EndpointKind, OperatorStopRequest, ParseAsType,
+    ScheduledDomain, SignalingProtocolOnConnect, SignalingStep, SignalingWireFormat, Timestamp,
 };
 
 use super::*;
@@ -240,6 +241,16 @@ fn switched(names: &[&str]) -> HostnameSwitch {
     HostnameSwitch::Switched(hostnames(names))
 }
 
+/// `graph` with `nodes` beside its own.
+fn extended(mut graph: ScheduledDomain, nodes: Vec<NodeSchedule>) -> ScheduledDomain {
+    for NodeSchedule { node, placement } in nodes {
+        let identity = node.identity();
+        graph.schedule.nodes.insert(identity.clone(), node);
+        graph.placement.place(identity, placement);
+    }
+    graph
+}
+
 /// The junction of a [`forwarding`] domain.
 #[cfg(feature = "testing")]
 fn forward() -> NodeRef {
@@ -334,6 +345,46 @@ async fn a_hostname_passes_whole_to_the_domain_that_takes_it_over() {
         assert_eq!(node.switch(2).await, HostnameSwitch::Settled);
         node.runtime.shutdown().await;
     }
+}
+
+/// The next owner also declares an ingestor for a hostname nobody had. The hostname that passes does
+/// not wait for it: the switch starts only the ingestors that answer the passing hostname, and the
+/// other one starts with everything else the revision runs.
+#[nervix_primitives::test]
+async fn a_switch_starts_only_the_ingestors_that_its_hostname_waits_for() {
+    let node = Node::start().await;
+    node.install(1, &[graph("orders", &given(SHOP)), graph("billing", &[])])
+        .await;
+    node.start_ingestors().await;
+
+    let mut sites = claimed(SHOP, Reader::Here).to_vec();
+    sites.extend(shared(DEPOT, "yard"));
+    let revision = [graph("orders", &[]), graph("billing", &sites)];
+    node.install(2, &revision).await;
+    assert_eq!(node.switch(2).await, switched(&[SHOP]));
+    assert_eq!(node.answers(SHOP), claimed_answers("billing"));
+    let unavailable = vec![
+        "/shared unavailable",
+        "/given missing",
+        "/claimed missing",
+        "/idle missing",
+    ];
+    assert_eq!(node.answers(DEPOT), unavailable);
+    assert!(!node.running_ingestors().contains("billing/yard"));
+
+    node.install(2, &revision).await;
+    assert_eq!(node.answers(DEPOT), unavailable);
+    node.start_ingestors().await;
+    assert!(node.accepts(&node.route(DEPOT, "/shared"), 1).await);
+    assert_eq!(
+        node.running_ingestors(),
+        BTreeSet::from([
+            "billing/shop_claimed_intake".to_string(),
+            "billing/shop_shared_intake".to_string(),
+            "billing/yard".to_string(),
+        ])
+    );
+    node.runtime.shutdown().await;
 }
 
 /// The next owner already runs, and takes the hostname over with an ingestor that answered another
@@ -676,6 +727,74 @@ async fn a_newer_revision_passes_a_held_hostname_to_the_domain_it_names() {
     node.runtime.shutdown().await;
 }
 
+/// An endpoint declared in a running domain can open with a signaling protocol that nothing else
+/// names. No node of the graph changes, so no rebuild compiles the protocol, and the pass compiles
+/// it instead. A protocol that does not compile on this node leaves its own endpoint out, and
+/// nothing else.
+#[nervix_primitives::test]
+async fn an_endpoint_declared_in_a_running_domain_opens_with_the_protocol_it_names() {
+    /// The signaling protocol `name`, which sends what `program` evaluates to, and the endpoint at
+    /// `path` that opens with it.
+    fn opening_with(name: &str, program: &str, path: &str) -> Vec<NodeSchedule> {
+        vec![
+            scheduled_model(Model::SignalingProtocol(CreateSignalingProtocol {
+                labels: Default::default(),
+                name: named(name),
+                format: SignalingWireFormat::Json,
+                on_connect: SignalingProtocolOnConnect {
+                    accept_data: false,
+                    steps: vec![SignalingStep::Send(vec![program.to_string()])],
+                    fail_matchers: Vec::new(),
+                    timeout: "5s".to_string(),
+                },
+            })),
+            scheduled_model(Model::Endpoint(CreateEndpoint {
+                labels: Default::default(),
+                name: named(&format!("shop_{name}")),
+                on_vhost: named("shop"),
+                path: path.to_string(),
+                kind: EndpointKind::Websockets {
+                    signaling_protocol: Some(named(name)),
+                },
+            })),
+        ]
+    }
+
+    let node = Node::start().await;
+    let orders = graph("orders", &given(SHOP));
+    node.install(1, std::slice::from_ref(&orders)).await;
+    node.start_ingestors().await;
+
+    let greeting = extended(
+        orders,
+        opening_with("greeting", r#"{"op":"hello"}"#, "/stream"),
+    );
+    let revision = extended(greeting.clone(), opening_with("unread", ".[", "/broken"));
+    node.install(2, &[revision]).await;
+    let compiled = node
+        .route(SHOP, "/stream")
+        .signaling_protocol()
+        .expect("the endpoint opens with the protocol it names")
+        .clone();
+    assert!(matches!(
+        node.runtime.resolve_endpoint(SHOP, "/broken"),
+        EndpointResolution::Unrouted
+    ));
+    assert_eq!(node.answers(SHOP), given_answers("orders"));
+    assert!(node.accepts(&node.route(SHOP, "/given"), 1).await);
+
+    node.install(3, &[greeting]).await;
+    let route = node.route(SHOP, "/stream");
+    let kept = route
+        .signaling_protocol()
+        .expect("the endpoint still opens with its protocol");
+    assert!(
+        Arc::ptr_eq(&compiled, kept),
+        "a later pass keeps what an earlier one compiled from the same declaration"
+    );
+    node.runtime.shutdown().await;
+}
+
 /// The state of `name` while an operator stops it.
 fn stopping(name: &str) -> DomainState {
     let mut state = unpaced_domain_state(name);
@@ -901,21 +1020,13 @@ async fn a_hostname_keeps_its_whole_set_until_both_its_domains_run_the_revision(
 #[nervix_primitives::test]
 async fn a_failed_pass_after_the_switch_leaves_the_revision_unfinished() {
     /// `graph` with a junction that reads its relay `events`, which `place` runs.
-    fn with_forwarding(
-        mut graph: ScheduledDomain,
-        place: Option<&ClusterNodeName>,
-    ) -> ScheduledDomain {
+    fn with_forwarding(graph: ScheduledDomain, place: Option<&ClusterNodeName>) -> ScheduledDomain {
         let mut nodes = test_event_relays(&["forwarded"]);
         nodes.push(
             test_junction("forward", "events", "forwarded")
                 .placed_on(place.cloned(), place.cloned().into_iter().collect()),
         );
-        for NodeSchedule { node, placement } in nodes {
-            let identity = node.identity();
-            graph.schedule.nodes.insert(identity.clone(), node);
-            graph.placement.place(identity, placement);
-        }
-        graph
+        extended(graph, nodes)
     }
 
     let node = Node::start().await;

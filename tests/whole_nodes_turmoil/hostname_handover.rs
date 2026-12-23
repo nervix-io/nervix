@@ -50,7 +50,9 @@ pub(super) enum HandoverFault {
     /// Every node finishes its part of the revision before the other follower's progress reaches
     /// anyone, so the reports arrive in another order than they were made.
     LateProgress,
-    /// Leadership moves to the other follower while the returning node waits.
+    /// Leadership moves to the other follower while the returning node waits for its progress. A
+    /// leader passes its own progress on with its view of the cluster, so the wait ends there,
+    /// although that follower's reports and replies are still held.
     LeaderChange,
 }
 
@@ -223,9 +225,7 @@ impl Asking {
         .map_err(|_| io::Error::other(format!("{owner:?} never took the hostname over")))?
     }
 
-    /// Stops asking, and waits until every request the client sent was answered. The answer follows
-    /// the delivery of the record to the relay on the other node. A delivery that the end of the
-    /// simulation cut off would ask for the time on a host that no longer runs, which fails the run.
+    /// Stops asking, and waits until every request the client sent was answered.
     async fn finish(self) -> io::Result<()> {
         self.ending.cancel();
         timeout(READY, self.task)
@@ -374,11 +374,11 @@ pub(super) async fn hostname_handover_plan(
         })
         .await
         .map_err(|_| io::Error::other("leadership never moved to the other follower"))?;
-        asking.finds_only(Owner::Orders, HELD).await?;
         trace.record(
             "observer",
-            format!("leadership moved to {other} while {returning_host} waits"),
+            format!("leadership moved to {other}, whose reports are still held"),
         );
+        asking.finds(Owner::Billing).await?;
     }
     controls.release_application_progress_reports_from(&other);
     controls.release_application_revision_responses_from(&other);
@@ -389,5 +389,9 @@ pub(super) async fn hostname_handover_plan(
         "observer",
         format!("{returning_host} handed {HOSTNAME} over to billing at once and for good"),
     );
+    // An accepted record can still be on its way to the relay on the other node. Its delivery would
+    // ask for the time on a host that no longer runs if the simulation ended under it, which fails
+    // the run. A stop waits for every record that its domain took in.
+    command(session, "STOP;").await?;
     Ok(())
 }

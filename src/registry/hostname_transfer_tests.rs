@@ -467,6 +467,33 @@ fn a_unit_behind_the_ingestor_that_the_revision_places_nowhere_goes_on_here() {
 }
 
 #[test]
+fn a_relay_whose_state_a_node_behind_the_ingestor_reads_goes_on_here() {
+    let shape = "
+        CREATE RELAY known SCHEMA rec UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+        CREATE JUNCTION pack FROM received UNPARAMETRIZED
+            USING MATERIALIZED STATE known REQUIRED SKIP
+            TO packed INHERIT ALL FLUSH IMMEDIATE;
+    ";
+    let mut node = handover(shape, shape);
+    let orders = named::<DomainName>("orders");
+    let known = self::node(ModelKind::Relay, "known");
+    node.desired
+        .get_mut(&orders)
+        .assured("the revision holds the domain")
+        .placement
+        .of_mut(&known)
+        .assured("the relay has one unit")
+        .place_every_unit(None, Vec::new());
+
+    let transfers = node.decide();
+
+    let held = &transfers.givers[&orders];
+    let unit = held.schedule.placement.of(&known).single_unit().clone();
+    assert_eq!(unit.primary_node, Some(local()));
+    assert_eq!(unit.assigned_nodes, vec![local()]);
+}
+
+#[test]
 fn a_unit_that_nothing_behind_the_ingestor_needs_follows_the_revision() {
     let shape = "CREATE RELAY aside SCHEMA rec UNPARAMETRIZED;";
     let mut node = handover(shape, shape);

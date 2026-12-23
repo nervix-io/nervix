@@ -144,7 +144,8 @@ fn whole_nodes_hand_a_hostname_over_whole_on_a_node_that_returns() {
         (
             "a returning node hands a hostname over whole while leadership moves",
             HandoverFault::LeaderChange,
-            "the same, with leadership moved to the other follower while the returning one waits",
+            "the same, with leadership moved to the other follower before its reports are \
+             released, so that the new leader's own progress ends the wait",
         ),
     ] {
         Scenario {
