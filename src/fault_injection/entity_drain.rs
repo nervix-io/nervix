@@ -2,7 +2,8 @@
 //!
 //! Layer: test harness, outside the product layer order.
 //! - **Owns.** Domain-scoped forced entity drain timeouts and the drain each one refuses once it
-//!   met one, and test observations of an entity gate waiting for an emitter to publish.
+//!   met one, test observations of an entity gate waiting for an emitter to publish, and the stale
+//!   drain observations that omit what relay owners buffer.
 //! - **Depends on.** Vocabulary identities, the durable domain mutation owner, the gate purpose and
 //!   the shared test injector.
 //! - **Must not know.** Entity gates, transactions, command recovery or the runtime.
@@ -33,6 +34,8 @@ pub(super) struct EntityDrainFaults {
     /// A timeout keeps refusing the drain that first observed it while the same execution owns it.
     forced_timeouts: DashMap<DomainName, ForcedEntityDrainTimeout, RandomState>,
     timeout_armed: Notify,
+    /// A stale drain observation on one node omits already buffered relay-owner batches.
+    stale_owner_buffer_drain_reports: DashMap<(DomainName, ClusterNodeName), (), RandomState>,
 }
 
 /// One entity drain a coordinator observes: what it waits for, and the durable execution that owns
@@ -207,6 +210,30 @@ impl FaultInjection {
         {
             observation.reach();
         }
+    }
+
+    /// Simulates an incomplete drain observation so a scenario can exercise the local schedule
+    /// fence independently of the coordinator's normal quiescence check.
+    pub fn report_no_owner_buffered_batches_for_entity_drain(
+        &self,
+        domain: DomainName,
+        node: ClusterNodeName,
+    ) {
+        self.inner
+            .entity_drain
+            .stale_owner_buffer_drain_reports
+            .insert((domain, node), ());
+    }
+
+    pub(crate) fn report_no_owner_buffered_batches(
+        &self,
+        domain: &DomainName,
+        node: &ClusterNodeName,
+    ) -> bool {
+        self.inner
+            .entity_drain
+            .stale_owner_buffer_drain_reports
+            .contains_key(&(domain.clone(), node.clone()))
     }
 
     /// Forces the next pending entity drain in `domain` to report its normal timeout outcome after

@@ -634,8 +634,9 @@ own contract.
 - Expression lowering, semantic catalog and registration, type and sensitivity checking, constant
   folding and expression sharing, compiled programs and prepared artifacts, runtime bridge and
   context, scalar operands, selected-row conditionals, row and batch errors, kernel selection
-  and SIMD, function families, list conversions and kernels, injected functions, window aggregation
-  and sketches, retained sequences, bounds and recovery, and adding internal types or functions.
+  and SIMD, conversion rules, chosen result types and what a conversion error shows, function
+  families, list kernels, injected functions, window aggregation and sketches, retained sequences,
+  bounds and recovery, and adding internal types or functions.
   [VM Functions](docs/src/vm-functions.md) Public function contracts belong in
   [Expression Functions](docs/src/filter-map-functions.md).
 - Kernel ownership, dispatch and build targets, arithmetic and bitmap contracts, byte scanning,
@@ -806,10 +807,22 @@ own contract.
   `ARRAY` and `VEC` elements uses named list functions, with distinct names for list/list and
   list/scalar arithmetic. New list functions start with `list_` and have names distinct from
   window aggregates.
-- List element types and containers change through `CAST`, `TRY_CAST`, `PARSE` or `TRY_PARSE`
-  with the full target list type, written or taken from a declared assignment. Conversions
-  preserve nesting depth. Use `list_reshape` to give a fixed array a new shape
-  and `list_flatten` to remove one list level. Expressions share one declared-type grammar.
+- `CAST` converts a typed value and `PARSE` reads one from text, for scalars, list elements and list
+  containers alike. A `TRY_` form gives a typed null for the failure of its own conversion only. A
+  conversion succeeds only when nothing is lost. Only a conversion into a float gives the closest
+  value the type holds, and it fails for a number beyond the type's range and for a nonzero number
+  that would become zero.
+- The expression VM's conversion module owns every conversion rule, and no conversion uses Arrow's
+  cast. Never give a rule a second copy in a function, a compile-time path, a host or a connector. A
+  new internal type decides its `CAST` and `PARSE` in the change that adds it. [Conversions And
+  Result Types](docs/src/vm-functions.md#conversions-and-result-types)
+- A function whose result type the author chooses, such as a conversion, a JSON read or a total,
+  takes it from the declared field it fills or from `::<TYPE>` after its name, never from an
+  argument.
+- A `CAST` or `PARSE` error may show its value only when the operand is not sensitive.
+- A list conversion names the full target list type and preserves the nesting depth. Use
+  `list_reshape` to give a fixed array a new shape and `list_flatten` to remove one list level.
+  Expressions share one declared-type grammar.
 - Nullability is part of the type contract: required uninitialized fields are errors, and optional
   uninitialized fields finalize as typed nulls.
 - Sensitivity may be promoted but never downgraded implicitly. External emission of a sensitive
