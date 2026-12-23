@@ -1079,7 +1079,7 @@ mod tests {
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_interconnect::RuntimeState;
     use nervix_models::{
-        CheckpointRevision, DomainStatus, ModelKind, ModelName, ParametrizerName,
+        CheckpointRevision, ClusterNodeName, DomainStatus, ModelKind, ModelName, ParametrizerName,
         ResolvedParametrizerPartitions, SchemaFingerprint, Timestamp,
     };
     use nervix_primitives::time::timeout;
@@ -1087,10 +1087,13 @@ mod tests {
     use super::{super::RuntimeStatePlacement, *};
     use crate::{
         runtime::{
-            RelayPartitioning,
+            DomainRoutingSnapshot, RelayPartitioning,
             materialized_state::MaterializedRelayStatePersistence,
             state_change::records::RecordEnd,
-            test_fixtures::{apply_test_domain_status, holder_start, string_branch_key},
+            test_fixtures::{
+                apply_test_domain_status, holder_start, install_test_domain_revision,
+                place_test_units, string_branch_key, test_execution_revision,
+            },
         },
         runtime_schema::{RuntimeValue, test_runtime_row},
     };
@@ -1197,7 +1200,9 @@ mod tests {
         }
 
         /// The unit on a node with a state store, which persists a revision only when the test says
-        /// so. The store lives as long as the returned directory.
+        /// so. The store lives as long as the returned directory. Every unit of the relay runs on
+        /// this node, so each claim step finds the owner of the unit it asks; with no interconnect
+        /// here, the step then fails at once and reports it.
         async fn with_a_store() -> (tempfile::TempDir, Self) {
             let directory = tempfile::tempdir().assured("the state directory opens");
             let database = fjall::Database::builder(directory.path())
@@ -1205,7 +1210,18 @@ mod tests {
                 .assured("the state database opens");
             let runtime = Runtime::with_persistence(Some(database), Duration::from_secs(3600))
                 .assured("the runtime opens its state store");
-            (directory, Self::on(runtime).await)
+            let unit = Self::on(runtime).await;
+            let domain = &unit.moves.domain;
+            let node = ClusterNodeName::parse("node-1").assured("the test node name is valid");
+            let mut revision = test_execution_revision(domain, Vec::new());
+            place_test_units(&mut revision, &entity(), (0..8).map(Unit::partition), &node);
+            install_test_domain_revision(
+                &unit.runtime,
+                domain,
+                revision,
+                DomainRoutingSnapshot::default(),
+            );
+            (directory, unit)
         }
 
         /// Notes that the unit took the row of `key` over from `holder`. Returns the revision of

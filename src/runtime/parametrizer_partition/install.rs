@@ -13,8 +13,6 @@
 
 use std::time::Duration;
 
-use error_stack::ResultExt as _;
-
 use super::*;
 use crate::registry::ExecutionNode;
 
