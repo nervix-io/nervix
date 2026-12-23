@@ -1463,7 +1463,12 @@ impl Arbitrary<'_> {
         let phase = self
             .entropy
             .pick([MovePhase::Preparing, MovePhase::Switched]);
-        RecordedMove { unit_move, phase }
+        let begun_at = self.entropy.any_u64();
+        RecordedMove {
+            unit_move,
+            phase,
+            begun_at,
+        }
     }
 
     /// One change's write of the move a unit's record holds: a begin, a switch or an end.

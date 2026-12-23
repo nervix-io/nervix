@@ -462,9 +462,10 @@ The leader refuses the relocation's schedule write when it lost its leadership o
 for example because its lease lapsed. Such a relocation is not reported as failed. Its outcome stays
 unknown until the statement is repeated under the same execution reference, which a client that
 follows the session protocol does on its own. The cluster records every move a relocation begins,
-so a leader that takes over finishes a move that already switched its units and ends one that did
-not. The leader that serves the repetition waits for those moves to end and answers with the units
-they moved, as `relocated 2 of 2 execution unit(s) onto node 'node-2'`, whichever leader finished
+so a leader that takes over finishes a move that already switched its units, and the relocation's
+run under it continues one that did not, without waiting for a node that lags behind the newest
+revision. The leader that serves the repetition waits for those moves to end and answers with the
+units they moved, as `relocated 2 of 2 execution unit(s) onto node 'node-2'`, whichever leader finished
 them; it plans the unit again from the schedule committed by then only when none of them moved. A
 relocation whose plan went stale before its write fails, and you retry the statement. Its plan goes
 stale when the domain's Models, a unit it moves, or a node it moves a unit from or onto changed. A

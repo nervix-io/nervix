@@ -1782,10 +1782,10 @@ test_target = "test:representations"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/models/src/__fuzz__/schedule__tests__bolero_scheduled_units_round_trip_through_current_storage_shape/corpus"
-domain_version = 44
+domain_version = 45
 features = []
 id = "scheduled-units"
-invariant = "The current Models of a domain, including schedulable parametrizer partition units and parametrizer partition epochs, keep every identity, epoch number, count and transition; each committed unit record keeps its generation, placement, Raft owner revision and state lifetime, and the recorded move it takes part in, in either phase, through archive encoding."
+invariant = "The current Models of a domain, including schedulable parametrizer partition units and parametrizer partition epochs, keep every identity, epoch number, count and transition; each committed unit record keeps its generation, placement, Raft owner revision and state lifetime, and the recorded move it takes part in, in either phase, with the revision that began it, through archive encoding."
 manifest = "Cargo.toml"
 max_input_bytes = 128
 package = "nervix-models"
@@ -3567,7 +3567,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__properties__bolero_consensus_state_records_recover_every_stored_value/corpus"
-domain_version = 164
+domain_version = 165
 features = []
 id = "consensus-state-records"
 invariant = "A generated replicated state holding records of every family, including each domain's Models with their parametrizer partition epochs and the record of each of its units with its Raft owner revision, completed transaction drop publications and verdicts that a recorded run is lost, stored by the consensus state writer into a real keyspace, and a second revision stored as the changes from it each recover with complete equality of every record, index and metadata field."
@@ -3582,7 +3582,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__properties__bolero_corrupt_consensus_state_records_fail_typed_or_recover_canonically/corpus"
-domain_version = 164
+domain_version = 165
 features = []
 id = "consensus-state-corruption"
 invariant = "Flipped, truncated, extended, rekeyed, copied, unknown and missing consensus state records free every decoding allocation and either fail recovery with the typed invalid-state failure or recover a state stored under its own canonical keys whose readers' invariants hold and which recovers again unchanged."
@@ -7302,10 +7302,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/domain_change/__fuzz__/domain_change__tests__bolero_recorded_moves_keep_one_owner_and_end_exactly_once/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "recorded-moves"
-invariant = "Through any sequence of begins, switches, ends decided in either phase and leader changes, a relay always has exactly one owner, which only the switch of its recorded move changes and only to that move's destination; a move is recorded from its begin until its end and never after; a move ends exactly once; and a step a superseded leadership sends never applies."
+invariant = "Through any sequence of begins, switches, ends decided in either phase and leader changes, a relay always has exactly one owner, which only the switch of its recorded move changes and only to that move's destination; a move is recorded from its begin until its end and never after, keeping the revision that began it in either phase; a move ends exactly once; and a step a superseded leadership sends never applies."
 manifest = "Cargo.toml"
 max_input_bytes = 64
 package = "nervix-consensus"

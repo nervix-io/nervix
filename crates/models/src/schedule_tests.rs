@@ -773,6 +773,7 @@ fn a_move_record_finds_a_nodes_units_by_key() {
     let record = |units: &[NodeUnitRef]| MoveRecord {
         domain: domain("tenant"),
         phase: MovePhase::Preparing,
+        begun_at: 1,
         units: units
             .iter()
             .map(|unit| (unit.clone(), unit_move.clone()))

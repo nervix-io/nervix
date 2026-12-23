@@ -23,7 +23,8 @@ use nervix_interconnect::{EntityDrainRequest, EntityDrainStep, EntityGatePurpose
 use nervix_model_harness::shuttle::{check_pct, check_random};
 use nervix_models::{
     AckMode, ClusterNodeName, CoordinationIdentity, DomainName, DomainNodeRef, DomainNodeUnitRef,
-    EntityGateTargets, ModelKind, ModelName, NodeRef, NodeUnitRef, ParseAsType, RelayName, Unit,
+    EntityGateTargets, GateOperation, ModelKind, ModelName, MoveId, MoveStep, NodeRef, NodeUnitRef,
+    ParseAsType, RelayName, Unit,
 };
 use nervix_primitives::{
     collections::DashMap,
@@ -694,7 +695,7 @@ fn one_engagement_wakes_every_waiter_and_is_taken_once(deadline: Instant) {
         let engagement = nervix_primitives::task::spawn(async move {
             nervix_primitives::task::yield_now().await;
             engaging.complete(EntityAlterHold {
-                coordination: coordination(),
+                held_for: coordination(),
                 gates: engage(
                     std::slice::from_ref(&engaged_gate),
                     "shuttle engagement",
@@ -927,7 +928,7 @@ fn releasing_an_ownership_handoff_wakes_every_frozen_waiter(deadline: Instant) {
                 &releasing_entities,
                 &releasing_domain,
                 EntityAlterHold {
-                    coordination: coordination(),
+                    held_for: coordination(),
                     gates: engage(
                         std::slice::from_ref(&released_gate),
                         "shuttle ownership handoff",
@@ -1003,7 +1004,7 @@ fn observing_an_ownership_handoff_freeze_never_misses_its_release() {
                 &releasing_entities,
                 &domain,
                 EntityAlterHold {
-                    coordination: coordination(),
+                    held_for: coordination(),
                     gates: EntityGateHold {
                         gates: Vec::new(),
                         branch_gates: Vec::new(),
@@ -1595,7 +1596,7 @@ fn held_drain(
         deadline,
     ));
     operation.complete(EntityAlterHold {
-        coordination: coordination.clone(),
+        held_for: coordination.clone(),
         gates: EntityGateHold {
             gates: Vec::new(),
             branch_gates: Vec::new(),
@@ -1647,7 +1648,7 @@ fn shuttle_a_released_entity_drain_leaves_no_capture_freeze() {
                     .await
             });
             runtime
-                .release_entity_gate_operation(&request.coordination, &domain)
+                .release_entity_gate_operation(&request.operation, &domain)
                 .await
                 .assured("the operation releases the held gate");
             if let Ok(status) = drain.await.assured(CHECK_TASK_JOINS) {

@@ -322,13 +322,19 @@ impl SessionServiceImpl {
         } = handoff;
         // Every hold of the move ends with the move's end: once it is recorded, the release asks
         // each participant to end its hold as soon as it applied the end, which the record alone
-        // would also do. A move whose end is left to the executor keeps its holds until then.
+        // would also do. A move another run already ended, or whose end is left to the executor,
+        // keeps its holds until each participant applies that end: the move finished all the same,
+        // so the command answers with it.
         match self
             .end_recorded_move(&tenure, domain, step.id, MovePhase::Switched)
             .await
         {
             Ok(Some(revision)) => gate.settle_at(revision),
-            Ok(None) => {}
+            Ok(None) => {
+                Self::leave_holds_to_the_move_end(gate, impact);
+                drop(run);
+                return Ok(missing);
+            }
             Err(error) => {
                 debug!(
                     domain = domain.as_str(),
@@ -336,6 +342,9 @@ impl SessionServiceImpl {
                     error = %format_args!("{error:#}"),
                     "the end of a finished move is left to the executor"
                 );
+                Self::leave_holds_to_the_move_end(gate, impact);
+                drop(run);
+                return Ok(missing);
             }
         }
         self.release_cluster_entity_gates_and_wait_recording(gate, impact)
@@ -343,6 +352,23 @@ impl SessionServiceImpl {
             .map_err(|error| OwnershipHandoffError::transport(format!("{error:#}")))?;
         drop(run);
         Ok(missing)
+    }
+
+    /// Gives up `gate`, the hold of a finished move whose end this run did not record: each
+    /// participant ends its hold once it applies the move's end, which another run recorded or the
+    /// executor records, so no release is sent and none is waited for.
+    fn leave_holds_to_the_move_end(
+        gate: ClusterEntityGate,
+        impact: Option<&TransactionStepImpactRecorder>,
+    ) {
+        if let (Some(impact), Some(attempt)) = (impact, gate.impact_attempt()) {
+            impact.uncertain(
+                attempt,
+                nervix_models::ImpactDiagnosticKind::Recovery,
+                "the move's holds end once each participant applies the move's end",
+            );
+        }
+        drop(gate);
     }
 
     /// Reports that `handoff`'s move switched but did not finish within its activation bound,

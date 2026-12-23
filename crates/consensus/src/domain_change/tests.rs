@@ -1950,6 +1950,8 @@ fn bolero_recorded_moves_keep_one_owner_and_end_exactly_once() {
             let mut next_id = 1_u128;
             // The move a requester began, as the requester knows it.
             let mut begun: Option<nervix_models::UnitMove> = None;
+            // The revision whose application began that move, as its record first named it.
+            let mut begun_at: Option<u64> = None;
             let mut ended = BTreeSet::new();
             for byte in bytes {
                 let operation = match byte % 4 {
@@ -1981,6 +1983,7 @@ fn bolero_recorded_moves_keep_one_owner_and_end_exactly_once() {
                         let response = commit(&mut state, &change);
                         if response == ConsensusResponse::Applied {
                             begun = Some(unit_move);
+                            begun_at = None;
                         }
                         response
                     }
@@ -2050,6 +2053,17 @@ fn bolero_recorded_moves_keep_one_owner_and_end_exactly_once() {
                 if let Some(recorded) = &after.moving {
                     assert!(!ended.contains(&recorded.unit_move.id));
                 }
+                // A move keeps the revision that began it in either phase, its switch included, so
+                // a later run that continues it knows where it began.
+                if let Some(recorded) = &after.moving
+                    && let Some(unit_move) = &begun
+                    && recorded.unit_move.id == unit_move.id
+                {
+                    match begun_at {
+                        Some(first) => assert_eq!(recorded.begun_at, first),
+                        None => begun_at = Some(recorded.begun_at),
+                    }
+                }
                 // The index of moving units agrees with every unit's record.
                 assert_eq!(
                     state.schedule.recorded_moves(),
@@ -2060,6 +2074,7 @@ fn bolero_recorded_moves_keep_one_owner_and_end_exactly_once() {
                 {
                     assert!(after.moving.is_none());
                     begun = None;
+                    begun_at = None;
                 }
             }
         });

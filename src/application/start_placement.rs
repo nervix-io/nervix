@@ -32,8 +32,7 @@ use super::{
     command_result::CommandResult,
     model_mutation::command_error,
     ownership_handoff::{
-        MovePlan, MoveWriter, PlannedMoveCommit, mark_complete_ownership_transitions,
-        planned_move_change,
+        MovePlan, MoveWriter, PlannedMoveCommit, command_origin, planned_move_change,
     },
     schedule_planning::DomainSchedulePlanningSnapshot,
     session_service::SessionServiceImpl,
@@ -267,9 +266,15 @@ impl SessionServiceImpl {
         if planned == *current {
             return Ok(StartPlacementMove::Unchanged);
         }
-        mark_complete_ownership_transitions(Some(current), &mut planned);
-        let change = planned_move_change(inputs, &planned);
         let lease = self.inner.consensus.current_domain_mutation(domain).await;
+        self.mark_move_transitions(
+            domain,
+            Some(current),
+            &mut planned,
+            command_origin(lease.as_ref()),
+        )
+        .await;
+        let change = planned_move_change(inputs, &planned);
         let handoff = match self
             .begin_planned_ownership_handoff(
                 domain,

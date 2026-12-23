@@ -241,13 +241,20 @@ pub(in crate::application) enum MoveWriter<'a> {
 impl MovePlan<'_> {
     /// The command that asked for the move, which learns the move's outcome when it ends.
     fn origin(&self) -> Option<nervix_models::CommandExecutionReference> {
-        let MoveWriter::Mutation(Some(mutation)) = self.writer else {
+        let MoveWriter::Mutation(mutation) = self.writer else {
             return None;
         };
-        match mutation.owner() {
-            DomainMutationOwner::Command(reference) => Some(reference.clone()),
-            DomainMutationOwner::Transaction(_) => None,
-        }
+        command_origin(mutation).cloned()
+    }
+}
+
+/// The command whose execution holds `mutation`, when a command does rather than a transaction.
+pub(in crate::application) fn command_origin(
+    mutation: Option<&DomainMutationLease>,
+) -> Option<&nervix_models::CommandExecutionReference> {
+    match mutation?.owner() {
+        DomainMutationOwner::Command(reference) => Some(reference),
+        DomainMutationOwner::Transaction(_) => None,
     }
 }
 
@@ -1048,11 +1055,17 @@ impl PlannedIngestorUnitLayout {
     }
 }
 
+/// The identity of a move no run planned before: a UUID ordered by when it was made.
+pub(in crate::application) fn new_move_id() -> MoveId {
+    MoveId::from_u128(uuid_v7().as_u128())
+}
+
 pub(in crate::application) fn mark_complete_ownership_transitions(
     current: Option<&ScheduledDomain>,
     planned: &mut ScheduledDomain,
+    id: MoveId,
 ) {
-    let transition_id = uuid_v7().to_string();
+    let transition_id = id.transition_id();
     for moved in planned_ownership_moves(current, Some(planned)) {
         planned
             .placement
@@ -1405,7 +1418,8 @@ impl SessionServiceImpl {
     fn move_parts(
         id: MoveId,
         current: &ScheduledDomain,
-        plan: MovePlan<'_>,
+        origin: Option<&nervix_models::CommandExecutionReference>,
+        generation: impl Fn(&NodeUnitRef) -> Option<nervix_models::RecordGeneration>,
         moves: &[PlannedOwnershipMove],
         node_incarnations: &BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
     ) -> Option<MoveParts> {
@@ -1415,7 +1429,7 @@ impl SessionServiceImpl {
                 incarnation: *node_incarnations.get(node)?,
             })
         };
-        let origin = plan.origin();
+        let origin = origin.cloned();
         let mut parts = MoveParts::default();
         for moved in moves {
             let target = NodeUnitRef::new(moved.entity.clone(), moved.unit);
@@ -1424,7 +1438,7 @@ impl SessionServiceImpl {
                 kind: MoveKind::Planned,
                 source: run(&moved.former_owner)?,
                 destination: Some(run(&moved.destination)?),
-                planned_against: plan.change.reads.unit_generation(&target),
+                planned_against: generation(&target),
                 origin: origin.clone(),
             };
             if current.placement.unit(&target).is_some() {
@@ -1444,7 +1458,7 @@ impl SessionServiceImpl {
                         kind: MoveKind::Planned,
                         source: run(owner)?,
                         destination: None,
-                        planned_against: plan.change.reads.unit_generation(&source),
+                        planned_against: generation(&source),
                         origin: origin.clone(),
                     };
                     parts.begun.insert(source, unit_move);
@@ -1452,6 +1466,142 @@ impl SessionServiceImpl {
             }
         }
         Some(parts)
+    }
+
+    /// The revision that began move `id`, when a run continues it: the record holds the move in
+    /// `domain`, not yet switched, with exactly the units `parts` moves, from and to the same runs
+    /// and against the same records. Nothing when the move is not recorded, so the run begins it. A
+    /// recorded move the run plans differently is refused, since its units cannot take part in two
+    /// moves.
+    fn recorded_begin_to_continue(
+        &self,
+        domain: &DomainName,
+        id: MoveId,
+        parts: &MoveParts,
+    ) -> Result<Option<u64>, Report<DomainAlterError>> {
+        let recorded = self.inner.consensus.recorded_moves();
+        let Some(record) = recorded.moves.get(id) else {
+            return Ok(None);
+        };
+        if &record.domain == domain
+            && record.phase == MovePhase::Preparing
+            && record.units == parts.begun
+        {
+            return Ok(Some(record.begun_at));
+        }
+        Err(Report::new(DomainAlterError::EntityGate {
+            domain: domain.clone(),
+            operation: EntityGatePurpose::OwnershipHandoff.operation_name(),
+            reason: format!(
+                "move '{id}' is recorded otherwise than this run plans it, so it cannot continue \
+                 it"
+            ),
+        }))
+    }
+
+    /// Ends, under `tenure`, every move that the command executing under `origin` asked for in
+    /// `domain`, that has not switched and that holds a unit `parts` begins: an earlier run of the
+    /// command left it, and the command's plan no longer continues it.
+    async fn end_moves_the_command_left(
+        &self,
+        domain: &DomainName,
+        tenure: &LeaderTenure,
+        origin: Option<&nervix_models::CommandExecutionReference>,
+        parts: &MoveParts,
+    ) -> Result<(), Report<DomainAlterError>> {
+        let Some(origin) = origin else {
+            return Ok(());
+        };
+        let recorded = self.inner.consensus.recorded_moves();
+        let mut left = Vec::new();
+        for (id, record) in recorded.moves.asked_moves(origin) {
+            if &record.domain != domain || record.phase != MovePhase::Preparing {
+                continue;
+            }
+            let overlaps = parts
+                .begun
+                .keys()
+                .any(|unit| record.units.contains_key(unit));
+            if overlaps {
+                left.push(id);
+            }
+        }
+        for id in left {
+            nervix_primitives::task::consume_budget().await;
+            self.end_recorded_move(tenure, domain, id, MovePhase::Preparing)
+                .await
+                .change_context_lazy(|| DomainAlterError::EntityGate {
+                    domain: domain.clone(),
+                    operation: EntityGatePurpose::OwnershipHandoff.operation_name(),
+                    reason: format!(
+                        "failed to end move '{id}', which an earlier run of the command left"
+                    ),
+                })?;
+        }
+        Ok(())
+    }
+
+    /// The recorded move a run of the command executing under `origin` continues when it plans
+    /// `planned` from `current` in `domain`: one the command asked for that has not switched and
+    /// moves exactly the units this plan moves, from and to the same runs. Its identity names the
+    /// planned ownership transitions, so the switch the run records is that move's.
+    pub(in crate::application) async fn continued_move(
+        &self,
+        domain: &DomainName,
+        current: Option<&ScheduledDomain>,
+        planned: &ScheduledDomain,
+        origin: Option<&nervix_models::CommandExecutionReference>,
+    ) -> Option<MoveId> {
+        let origin = origin?;
+        let current = current?;
+        let moves = planned_ownership_moves(Some(current), Some(planned));
+        if moves.is_empty() {
+            return None;
+        }
+        let recorded = self.inner.consensus.recorded_moves();
+        let asked = recorded.moves.asked_moves(origin);
+        if asked.is_empty() {
+            return None;
+        }
+        let node_incarnations = self.available_node_incarnations().await;
+        for (id, record) in asked {
+            if &record.domain != domain || record.phase != MovePhase::Preparing {
+                continue;
+            }
+            let Some(parts) = Self::move_parts(
+                id,
+                current,
+                Some(origin),
+                |unit| {
+                    let unit_move = record.units.get(unit)?;
+                    unit_move.planned_against
+                },
+                &moves,
+                &node_incarnations,
+            ) else {
+                continue;
+            };
+            if parts.begun == record.units {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    /// Names the ownership transitions `planned` writes for the units it moves from `current` in
+    /// `domain`: after the move a run of `origin`'s command continues, or after a new move.
+    pub(in crate::application) async fn mark_move_transitions(
+        &self,
+        domain: &DomainName,
+        current: Option<&ScheduledDomain>,
+        planned: &mut ScheduledDomain,
+        origin: Option<&nervix_models::CommandExecutionReference>,
+    ) {
+        let id = match self.continued_move(domain, current, planned, origin).await {
+            Some(id) => id,
+            None => new_move_id(),
+        };
+        mark_complete_ownership_transitions(current, planned, id);
     }
 
     /// Records the begin of move `parts`, under `plan`'s mutation and its reads and only while
@@ -1781,8 +1931,15 @@ impl SessionServiceImpl {
                 ),
             }));
         }
-        let Some(parts) = Self::move_parts(move_id, current, plan, &moves, &node_incarnations)
-        else {
+        let origin = plan.origin();
+        let Some(parts) = Self::move_parts(
+            move_id,
+            current,
+            origin.as_ref(),
+            |unit| plan.change.reads.unit_generation(unit),
+            &moves,
+            &node_incarnations,
+        ) else {
             return Err(Report::new(DomainAlterError::EntityGate {
                 domain: domain.clone(),
                 operation: EntityGatePurpose::OwnershipHandoff.operation_name(),
@@ -1799,9 +1956,18 @@ impl SessionServiceImpl {
                 reason: format!("move '{move_id}' already runs on this node"),
             }));
         };
-        let recorded_at = self
-            .record_move_begin(domain, &tenure, plan, &parts)
-            .await?;
+        // A run of the command that asked for a move that has not switched continues it under
+        // this leadership: it names the move's begin in its steps and records no second begin.
+        let recorded_at = match self.recorded_begin_to_continue(domain, move_id, &parts) {
+            Ok(Some(begun_at)) => begun_at,
+            Ok(None) => {
+                self.end_moves_the_command_left(domain, &tenure, origin.as_ref(), &parts)
+                    .await?;
+                self.record_move_begin(domain, &tenure, plan, &parts)
+                    .await?
+            }
+            Err(error) => return Err(error),
+        };
         let step = MoveStep {
             id: move_id,
             leader: tenure.leader_id().clone(),

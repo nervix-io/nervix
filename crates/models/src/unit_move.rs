@@ -210,6 +210,9 @@ impl UnitMove {
 pub struct RecordedMove {
     pub unit_move: UnitMove,
     pub phase: MovePhase,
+    /// The revision whose application began the move. A leadership that continues a move it did
+    /// not begin names it in its steps, so a node answers them once it holds the move's begin.
+    pub begun_at: u64,
 }
 
 /// What one change writes of the move a unit's record holds.
@@ -388,6 +391,8 @@ pub struct RecordedMoves {
 pub struct MoveRecord {
     pub domain: DomainName,
     pub phase: MovePhase,
+    /// The revision whose application began the move.
+    pub begun_at: u64,
     pub units: BTreeMap<NodeUnitRef, UnitMove>,
 }
 
@@ -401,6 +406,13 @@ impl MoveRecord {
             .range(first..)
             .next()
             .is_some_and(|(unit, _)| &unit.node == node)
+    }
+
+    /// The command that asked for this move, when one did. Every unit of a move is written by the
+    /// same change, so they all name the same command.
+    pub fn origin(&self) -> Option<&CommandExecutionReference> {
+        let (_, unit_move) = self.units.first_key_value()?;
+        unit_move.origin.as_ref()
     }
 
     /// The nodes this move places its units on. A unit its switch takes away has none.
@@ -417,7 +429,7 @@ impl MoveRecord {
 
 impl RecordedMoves {
     /// Adds what the record of `unit` in `domain` holds of the move it takes part in. The units of
-    /// one move switch in one write, so they share its phase.
+    /// one move begin and switch in one write each, so they share its phase and its begin.
     pub fn insert(&mut self, domain: &DomainName, unit: &NodeUnitRef, recorded: &RecordedMove) {
         let id = recorded.unit_move.id;
         self.by_domain.entry(domain.clone()).or_default().insert(id);
@@ -438,6 +450,7 @@ impl RecordedMoves {
                     MoveRecord {
                         domain: domain.clone(),
                         phase: recorded.phase,
+                        begun_at: recorded.begun_at,
                         units,
                     },
                 );
@@ -463,6 +476,21 @@ impl RecordedMoves {
     /// Whether a move the command executing under `origin` asked for is recorded.
     pub fn asked_by(&self, origin: &CommandExecutionReference) -> bool {
         self.by_origin.contains_key(origin)
+    }
+
+    /// Every recorded move the command executing under `origin` asked for, in the order of their
+    /// identities.
+    pub fn asked_moves(&self, origin: &CommandExecutionReference) -> Vec<(MoveId, &MoveRecord)> {
+        let mut asked = Vec::new();
+        let Some(ids) = self.by_origin.get(origin) else {
+            return asked;
+        };
+        for id in ids {
+            if let Some(record) = self.moves.get(id) {
+                asked.push((*id, record));
+            }
+        }
+        asked
     }
 
     /// Every recorded move, in the order of their identities.

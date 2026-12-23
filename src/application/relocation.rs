@@ -15,13 +15,11 @@ use std::collections::BTreeSet;
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_consensus::{
-    ConsensusError, DomainChange, DomainMutationLease, DomainMutationOwner, DomainPlanningInputs,
-};
+use nervix_consensus::{ConsensusError, DomainChange, DomainMutationLease, DomainPlanningInputs};
 use nervix_models::{
-    ClusterNodeName, CommandExecutionReference, DomainName, DomainPlacement, DomainStatus, Model,
-    MoveConclusion, NodeRef, NodeUnitRef, PlacementName, PlacementPolicy, QuiesceLevel, RelayName,
-    Relocation, RelocationPreferenceStrategy, ScheduledDomain, ScheduledNode,
+    ClusterNodeName, DomainName, DomainPlacement, DomainStatus, Model, MoveConclusion, NodeRef,
+    NodeUnitRef, PlacementName, PlacementPolicy, QuiesceLevel, RelayName, Relocation,
+    RelocationPreferenceStrategy, ScheduledDomain, ScheduledNode,
 };
 
 use super::{
@@ -32,8 +30,8 @@ use super::{
     domain_lifecycle::DomainAlterError,
     model_mutation::{command_error, command_ok, quiesce_level_message},
     ownership_handoff::{
-        MovePlan, MoveWriter, PlannedMoveCommit, PlannedOwnershipHandoff,
-        mark_complete_ownership_transitions, planned_move_change,
+        MovePlan, MoveWriter, PlannedMoveCommit, PlannedOwnershipHandoff, command_origin,
+        planned_move_change,
     },
     schedule_planning::DomainSchedulePlanningSnapshot,
     session_service::SessionServiceImpl,
@@ -225,14 +223,17 @@ impl SessionServiceImpl {
         }
 
         // A command a new leader resumes answers with the moves it already made, whichever leader
-        // ended them, and plans again only when none of them switched.
-        let ended = match relocation_origin(mutation) {
+        // finished them, and plans again only when none of them switched: a move of its that has
+        // not switched is continued by this run when it plans the same move.
+        let ended = match command_origin(mutation) {
             Some(origin) => self.ended_moves_of(origin).await,
             None => Vec::new(),
         };
         // A move recorded later for a unit waits for an earlier one to end: a move a run of an
-        // earlier command left is ended or finished by the executor.
-        self.wait_for_domain_moves_to_end(domain).await;
+        // earlier command left is ended or finished by the executor, and one this command left
+        // that has not switched is this run's to continue or end.
+        self.wait_for_domain_moves_to_end(domain, command_origin(mutation))
+            .await;
         let plan = match self.plan_relocation(domain, &relocation).await {
             Ok(plan) => plan,
             Err(error) => return command_error(format!("{error:#}")),
@@ -264,7 +265,13 @@ impl SessionServiceImpl {
             .runtime
             .pause_relocation_publication_if_armed(domain)
             .await;
-        mark_complete_ownership_transitions(plan.inputs.scheduled(), &mut planned_schedule);
+        self.mark_move_transitions(
+            domain,
+            plan.inputs.scheduled(),
+            &mut planned_schedule,
+            command_origin(mutation),
+        )
+        .await;
         let change = planned_move_change(&plan.inputs, &planned_schedule);
         if let Err(error) = self.validate_domain_reads(&change.reads) {
             return command_error(format!(
@@ -883,14 +890,6 @@ fn relocation_member_owner<'a>(
 
 fn relay_without_materialized_state(node: &ScheduledNode) -> bool {
     matches!(node.config.as_ref(), Model::Relay(relay) if relay.materialized_state.is_none())
-}
-
-/// The command a relocation runs as, whose moves learn what they made when they end.
-fn relocation_origin(mutation: Option<&DomainMutationLease>) -> Option<&CommandExecutionReference> {
-    match mutation?.owner() {
-        DomainMutationOwner::Command(reference) => Some(reference),
-        DomainMutationOwner::Transaction(_) => None,
-    }
 }
 
 fn format_node_list(nodes: &[ClusterNodeName]) -> String {

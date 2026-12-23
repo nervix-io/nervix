@@ -45,8 +45,8 @@ use super::{
     model_mutation::{command_error, command_ok, quiesce_level_message},
     ownership_handoff::{
         AssignmentRelocation, DrainMove, MovePlan, MoveWriter, PlannedMoveCommit,
-        PlannedOwnershipHandoff, format_planned_ownership_move,
-        mark_complete_ownership_transitions, planned_move_change, planned_ownership_moves,
+        PlannedOwnershipHandoff, command_origin, format_planned_ownership_move,
+        planned_move_change, planned_ownership_moves,
     },
     placement_groups::PlacementGroupIndex,
     schedule_planning::{DomainSchedulePlanningSnapshot, SchedulePlanningStale},
@@ -1201,7 +1201,13 @@ impl SessionServiceImpl {
                     continue;
                 };
                 let unit_key = (domain.clone(), drain_move.label.clone());
-                mark_complete_ownership_transitions(Some(current_domain), &mut next);
+                self.mark_move_transitions(
+                    &domain,
+                    Some(current_domain),
+                    &mut next,
+                    command_origin(domain_mutation.as_ref()),
+                )
+                .await;
                 let planned_moves = planned_ownership_moves(Some(current_domain), Some(&next));
                 let change = planned_move_change(&inputs, &next);
                 if let Err(error) = self.validate_domain_reads(&change.reads) {

@@ -477,13 +477,15 @@ impl SessionServiceImpl {
 
     /// Takes over every move the cluster records that no run of this node carries, while this node
     /// leads: a move that switched is finished, and one that did not is ended without switching, so
-    /// its source keeps its units and every copy of it goes. A takeover that fails is tried again
-    /// once an input that can clear its failure changes. The executor reads the record again when
-    /// it changes, when a run ends and when leadership changes, which is how this node finds the
-    /// moves it has to take over once it starts to lead.
+    /// its source keeps its units and every copy of it goes, unless the command that asked for it
+    /// still applies, whose resumed run continues it. A takeover that fails is tried again once an
+    /// input that can clear its failure changes. The executor reads the record again when it
+    /// changes, when a run ends, when leadership changes and when a command execution changes,
+    /// which is how this node finds the moves it has to take over once it starts to lead.
     pub(in crate::application) async fn run_recorded_move_executor(&self) {
         let mut schedule = self.inner.consensus.subscribe_schedule();
         let mut topology = self.inner.consensus.subscribe_topology();
+        let mut commands = self.inner.consensus.subscribe_command_executions();
         loop {
             nervix_primitives::task::consume_budget().await;
             if self.inner.drain_support_shutdown.is_cancelled() {
@@ -495,10 +497,14 @@ impl SessionServiceImpl {
             let mut run_ended = std::pin::pin!(run_ended);
             run_ended.as_mut().enable();
             drop(schedule.borrow_and_update());
+            drop(commands.borrow_and_update());
             if let Some(tenure) = self.caught_up_leading_tenure().await {
                 let recorded = self.inner.consensus.recorded_moves();
                 for (id, record) in recorded.moves.iter() {
                     nervix_primitives::task::consume_budget().await;
+                    if self.continued_by_its_command(record).await {
+                        continue;
+                    }
                     let Some(run) = self.begin_move_run(*id) else {
                         continue;
                     };
@@ -525,14 +531,39 @@ impl SessionServiceImpl {
                         return;
                     }
                 }
+                changed = commands.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
             }
         }
     }
 
+    /// Whether `record` is a move the command that asked for it continues: one that has not
+    /// switched, of a command that still applies. The leader resumes such a command, and its run
+    /// takes the move up under the leader's own leadership, so no lagging node holds up an end and
+    /// a new begin. A move whose command ended is ended by the executor.
+    async fn continued_by_its_command(&self, record: &nervix_models::MoveRecord) -> bool {
+        if record.phase != MovePhase::Preparing {
+            return false;
+        }
+        let Some(origin) = record.origin() else {
+            return false;
+        };
+        let execution = self.inner.consensus.current_command_execution(origin).await;
+        execution.is_some_and(|execution| execution.is_applying())
+    }
+
     /// Waits until no unit of `domain` takes part in a recorded move, or until this node stops: a
     /// move recorded later for a unit waits for the earlier one to end, which the run that carries
-    /// it or the executor brings about.
-    pub(in crate::application) async fn wait_for_domain_moves_to_end(&self, domain: &DomainName) {
+    /// it or the executor brings about. A move that has not switched and that `origin` asked for is
+    /// left out: the run of `origin`'s command waiting here continues or ends it itself.
+    pub(in crate::application) async fn wait_for_domain_moves_to_end(
+        &self,
+        domain: &DomainName,
+        origin: Option<&nervix_models::CommandExecutionReference>,
+    ) {
         let mut schedule = self.inner.consensus.subscribe_schedule();
         loop {
             nervix_primitives::task::consume_budget().await;
@@ -540,7 +571,7 @@ impl SessionServiceImpl {
             // wait below.
             drop(schedule.borrow_and_update());
             let recorded = self.inner.consensus.recorded_moves();
-            if !recorded.moves.moves_domain(domain) {
+            if !Self::waits_for_a_domain_move(&recorded.moves, domain, origin) {
                 return;
             }
             nervix_primitives::select! {
@@ -552,6 +583,29 @@ impl SessionServiceImpl {
                 }
             }
         }
+    }
+
+    /// Whether `recorded` holds a move of `domain` that a run of `origin`'s command waits for.
+    fn waits_for_a_domain_move(
+        recorded: &nervix_models::RecordedMoves,
+        domain: &DomainName,
+        origin: Option<&nervix_models::CommandExecutionReference>,
+    ) -> bool {
+        if !recorded.moves_domain(domain) {
+            return false;
+        }
+        for (_, record) in recorded.iter() {
+            if &record.domain != domain {
+                continue;
+            }
+            let continued = record.phase == MovePhase::Preparing
+                && origin.is_some()
+                && record.origin() == origin;
+            if !continued {
+                return true;
+            }
+        }
+        false
     }
 
     /// Finishes or ends move `id`, which no run of this node carried, under `tenure`. A takeover
@@ -703,9 +757,9 @@ impl SessionServiceImpl {
         }
     }
 
-    /// What the moves the command executing under `origin` asked for left it, once none of them is
-    /// still recorded: a move one of its runs left is ended or finished by the executor, and the
-    /// command answers with what it made.
+    /// What the moves the command executing under `origin` asked for made, once none of them is
+    /// recorded switched: the executor finishes a move that switched. A move that has not switched
+    /// is left to the run of the command that waits here, which continues it.
     pub(in crate::application) async fn ended_moves_of(
         &self,
         origin: &nervix_models::CommandExecutionReference,
@@ -717,7 +771,7 @@ impl SessionServiceImpl {
             // wait below.
             drop(schedule.borrow_and_update());
             let recorded = self.inner.consensus.recorded_moves();
-            if !recorded.moves.asked_by(origin) {
+            if !Self::asked_a_switched_move(&recorded.moves, origin) {
                 return self.inner.consensus.ended_moves(origin);
             }
             nervix_primitives::select! {
@@ -731,6 +785,20 @@ impl SessionServiceImpl {
                 }
             }
         }
+    }
+
+    /// Whether `recorded` holds a switched move that the command executing under `origin` asked
+    /// for.
+    fn asked_a_switched_move(
+        recorded: &nervix_models::RecordedMoves,
+        origin: &nervix_models::CommandExecutionReference,
+    ) -> bool {
+        for (_, record) in recorded.asked_moves(origin) {
+            if record.phase == MovePhase::Switched {
+                return true;
+            }
+        }
+        false
     }
 
     /// Refuses `step` unless this node's applied record holds its move in `domain`, for a unit of

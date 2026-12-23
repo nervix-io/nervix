@@ -1199,15 +1199,9 @@ impl Runtime {
                 // only once it applied the begin of the step's move, which came after the end of
                 // any earlier move of the unit. A copy of another move is therefore one whose move
                 // ended, which the end's application discards, and the new move's copy replaces it.
-                // A different copy for the same move is refused.
-                if existing.move_id == replacement.move_id {
-                    return Err(OwnershipHandoffError::participant(format!(
-                        "{} '{}' already has a different ownership handoff preparation",
-                        entity.kind.as_str(),
-                        entity.identifier.as_str()
-                    )));
-                }
-
+                // A different copy for the same move comes from a later leadership that continues
+                // the move, since this node refuses the steps of a leadership it knows to be over,
+                // so it replaces the copy an earlier leadership prepared.
                 if let Some(store) = self.inner.state_store.as_ref() {
                     let replaced_transition = RuntimeStateHandoffTransition {
                         move_id: existing.move_id,

@@ -188,11 +188,6 @@ impl Runtime {
         digests
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one committed state carries each of these inputs, and the caller holds them \
-                  apart"
-    )]
     pub(crate) async fn apply_planned_cluster_state(
         &self,
         local_node_id: &ClusterNodeName,

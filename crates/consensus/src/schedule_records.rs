@@ -385,7 +385,7 @@ impl ScheduleRecords {
             }
         }
         for (unit, write) in &writes.moves {
-            written.write_move(self, domain, unit, write)?;
+            written.write_move(self, domain, unit, write, raft_revision)?;
         }
         match &writes.models {
             // The Models still schedule the node of every unit this change leaves alone.
@@ -456,16 +456,18 @@ impl ScheduleRecords {
         self.put_unit(domain, unit.clone(), record);
     }
 
-    /// Whether a unit of `domain` holds move `id` in `phase`.
-    fn holds_move(&self, domain: &DomainName, id: MoveId, phase: MovePhase) -> bool {
-        let Some(moving) = self.moves.get(&id) else {
-            return false;
-        };
-        moving.domain == *domain
-            && moving
-                .units
-                .values()
-                .any(|recorded| recorded.phase == phase)
+    /// The revision that began move `id` in `domain`, while a unit of `domain` holds it preparing.
+    fn preparing_move_begun_at(&self, domain: &DomainName, id: MoveId) -> Option<u64> {
+        let moving = self.moves.get(&id)?;
+        if moving.domain != *domain {
+            return None;
+        }
+        for recorded in moving.units.values() {
+            if recorded.phase == MovePhase::Preparing {
+                return Some(recorded.begun_at);
+            }
+        }
+        None
     }
 
     /// Makes `write` of the move `unit` takes part in, to these records as the change's unit writes
@@ -485,6 +487,7 @@ impl ScheduleRecords {
         domain: &DomainName,
         unit: &NodeUnitRef,
         write: &MoveWrite,
+        raft_revision: u64,
     ) -> Result<(), Report<DomainWriteError>> {
         let Some(record) = self.unit(domain, unit) else {
             return Err(Report::new(DomainWriteError::MoveOfUnrecordedUnit {
@@ -505,26 +508,30 @@ impl ScheduleRecords {
                 Some(RecordedMove {
                     unit_move: (**unit_move).clone(),
                     phase: MovePhase::Preparing,
+                    begun_at: raft_revision,
                 })
             }
             MoveWrite::Switch(unit_move) => {
-                let preparing = match &record.moving {
-                    Some(recorded) => {
-                        recorded.unit_move.id == unit_move.id
-                            && recorded.phase == MovePhase::Preparing
+                let begun_at = match &record.moving {
+                    Some(recorded)
+                        if recorded.unit_move.id == unit_move.id
+                            && recorded.phase == MovePhase::Preparing =>
+                    {
+                        Some(recorded.begun_at)
                     }
-                    None => {
-                        preceding.unit(domain, unit).is_none()
-                            && preceding.holds_move(domain, unit_move.id, MovePhase::Preparing)
+                    Some(_) => None,
+                    None if preceding.unit(domain, unit).is_none() => {
+                        preceding.preparing_move_begun_at(domain, unit_move.id)
                     }
+                    None => None,
                 };
-                if !preparing {
+                let Some(begun_at) = begun_at else {
                     return Err(Report::new(DomainWriteError::MoveNotPreparing {
                         domain: domain.clone(),
                         unit: unit.clone(),
                         id: unit_move.id,
                     }));
-                }
+                };
                 if !unit_move.places_on_destination(&record.actual) {
                     return Err(Report::new(DomainWriteError::SwitchOffDestination {
                         domain: domain.clone(),
@@ -535,6 +542,7 @@ impl ScheduleRecords {
                 Some(RecordedMove {
                     unit_move: (**unit_move).clone(),
                     phase: MovePhase::Switched,
+                    begun_at,
                 })
             }
             MoveWrite::End { id, from } => match &record.moving {

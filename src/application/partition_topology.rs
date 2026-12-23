@@ -47,7 +47,7 @@ use super::{
     background_task::BackgroundTask,
     entity_gate::{ClusterEntityGate, ClusterEntityGateScope, EntityGateParticipants, GateHolder},
     ownership_handoff::{
-        MovePlan, MoveWriter, PlannedMoveCommit, mark_complete_ownership_transitions,
+        MovePlan, MoveWriter, PlannedMoveCommit, mark_complete_ownership_transitions, new_move_id,
         planned_move_change,
     },
     schedule_planning::DomainSchedulePlanningSnapshot,
@@ -334,7 +334,7 @@ impl SessionServiceImpl {
         let context = || ObservationError::Publication {
             domain: domain.clone(),
         };
-        mark_complete_ownership_transitions(Some(existing), &mut next);
+        mark_complete_ownership_transitions(Some(existing), &mut next, new_move_id());
         let change = planned_move_change(inputs, &next);
         let gate = self
             .drain_observed_partition_update(&domain, existing, &next)

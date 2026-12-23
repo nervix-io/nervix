@@ -149,6 +149,7 @@ impl EmptyRelayHandoffFixture {
                     origin: None,
                 },
                 phase,
+                begun_at: 1,
             },
         );
         recorded

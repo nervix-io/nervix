@@ -1429,9 +1429,16 @@ steps in its own task, and that run carries the move. Once the run ends without 
 when the requester is cancelled or its write may still be recorded, or once the leadership changes,
 the executor takes the move over: it finishes a move that switched, activating each moved unit on
 its destination and then ending the move, and it ends a move that did not switch, so its source keeps
-its units. No command has to run for a move to continue. The executor reads the record again when
-it changes, when a run ends and when leadership changes, so a node that starts to lead finds the moves
-it has to take over at once. A takeover that fails, as one whose destination cannot run its units
+its units, unless the command that asked for the move still applies. The leader resumes such a
+command, and the run it resumes continues the move under the leader's own leadership when it plans
+the same move: the same units, from the same runs of their owners to the same runs of their
+destinations. Its steps name the revision that began the move, which the record keeps, so it records
+no second begin and a node that has applied the begin answers them, however far behind the newest
+revision it is. A run that plans otherwise ends the move it left and begins a new one, and the
+executor ends a move whose command no longer applies. No command has to run for a switched move to
+finish. The executor reads the record again when it changes, when a run ends, when leadership
+changes and when a command execution changes, so a node that starts to lead finds the moves it has
+to take over at once. A takeover that fails, as one whose destination cannot run its units
 yet does, keeps the move until something that can clear its failure changes, and is then tried
 again: the move's record, leadership or the voters, the cluster's live state, which changes when a
 participant joins, leaves, returns or becomes unavailable and also as members gossip, or a
@@ -1444,12 +1451,13 @@ tried again at once, its next write waiting for room in the log. No timer repeat
 
 Every step a node is asked to take for a move (the gate and its drain, capture, preparation,
 confirmation and activation) names the move, the leadership that runs it and the revision that
-recorded it. A node answers a step only once it has applied that revision and only while its applied
+began it. A node answers a step only once it has applied that revision and only while its applied
 record holds the move, and refuses a step from a leadership it knows to be over. Each node keeps what
 a move left on it by the record alone:
 
 - A destination keeps the copy it prepared while the move is recorded, across its own restarts and
-  the end of a hold, and activates it when it applies the move's switch. It discards the copy once
+  the end of a hold, and activates it when it applies the move's switch. A leadership that continues
+  the move prepares it again, and its copy replaces the one an earlier leadership prepared. It discards the copy once
   it applies a revision whose record no longer holds the move. An activation step activates
   nothing: it asks whether the destination's application of the switch activated the copy, so the
   destination answers it by the record and the copy it holds, whichever of its runs prepared the
@@ -1465,8 +1473,8 @@ executor then records an explicit reset of every state component of the unit, wh
 command's answer reports, and the destination starts the unit from that reset. A unit never starts
 without its state silently.
 
-A command that a new leader resumes waits until no move it asked for is still recorded, then answers
-with what those moves made, so it answers once whichever leader finished it: a `RELOCATE` answers
+A command that a new leader resumes waits until no move it asked for is still recorded switched,
+continues a move of its that did not switch, and answers with what those moves made, so it answers once whichever leader finished it: a `RELOCATE` answers
 `relocated N of M` with the units its moves switched, and a `DRAIN NODE` lists the units moved
 before the leader change beside the moves its run makes.
 
@@ -1486,9 +1494,10 @@ A leader asks for a hold as soon as it leads, and a participant can learn of tha
 participant that has applied the move's record therefore keeps the engagement waiting until it sees
 the step's leader leading, and refuses it only once the preparation deadline it carries has passed. A
 coordinator whose leadership ends while it still engages participants gives the move up at once,
-which ends the requests that wait for it, and the next leader's executor takes the recorded move
-over. The hold of a later move over a unit lasts beside an earlier move's hold over it until that
-move's end ends it, and a destination's preparation checks only its own move's hold. An operator's
+which ends the requests that wait for it, and the next leader continues the recorded move through
+the resumed run of the command that asked for it, or the executor takes it over. The hold of a
+later move over a unit lasts beside an earlier move's hold over it until that move's end ends it, and
+a destination's preparation checks only its own move's hold. An operator's
 `RELOCATE` that a new leader runs again after an election therefore does not fail because one node
 heard of the election last, or caught up with it last.
 

@@ -45,8 +45,7 @@ use super::{
     entity_drop::dropped_entity_text,
     entity_gate::{ClusterEntityGateScope, EntityGateParticipants, GateHolder},
     ownership_handoff::{
-        MovePlan, MoveWriter, PlannedMoveCommit, mark_complete_ownership_transitions,
-        planned_ownership_moves,
+        MovePlan, MoveWriter, PlannedMoveCommit, command_origin, planned_ownership_moves,
     },
     schedule_planning::DomainSchedulePlanningSnapshot,
     scheduling::ScheduleTransition,
@@ -1209,10 +1208,13 @@ impl SessionServiceImpl {
                         (Some(step), _) => Some(step.change.clone()),
                         (None, Some(plan)) => {
                             if let Some(prepared_schedule) = prepared_schedule.as_mut() {
-                                mark_complete_ownership_transitions(
+                                self.mark_move_transitions(
+                                    &domain,
                                     decision.expected_schedule.as_ref(),
                                     prepared_schedule,
-                                );
+                                    command_origin(domain_mutation.as_ref()),
+                                )
+                                .await;
                             }
                             let change = plan.inputs.model_change(prepared_schedule.as_ref());
                             Some(plan.inputs.depending_on(change, &decision.depends_on))
@@ -1263,10 +1265,13 @@ impl SessionServiceImpl {
                     }
                 };
                 if let Some(prepared_schedule) = prepared.schedule.as_mut() {
-                    mark_complete_ownership_transitions(
+                    self.mark_move_transitions(
+                        &domain,
                         prepared.inputs.scheduled(),
                         prepared_schedule,
-                    );
+                        command_origin(domain_mutation.as_ref()),
+                    )
+                    .await;
                 }
                 ScheduleTransition {
                     expected_schedule: prepared.inputs.scheduled().cloned(),

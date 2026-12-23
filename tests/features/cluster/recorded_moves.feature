@@ -141,11 +141,11 @@ Feature: Recorded moves of runtime units
       key={"tenant":"beta"} | "first_id":"txn-1" | "last_id":"txn-2" | "collected":[100,200]
       """
 
-  # The leader that runs the move stops before the move switches. The next leader ends the move
-  # without switching it: the units stay where they ran, every gate the move closed opens, and the
-  # command's run under the next leader moves them in a move of its own and answers once.
+  # The leader that runs the move stops before the move switches. The command's run under the next
+  # leader continues the move it recorded rather than planning another: it takes the move's holds up
+  # again, switches the units, activates them on their new node, ends the move and answers once.
   @ownership-state-handoff
-  Scenario: A move whose leader stops before it switches is ended by the next leader, which opens its gates, and its command moves the units once and answers once
+  Scenario: A move whose leader stops before it switches is continued by its command under the next leader, which moves the units once and answers once
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
@@ -239,8 +239,8 @@ Feature: Recorded moves of runtime units
     And the move recorded for scheduled "deduplicator" "dedup_txns" on node "node-1" is saved as placeholder "first_move"
     When node "node-3" is stopped
     Then node "node-1" eventually reports a leader other than "node-3"
-    # The next leader ends the move it did not run: nothing is recorded of it any longer, the units
-    # still run on node-1 or the command's later run has already moved them in a move of its own.
+    # The command's run under the next leader continues and ends the move, after which nothing is
+    # recorded of it any longer.
     And within "60s" node "node-1" eventually reports scheduled "deduplicator" "dedup_txns" without "move={{first_move}}"
     And within "60s" node "node-1" eventually reports scheduled "window_processor" "pair_txns" without "move={{first_move}}"
     When node "node-3" is started
@@ -280,12 +280,13 @@ Feature: Recorded moves of runtime units
       """
 
   # The leader that runs the move cannot confirm its lease when it commits the switch, nor when it
-  # ends the move, so its command gives the move up and the executor on the leader takes it over.
-  # The executor's end is refused as well, and the executor proposes it again once a majority has
-  # acknowledged the leader since. The command, which stays applying, then moves the units in a move
-  # of its own, and repeating its execution reference answers with that move.
+  # ends the move that did not switch, so the move stays recorded as preparing. Its command stays
+  # applying, and the command's resumed run continues that move rather than planning another: it
+  # switches the units and activates them on their new node. The leader cannot confirm its lease for
+  # that end either, so the executor on the leader ends the switched move once a majority has
+  # acknowledged the leader since. Repeating the command's execution reference answers with the move.
   @ownership-state-handoff
-  Scenario: A move whose ends the leader's unconfirmed lease refuses is ended by the executor on the leader, and its repeated command moves the units once
+  Scenario: A move whose ends the leader's unconfirmed lease refuses is continued by its command and ended by the executor on the leader, and its repeated command moves the units once
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
