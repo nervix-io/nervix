@@ -792,7 +792,9 @@ opentelemetry = "0.31"
 opentelemetry-proto = { version = "0.31", default-features = false }
 opentelemetry_sdk = "0.31"
 ordered-float = "4"
-ort = { version = "2.0.0-rc.15", default-features = false }
+# A session runs through `&self` on ort's main branch (pykeio/ort#685, after 2.0.0-rc.15), so the
+# one session a node loads of a model runs the model for every branch at once.
+ort = { git = "https://github.com/pykeio/ort.git", rev = "bb62cfd0ae37077e1617a7a2ad27ea56e3e9afd5", default-features = false }
 otel-prost = { package = "prost", version = "0.14" }
 parking_lot = "0.12"
 percent-encoding = "2"
