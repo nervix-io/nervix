@@ -186,6 +186,14 @@ impl KafkaAllowanceHold {
 
 /// A consumer whose fetches a hold pauses. The native calls mark each partition they could not
 /// change with an error.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "a source can be held before each of its reads, and every hold pauses and \
+                  resumes its consumer's partitions and pauses what a rebalance assigns in between"
+    )
+)]
 pub(super) trait HeldConsumer {
     /// The context that remembers which partitions the hold in effect paused.
     fn group(&self) -> &KafkaConsumerContext;
