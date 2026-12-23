@@ -55,6 +55,10 @@ pub enum RemoteOperationSubject {
         domain: DomainName,
         unit: NodeUnitRef,
         node: ClusterNodeName,
+        /// The node that answers with this, when it was asked about another unit, which has to take
+        /// a key over from the moving one. It goes on once it knows the moving unit's next owner,
+        /// which can be before or after the node that asked it does.
+        claimant: Option<ClusterNodeName>,
     },
 }
 
@@ -96,12 +100,14 @@ impl RemoteOperationSubject {
         }
     }
 
-    /// The unit `unit` of `domain`, which a planned move is taking away from `node`.
+    /// The unit `unit` of `domain`, which was asked itself, and which a planned move is taking away
+    /// from `node`.
     pub fn moving_unit(domain: &DomainName, unit: NodeUnitRef, node: &ClusterNodeName) -> Self {
         Self::MovingUnit {
             domain: domain.clone(),
             unit,
             node: node.clone(),
+            claimant: None,
         }
     }
 }
@@ -136,7 +142,12 @@ impl fmt::Display for RemoteOperationSubject {
                 "subscription interest of node '{subscriber}' in relay '{relay}' in domain \
                  '{domain}'"
             ),
-            Self::MovingUnit { domain, unit, node } => write!(
+            Self::MovingUnit {
+                domain,
+                unit,
+                node,
+                claimant: _,
+            } => write!(
                 formatter,
                 "{} '{}'{} in domain '{domain}', which is moving away from node '{node}',",
                 unit.node.kind.as_str(),

@@ -1450,7 +1450,7 @@ owner about a branch. The owner keeps its side of the hold itself: it decides ab
 its capture to the end of the hold ([Moving a parametrizer
 partition](data-plane-concurrency.md#moving-a-parametrizer-partition)). A node that waits for that
 end need not take part in the move, so each node counts the holds it releases and tells whoever asks
-([Following Released Holds](interconnect.md#following-released-holds)).
+([Following Handoff Releases](interconnect.md#following-handoff-releases)).
 
 A participant ends a hold that is settled at a revision only once it has applied that revision and
 runs every held unit where the committed schedule places it. Until then its source stays frozen and

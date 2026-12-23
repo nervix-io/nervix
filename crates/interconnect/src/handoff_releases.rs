@@ -1,23 +1,25 @@
-//! The request with which a node learns that another node released the hold of a planned move.
+//! The request with which a node learns that another node did what can end a wait for a planned
+//! move.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The request a node sends to the node whose holds it waits for, and the answer that
-//!   counts the holds the run that answers has released.
+//! - **Owns.** What a node does that can end such a wait, the request that asks a node how often it
+//!   did one of these, and the answer that counts it for the run that answers.
 //! - **Depends on.** The typed request contract and the vocabulary's name for one run of a node.
-//! - **Must not know.** What a hold keeps from working, how a node releases one, or why the asker
-//!   waits.
+//! - **Must not know.** What a hold keeps from working, how a node releases one or installs a
+//!   partition's service, or why the asker waits.
 //!
-//! The addressed node answers at once when its count differs from the one the asker holds, and
-//! otherwise once it releases another hold. An asker follows a node by asking again after every
-//! answer, naming the count it was answered. Every run of a node counts from zero, and whatever an
-//! earlier run held ended with that run. A count therefore names its run, and a node that started
-//! again answers at once, whatever its number is.
+//! A node counts each kind of release on its own, and a request asks for one kind. The addressed
+//! node answers at once when its count differs from the one the asker holds, and otherwise once it
+//! rises. An asker follows a node by asking again after every answer, naming the count it was
+//! answered. Every run of a node counts from zero, and whatever an earlier run held ended with that
+//! run. A count therefore names its run, and a node that started again answers at once, whatever its
+//! number is.
 //!
 //! The request has no deadline of its own: like every typed request it ends with its answer, with
 //! the requester that withdraws it, or when liveness or membership end the peer. A node keeps at
-//! most one such request outstanding to each other node, so the waits hold one shared management
-//! slot per pair of nodes however many of them there are.
+//! most one such request of each kind outstanding to each other node, so the waits hold at most two
+//! shared management slots per pair of nodes however many of them there are.
 
 #![cfg_attr(
     nervix_lint,
@@ -32,7 +34,17 @@ use rkyv::{Archive, Deserialize, Serialize};
 
 use crate::{InterconnectRequest, PoolClass, RequestAnswer, RequestSubquota};
 
-/// How many holds of planned moves one run of a node has released.
+/// What a node does that can end a wait for a planned move.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum HandoffRelease {
+    /// It released the hold of a planned move, so what the hold kept from working goes on there.
+    HoldEnded,
+    /// It installed or withdrew a partition's service. So it may name the next owner of a partition
+    /// that moved, and ask that one from now on.
+    ServicesChanged,
+}
+
+/// How many releases of one kind one run of a node has counted.
 #[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HandoffReleaseCount {
     /// The run that counts, from its start on.
@@ -40,10 +52,13 @@ pub struct HandoffReleaseCount {
     pub released: u64,
 }
 
-/// Asks for the addressed node's count, once that differs from the one the asker holds.
+/// Asks for the addressed node's count of one kind of release, once that differs from the one the
+/// asker holds.
 #[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HandoffReleasesRequest {
-    /// The count the asker holds for the addressed node, absent when it holds none.
+    pub release: HandoffRelease,
+    /// The count of this kind that the asker holds for the addressed node, absent when it holds
+    /// none.
     pub held: Option<HandoffReleaseCount>,
 }
 
@@ -65,6 +80,28 @@ mod tests {
 
     use super::*;
     use crate::RkyvMessage;
+
+    /// One generated question and the count that answers it.
+    #[derive(Debug, Clone, Copy, bolero::TypeGenerator)]
+    struct ExchangeCase {
+        services_changed: bool,
+        held: Option<CountCase>,
+        counted: CountCase,
+    }
+
+    impl ExchangeCase {
+        fn request(self) -> HandoffReleasesRequest {
+            let release = if self.services_changed {
+                HandoffRelease::ServicesChanged
+            } else {
+                HandoffRelease::HoldEnded
+            };
+            HandoffReleasesRequest {
+                release,
+                held: self.held.map(CountCase::count),
+            }
+        }
+    }
 
     /// The numbers one count is built from.
     #[derive(Debug, Clone, Copy, bolero::TypeGenerator)]
@@ -108,12 +145,10 @@ mod tests {
         bolero::check!()
             .with_iterations(128)
             .with_max_len(64)
-            .with_type::<(Option<CountCase>, CountCase)>()
-            .for_each(|(held, counted)| {
-                let request = HandoffReleasesRequest {
-                    held: held.map(CountCase::count),
-                };
-                let answer = counted.count();
+            .with_type::<ExchangeCase>()
+            .for_each(|case| {
+                let request = case.request();
+                let answer = case.counted.count();
                 runtime.block_on(async {
                     let executor = Executor::default();
                     assert_eq!(round_trip(&executor, request).await, request);

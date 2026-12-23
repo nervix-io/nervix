@@ -9,7 +9,7 @@
 //! - **Must not know.** What a hold keeps from working, how a node releases one, or what the asker
 //!   does with an answer.
 
-use nervix_interconnect::{HandoffReleaseCount, HandoffReleasesRequest};
+use nervix_interconnect::{HandoffRelease, HandoffReleaseCount, HandoffReleasesRequest};
 use nervix_primitives::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
@@ -59,15 +59,19 @@ fn serve_releases(
         .assured("the fixture registers its handler once");
 }
 
-/// Asks `server` for its count as a waiting node does, naming the count it holds.
+/// Asks `server` for its count of released holds as a waiting node does, naming the count it holds.
 async fn ask(
     client: &Transport,
     server: &ClusterNodeName,
     held: Option<HandoffReleaseCount>,
 ) -> HandoffReleaseCount {
+    let request = HandoffReleasesRequest {
+        release: HandoffRelease::HoldEnded,
+        held,
+    };
     client
         .retry::<HandoffReleasesRequest>(server)
-        .until_answered(|| client.request(server, HandoffReleasesRequest { held }))
+        .until_answered(|| client.request(server, request))
         .await
         .assured("the server stays a member, so its answer arrives")
 }

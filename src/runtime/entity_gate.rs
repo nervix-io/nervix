@@ -16,6 +16,7 @@
     )
 )]
 
+use nervix_interconnect::HandoffRelease;
 use nervix_primitives::sync::blocking::Mutex;
 
 use super::{handoff_releases::HandoffReleases, *};
@@ -2237,7 +2238,7 @@ impl Runtime {
                 entry.value().remove(coordination);
             }
         }
-        handoff_releases.announce();
+        handoff_releases.announce(HandoffRelease::HoldEnded);
     }
 
     async fn release_entity_alter_hold(

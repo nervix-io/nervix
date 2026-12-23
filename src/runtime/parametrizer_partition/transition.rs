@@ -203,14 +203,8 @@ impl Runtime {
         &self,
         claim: &PartitionClaimSubject,
     ) -> bool {
-        if claim.entity.kind != ModelKind::Parametrizer {
+        let Some(partition) = claim.held_partition() else {
             return false;
-        }
-        let partition = BranchPartitionSubject {
-            domain: claim.domain.clone(),
-            parametrizer: ParametrizerName::from(&claim.entity.identifier),
-            unit: claim.holder,
-            epoch: claim.epoch,
         };
         let Ok(service) = self.branch_partition_service(&partition) else {
             return false;

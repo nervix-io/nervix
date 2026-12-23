@@ -95,7 +95,7 @@ pub use connection::{
     RelayCancellationGuard, RelaySendProgress,
 };
 pub use entropy::TransportEntropy;
-pub use handoff_releases::{HandoffReleaseCount, HandoffReleasesRequest};
+pub use handoff_releases::{HandoffRelease, HandoffReleaseCount, HandoffReleasesRequest};
 pub use health::{
     HealthProbeAnswer, LossRuling, ProbeEvidence, ProbeFinding, ProbeHistory, ProbeStanding,
     RunProbes, RunStanding,

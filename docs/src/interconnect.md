@@ -684,10 +684,11 @@ node learned of each unit's branches and the answer that names the units that ch
 ([Awaited Materialized Units](#awaited-materialized-units)), and the `partition_holdings_awaited`
 request with the holding units it names, what the asking node learned of each unit's holdings and
 its answer ([Awaited Partition Holdings](#awaited-partition-holdings)).
-It also covers the `handoff_releases` request with the count its asker holds and the count that
-answers it, each with the run of the node that counted ([Following Released
-Holds](#following-released-holds)), and the refusal whose subject is a unit that is moving away from
-the node that runs it.
+It also covers the `handoff_releases` request with the release it asks about and the count its asker
+holds, and the count that answers it, each count with the run of the node that counted ([Following
+Handoff Releases](#following-handoff-releases)). It covers the refusal whose subject is a unit that
+is moving away from the node that runs it, with the node that has to claim a key from that unit when
+the question went to another one.
 
 The fingerprint also fences typed PBKDF2-HMAC-SHA-512 credentials in consensus commands and the persisted uniform verification-work count in snapshot metadata. Cost validation occurs during decoding before any authentication work is admitted.
 
@@ -2242,12 +2243,14 @@ ownership-handoff poll interval supplies the retry cadence after an owner become
 An owner whose partition a planned move is taking to another node decides nothing from the copy of
 its registry to the end of the move ([Moving a parametrizer
 partition](data-plane-concurrency.md#moving-a-parametrizer-partition)). It refuses places, activity
-reports and claim steps as not ready, with the moving unit as the subject. The refusal ends the
-request at once, so a move keeps none of the Commands slots that other partitions' requests need.
-The requester holds its record or batch and asks again when its own node installs other partition
-services, or when the refusing node releases the hold of a move ([Following Released
-Holds](#following-released-holds)). Withdrawals, table pages and a follower's progress on a draining
-branch are taken as before, since none of them changes the registry.
+reports and claim steps as not ready, with the moving unit and its node as the subject. The refusal
+ends the request at once, so a move keeps none of the Commands slots that other partitions' requests
+need. A partition whose claim is refused this way refuses the place that needed the key with the
+same subject and adds its own node. The requester holds its record or batch and asks again when its
+own node or that claiming node installs other partition services, or when the moving unit's node
+releases the hold of a move ([Following Handoff Releases](#following-handoff-releases)).
+Withdrawals, table pages and a follower's progress on a draining branch are taken as before, since
+none of them changes the registry.
 
 ## Membership, Consensus, And Bulk Transfer
 
@@ -3272,33 +3275,46 @@ Turmoil scenario `transport::client_endpoints::an_awaited_client_endpoint_is_ans
 holds the request across a partition that liveness closes the connection under, sends it again once
 the link returns, and requires the answer to name exactly the awaited endpoint that started.
 
-## Following Released Holds
+## Following Handoff Releases
 
-Only the nodes that take part in a planned move hear that its hold ended ([The Hold Of A Planned
-Move](./control-plane.md#the-hold-of-a-planned-move)). A move that is given up changes no schedule
-either, so a node outside the move that waits for a unit the hold keeps from answering has to ask
-the node that runs it.
+A question that a planned move keeps from being decided waits until a node does something that
+changes the answer. Two things a node does can, and each is a handoff release:
 
-Each run of a node counts the holds of planned moves it has released, from zero on. The count
-advances once the released units are free again. A waiting node asks for it with one typed
-`handoff_releases` request, in the management class and its shared subquota, which carries the count
-the waiting node holds, or none. The asked node answers with its count as soon as that differs, so
-the first question is answered at once and the next one is held until the node releases a hold.
-Whatever a run held ended with that run, so a count names its run by the node's incarnation. The
-counts of two runs always differ, and a node that runs again answers at once, whether or not either
-run released anything.
+- **It releases the hold of a planned move** (`HoldEnded`). Only the nodes that take part in the
+  move hear that its hold ended ([The Hold Of A Planned
+  Move](./control-plane.md#the-hold-of-a-planned-move)), and a move that is given up changes no
+  schedule either. So a node outside the move that waits for a unit the hold keeps from answering
+  has to ask the node that runs it.
+- **It changes its partition services** (`ServicesChanged`). Every node installs a committed move by
+  itself, one earlier than the other. When one partition has to claim a key from another one, the
+  claiming partition's node asks the next owner only once it has installed that owner. So whoever
+  waits for the key on another node has to ask the claiming node when it did.
 
-The count names no unit. A waiter has an answer before it asks the unit's owner again, and it takes
-every later answer as a reason to ask once more. A release of another move costs it one such
-question.
+Each run of a node counts each of the two, from zero on. A count advances once whoever asks again
+finds the change: the released units are free, or the new service is in its place. A waiting node
+asks for a count with one typed `handoff_releases` request, in the management class and its shared
+subquota, which names the release and carries the count the waiting node holds, or none. The asked
+node answers with its count as soon as that differs, so the first question is answered at once and
+the next one is held until the node does it again. Whatever a run held ended with that run, so a
+count names its run by the node's incarnation. The counts of two runs always differ, and a node that
+runs again answers at once, whether or not either run did anything.
+
+The two have counts of their own because the node a partition leaves does both for one committed
+move, first the change and then the release. Most waiters wait for the release alone, since their
+own node changes its services too. Told of the other node's change as well, they would often ask
+that node again before their own one knows the next owner.
+
+A count names no unit. A waiter has an answer before it repeats its question, and it takes every
+later answer as a reason to ask once more. A release that has to do with another move costs it one
+such question.
 
 The request has no deadline of its own and ends as every typed request does ([Liveness And
 Deadlines](#liveness-and-deadlines)). The waiting node sends it with `Transport::retry`, so a link
 that breaks under it, or a peer that does not serve it yet, has it sent again ([Sending A Request
-Again](#sending-a-request-again)). A node keeps at most one such request outstanding to each node it
-follows, whatever the number of its waiters, and withdraws it with the last of them. When the
-followed node leaves the membership, every wait for it ends, and each waiter finds out from its next
-question who runs the unit now. A node reads its own count without a request.
+Again](#sending-a-request-again)). A node keeps at most one such request outstanding for each of the
+two counts of a node it follows, whatever the number of its waiters, and withdraws it with the last
+of them. When the followed node leaves the membership, every wait for it ends, and each waiter finds
+out from its next question who decides now. A node reads its own counts without a request.
 
 Two Turmoil scenarios carry the question over the member link.
 `transport::handoff_releases::a_release_behind_a_broken_link_is_answered_once_the_link_returns`

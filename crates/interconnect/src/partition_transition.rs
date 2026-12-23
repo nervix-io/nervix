@@ -26,13 +26,15 @@ use std::collections::BTreeSet;
 
 use meticulous::OptionExt as _;
 use nervix_models::{
-    BranchKeyFingerprint, CoordinationIdentity, DomainName, NodeRef, NodeUnitRef, ParametrizerName,
-    PartitionEpochNumber, RemoteRuntimeRecordMetadata, Timestamp, Unit, UnitPartitionCounts,
+    BranchKeyFingerprint, CoordinationIdentity, DomainName, ModelKind, NodeRef, NodeUnitRef,
+    ParametrizerName, PartitionEpochNumber, RemoteRuntimeRecordMetadata, Timestamp, Unit,
+    UnitPartitionCounts,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
 use crate::{
-    InterconnectRequest, PoolClass, RemoteOperationFailure, RequestAnswer, RequestSubquota,
+    BranchPartitionSubject, InterconnectRequest, PoolClass, RemoteOperationFailure, RequestAnswer,
+    RequestSubquota,
     runtime_state::{StatePlacementEnvelope, StateSnapshotEnvelope},
 };
 
@@ -41,13 +43,29 @@ use crate::{
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PartitionClaimSubject {
     pub domain: DomainName,
-    /// The processor or relay whose units the key moves between.
+    /// The parametrizer, processor or relay whose units the key moves between.
     pub entity: NodeRef,
     pub epoch: PartitionEpochNumber,
     /// The unit that may hold the key under the previous count.
     pub holder: Unit,
     /// The unit the current count places the key in.
     pub claimant: Unit,
+}
+
+impl PartitionClaimSubject {
+    /// The partition that may hold the key, when the key's branch moves between the partitions of a
+    /// parametrizer.
+    pub fn held_partition(&self) -> Option<BranchPartitionSubject> {
+        if self.entity.kind != ModelKind::Parametrizer {
+            return None;
+        }
+        Some(BranchPartitionSubject {
+            domain: self.domain.clone(),
+            parametrizer: ParametrizerName::from(&self.entity.identifier),
+            unit: self.holder,
+            epoch: self.epoch,
+        })
+    }
 }
 
 /// One step of a claim. A holder keeps the key's state after releasing it, until the claimant
@@ -153,6 +171,15 @@ pub enum PartitionTransitionRequest {
 impl PartitionTransitionRequest {
     /// The class its answer travels in, whose payload limit bounds a catalog page.
     pub const CLASS: PoolClass = PoolClass::Commands;
+
+    /// The two units the request concerns, whatever it asks the holding one.
+    pub fn subject(&self) -> &PartitionClaimSubject {
+        match self {
+            Self::Locate { subject, .. }
+            | Self::Claim { subject, .. }
+            | Self::CatalogShard { subject, .. } => subject,
+        }
+    }
 }
 
 /// Asks the owner of one parametrizer partition for another. The partition that asks keeps

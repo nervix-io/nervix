@@ -9,7 +9,8 @@
 //!   a claimant sends to the owner of a holding unit (a claim step, a catalog page) and how each
 //!   fails.
 //! - **Depends on.** Branch keys, execution-unit identity, the partition epoch an execution plan
-//!   carries, the installed revision's unit owners and the interconnect claim exchange.
+//!   carries, the installed revision's unit owners, the owners the installed partition services
+//!   name, and the interconnect claim exchange.
 //! - **Must not know.** Plexus text, consensus, transaction planning, how a key's state is stored
 //!   or transferred, or when a transition retires.
 
@@ -672,8 +673,31 @@ impl Runtime {
         placement.primary_node.clone().ok_or_else(unowned)
     }
 
-    /// Sends `request` to the owner of `unit` of `entity`, answering it here when this node owns
-    /// the unit.
+    /// The node whose unit answers a claim about `subject`: the owner of the unit that may hold the
+    /// key.
+    ///
+    /// A partition of a parametrizer is owned by whom this node's service of it names, as for every
+    /// other question about the partition. A planned move installs the service before this node
+    /// turns to any domain's execution, so the claim goes to the partition's next owner while the
+    /// execution still names the one that rests. A node that builds a domain has the services before
+    /// it has an execution.
+    fn claim_holder_owner(
+        &self,
+        subject: &PartitionClaimSubject,
+    ) -> error_stack::Result<ClusterNodeName, PartitionClaimError> {
+        let Some(held) = subject.held_partition() else {
+            return self.partition_unit_owner(&subject.domain, &subject.entity, subject.holder);
+        };
+        self.branch_partition_owner(&held).change_context_lazy(|| {
+            PartitionClaimError::UnitUnowned {
+                entity: subject.entity.clone(),
+                unit: subject.holder,
+            }
+        })
+    }
+
+    /// Sends `request` to the owner of the holding unit its subject names, answering it here when
+    /// this node owns the unit.
     ///
     /// A parametrizer's partition can ask for a placement, which holds a shared stream until the
     /// partition answers it. The holder of a processor's or relay's key can need a shared stream to
@@ -681,12 +705,14 @@ impl Runtime {
     /// share them, a partition could wait for a stream that only its own answer frees.
     async fn send_partition_request(
         &self,
-        domain: &DomainName,
-        entity: &NodeRef,
-        unit: Unit,
         request: PartitionTransitionRequest,
     ) -> error_stack::Result<PartitionTransitionAnswer, PartitionClaimError> {
-        let owner = self.partition_unit_owner(domain, entity, unit)?;
+        let owner = self.claim_holder_owner(request.subject())?;
+        let PartitionClaimSubject {
+            entity,
+            holder: unit,
+            ..
+        } = request.subject().clone();
         let dispatcher = self.inner.remote_dispatcher.load_full().ok_or_else(|| {
             Report::new(PartitionClaimError::Request {
                 entity: entity.clone(),
@@ -747,10 +773,7 @@ impl Runtime {
             key: BranchKey::to_remote_key(&Some(key.clone())),
             step,
         };
-        let answer = self
-            .send_partition_request(&subject.domain, &subject.entity, subject.holder, request)
-            .await?;
-        match answer {
+        match self.send_partition_request(request).await? {
             PartitionTransitionAnswer::Claim(outcome) => Ok(outcome),
             PartitionTransitionAnswer::Located(_) | PartitionTransitionAnswer::CatalogShard(_) => {
                 Err(Report::new(PartitionClaimError::UnexpectedAnswer {
@@ -836,10 +859,7 @@ impl Runtime {
                 },
                 fingerprint: key.fingerprint(),
             };
-            match self
-                .send_partition_request(domain, entity, peer, request)
-                .await?
-            {
+            match self.send_partition_request(request).await? {
                 PartitionTransitionAnswer::Located(Some(location)) => {
                     let candidate = Candidate {
                         unit: peer,
@@ -928,9 +948,7 @@ impl Runtime {
                     },
                     after,
                 };
-                let answer = self
-                    .send_partition_request(domain, entity, peer, request)
-                    .await?;
+                let answer = self.send_partition_request(request).await?;
                 let PartitionTransitionAnswer::CatalogShard(shard) = answer else {
                     return Err(Report::new(PartitionClaimError::UnexpectedAnswer {
                         entity: entity.clone(),

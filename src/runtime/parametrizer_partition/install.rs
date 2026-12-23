@@ -14,6 +14,7 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use error_stack::ResultExt as _;
+use nervix_interconnect::HandoffRelease;
 
 use super::{
     super::{ExecutionBuildError, RuntimeError, schedule_apply::StandingExecution},
@@ -238,15 +239,12 @@ impl Runtime {
         Some(service)
     }
 
-    /// Announces that this node answers for a partition through another service, or no longer does.
+    /// Announces, here and to every node that waits for it, that this node answers for a partition
+    /// through another service, or no longer does.
     fn announce_partition_services(&self) {
         self.inner
-            .parametrizer_partition_installs
-            .send_modify(|installs| {
-                *installs = installs
-                    .checked_add(1)
-                    .assured("a node changes its partition services fewer than 2^64 times");
-            });
+            .handoff_releases
+            .announce(HandoffRelease::ServicesChanged);
     }
 
     fn build_partition_owner(

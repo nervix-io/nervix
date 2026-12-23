@@ -1581,7 +1581,9 @@ impl Runtime {
         }
     }
 
-    fn branch_partition_owner(
+    /// The node that decides about the branches of the partition `subject`, as this node's service
+    /// of it says.
+    pub(super) fn branch_partition_owner(
         &self,
         subject: &BranchPartitionSubject,
     ) -> error_stack::Result<ClusterNodeName, BranchOwnershipError> {
@@ -2001,6 +2003,10 @@ impl Runtime {
 
     /// Asks the partition that holds `key` outside its place to release it to the partition of
     /// `service`. Returns what it released, or nothing when no other partition holds the key.
+    ///
+    /// Only the partition that may hold the key can say that it does not. The schedule keeps it for
+    /// as long as the transition is in force, so while this node cannot name its owner, whoever
+    /// asks for the key is refused and asks again.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -2027,14 +2033,6 @@ impl Runtime {
         let Some(holder) = holder.filter(|holder| *holder != subject.unit) else {
             return Ok(None);
         };
-        if self
-            .partition_unit_owner(&subject.domain, &entity, holder)
-            .is_err()
-        {
-            // A stopped domain can restart with fewer partitions. Its old units were
-            // retired at STOP, so there is no live branch to claim from them.
-            return Ok(None);
-        }
         let claim = service.claim_from(holder);
         let outcome = self
             .request_partition_step(&claim, key, PartitionClaimStep::Release)
@@ -2149,14 +2147,8 @@ impl Runtime {
             domain: subject.domain.clone(),
             entity: subject.entity.clone(),
         };
-        let Some(key) = key else {
+        let (Some(key), Some(partition)) = (key, subject.held_partition()) else {
             return Err(RemoteOperationFailure::rejected(failure_subject));
-        };
-        let partition = BranchPartitionSubject {
-            domain: subject.domain.clone(),
-            parametrizer: ParametrizerName::from(&subject.entity.identifier),
-            unit: subject.holder,
-            epoch: subject.epoch,
         };
         let service = self
             .branch_partition_service(&partition)

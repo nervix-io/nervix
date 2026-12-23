@@ -36,13 +36,17 @@ struct FollowingNode {
 
 impl FollowingNode {
     async fn follow(&self) -> watch::Receiver<u64> {
-        let node = ClusterNodeName::parse("node-2").expect("the check names a valid node");
+        let release = HandoffRelease::HoldEnded;
+        let hold_of_node_2 = FollowedRelease {
+            node: ClusterNodeName::parse("node-2").expect("the check names a valid node"),
+            release,
+        };
         let followed = self.followed.clone();
-        HandoffReleases::follow(&self.follows, &node, move |held| {
+        HandoffReleases::follow(&self.follows, &hold_of_node_2, move |held| {
             let followed = followed.clone();
             async move {
                 let run = ClusterNodeIncarnation::new(1);
-                Ok(followed.count_differing_from(run, held).await)
+                Ok(followed.count_differing_from(release, run, held).await)
             }
         })
         .await
@@ -82,7 +86,7 @@ fn a_release_after_one_waiter_left_and_another_joined() {
                 .await
                 .expect("the followed node answers every question");
             assert_eq!(
-                *joining.followed.released.borrow(),
+                *joining.followed.holds_ended.borrow(),
                 1,
                 "only a release wakes a waiter that holds an answer"
             );
@@ -90,7 +94,7 @@ fn a_release_after_one_waiter_left_and_another_joined() {
         until_answered
             .await
             .expect("the waiter says when it holds an answer");
-        node.followed.announce();
+        node.followed.announce(HandoffRelease::HoldEnded);
         leaving.await.assured(MODEL_TASK_JOINS);
         waiting.await.assured(MODEL_TASK_JOINS);
     });

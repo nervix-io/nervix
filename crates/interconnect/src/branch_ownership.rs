@@ -417,6 +417,16 @@ mod properties {
                         ),
                     )),
                 },
+                BranchOwnershipResponse {
+                    result: Err(RemoteOperationFailure::not_ready(
+                        RemoteOperationSubject::MovingUnit {
+                            domain: self.subject().domain,
+                            unit: self.unit(),
+                            node: ClusterNodeName::parse("node-1").assured("valid node"),
+                            claimant: Some(ClusterNodeName::parse("node-2").assured("valid node")),
+                        },
+                    )),
+                },
             ]
         }
     }

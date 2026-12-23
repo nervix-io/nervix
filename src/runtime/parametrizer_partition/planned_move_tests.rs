@@ -29,7 +29,7 @@ use futures_util::{future::join, poll};
 use nervix_execution::Executor;
 use nervix_interconnect::{
     BranchActivitySource, BranchPlaceMode, BranchPublicationResponse, EntityGatePurpose,
-    OwnershipHandoffSelection, RequestError, Transport,
+    HandoffRelease, OwnershipHandoffSelection, RequestError, Transport,
 };
 use nervix_models::{
     AckMode, ClusterNodeIncarnation, ClusterSchedule, CoordinationIdentity, CreateParametrizer,
@@ -58,8 +58,8 @@ use crate::{
         decode_branch_lru_snapshot,
         processor_branch_task::spawn_processor_node_runtime,
         test_fixtures::{
-            ReleaseQuestions, attach_loopback_cluster_over, connect_transports, domain,
-            junction_branch_template, named, nonzero_capacity, publish_state_identity,
+            FollowedRun, ReleaseQuestions, attach_loopback_cluster_over, connect_transports,
+            domain, junction_branch_template, named, nonzero_capacity, publish_state_identity,
             scheduled_model, scheduled_statement, serve_handoff_releases, test_junction,
             test_schema, unpaced_domain_state,
         },
@@ -876,6 +876,65 @@ impl AskingNode {
             .wait_for(|seen| seen.asked == 2 && seen.open == 1)
             .await
             .expect("node-1 answers questions for as long as the test runs");
+    }
+}
+
+/// The wait of `node-1` for a key of a partition on `node-2`. That partition has to claim the key
+/// from one that rests on `node-3`.
+struct KeyBetweenThreeNodes {
+    claiming: FollowedRun,
+    resting: FollowedRun,
+    wait: PartitionMoveWait,
+}
+
+impl KeyBetweenThreeNodes {
+    async fn start() -> Self {
+        let authority = TestCertificateAuthority::generate();
+        let transport = authority.interconnect("test", &named("node-1")).await;
+        let asking = Runtime::default();
+        attach_loopback_cluster_over(&asking, &named("node-1"), transport.clone()).await;
+        let run = ClusterNodeIncarnation::new(1);
+        let claiming = FollowedRun::start(&authority, &transport, "node-2", run).await;
+        let resting = FollowedRun::start(&authority, &transport, "node-3", run).await;
+
+        let Ok(PartitionMove::Found(watched)) = asking.partition_move(None, Self::refusal()).await
+        else {
+            panic!("a question that meets a move begins to watch it");
+        };
+        let Ok(PartitionMove::Underway(mut wait)) =
+            asking.partition_move(watched, Self::refusal()).await
+        else {
+            panic!("a question that watches the move waits for its end");
+        };
+        // Each node answered the first question at once and holds the second. Only one is open to
+        // each, so nothing else that the node does ends the wait.
+        claiming.until_asked(2, 1).await;
+        resting.until_asked(2, 1).await;
+        assert!(
+            poll!(pin!(wait.ended())).is_pending(),
+            "neither node did anything yet"
+        );
+        Self {
+            claiming,
+            resting,
+            wait,
+        }
+    }
+
+    /// What `node-2` answers about the key while the partition that holds it rests.
+    fn refusal() -> Report<BranchOwnershipError> {
+        let subject = RemoteOperationSubject::MovingUnit {
+            domain: domain("default"),
+            unit: NodeUnitRef::new(
+                NodeRef::new(ModelKind::Parametrizer, named::<ModelName>("by_tenant")),
+                Unit::partition(0),
+            ),
+            node: named("node-3"),
+            claimant: Some(named("node-2")),
+        };
+        Report::new(BranchOwnershipError::Refused(
+            RemoteOperationFailure::not_ready(subject),
+        ))
     }
 }
 
@@ -1826,6 +1885,32 @@ async fn a_key_on_another_node_asks_again_once_the_claiming_node_knows_the_next_
         undecided,
         "the partition that asks for the key begins no other branch of it"
     );
+}
+
+/// Only the claiming node asks the partition that holds a key, so a key that waits on a third node
+/// asks again once the claiming node knows other services, among them the partition's next owner.
+#[nervix_primitives::test]
+async fn a_key_on_a_third_node_asks_again_once_the_claiming_node_changed_its_services() {
+    let mut key = KeyBetweenThreeNodes::start().await;
+    let claiming = &key.claiming.runtime.inner;
+    claiming
+        .handoff_releases
+        .announce(HandoffRelease::ServicesChanged);
+    timeout(WAIT, key.wait.ended())
+        .await
+        .expect("the claiming node can know the next owner now");
+}
+
+/// A move that is given up changes no service anywhere, and only the node whose owner rests releases
+/// the hold of it. A key that waits on a third node asks again then as well.
+#[nervix_primitives::test]
+async fn a_key_on_a_third_node_asks_again_once_the_move_of_its_holder_is_given_up() {
+    let mut key = KeyBetweenThreeNodes::start().await;
+    let resting = &key.resting.runtime.inner;
+    resting.handoff_releases.announce(HandoffRelease::HoldEnded);
+    timeout(WAIT, key.wait.ended())
+        .await
+        .expect("the owner that stays decides again");
 }
 
 /// A node that builds a domain installs its partitions before the domain itself, and answers other

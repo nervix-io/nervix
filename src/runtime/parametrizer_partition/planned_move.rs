@@ -5,8 +5,8 @@
 //! - **Owns.** The copy of a partition's registry that its next owner starts from, the owner's rest
 //!   from that copy to the end of the move, and the wait of a question the resting owner could not
 //!   decide.
-//! - **Depends on.** The freeze the move's hold puts on the partition's unit, and the partition
-//!   services this node installed.
+//! - **Depends on.** The freeze the move's hold puts on the partition's unit, the partition
+//!   services this node installed, and what the nodes count that can end such a wait.
 //! - **Must not know.** Why the partition moves, how the leader of the move drives its steps, or
 //!   what the question carries.
 //!
@@ -24,12 +24,12 @@
 
 use std::ops::{Deref, DerefMut};
 
-use meticulous::ResultExt as _;
-use nervix_interconnect::RetryEnd;
+use nervix_interconnect::{HandoffRelease, RetryEnd};
 use nervix_models::{CoordinationIdentity, NodeUnitRef};
 use nervix_primitives::sync::MutexGuard;
+use nervix_recovery::Discarded as _;
 
-use super::*;
+use super::{super::handoff_releases::FollowedRelease, *};
 
 /// What a question about a partition meets at this node.
 pub(super) enum OwnerReadiness<'service> {
@@ -66,15 +66,31 @@ impl DerefMut for InstalledOwner<'_> {
 }
 
 impl BranchOwnershipError {
-    /// The node whose owner of a partition rested, when that is why it refused.
-    fn resting_node(&self) -> Option<&ClusterNodeName> {
-        if let Self::Refused(RemoteOperationFailure::NotReady {
-            subject: RemoteOperationSubject::MovingUnit { node, .. },
+    /// What another node does that makes the question worth asking again, when it was refused
+    /// because the owner of a partition rested. Any one of these is enough, and so is a change of
+    /// the asker's own partition services.
+    fn awaited_releases(&self) -> Option<Vec<FollowedRelease>> {
+        let Self::Refused(RemoteOperationFailure::NotReady {
+            subject: RemoteOperationSubject::MovingUnit { node, claimant, .. },
         }) = self
-        {
-            return Some(node);
+        else {
+            return None;
+        };
+        let mut awaited = Vec::new();
+        if let Some(claimant) = claimant {
+            // The question goes to the claimant again, which asks the resting owner's partition.
+            // It asks the next owner once it knows that one, which the asker can know long before.
+            awaited.push(FollowedRelease {
+                node: claimant.clone(),
+                release: HandoffRelease::ServicesChanged,
+            });
         }
-        None
+        // A move that is given up changes nothing but this, and only on the node that rests.
+        awaited.push(FollowedRelease {
+            node: node.clone(),
+            release: HandoffRelease::HoldEnded,
+        });
+        Some(awaited)
     }
 
     /// Whether the owner that `failure` kept from answering a question may still answer it: only
@@ -95,8 +111,8 @@ impl BranchOwnershipError {
 /// How an asker stands to the move that kept the owner of a partition from deciding.
 pub(in crate::runtime) enum PartitionMove {
     /// The asker did not watch the move when it asked. The move may have ended since, so the asker
-    /// asks once more. It watches the move from now on, unless this node installed other partition
-    /// services in the meantime: another owner may decide by then.
+    /// asks once more. It watches the move from now on, unless something it waits for happened
+    /// while it began to: the next question may be decided by then.
     Found(Option<PartitionMoveWait>),
     /// The asker watched the move already when it asked, so it waits before it asks again.
     Underway(PartitionMoveWait),
@@ -104,20 +120,18 @@ pub(in crate::runtime) enum PartitionMove {
 
 /// One asker's watch of the move that kept the owner of a partition from deciding.
 pub(in crate::runtime) struct PartitionMoveWait {
-    /// The node whose owner rests.
-    node: ClusterNodeName,
-    /// Every change of the partition services on this node. This node changes the service of the
-    /// partition before it changes anything else for a committed move, whatever then keeps the
-    /// rest waiting, here or on the node the partition leaves.
-    installs: watch::Receiver<u64>,
-    /// Every hold of a planned move that `node` releases, and every new run of it. A move that is
-    /// given up changes nothing else.
-    releases: watch::Receiver<u64>,
+    /// What the asker waits for on other nodes, as the refusal named them.
+    awaited: Vec<FollowedRelease>,
+    /// Each changes once the question is worth asking again. The first one counts the changes of
+    /// this node's own partition services. A node changes the service of a partition before it
+    /// changes anything else for a committed move, whatever then keeps the rest waiting, here or
+    /// on the node the partition leaves. The others follow `awaited`, as far as the asker got.
+    ends: Vec<watch::Receiver<u64>>,
 }
 
 impl PartitionMoveWait {
-    /// Resolves once this node installed other partition services, or the node whose owner rests
-    /// released the hold of a move, whichever is first. The question is then worth asking again.
+    /// Resolves once any of what the asker waits for happened, or can no longer be followed because
+    /// its node left. The next question then finds out where it stands.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -126,22 +140,15 @@ impl PartitionMoveWait {
         )
     )]
     pub(in crate::runtime) async fn ended(&mut self) {
-        nervix_primitives::select! {
-            biased;
-            changed = self.installs.changed() => {
-                changed.assured("the node that waits keeps the sender of its own installs");
-            }
-            released = self.releases.changed() => {
-                if let Err(closed) = released {
-                    // The next question finds out what became of the node.
-                    tracing::debug!(
-                        node = %self.node,
-                        %closed,
-                        "a node that rested for a planned move can no longer be followed"
-                    );
-                }
-            }
+        let mut ends = Vec::with_capacity(self.ends.len());
+        for end in &mut self.ends {
+            ends.push(Box::pin(end.changed()));
         }
+        let (ended, _, _) = futures_util::future::select_all(ends).await;
+        ended.discarded(
+            "a count that closed belongs to a node that can no longer be followed, which ends the \
+             wait as a change of it does",
+        );
     }
 }
 
@@ -161,21 +168,31 @@ impl ParametrizerPartitionService {
         ))
     }
 
-    /// Why this partition could not take a key over from its previous partition. A holder that
-    /// rests while a move takes it away answers for itself, so whoever asked waits for that move.
+    /// Why this partition could not take a key over from its previous partition. When that one
+    /// rests while a move takes it away, whoever asked waits for the move. The answer names this
+    /// node as well, because the next question comes here again, and this node can learn of the
+    /// partition's next owner before or after the one that asks.
     pub(super) fn claim_failure(
         &self,
         error: &Report<PartitionClaimError>,
     ) -> RemoteOperationFailure {
         if let PartitionClaimError::Refused {
             failure:
-                failure @ RemoteOperationFailure::NotReady {
-                    subject: RemoteOperationSubject::MovingUnit { .. },
+                RemoteOperationFailure::NotReady {
+                    subject:
+                        RemoteOperationSubject::MovingUnit {
+                            domain, unit, node, ..
+                        },
                 },
             ..
         } = error.current_context()
         {
-            return failure.clone();
+            return RemoteOperationFailure::not_ready(RemoteOperationSubject::MovingUnit {
+                domain: domain.clone(),
+                unit: unit.clone(),
+                node: node.clone(),
+                claimant: Some(self.scheduled_owner.clone()),
+            });
         }
         RemoteOperationFailure::failed(subject_failure(&self.subject), format!("{error:#}"))
     }
@@ -289,11 +306,11 @@ impl Runtime {
         watched: Option<PartitionMoveWait>,
         refusal: Report<BranchOwnershipError>,
     ) -> error_stack::Result<PartitionMove, BranchOwnershipError> {
-        let Some(node) = refusal.current_context().resting_node().cloned() else {
+        let Some(awaited) = refusal.current_context().awaited_releases() else {
             return Err(refusal);
         };
         if let Some(watched) = watched
-            && watched.node == node
+            && watched.awaited == awaited
         {
             return Ok(PartitionMove::Underway(watched));
         }
@@ -301,25 +318,29 @@ impl Runtime {
             error = %format_args!("{refusal:#}"),
             "a question about a branch waits for a planned move"
         );
-        let mut installs = self.inner.parametrizer_partition_installs.subscribe();
-        // The next question has to come after the resting node's answer, so that a move that keeps
-        // the owner from deciding that one as well changes the answer when it ends.
-        let followed = nervix_primitives::select! {
-            biased;
-            changed = installs.changed() => {
-                changed.assured("the node that waits keeps the sender of its own installs");
-                return Ok(PartitionMove::Found(None));
-            }
-            followed = self.follow_handoff_releases(&node) => followed,
+        let own_services = self
+            .inner
+            .handoff_releases
+            .subscribe(HandoffRelease::ServicesChanged);
+        let mut wait = PartitionMoveWait {
+            awaited: awaited.clone(),
+            ends: vec![own_services],
         };
-        let Some(releases) = followed else {
-            return Err(refusal);
-        };
-        Ok(PartitionMove::Found(Some(PartitionMoveWait {
-            node,
-            installs,
-            releases,
-        })))
+        // The next question has to come after the first answer of every node the asker follows, so
+        // that whatever keeps that one from being decided as well changes a count when it ends.
+        for followed in &awaited {
+            nervix_primitives::task::consume_budget().await;
+            let end = nervix_primitives::select! {
+                biased;
+                () = wait.ended() => return Ok(PartitionMove::Found(None)),
+                end = self.follow_handoff_releases(followed) => end,
+            };
+            let Some(end) = end else {
+                return Err(refusal);
+            };
+            wait.ends.push(end);
+        }
+        Ok(PartitionMove::Found(Some(wait)))
     }
 
     /// Puts one question to the owner of a partition through `ask`, and again after each move that

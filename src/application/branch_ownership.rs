@@ -2,9 +2,10 @@
 //!
 //! Layer: control plane.
 //! - **Owns.** Registration of the interconnect handlers a partition's owner and its followers
-//!   answer, and of the one that answers when this node released the hold of a planned move.
-//! - **Depends on.** The runtime's partition owner, its node's view, its count of released holds
-//!   and the transport's typed requests.
+//!   answer, and of the one that answers when this node did what can end a wait for a planned
+//!   move.
+//! - **Depends on.** The runtime's partition owner, its node's view, its counts of what can end
+//!   such a wait and the transport's typed requests.
 //! - **Must not know.** A branch's key, eviction order or follower state.
 
 #![cfg_attr(
@@ -79,7 +80,7 @@ impl SessionServiceImpl {
                     service
                         .inner
                         .runtime
-                        .handoff_releases_differing_from(run, request.held)
+                        .answer_handoff_releases(run, request)
                         .await
                 }
             })

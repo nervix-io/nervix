@@ -527,8 +527,8 @@ pub(super) fn connect_transports(first: &Transport, second: &Transport) {
     }
 }
 
-/// How often other nodes asked a node which holds of planned moves it released, and how many of
-/// those questions it has yet to answer.
+/// How often other nodes asked a node what it did that can end a wait for a planned move, and how
+/// many of those questions it has yet to answer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct ReleaseQuestions {
     pub(super) asked: u64,
@@ -558,8 +558,8 @@ impl Drop for OpenQuestion {
     }
 }
 
-/// Answers over `transport` how many holds of planned moves `runtime` released in the node's run
-/// `run`, as the application of that node does, and returns what it was asked.
+/// Answers over `transport` how often `runtime` did, in the node's run `run`, what can end a wait
+/// for a planned move, as the application of that node does. Returns what it was asked.
 pub(super) fn serve_handoff_releases(
     runtime: &super::Runtime,
     transport: &Transport,
@@ -573,9 +573,7 @@ pub(super) fn serve_handoff_releases(
                 let runtime = runtime.clone();
                 let question = OpenQuestion::begin(&questions);
                 async move {
-                    let count = runtime
-                        .handoff_releases_differing_from(run, request.held)
-                        .await;
+                    let count = runtime.answer_handoff_releases(run, request).await;
                     drop(question);
                     count
                 }
@@ -583,6 +581,62 @@ pub(super) fn serve_handoff_releases(
         )
         .expect("the handler registers once");
     asked
+}
+
+/// One run of a node that other nodes follow, which answers what it did that can end a wait for a
+/// planned move and nothing else.
+pub(super) struct FollowedRun {
+    pub(super) runtime: Runtime,
+    transport: Transport,
+    /// What this run was asked so far.
+    pub(super) questions: watch::Receiver<ReleaseQuestions>,
+}
+
+impl FollowedRun {
+    /// Starts the run `run` of `node`, which the node of `asker` reaches.
+    pub(super) async fn start(
+        authority: &crate::application::test_fixtures::TestCertificateAuthority,
+        asker: &Transport,
+        node: &str,
+        run: ClusterNodeIncarnation,
+    ) -> Self {
+        let runtime = Runtime::default();
+        let transport = authority.interconnect("test", &named(node)).await;
+        let questions = serve_handoff_releases(&runtime, &transport, run);
+        connect_transports(asker, &transport);
+        Self {
+            runtime,
+            transport,
+            questions,
+        }
+    }
+
+    /// Ends this run as a crash does: nothing it holds is answered.
+    pub(super) async fn crash(&self) {
+        let at_once = nervix_interconnect::ExchangeDeadline::OperationCeiling(
+            nervix_primitives::time::Instant::now(),
+        );
+        self.transport.shutdown(Some(at_once)).await;
+    }
+
+    /// Waits until this run was asked `asked` times and has yet to answer `open` of the questions.
+    pub(super) async fn until_asked(&self, asked: u64, open: u64) {
+        let expected = ReleaseQuestions { asked, open };
+        let mut questions = self.questions.clone();
+        let reached = timeout(
+            Duration::from_secs(30),
+            questions.wait_for(|seen| *seen == expected),
+        )
+        .await
+        .map(|seen| seen.is_ok());
+        assert_eq!(
+            reached.ok(),
+            Some(true),
+            "{} was asked {:?} instead of {expected:?}",
+            self.transport.node_id(),
+            *self.questions.borrow()
+        );
+    }
 }
 
 /// The owner of a partition on another node, which takes every question about its branches and
@@ -685,9 +739,8 @@ impl RestingOwner {
     pub(super) fn is_waited_for(&self) -> bool {
         self.runtime
             .inner
-            .parametrizer_partition_installs
-            .receiver_count()
-            > 0
+            .handoff_releases
+            .is_awaited(nervix_interconnect::HandoffRelease::ServicesChanged)
     }
 
     /// Waits until a question on this node watches for the end of the move.
