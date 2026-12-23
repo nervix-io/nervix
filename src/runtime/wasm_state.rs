@@ -962,7 +962,7 @@ mod tests {
         let runtime = runtime(&directory);
         let mut generations = WasmStateGenerations::first();
         let assignment: SharedStateAssignment =
-            Arc::new(ArcSwapOption::new(Some(assigned(generations.clone()))));
+            Arc::new(ArcSwapOption::from(Some(assigned(generations.clone()))));
         let state = ReplicatedWasmProcessorState::new(placement(), None, assignment.clone());
         state.save(vec![1]);
         assert_eq!(

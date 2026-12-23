@@ -304,7 +304,7 @@ fn a_graceful_end_racing_the_checkpoint_writer() {
                 task: Some(writer),
                 requests: Some(served),
             };
-            stop_processor_snapshot_task(&mut branch.branch, &by_rank(), &mut snapshot).await;
+            stop_processor_snapshot_task(&mut branch.branch, &by_rank(), &mut snapshot, None).await;
             // The rows the branch still holds are refused as the branch is dropped.
         });
         let at_refusal = source.await.assured(MODEL_TASK_JOINS);
