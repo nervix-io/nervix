@@ -1005,8 +1005,8 @@ async fn a_returned_allowance_ends_the_hold_at_its_deadline_and_the_loop_reads()
     let events = observers.events();
     let first_read = events
         .iter()
-        .position(|event| *event == ReadEvent::Took(1))
-        .assured("the loop read the waiting message");
+        .position(|event| *event == ReadEvent::Began)
+        .assured("the loop read once the allowance had room");
     assert!(
         events[..first_read]
             .iter()

@@ -74,17 +74,19 @@ impl IngestorLoopRead {
 
     /// Begins a read unless the ingestor is suspended, and answers whether it began.
     pub(in crate::runtime) fn begin(&mut self) -> bool {
-        self.count();
-        if self.control.should_suspend_intake() {
-            self.end();
-        }
-        self.underway
+        self.begin_unless(IngestorQuiesceControl::should_suspend_intake)
     }
 
     /// Begins a poll unless the ingestor's decision skips its polls, and answers whether it began.
     pub(in crate::runtime) fn begin_poll(&mut self) -> bool {
+        self.begin_unless(IngestorQuiesceControl::should_skip_poll)
+    }
+
+    /// Counts the read before it asks whether the ingestor's decision refuses it. Asked first, a
+    /// suspension could be published and find no read between the two.
+    fn begin_unless(&mut self, refused: fn(&IngestorQuiesceControl) -> bool) -> bool {
         self.count();
-        if self.control.should_skip_poll() {
+        if refused(&self.control) {
             self.end();
         }
         self.underway
@@ -114,3 +116,7 @@ impl Drop for IngestorLoopRead {
         self.end();
     }
 }
+
+#[cfg(all(test, feature = "loom"))]
+#[path = "ingestor_quiesce_reads_loom_models.rs"]
+mod loom_models;

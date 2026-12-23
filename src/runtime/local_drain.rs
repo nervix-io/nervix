@@ -404,6 +404,8 @@ struct OneRelayAndNode {
     relay: DomainNodeRef,
     fanout: RelayConsumerFanout,
     counters: Arc<NodeQuiesceCounters>,
+    /// The node's quiesce control, where the node is an ingestor.
+    ingestor: Option<Arc<IngestorQuiesceControl>>,
 }
 
 #[cfg(all(test, any(feature = "shuttle", feature = "loom")))]
@@ -417,6 +419,16 @@ impl OneRelayAndNode {
             ),
             fanout: RelayConsumerFanout::with_capacity(NonZeroUsize::MIN),
             counters: Arc::new(NodeQuiesceCounters::default()),
+            ingestor: None,
+        }
+    }
+
+    /// The same relay behind an ingestor that reads through `control`.
+    #[cfg(feature = "loom")]
+    fn behind_ingestor(control: Arc<IngestorQuiesceControl>) -> Self {
+        Self {
+            ingestor: Some(control),
+            ..Self::new()
         }
     }
 
@@ -471,7 +483,10 @@ impl LocalDomainDrainSources for OneRelayAndNode {
     }
 
     fn admitting_ingestors(&self) -> usize {
-        0
+        match &self.ingestor {
+            Some(control) if !control.has_stopped_admitting() => 1,
+            Some(_) | None => 0,
+        }
     }
 
     fn active_generators(&self) -> usize {

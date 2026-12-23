@@ -5,7 +5,9 @@
 //!   ingestor in motion for as long as its loop may still hand on what it reads: once the
 //!   operation's drain has found nothing, no row reaches a route any more while the operation lasts,
 //!   however it interleaves with a read, the read's end and its intake. And the invariants that the
-//!   drain learns of the end of that read, and never waits for a read that goes on through a pause.
+//!   drain learns of the end of that read, never waits for a read that goes on through a pause, and
+//!   never misses a row on its way from its read to its ingestor's work; and that a pause which lets
+//!   its unit read on decides on every payload it did not find in the host's hands.
 //! - **Depends on.** The production composition path, broker and paced loops, ingestor host, quiesce
 //!   control, domain cadence, entity gate and drain questions, the composing-node fixture, the
 //!   scripted connectors and Shuttle.
@@ -21,6 +23,10 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use nervix_connector::{
+    IngestMetadataRow, IngestorIntakeMessage, IngestorLoopServices as _, NoIngestHeaders,
+    NoIngestMetadata,
+};
 use nervix_connector_fake::{
     FakeHttpRequest, FakeIngestor, FakeIngestorEntity, FakeKafkaTopic, FakeMessage, FakeMqttTopic,
     FakeNatsSubject, IngestorObservations,
@@ -37,8 +43,11 @@ use shuttle::rand::{Rng as _, thread_rng};
 use super::{
     super::*,
     composition::{BrokerLoop, IngestorComposition, PacedLoop},
-    composition_fixture::{ComposingNode, FakeMode, FakeStartPlan, HostedUnit, message},
+    composition_fixture::{ComposingNode, FakeMode, FakeStartPlan, HostedUnit, message, payload},
+    composition_shuttle_tests::unit_work,
+    connector::RuntimeIngestorHost,
 };
+use crate::runtime::{ingestor_quiesce::IngestorLoopRead, test_fixtures::let_the_raced_work_go_on};
 
 const JOIN: &str = "the unit runs until the check stops it";
 
@@ -48,6 +57,14 @@ const SCHEDULES: usize = 200;
 
 /// How many turns the check gives the node to reach what the check waits for.
 const TURNS: usize = 256;
+
+/// How many schedules of each strategy explore one narrow moment, which only a schedule that lets one
+/// task run through between two adjacent steps of another can tell.
+const NARROW_SCHEDULES: usize = 100;
+
+/// How many rows meet that moment in one schedule, one after another. Composing the node takes most
+/// of a schedule, so this reaches the moment far sooner than as many schedules of one row each.
+const ROWS: u64 = 8;
 
 /// The cadence of a polled unit. Shuttle completes a sleep of less than a year at once, so a unit
 /// that waits for a beat this far away waits until the check holds the domain's clock at that beat.
@@ -117,6 +134,21 @@ impl PlannedOperation {
         &self.unit.entity.domain
     }
 
+    /// The purpose of the gate the operation holds.
+    fn held_gate_purpose(&self) -> EntityGatePurpose {
+        self.operation
+            .gate_purpose()
+            .verified("the caller matched the operations that hold a gate")
+    }
+
+    /// The one unit an entity gate of the operation holds.
+    fn held_unit(&self) -> EntityGateTargets {
+        EntityGateTargets::Units(vec![NodeUnitRef::new(
+            self.unit.entity.node.clone(),
+            self.unit.unit,
+        )])
+    }
+
     /// Holds the unit's intake.
     async fn begin(&self) {
         match self.operation {
@@ -132,10 +164,6 @@ impl PlannedOperation {
     }
 
     async fn hold_gate(&self) {
-        let purpose = self
-            .operation
-            .gate_purpose()
-            .verified("the caller matched the operations that hold a gate");
         let every: DomainClockPeriod = EVERY.parse().assured("a positive fixture duration");
         let deadline = Instant::now()
             .checked_add(every.as_duration())
@@ -146,11 +174,8 @@ impl PlannedOperation {
                 &self.coordination,
                 self.domain(),
                 &[],
-                &EntityGateTargets::Units(vec![NodeUnitRef::new(
-                    self.unit.entity.node.clone(),
-                    self.unit.unit,
-                )]),
-                purpose,
+                &self.held_unit(),
+                self.held_gate_purpose(),
                 EntityGateLease {
                     deadline,
                     reason: "the check holds the unit",
@@ -214,6 +239,29 @@ impl PlannedOperation {
                     .await
                     .assured("the check holds the gate until its drain ended");
                 unit.drain_answered(settled.is_drained());
+            }
+        }
+    }
+
+    /// Whether one look at the node finds nothing the operation's drain waits for. The drain above
+    /// takes this look each time something of what it waits for changed.
+    fn finds_nothing(&self) -> bool {
+        let domain = self.domain();
+        match self.operation {
+            Operation::Stop | Operation::Shutdown => {
+                !self.runtime.observe_stopping_domain(domain).moving()
+            }
+            Operation::Rebuild => self.runtime.domain_drain_status(domain).is_drained(),
+            Operation::Backup => {
+                let status = self.runtime.local_domain_drain_status(domain);
+                !status.holds_admitted_work()
+            }
+            Operation::Alteration | Operation::Move => {
+                let purpose = self.held_gate_purpose();
+                let status =
+                    self.runtime
+                        .entity_drain_status(domain, &[], &self.held_unit(), purpose);
+                status.is_drained()
             }
         }
     }
@@ -521,6 +569,123 @@ fn a_drain_meets_a_reading_unit<P>(
     });
 }
 
+/// Rows leave their reads for their ingestor's work while `operation` looks at the node, again and
+/// again.
+///
+/// The production loops count a row among their unit's work before they end the read that returned
+/// it, which the other checks of this module hold them to. So the row always shows in one of the
+/// two, and a look that finds neither asked for the work before it asked for the reads.
+fn an_operation_looks_for_rows_leaving_their_reads(operation: Operation) {
+    shuttle::future::block_on(async move {
+        let node = ComposingNode::resolving().await;
+        let quiesce = node.quiesce(IngestQuiesceMode::Suspend);
+        let (_transport, receiver) = mpsc::channel(1);
+        let plan = broker_unit::<FakeKafkaTopic>(FakeIngestor::new(receiver));
+        let start = node.compose(plan).await;
+        node.run(&start);
+        node.register_quiesce(&quiesce);
+        let work = unit_work(&node);
+        let planned = PlannedOperation::on(&node, operation);
+        planned.begin().await;
+
+        let mut read = IngestorLoopRead::none_underway(quiesce);
+        for _ in 0..ROWS {
+            nervix_primitives::task::consume_budget().await;
+            // The read began before the operation did, which the read's count alone can tell.
+            read.count();
+            let work = work.clone();
+            let leaving = nervix_primitives::task::spawn(async move {
+                let in_hand = NodeQuiesceWorkGuard::begin(work);
+                read.end();
+                (read, in_hand)
+            });
+            while !leaving.is_finished() {
+                nervix_primitives::task::consume_budget().await;
+                assert!(
+                    !planned.finds_nothing(),
+                    "the {operation:?} missed a row on its way from its read to its ingestor's \
+                     work"
+                );
+            }
+            let (ended, in_hand) = leaving.await.assured("the row only leaves its read");
+            read = ended;
+            drop(in_hand);
+        }
+        assert!(
+            planned.finds_nothing(),
+            "nothing of the {ROWS} rows is left once the ingestor is done with them"
+        );
+    });
+}
+
+/// Payloads enter the host of a unit that reads on through its pauses, each while a pause begins.
+///
+/// No drain waits for what such a unit reads, so only the count of what its host has in hand can
+/// keep a drain of the pause waiting for a payload the host took in before it. The host counts a
+/// payload before it looks at the decision it takes the payload in under. So once a look at the
+/// paused unit has found nothing in hand, the pause decides on the payload, and no row of it reaches
+/// the route.
+fn a_pause_meets_payloads_entering_the_host<P>(mode: FakeMode, plan: fn(FakeIngestor) -> P)
+where
+    P: IngestorComposition,
+{
+    shuttle::future::block_on(async move {
+        let mut node = ComposingNode::resolving().await;
+        let quiesce = node.quiesce(Intake::Retaining.quiesce_mode());
+        let (_transport, receiver) = mpsc::channel(1);
+        let (_shutdown, shutdown_rx) = watch::channel(false);
+        let start = node.compose(plan(FakeIngestor::new(receiver))).await;
+        let HostedUnit { mut host, .. } = node.host::<P>(start, quiesce.clone(), shutdown_rx);
+        let work = unit_work(&node);
+
+        let mut delivered = Vec::new();
+        for value in 1..=ROWS {
+            nervix_primitives::task::consume_budget().await;
+            let entering = nervix_primitives::task::spawn(async move {
+                take_in(&mut host, mode, value).await;
+                host
+            });
+            let_the_raced_work_go_on().await;
+            quiesce.engage(IngestorQuiesceCause::EntityHold);
+            let found_nothing = work.admitted_work_after_quiesce() == 0;
+            delivered.extend(node.delivered_now());
+            host = entering.await.assured("the host takes the payload in");
+            let late = node.delivered_now();
+            assert!(
+                late.is_empty() || !found_nothing,
+                "the row {late:?} reached its route after the pause had found nothing in hand"
+            );
+            delivered.extend(late);
+            quiesce.release(IngestorQuiesceCause::EntityHold);
+        }
+        let retained = quiesce.counters().buffered_records;
+        let rows: usize = ROWS.arch_into();
+        assert_eq!(
+            delivered.len() + retained,
+            rows,
+            "each payload reached the route or stays retained: {delivered:?}, {retained} retained"
+        );
+    });
+}
+
+/// Hands `host` the payload of `value` as its loop does in `mode`, and hands on what the payload
+/// left in an ingest group.
+async fn take_in(host: &mut RuntimeIngestorHost, mode: FakeMode, value: u64) {
+    let payload = payload(value);
+    let batch = vec![IngestorIntakeMessage {
+        payload: &payload,
+        metadata: IngestMetadataRow::headers(&NoIngestHeaders, &NoIngestMetadata(0)),
+    }];
+    let taken = match mode {
+        FakeMode::NoAck => host.intake_unacknowledged(batch, None).await,
+        FakeMode::AckSequential => host.intake_acknowledged(batch, None).await.map(drop),
+    };
+    taken.assured("the host takes the payload in");
+    host.flush()
+        .await
+        .assured("the host hands the payload's row to its route");
+}
+
 /// Presents the unit's one payload on its transport.
 async fn present(transport: mpsc::Sender<FakeMessage>) {
     transport.send(message(1)).await.assured(JOIN);
@@ -584,6 +749,33 @@ fn shuttle_a_drain_waits_for_what_an_acknowledging_unit_is_reading() {
 #[test]
 fn shuttle_a_drain_waits_for_what_a_polled_unit_is_reading() {
     explore(Intake::Suspending, polled_unit::<FakeHttpRequest>);
+}
+
+/// The row a read returned, between the read and its ingestor's work, for every operation that asks
+/// for both.
+#[test]
+fn shuttle_an_operation_finds_a_row_on_its_way_out_of_a_read() {
+    let looking = || an_operation_looks_for_rows_leaving_their_reads(picked(&Operation::ALL));
+    check_random(looking, NARROW_SCHEDULES);
+    check_pct(looking, NARROW_SCHEDULES, 3);
+}
+
+/// The payload a paused unit's host takes in, whether the graph acknowledges it or not.
+#[test]
+fn shuttle_a_pause_finds_a_payload_in_hand_or_decides_on_it() {
+    let unacknowledged = || {
+        a_pause_meets_payloads_entering_the_host(FakeMode::NoAck, broker_unit::<FakeNatsSubject>)
+    };
+    let acknowledged = || {
+        a_pause_meets_payloads_entering_the_host(
+            FakeMode::AckSequential,
+            acknowledging_broker_unit::<FakeMqttTopic>,
+        );
+    };
+    check_random(unacknowledged, NARROW_SCHEDULES);
+    check_pct(unacknowledged, NARROW_SCHEDULES, 3);
+    check_random(acknowledged, NARROW_SCHEDULES);
+    check_pct(acknowledged, NARROW_SCHEDULES, 3);
 }
 
 /// A unit whose pause retains what arrives reads on while it is paused. An operation that stops
